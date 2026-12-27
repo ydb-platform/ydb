@@ -1,37 +1,52 @@
 #pragma once
 
-#include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
+#include "kqp_opt_join_cut.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <library/cpp/iterator/zip.h>
 #include <util/generic/array_ref.h>
 
 #include <algorithm>
+#include <optional>
 
 namespace NKikimr::NKqp {
-
-inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
-    for (const auto& [a, b] : conditions) {
-        if (a == left && b == right && IsEqualNullsKey(a, b) == IsEqualNullsKey(left, right)) {
-            return true;
-        }
-    }
-    return false;
-}
 
 // A group knows just the equalities already enforced inside it. For example,
 // A.x = C.z and A.y = C.z do not make A.x and A.y equal before joining C.
 // Keep a union-find forest per relation set. A cut works on a local copy.
 class TJoinKeys {
 public:
+    using TEqualities = TVector<ui32>;
+
     TJoinKeyList Left;
     TJoinKeyList Right;
 
-    TJoinKeys() = default;
+    // Both search and materialization select independent ON comparisons.
+    // Only the winning tree may require a particular edge's literal keys.
+    Y_FORCE_INLINE TJoinKeys(const auto& inputs, TConstArrayRef<ui32> left, TConstArrayRef<ui32> right,
+                             std::optional<size_t> requiredEdge = std::nullopt) {
+        Merge(left, right);
+        if (requiredEdge) {
+            Require(inputs.Edge(*requiredEdge));
+        }
+        for (size_t i = 0; i < inputs.EdgeCount(); ++i) {
+            if (i != requiredEdge) {
+                Add(inputs.Edge(i));
+            }
+        }
+        // A post-join filter is a guarantee for the parent only. Using it
+        // to drop an ON key here could change which rows match.
+        RecordEqualities(inputs.Filters());
+    }
 
-    TJoinKeys(TConstArrayRef<ui32> left, TConstArrayRef<ui32> right) {
-        // The children have disjoint columns. Links always point to smaller
-        // IDs, so min chooses the link from the child that owns the column.
+    TEqualities SaveEqualities() const {
+        return {Parent_.begin(), Parent_.end()};
+    }
+
+private:
+    // The children have disjoint columns. Links always point to smaller
+    // IDs, so min chooses the link from the child that owns the column.
+    void Merge(TConstArrayRef<ui32> left, TConstArrayRef<ui32> right) {
         if (left.size() < right.size()) {
             std::swap(left, right);
         }
@@ -41,7 +56,6 @@ public:
         }
     }
 
-    // Import guarantees from a child or record a post-join filter.
     void RecordEqualities(const auto& keys) {
         for (const auto& [left, right] : keys) {
             if (TrackEquality(left, right)) {
@@ -50,11 +64,13 @@ public:
         }
     }
 
-    // DQ requires every explicit hash argument in ON, including repeated
-    // arguments. Start with that edge so an equivalent key can drop out.
+    // DQ requires every hash argument in ON, including repeated arguments.
+    // Start with that edge so an equivalent key can drop out.
     void Require(const auto& edge) {
-        Left = edge.LeftJoinKeys;
-        Right = edge.RightJoinKeys;
+        for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+            Left.Add(left);
+            Right.Add(right);
+        }
         RecordEqualities(Zip(Left, Right));
     }
 
@@ -75,11 +91,6 @@ public:
         }
     }
 
-    TVector<ui32> SaveEqualities() const {
-        return {Parent_.begin(), Parent_.end()};
-    }
-
-private:
     static bool TrackEquality(const TJoinColumn& left, const TJoinColumn& right) {
         return left.EqualityId && right.EqualityId && !IsEqualNullsKey(left, right);
     }

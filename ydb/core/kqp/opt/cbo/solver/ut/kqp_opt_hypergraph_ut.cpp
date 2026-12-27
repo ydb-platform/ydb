@@ -8,6 +8,7 @@
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_join_cut.h"
 #include "kqp_opt_join_cost_based.h"
+#include "kqp_opt_join_tree_builder.h"
 
 #include <memory>
 #include <map>
@@ -184,11 +185,19 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
     using TNodeSet64 = std::bitset<64>;
     using TNodeSet128 = std::bitset<256>;
 
-    void CompleteRoot(TJoinHypergraph<TNodeSet64>& graph, const std::shared_ptr<IBaseOptimizerNode>& node) {
-        auto& join = static_cast<TJoinOptimizerNode&>(*node);
-        const auto left = graph.GetNodesByRelNames(join.LeftArg->Labels());
-        const auto right = graph.GetNodesByRelNames(join.RightArg->Labels());
-        TJoinCut(graph, left, right).ApplyConditions(join);
+    // Keep the candidate's order and operators. Reconstruct the conditions
+    // from the graph just as we do for the winner of the search.
+    std::shared_ptr<TJoinOptimizerNode> MaterializeOrder(const TJoinHypergraph<TNodeSet64>& graph, const TJoinPlan& root) {
+        auto order = [&](auto& self, const TJoinPlan& node) -> TJoinPlan {
+            if (node->Kind == RelNodeType) {
+                return node;
+            }
+            const auto& join = static_cast<const TJoinOptimizerNode&>(*node);
+            return std::make_shared<TJoinOptimizerNodeInternal>(TOptimizerStatistics{},
+                self(self, join.LeftArg), self(self, join.RightArg), join.JoinType,
+                join.JoinAlgo, join.LeftAny, join.RightAny);
+        };
+        return MaterializeJoinTree(graph, std::static_pointer_cast<TJoinOptimizerNodeInternal>(order(order, root)));
     }
 
     void CheckClique(const TJoinHypergraph<TNodeSet64>& graph) {
@@ -672,9 +681,9 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
             join->RightAny = any;
             join->IsReorderable = any;
             auto graph = MakeJoinHypergraph<TNodeSet64>(original);
-            auto candidate = LeftJoin(Join("A", "C", "A.c=C.a"), "B", "A.id=B.a");
-            UNIT_ASSERT_EXCEPTION_CONTAINS(CompleteRoot(graph, candidate), yexception, "Cannot place");
-            UNIT_ASSERT(std::static_pointer_cast<TJoinOptimizerNode>(candidate)->PostJoinConditions.empty());
+            const TJoinCut cut(graph, graph.GetNodesByRelNames({"A", "C"}), graph.GetNodesByRelNames({"B"}));
+            UNIT_ASSERT(!cut.IsValid());
+            UNIT_ASSERT_EXCEPTION_CONTAINS(cut.AsGiven(), yexception, "Cannot place");
         }
     }
 
@@ -702,13 +711,10 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
     Y_UNIT_TEST(ConditionCompletionDoesNotDeduplicateDifferentRightKeys) {
         auto original = LeftJoin("A", "B", "A.k=B.x,A.k=B.y");
         auto graph = MakeJoinHypergraph<TNodeSet64>(original);
-        auto candidate = LeftJoin("A", "B", "A.k=B.x");
-        CompleteRoot(graph, candidate);
-
-        auto join = std::static_pointer_cast<TJoinOptimizerNode>(candidate);
+        auto join = MaterializeOrder(graph, LeftJoin("A", "B", "A.k=B.x"));
         UNIT_ASSERT_VALUES_EQUAL(join->LeftJoinKeys.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(join->RightJoinKeys.size(), 2);
-        UNIT_ASSERT(HasAllConditions(candidate, original));
+        UNIT_ASSERT(HasAllConditions(join, original));
         UNIT_ASSERT(join->PostJoinConditions.empty());
     }
 
@@ -786,9 +792,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         UNIT_ASSERT(graph.FindEdgeBetween(graph.GetNodesByRelNames({"A"}), graph.GetNodesByRelNames({"C"})));
 
         // At AB | C, the direct B.x=C.x already implies A.x=C.x.
-        const auto expected = CollectConditions(original);
-        CompleteRoot(graph, original);
-        UNIT_ASSERT(CollectConditions(original) == expected);
+        UNIT_ASSERT(CollectConditions(MaterializeOrder(graph, original)) == CollectConditions(original));
     }
 
     Y_UNIT_TEST(ConditionCompletionRestoresMissingColumnPair) {
@@ -798,8 +802,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
 
         // Every column occurs, but B.x=C.y is absent.
         UNIT_ASSERT(!HasAllConditions(incomplete, original));
-        CompleteRoot(graph, incomplete);
-        UNIT_ASSERT(HasAllConditions(incomplete, original));
+        UNIT_ASSERT(HasAllConditions(MaterializeOrder(graph, incomplete), original));
     }
 
     Y_UNIT_TEST(ConditionCompletionDistinguishesNullSafeEquality) {
@@ -808,15 +811,14 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         source->LeftJoinKeys.back().EqualNulls = source->RightJoinKeys.back().EqualNulls = true;
         auto graph = MakeJoinHypergraph<TNodeSet64>(original);
         auto candidate = Join("A", "B", "A.x=B.x");
-        CompleteRoot(graph, candidate);
-        UNIT_ASSERT(HasAllConditions(candidate, original));
+        UNIT_ASSERT(HasAllConditions(MaterializeOrder(graph, candidate), original));
     }
 
     Y_UNIT_TEST(ConditionCompletionRejectsMissingOuterJoin) {
         auto original = LeftJoin("A", "B", "A.x=B.x");
         auto graph = MakeJoinHypergraph<TNodeSet64>(original);
         auto candidate = Join("A", "B", "A.x=B.x");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(CompleteRoot(graph, candidate), yexception, "Cannot place");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(MaterializeOrder(graph, candidate), yexception, "Cannot place");
     }
 
     Y_UNIT_TEST(ConditionCompletionRestoresNullSafePredicatesSharingAColumn) {

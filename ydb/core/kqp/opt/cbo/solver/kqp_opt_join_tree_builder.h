@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kqp_opt_join_cut.h"
+#include "kqp_opt_join_keys.h"
 #include "properties/distribution.h"
 
 namespace NKikimr::NKqp {
@@ -17,6 +18,7 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
     struct TSubtree {
         TJoinPlan Plan;
         TNodeSet Relations;
+        TJoinKeys::TEqualities Equalities;
     };
 
     auto build = [&](auto& self, const TJoinPlan& node) -> TSubtree {
@@ -26,31 +28,40 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
             // labels name one vertex of this graph.
             TNodeSet relations{};
             relations.set(graph.GetNodeId(node->Labels().front()));
-            return {node, relations};
+            return {node, relations, {}};
         }
 
         auto left = self(self, join->LeftArg);
         auto right = self(self, join->RightArg);
         TJoinCut cut(graph, left.Relations, right.Relations);
+        const auto inputs = cut.AsGiven();
+        const auto& op = inputs.PrimaryEdge();
+        Y_ENSURE(op.JoinKind == join->JoinType && op.LeftAny == join->LeftAny && op.RightAny == join->RightAny,
+            "Cannot place join conditions on the selected operator");
+
         if (deferredDistribution) {
-            deferredDistribution->ChooseForFixedJoin(cut.AsGiven(), *join, left.Plan->Stats, right.Plan->Stats);
+            deferredDistribution->ChooseForFixedJoin(inputs, *join, left.Plan->Stats, right.Plan->Stats);
         }
-        auto result = std::make_shared<TJoinOptimizerNode>(left.Plan, right.Plan, TVector<TJoinColumn>{}, TVector<TJoinColumn>{},
-            join->JoinType, join->JoinAlgo, join->LeftAny, join->RightAny);
+        const bool partitioned = TJoinExchange::IsPartitioned(join->JoinType, join->JoinAlgo);
+        const auto exchange = join->Exchange.value_or(TJoinExchange{0, partitioned, partitioned});
+        const auto required = partitioned ? std::optional{exchange.Edge} : std::nullopt;
+        const TJoinKeys keys(inputs, left.Equalities, right.Equalities, required);
+        auto result = std::make_shared<TJoinOptimizerNode>(left.Plan, right.Plan,
+            TVector<TJoinColumn>(keys.Left.begin(), keys.Left.end()),
+            TVector<TJoinColumn>(keys.Right.begin(), keys.Right.end()),
+            op.JoinKind, join->JoinAlgo, op.LeftAny, op.RightAny);
         result->Stats = std::move(join->Stats);
         result->StatsBeforeFilter = std::move(join->StatsBeforeFilter);
 
-        const bool partitioned = TJoinExchange::IsPartitioned(join->JoinType, join->JoinAlgo);
-        const auto exchange = join->Exchange.value_or(TJoinExchange{0, partitioned, partitioned});
-        const auto& edge = cut.AsGiven().Edge(exchange.Edge);
+        const auto& edge = inputs.Edge(exchange.Edge);
         if (exchange.Left) {
             result->ShuffleLeftSideBy = edge.LeftJoinKeys;
         }
         if (exchange.Right) {
             result->ShuffleRightSideBy = edge.RightJoinKeys;
         }
-        cut.ApplyConditions(*result, partitioned ? &edge : nullptr);
-        return {std::move(result), left.Relations | right.Relations};
+        result->PostJoinConditions = std::move(cut).TakeFilters();
+        return {std::move(result), left.Relations | right.Relations, keys.SaveEqualities()};
     };
     return std::static_pointer_cast<TJoinOptimizerNode>(build(build, root).Plan);
 }

@@ -411,7 +411,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                 const auto inputs = cut.Preferred();
                 UNIT_ASSERT(!inputs.Flipped && inputs.PrimaryEdge().LeftAny);
                 UNIT_ASSERT_VALUES_EQUAL(inputs.EdgeCount(), 1);
-                UNIT_ASSERT(cut.FilterSelectivity().has_value());
+                UNIT_ASSERT_VALUES_EQUAL(inputs.Filters().size(), 1);
             } else {
                 UNIT_ASSERT(!cut.IsValid());
             }
@@ -512,9 +512,10 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
 
         // After AB, a.x and a.y agree. Only one comparison with c.x is
         // selective, but hash(c.x, c.x) still takes two arguments.
-        const auto child = TJoinCut(graph, a, b).SearchKeys({}, {});
+        const TJoinKeys child(TJoinCut(graph, a, b).AsGiven(), {}, {});
         const TJoinCut root(graph, a | b, c);
-        UNIT_ASSERT_VALUES_EQUAL(root.SearchKeys(TJoinCut<TSet>::TIndex::Combine({}, {}, child), {}).Left.size(), 1);
+        const TJoinKeys selected(root.AsGiven(), child.SaveEqualities(), {});
+        UNIT_ASSERT_VALUES_EQUAL(selected.Left.size(), 1);
         auto hints = TOptimizerHints::Parse("JoinOrder((a b) c) JoinType(a b Shuffle) JoinType(a b c Shuffle)");
         TJoinOrderHintsApplier(graph).Apply(*hints.JoinOrderHints);
         TProvider provider;
@@ -542,14 +543,28 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddEdge({TSet(2), c, InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "y"}}});
         const TJoinCut cut(graph, ab, c);
         UNIT_ASSERT_VALUES_EQUAL(cut.AsGiven().EdgeCount(), 4);
-        const auto child = TJoinCut(graph, TSet(1), TSet(2)).SearchKeys({}, {});
-        const auto selected = cut.SearchKeys(TJoinCut<TSet>::TIndex::Combine({}, {}, child), {});
+        const TJoinKeys child(TJoinCut(graph, TSet(1), TSet(2)).AsGiven(), {}, {});
+        const TJoinKeys selected(cut.AsGiven(), child.SaveEqualities(), {});
         UNIT_ASSERT_VALUES_EQUAL(selected.Left.size(), 3);
         UNIT_ASSERT(!selected.Left[0].EqualNulls && selected.Left[1].EqualNulls);
         UNIT_ASSERT_VALUES_EQUAL(selected.Right[2].AttributeName, "y");
     }
 
     Y_UNIT_TEST(PostJoinEqualityCanReduceParentKeys) {
+        struct TCheckKeys : TProvider {
+            size_t ParentKeys;
+
+            bool IsJoinApplicable(const TJoinPlan& left, const TJoinPlan&, const TJoinKeyList& keys,
+                                  const TJoinKeyList&, EJoinAlgoType algo, EJoinKind kind) override {
+                // Force (a LEFT JOIN b) JOIN c without changing edge eligibility.
+                if (kind == InnerJoin && left->Kind != JoinNodeType) {
+                    return false;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(keys.size(), kind == LeftJoin ? 1 : ParentKeys);
+                return algo == EJoinAlgoType::MapJoin;
+            }
+        } provider;
+
         // An unmatched a can have NULL b.x. The parent must test both
         // columns against c.x unless a post-join filter has rejected it.
         for (bool filter : {false, true}) {
@@ -565,11 +580,14 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             graph.AddEdge({a, c, InnerJoin, false, false, true, {{"a", "x"}}, {{"c", "x"}}});
             graph.AddEdge({b, c, InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "x"}}});
             TTransitiveClosureConstructor(graph).Construct();
-            const TJoinCut child(graph, a, b);
-            UNIT_ASSERT_VALUES_EQUAL(child.FilterSelectivity().has_value(), filter);
-            const auto ab = TJoinCut<TSet>::TIndex::Combine({}, {}, child.SearchKeys({}, {}));
-            const TJoinCut root(graph, a | b, c);
-            UNIT_ASSERT_VALUES_EQUAL(root.SearchKeys(ab, {}).Left.size(), filter ? 1 : 2);
+            provider.ParentKeys = filter ? 1 : 2;
+            const auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+            UNIT_ASSERT_VALUES_EQUAL(Order(plan), "((a,b),c)");
+            const auto tree = MaterializeJoinTree(graph, plan);
+            const auto& child = static_cast<const TJoinOptimizerNode&>(*tree->LeftArg);
+            UNIT_ASSERT_VALUES_EQUAL(child.LeftJoinKeys.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(child.PostJoinConditions.size(), filter ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), provider.ParentKeys);
         }
     }
 

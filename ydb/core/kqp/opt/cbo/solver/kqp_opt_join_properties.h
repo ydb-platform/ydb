@@ -39,8 +39,8 @@ public:
     // Each rule extends the actions chosen so far. Returning no choices
     // rejects the pair for this branch. Only complete choices reach costing.
     template <size_t I = 0, class F, class... TRules>
-    static void ForEachChoice(const TJoinStates& left, const TJoinStates& right, const TJoinActions& actions,
-                              F& visit, const TRules&... rules) {
+    static Y_FORCE_INLINE void ForEachChoice(const TJoinStates& left, const TJoinStates& right,
+                                             const TJoinActions& actions, F& visit, const TRules&... rules) {
         if constexpr (I == sizeof...(TRules)) {
             visit(actions);
         } else {
@@ -61,8 +61,9 @@ private:
 // partitioned on B.y, keep both. Reusing B.y can save an 80-row exchange.
 //
 // A dominates B if A ranks at least as well and every tracked property
-// lets a future consumer of B use A at no extra cost (Covers). Rank by
-// cost, then prefer default keys, then the first plan seen.
+// lets a future consumer of B use A at no extra cost (Covers). This assumes
+// equivalent plans have consistent logical estimates. Rank by cost, then
+// prefer default keys, then the first plan seen.
 template <class... TProperties>
 class TJoinFrontier {
     using TRank = std::pair<double, bool>;

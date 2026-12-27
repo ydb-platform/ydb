@@ -1,16 +1,26 @@
 #pragma once
 
 #include "kqp_opt_join_hypergraph.h"
-#include "kqp_opt_join_keys.h"
-#include "kqp_opt_predicate_selectivity.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <library/cpp/iterator/zip.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/bitmap.h>
 
+#include <algorithm>
 #include <bit>
 #include <limits>
 
 namespace NKikimr::NKqp {
+
+inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
+    for (const auto& [a, b] : conditions) {
+        if (a == left && b == right && IsEqualNullsKey(a, b) == IsEqualNullsKey(left, right)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // Resolve all predicates at a cut, including those on cycles. An edge is
 // due at the lowest join containing its whole eligibility set. It bridges
@@ -42,19 +52,8 @@ public:
         Resolve();
     }
 
-    // Every legal plan for a relation set has enforced all predicates
-    // whose eligibility sets it contains. Cache this once for the group.
-    struct TIndex {
-        TDynBitMap Incident;
-        TVector<ui32> Equalities;
-
-        static TIndex Combine(const TIndex& lhs, const TIndex& rhs, const TJoinKeys& keys) {
-            return {lhs.Incident | rhs.Incident, keys.SaveEqualities()};
-        }
-    };
-
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right,
-             const TIndex& lhs, const TIndex& rhs)
+             const TDynBitMap& leftEdges, const TDynBitMap& rightEdges)
         : Left_(left)
         , Right_(right)
         , Graph_(graph)
@@ -62,9 +61,9 @@ public:
         // During search, intersect the incident edge sets without allocating
         // a bitmap. Add still checks for relations outside the union.
         constexpr size_t ChunkBits = std::numeric_limits<TDynBitMap::TChunk>::digits;
-        const size_t count = std::min(lhs.Incident.GetChunkCount(), rhs.Incident.GetChunkCount());
+        const size_t count = std::min(leftEdges.GetChunkCount(), rightEdges.GetChunkCount());
         for (size_t i = 0; i < count; ++i) {
-            auto bits = lhs.Incident.GetChunks()[i] & rhs.Incident.GetChunks()[i];
+            auto bits = leftEdges.GetChunks()[i] & rightEdges.GetChunks()[i];
             while (bits) {
                 Add(Graph_.GetEdges()[i * ChunkBits + std::countr_zero(bits)]);
                 bits &= bits - 1;
@@ -73,24 +72,9 @@ public:
         Resolve();
     }
 
-    // Use the source columns' statistics. Multiplying selectivities assumes
-    // the remaining residual equalities are independent.
-    std::optional<double> FilterSelectivity() const {
-        if (Filters_.empty()) {
-            return std::nullopt;
-        }
-        auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
-            return Graph_.GetNodes()[Graph_.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
-        };
-        double selectivity = 1.;
-        for (const auto& [left, right] : Filters_) {
-            selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
-        }
-        return selectivity;
-    }
-
     bool IsValid() const { return Forward_ || Reverse_; }
     bool CanSwap() const { return Forward_ && Reverse_; }
+    auto TakeFilters() && { return std::move(Filters_); }
 
     // One resolution per unordered pair. Keep every edge available for
     // physical choices, even when some ON comparisons are redundant.
@@ -100,6 +84,7 @@ public:
 
         const TNodeSet& Left() const { return Flipped ? Cut.Right_ : Cut.Left_; }
         const TNodeSet& Right() const { return Flipped ? Cut.Left_ : Cut.Right_; }
+        const auto& Filters() const { return Cut.Filters_; }
 
         const TEdge& PrimaryEdge() const { return Edge(0); }
         size_t EdgeCount() const { return Cut.Edges_.size(); }
@@ -119,36 +104,8 @@ public:
     }
 
     TOrientation AsGiven() const {
-        Y_ASSERT(Forward_);
+        Y_ENSURE(Forward_, "Cannot place join conditions in the selected order");
         return {*this, false};
-    }
-
-    // The provider sees only independent comparisons. A post-join filter
-    // becomes a guarantee for the parent after we have selected the ON keys.
-    TJoinKeys SearchKeys(const TIndex& lhs, const TIndex& rhs) const {
-        TJoinKeys keys(lhs.Equalities, rhs.Equalities);
-        CollectKeys(keys);
-        keys.RecordEqualities(Filters_);
-        return keys;
-    }
-
-    void ApplyConditions(TJoinOptimizerNode& join, const TEdge* required = nullptr) {
-        Y_ENSURE(Forward_ && Edges_.front()->JoinKind == join.JoinType &&
-            Edges_.front()->LeftAny == join.LeftAny && Edges_.front()->RightAny == join.RightAny,
-            "Cannot place join conditions in the selected tree");
-
-        // Recreate the children's guarantees after releasing the search memo.
-        TJoinKeys keys;
-        for (const auto& edge : Graph_.GetEdges()) {
-            const auto used = edge.Left | edge.Right;
-            if (!edge.IsReversed && (IsSubset(used, Left_) || IsSubset(used, Right_))) {
-                keys.RecordEqualities(Zip(edge.LeftJoinKeys, edge.RightJoinKeys));
-            }
-        }
-        CollectKeys(keys, required);
-        join.LeftJoinKeys.assign(keys.Left.begin(), keys.Left.end());
-        join.RightJoinKeys.assign(keys.Right.begin(), keys.Right.end());
-        join.PostJoinConditions = std::move(Filters_);
     }
 
 private:
@@ -171,33 +128,52 @@ private:
         }
     }
 
-    void Resolve() {
-        // Prefer a required operator, then a movable equality, then a cross
-        // product. An equality crossing a LEFT JOIN may have to reject
-        // null-extended rows. Adding it to ON would keep them.
-        const TEdge* op = nullptr;
-        for (auto* e : Edges_) {
-            if (!op || RemovableCross(*op) || (CanFilter(*op) && !CanFilter(*e) && !RemovableCross(*e))) {
-                op = e;
+    // In increasing order of precedence. Only ordinary INNER equalities
+    // can move to a filter. ANY needs its whole match key to select a row.
+    enum class ERole { RemovableCross, MovableEquality, RequiredOperator };
+
+    static ERole Role(const TEdge& edge) {
+        if (edge.IsCommutative && !edge.LeftAny && !edge.RightAny) {
+            if (edge.JoinKind == Cross && edge.LeftJoinKeys.empty()) {
+                return ERole::RemovableCross;
+            }
+            if (edge.JoinKind == InnerJoin && !edge.LeftJoinKeys.empty()) {
+                return ERole::MovableEquality;
             }
         }
-        if (!op) {
+        return ERole::RequiredOperator;
+    }
+
+    void Resolve() {
+        if (Edges_.empty()) {
             Forward_ = Reverse_ = false;
             return;
         }
-        if (Edges_.size() > 1) {
-            auto residual = [&](const TEdge* e) {
-                if (e->JoinKind == op->JoinKind && e->LeftAny == op->LeftAny && e->RightAny == op->RightAny) {
+        // Most cuts, including dense INNER joins, have a single operator.
+        // Only rank edges when they disagree on which operator to apply.
+        auto sameOperator = [](const TEdge* a, const TEdge* b) {
+            return a->JoinKind == b->JoinKind && a->LeftAny == b->LeftAny && a->RightAny == b->RightAny;
+        };
+        auto matchesFirst = [&](const TEdge* e) { return sameOperator(Edges_.front(), e); };
+        if (!AllOf(Edges_.begin() + 1, Edges_.end(), matchesFirst)) {
+            // An equality crossing a LEFT JOIN may have to reject null-extended
+            // rows. Putting it in ON would keep them.
+            const auto* op = *MaxElementBy(Edges_, [](const TEdge* e) { return Role(*e); });
+            EraseIf(Edges_, [&](const TEdge* e) {
+                if (sameOperator(op, e)) {
                     return false;
                 }
                 AddFilter(e->IsReversed ? Graph_.GetEdges()[e->ReversedEdgeId] : *e);
                 return true;
-            };
-            Edges_.erase(std::remove_if(Edges_.begin(), Edges_.end(), residual), Edges_.end());
+            });
+        }
+        if (Filters_.empty()) {
+            return;
         }
         // An inner join already guarantees its ON equalities. On an outer
         // join the same predicate can still reject null-extended rows.
-        if (!Filters_.empty() && op->JoinKind == InnerJoin && !op->LeftAny && !op->RightAny) {
+        const auto& op = *Edges_.front();
+        if (op.JoinKind == InnerJoin && !op.LeftAny && !op.RightAny) {
             EraseIf(Filters_, [&](const auto& filter) {
                 const auto& [a, b] = filter;
                 return AnyOf(Edges_, [&](const TEdge* edge) {
@@ -205,40 +181,20 @@ private:
                     return ContainsCondition(keys, a, b) || ContainsCondition(keys, b, a);
                 });
             });
-        }
-        if (!Filters_.empty() && !CanApplyFilters(*op)) {
+        } else if (!CanApplyFilters(op)) {
             Forward_ = Reverse_ = false;
         }
-    }
-
-    void CollectKeys(TJoinKeys& keys, const TEdge* required = nullptr) const {
-        if (required) {
-            keys.Require(*required);
-        }
-        for (const auto* edge : Edges_) {
-            if (edge != required) {
-                keys.Add(*edge);
-            }
-        }
-    }
-
-    static bool RemovableCross(const TEdge& e) {
-        return e.JoinKind == Cross && e.LeftJoinKeys.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
-    }
-
-    // A displaced INNER equality can filter the row selected by ANY.
-    // The ANY operator's own keys must stay in ON to select that row.
-    static bool CanFilter(const TEdge& e) {
-        return e.JoinKind == InnerJoin && !e.LeftJoinKeys.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
     }
 
     void AddFilter(const TEdge& e) {
-        if (RemovableCross(e)) {
-            return;
-        }
-        if (!CanFilter(e)) {
-            Forward_ = Reverse_ = false;
-            return;
+        switch (Role(e)) {
+            case ERole::RemovableCross:
+                return;
+            case ERole::RequiredOperator:
+                Forward_ = Reverse_ = false;
+                return;
+            case ERole::MovableEquality:
+                break;
         }
         for (const auto& [l, r] : Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
             if (!ContainsCondition(Filters_, l, r) && !ContainsCondition(Filters_, r, l)) {

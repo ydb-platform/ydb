@@ -2,7 +2,9 @@
 
 #include "kqp_opt_dphyp_solver.h"
 #include "kqp_opt_join_cut.h"
+#include "kqp_opt_join_keys.h"
 #include "kqp_opt_join_properties.h"
+#include "kqp_opt_predicate_selectivity.h"
 
 #include <chrono>
 #include <tuple>
@@ -18,9 +20,7 @@ namespace NKikimr::NKqp {
 template <class TNodeSet, CJoinProperty<typename TJoinCut<TNodeSet>::TOrientation>... TProperties>
 class TPropertyJoinSolver {
     using TGraph = TJoinHypergraph<TNodeSet>;
-    using TEdge = typename TGraph::TEdge;
     using TOrientation = typename TJoinCut<TNodeSet>::TOrientation;
-    using TIndex = typename TJoinCut<TNodeSet>::TIndex;
     using TFrontier = TJoinFrontier<TProperties...>;
     using TEntry = typename TFrontier::TEntry;
     using TStates = typename TFrontier::TStates;
@@ -41,17 +41,34 @@ class TPropertyJoinSolver {
         }
     };
 
+    // Every legal plan for a relation set has enforced all predicates whose
+    // eligibility sets it contains. Cache those facts once per group.
     struct TGroup {
         TFrontier Plans;
-        TIndex Index;
+        TDynBitMap Incident;
+        TJoinKeys::TEqualities Equalities;
     };
 
     struct TJoinContext {
         TFrontier& Output;
-        const TJoinKeys& Keys;
         THints Hints;
         bool Root;
         std::optional<double> FilterSelectivity;
+    };
+
+    // A frontier and its keys always change sides together.
+    struct TSide {
+        const TFrontier& Plans;
+        const TJoinKeyList& Keys;
+    };
+
+    // Shared by all pairs surviving this algorithm's input rules.
+    struct TBoundJoin {
+        const TJoinContext& Context;
+        const typename TGraph::TEdge& Edge;
+        const TJoinKeyList& LeftKeys;
+        const TJoinKeyList& RightKeys;
+        EJoinAlgoType Algo;
     };
 
 public:
@@ -96,7 +113,7 @@ public:
             for (TSetBitsIt<TNodeSet> bits(e.Left | e.Right); bits.HasNext();) {
                 TNodeSet leaf;
                 leaf.set(bits.Next());
-                Memo_.at(leaf).Index.Incident.Set(i);
+                Memo_.at(leaf).Incident.Set(i);
             }
         }
 
@@ -125,31 +142,50 @@ private:
         }
     }
 
+    // Estimate residual equalities once per cut from the source columns'
+    // statistics. Multiplying their selectivities assumes independence.
+    std::optional<double> EstimateFilters(const TOrientation& inputs) const {
+        if (inputs.Filters().empty()) {
+            return std::nullopt;
+        }
+        auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
+            return Graph_.GetNodes()[Graph_.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
+        };
+        double selectivity = 1.;
+        for (const auto& [left, right] : inputs.Filters()) {
+            selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
+        }
+        return selectivity;
+    }
+
     void Join(const TNodeSet& a, const TNodeSet& b) {
         CheckTimeout();
         const auto& first = Memo_.at(a);
         const auto& second = Memo_.at(b);
-        const TJoinCut cut(Graph_, a, b, first.Index, second.Index);
+        const TJoinCut cut(Graph_, a, b, first.Incident, second.Incident);
         if (!cut.IsValid()) {
             return;
         }
-        const auto set = a | b;
-        auto& output = Memo_[set];
-        const auto keys = cut.SearchKeys(first.Index, second.Index);
-        if (output.Plans.Empty()) {
-            output.Index = TIndex::Combine(first.Index, second.Index, keys);
-        }
-        const TJoinContext context{output.Plans, keys, GetHints(set), set == Root_, cut.FilterSelectivity()};
         const auto inputs = cut.Preferred();
-        const auto& left = inputs.Flipped ? second.Plans : first.Plans;
-        const auto& right = inputs.Flipped ? first.Plans : second.Plans;
+        const auto& lhs = inputs.Flipped ? second : first;
+        const auto& rhs = inputs.Flipped ? first : second;
+        const TJoinKeys keys(inputs, lhs.Equalities, rhs.Equalities);
+        const auto set = a | b;
+        const auto [it, inserted] = Memo_.try_emplace(set);
+        if (inserted) {
+            it->second.Incident = first.Incident | second.Incident;
+            it->second.Equalities = keys.SaveEqualities();
+        }
+        const TJoinContext context{it->second.Plans, GetHints(set), set == Root_, EstimateFilters(inputs)};
+        const TSide left{lhs.Plans, keys.Left};
+        const TSide right{rhs.Plans, keys.Right};
 
         // JoinType forces an algorithm, bypassing applicability checks.
         // The cut, including JoinOrder, determines the legal orientations.
         auto consider = [&](EJoinAlgoType algo) {
-            TryAlgorithm(context, left, right, inputs, algo);
+            TryAlgorithm(context, inputs, left, right, algo);
             if (cut.CanSwap()) {
-                TryAlgorithm(context, right, left, inputs.Swapped(), algo);
+                TryAlgorithm(context, inputs.Swapped(), right, left, algo);
             }
         };
         if (auto* hint = context.Hints.Algorithm) {
@@ -167,41 +203,45 @@ private:
     // for x may be redundant for y. If Bind supplies no rule, this branch
     // stops before we form any pairs.
     template <class... TRules>
-    Y_FORCE_INLINE void TryAlgorithm(const TJoinContext& context, const TFrontier& left, const TFrontier& right,
-                                     const TOrientation& inputs, EJoinAlgoType algo, const TRules&... rules) {
+    Y_FORCE_INLINE void TryAlgorithm(const TJoinContext& context, const TOrientation& inputs,
+                                     TSide left, TSide right, EJoinAlgoType algo, const TRules&... rules) {
         if constexpr (sizeof...(rules) < sizeof...(TProperties)) {
             using TProperty = std::tuple_element_t<sizeof...(rules), decltype(Properties_)>;
             const auto& property = std::get<TProperty>(Properties_);
             property.Bind(inputs, algo, [&](const CJoinRule<typename TProperty::TState> auto& rule) {
-                TryAlgorithm(context, left, right, inputs, algo, rules..., rule);
+                TryAlgorithm(context, inputs, left, right, algo, rules..., rule);
             });
         } else {
-            const auto& edge = inputs.PrimaryEdge();
-            const auto& lhsKeys = inputs.Flipped ? context.Keys.Right : context.Keys.Left;
-            const auto& rhsKeys = inputs.Flipped ? context.Keys.Left : context.Keys.Right;
+            const TBoundJoin join{context, inputs.PrimaryEdge(), left.Keys, right.Keys, algo};
             auto visit = [&](const TEntry& lhs, const TEntry& rhs) {
-                if (!context.Hints.Algorithm && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
-                    return;
-                }
-                auto cost = [&](const TJoinActions& actions) {
-                    Cost(context, lhs, rhs, edge, lhsKeys, rhsKeys, algo, actions, rules...);
-                };
-                const TJoinActions actions{.Alternative = lhs.Alternative || rhs.Alternative};
-                TStates::ForEachChoice(lhs.States, rhs.States, actions, cost, rules...);
+                TryPair(join, lhs, rhs, rules...);
             };
-            TFrontier::ForEachPair(left, right, visit, rules...);
+            TFrontier::ForEachPair(left.Plans, right.Plans, visit, rules...);
         }
     }
 
     template <class... TRules>
-    Y_FORCE_INLINE void Cost(const TJoinContext& context, const TEntry& lhs, const TEntry& rhs, const TEdge& edge,
-                             const TJoinKeyList& leftKeys, const TJoinKeyList& rightKeys, EJoinAlgoType algo,
+    Y_FORCE_INLINE void TryPair(const TBoundJoin& join, const TEntry& lhs, const TEntry& rhs, const TRules&... rules) {
+        const auto& [context, edge, lhsKeys, rhsKeys, algo] = join;
+        if (!context.Hints.Algorithm && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
+            return;
+        }
+        auto cost = [&](const TJoinActions& actions) {
+            Cost(join, lhs, rhs, actions, rules...);
+        };
+        const TJoinActions actions{.Alternative = lhs.Alternative || rhs.Alternative};
+        TStates::ForEachChoice(lhs.States, rhs.States, actions, cost, rules...);
+    }
+
+    template <class... TRules>
+    Y_FORCE_INLINE void Cost(const TBoundJoin& join, const TEntry& lhs, const TEntry& rhs,
                              const TJoinActions& actions, const TRules&... rules) {
         if constexpr (sizeof...(rules) != 0) {
             CheckTimeout();
         }
+        const auto& [context, edge, lhsKeys, rhsKeys, algo] = join;
         const auto filter = context.FilterSelectivity;
-        auto stats = Provider_.ComputeJoinStatsV2(lhs.Plan->Stats, rhs.Plan->Stats, leftKeys, rightKeys,
+        auto stats = Provider_.ComputeJoinStatsV2(lhs.Plan->Stats, rhs.Plan->Stats, lhsKeys, rhsKeys,
             algo, edge.JoinKind, filter ? nullptr : context.Hints.Rows, actions.ShuffleLeft(),
             actions.ShuffleRight(), filter ? nullptr : context.Hints.Bytes);
 

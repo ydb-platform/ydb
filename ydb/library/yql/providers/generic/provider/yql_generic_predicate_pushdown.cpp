@@ -362,6 +362,13 @@ bool SerializeExpression(const TExprBase& expression, TExpression* proto, TSeria
     if (auto lookup = expression.Maybe<TCoLookup>()) {
         return SerializeLookup(lookup.Cast(), proto, ctx, depth);
     }
+    if (auto list = NPushdown::ExtractListHeadInput(expression)) {
+        auto* lookup = proto->mutable_list_lookup();
+        auto* index = lookup->mutable_index()->mutable_typed_value();
+        index->mutable_type()->set_type_id(Ydb::Type::UINT64);
+        index->mutable_value()->set_uint64_value(0);
+        return SerializeExpression(list.Cast(), lookup->mutable_collection(), ctx, depth + 1);
+    }
     if (auto coalesce = expression.Maybe<TCoCoalesce>()) {
         return SerializeCoalesceExpression(coalesce.Cast(), proto, ctx, depth);
     }

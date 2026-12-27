@@ -2,7 +2,16 @@
 #include "executor_impl.h"
 #undef INCLUDE_YDB_INTERNAL_H
 
+#include <util/generic/scope.h>
+
+#include <thread>
+#include <utility>
+
 namespace NYdb::inline V3 {
+
+namespace {
+    thread_local IThreadPool* CurrentPool = nullptr;
+}
 
 TThreadPoolExecutor::TThreadPoolExecutor(std::shared_ptr<IThreadPool> threadPool)
     : ThreadPool_(threadPool)
@@ -20,6 +29,21 @@ TThreadPoolExecutor::TThreadPoolExecutor(std::shared_ptr<IThreadPool> threadPool
 {
 }
 
+bool TThreadPoolExecutor::IsWorkerThread() noexcept {
+    return CurrentPool != nullptr;
+}
+
+bool TThreadPoolExecutor::IsCurrentPool() const noexcept {
+    return CurrentPool == ThreadPool_.get();
+}
+
+TThreadPoolExecutor::~TThreadPoolExecutor() {
+    // Two workers can also drop the last references to each other's pools.
+    if (IsWorkerThread() && (Started || IsStarted_)) {
+        std::thread([pool = std::move(ThreadPool_)]() mutable { pool.reset(); }).detach();
+    }
+}
+
 void TThreadPoolExecutor::DoStart() {
     if (IsStarted_) {
         return;
@@ -28,15 +52,32 @@ void TThreadPoolExecutor::DoStart() {
 }
 
 void TThreadPoolExecutor::Stop() {
-    if (DontStop_) {
-        return;
+    {
+        std::lock_guard lock(StartLock);
+        if (DontStop_ || !Started) {
+            return;
+        }
     }
-    ThreadPool_->Stop();
+    auto stop = [once = StopOnce_, pool = ThreadPool_] {
+        std::call_once(*once, [&] { pool->Stop(); });
+    };
+    if (IsCurrentPool()) {
+        std::thread(std::move(stop)).detach();
+    } else {
+        stop();
+    }
 }
 
-
 void TThreadPoolExecutor::Post(std::function<void()>&& f) {
-    ThreadPool_->SafeAddFunc(std::move(f));
+    ThreadPool_->SafeAddFunc([pool = ThreadPool_.get(), task = std::move(f)]() mutable {
+        auto* previous = std::exchange(CurrentPool, pool);
+        Y_DEFER {
+            // Destroy the captures while we still know which pool is running the task.
+            task = {};
+            CurrentPool = previous;
+        };
+        task();
+    });
 }
 
 bool TThreadPoolExecutor::IsAsync() const {

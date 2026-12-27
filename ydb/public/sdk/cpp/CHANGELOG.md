@@ -1,5 +1,7 @@
 * Fixed an unnecessary copy of typed rows in `TTableClient::BulkUpsert` when retries are enabled and the rows use the arena supplied in `TBulkUpsertSettings`.
 
+* Fixed deadlocks when a callback stops or releases the last owner of a driver or SDK thread pool on a pool worker.
+
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
 
 * Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.

@@ -1,5 +1,6 @@
 #define INCLUDE_YDB_INTERNAL_H
 #include "runtime.h"
+#include <ydb/public/sdk/cpp/src/client/impl/executor/executor_impl.h>
 #undef INCLUDE_YDB_INTERNAL_H
 
 #include <thread>
@@ -101,10 +102,22 @@ void TDriverScope::CloseCallbacksAndWait() {
     });
 }
 
-void TDriverScope::DeferOrRun(std::function<void()> action) {
+void TDriverScope::DeferOrRun(std::function<void()> action, const IExecutor* responseQueue, bool wait) {
+    // Destruction may join another pool that is waiting for us. Explicit Stop
+    // only joins the current thread if the driver owns its pool and waits.
+    const auto* pool = dynamic_cast<const TThreadPoolExecutor*>(responseQueue);
+    const bool joinsWorker = responseQueue
+        ? wait && pool && pool->OwnsPool() && pool->IsCurrentPool()
+        : TThreadPoolExecutor::IsWorkerThread();
     if (!IsCurrentThreadInCallback() && !NYdbGrpc::IsGRpcCompletionThread()) {
-        action();
-        return;
+        if (!joinsWorker) {
+            action();
+            return;
+        }
+        if (responseQueue) {
+            // A callback we need to drain may itself be waiting for cancellation.
+            Cancel();
+        }
     }
 
     auto scope = shared_from_this();

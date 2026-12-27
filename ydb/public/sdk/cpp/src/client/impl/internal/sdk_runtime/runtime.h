@@ -14,6 +14,7 @@
 namespace NYdb::inline Dev {
 
 class TScopedQueueClientContext;
+class IExecutor;
 
 class TDriverScope final
     : public NYdbGrpc::IQueueClientContextProvider
@@ -28,7 +29,7 @@ public:
     void Cancel();
     void WaitCallbacksDrained();
     void CloseCallbacksAndWait();
-    void DeferOrRun(std::function<void()> action);
+    void DeferOrRun(std::function<void()> action, const IExecutor* responseQueue = nullptr, bool wait = true);
 
     template<class TOnEntered, class TOnStopped>
     decltype(auto) RunGuarded(TOnEntered&& onEntered, TOnStopped&& onStopped) {

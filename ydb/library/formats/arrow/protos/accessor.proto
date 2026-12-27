@@ -47,6 +47,7 @@ message TRequestedConstructor {
             // On-disk encoding of the sub-column offset/index streams. A new encoding is a new
             // version here - never a new setting. 0 = legacy arrow IPC.
             optional uint32 DenseEncodingVersion = 8 [default = 0];
+            optional uint32 FormatVersion = 9 [default = 1];
         }
         optional TSettings Settings = 1;
     }
@@ -83,6 +84,8 @@ message TConstructor {
             // On-disk encoding of the sub-column offset/index streams. A new encoding is a new
             // version here - never a new setting. 0 = legacy arrow IPC.
             optional uint32 DenseEncodingVersion = 8 [default = 0];
+            optional uint32 FormatVersion = 9 [default = 1];
+            optional uint64 DictionaryId = 10;
         }
         optional TSettings Settings = 1;
     }

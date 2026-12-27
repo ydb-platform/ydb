@@ -136,7 +136,7 @@ public:
     TConclusion<std::shared_ptr<TSubColumnsPartialArray>> BuildDictionaryOnly(
         ui32 index, const TString& dictionaryBody, const TChunkConstructionData& sourceInfo) const;
     std::optional<NSubColumns::NV2::TReadLayout::TResolvedPath> ResolveV2Path(const NSubColumns::TParsedJsonPath& path) const;
-    TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> ResolveLegacyPath(const NSubColumns::TParsedJsonPath& path) const;
+    TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> ResolveV1Path(const NSubColumns::TParsedJsonPath& path) const;
 
     virtual bool HasWholeDataVolume() const override {
         return false;

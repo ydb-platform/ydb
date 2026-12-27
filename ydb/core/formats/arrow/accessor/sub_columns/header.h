@@ -4,7 +4,15 @@
 #include <ydb/core/formats/arrow/accessor/common/chunk_data.h>
 #include <ydb/library/conclusion/verify/verify.h>
 
+#include <array>
+
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
+
+class TSettings;
+
+TConclusion<TBlobWithAdditionalAccessorData> BuildSubColumnsBlob(const TDictStats& columnStats, const TDictStats& otherStats,
+    ui32 otherRecordsCount, const TSettings& settings, const std::vector<TBlobWithAdditionalAccessorData>& keyBodies,
+    const std::array<TString, 3>& otherBodies);
 
 class TReadRange {
 private:

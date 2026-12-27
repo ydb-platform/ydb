@@ -1,11 +1,11 @@
 #include "global_dictionary.h"
 
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/strbuf.h>
-
-#include <limits>
+#include <util/string/builder.h>
 
 namespace NKikimr::NOlap::NGlobalDictionary {
 
@@ -14,45 +14,53 @@ namespace {
 using TSchema = NColumnShard::Schema;
 using TEntries = TSchema::DictionaryEntries;
 using TLookup = TSchema::DictionaryLookup;
+using TMetadata = TSchema::DictionaryMetadata;
 
-void ValidateAddress(const TDictionaryAddress& address) {
-    YDB_LOG_VERIFY(address.InternalPathId.IsValid());
-    YDB_LOG_VERIFY(address.ColumnId);
-    YDB_LOG_VERIFY(address.DictionaryId);
+TConclusionStatus CheckLimit(const TDictionaryAddress& address, TStringBuf name, ui64 current, ui64 additional, ui64 limit) {
+    if (current > limit || additional > limit - current) {
+        return TConclusionStatus::Fail(TStringBuilder()
+                                       << "GlobalDictionary limit exceeded (" << name << "): path=" << address.InternalPathId.GetRawValue()
+                                       << ", column=" << address.ColumnId << ", dictionary_id=" << address.DictionaryId
+                                       << ", current=" << current << ", additional=" << additional << ", limit=" << limit);
+    }
+    return TConclusionStatus::Success();
 }
 
 }   // namespace
 
-TConclusion<bool> TDb::CreateDictionary(const TInternalPathId pathId, const ui32 columnId, const TString& metadata, ui64& dictionaryId) {
-    YDB_LOG_VERIFY(pathId.IsValid());
-    YDB_LOG_VERIFY(columnId);
-    NIceDb::TNiceDb db(Database);
-    ui64 lastDictionaryId = 0;
-    if (!TSchema::GetSpecialValueOpt(db, TSchema::EValueIds::LastDictionaryId, lastDictionaryId)) {
+TDb::TDb(NTable::TDatabase& database)
+    : Database(database)
+{
+}
+
+TConclusion<bool> TDb::CreateDictionary(const TDictionaryAddress& address, const TString& metadata) {
+    std::optional<TDictionaryInfo> info;
+    if (!LoadDictionary(address, info)) {
         return false;
     }
-    if (lastDictionaryId == std::numeric_limits<ui64>::max()) {
-        return TConclusionStatus::Fail("Global dictionary ID space is exhausted");
+    if (info) {
+        return TConclusionStatus::Fail("Global dictionary already exists");
     }
-    const ui64 nextDictionaryId = lastDictionaryId + 1;
-    db.Table<TEntries>().Key(pathId.GetRawValue(), columnId, nextDictionaryId, ui64(0)).Update(NIceDb::TUpdate<TEntries::Data>(metadata),
-        NIceDb::TUpdate<TEntries::LastEntityId>(ui64(0)));
-    TSchema::SaveSpecialValue(db, TSchema::EValueIds::LastDictionaryId, nextDictionaryId);
-    dictionaryId = nextDictionaryId;
+    NIceDb::TNiceDb db(Database);
+    db.Table<TMetadata>()
+        .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
+        .Update(NIceDb::TUpdate<TMetadata::Metadata>(metadata), NIceDb::TUpdate<TMetadata::LastEntityId>(ui64(0)),
+            NIceDb::TUpdate<TMetadata::TotalValueBytes>(ui64(0)));
     return true;
 }
 
 bool TDb::LoadDictionary(const TDictionaryAddress& address, std::optional<TDictionaryInfo>& result) {
-    ValidateAddress(address);
+    YDB_LOG_ENSURE(address.IsValid());
     NIceDb::TNiceDb db(Database);
-    auto row = db.Table<TEntries>()
-                   .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, ui64(0))
-                   .Select<TEntries::Data, TEntries::LastEntityId>();
+    auto row = db.Table<TMetadata>()
+                   .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
+                   .Select<TMetadata::Metadata, TMetadata::LastEntityId, TMetadata::TotalValueBytes>();
     if (!row.IsReady()) {
         return false;
     }
     if (row.IsValid()) {
-        result = TDictionaryInfo{ row.GetValue<TEntries::Data>(), row.GetValue<TEntries::LastEntityId>() };
+        result = TDictionaryInfo{ row.GetValue<TMetadata::Metadata>(), row.GetValue<TMetadata::LastEntityId>(),
+            row.GetValue<TMetadata::TotalValueBytes>() };
     } else {
         result.reset();
     }
@@ -60,138 +68,156 @@ bool TDb::LoadDictionary(const TDictionaryAddress& address, std::optional<TDicti
 }
 
 bool TDb::FindEntityId(const TDictionaryAddress& address, const TString& value, std::optional<ui64>& result) {
-    std::vector<std::optional<ui64>> ids;
-    if (!FindEntityIds(address, { value }, ids)) {
+    YDB_LOG_ENSURE(address.IsValid());
+    NIceDb::TNiceDb db(Database);
+    auto row =
+        db.Table<TLookup>().Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, value).Select<TLookup::EntityId>();
+    if (!row.IsReady()) {
         return false;
     }
-    result = ids.front();
+    if (row.IsValid()) {
+        const ui64 id = row.GetValue<TLookup::EntityId>();
+        YDB_LOG_ENSURE(id);
+        result = id;
+    } else {
+        result.reset();
+    }
     return true;
 }
 
 bool TDb::FindEntityIds(const TDictionaryAddress& address, const std::vector<TString>& values, std::vector<std::optional<ui64>>& result) {
-    ValidateAddress(address);
-    NIceDb::TNiceDb db(Database);
+    YDB_LOG_ENSURE(address.IsValid());
     std::vector<std::optional<ui64>> ids(values.size());
     bool ready = true;
     for (size_t i = 0; i < values.size(); ++i) {
-        auto row = db.Table<TLookup>()
-                       .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, values[i])
-                       .Select<TLookup::EntityId>();
-        if (!row.IsReady()) {
+        if (!FindEntityId(address, values[i], ids[i])) {
             ready = false;
-        } else if (row.IsValid()) {
-            const ui64 id = row.GetValue<TLookup::EntityId>();
-            YDB_LOG_VERIFY(id);
-            ids[i] = id;
         }
     }
-    if (!ready) {
-        return false;
+    if (ready) {
+        result = std::move(ids);
     }
-    result = std::move(ids);
-    return true;
+    return ready;
 }
 
 bool TDb::LoadValue(const TDictionaryAddress& address, const ui64 entityId, std::optional<TString>& result) {
-    std::vector<std::optional<TString>> values;
-    if (!LoadValues(address, { entityId }, values)) {
+    YDB_LOG_ENSURE(address.IsValid());
+    YDB_LOG_ENSURE(entityId);
+    NIceDb::TNiceDb db(Database);
+    auto row = db.Table<TEntries>()
+                   .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, entityId)
+                   .Select<TEntries::Data>();
+    if (!row.IsReady()) {
         return false;
     }
-    result = std::move(values.front());
+    if (row.IsValid()) {
+        result = row.GetValue<TEntries::Data>();
+    } else {
+        result.reset();
+    }
     return true;
 }
 
 bool TDb::LoadValues(const TDictionaryAddress& address, const std::vector<ui64>& entityIds, std::vector<std::optional<TString>>& result) {
-    ValidateAddress(address);
-    NIceDb::TNiceDb db(Database);
+    YDB_LOG_ENSURE(address.IsValid());
     std::vector<std::optional<TString>> values(entityIds.size());
     bool ready = true;
     for (size_t i = 0; i < entityIds.size(); ++i) {
-        YDB_LOG_VERIFY(entityIds[i]);
-        auto row = db.Table<TEntries>()
-                       .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, entityIds[i])
-                       .Select<TEntries::Data>();
-        if (!row.IsReady()) {
+        if (!LoadValue(address, entityIds[i], values[i])) {
             ready = false;
-        } else if (row.IsValid()) {
-            values[i] = row.GetValue<TEntries::Data>();
         }
     }
-    if (!ready) {
-        return false;
+    if (ready) {
+        result = std::move(values);
     }
-    result = std::move(values);
-    return true;
+    return ready;
 }
 
-TConclusion<bool> TDb::RegisterValue(const TDictionaryAddress& address, const TString& value, ui64& entityId) {
+TConclusion<bool> TDb::RegisterValue(
+    const TDictionaryAddress& address, const TString& value, const NKikimrConfig::TColumnShardConfig& config, ui64& entityId) {
     std::vector<ui64> ids;
-    auto result = RegisterValues(address, { value }, ids);
+    auto result = RegisterValues(address, { value }, config, ids);
     if (result.IsSuccess() && result.GetResult()) {
         entityId = ids.front();
     }
     return result;
 }
 
-TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const std::vector<TString>& values, std::vector<ui64>& entityIds) {
-    ValidateAddress(address);
-    std::optional<TDictionaryInfo> info;
-    const bool headerReady = LoadDictionary(address, info);
-
-    THashMap<TStringBuf, size_t> valueIndexes;
-    std::vector<TString> uniqueValues;
-    std::vector<size_t> positions;
-    positions.reserve(values.size());
-    for (const auto& value : values) {
-        const auto [it, inserted] = valueIndexes.emplace(TStringBuf(value), uniqueValues.size());
-        if (inserted) {
-            uniqueValues.emplace_back(value);
-        }
-        positions.emplace_back(it->second);
+TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const std::vector<TString>& values,
+    const NKikimrConfig::TColumnShardConfig& config, std::vector<ui64>& entityIds) {
+    if (!address.IsValid()) {
+        return TConclusionStatus::Fail("Invalid global dictionary registration address");
     }
-
-    std::vector<std::optional<ui64>> ids;
-    const bool valuesReady = FindEntityIds(address, uniqueValues, ids);
-    if (!headerReady || !valuesReady) {
+    if (values.empty()) {
+        entityIds.clear();
+        return true;
+    }
+    std::optional<TDictionaryInfo> info;
+    if (!LoadDictionary(address, info)) {
         return false;
     }
-    if (!info) {
-        return TConclusionStatus::Fail("Global dictionary does not exist");
+
+    THashMap<TString, ui64> ids;
+    std::vector<TString> newValues;
+    bool ready = true;
+    for (const auto& value : values) {
+        auto [it, inserted] = ids.emplace(value, 0);
+        if (!inserted) {
+            continue;
+        }
+        std::optional<ui64> id;
+        if (info && !FindEntityId(address, value, id)) {
+            ready = false;
+            continue;
+        }
+        if (id) {
+            if (*id > info->LastEntityId) {
+                return TConclusionStatus::Fail("Global dictionary lookup exceeds its entity allocator");
+            }
+            it->second = *id;
+        } else {
+            newValues.emplace_back(value);
+        }
+    }
+    if (!ready) {
+        return false;
     }
 
-    ui64 lastEntityId = info->LastEntityId;
-    std::vector<size_t> newValues;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (ids[i]) {
-            YDB_LOG_VERIFY(*ids[i] <= info->LastEntityId);
-        } else {
-            if (lastEntityId == std::numeric_limits<ui64>::max()) {
-                return TConclusionStatus::Fail("Global dictionary entity ID space is exhausted");
-            }
-            ids[i] = ++lastEntityId;
-            newValues.emplace_back(i);
+    auto updated = info.value_or(TDictionaryInfo{});
+    for (const auto& value : newValues) {
+        if (const auto status = CheckLimit(address, "entries count", updated.LastEntityId, 1, config.GetGlobalDictionaryMaxEntriesCount());
+            status.IsFail()) {
+            return status;
         }
+        if (const auto status =
+                CheckLimit(address, "value bytes", updated.TotalValueBytes, value.size(), config.GetGlobalDictionaryMaxSizeBytes());
+            status.IsFail()) {
+            return status;
+        }
+        ids.at(value) = ++updated.LastEntityId;
+        updated.TotalValueBytes += value.size();
     }
 
     std::vector<ui64> result;
-    result.reserve(positions.size());
-    for (const auto position : positions) {
-        result.emplace_back(*ids[position]);
+    result.reserve(values.size());
+    for (const auto& value : values) {
+        result.emplace_back(ids.at(value));
     }
-
     NIceDb::TNiceDb db(Database);
-    for (const auto i : newValues) {
+    for (const auto& value : newValues) {
+        const ui64 id = ids.at(value);
         db.Table<TEntries>()
-            .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, *ids[i])
-            .Update(NIceDb::TUpdate<TEntries::Data>(uniqueValues[i]));
+            .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, id)
+            .Update(NIceDb::TUpdate<TEntries::Data>(value));
         db.Table<TLookup>()
-            .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, uniqueValues[i])
-            .Update(NIceDb::TUpdate<TLookup::EntityId>(*ids[i]));
+            .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, value)
+            .Update(NIceDb::TUpdate<TLookup::EntityId>(id));
     }
     if (!newValues.empty()) {
-        db.Table<TEntries>()
-            .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, ui64(0))
-            .Update(NIceDb::TUpdate<TEntries::LastEntityId>(lastEntityId));
+        db.Table<TMetadata>()
+            .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
+            .Update(NIceDb::TUpdate<TMetadata::Metadata>(updated.Metadata), NIceDb::TUpdate<TMetadata::LastEntityId>(updated.LastEntityId),
+                NIceDb::TUpdate<TMetadata::TotalValueBytes>(updated.TotalValueBytes));
     }
     entityIds = std::move(result);
     return true;

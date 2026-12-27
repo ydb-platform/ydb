@@ -242,7 +242,7 @@ std::optional<NSubColumns::NV2::TReadLayout::TResolvedPath> TSubColumnsPartialAr
     });
 }
 
-TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> TSubColumnsPartialArray::ResolveLegacyPath(
+TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> TSubColumnsPartialArray::ResolveV1Path(
     const NSubColumns::TParsedJsonPath& path) const {
     const auto& header = GetHeader();
     return NSubColumns::ResolveBestPath(header.GetColumnStats(), OthersData ? OthersData->GetStats() : header.GetOtherStats(), path);
@@ -256,7 +256,7 @@ bool TSubColumnsPartialArray::NeedFetch(const std::string_view colName) const {
         const auto path = ResolveV2Path(parsed.GetResult());
         return path && (path->Address.IsColumn ? !PartialColumnsData.HasColumn(path->Address.Index) : !OthersData);
     }
-    auto pathResult = ResolveLegacyPath(parsed.GetResult());
+    auto pathResult = ResolveV1Path(parsed.GetResult());
     YDB_LOG_VERIFY_OR_THROW(pathResult.IsSuccess(), { "column", colName }, { "error", pathResult.GetErrorMessage() });
     const auto path = pathResult.DetachResult();
     return path && (path->IsColumn ? !PartialColumnsData.HasColumn(path->Path.ColumnIndex) : !OthersData);

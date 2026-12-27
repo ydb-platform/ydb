@@ -38,6 +38,7 @@ private:
     YDB_ACCESSOR(std::optional<double>, DictionaryUniqueFraction, std::nullopt);
     YDB_ACCESSOR(std::optional<bool>, EnableNativeColumns, std::nullopt);
     YDB_ACCESSOR(std::optional<ui32>, DenseEncodingVersion, std::nullopt);
+    YDB_ACCESSOR(std::optional<ui32>, FormatVersion, std::nullopt);
     YDB_ACCESSOR_DEF(TDataAdapterContainer, DataExtractor);
 
 public:
@@ -90,24 +91,7 @@ public:
         return *this;
     }
 
-    NJson::TJsonValue DebugJson() const {
-        NJson::TJsonValue result = NJson::JSON_MAP;
-        result.InsertValue("sparsed_detector_kff", SparsedDetectorKff);
-        result.InsertValue("columns_limit", ColumnsLimit);
-        result.InsertValue("memory_limit", ChunkMemoryLimit);
-        result.InsertValue("others_allowed_fraction", OthersAllowedFraction);
-        if (DictionaryUniqueFraction) {
-            result.InsertValue("dictionary_unique_fraction", *DictionaryUniqueFraction);
-        }
-        if (EnableNativeColumns) {
-            result.InsertValue("enable_native_columns", *EnableNativeColumns);
-        }
-        if (DenseEncodingVersion) {
-            result.InsertValue("dense_encoding_version", *DenseEncodingVersion);
-        }
-        result.InsertValue("data_extractor", DataExtractor->DebugJson());
-        return result;
-    }
+    NJson::TJsonValue DebugJson() const;
 
     bool IsSparsed(const ui32 /*keyUsageCount*/, const ui32 /*recordsCount*/) const {
         // TODO: Return when sparsed is fixed
@@ -153,47 +137,10 @@ public:
     }
 
     template <class TProto>
-    void SerializeToProtoImpl(TProto& result) const {
-        result.SetSparsedDetectorKff(SparsedDetectorKff);
-        result.SetColumnsLimit(ColumnsLimit);
-        result.SetChunkMemoryLimit(ChunkMemoryLimit);
-        result.SetOthersAllowedFraction(OthersAllowedFraction);
-        // These are set only when non-default, so an unset option (equivalent to its default)
-        // is not persisted and not surfaced back by SHOW CREATE.
-        if (DictionaryUniqueFraction) {
-            result.SetDictionaryUniqueFraction(*DictionaryUniqueFraction);
-        }
-        if (EnableNativeColumns) {
-            result.SetEnableNativeColumns(*EnableNativeColumns);
-        }
-        if (DenseEncodingVersion) {
-            result.SetDenseEncodingVersion(*DenseEncodingVersion);
-        }
-        DataExtractor.SerializeToProto(*result.MutableDataExtractor());
-    }
+    void SerializeToProtoImpl(TProto& result) const;
 
     template <class TProto>
-    bool DeserializeFromProtoImpl(const TProto& proto) {
-        SparsedDetectorKff = proto.GetSparsedDetectorKff();
-        ColumnsLimit = proto.GetColumnsLimit();
-        ChunkMemoryLimit = proto.GetChunkMemoryLimit();
-        OthersAllowedFraction = proto.GetOthersAllowedFraction();
-        if (proto.HasDictionaryUniqueFraction()) {
-            DictionaryUniqueFraction = proto.GetDictionaryUniqueFraction();
-        }
-        if (proto.HasEnableNativeColumns()) {
-            EnableNativeColumns = proto.GetEnableNativeColumns();
-        }
-        if (proto.HasDenseEncodingVersion()) {
-            DenseEncodingVersion = proto.GetDenseEncodingVersion();
-        }
-        if (!proto.HasDataExtractor()) {
-            YDB_LOG_VERIFY_OR_THROW(DataExtractor.Initialize(TJsonScanExtractor::GetClassNameStatic()));
-        } else if (!DataExtractor.DeserializeFromProto(proto.GetDataExtractor())) {
-            return false;
-        }
-        return true;
-    }
+    bool DeserializeFromProtoImpl(const TProto& proto);
 
     double GetDictionaryUniqueFractionResolved() const {
         return DictionaryUniqueFraction.value_or(0);
@@ -211,30 +158,22 @@ public:
         return GetDenseEncodingVersionResolved() <= GetMaxDenseEncodingVersion();
     }
 
+    ui32 GetFormatVersionResolved() const;
+
+    bool IsFormatVersionSupported() const;
+
     TEncodingParams GetEncodingParams() const {
         const ui32 version = GetDenseEncodingVersionResolved();
         return version ? TEncodingParams::FromVersion(version) : TEncodingParams{};
     }
 
-    NKikimrArrowAccessorProto::TConstructor::TSubColumns::TSettings SerializeToProto() const {
-        NKikimrArrowAccessorProto::TConstructor::TSubColumns::TSettings result;
-        SerializeToProtoImpl(result);
-        return result;
-    }
+    NKikimrArrowAccessorProto::TConstructor::TSubColumns::TSettings SerializeToProto() const;
 
-    bool DeserializeFromProto(const NKikimrArrowAccessorProto::TConstructor::TSubColumns::TSettings& proto) {
-        return DeserializeFromProtoImpl(proto);
-    }
+    bool DeserializeFromProto(const NKikimrArrowAccessorProto::TConstructor::TSubColumns::TSettings& proto);
 
-    NKikimrArrowAccessorProto::TRequestedConstructor::TSubColumns::TSettings SerializeToRequestedProto() const {
-        NKikimrArrowAccessorProto::TRequestedConstructor::TSubColumns::TSettings result;
-        SerializeToProtoImpl(result);
-        return result;
-    }
+    NKikimrArrowAccessorProto::TRequestedConstructor::TSubColumns::TSettings SerializeToRequestedProto() const;
 
-    bool DeserializeFromRequestedProto(const NKikimrArrowAccessorProto::TRequestedConstructor::TSubColumns::TSettings& proto) {
-        return DeserializeFromProtoImpl(proto);
-    }
+    bool DeserializeFromRequestedProto(const NKikimrArrowAccessorProto::TRequestedConstructor::TSubColumns::TSettings& proto);
 };
 
 }   // namespace NKikimr::NArrow::NAccessor::NSubColumns

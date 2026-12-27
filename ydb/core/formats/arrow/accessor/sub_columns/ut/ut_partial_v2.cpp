@@ -249,7 +249,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2PartialArray) {
         CheckValues(*sliced, "$.late", { "c" });
     }
 
-    Y_UNIT_TEST(LegacyOthersUseFilteredLocalKeys) {
+    Y_UNIT_TEST(V1OthersUseFilteredLocalKeys) {
         auto others = BuildOthers();
         TSubColumnsHeader header(TDictStats::BuildEmpty(), TDictStats(others.GetStats()), {}, 0);
         auto partial = std::make_shared<TSubColumnsPartialArray>(
@@ -260,7 +260,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2PartialArray) {
         CheckValues(*filtered, "$.z", { "Z1", "Z2" });
     }
 
-    Y_UNIT_TEST(LegacyDroppedOthersPathFetchesUnloadedAncestor) {
+    Y_UNIT_TEST(V1DroppedOthersPathFetchesUnloadedAncestor) {
         const auto source = NTesting::BuildArrayWithStoredPaths({}, R"("a"."b")", R"("discarded")");
         TSubColumnsHeader header(
             NTesting::BuildStats({ { R"("a")", EValueType::BinaryJson } }), TDictStats(source->GetOthersData().GetStats()), {}, 0);
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2PartialArray) {
         UNIT_ASSERT(partial->HasSubColumnData(R"("a"."b")"));
         const auto sliced = AsPartial(partial->ISlice(1, 1));
         UNIT_ASSERT(!sliced->HasSubColumnData(R"("a"."b")"));
-        auto resolved = sliced->ResolveLegacyPath(ParseJsonPath("$.a.b").DetachResult());
+        auto resolved = sliced->ResolveV1Path(ParseJsonPath("$.a.b").DetachResult());
         UNIT_ASSERT(resolved.IsSuccess());
         UNIT_ASSERT(resolved.GetResult() && resolved.GetResult()->IsColumn);
         UNIT_ASSERT_VALUES_EQUAL(resolved.GetResult()->Path.ColumnIndex, 0);

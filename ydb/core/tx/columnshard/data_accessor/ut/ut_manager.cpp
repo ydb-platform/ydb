@@ -348,8 +348,9 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
         const auto invalidDictionary = test.MakeAccessor(10, 3, { test.MakeRecord(3, 0, 0, { 1 }) });
         const auto invalidKey = test.MakeAccessor(10, 4, { test.MakeRecord(3, 0, 7, { 0 }) });
         const auto invalidOther = test.MakeAccessor(10, 5, { test.MakeRecord(3, 0, 7, {}, { 0 }) });
-        const auto legacy = test.MakeAccessor(10, 6, { TColumnRecord::TTestInstanceBuilder::Build(3, 0, 0, 100, 1, 100) });
-        const std::vector originals{ emptyWithoutDictionary, emptyWithDictionary, invalidDictionary, invalidKey, invalidOther, legacy };
+        const auto withoutAdditionalData = test.MakeAccessor(10, 6, { TColumnRecord::TTestInstanceBuilder::Build(3, 0, 0, 100, 1, 100) });
+        const std::vector originals{ emptyWithoutDictionary, emptyWithDictionary, invalidDictionary, invalidKey, invalidOther,
+            withoutAdditionalData };
         const auto fetched = test.Ask(originals);
         test.ReplyPortions(originals);
         test.Wait(fetched);
@@ -358,7 +359,7 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
         UNIT_ASSERT(fetched->GetResult().GetErrorMessage().Contains("Invalid SubColumns V2 dictionary reference"));
         const auto& portions = fetched->GetResult().GetPortions();
         UNIT_ASSERT_VALUES_EQUAL(portions.size(), 3);
-        UNIT_ASSERT(portions.at(6) == legacy);
+        UNIT_ASSERT(portions.at(6) == withoutAdditionalData);
         for (const auto& original : { emptyWithoutDictionary, emptyWithDictionary }) {
             const auto& enriched = portions.at(original->GetPortionInfo().GetPortionId());
             const auto& metadata = test.GetMetadata(*enriched, 0);

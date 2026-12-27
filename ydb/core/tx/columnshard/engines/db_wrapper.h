@@ -1,5 +1,6 @@
 #pragma once
 #include "defs.h"
+#include "global_dictionary.h"
 
 #include "scheme/versions/versioned_index.h"
 
@@ -8,6 +9,10 @@
 #include <ydb/core/tx/columnshard/common/snapshot.h>
 #include <ydb/core/tx/columnshard/engines/protos/essential_stats.pb.h>
 #include <ydb/core/tx/columnshard/engines/protos/portion_info.pb.h>
+
+namespace NKikimrConfig {
+class TColumnShardConfig;
+}
 
 namespace NKikimrTxColumnShard {
 class TIndexPortionMeta;
@@ -28,6 +33,7 @@ class IColumnEngine;
 class TPortionDataAccessor;
 class TPortionInfo;
 class TPortionInfoConstructor;
+class TPortionAccessorConstructor;
 class TPortionAddress;
 
 class IDbWrapper {
@@ -85,6 +91,9 @@ public:
         , DsGroupSelector(dsGroupSelector)
     {
     }
+
+    TConclusion<bool> PrepareAccessorData(const std::vector<TPortionAccessorConstructor*>& portions,
+        const NKikimrConfig::TColumnShardConfig& config, const NGlobalDictionary::TDictionaryIds& dictionaryIds);
 
     void WritePortion(const std::vector<TUnifiedBlobId>& blobIds, const NOlap::TPortionInfo& portion) override;
     void CommitPortion(const NOlap::TPortionInfo& portion, const TSnapshot& commitSnapshot) override;

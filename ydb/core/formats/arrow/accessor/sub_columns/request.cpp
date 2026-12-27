@@ -36,6 +36,12 @@ TConclusionStatus TRequestedConstuctor::DoDeserializeFromRequest(NYql::TFeatures
         }
         Settings.SetDenseEncodingVersion(version);
     }
+    if (auto version = features.Extract<ui32>("FORMAT_VERSION")) {
+        if (*version != 1 && *version != 2) {
+            return TConclusionStatus::Fail("FORMAT_VERSION must be 1 or 2");
+        }
+        Settings.SetFormatVersion(version);
+    }
     THolder<IDataAdapter> extractor;
     if (auto dataExtractorClassName = features.Extract<TString>("DATA_EXTRACTOR_CLASS_NAME")) {
         extractor = IDataAdapter::TFactory::MakeHolder(*dataExtractorClassName);

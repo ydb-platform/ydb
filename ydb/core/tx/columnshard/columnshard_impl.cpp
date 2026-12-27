@@ -70,7 +70,6 @@
 
 #include <map>
 #include <mutex>
-#include <tuple>
 
 #define YDB_LOG_THIS_FILE_COMPONENT TX_COLUMNSHARD
 
@@ -1773,24 +1772,22 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         TValues values;
         TErrors errors;
-        std::map<std::tuple<ui64, ui32, ui64>, std::vector<TAddress>> groups;
+        std::map<NOlap::NGlobalDictionary::TDictionaryAddress, std::vector<TAddress>> groups;
         for (const auto& address : Addresses) {
             if (address.GetTabletActorId() != Self->SelfId()) {
                 errors.emplace(address, "Invalid global dictionary cache address");
                 continue;
             }
             const auto& dictionary = address.GetDictionaryAddress();
-            if (!dictionary.InternalPathId.IsValid() || !dictionary.ColumnId || !dictionary.DictionaryId || !address.GetEntityId()) {
+            if (!dictionary.IsValid() || !address.GetEntityId()) {
                 errors.emplace(address, "Global dictionary address and entity ID must be nonzero");
                 continue;
             }
-            groups[{ dictionary.InternalPathId.GetRawValue(), dictionary.ColumnId, dictionary.DictionaryId }].emplace_back(address);
+            groups[dictionary].emplace_back(address);
         }
         NOlap::NGlobalDictionary::TDb db(txc.DB);
         bool ready = true;
-        for (const auto& [key, addresses] : groups) {
-            Y_UNUSED(key);
-            const auto& dictionary = addresses.front().GetDictionaryAddress();
+        for (const auto& [dictionary, addresses] : groups) {
             std::vector<ui64> ids;
             ids.reserve(addresses.size());
             for (const auto& address : addresses) {

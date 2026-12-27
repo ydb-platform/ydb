@@ -5,12 +5,41 @@
 
 namespace NKikimr::NOlap::NDataSharing {
 
+namespace {
+
+void RestoreDictionaryIds(
+    google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TOlapColumnDescription>& columns, const THashMap<ui32, ui64>* dictionaryIds) {
+    for (auto& column : columns) {
+        const auto& constructor = column.GetDataAccessorConstructor();
+        if (!constructor.HasSubColumns() || !constructor.GetSubColumns().HasSettings()) {
+            continue;
+        }
+        auto* settings = column.MutableDataAccessorConstructor()->MutableSubColumns()->MutableSettings();
+        settings->ClearDictionaryId();
+        if (settings->GetFormatVersion() == 2 && dictionaryIds) {
+            if (const auto* dictionaryId = dictionaryIds->FindPtr(column.GetId())) {
+                settings->SetDictionaryId(*dictionaryId);
+            }
+        }
+    }
+}
+
+}   // namespace
+
 bool TTxDataFromSource::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     using namespace NKikimr::NColumnShard;
 
     NIceDb::TNiceDb db(txc.DB);
-    for (auto info : SchemeHistory) {
-        info.SaveToLocalDb(db);
+    for (const auto& info : SchemeHistory) {
+        auto proto = info.GetProto();
+        const auto* dictionaryIds = Self->TablesManager.GetDictionaryIds().FindPtr(info.GetSchema().GetVersion());
+        if (proto.HasSchema()) {
+            RestoreDictionaryIds(*proto.MutableSchema()->MutableColumns(), dictionaryIds);
+        }
+        if (proto.HasDiff()) {
+            RestoreDictionaryIds(*proto.MutableDiff()->MutableUpsertColumns(), dictionaryIds);
+        }
+        Schema::SaveSchemaPresetVersionInfo(db, proto.GetId(), info.GetSnapshot(), proto);
     }
 
     auto& index = Self->TablesManager.MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();

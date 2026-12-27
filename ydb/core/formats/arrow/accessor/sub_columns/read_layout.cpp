@@ -10,9 +10,13 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
     if (!metadata || !metadata->GetPathNames()) {
         return TConclusionStatus::Fail("SubColumns V2 path names must be loaded before planning reads");
     }
+    const bool pending = metadata->IsDictionaryPending();
     const auto& proto = metadata->GetProto();
     if (proto.GetFormatVersion() != 1) {
         return TConclusionStatus::Fail("Unsupported SubColumns V2 metadata format version");
+    }
+    if (pending && proto.GetDictionaryId()) {
+        return TConclusionStatus::Fail("SubColumns V2 pending metadata already has a dictionary ID");
     }
     if (payloadSize > std::numeric_limits<ui32>::max()) {
         return TConclusionStatus::Fail("SubColumns V2 chunk exceeds maximum blob range size");
@@ -25,7 +29,7 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
     THashSet<ui64> ids;
     ids.reserve(pathsCount);
     auto addPath = [&](const ui64 id, const TString& name) {
-        return proto.GetDictionaryId() && id && ids.emplace(id).second &&
+        return (pending ? !id : proto.GetDictionaryId() && id && ids.emplace(id).second) &&
                result.PathIndexes.emplace(std::string_view(name.data(), name.size()), result.PathIndexes.size()).second;
     };
     ui64 offset = 0;
@@ -45,7 +49,7 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
             return TConclusionStatus::Fail("SubColumns V2 others paths have missing IDs or duplicate entries");
         }
     }
-    if (!paths.OtherPaths.empty()) {
+    if (!paths.OtherPaths.empty() || (!pathsCount && payloadSize)) {
         const ui32 othersSize = payloadSize - offset;
         if (othersSize <= sizeof(ui32)) {
             return TConclusionStatus::Fail("SubColumns V2 others payload is missing or truncated");

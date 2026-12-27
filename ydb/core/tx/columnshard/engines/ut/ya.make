@@ -26,6 +26,7 @@ PEERDIR(
     ydb/core/tx/columnshard/hooks/abstract
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/formats/arrow/accessor/abstract
+    ydb/core/formats/arrow/accessor/sub_columns/ut_common
     ydb/core/formats/arrow/program
     ydb/core/tx/columnshard/engines/storage/indexes/min_max
     ydb/core/tx/columnshard/engines/storage/indexes/bits_storage
@@ -57,6 +58,7 @@ SRCS(
     ut_minmax_index.cpp
     ut_index_absent_column.cpp
     ut_sync_portion_index_reuse.cpp
+    ut_sub_columns_writer.cpp
     ut_portion_blob_validation.cpp
     ut_written_portion.cpp
     ut_index_blob_size_limit.cpp

@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
+    dictionary_address.cpp
     limits.cpp
     reverse_accessor.cpp
     scalars.cpp

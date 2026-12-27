@@ -264,7 +264,7 @@ public:
             const auto& path = resolvedPaths.front();
             return path && path->Address.IsColumn && GetDictionaryPrefixSize(path->Address.Index).has_value();
         }
-        auto pathResult = PartialArray->ResolveLegacyPath(parsedPath);
+        auto pathResult = PartialArray->ResolveV1Path(parsedPath);
         if (pathResult.IsFail()) {
             return false;
         }
@@ -299,7 +299,7 @@ public:
                 if (PartialArray->HasSubColumnData(subColumnName)) {
                     continue;
                 }
-                auto pathResult = PartialArray->ResolveLegacyPath(parsedPaths[i]);
+                auto pathResult = PartialArray->ResolveV1Path(parsedPaths[i]);
                 YDB_LOG_VERIFY(pathResult.IsSuccess(),
                     {"subColumnName", subColumnName},
                     {"error", pathResult.GetErrorMessage()});

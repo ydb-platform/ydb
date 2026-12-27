@@ -233,14 +233,14 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Reader) {
             UNIT_ASSERT(stats.GetAccessorType(0) == TEncoding::SparsedArray);
             UNIT_ASSERT(stats.GetAccessorType(1) == TEncoding::Dictionary);
             UNIT_ASSERT(stats.GetValueType(2) == EValueType::Double);
-            const auto legacy = array->SerializeToString(fixture.Context());
-            auto restored = TConstructor(settings).DeserializeFromString(legacy, fixture.Context());
+            const auto v1 = array->SerializeToString(fixture.Context());
+            auto restored = TConstructor(settings).DeserializeFromString(v1, fixture.Context());
             UNIT_ASSERT_C(restored.IsSuccess(), restored.GetErrorMessage());
             UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(restored.DetachResult()->GetChunkedArray()), PrintBinaryJsons(array->GetChunkedArray()));
         }
     }
 
-    Y_UNIT_TEST(OthersRemapAndReorderForReadSliceFilterAndLegacySerialization) {
+    Y_UNIT_TEST(OthersRemapAndReorderForReadSliceFilterAndV1Serialization) {
         TReaderFixture fixture;
         fixture.AddKey(R"("m")", EValueType::Double, TEncoding::Array, 0, { { 0, "7" }, { 1, "8" }, { 2, "9" } });
         fixture.AddOthers(
@@ -266,8 +266,8 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Reader) {
         filter.Add(false, 1);
         filter.Add(true, 1);
         UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(filter.Apply(array)->GetChunkedArray()), R"([[{"a":2,"m":7,"z":1},{"a":null,"m":9,"z":4}]])");
-        const auto legacy = array->SerializeToString(fixture.Context());
-        auto restored = TConstructor().DeserializeFromString(legacy, fixture.Context());
+        const auto v1 = array->SerializeToString(fixture.Context());
+        auto restored = TConstructor().DeserializeFromString(v1, fixture.Context());
         UNIT_ASSERT_C(restored.IsSuccess(), restored.GetErrorMessage());
         UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(restored.DetachResult()->GetChunkedArray()), expected);
     }

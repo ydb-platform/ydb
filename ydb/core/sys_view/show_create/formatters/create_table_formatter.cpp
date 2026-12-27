@@ -2108,6 +2108,13 @@ void TCreateTableFormatter::FormatAlterColumn(const TString& fullPath, const NKi
                         EscapeValue(settings.GetDenseEncodingVersion(), paramsStr);
                         del = ", ";
                     }
+                    if (settings.HasFormatVersion()) {
+                        paramsStr << del;
+                        EscapeName("FORMAT_VERSION", paramsStr);
+                        paramsStr << "=";
+                        EscapeValue(settings.GetFormatVersion(), paramsStr);
+                        del = ", ";
+                    }
                     if (settings.HasDataExtractor()) {
                         const auto& dataExtractor = settings.GetDataExtractor();
                         if (dataExtractor.HasClassName() && !dataExtractor.GetClassName().empty()) {

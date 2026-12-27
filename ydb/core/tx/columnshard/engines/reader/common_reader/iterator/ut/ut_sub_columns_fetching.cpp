@@ -158,7 +158,7 @@ struct TFixture {
         return TColumnChunkRestoreInfo(FullRange(), Context(metadata), NSubColumns::TSettings());
     }
 
-    TColumnChunkRestoreInfo RestoreLegacy(bool dictionary) {
+    TColumnChunkRestoreInfo RestoreV1(bool dictionary) {
         Blob = TString(137, 'x');
         auto stats = NSubColumns::TDictStats::MakeBuilder();
         stats.Add(TString(R"("x")"), 3, 3,
@@ -475,27 +475,27 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         UNIT_ASSERT_VALUES_EQUAL(repeated->GetExpectedBlobsCount(), 0);
     }
 
-    Y_UNIT_TEST(PlannerUsesOneModeForLegacyAndV2Chunks) {
-        for (const bool legacyDictionary : { true, false }) {
-            TFixture modern(11);
-            TFixture legacy(12);
-            const auto payload = modern.AddKey(R"("x")", 3, true);
-            std::vector<TColumnChunkRestoreInfo> chunks{ modern.Restore(), legacy.RestoreLegacy(legacyDictionary) };
+    Y_UNIT_TEST(PlannerUsesOneModeForV1AndV2Chunks) {
+        for (const bool v1Dictionary : { true, false }) {
+            TFixture v2(11);
+            TFixture v1(12);
+            const auto payload = v2.AddKey(R"("x")", 3, true);
+            std::vector<TColumnChunkRestoreInfo> chunks{ v2.Restore(), v1.RestoreV1(v1Dictionary) };
             UNIT_ASSERT(chunks[0].InitMetadataReader().IsSuccess());
             TSubColumnsReadPlanner planner(true);
             const std::vector<TString> names{ R"("x")" };
             const std::vector paths{ Parse("$.x") };
             auto headers = std::make_shared<TTestReadingAction>();
             planner.InitNextReading(chunks, headers, names, paths);
-            modern.ReadHeader(chunks[0], headers, payload);
+            v2.ReadHeader(chunks[0], headers, payload);
             UNIT_ASSERT(chunks[1].GetChunks().empty());
             auto bodies = std::make_shared<TTestReadingAction>();
             planner.InitNextReading(chunks, bodies, names, paths);
-            UNIT_ASSERT_VALUES_EQUAL(planner.IsDictionaryOnly(), legacyDictionary);
-            const ui32 size = legacyDictionary ? 11 : 37;
-            CheckRanges(bodies, { modern.Range(payload.Offset + 4 + payload.HeaderSize, size), legacy.Range(100, size) });
+            UNIT_ASSERT_VALUES_EQUAL(planner.IsDictionaryOnly(), v1Dictionary);
+            const ui32 size = v1Dictionary ? 11 : 37;
+            CheckRanges(bodies, { v2.Range(payload.Offset + 4 + payload.HeaderSize, size), v1.Range(100, size) });
             for (const auto& chunk : chunks) {
-                UNIT_ASSERT_VALUES_EQUAL(chunk.GetChunks().at(0).GetDictionaryOnly(), legacyDictionary);
+                UNIT_ASSERT_VALUES_EQUAL(chunk.GetChunks().at(0).GetDictionaryOnly(), v1Dictionary);
             }
         }
     }

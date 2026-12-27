@@ -19,6 +19,8 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_fwd.h>
 #include <ydb/library/conclusion/verify/verify.h>
 
+#include <array>
+
 namespace NKikimr::NArrow::NAccessor {
 
 class TSubColumnsArray: public IChunkedArray {
@@ -28,6 +30,11 @@ private:
     NSubColumns::TOthersData OthersData;
     const NSubColumns::TSettings Settings;
     TString SourceDeserializationString;
+
+    TConclusion<std::vector<TBlobWithAdditionalAccessorData>> SerializeKeyBodies(
+        const TChunkConstructionData& externalInfo, const NSubColumns::TSettings& settings) const;
+    TConclusion<std::array<TString, 3>> SerializeOtherBodies(
+        const TChunkConstructionData& externalInfo, const NSubColumns::TSettings& settings) const;
 
 protected:
     virtual NJson::TJsonValue DoDebugJson() const override {
@@ -100,6 +107,8 @@ public:
     }
 
     TString SerializeToString(const TChunkConstructionData& externalInfo) const;
+    TConclusion<TBlobWithAdditionalAccessorData> SerializeToBlobAndMeta(
+        const TChunkConstructionData& externalInfo, const NSubColumns::TSettings& settings) const;
 
     TSubColumnsArray(NSubColumns::TColumnsData&& columns, NSubColumns::TOthersData&& others, const std::shared_ptr<arrow::DataType>& type,
         const ui32 recordsCount, const NSubColumns::TSettings& settings);

@@ -59,7 +59,8 @@ struct Schema: NIceDb::Schema {
         PortionsByLastKeyTableId,
         EssentialStatsTableId,
         DictionaryEntriesTableId,
-        DictionaryLookupTableId
+        DictionaryLookupTableId,
+        DictionaryMetadataTableId
     };
 
     enum class ETierTables: ui32 {
@@ -817,10 +818,8 @@ struct Schema: NIceDb::Schema {
 
         struct Data: Column<5, NScheme::NTypeIds::String> {};
 
-        struct LastEntityId: Column<6, NScheme::NTypeIds::Uint64> {};
-
         using TKey = TableKey<InternalPathId, SSColumnId, DictionaryId, EntityId>;
-        using TColumns = TableColumns<InternalPathId, SSColumnId, DictionaryId, EntityId, Data, LastEntityId>;
+        using TColumns = TableColumns<InternalPathId, SSColumnId, DictionaryId, EntityId, Data>;
     };
 
     struct DictionaryLookup: Table<DictionaryLookupTableId> {
@@ -836,6 +835,23 @@ struct Schema: NIceDb::Schema {
 
         using TKey = TableKey<InternalPathId, SSColumnId, DictionaryId, Value>;
         using TColumns = TableColumns<InternalPathId, SSColumnId, DictionaryId, Value, EntityId>;
+    };
+
+    struct DictionaryMetadata: Table<DictionaryMetadataTableId> {
+        struct InternalPathId: Column<1, NScheme::NTypeIds::Uint64> {};
+
+        struct SSColumnId: Column<2, NScheme::NTypeIds::Uint32> {};
+
+        struct DictionaryId: Column<3, NScheme::NTypeIds::Uint64> {};
+
+        struct Metadata: Column<4, NScheme::NTypeIds::String> {};
+
+        struct LastEntityId: Column<5, NScheme::NTypeIds::Uint64> {};
+
+        struct TotalValueBytes: Column<6, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<InternalPathId, SSColumnId, DictionaryId>;
+        using TColumns = TableColumns<InternalPathId, SSColumnId, DictionaryId, Metadata, LastEntityId, TotalValueBytes>;
     };
 
     struct EssentialStats: Table<EssentialStatsTableId> {
@@ -854,7 +870,7 @@ struct Schema: NIceDb::Schema {
         IndexCounters, SmallBlobs, OneToOneEvictedBlobs, Operations, TierBlobsDraft, TierBlobsToDelete, TierBlobsToDeleteWT, IndexIndexes,
         SharedBlobIds, BorrowedBlobIds, SourceSessions, DestinationSessions, OperationTxIds, IndexPortions, BackgroundSessions, ShardingInfo,
         Normalizers, NormalizerEvents, InFlightSnapshots, TxDependencies, TxStates, TxEvents, IndexColumnsV1, IndexColumnsV2, TableInfoV1,
-        CutHistoryRequests, EssentialStats, TableTruncateMarkers, DictionaryEntries, DictionaryLookup>;
+        CutHistoryRequests, EssentialStats, TableTruncateMarkers, DictionaryEntries, DictionaryLookup, DictionaryMetadata>;
 
     //
 

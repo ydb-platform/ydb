@@ -468,6 +468,18 @@ TVector<TString> GetReadStageOperators(const NJson::TJsonValue& node, const TStr
     return {};
 }
 
+TKikimrSettings MakeSysViewSettings() {
+    TKikimrSettings settings;
+    settings.SetWithSampleTables(false);
+    auto& config = *settings.AppConfig.MutableTableServiceConfig();
+    config.SetEnableNewRBO(true);
+    config.SetEnableFallbackOnRowTables(false);
+    config.SetEnableFallbackOnDML(false);
+    config.SetEnableFallbackOnMultipleStatements(false);
+    config.SetEnableFallbackToYqlOptimizer(false);
+    return settings;
+}
+
 TKikimrSettings MakeSharedReadSettings(bool channelSpilling) {
     TKikimrSettings settings;
     auto& config = *settings.AppConfig.MutableTableServiceConfig();
@@ -2102,6 +2114,87 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         const auto after = GetNewRBOCompileCounters(kikimr);
         UNIT_ASSERT(after.first >= before.first + queries);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST(SysViewKeyRanges) {
+        TKikimrRunner kikimr(MakeSysViewSettings().SetNodeCount(2));
+        auto db = kikimr.GetTableClient();
+        const auto first = kikimr.GetTestServer().GetRuntime()->GetNodeId(0);
+        const auto params = TParamsBuilder().AddParam("$node").Uint32(first).Build().Build();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        const auto check = [&](const TString& predicate, const TString& expected, const TString& range) {
+            const TString query = TStringBuilder() << "DECLARE $node AS Uint32; SELECT NodeId FROM `/Root/.sys/nodes` WHERE " << predicate;
+            auto stream = db.StreamExecuteScanQuery(query, params,
+                TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), query << ": " << stream.GetIssues().ToString());
+            const auto result = CollectStreamResult(stream);
+            CompareYsonUnordered(expected, result.ResultSetYson, query);
+            UNIT_ASSERT_C(result.Ast, query);
+            UNIT_ASSERT_C(result.Ast->Contains("KqpSysViewSourceSettings"), *result.Ast);
+            UNIT_ASSERT_C(result.Ast->Contains(range), *result.Ast);
+            UNIT_ASSERT_C(!result.Ast->Contains("KqpCnStreamLookup"), *result.Ast);
+        };
+
+        check("NodeId = $node", Sprintf("[[[%du]]]", first), "KqlKeyInc");
+        check("NodeId = $node AND Host = 'missing'u", "[]", "KqlKeyInc");
+        check("NodeId = $node + 1u", Sprintf("[[[%du]]]", first + 1), "RangeFinalize");
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 3);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST(SysViewCompositeKeyRanges) {
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnableCompileCacheView(true);
+        TKikimrRunner kikimr(MakeSysViewSettings().SetNodeCount(3).SetUseRealThreads(false).SetFeatureFlags(flags));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto lo = runtime.GetNodeId(0);
+        const auto mid = runtime.GetNodeId(1);
+        const auto hi = runtime.GetNodeId(2);
+        const auto nodesObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
+            [&](TEvKqp::TEvListProxyNodesResponse::TPtr& ev) {
+                ev->Get()->ProxyNodes = {lo, mid, hi};
+            });
+
+        // A post-scan filter returns the same rows. Check which peers actually read their caches.
+        THashSet<ui32> requested;
+        const auto requestObserver = runtime.AddObserver<IEventHandle>([&](IEventHandle::TPtr& ev) {
+            if (ev->Type == TEvKqp::TEvListQueryCacheQueriesRequest::EventType && ev->HasEvent()) {
+                const auto& request = ev->Get<TEvKqp::TEvListQueryCacheQueriesRequest>()->Record;
+                // A zero limit only checks access on the local node.
+                if (!request.HasLimit() || request.GetLimit() != 0) {
+                    requested.insert(ev->Cookie);
+                }
+            }
+        });
+
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync(); });
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        const auto bounded = kikimr.RunCall([&] {
+            return session.GetSession().ExecuteDataQuery(
+                TStringBuilder() << "SELECT QueryId FROM `/Root/.sys/compile_cache_queries` WHERE NodeId > " << lo << " AND NodeId < " << hi,
+                TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
+        UNIT_ASSERT_C(bounded.IsSuccess(), bounded.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(requested.size(), 1u);
+        UNIT_ASSERT(requested.contains(mid));
+
+        requested.clear();
+        auto params = TParamsBuilder().AddParam("$nodes")
+            .EmptyList(TTypeBuilder().Primitive(EPrimitiveType::Uint32).Build()).Build().Build();
+        const auto empty = kikimr.RunCall([&] {
+            return session.GetSession().ExecuteDataQuery(
+                "DECLARE $nodes AS List<Uint32>; SELECT QueryId FROM `/Root/.sys/compile_cache_queries` WHERE NodeId IN $nodes",
+                TTxControl::BeginTx().CommitTx(), params).GetValueSync();
+        });
+        UNIT_ASSERT_C(empty.IsSuccess(), empty.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(empty.GetResultSet(0).RowsCount(), 0u);
+        UNIT_ASSERT(requested.empty());
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 2);
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
     }
 

@@ -610,7 +610,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         TIntrusivePtr<IOperator> input = MakeIntrusive<TOpAggregate>(f.Read({f.Inner, value}), std::move(functions), std::move(groupKeys),
             EOpPhase::Undefined, false, f.Pos);
         // Nothing below the correlation is copied, so this input is not a barrier.
-        UNIT_ASSERT(!CanDuplicateOperator(*input));
+        UNIT_ASSERT(!CanDuplicateOperator(*input, f.RboCtx.UdfDeterminism));
         f.AddExists(f.Correlated(f.Compare("=="), input));
 
         auto result = f.PullUp(f.Column(f.Call));

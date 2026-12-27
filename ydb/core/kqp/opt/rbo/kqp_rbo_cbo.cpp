@@ -1,50 +1,12 @@
 #include "kqp_rbo_cbo.h"
 #include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_utils.h"
-#include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 
 namespace {
 
 using namespace NYql;
 using namespace NYql::NNodes;
 using namespace NKikimr::NKqp;
-
-std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, bool& supported) {
-    TVector<TExpression> conjuncts;
-    // Ranges absorb conjuncts of the read predicate, so the fetched rows need the original one. A read with only
-    // point prefixes may carry it too (a lookup source read holds its whole predicate there).
-    if (read.OriginalPredicate.has_value()) {
-        const auto original = read.OriginalPredicate->SplitConjunct();
-        conjuncts.insert(conjuncts.end(), original.begin(), original.end());
-    } else if (read.HasRanges()) {
-        supported = false;
-        return std::nullopt;
-    }
-    if (filter) {
-        const auto filters = filter->GetFilterExpression().SplitConjunct();
-        conjuncts.insert(conjuncts.end(), filters.begin(), filters.end());
-    }
-
-    if (conjuncts.empty()) {
-        return std::nullopt;
-    }
-
-    // The filter is evaluated on a fetched row, so it can only refer to the fetched columns.
-    for (const auto& conjunct : conjuncts) {
-        if (!conjunct.GetInputIUs(/*includeSubplanVars=*/true, /*includeCorrelatedDeps=*/true).IsSubsetOf(read.GetColumns())) {
-            supported = false;
-            return std::nullopt;
-        }
-        // The filter runs once per fetched row of every probe, so a row matched by several left rows is filtered
-        // several times. A volatile filter has to stay on the scan, which filters each row once.
-        if (!IsRepeatable(conjunct.Node)) {
-            supported = false;
-            return std::nullopt;
-        }
-    }
-
-    return MakeConjunction(conjuncts);
-}
 
 struct TLookupKey {
     TInfoUnit LeftIU;
@@ -160,7 +122,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
     // The rewrite rule gives up on a right side filter it can not apply to the fetched rows before it chooses a target.
     if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
         bool filterSupported = true;
-        BuildFetchedRowFilter(*read, rightFilter, filterSupported);
+        BuildFetchedRowFilter(*read, rightFilter, ctx.UdfDeterminism, filterSupported);
         if (!filterSupported) {
             return false;
         }
@@ -193,7 +155,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
     }
 
     bool filterSupported = true;
-    const auto fetchedRowFilter = BuildFetchedRowFilter(*read, rightFilter, filterSupported);
+    const auto fetchedRowFilter = BuildFetchedRowFilter(*read, rightFilter, ctx.UdfDeterminism, filterSupported);
     if (!filterSupported) {
         return false;
     }

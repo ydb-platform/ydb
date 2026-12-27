@@ -204,13 +204,13 @@ TEST_F(TYPathTokenizerTest, InvalidEscapeSequences)
     for (const auto& input : inputs) {
         SCOPED_TRACE(input);
         EXPECT_THROW(TTokenizer(input).Advance(), std::exception);
-        EXPECT_THROW(TTokenizerWithoutLiteralValues(input).Advance(), std::exception);
+        EXPECT_THROW(TTokenizerWithoutDecoding(input).Advance(), std::exception);
     }
 }
 
-TEST_F(TYPathTokenizerTest, EscapedDelimitersWithoutLiteralValues)
+TEST_F(TYPathTokenizerTest, EscapedDelimitersWithoutDecoding)
 {
-    TTokenizerWithoutLiteralValues tokenizer(R"(a\{b\\{c})");
+    TTokenizerWithoutDecoding tokenizer(R"(a\{b\\{c})");
     EXPECT_EQ(ETokenType::Literal, tokenizer.Advance());
     EXPECT_EQ(R"(a\{b\\)", tokenizer.GetToken());
     EXPECT_EQ(ETokenType::Range, tokenizer.Advance());

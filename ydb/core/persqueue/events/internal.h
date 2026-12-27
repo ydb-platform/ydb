@@ -256,6 +256,8 @@ struct TEvPQ {
         EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvYmqQuotaRequest,
+        EvYmqQuotaResponse,
         EvEnd,
     };
 
@@ -1505,12 +1507,13 @@ struct TEvPQ {
     struct TEvMLPGetPartitionRequest : TEventPB<TEvMLPGetPartitionRequest, NKikimrPQ::TEvMLPGetPartitionRequest, EvMLPGetPartitionRequest> {
         TEvMLPGetPartitionRequest() = default;
 
-        TEvMLPGetPartitionRequest(const TString& topic, const TString& consumer, const TString& receiveAttemptId = {}) {
+        TEvMLPGetPartitionRequest(const TString& topic, const TString& consumer, const TString& receiveAttemptId = {}, ui32 maxNumberOfMessages = 1) {
             Record.SetTopic(topic);
             Record.SetConsumer(consumer);
             if (!receiveAttemptId.empty()) {
                 Record.SetReceiveAttemptId(receiveAttemptId);
             }
+            Record.SetMaxNumberOfMessages(maxNumberOfMessages);
         }
 
         const TString& GetTopic() const {
@@ -1523,6 +1526,10 @@ struct TEvPQ {
 
         const TString& GetReceiveAttemptId() const {
             return Record.GetReceiveAttemptId();
+        }
+
+        ui32 GetMaxNumberOfMessages() const {
+            return Record.GetMaxNumberOfMessages();
         }
     };
 
@@ -2042,6 +2049,25 @@ struct TEvPQ {
 
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
+    };
+
+    struct TEvYmqQuotaRequest : TEventPB<TEvYmqQuotaRequest, NKikimrPQ::TEvYmqQuotaRequest, EvYmqQuotaRequest> {
+        TEvYmqQuotaRequest() = default;
+
+        TEvYmqQuotaRequest(NKikimrPQ::EYmqQuotaResource resource, ui64 rate, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetRate(rate);
+            Record.SetAmount(amount);
+        }
+    };
+
+    struct TEvYmqQuotaResponse : TEventPB<TEvYmqQuotaResponse, NKikimrPQ::TEvYmqQuotaResponse, EvYmqQuotaResponse> {
+        TEvYmqQuotaResponse() = default;
+
+        TEvYmqQuotaResponse(NKikimrPQ::EYmqQuotaResource resource, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetAmount(amount);
+        }
     };
 };
 

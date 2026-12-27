@@ -98,6 +98,21 @@ class FreePortsTest(unittest.TestCase):
 
 
 class ValidationTest(unittest.TestCase):
+    def test_duplicate_node_labels_across_piles(self):
+        with self.assertRaisesRegex(TopologyError, "duplicate node label 'node-1'"):
+            Topology(pile_names=["a", "b"], nodes_per_pile=1, label_format="node-{n}")
+
+    def test_duplicate_node_labels_within_pile(self):
+        with self.assertRaisesRegex(TopologyError, "duplicate node label 'a'"):
+            Topology(pile_names=["a"], nodes_per_pile=2, label_format="{pile}")
+
+    def test_unique_node_labels_without_pile_name(self):
+        t = Topology(pile_names=["a"], nodes_per_pile=2, label_format="node-{n}")
+        self.assertEqual(set(t.endpoint_map()), {"node-1", "node-2"})
+        for node in t.all_nodes():
+            self.assertEqual(t.node_by_label(node.label), node)
+            self.assertEqual(t.endpoint_map()[node.label], node.endpoint)
+
     def test_rejects_bad_input(self):
         bad = [
             dict(pile_names=[]),

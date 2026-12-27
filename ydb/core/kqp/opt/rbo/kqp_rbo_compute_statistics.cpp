@@ -306,7 +306,8 @@ TOptimizerStatistics BuildLookupTableStatistics(const TOpTableLookup& lookup, co
                                MakeIntrusive<TOptimizerStatistics::TKeyColumns>(keyColumns), columnStats, EStorageType::RowStorage);
     if (lookup.FetchedRowFilter) {
         auto filterStats = std::make_shared<TOptimizerStatistics>(stats);
-        const double selectivity = TPredicateSelectivityComputer(filterStats).Compute(TCoLambda(lookup.FetchedRowFilter->GetLambda()).Body());
+        TPredicateSelectivityComputer computer(MakeRboUdfFoldingCheck(ctx.UdfDeterminism), filterStats);
+        const double selectivity = computer.Compute(TCoLambda(lookup.FetchedRowFilter->GetLambda()).Body());
         stats.Nrows *= selectivity;
         stats.ByteSize *= selectivity;
         stats.Selectivity = selectivity;
@@ -679,7 +680,8 @@ void TOpRead::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     if (OriginalPredicate.has_value()) {
         auto inputStats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics(*this, planProps.ColumnLineage, true, ctx.TypeCtx));
         auto lambda = TCoLambda(OriginalPredicate->Node);
-        double selectivity = TPredicateSelectivityComputer(inputStats).Compute(lambda.Body());
+        TPredicateSelectivityComputer computer(MakeRboUdfFoldingCheck(ctx.UdfDeterminism), inputStats);
+        const double selectivity = computer.Compute(lambda.Body());
 
         Props.Statistics->EBytes *= selectivity;
         Props.Statistics->ERows *= selectivity;
@@ -728,7 +730,8 @@ void TOpFilter::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
 
     auto inputStats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics((*GetInput()), planProps.ColumnLineage, true, ctx.TypeCtx));
     auto lambda = TCoLambda(FilterExpr.Node);
-    double selectivity = TPredicateSelectivityComputer(inputStats).Compute(lambda.Body());
+    TPredicateSelectivityComputer computer(MakeRboUdfFoldingCheck(ctx.UdfDeterminism), inputStats);
+    const double selectivity = computer.Compute(lambda.Body());
 
     // Cost is not changed in the case of separate Filter over Join
     Props.Statistics->EBytes *= selectivity;

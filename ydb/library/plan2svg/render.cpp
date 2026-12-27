@@ -798,8 +798,6 @@ void TPlan::PrintMemoryStrip(const std::shared_ptr<TStage>& s, ui32& y0, ui64 px
 
     if (s->MemoryUsage && !s->MemoryUsage->History.Values.empty()) {
         PrintValues(s->Svg, s->MemoryUsage->History, px, y0, pw, INTERNAL_HEIGHT, "Max MEM " + FormatBytes(s->MemoryUsage->History.MaxValue * 1_MB), Config.Palette.Mem.Medium, Config.Palette.Mem.Medium);
-    } else if (s->MaxMemoryUsage && !s->MaxMemoryUsage->History.Values.empty()) {
-        PrintValues(s->Svg, s->MaxMemoryUsage->History, px, y0, pw, INTERNAL_HEIGHT, "Max MEM " + FormatBytes(s->MaxMemoryUsage->History.MaxValue), Config.Palette.Mem.Medium, Config.Palette.Mem.Medium);
     }
 
     if (s->SpillingComputeBytes && !s->SpillingComputeBytes->History.Deriv.empty()) {

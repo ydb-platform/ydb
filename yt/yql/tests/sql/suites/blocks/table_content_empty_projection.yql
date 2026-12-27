@@ -1,0 +1,23 @@
+USE plato;
+
+PRAGMA yt.JobBlockTableContent;
+
+$rows = (
+    SELECT
+        key,
+        'x' AS value
+    FROM
+        Input WITH INLINE
+);
+
+DISCARD SELECT
+    *
+FROM
+    $rows
+LIMIT 1;
+
+SELECT
+    COUNT(*) AS n
+FROM
+    $rows
+;

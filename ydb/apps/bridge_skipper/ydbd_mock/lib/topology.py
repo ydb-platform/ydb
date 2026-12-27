@@ -290,6 +290,15 @@ class Topology:
         with open(path) as f:
             return Topology.from_yaml(f.read())
 
+    @staticmethod
+    def load_for_cleanup(path: str) -> "Topology":
+        # Old run directories may have duplicate node labels. PID paths depend only on pile names.
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+        if isinstance(data, dict):
+            data.pop("label_format", None)
+        return Topology.from_dict(data)
+
     def to_dict(self) -> dict:
         out = {
             "cluster_name": self.cluster_name,
@@ -383,6 +392,7 @@ class Topology:
 
     def _build(self) -> typing.List[PileInfo]:
         piles = []
+        labels = set()
         node_id = 0
         for p, name in enumerate(self.pile_names):
             control_port = self.control_ports[p] if self.control_ports else self.control_base_port + p
@@ -393,12 +403,16 @@ class Topology:
                     port = self.grpc_ports[p][n]
                 else:
                     port = self.grpc_base_port + self.port_stride * p + n
+                label = self.label_format.format(pile=name, n=n + 1)
+                if label in labels:
+                    raise TopologyError("duplicate node label %r" % label)
+                labels.add(label)
                 nodes.append(Node(
                     node_id=node_id,
                     index_in_pile=n,
                     pile_index=p,
                     pile_name=name,
-                    label=self.label_format.format(pile=name, n=n + 1),
+                    label=label,
                     host=self.host,
                     grpc_port=port,
                     data_center=self.data_centers.get(name, name),

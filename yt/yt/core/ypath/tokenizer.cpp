@@ -323,8 +323,8 @@ template class TBasicTokenizer<false>;
 
 bool HasPrefix(TYPathBuf fullPath, TYPathBuf prefixPath)
 {
-    TTokenizerWithoutLiteralValues fullTokenizer(fullPath);
-    TTokenizerWithoutLiteralValues prefixTokenizer(prefixPath);
+    TTokenizerWithoutDecoding fullTokenizer(fullPath);
+    TTokenizerWithoutDecoding prefixTokenizer(prefixPath);
 
     while (true) {
         if (prefixTokenizer.Advance() == ETokenType::EndOfStream) {

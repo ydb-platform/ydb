@@ -1828,11 +1828,15 @@ TFuture<IGraphTransformer::TStatus> TProgram::AsyncTransformWithFallback(bool ap
             YQL_LOG(INFO) << "Fallback skipped due to per query policy";
         }
         if (status == IGraphTransformer::TStatus::Ok && TypeCtx_->HasLineageReplayMismatch) {
-            if (!TypeCtx_->IsDqFallback) {
+            if (TypeCtx_->IsDqFallback) {
+                YQL_LOG(INFO) << "Skip deferred lineage replay mismatch after DQ fallback";
+            } else if (TypeCtx_->MayChangeLineage) {
+                ++TypeCtx_->LineageStats.ReplaySkipped;
+                YQL_LOG(INFO) << "Skip deferred lineage replay mismatch: optimizer may have changed lineage";
+            } else {
                 ExprCtx_->IssueManager.RaiseIssue(TIssue("Lineage in replay is different"));
                 return NThreading::MakeFuture<IGraphTransformer::TStatus>(IGraphTransformer::TStatus::Error);
             }
-            YQL_LOG(INFO) << "Skip deferred lineage replay mismatch after DQ fallback";
         }
         return res;
     });
@@ -2080,6 +2084,11 @@ TMaybe<TString> TProgram::GetStatistics(bool totalOnly, THashMap<TString, TStrin
                 writer.OnInt64Scalar(*TypeCtx_->LineageStats.CorrectStandalone);
                 writer.OnEndMap();
             }
+            writer.OnKeyedItem("ReplaySkipped");
+            writer.OnBeginMap();
+            writer.OnKeyedItem("count");
+            writer.OnInt64Scalar(TypeCtx_->LineageStats.ReplaySkipped);
+            writer.OnEndMap();
             if (TypeCtx_->LineageStats.Size > 0) {
                 writer.OnKeyedItem("Size");
                 writer.OnBeginMap();

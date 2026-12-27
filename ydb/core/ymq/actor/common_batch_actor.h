@@ -3,7 +3,6 @@
 #include "action.h"
 #include "actor.h"
 #include "error.h"
-#include "proxy_actor.h"
 
 namespace NKikimr::NSQS {
 
@@ -58,10 +57,10 @@ private:
         for (ui64 i = 0; i < requests.size(); ++i) {
             TStringBuilder reqId;
             reqId << RequestId_ << "-" << i;
-            RLOG_SQS_DEBUG("Create proxy subactor[" << i << "]. Req id: " << reqId);
+            RLOG_SQS_DEBUG("Create subactor[" << i << "]. Req id: " << reqId);
             requests[i].SetRequestId(reqId);
             requests[i].SetRequestRateLimit(false); // already requested
-            this->Register(new TProxyActor(requests[i], MakeHolder<TBatchRequestReplyCallback>(this->SelfId(), i)));
+            this->Register(CreateActionActor(requests[i], MakeHolder<TBatchRequestReplyCallback>(this->SelfId(), i)));
         }
     }
 
@@ -74,7 +73,7 @@ private:
     void HandleResponse(TSqsEvents::TEvSqsResponse::TPtr& ev) {
         const ui64 cookie = ev->Cookie;
         Y_ABORT_UNLESS(cookie < Responses.size());
-        RLOG_SQS_TRACE("Batch actor got reply from proxy actor[" << cookie << "]: " << ev->Get()->Record);
+        RLOG_SQS_TRACE("Batch actor got reply from subactor[" << cookie << "]: " << ev->Get()->Record);
         Responses[cookie] = std::move(ev->Get()->Record);
         if (++ResponsesReceived == Responses.size()) {
             OnResponses(std::move(Responses));

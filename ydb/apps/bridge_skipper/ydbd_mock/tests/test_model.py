@@ -109,6 +109,21 @@ class JsonTest(unittest.TestCase):
         back = ClusterState.from_json({"per_pile": [3, 3], "primary": 0, "promoted": 0, "generation": 1})
         self.assertEqual(back.sync, {})
         self.assertEqual(back.quorum_piles_last, [])
+        self.assertIs(back.bridged, True)
+        self.assertIs(back.self_management, True)
+        self.assertIs(back.conversion_in_progress, False)
+
+    def test_explicit_flags(self):
+        state = st([S, S], bridged=False, self_management=False, conversion_in_progress=True)
+        self.assertEqual(ClusterState.from_json(state.to_json()), state)
+
+    def test_reject_non_boolean_flags(self):
+        data = st([S, S]).to_json()
+        for field in ("bridged", "self_management", "conversion_in_progress"):
+            for value in ("false", 0, 1, None, [], {}):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, field):
+                        ClusterState.from_json({**data, field: value})
 
     def test_copy_is_deep(self):
         s = st([S, S], sync={1: 2}, quorum_piles_last=["x"])

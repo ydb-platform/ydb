@@ -110,6 +110,7 @@ class ControlOpsTest(ApiCase):
     async def test_targets_by_node_id_label_and_all(self):
         state = await self.post("pile1", "/control", {"node": 3, "op": "unavailable"})
         self.assertEqual(self.node_faults(state, "mock-pile1-3"), {"unavailable": True})
+        self.assertEqual({n["id"]: n["faults"] for n in state["nodes"]}, {1: {}, 2: {}, 3: {"unavailable": True}})
         state = await self.post("pile1", "/control", {"all": True, "op": "unavailable", "on": True})
         self.assertTrue(all(n["faults"] == {"unavailable": True} for n in state["nodes"]))
         state = await self.post("pile1", "/control", {"all": True, "op": "clear"})

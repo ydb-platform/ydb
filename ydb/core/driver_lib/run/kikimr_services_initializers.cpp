@@ -186,8 +186,6 @@
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/tx/tx_allocator/txallocator.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/tx/long_tx_service/public/events.h>
-#include <ydb/core/tx/long_tx_service/long_tx_service.h>
 
 #include <ydb/core/util/failure_injection.h>
 #include <ydb/core/util/memory_tracker.h>
@@ -3034,29 +3032,6 @@ void TTxProxyInitializer::InitializeServices(TActorSystemSetup *setup,
     setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
             MakeTxProxyID(),
             TActorSetupCmd(CreateTxProxy(CollectAllAllocatorsFromAllDomains(appData)), TMailboxType::ReadAsFilled, appData->UserPoolId)));
-}
-
-TLongTxServiceInitializer::TLongTxServiceInitializer(const TKikimrRunConfig &runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{
-}
-
-void TLongTxServiceInitializer::InitializeServices(TActorSystemSetup *setup,
-                                                   const TAppData *appData)
-{
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> longTxGroup = tabletGroup->GetSubgroup("type", "LONG_TX");
-
-    auto counters = MakeIntrusive<NLongTxService::TLongTxServiceCounters>(longTxGroup);
-
-    NLongTxService::TLongTxServiceSettings settings{
-        .Counters = counters,
-    };
-
-    auto* actor = NLongTxService::CreateLongTxService(settings);
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
-            NLongTxService::MakeLongTxServiceID(NodeId),
-            TActorSetupCmd(actor, TMailboxType::ReadAsFilled, appData->UserPoolId)));
 }
 
 TSequenceProxyServiceInitializer::TSequenceProxyServiceInitializer(const TKikimrRunConfig &runConfig)

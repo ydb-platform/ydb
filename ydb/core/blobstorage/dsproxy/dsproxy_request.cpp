@@ -1291,15 +1291,16 @@ namespace NKikimr {
         }
     }
 
-    // Counts the successful replies that can't be relied on together with the others: the VDisk could have supplied a baseline
-    // to a peer recovering lost data before applying the request. This doesn't affect the outcome of the request.
+    // Finds the successful replies that can't be relied on together with the others: the VDisk could have supplied a baseline
+    // to a peer recovering lost data before applying the request, and this peer could have replied before losing the data. As
+    // the request is applied by now, it is enough to make sure that the other VDisks still have their data after this moment.
     void TBlobStorageGroupRequestActor::CompareRecoveryEpoch(const IEventBase& ev) {
         auto compare = [&](const auto& record) {
             if (record.GetStatus() != NKikimrProto::OK && record.GetStatus() != NKikimrProto::ALREADY) {
                 return;
             }
             const TVDiskIdShort vdiskId(VDiskIDFromVDiskID(record.GetVDiskID()));
-            const ui64 sampled = RecoveryEpochs[Info->GetOrderNumber(vdiskId)];
+            ui64& sampled = RecoveryEpochs[Info->GetOrderNumber(vdiskId)];
             const ui64 received = record.GetRecoveryEpoch();
             if (!sampled || !received) {
                 ++*Mon->NodeMon->RecoveryEpochUnknown;
@@ -1307,6 +1308,8 @@ namespace NKikimr {
                 ++*Mon->NodeMon->RecoveryEpochMismatches;
                 DSP_LOG_INFO_S("DSR20", "RecoveryEpoch mismatch VDiskId# " << vdiskId << " sampled# " << sampled
                     << " received# " << received);
+                ++NumRecoveryEpochMismatches;
+                sampled = received; // a peer that loses its data later makes the VDisk change this epoch too
             }
         };
 

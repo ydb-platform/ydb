@@ -15,6 +15,7 @@ SRCS(
     yql_yt_hybrid_execution_ut.cpp
     yql_yt_epoch_ut.cpp
     yql_yt_cbo_ut.cpp
+    yql_yt_optimize_ut.cpp
     yql_lineage_ut.cpp
     yql_nile_cluster_validation_ut.cpp
 )

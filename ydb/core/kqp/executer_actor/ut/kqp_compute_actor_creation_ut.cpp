@@ -19,6 +19,8 @@ struct TCreationState {
     ui32 Aborted = 0;
     TVector<TActorId> StartedActors;
     std::weak_ptr<IQueryQuotaManager> QueryQuota;
+    NYql::NDq::IMemoryQuotaManager::TWeakPtr ArrowQuota;
+    bool SharedArrowQuota = true;
     TIntrusivePtr<NRm::TTxState> Tx;
 };
 
@@ -71,6 +73,12 @@ public:
 
     TActorId CreateKqpComputeActor(TCreateArgs&& args) override {
         CreationState->QueryQuota = args.QueryQuotaManager;
+        if (!CreationState->Attempts) {
+            CreationState->ArrowQuota = args.ArrowQuotaManager;
+        }
+        if (!args.ArrowQuotaManager || args.ArrowQuotaManager != CreationState->ArrowQuota.lock()) {
+            CreationState->SharedArrowQuota = false;
+        }
         CreationState->Tx = args.TxInfo;
         if (++CreationState->Attempts == FailOnAttempt) {
             if (UnknownException) {
@@ -98,6 +106,8 @@ void CheckResourcesReleased(TTestActorRuntime& runtime, const TCreationState& st
     runtime.WaitFor("compute actor creation cleanup", [&] {
         return state.Aborted == startedTasks && state.QueryQuota.expired();
     });
+    UNIT_ASSERT(state.SharedArrowQuota);
+    UNIT_ASSERT(state.ArrowQuota.expired());
     UNIT_ASSERT(state.Tx);
     UNIT_ASSERT_VALUES_EQUAL(state.Tx->TxExecutionUnits.load(), 0);
     UNIT_ASSERT_VALUES_EQUAL(state.Tx->TxScanQueryMemory.load(), 0);

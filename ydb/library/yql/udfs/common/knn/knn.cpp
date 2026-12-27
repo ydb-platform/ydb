@@ -12,7 +12,11 @@
 #include <util/generic/queue.h>
 #include <util/stream/format.h>
 
+#include <algorithm>
+#include <cmath>
 #include <format>
+#include <limits>
+#include <vector>
 
 using namespace NYql;
 using namespace NYql::NUdf;
@@ -137,6 +141,39 @@ protected:
 
     static bool ValidTag(const TStringRef& tag, std::initializer_list<TStringRef>&& allowedTags) {
         return std::count(allowedTags.begin(), allowedTags.end(), tag) != 0;
+    }
+
+    static bool IsVectorTag(const TStringRef& tag) {
+        return ValidTag(tag, {
+            TagStoredVector, TagFloatVector, TagFloat16Vector, TagBFloat16Vector,
+            TagFloat8E4M3Vector, TagFloat8E5M2Vector, TagUint4Vector, TagInt4Vector,
+            TagInt8Vector, TagUint8Vector, TagBitVector
+        });
+    }
+
+    static bool CheckVectorTypes(ITypeInfoHelper& types, const TType*& left, const TType*& right, IFunctionTypeInfoBuilder& builder) {
+        const auto* originalLeft = left;
+        const auto* originalRight = right;
+        const auto leftTag = GetArg(types, left, builder);
+        const auto rightTag = GetArg(types, right, builder);
+
+        if (!IsVectorTag(leftTag) || !IsVectorTag(rightTag)) {
+            TStringBuilder sb;
+            sb << "Both arguments are expected to be results from 'ToBinaryString[Float|Float16|BFloat16|Float8E4M3|Float8E5M2|Uint4|Int4|Int8|Uint8|Bit]' but got '";
+            TTypePrinter(types, originalLeft).Out(sb.Out);
+            sb << "' and '";
+            TTypePrinter(types, originalRight).Out(sb.Out);
+            sb << "'";
+            builder.SetError(std::move(sb));
+            return false;
+        }
+
+        if (leftTag != rightTag && leftTag != TagStoredVector && rightTag != TagStoredVector) {
+            builder.SetError(std::format("Arguments should have same tags, but '{}' is not equal to '{}'", leftTag, rightTag));
+            return false;
+        }
+
+        return true;
     }
 
 private:
@@ -282,7 +319,7 @@ public:
 
         auto argType = argsTuple.GetElementType(0);
         auto argTag = GetArg(*typeInfoHelper, argType, builder);
-        if (!ValidTag(argTag, {TagStoredVector, TagFloatVector, TagFloat16Vector, TagBFloat16Vector, TagFloat8E4M3Vector, TagFloat8E5M2Vector, TagUint4Vector, TagInt4Vector, TagInt8Vector, TagUint8Vector, TagBitVector})) {
+        if (!IsVectorTag(argTag)) {
             TStringBuilder sb;
             sb << "A result from 'ToBinaryString[Float|Float16|BFloat16|Float8E4M3|Float8E5M2|Uint4|Int4|Int8|Uint8|Bit]' is expected as an argument but got '";
             TTypePrinter(*typeInfoHelper, argsTuple.GetElementType(0)).Out(sb.Out);
@@ -335,24 +372,8 @@ public:
         }
 
         auto arg0Type = argsTuple.GetElementType(0);
-        auto arg0Tag = Base::GetArg(*typeInfoHelper, arg0Type, builder);
         auto arg1Type = argsTuple.GetElementType(1);
-        auto arg1Tag = Base::GetArg(*typeInfoHelper, arg1Type, builder);
-
-        if (!Base::ValidTag(arg0Tag, {TagStoredVector, TagFloatVector, TagFloat16Vector, TagBFloat16Vector, TagFloat8E4M3Vector, TagFloat8E5M2Vector, TagUint4Vector, TagInt4Vector, TagInt8Vector, TagUint8Vector, TagBitVector}) ||
-            !Base::ValidTag(arg1Tag, {TagStoredVector, TagFloatVector, TagFloat16Vector, TagBFloat16Vector, TagFloat8E4M3Vector, TagFloat8E5M2Vector, TagUint4Vector, TagInt4Vector, TagInt8Vector, TagUint8Vector, TagBitVector})) {
-            TStringBuilder sb;
-            sb << "Both arguments are expected to be results from 'ToBinaryString[Float|Float16|BFloat16|Float8E4M3|Float8E5M2|Uint4|Int4|Int8|Uint8|Bit]' but got '";
-            TTypePrinter(*typeInfoHelper, argsTuple.GetElementType(0)).Out(sb.Out);
-            sb << "' and '";
-            TTypePrinter(*typeInfoHelper, argsTuple.GetElementType(1)).Out(sb.Out);
-            sb << "'";
-            builder.SetError(std::move(sb));
-            return true;
-        }
-
-        if (arg0Tag != arg1Tag && arg0Tag != TagStoredVector && arg1Tag != TagStoredVector) {
-            builder.SetError(std::format("Arguments should have same tags, but '{}' is not equal to '{}'", arg0Tag, arg1Tag));
+        if (!Base::CheckVectorTypes(*typeInfoHelper, arg0Type, arg1Type, builder)) {
             return true;
         }
 
@@ -364,6 +385,142 @@ public:
             builder.Implementation(new Derived(builder));
         }
         return true;
+    }
+};
+
+class TMmr: public TMultiSignatureBase<TMmr> {
+public:
+    using TMultiSignatureBase::TMultiSignatureBase;
+
+    static const TStringRef& Name() {
+        static auto name = TStringRef::Of("Mmr");
+        return name;
+    }
+
+    static bool DeclareSignature(const TStringRef& name, TType* userType, IFunctionTypeInfoBuilder& builder, bool typesOnly) {
+        if (name != Name()) {
+            return false;
+        }
+
+        auto types = builder.TypeInfoHelper();
+        Y_ENSURE(userType);
+        TTupleTypeInspector tuple{*types, userType};
+        Y_ENSURE(tuple && tuple.GetElementsCount());
+        TTupleTypeInspector args{*types, tuple.GetElementType(0)};
+        if (!args || args.GetElementsCount() != 4) {
+            builder.SetError("Expected a query vector, a list of (vector, payload) pairs, a limit and a relevance weight");
+            return true;
+        }
+
+        auto poolType = args.GetElementType(1);
+        if (const TOptionalTypeInspector optional{*types, poolType}; optional) {
+            poolType = optional.GetItemType();
+        }
+        const TListTypeInspector list{*types, poolType};
+        if (!list) {
+            builder.SetError("Expected a list of (vector, payload) pairs");
+            return true;
+        }
+        const TTupleTypeInspector item{*types, list.GetItemType()};
+        if (!item || item.GetElementsCount() != 2) {
+            builder.SetError("Each candidate must be a (vector, payload) pair");
+            return true;
+        }
+
+        auto queryType = args.GetElementType(0);
+        auto vectorType = item.GetElementType(0);
+        if (!CheckVectorTypes(*types, queryType, vectorType, builder)) {
+            return true;
+        }
+
+        builder.UserType(userType);
+        builder.Args(4)
+            ->Add(queryType).Flags(ICallablePayload::TArgumentFlags::AutoMap)
+            .Add(poolType).Flags(ICallablePayload::TArgumentFlags::AutoMap)
+            .Add<ui64>()
+            .Add<double>();
+        builder.Returns(builder.List()->Item(item.GetElementType(1)).Build()).IsStrict();
+        if (!typesOnly) {
+            builder.Implementation(new TMmr(builder));
+        }
+        return true;
+    }
+
+    TUnboxedValue RunImpl(const IValueBuilder* valueBuilder, const TUnboxedValuePod* args) const {
+        const auto limit = args[2].Get<ui64>();
+        const auto weight = args[3].Get<double>();
+        Y_ENSURE(weight >= 0 && weight <= 1, "Knn::Mmr requires a relevance weight in [0, 1]");
+
+        const auto query = CheckedVector(args[0]);
+        std::vector<TCandidate, TStdAllocatorForUdf<TCandidate>> pool;
+        const auto it = args[1].GetListIterator();
+        for (TUnboxedValue pair; it.Next(pair);) {
+            Y_ENSURE(pool.size() < MaxCandidates, "Knn::Mmr accepts at most " << MaxCandidates << " candidates");
+            auto vector = pair.GetElement(0);
+            const auto relevance = Cosine(query, CheckedVector(vector));
+            pool.push_back({std::move(vector), pair.GetElement(1), relevance});
+        }
+
+        const auto count = static_cast<ui32>(std::min<ui64>(limit, pool.size()));
+        TUnboxedValue* output = nullptr;
+        auto result = valueBuilder->NewArray(count, output);
+        TUnboxedValue previous;
+
+        for (ui32 i = 0; i < count; ++i) {
+            TCandidate* best = nullptr;
+            double bestScore = 0;
+            for (auto& candidate : pool) {
+                if (!candidate.Vector) {
+                    continue;
+                }
+
+                double score = candidate.Relevance;
+                if (previous && weight < 1) {
+                    const auto overlap = Cosine(candidate.Vector.AsStringRef(), previous.AsStringRef());
+                    candidate.MaxOverlap = std::max(candidate.MaxOverlap, overlap);
+                    score = weight * candidate.Relevance - (1 - weight) * candidate.MaxOverlap;
+                }
+
+                if (!best || score > bestScore) {
+                    best = &candidate;
+                    bestScore = score;
+                }
+            }
+
+            // Moving out the vector marks a selected entry even when its payload is NULL.
+            output[i] = std::move(best->Payload);
+            previous = std::move(best->Vector);
+        }
+        return result;
+    }
+
+private:
+    // The full pool stays live for up to k rounds of pairwise comparisons.
+    static constexpr size_t MaxCandidates = 256;
+    static constexpr size_t MaxVectorBytes = 64 * 1024 + HeaderLen;
+
+    struct TCandidate {
+        TUnboxedValue Vector;
+        TUnboxedValue Payload;
+        float Relevance;
+        float MaxOverlap = std::numeric_limits<float>::lowest();
+    };
+
+    static TStringBuf CheckedVector(const TUnboxedValuePod& value) {
+        Y_ENSURE(value, "Knn::Mmr requires non-null vectors");
+        const TStringBuf bytes(value.AsStringRef());
+        Y_ENSURE(bytes.size() <= MaxVectorBytes, "Knn::Mmr accepts vectors of at most " << MaxVectorBytes << " bytes");
+        const auto norm = KnnDistance<>::DotProduct(bytes, bytes);
+        // Knn::CosineSimilarity uses sqrt(ll * rr) in Float32 and returns 1 for a zero denominator.
+        Y_ENSURE(norm && *norm >= 0x1p-62f && *norm <= 0x1p63f,
+            "Knn::Mmr requires valid, nonzero vectors with finite, safely scaled norms");
+        return bytes;
+    }
+
+    static float Cosine(TStringBuf left, TStringBuf right) {
+        const auto value = KnnDistance<>::CosineSimilarity(left, right);
+        Y_ENSURE(value && std::isfinite(*value), "Knn::Mmr requires vectors with the same format and dimension");
+        return *value;
     }
 };
 
@@ -517,6 +674,7 @@ SIMPLE_MODULE(TKnnModule,
               TInnerProductSimilarity,
               TCosineSimilarity,
               TCosineDistance,
+              TMmr,
               TManhattanDistance,
               KNN_STATIC_UDFS
               TEuclideanDistance)

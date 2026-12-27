@@ -114,6 +114,11 @@
             "uri": "file://test.test_ManhattanDistance_/results.txt"
         }
     ],
+    "test.test[Mmr]": [
+        {
+            "uri": "file://test.test_Mmr_/results.txt"
+        }
+    ],
     "test.test[NullForwarding]": [
         {
             "uri": "file://test.test_NullForwarding_/results.txt"

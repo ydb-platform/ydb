@@ -231,6 +231,42 @@ Error: Failed to find UDF function: Knn.CosineDistance, reason: Error: Module: K
 
 {% endnote %}
 
+### Diversify search results with Knn::Mmr {#mmr}
+
+When the nearest results repeat the same information, use maximal marginal relevance (MMR) to select a diverse subset.
+`Knn::Mmr` reranks a list of candidates that you have already retrieved, for example with [nearest neighbor search](#exact-vector-search-k-nearest).
+
+```yql
+Knn::Mmr(query: String, candidates: List<Tuple<String, T>>, limit: Uint64, lambda: Double) -> List<T>
+```
+
+Each candidate pairs a vector with a value of type `T`, such as a document ID or a structure containing the ID and the original score.
+The function returns up to `limit` values in selection order. A zero limit or an empty typed list produces an empty list.
+
+The first candidate has the highest cosine similarity to `query`.
+Each subsequent pick maximizes `lambda * relevance - (1 - lambda) * overlap`, where `relevance` is the cosine similarity to the query and `overlap` is the highest cosine similarity to any previous pick.
+Set `lambda` between `0.0` (maximum diversity after the first pick) and `1.0` (query similarity only).
+Ties favor the earlier candidate. If you use [AGGREGATE_LIST](../../builtins/aggregation.md#agg-list), sort the list by a stable key before calling `Knn::Mmr` to make ties reproducible.
+
+In this example, the vector for `copy` is close to the one for `backup`. With a weight of `0.3`, the result is `["backup", "restore"]`.
+
+```yql
+$query = Knn::ToBinaryStringFloat([1.0f, 0.0f]);
+$candidates = [
+    ($query, "backup"u),
+    (Knn::ToBinaryStringFloat([1.0f, 0.1f]), "copy"u),
+    (Knn::ToBinaryStringFloat([0.0f, 1.0f]), "restore"u)
+];
+
+SELECT Knn::Mmr($query, $candidates, 2ul, 0.3) AS selected;
+```
+
+To bound the cost of pairwise comparisons, the function accepts at most 256 candidates and up to 65,537 bytes per serialized vector, including the format byte.
+Use [serialized vectors](#functions-convert) of the same format and dimension. A stored `String` can be used alongside a tagged vector.
+Normalize vectors before serialization if necessary. To avoid a zero denominator or overflow in cosine similarity, the squared norm must be between 2⁻⁶² and 2⁶³.
+An invalid weight, an invalid or missing candidate vector, or a size violation fails the query.
+A `NULL` query vector or a typed `NULL` candidate list produces `NULL`. A `NULL` value of type `T` is preserved.
+
 ## Exact search examples {#exact-vector-search-examples}
 
 {% if backend_name == "YDB" %}

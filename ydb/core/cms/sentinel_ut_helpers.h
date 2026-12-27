@@ -63,6 +63,15 @@ class TTestEnv: public TCmsTestEnv {
         }
     }
 
+    void WaitForSentinelUpdate(ui32 eventType) {
+        // CMS and Sentinel reuse event IDs in ES_PRIVATE (e.g. EvCleanupWalle and EvStateUpdated).
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back([this, eventType](IEventHandle& ev) {
+            return ev.GetRecipientRewrite() == Sentinel && ev.GetTypeRewrite() == eventType;
+        });
+        UNIT_ASSERT(DispatchEvents(options));
+    }
+
     void WaitForSentinelBoot() {
         TDispatchOptions options;
         options.FinalEvents.emplace_back([this](IEventHandle& ev) {
@@ -125,9 +134,7 @@ public:
 
     void UpdateConfig() {
         Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateConfig>()));
-        TDispatchOptions options;
-        options.FinalEvents.emplace_back(TEvSentinel::TEvConfigUpdated::EventType);
-        UNIT_ASSERT(DispatchEvents(options));
+        WaitForSentinelUpdate(TEvSentinel::TEvConfigUpdated::EventType);
     }
 
     TSet<TPDiskID> GetSentinelPDisks() {
@@ -318,10 +325,7 @@ public:
 
     void SetPDiskState(const TSet<TPDiskID>& pdisks, EPDiskState state) {
         SetPDiskStateImpl(pdisks, state);
-
-        TDispatchOptions options;
-        options.FinalEvents.emplace_back(TEvSentinel::TEvStateUpdated::EventType, 1);
-        UNIT_ASSERT(DispatchEvents(options));
+        WaitForSentinelUpdate(TEvSentinel::TEvStateUpdated::EventType);
     }
 
     void SetPDiskState(const TSet<TPDiskID>& pdisks, EPDiskState state, EPDiskStatus expectedStatus) {

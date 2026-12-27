@@ -21,6 +21,8 @@ items:
       href: export-import/import-s3.md
   - name: Сетевая файловая система (NFS)
     items:
+    - name: Настройка NFS для резервного копирования и восстановления
+      href: export-import/nfs-backup.md
     - name: Выгрузка в NFS
       href: export-import/export-nfs.md
     - name: Загрузка из NFS
@@ -42,12 +44,16 @@ items:
   - name: Управление репликацией
     href: async-replication/management.md
 - name: Резервное копирование и восстановление
-  href: ../devops/backup-and-recovery/index.md
-- name: Рецепты резервного копирования
-  href: ../recipes/backup/index.md
-  include:
-    mode: link
-    path: ../recipes/backup/toc_p.yaml
+  items:
+  - name: Обзор
+    href: ../devops/backup-and-recovery/index.md
+  - name: Коллекции резервных копий
+    href: backup-and-recovery/backup-collections/index.md
+    include:
+      mode: link
+      path: backup-and-recovery/backup-collections/toc_p.yaml
+  - name: Рецепты резервного копирования
+    href: ../recipes/backup/index.md
 - name: Миграция
   items:
   - name: Выбор способа миграции

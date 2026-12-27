@@ -409,11 +409,11 @@ common:
 
   # Redirects after recipes/backup reorganization
   - from: /recipes/backup-collections/(.*)$
-    to: /recipes/backup/backup-collections/$1
+    to: /database-management/backup-and-recovery/backup-collections/$1
   - from: /recipes/system-tablet-backup/(.*)$
-    to: /recipes/backup/system-tablet-backup/$1
-  - from: /recipes/nfs-backup/(.*)$
-    to: /recipes/backup/nfs-backup/$1
+    to: /devops/system-tablet-backup/$1
+  - from: /recipes/nfs-backup/(?:nfs-backup(?:[.]html|[.]md)?/?)?$
+    to: /database-management/export-import/nfs-backup
   - from: /recipes/import-export-column-tables.md
     to: /concepts/query_execution/federated_query/import_and_export.md
   - from: /recipes/backup/import-export-column-tables/import-export-column-tables.md
@@ -544,6 +544,34 @@ common:
     to: /concepts/query_execution/federated_query/$1
 
 ru:
+  - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
+  - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/getting-started
+  - from: /recipes/backup/backup-collections/importing-and-restoring(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/importing-and-restoring
+  - from: /recipes/backup/backup-collections/index(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/maintenance-and-cleanup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/maintenance-and-cleanup
+  - from: /recipes/backup/backup-collections/microservices-backup-strategy(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/microservices-backup-strategy
+  - from: /recipes/backup/backup-collections/multi-environment-setup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/multi-environment-setup
+  - from: /recipes/backup/backup-collections/validation-and-testing(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/validation-and-testing
+  - from: /recipes/backup/system-tablet-backup/enabling-backup(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/enabling-backup
+  - from: /recipes/backup/system-tablet-backup/index(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/recovery(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/recovery
+  - from: /recipes/backup/nfs-backup/nfs-backup(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/nfs-backup
   - from: /concepts/synchronous-replication(?:[.]html|[.]md)?/?$
     to: /concepts/bridge
   - from: /concepts/async-replication-management(?:[.]html|[.]md)?/?$
@@ -636,6 +664,34 @@ ru:
     to: /devops/concepts/node-authorization.md
 
 en:
+  - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
+  - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/getting-started
+  - from: /recipes/backup/backup-collections/importing-and-restoring(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/importing-and-restoring
+  - from: /recipes/backup/backup-collections/index(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/maintenance-and-cleanup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/maintenance-and-cleanup
+  - from: /recipes/backup/backup-collections/microservices-backup-strategy(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/microservices-backup-strategy
+  - from: /recipes/backup/backup-collections/multi-environment-setup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/multi-environment-setup
+  - from: /recipes/backup/backup-collections/validation-and-testing(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/validation-and-testing
+  - from: /recipes/backup/system-tablet-backup/enabling-backup(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/enabling-backup
+  - from: /recipes/backup/system-tablet-backup/index(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/recovery(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/recovery
+  - from: /recipes/backup/nfs-backup/nfs-backup(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/nfs-backup
   - from: /concepts/synchronous-replication(?:[.]html|[.]md)?/?$
     to: /concepts/bridge
   - from: /concepts/async-replication-management(?:[.]html|[.]md)?/?$

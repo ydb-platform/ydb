@@ -21,7 +21,7 @@ Export saves table data and schema object definitions to files. You can use thes
 
 **S3-compatible object storage.** To keep the copy in a bucket, [configure access to S3](../auth-s3.md). The {{ ydb-short-name }} server [exports objects to the bucket](../export-s3.md) and [imports them from the bucket](../import-s3.md).
 
-**Network File System (NFS).** If the cluster has access to a shared file system, [configure NFS for backups](../../../recipes/backup/nfs-backup/nfs-backup.md). The server can then [export objects to NFS](../export-nfs.md) and [restore them from NFS](../import-nfs.md).
+**Network File System (NFS).** If the cluster has access to a shared file system, [configure NFS for backups](../nfs-backup.md). The server can then [export objects to NFS](../export-nfs.md) and [restore them from NFS](../import-nfs.md).
 
 For the layout of schema and data files, see [Export file structure](../file-structure.md).
 

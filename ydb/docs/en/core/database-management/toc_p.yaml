@@ -21,6 +21,8 @@ items:
       href: export-import/import-s3.md
   - name: Network file system (NFS)
     items:
+    - name: Configure NFS for backup and restore
+      href: export-import/nfs-backup.md
     - name: Export to NFS
       href: export-import/export-nfs.md
     - name: Import from NFS
@@ -49,12 +51,16 @@ items:
     href: async-replication/management.md
     when: feature_async_replication
 - name: Backup and restore
-  href: ../devops/backup-and-recovery/index.md
-- name: Backup recipes
-  href: ../recipes/backup/index.md
-  include:
-    mode: link
-    path: ../recipes/backup/toc_p.yaml
+  items:
+  - name: Overview
+    href: ../devops/backup-and-recovery/index.md
+  - name: Backup collections
+    href: backup-and-recovery/backup-collections/index.md
+    include:
+      mode: link
+      path: backup-and-recovery/backup-collections/toc_p.yaml
+  - name: Backup recipes
+    href: ../recipes/backup/index.md
 - name: Migration
   items:
   - name: Choosing a migration method

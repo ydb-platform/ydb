@@ -2,7 +2,7 @@
 
 {% note info %}
 
-For conceptual information about the mechanism, see the [System tablet backup](../../../concepts/backup.md#system-tablet-backup) section.
+For conceptual information about the mechanism, see the [System tablet backup](../../concepts/backup.md#system-tablet-backup) section.
 
 {% endnote %}
 
@@ -14,18 +14,18 @@ Recovering system tablets is a critical operation that may result in data loss. 
 
 ## Step 1. Put the tablet into Recovery mode {#enable-recovery-mode}
 
-The tablet to be recovered must be put into [Recovery mode](../../../concepts/glossary.md#tablet-recovery-mode).
+The tablet to be recovered must be put into [Recovery mode](../../concepts/glossary.md#tablet-recovery-mode).
 
 {% note warning %}
 
-If recovery is performed after a complete loss of the [static group](../../../concepts/glossary.md#static-group), all system tablets must be put into Recovery mode simultaneously with recreating the static group on new hosts. If you recreate the static group without putting the tablets into Recovery mode, they will automatically start on top of an empty static group, leading to incorrect cluster operation.
+If recovery is performed after a complete loss of the [static group](../../concepts/glossary.md#static-group), all system tablets must be put into Recovery mode simultaneously with recreating the static group on new hosts. If you recreate the static group without putting the tablets into Recovery mode, they will automatically start on top of an empty static group, leading to incorrect cluster operation.
 
 {% endnote %}
 
-1. Determine the ID of the system tablet to be recovered. The tablet ID can be found in the Tablets section of the [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md).
-2. Save the current [cluster configuration](../../../devops/configuration-management/index.md) to a file `config.yaml`.
-    - When using configuration V1, save the [static configuration](../../../devops/configuration-management/configuration-v1/static-config.md).
-    - When using configuration V2, follow the [instructions](../../../devops/configuration-management/configuration-v2/update-config.md).
+1. Determine the ID of the system tablet to be recovered. The tablet ID can be found in the Tablets section of the [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md).
+2. Save the current [cluster configuration](../configuration-management/index.md) to a file `config.yaml`.
+    - When using configuration V1, save the [static configuration](../configuration-management/configuration-v1/static-config.md).
+    - When using configuration V2, follow the [instructions](../configuration-management/configuration-v2/update-config.md).
 3. Determine the list of hosts where the system tablet to be recovered can run based on the cluster configuration. This list will be used in subsequent steps for restarting nodes and updating the configuration.
 
     For this, it is convenient to use a script that takes the tablet ID and the cluster configuration file as input, which stores the list of nodes where system tablets can run and the mapping from nodes to hosts. The script combines this information and outputs the list of hosts where the given system tablet can run, in a format suitable for pssh.
@@ -137,7 +137,7 @@ If recovery is performed after a complete loss of the [static group](../../../co
 
         {% include [pssh-config-update](_includes/pssh-config-update.md) %}
 
-    - When using configuration V2, follow the [instructions](../../../devops/configuration-management/configuration-v2/update-config.md).
+    - When using configuration V2, follow the [instructions](../configuration-management/configuration-v2/update-config.md).
 
 6. Restart all nodes where the tablet being recovered can run. If any node is unavailable and cannot be restarted, isolate it from the cluster over the network — for example, using a firewall.
 
@@ -150,18 +150,18 @@ If recovery is performed after a complete loss of the [static group](../../../co
     {% endnote %}
 
 7. Make sure that:
-    - There are no issues with the tablet in [HealthCheck](../../../reference/ydb-sdk/health-check-api.md).
+    - There are no issues with the tablet in [HealthCheck](../../reference/ydb-sdk/health-check-api.md).
     - The tablet is not restarting.
-    - The recovery form is available in the tablet's App in the [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md).
+    - The recovery form is available in the tablet's App in the [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md).
 
 ## Step 2. Find the backup files {#find-backup-files}
 
-1. On each host obtained in step 3, check for the presence of backups. The path to backups is determined by the `path` parameter in the [`system_tablet_backup_config`](../../../reference/configuration/system_tablet_backup_config.md) configuration section.
+1. On each host obtained in step 3, check for the presence of backups. The path to backups is determined by the `path` parameter in the [`system_tablet_backup_config`](../../reference/configuration/system_tablet_backup_config.md) configuration section.
 
     The name of each backup contains key information: `backup_<timestamp>_g<generation>_s<step>`, where:
 
     - `timestamp` — backup creation time;
-    - `generation` — [tablet generation](../../../concepts/glossary.md#tablet-generation), increases with each tablet restart;
+    - `generation` — [tablet generation](../../concepts/glossary.md#tablet-generation), increases with each tablet restart;
     - `step` — tablet step within a generation, increases with each change in tablet state.
 
     {% include [pssh-find-backups](_includes/pssh-find-backups.md) %}
@@ -180,7 +180,7 @@ If recovery is performed after a complete loss of the [static group](../../../co
 
 ## Step 3. Transfer the backup files {#transfer-backup-files}
 
-1. Determine which host the tablet is running on in Recovery mode. To do this, open the [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md) and find the host where the tablet is running.
+1. Determine which host the tablet is running on in Recovery mode. To do this, open the [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md) and find the host where the tablet is running.
 2. If the backup files are on a different host, copy them to the host with the tablet in Recovery mode using `scp`, `rsync`, or any other available tool:
 
     Copy the backup from the backup directory to your home directory:
@@ -206,7 +206,7 @@ If recovery is performed after a complete loss of the [static group](../../../co
 
 ## Step 4. Perform the recovery {#perform-recovery}
 
-1. Open the App of the tablet being restored in the [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md).
+1. Open the App of the tablet being restored in the [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md).
 
 2. In the recovery form, specify the full path to the directory with the backup files, for example:
 
@@ -273,14 +273,14 @@ After successful recovery:
 
         {% include [pssh-config-rollback](_includes/pssh-config-rollback.md) %}
 
-    - When using configuration V2, follow the [instructions](../../../devops/configuration-management/configuration-v2/update-config.md).
+    - When using configuration V2, follow the [instructions](../configuration-management/configuration-v2/update-config.md).
 2. Restart all nodes where the tablet being recovered can run. If any nodes were isolated from the cluster over the network in previous steps, remove the network isolation.
 
     {% include [pssh-restart-nodes](_includes/pssh-restart-nodes.md) %}
 
 3. Make sure that:
-    - There are no issues with the tablet in [HealthCheck](../../../reference/ydb-sdk/health-check-api.md).
+    - There are no issues with the tablet in [HealthCheck](../../reference/ydb-sdk/health-check-api.md).
     - The tablet does not restart.
-    - The recovery form is absent in the tablet's App in [{{ ydb-ui-name }}](../../../reference/ydb-ui/index.md).
+    - The recovery form is absent in the tablet's App in [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md).
 
-4. Restart all cluster nodes one by one to synchronize the state of internal in-memory caches with the tablet state. After restarting each node, wait for it to return to a healthy state and make sure there are no issues in [HealthCheck](../../../reference/ydb-sdk/health-check-api.md); only then proceed to the next node.
+4. Restart all cluster nodes one by one to synchronize the state of internal in-memory caches with the tablet state. After restarting each node, wait for it to return to a healthy state and make sure there are no issues in [HealthCheck](../../reference/ydb-sdk/health-check-api.md); only then proceed to the next node.

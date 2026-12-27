@@ -4,9 +4,9 @@ Practical guides for backing up and restoring data in {{ ydb-short-name }}.
 
 Contents:
 
-* [{#T}](backup-collections/index.md)
-* [{#T}](system-tablet-backup/index.md)
-* [{#T}](nfs-backup/nfs-backup.md)
+* [{#T}](../../database-management/backup-and-recovery/backup-collections/index.md)
+* [{#T}](../../devops/system-tablet-backup/index.md)
+* [{#T}](../../database-management/export-import/nfs-backup.md)
 
 ## See also
 

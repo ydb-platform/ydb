@@ -24,3 +24,8 @@ items:
   include:
     mode: link
     path: observability/toc_p.yaml
+- name: Резервное копирование и восстановление системных таблеток
+  href: system-tablet-backup/index.md
+  include:
+    mode: link
+    path: system-tablet-backup/toc_p.yaml

@@ -1102,11 +1102,57 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         )");
     }
 
+    Y_UNIT_TEST(UdfConstantFoldRunConfig) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFoldUdfs(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        config->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto created = session.ExecuteQuery("CREATE TABLE Patterns (id Uint64 NOT NULL, pattern String NOT NULL, PRIMARY KEY (id));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto seeded = session.ExecuteQuery("UPSERT INTO Patterns (id, pattern) VALUES (1ul, 'a.*'), (2ul, 'z.*');",
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(seeded.IsSuccess(), seeded.GetIssues().ToString());
+
+        // The text is literal in every call. The pattern is stored on the callee.
+        const TString query = R"(
+            DECLARE $pattern AS String;
+            SELECT id FROM Patterns WHERE Re2::Match(pattern)("abc") AND Re2::Match($pattern)("abc");
+        )";
+        for (const auto& [pattern, expected] : TVector<std::pair<TString, TString>>{{"a.*", "[[1u]]"}, {"z.*", "[]"}}) {
+            const auto params = TParamsBuilder().AddParam("$pattern").String(pattern).Build().Build();
+            auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(), params).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        }
+
+        auto explained = session.ExecuteQuery(R"(SELECT id FROM Patterns WHERE Re2::Match("a.*")("abc");)",
+            NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
+        const auto ast = *explained.GetStats()->GetAst();
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "Re2.Match"), 0, ast);
+    }
+
     Y_UNIT_TEST_TWIN(UdfConstantFoldDateTime, ColumnStore) {
         const auto ast = TestUdfConstantFolding(ColumnStore, R"(
             SELECT * FROM `/Root/R` AS R WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
         )");
         UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "Udf"), 0, ast);
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithZoneOffset, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d %z')("2023-10-20 +0000"));
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
     }
 
     Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeFromColumn, ColumnStore) {

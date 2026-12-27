@@ -481,7 +481,8 @@ Y_UNIT_TEST_SUITE(Donor) {
         UNIT_ASSERT_C(requestedFromPeers, "The acceptor must recover from peers through DSProxy after donor failures");
     }
 
-    Y_UNIT_TEST(DeadlineDoesNotDropDonor) {
+    // The first read from the donor fails: either with DEADLINE, or because of a reply changed by `spoilReply`.
+    void CheckDonorRetry(std::function<void(TEvBlobStorage::TEvVGetResult&)> spoilReply, ui32 numBlobs = 1) {
         TEnvironmentSetup env{{
             .NodeCount = 8,
             .VDiskReplPausedAtStart = true,
@@ -497,14 +498,18 @@ Y_UNIT_TEST_SUITE(Donor) {
         const ui32 groupId = env.GetGroups().front();
         const auto info = env.GetGroupInfo(groupId);
         const TString data = TString(32_KB, 'R') + TString(96_KB, 'S');
-        const TLogoBlobID blob(1, 1, 1, 0, data.size(), 0);
         const TVDiskID donor = info->GetVDiskId(0);
         const TActorId donorActor = info->GetActorId(donor);
-        const ui32 partIdx = info->GetIdxInSubgroup(donor, blob.Hash());
-        UNIT_ASSERT(partIdx < info->Type.TotalPartCount());
-        const TLogoBlobID part(blob, partIdx + 1);
-        env.PutBlob(groupId, blob, data);
-        env.WaitForSync(info, blob);
+        std::vector<TLogoBlobID> parts; // one part of every blob is stored by the donor
+        for (ui32 cookie = 0; parts.size() != numBlobs; ++cookie) {
+            const TLogoBlobID blob(1, 1, 1, 0, data.size(), cookie);
+            const ui32 partIdx = info->GetIdxInSubgroup(donor, blob.Hash());
+            if (partIdx < info->Type.TotalPartCount()) {
+                parts.emplace_back(blob, partIdx + 1);
+                env.PutBlob(groupId, blob, data);
+                env.WaitForSync(info, blob);
+            }
+        }
 
         env.SettlePDisk(donorActor);
         CheckHasDonor(env, donorActor, donor);
@@ -536,7 +541,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                 if (VDiskIDFromVDiskID(msg->Record.GetVDiskID()) == donor && sender &&
                         sender->GetActivityType() == NKikimrServices::TActivity::BS_VDISK_REPL_PROXY) {
                     ++donorRequests;
-                    if (donorRequests == 1) {
+                    if (donorRequests == 1 && !spoilReply) {
                         auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                         reply->MakeError(NKikimrProto::DEADLINE, "donor read timeout", msg->Record);
                         runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0,
@@ -544,6 +549,20 @@ Y_UNIT_TEST_SUITE(Donor) {
                         return false;
                     }
                     UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
+                }
+            } else if (spoilReply && ev->GetTypeRewrite() == TEvBlobStorage::EvVGetResult) {
+                const auto* actor = runtime.GetActor(ev->GetRecipientRewrite());
+                if (actor && actor->GetActivityType() == NKikimrServices::TActivity::BS_VDISK_REPL_PROXY) {
+                    auto* msg = ev->Get<TEvBlobStorage::TEvVGetResult>();
+                    UNIT_ASSERT_VALUES_EQUAL(msg->Record.ResultSize(), parts.size());
+                    for (ui32 i = 0; i < parts.size(); ++i) {
+                        const auto& item = msg->Record.GetResult(i);
+                        UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::OK);
+                        UNIT_ASSERT_VALUES_EQUAL(item.GetCookie(), i);
+                        UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(item.GetBlobID()), parts[i]);
+                        UNIT_ASSERT_VALUES_EQUAL(msg->GetBlobSize(item), info->Type.PartSize(parts[i]));
+                    }
+                    std::exchange(spoilReply, {})(*msg);
                 }
             }
             return true;
@@ -559,6 +578,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         runtime.Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, acceptorActor, {}, nullptr, 0),
             acceptorActor.NodeId());
         waitUntil([&] { return peerRead != nullptr; }, "peer fallback was not requested");
+        UNIT_ASSERT(!spoilReply);
         UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
         CheckHasDonor(env, donorActor, donor);
 
@@ -573,10 +593,45 @@ Y_UNIT_TEST_SUITE(Donor) {
         waitUntil([&] { return dropRequests == 1; }, "donor was not dropped after successful retry");
         runtime.FilterFunction = {};
 
-        TDataPartSet parts;
-        newInfo->Type.SplitData(TErasureType::CrcModeNone, data, parts);
-        env.CheckBlob(acceptorActor, acceptor, part, parts.Parts[partIdx].OwnedString.ConvertToString());
+        TDataPartSet partSet;
+        newInfo->Type.SplitData(TErasureType::CrcModeNone, data, partSet);
+        for (const TLogoBlobID& part : parts) {
+            env.CheckBlob(acceptorActor, acceptor, part, partSet.Parts[part.PartId() - 1].OwnedString.ConvertToString());
+        }
         UNIT_ASSERT_VALUES_EQUAL(donorRequests, 2);
+    }
+
+    Y_UNIT_TEST(DeadlineDoesNotDropDonor) {
+        CheckDonorRetry({});
+    }
+
+    Y_UNIT_TEST(InvalidPartDoesNotDropDonor) {
+        for (ui32 partId : {0u, TBlobStorageGroupType(TErasureType::Erasure4Plus2Block).TotalPartCount() + 1}) {
+            CheckDonorRetry([partId](auto& msg) {
+                auto* id = msg.Record.MutableResult(0)->MutableBlobID();
+                LogoBlobIDFromLogoBlobID(TLogoBlobID(LogoBlobIDFromLogoBlobID(*id), partId), id);
+            });
+        }
+    }
+
+    Y_UNIT_TEST(InvalidPayloadDoesNotDropDonor) {
+        CheckDonorRetry([](auto& msg) {
+            auto* item = msg.Record.MutableResult(0);
+            item->ClearBufferData();
+            item->SetPayloadId(msg.GetPayloadCount());
+        });
+    }
+
+    Y_UNIT_TEST(IncompleteDataDoesNotDropDonor) {
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(0)->ClearPayload(); });
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(0)->SetBufferData("short"); });
+    }
+
+    Y_UNIT_TEST(InvalidCookieDoesNotStopReplication) {
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(1)->SetCookie(0); }, 2);
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(1)->ClearCookie(); }, 2);
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(1)->SetCookie(2); }, 2);
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult()->RemoveLast(); }, 2);
     }
 
     Y_UNIT_TEST(ContinueWithFaultyDonor) {
@@ -1031,9 +1086,14 @@ Y_UNIT_TEST_SUITE(Donor) {
         // Model the acceptor knowing the Keep was released while the donor still has the old Keep.
         const auto acceptor = env.GetGroupInfo(groupId)->GetVDiskId(TVDiskIdShort(vdiskId));
         env.WithQueueId(acceptor, NKikimrBlobStorage::GetFastRead, [&](TActorId queueId) {
-            for (bool indexOnly : {false, true}) {
+            enum class EReply { Valid, InvalidCookies, InvalidPayload, CookieOfOtherItem };
+            auto checkRead = [&](bool indexOnly, EReply reply) {
                 const TLogoBlobID id = indexOnly ? logoBlobId : vdiskLogoBlobId;
+                const TLogoBlobID otherId(1, 1, 1, 0, buffer.size(), 0, vdiskLogoBlobId.PartId());
+                const bool resolved = reply == EReply::Valid || reply == EReply::CookieOfOtherItem;
+                const ui32 numItems = reply == EReply::CookieOfOtherItem ? 2 : 1;
                 bool sawNotYet = false;
+                bool changedReply = false;
                 env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
                     if (ev->GetTypeRewrite() == TEvBlobStorage::EvEnrichNotYet) {
                         auto& enrich = *ev->Get<TEvBlobStorage::TEvEnrichNotYet>();
@@ -1044,8 +1104,53 @@ Y_UNIT_TEST_SUITE(Donor) {
                             auto& item = *enrich.Result->Record.MutableResult(0);
                             UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::NOT_YET);
                             item.ClearKeep();
-                            item.SetDoNotKeep(true);
+                            if (reply == EReply::CookieOfOtherItem) {
+                                enrich.Result->AddResult(NKikimrProto::NOT_YET, otherId);
+                            } else {
+                                item.SetDoNotKeep(true);
+                            }
                             sawNotYet = true;
+                        }
+                    } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGetResult) {
+                        auto* actor = runtime->GetActor(ev->GetRecipientRewrite());
+                        if (actor && TypeName(*actor).EndsWith("::TDonorQueryActor")) {
+                            auto& msg = *ev->Get<TEvBlobStorage::TEvVGetResult>();
+                            auto& record = msg.Record;
+                            UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), numItems);
+                            UNIT_ASSERT_VALUES_EQUAL(record.GetResult(0).GetStatus(), NKikimrProto::OK);
+                            UNIT_ASSERT_VALUES_EQUAL(record.GetResult(0).GetCookie(), 0);
+                            UNIT_ASSERT(record.GetResult(0).GetKeep());
+                            switch (reply) {
+                                case EReply::Valid: {
+                                    // A second reply for an already resolved item must not overwrite it.
+                                    auto* duplicate = record.AddResult();
+                                    duplicate->SetStatus(NKikimrProto::OK);
+                                    duplicate->MutableBlobID()->CopyFrom(record.GetResult(0).GetBlobID());
+                                    duplicate->SetCookie(0);
+                                    break;
+                                }
+                                case EReply::InvalidCookies:
+                                    record.MutableResult(0)->SetCookie(1);
+                                    record.AddResult()->CopyFrom(record.GetResult(0));
+                                    record.MutableResult(1)->SetCookie(Max<ui64>());
+                                    record.AddResult()->CopyFrom(record.GetResult(0));
+                                    record.MutableResult(2)->ClearCookie();
+                                    break;
+                                case EReply::InvalidPayload:
+                                    record.MutableResult(0)->ClearBufferData();
+                                    record.MutableResult(0)->SetPayloadId(msg.GetPayloadCount());
+                                    UNIT_ASSERT_STRING_CONTAINS(msg.ToString(), "Data# <missing>");
+                                    break;
+                                case EReply::CookieOfOtherItem:
+                                    // The flags of another pending item must not get into this one.
+                                    UNIT_ASSERT_VALUES_EQUAL(record.GetResult(1).GetStatus(), NKikimrProto::NODATA);
+                                    UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(record.GetResult(1).GetBlobID()), otherId);
+                                    record.MutableResult(1)->SetDoNotKeep(true);
+                                    record.MutableResult(1)->SetCookie(0);
+                                    record.MutableResult()->SwapElements(0, 1);
+                                    break;
+                            }
+                            changedReply = true;
                         }
                     }
                     return true;
@@ -1061,22 +1166,30 @@ Y_UNIT_TEST_SUITE(Donor) {
                 const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(readEdge);
                 env.Runtime->FilterFunction = {};
 
-                UNIT_ASSERT(sawNotYet);
+                UNIT_ASSERT(sawNotYet && changedReply);
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
-                UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.ResultSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.ResultSize(), numItems);
                 const auto& item = res->Get()->Record.GetResult(0);
-                UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), resolved ? NKikimrProto::OK : NKikimrProto::NOT_YET);
                 UNIT_ASSERT_VALUES_EQUAL(item.GetCookie(), cookie);
                 UNIT_ASSERT_VALUES_EQUAL(LogoBlobIDFromLogoBlobID(item.GetBlobID()), id);
-                UNIT_ASSERT(item.GetDoNotKeep() && !item.GetKeep());
-                if (indexOnly) {
+                UNIT_ASSERT_VALUES_EQUAL(item.GetKeep(), reply == EReply::CookieOfOtherItem);
+                UNIT_ASSERT_VALUES_EQUAL(item.GetDoNotKeep(), reply != EReply::CookieOfOtherItem);
+                if (!resolved) {
+                    UNIT_ASSERT(!res->Get()->HasBlob(item));
+                } else if (indexOnly) {
                     UNIT_ASSERT(!res->Get()->HasBlob(item));
                     UNIT_ASSERT_VALUES_EQUAL(item.PartsSize(), 1);
                     UNIT_ASSERT_VALUES_EQUAL(item.GetParts(0), vdiskLogoBlobId.PartId());
                 } else {
                     UNIT_ASSERT_VALUES_EQUAL(res->Get()->GetBlobSize(item), info->Type.PartSize(vdiskLogoBlobId));
                 }
-            }
+            };
+            checkRead(false, EReply::InvalidCookies);
+            checkRead(false, EReply::InvalidPayload);
+            checkRead(false, EReply::CookieOfOtherItem);
+            checkRead(false, EReply::Valid);
+            checkRead(true, EReply::Valid);
         });
 
         // Check disk request AsyncRead from donor for replication

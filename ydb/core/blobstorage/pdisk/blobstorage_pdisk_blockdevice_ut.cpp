@@ -188,6 +188,184 @@ void RunWriteTestWithSectorMap(NSectorMap::EDiskMode diskMode, ui64 diskSize, ui
 
 Y_UNIT_TEST_SUITE(TBlockDeviceTest) {
 
+    // UseSubmitGetThread serializes Submit and GetEvents on the same thread.
+    struct TTestIoFactory : TIoContextFactoryOSS {
+        struct TContext : IAsyncIoContext {
+            std::unique_ptr<IAsyncIoContext> Inner;
+            const TTestIoFactory& Factory;
+            ui32 Submitted = 0;
+
+            TContext(std::unique_ptr<IAsyncIoContext> inner, const TTestIoFactory& factory)
+                : Inner(std::move(inner))
+                , Factory(factory)
+            {}
+
+            EIoResult Submit(IAsyncIoOperation* op, ICallback* callback) override {
+                const auto result = Inner->Submit(op, callback);
+                if (result == EIoResult::Ok) {
+                    ++Submitted;
+                }
+                return result;
+            }
+
+            i64 GetEvents(ui64 min, ui64 max, TAsyncIoOperationResult* events, TDuration timeout) override {
+                if (Factory.DelayFirstWrite && Submitted == 1 && TInstant::Now() < Factory.Deadline) {
+                    return 0;
+                }
+                if (!Factory.DelayFirstWrite && Submitted && !Factory.ErrorInjected) {
+                    Factory.ErrorInjected = true;
+                    return -static_cast<i64>(EIoResult::IOError);
+                }
+                return Inner->GetEvents(min, max, events, timeout);
+            }
+
+            IAsyncIoOperation* CreateAsyncIoOperation(void* cookie, TReqId id, NWilson::TTraceId* trace) override {
+                return Inner->CreateAsyncIoOperation(cookie, id, trace);
+            }
+            void DestroyAsyncIoOperation(IAsyncIoOperation* op) override { Inner->DestroyAsyncIoOperation(op); }
+            void PreparePRead(IAsyncIoOperation* op, void* data, size_t size, size_t offset) override {
+                Inner->PreparePRead(op, data, size, offset);
+            }
+            void PreparePWrite(IAsyncIoOperation* op, const void* data, size_t size, size_t offset) override {
+                Inner->PreparePWrite(op, data, size, offset);
+            }
+            void PreparePTrim(IAsyncIoOperation* op, ui64 size, ui64 offset) override { Inner->PreparePTrim(op, size, offset); }
+            bool DoTrim(IAsyncIoOperation* op) override { return Inner->DoTrim(op); }
+            EIoResult Setup(ui64 max, bool lock) override { return Inner->Setup(max, lock); }
+            EIoResult Destroy() override { return Inner->Destroy(); }
+            void InitializeMonitoring(TPDiskMon& mon) override { Inner->InitializeMonitoring(mon); }
+            void SetActorSystem(TActorSystem* sys) override { Inner->SetActorSystem(sys); }
+            int GetLastErrno() override { return Inner->GetLastErrno(); }
+            TString GetPDiskInfo() override { return Inner->GetPDiskInfo(); }
+            TFileHandle* GetFileHandle() override { return Inner->GetFileHandle(); }
+            void OnAsyncIoOperationCompletion(IAsyncIoOperation* op) override { Inner->OnAsyncIoOperationCompletion(op); }
+        };
+
+        bool DelayFirstWrite = false;
+        const TInstant Deadline = TInstant::Now() + TDuration::Seconds(10);
+        mutable bool ErrorInjected = false;
+
+        std::unique_ptr<IAsyncIoContext> CreateAsyncIoContext(const TString& path, ui32 id,
+                TDeviceMode::TFlags flags, TIntrusivePtr<TSectorMap> map) const override {
+            return std::make_unique<TContext>(TIoContextFactoryOSS::CreateAsyncIoContext(path, id, flags, map), *this);
+        }
+    };
+
+    Y_UNIT_TEST(GetEventsErrorDoesNotPreventShutdown) {
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TTestIoFactory factory;
+        TActorSystemCreator creator;
+        creator.GetActorSystem()->AppData<TAppData>()->IoContextFactory = &factory;
+        TIntrusivePtr<TSectorMap> map = new TSectorMap(4_MB, NSectorMap::DM_NONE);
+        TAlignedData data(4096);
+        memset(data.Get(), 0, data.Size());
+        TAtomic completed = 0;
+        THolder<IBlockDevice> device(CreateRealBlockDeviceWithDefaults("", mon, TDeviceMode::UseSubmitGetThread,
+                map, creator.GetActorSystem()));
+        device->PwriteAsync(data.Get(), data.Size(), 0, new TCompletionWorkerWithCounter(completed), {}, nullptr);
+        WaitForValue(&completed, TDuration::Seconds(10), 1);
+        device.Destroy();
+        UNIT_ASSERT(factory.ErrorInjected);
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(completed), 1);
+    }
+
+    void CheckDelayedFlushes(bool useBytes, ui32 inFlight, ui32 flushCount) {
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TTestIoFactory factory;
+        factory.DelayFirstWrite = true;
+        TActorSystemCreator creator;
+        creator.GetActorSystem()->AppData<TAppData>()->IoContextFactory = &factory;
+        TIntrusivePtr<TSectorMap> map = new TSectorMap(4_MB, NSectorMap::DM_NONE);
+        TAlignedData data(4096);
+        memset(data.Get(), 0, data.Size());
+        TAtomic writes = 0;
+        struct TRecordFlush : TCompletionAction {
+            TVector<ui64>& Order;
+            explicit TRecordFlush(TVector<ui64>& order)
+                : Order(order)
+            {}
+
+            void Exec(TActorSystem*) override {
+                Order.push_back(OperationIdx);
+                delete this;
+            }
+
+            void Release(TActorSystem*) override {
+                delete this;
+            }
+        };
+        TVector<ui64> flushes;
+        THolder<IBlockDevice> device(CreateRealBlockDevice("", mon, 0, 0, inFlight, TDeviceMode::UseSubmitGetThread,
+                8, 0, map, 512_KB, nullptr, false, useBytes));
+        device->Initialize(std::make_shared<TPDiskCtx>(creator.GetActorSystem()));
+
+        // Zero-length flushes complete inline on the submit/get thread. Hold the first write's
+        // completion until the second write reaches the backend, parking every intervening flush.
+        auto* write = new TCompletionWorkerWithCounter(writes);
+        write->FlushAction = new TRecordFlush(flushes);
+        device->PwriteAsync(data.Get(), data.Size(), 0, write, {}, nullptr);
+        for (ui32 i = 0; i < flushCount; ++i) {
+            device->FlushAsync(new TRecordFlush(flushes), {});
+        }
+        device->PwriteSync(data.Get(), data.Size(), data.Size(), {}, nullptr);
+        UNIT_ASSERT(TInstant::Now() < factory.Deadline);
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(writes), 1);
+        device.Destroy();
+        UNIT_ASSERT_VALUES_EQUAL(mon.DeviceInFlightReads->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(flushes.size(), flushCount + 1);
+        for (ui32 i = 0; i <= flushCount; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(flushes[i], i + 1);
+        }
+    }
+
+    Y_UNIT_TEST(DelayedFlushesDefaultWindow) {
+        CheckDelayedFlushes(false, 128, 126);
+    }
+
+    Y_UNIT_TEST(DelayedFlushesLargeWindow) {
+        CheckDelayedFlushes(false, 512, 300);
+    }
+
+    Y_UNIT_TEST(DelayedFlushesBytesFlightControl) {
+        CheckDelayedFlushes(true, 128, 600);
+    }
+
+    Y_UNIT_TEST(InvalidDeviceFlags) {
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TActorSystemCreator creator;
+        auto create = [&](TDeviceMode::TFlags flags) {
+            return THolder<IBlockDevice>(CreateRealBlockDeviceWithDefaults("", mon, flags, nullptr, creator.GetActorSystem()));
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(create(TDeviceMode::UseShmem), yexception,
+                "Error in device flags: PDisk on shared memory is not supported now");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(create(TDeviceMode::UseSpdk | TDeviceMode::UseShmem), yexception,
+                "Error in device flags: Spdk cannot be used on top of shmem device");
+    }
+
+    Y_UNIT_TEST(RejectedTrimReleasesCompletion) {
+        struct TTrimCompletion : TCompletionWorkerWithCounter {
+            using TCompletionWorkerWithCounter::TCompletionWorkerWithCounter;
+
+            void Exec(TActorSystem*) override {
+                UNIT_FAIL("Rejected trim reported success");
+            }
+        };
+
+        TPDiskMon mon(new ::NMonitoring::TDynamicCounters, 0, nullptr);
+        TActorSystemCreator creator;
+        TAtomic released = 0;
+        TIntrusivePtr<TSectorMap> sectorMap = new TSectorMap(4_MB, NSectorMap::DM_NONE);
+        THolder<IBlockDevice> device(CreateRealBlockDevice("", mon, 0, 0, 4, TDeviceMode::None, 8, 1, sectorMap));
+        device->TrimAsync(4096, 0, new TTrimCompletion(released), {});
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(released), 1);
+
+        device->Initialize(std::make_shared<TPDiskCtx>(creator.GetActorSystem()));
+        UNIT_ASSERT(device->IsGood());
+        device->Stop();
+        device->TrimAsync(4096, 0, new TTrimCompletion(released), {});
+        UNIT_ASSERT_VALUES_EQUAL(AtomicGet(released), 2);
+    }
+
     Y_UNIT_TEST(TestDeviceWithSubmitGetThread) {
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> counters = new ::NMonitoring::TDynamicCounters;
         THolder<TPDiskMon> mon(new TPDiskMon(counters, 0, nullptr));

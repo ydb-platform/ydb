@@ -112,6 +112,8 @@ void TClusterDirectoryBase<TConnection>::RemoveCluster(const std::string& name)
         for (auto cellTag : cellTags) {
             YT_VERIFY(CellTagToCluster_.erase(cellTag) == 1);
         }
+        GuardedClearClusterState(name);
+
         auto Logger = HiveClientLogger;
         YT_TLOG_DEBUG("Remote cluster unregistered")
             .With("Name", name)
@@ -128,6 +130,14 @@ template <std::derived_from<NApi::IConnection> TConnection>
 void TClusterDirectoryBase<TConnection>::Clear()
 {
     auto guard = Guard(Lock_);
+    GuardedClear();
+}
+
+template <std::derived_from<NApi::IConnection> TConnection>
+void TClusterDirectoryBase<TConnection>::GuardedClear()
+{
+    YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+
     CellTagToCluster_.clear();
     NameToCluster_.clear();
     ClusterTvmIds_.clear();
@@ -154,6 +164,7 @@ TError TClusterDirectoryBase<TConnection>::TryUpdateCluster(const std::string& n
         auto addNewCluster = [&] (const TCluster& cluster) {
             for (auto cellTag : GetCellTags(cluster)) {
                 if (CellTagToCluster_.contains(cellTag)) {
+                    GuardedClearClusterState(name);
                     THROW_ERROR_EXCEPTION("Duplicate cell tag %Qv", cellTag)
                         .With("first_cluster_name", CellTagToCluster_[cellTag].Name)
                         .With("second_cluster_name", name);
@@ -294,11 +305,26 @@ std::optional<typename TClusterDirectoryBase<TConnection>::TCluster> TClusterDir
     const std::string& name) const
 {
     auto guard = Guard(Lock_);
+    return GuardedFindCluster(name);
+}
+
+template <std::derived_from<NApi::IConnection> TConnection>
+std::optional<typename TClusterDirectoryBase<TConnection>::TCluster> TClusterDirectoryBase<TConnection>::GuardedFindCluster(
+    const std::string& name) const
+{
+    YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
     auto it = NameToCluster_.find(name);
     if (it == NameToCluster_.end()) {
         return std::nullopt;
     }
     return it->second;
+}
+
+template <std::derived_from<NApi::IConnection> TConnection>
+std::vector<typename TClusterDirectoryBase<TConnection>::TCluster> TClusterDirectoryBase<TConnection>::GuardedGetClusters() const
+{
+    YT_ASSERT_SPINLOCK_AFFINITY(Lock_);
+    return GetValues(NameToCluster_);
 }
 
 template <std::derived_from<NApi::IConnection> TConnection>
@@ -334,6 +360,10 @@ NObjectClient::TCellTagList TClusterDirectoryBase<TConnection>::GetCellTags(
 {
     return {cluster.Connection->GetClusterTag()};
 }
+
+template <std::derived_from<NApi::IConnection> TConnection>
+void TClusterDirectoryBase<TConnection>::GuardedClearClusterState(const std::string& /*name*/)
+{ }
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -261,7 +261,7 @@ bool IsCdcConsumerRemoval(const TPath& path, const NKikimrSchemeOp::TPersQueueGr
         return false;
     }
 
-    if (alter.HasTotalGroupCount() || alter.HasBootstrapConfig() || alter.HasAllocate()) {
+    if (alter.HasTotalGroupCount() || alter.HasBootstrapConfig()) {
         return false;
     }
 
@@ -908,9 +908,8 @@ struct TSchemeShard::TTxOperationPlanStep: public NTabletFlatExecutor::TTransact
                 }
 
                 TOperationContext context{Self, txc, ctx, OnComplete, DbChanges};
-                THolder<TEvPrivate::TEvOperationPlan> msg = MakeHolder<TEvPrivate::TEvOperationPlan>(ui64(step), ui64(txId));
-                TEvPrivate::TEvOperationPlan::TPtr personalEv = (TEventHandle<TEvPrivate::TEvOperationPlan>*) new IEventHandle(
-                            context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+                auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvOperationPlan>(IEventHandle::Create(
+                    context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvOperationPlan>(ui64(step), ui64(txId))));
 
                 operation->Parts.at(partIdx)->HandleReply(personalEv, context);
             }

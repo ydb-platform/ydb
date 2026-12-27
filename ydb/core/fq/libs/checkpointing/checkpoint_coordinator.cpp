@@ -117,7 +117,7 @@ void TCheckpointCoordinator::Handle(NFq::TEvCheckpointCoordinator::TEvReadyState
 
     YDB_LOG_DEBUG("Send TEvRegisterCoordinatorRequest",
         {"coordinatorId", CoordinatorId});
-    Send(StorageProxy, new TEvCheckpointStorage::TEvRegisterCoordinatorRequest(CoordinatorId), IEventHandle::FlagTrackDelivery);
+    Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvRegisterCoordinatorRequest>(CoordinatorId), IEventHandle::FlagTrackDelivery);
 }
 
 void TCheckpointCoordinator::ScheduleNextCheckpoint() {
@@ -141,7 +141,7 @@ void TCheckpointCoordinator::ScheduleNextCheckpoint() {
         if (!ScheduleCheckpointContext.WaitScheduleNextCheckpointEventForCheckpointStartAt) {
             ScheduleCheckpointContext.WaitScheduleNextCheckpointEventForCheckpointStartAt = true;
             Schedule(ScheduleCheckpointContext.NextCheckpointStartAt,
-                new TEvCheckpointCoordinator::TEvScheduleCheckpointing(/* waitStatistics */ false));
+                NActors::NewEvent<TEvCheckpointCoordinator::TEvScheduleCheckpointing>(/* waitStatistics */ false));
         }
         return;
     }
@@ -157,7 +157,7 @@ void TCheckpointCoordinator::ScheduleNextCheckpoint() {
             ScheduleCheckpointContext.WaitScheduleNextCheckpointEventForStatistics = true;
             Schedule(ScheduleCheckpointContext.MetricsReportedAt +
                          std::max(checkpointPeriod, TScheduleCheckpointContext::MIN_METRICS_REPORT_GRANULARITY),
-                new TEvCheckpointCoordinator::TEvScheduleCheckpointing(/* waitStatistics */ true));
+                NActors::NewEvent<TEvCheckpointCoordinator::TEvScheduleCheckpointing>(/* waitStatistics */ true));
         }
         return;
     }
@@ -239,9 +239,9 @@ void TCheckpointCoordinator::Handle(const TEvCheckpointStorage::TEvRegisterCoord
             {"coordinatorId", CoordinatorId},
             {"stateLoadMode", FederatedQuery::StateLoadMode_Name(StateLoadMode)},
             {"loadGraphDescription", loadGraphDescription});
-        Send(StorageProxy, new TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest(CoordinatorId.GraphId,
-                               { ECheckpointStatus::PendingCommit, ECheckpointStatus::Completed }, 1, loadGraphDescription),
-            IEventHandle::FlagTrackDelivery);
+        Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest>(CoordinatorId.GraphId,
+                               TVector<ECheckpointStatus>{ ECheckpointStatus::PendingCommit, ECheckpointStatus::Completed }, 1,
+                               loadGraphDescription), IEventHandle::FlagTrackDelivery);
     } else if (StateLoadMode == FederatedQuery::StateLoadMode::EMPTY) {
         ++*Metrics.StartedFromEmptyCheckpoint;
         CheckpointIdGenerator = std::make_unique<TCheckpointIdGenerator>(CoordinatorId);
@@ -384,7 +384,7 @@ void TCheckpointCoordinator::RestoreFromStateLoadPlan(TMaybe<TCheckpointMetadata
         OnError(NYql::NDqProto::StatusIds::BAD_REQUEST, "Can't restore from plan given", issues);
         co_return;
     } else if (issues) {   // Report as transient issues
-        Send(RunActorId, new NFq::TEvCheckpointCoordinator::TEvRaiseTransientIssues(std::move(issues)));
+        Send(RunActorId, NActors::NewEvent<NFq::TEvCheckpointCoordinator::TEvRaiseTransientIssues>(std::move(issues)));
     }
 
     YDB_LOG_INFO("Going to restore task states from plan",
@@ -516,12 +516,12 @@ void TCheckpointCoordinator::InitCheckpoint() {
 
     std::unique_ptr<TEvCheckpointStorage::TEvCreateCheckpointRequest> req;
     if (GraphDescId) {
-        req = std::make_unique<TEvCheckpointStorage::TEvCreateCheckpointRequest>(
+        req = NActors::MakeEventUnique<TEvCheckpointStorage::TEvCreateCheckpointRequest>(
             CoordinatorId, nextCheckpointId, ActorsToWaitForSet.size(), GraphDescId);
     } else {
         NProto::TCheckpointGraphDescription graphDesc;
         graphDesc.MutableGraph()->CopyFrom(GraphParams);
-        req = std::make_unique<TEvCheckpointStorage::TEvCreateCheckpointRequest>(
+        req = NActors::MakeEventUnique<TEvCheckpointStorage::TEvCreateCheckpointRequest>(
             CoordinatorId, nextCheckpointId, ActorsToWaitForSet.size(), graphDesc);
     }
 
@@ -670,14 +670,14 @@ void TCheckpointCoordinator::Handle(const NYql::NDq::TEvDqCompute::TEvSaveTaskSt
                 {"coordinatorId", CoordinatorId},
                 {"checkpointId", checkpointId});
             CheckpointingSnapshotRotationIndex = CheckpointingSnapshotRotationPeriod;   // Next checkpoint is snapshot.
-            Send(StorageProxy, new TEvCheckpointStorage::TEvAbortCheckpointRequest(CoordinatorId, checkpointId, "Can't save node state"),
-                IEventHandle::FlagTrackDelivery);
+            Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointRequest>(CoordinatorId, checkpointId,
+                                   "Can't save node state"), IEventHandle::FlagTrackDelivery);
             FailedZeroCheckpoint = InitingZeroCheckpoint;
         } else {
             YDB_LOG_INFO("Got all acks, changing checkpoint status to 'PendingCommit'",
                 {"coordinatorId", CoordinatorId},
                 {"checkpointId", checkpointId});
-            Send(StorageProxy, new TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusRequest(CoordinatorId, checkpointId,
+            Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusRequest>(CoordinatorId, checkpointId,
                                    checkpoint.GetStats().StateSize), IEventHandle::FlagTrackDelivery);
         }
     }
@@ -723,7 +723,7 @@ void TCheckpointCoordinator::Handle(const TEvCheckpointStorage::TEvSetCheckpoint
 
     // Fact of completed zero checkpoint must be saved after checkpoint become available for restoration as own checkpoint
     if (InitingZeroCheckpoint) {
-        Send(RunActorId, new TEvCheckpointCoordinator::TEvZeroCheckpointDone());
+        Send(RunActorId, NActors::NewEvent<TEvCheckpointCoordinator::TEvZeroCheckpointDone>());
     }
 }
 
@@ -761,7 +761,7 @@ void TCheckpointCoordinator::Handle(const NYql::NDq::TEvDqCompute::TEvStateCommi
         auto durationMs = (TInstant::Now() - stats.CreatedAt).MilliSeconds();
         Metrics.LastCheckpointBarrierDeliveryTimeMillis->Set(durationMs);
         Metrics.CheckpointBarrierDeliveryTimeMillis->Collect(durationMs);
-        Send(StorageProxy, new TEvCheckpointStorage::TEvCompleteCheckpointRequest(CoordinatorId, checkpointId, stats.StateSize,
+        Send(StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvCompleteCheckpointRequest>(CoordinatorId, checkpointId, stats.StateSize,
                                checkpoint.GetType()), IEventHandle::FlagTrackDelivery);
     }
 }

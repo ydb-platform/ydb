@@ -243,10 +243,10 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
                 if (pr.second.LockId == lockId && pr.second.OtherLockId == otherLockId) {
                     ui32 nodeIndex = pr.first.Sender.NodeId() - Runtime.GetNodeId(0);
                     Runtime.Send(
-                        new IEventHandle(
+                        IEventHandle::Create(
                             pr.first.Sender,
                             TActorId(),
-                            new TEvLongTxService::TEvWaitingLockDeadlock(pr.first.Id)),
+                            NActors::NewEvent<TEvLongTxService::TEvWaitingLockDeadlock>(pr.first.Id)),
                         nodeIndex, /* viaActorSystem */ true);
                 }
             }

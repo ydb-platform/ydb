@@ -195,19 +195,19 @@ TIntrusivePtr<IOperator> ExpandMultiDistinct(const TIntrusivePtr<TOpAggregate>& 
     }
 
     // The input is consumed once per partial aggregation, each through its own
-    // Replicate port. Non-primary ports expose fresh IDs.
+    // Replicate output. Non-primary outputs expose fresh IDs.
     const auto hub = TReplicate::Create(aggregate->GetInput(), pos, registry);
     TVector<TIntrusivePtr<IOperator>> unionAllInputs;
     const auto addPartialResult = [&](const TUnorderedIUs& outputs, bool isDistinct) {
-        const auto port = hub->AddOutput();
-        const auto* rebindings = port->IsPrimary() ? nullptr : &port->GetRebindings();
+        const auto replicateOutput = hub->AddOutput();
+        const auto* rebindings = replicateOutput->IsPrimary() ? nullptr : &replicateOutput->GetRebindings();
         const auto rebind = [&](TInfoUnitId id) { return rebindings ? *rebindings->Find(id) : id; };
         TOrderedIUs<> keyColumns;
         for (const auto key : aggregate->GetKeyColumns().Items()) {
             keyColumns.Append(rebind(key));
         }
 
-        TIntrusivePtr<IOperator> partialResult = port;
+        TIntrusivePtr<IOperator> partialResult = replicateOutput;
         if (isDistinct) {
             // Aggregation column + keys.
             TOrderedIUs<> distColumns = keyColumns;

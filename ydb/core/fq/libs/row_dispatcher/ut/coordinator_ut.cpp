@@ -113,8 +113,8 @@ public:
         for (ui32 i = 0; i < nodesCount; ++i) {
             nodes.push_back(i);
         }
-        Runtime.Send(
-            new NActors::IEventHandle(Coordinator, Nameservice, new TEvTenantNodeEnumerator::TEvLookupResult("TenantName", std::move(nodes))));
+        Runtime.Send(NActors::IEventHandle::Create(
+            Coordinator, Nameservice, NActors::NewEvent<TEvTenantNodeEnumerator::TEvLookupResult>("TenantName", std::move(nodes))));
     }
 
     TActorSystemStub actorSystemStub;
@@ -262,8 +262,8 @@ Y_UNIT_TEST_SUITE(CoordinatorTests) {
         auto result1 = ExpectResult(ReadActor1);
         UNIT_ASSERT(result1.PartitionsSize() == 3);
 
-        auto event = new NActors::TEvInterconnect::TEvNodeDisconnected(RowDispatcher2Id.NodeId());
-        Runtime.Send(new NActors::IEventHandle(Coordinator, RowDispatcher2Id, event));
+        auto event = NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(RowDispatcher2Id.NodeId());
+        Runtime.Send(NActors::IEventHandle::Create(Coordinator, RowDispatcher2Id, event));
 
         ExpectDistributionReset(ReadActor1);
 

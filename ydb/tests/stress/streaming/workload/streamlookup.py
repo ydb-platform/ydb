@@ -16,6 +16,8 @@ import time
 from typing import TYPE_CHECKING, Iterable, Mapping, TypedDict
 from urllib.request import urlopen
 
+from .checkpoints import completed_checkpoints
+
 if TYPE_CHECKING:
     from ydb.topic import TopicReader, TopicWriter
 
@@ -421,21 +423,8 @@ class StreamLookupWorkload:
         logger.info("SLJ lookup error and recovery verified")
 
     def completed_checkpoints(self) -> Counter[str]:
-        counts: Counter[str] = Counter()
         paths = {self.query_path(s): s.name for s in SCENARIOS}
-        for endpoint in self.monitoring_endpoints:
-            with urlopen(endpoint.rstrip("/") + "/counters/counters=kqp/json", timeout=10) as response:
-                data = json.load(response)
-            for metric in data.get("metrics", data.get("sensors", [])):
-                labels = metric["labels"]
-                name = paths.get(labels.get("path"))
-                if (
-                    name
-                    and labels.get("subsystem") == "checkpoint_coordinator"
-                    and labels.get("sensor") == "CompletedCheckpoints"
-                ):
-                    counts[name] += metric.get("value", 0)
-        return counts
+        return completed_checkpoints(self.monitoring_endpoints, paths)
 
     def retry_counts(self) -> dict[str, int]:
         rows = self.pool.execute_with_retries(

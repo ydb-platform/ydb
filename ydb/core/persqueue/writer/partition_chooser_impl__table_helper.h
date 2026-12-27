@@ -42,7 +42,7 @@ public:
         return SeqNo_;
     }
 
-    [[nodiscard]] bool Initialize(const TActorContext& ctx, const TString& sourceId) {
+    [[nodiscard]] bool Initialize(const TActorContext& ctx, const TString& sourceId, bool isServerless) {
         const auto& pqConfig = AppData(ctx)->PQConfig;
 
         TableGeneration = pqConfig.GetTopicsAreFirstClassCitizen() ? ESourceIdTableGeneration::PartitionMapping
@@ -50,7 +50,8 @@ public:
 
         const bool mappingByIdEnabled = TopicId != 0 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById();
 
-        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen()
+        // Relative topic names and local path IDs can coincide across serverless databases.
+        const TString topicUniqueId = pqConfig.GetTopicsAreFirstClassCitizen() && !isServerless
             ? RelativePath + "+" + ToString(TopicId)
             : ToString(OwnerId) + "+" + ToString(TopicId);
         TopicKey = mappingByIdEnabled ? topicUniqueId : TopicName;
@@ -91,7 +92,7 @@ public:
     void UseLocalTable(const TString& database) {
         DatabaseOverride = database;
         LegacyKeySelectEnabled = false;
-        // The local table uses the first-class topic key format.
+        // The local table is scoped to the topic's database.
         TableGeneration = ESourceIdTableGeneration::PartitionMapping;
         if (TopicId) {
             TopicKey = RelativePath + "+" + ToString(TopicId);
@@ -260,8 +261,7 @@ public:
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         if (mode == EUpdateMode::AccessTimeReturning) {
-            ev->Record.MutableRequest()->SetQuery(GetUpdateAccessTimeQueryFromPath(
-                AppData(ctx)->PQConfig.GetSourceIdTablePath(), TableGeneration, /*returnPartition=*/true));
+            ev->Record.MutableRequest()->SetQuery(UpdateAccessTimeReturningQuery);
         } else {
             ev->Record.MutableRequest()->SetQuery(mode == EUpdateMode::Upsert || (mode == EUpdateMode::Auto && TxId)
                 ? UpdateQuery : UpdateAccessTimeQuery);
@@ -321,6 +321,7 @@ private:
         SelectQuery = GetSelectSourceIdQueryFromPath(path, TableGeneration);
         UpdateQuery = GetUpdateSourceIdQueryFromPath(path, TableGeneration);
         UpdateAccessTimeQuery = GetUpdateAccessTimeQueryFromPath(path, TableGeneration);
+        UpdateAccessTimeReturningQuery = GetUpdateAccessTimeQueryFromPath(path, TableGeneration, /*returnPartition=*/true);
     }
 
     TString DatabaseOverride;
@@ -393,6 +394,7 @@ private:
     TString SelectQuery;
     TString UpdateQuery;
     TString UpdateAccessTimeQuery;
+    TString UpdateAccessTimeReturningQuery;
 
     TString KqpSessionId;
     TString TxId;

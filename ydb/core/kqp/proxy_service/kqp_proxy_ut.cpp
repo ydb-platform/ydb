@@ -89,7 +89,7 @@ public:
 
     void Bootstrap() {
         Updater->SetRequestState(State, TActivationContext::Now());
-        Send(Edge, new TEvents::TEvWakeup());
+        Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         PassAway();
     }
 
@@ -110,7 +110,7 @@ void ReportWmState(TTestActorRuntime& runtime,
 void CheckNoWmNotifications(TTestActorRuntime& runtime, const TActorId& recipient) {
     // The runtime observer does not see deliveries to edge actors. Inspect the
     // recipient queue up to a marker after the operation under test completes.
-    runtime.Send(new IEventHandle(recipient, {}, new TEvents::TEvWakeup()));
+    runtime.Send(IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
     runtime.WaitForEdgeEvents([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& event) {
         UNIT_ASSERT_C(event->GetTypeRewrite() != NWorkloadManager::TEvWmStateChanged::EventType,
                       "Unexpected WM notification");
@@ -120,7 +120,7 @@ void CheckNoWmNotifications(TTestActorRuntime& runtime, const TActorId& recipien
 
 THolder<TEvKqp::TEvQueryRequest> MakeWmQuery(const TString& sessionId, const TString& text,
                                           ui64 timeoutMs = 10000) {
-    auto event = MakeHolder<TEvKqp::TEvQueryRequest>();
+    auto event = THolder(NActors::NewEvent<TEvKqp::TEvQueryRequest>());
     auto* request = event->Record.MutableRequest();
     request->SetSessionId(sessionId);
     request->SetDatabase("/Root");
@@ -158,11 +158,10 @@ void CheckWmAdmissionResult(ui32 issueCode, bool cancel, bool delayed = false) {
     updater->SetStateObserver(observer, 101);
     const auto handler = runtime.Register(WM::CreatePoolHandlerActor(
         "/Root", "pool", pool, MakeIntrusive<NMonitoring::TDynamicCounters>()));
-    runtime.Send(new IEventHandle(service, worker,
-        new WM::TEvPlaceRequestIntoPool(1, "/Root", "session", "pool", nullptr, "SELECT 1;", updater)));
+    runtime.Send(IEventHandle::Create(service, worker,
+        NActors::NewEvent<WM::TEvPlaceRequestIntoPool>(1, "/Root", "session", "pool", nullptr, "SELECT 1;", updater)));
     auto placement = runtime.GrabEdgeEvent<WM::TEvPlaceRequestIntoPool>(service);
-    runtime.Send(new IEventHandle(handler, service, new WM::TEvPrivate::TEvResolvePoolResponse(
-        Ydb::StatusIds::SUCCESS, pool, {}, false, std::move(placement))));
+    runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvResolvePoolResponse>(Ydb::StatusIds::SUCCESS, pool, NKikimr::TPathId{}, false, std::move(placement))));
     auto pending = runtime.GrabEdgeEvent<WM::TEvWmStateChanged>(observer);
     UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(pending->Get()->State), static_cast<ui32>(EState::PENDING));
 
@@ -184,16 +183,14 @@ void CheckWmAdmissionResult(ui32 issueCode, bool cancel, bool delayed = false) {
         // CleanupRequired, so cancellation must wait for the cleanup response.
         WM::TPoolStateDescription poolState;
         poolState.RunningRequests = 1;
-        runtime.Send(new IEventHandle(handler, service, new WM::TEvPrivate::TEvRefreshPoolStateResponse(
-            Ydb::StatusIds::SUCCESS, poolState, {})));
-        runtime.Send(new IEventHandle(handler, service, new WM::TEvPrivate::TEvDelayRequestResponse(
-            Ydb::StatusIds::SUCCESS, "session", {})));
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvRefreshPoolStateResponse>(Ydb::StatusIds::SUCCESS, poolState, NYql::TIssues{})));
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvDelayRequestResponse>(Ydb::StatusIds::SUCCESS, "session", NYql::TIssues{})));
         auto queued = runtime.GrabEdgeEvent<WM::TEvWmStateChanged>(observer);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(queued->Get()->State), static_cast<ui32>(EState::DELAYED));
     }
 
     if (cancel) {
-        runtime.Send(new IEventHandle(handler, service, new WM::TEvPrivate::TEvCancelRequest("session")), 0, true);
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvCancelRequest>("session")), 0, true);
     } else {
         NYql::TIssues issues;
         if (issueCode) {
@@ -201,7 +198,7 @@ void CheckWmAdmissionResult(ui32 issueCode, bool cancel, bool delayed = false) {
             issue.SetCode(issueCode, NYql::TSeverityIds::S_ERROR);
             issues.AddIssue(issue);
         }
-        runtime.Send(new IEventHandle(handler, service, new WM::TEvPrivate::TEvDelayRequestResponse(
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvDelayRequestResponse>(
             issueCode ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::OVERLOADED,
             "session", issues)));
     }
@@ -209,8 +206,7 @@ void CheckWmAdmissionResult(ui32 issueCode, bool cancel, bool delayed = false) {
         runtime.WaitFor("cancellation waits for FIFO cleanup", [&] { return cancelHandled; });
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(updater->GetState()), static_cast<ui32>(EState::DELAYED));
         CheckNoWmNotifications(runtime, observer);
-        runtime.Send(new IEventHandle(handler, service, new WM::TEvPrivate::TEvCleanupRequestsResponse(
-            Ydb::StatusIds::SUCCESS, std::vector<TString>{"session"}, {})));
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvCleanupRequestsResponse>(Ydb::StatusIds::SUCCESS, std::vector<TString>{"session"}, NYql::TIssues{})));
     }
     auto notification = runtime.GrabEdgeEvent<WM::TEvWmStateChanged>(observer);
     UNIT_ASSERT_VALUES_EQUAL(notification->Cookie, 101);
@@ -241,11 +237,11 @@ public:
     void Bootstrap() {
         Become(&TDatabaseCacheTestActor::StateFunc);
 
-        auto event = MakeHolder<TEvKqp::TEvQueryRequest>();
+        auto event = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         event->Record.MutableRequest()->SetDatabase(Database);
-        Send(SelfId(), event.Release());
+        Send(SelfId(), event.release());
 
-        Schedule(3 * IdleTimeout, new TEvents::TEvWakeup());
+        Schedule(3 * IdleTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvKqp::TEvUpdateDatabaseInfo::TPtr& ev) {
@@ -378,7 +374,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         auto busy = runtime.GrabEdgeEvent<TEvKqp::TEvQueryResponse>(replacementSender);
         UNIT_ASSERT_VALUES_EQUAL(busy->Cookie, 202);
         UNIT_ASSERT_VALUES_EQUAL(busy->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SESSION_BUSY);
-        runtime.Send(new IEventHandle(cleanup->Sender, workload, new WM::TEvCleanupResponse(Ydb::StatusIds::SUCCESS)));
+        runtime.Send(IEventHandle::Create(cleanup->Sender, workload, NActors::NewEvent<WM::TEvCleanupResponse>(Ydb::StatusIds::SUCCESS)));
     }
 
     Y_UNIT_TEST(WmNotificationsDisabledForRemoteSession) {
@@ -402,10 +398,9 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         for (auto state : {EState::PENDING, EState::DELAYED, EState::NONE}) {
             ReportWmState(runtime, placement->Get()->WmSessionUpdater, state, 1);
         }
-        runtime.Send(new IEventHandle(placement->Sender, workload, new WM::TEvContinueRequest(
-            placement->Get()->QueryId, Ydb::StatusIds::OVERLOADED, "pool", {})), 1);
+        runtime.Send(IEventHandle::Create(placement->Sender, workload, NActors::NewEvent<WM::TEvContinueRequest>(placement->Get()->QueryId, Ydb::StatusIds::OVERLOADED, "pool", NKikimr::NResourcePool::TPoolSettings{})), 1);
         auto cleanup = runtime.GrabEdgeEvent<WM::TEvCleanupRequest>(workload);
-        runtime.Send(new IEventHandle(cleanup->Sender, workload, new WM::TEvCleanupResponse(Ydb::StatusIds::SUCCESS)), 1);
+        runtime.Send(IEventHandle::Create(cleanup->Sender, workload, NActors::NewEvent<WM::TEvCleanupResponse>(Ydb::StatusIds::SUCCESS)), 1);
         auto response = runtime.GrabEdgeEvent<TEvKqp::TEvQueryResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 101);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::OVERLOADED);
@@ -491,7 +486,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         TActorId sender = runtime->AllocateEdgeActor();
 
         auto SendBadRequestToSession = [&](const TString& sessionId) {
-            auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT);
@@ -499,7 +494,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
             ev->Record.MutableRequest()->SetKeepSession(true);
             ev->Record.MutableRequest()->SetTimeoutMs(10);
 
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.Release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             TAutoPtr<IEventHandle> handle;
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
@@ -526,7 +521,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         TActorId kqpProxy = MakeKqpProxyID(runtime->GetNodeId(0));
         TActorId sender = runtime->AllocateEdgeActor();
 
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
         //ev->Record.MutableRequest()->SetSessionId(sessionId);
         ev->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
         auto issue = MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, "SomeUniqTextForUt");
@@ -541,7 +536,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         ev->Record.MutableRequest()->SetKeepSession(true);
         ev->Record.MutableRequest()->SetTimeoutMs(10);
 
-        runtime->Send(new IEventHandle(kqpProxy, sender, ev.Release()));
+        runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
         TAutoPtr<IEventHandle> handle;
         auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);
@@ -597,19 +592,19 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         };
 
         auto CreateTable = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
             ev->Record.MutableRequest()->SetQuery(queryText);
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             TAutoPtr<IEventHandle> handle;
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         };
 
         auto SendQuery = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_PREPARE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
@@ -617,7 +612,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
             ev->Record.MutableRequest()->SetKeepSession(true);
             ev->Record.MutableRequest()->SetTimeoutMs(5000);
 
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             TAutoPtr<IEventHandle> handle;
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::TIMEOUT);
@@ -669,14 +664,14 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
 
         {
             TString sessionId = CreateSession(runtime, kqpProxy2, sender);
-            auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT);
             ev->Record.MutableRequest()->SetQuery("SELECT 1; COMMIT;");
             ev->Record.MutableRequest()->SetKeepSession(true);
 
-            runtime->Send(new IEventHandle(kqpProxy1, sender, ev.Release()));
+            runtime->Send(IEventHandle::Create(kqpProxy1, sender, ev.release()));
 
             TAutoPtr<IEventHandle> handle;
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(handle);
@@ -715,13 +710,13 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         const TActorId sender = runtime->AllocateEdgeActor();
 
         auto executeOnWarmingNode = [&](const TString& sessionId) {
-            auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT);
             ev->Record.MutableRequest()->SetQuery("SELECT 1; COMMIT;");
             ev->Record.MutableRequest()->SetKeepSession(true);
-            runtime->Send(new IEventHandle(warmingProxy, sender, ev.Release()));
+            runtime->Send(IEventHandle::Create(warmingProxy, sender, ev.release()));
             return runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender)->Get()->Record.GetYdbStatus();
         };
 
@@ -800,7 +795,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
             {
                 TString sessionId = CreateSession(runtime, kqpProxy2, sender);
                 Cerr << "Created  session " << sessionId << Endl;
-                auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+                auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
                 ev->Record.MutableRequest()->SetSessionId(sessionId);
                 ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
                 ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT);
@@ -808,7 +803,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
                 ev->Record.MutableRequest()->SetKeepSession(true);
                 ev->Record.MutableRequest()->SetTimeoutMs(1);
 
-                runtime->Send(new IEventHandle(kqpProxy1, sender, ev.Release()));
+                runtime->Send(IEventHandle::Create(kqpProxy1, sender, ev.release()));
 
                 TAutoPtr<IEventHandle> handle;
                 auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(handle);
@@ -878,14 +873,14 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
             for (ui32 node = 0; node < nodesCount; ++node) {
                 TActorId kqpProxy = MakeKqpProxyID(runtime->GetNodeId(node));
 
-                auto ev = MakeHolder<TEvKqp::TEvScriptRequest>();
+                auto ev = NActors::MakeEventUnique<TEvKqp::TEvScriptRequest>();
                 auto& req = *ev->Record.MutableRequest();
                 req.SetQuery("SELECT 42");
                 req.SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT);
                 req.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
                 req.SetDatabase(settings.DomainName);
 
-                runtime->Send(new IEventHandle(kqpProxy, edgeActors[node], ev.Release()), node);
+                runtime->Send(IEventHandle::Create(kqpProxy, edgeActors[node], ev.release()), node);
             }
             for (ui32 node = 0; node < nodesCount; ++node) {
                 auto reply = runtime->GrabEdgeEvent<TEvKqp::TEvScriptResponse>(edgeActors[node]);
@@ -907,8 +902,8 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         auto& runtime = *server.Server_->GetRuntime();
         const auto edgeActor = runtime.AllocateEdgeActor();
         const TString database = UnknownDatabase ? "/Root/missing" : "/Root";
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), edgeActor,
-            new TEvFetchScriptResultsRequest(database, "missing-execution", BUILTIN_ACL_ROOT, 0, 0, 1, 0, TInstant::Max())));
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), edgeActor,
+            NActors::NewEvent<TEvFetchScriptResultsRequest>(database, "missing-execution", BUILTIN_ACL_ROOT, 0, 0, 1, 0, TInstant::Max())));
 
         const auto result = runtime.GrabEdgeEvent<TEvFetchScriptResultsResponse>(edgeActor, TDuration::Seconds(10));
         UNIT_ASSERT(result);
@@ -928,8 +923,8 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         NYdb::TKikimrWithGrpcAndRootSchema server(appConfig);
         auto& runtime = *server.Server_->GetRuntime();
         const auto edgeActor = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), edgeActor,
-            new TEvFetchScriptResultsRequest("/Root", "missing-execution", BUILTIN_ACL_ROOT, 0, 0, 1, 0, TInstant::Max())));
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), edgeActor,
+            NActors::NewEvent<TEvFetchScriptResultsRequest>("/Root", "missing-execution", BUILTIN_ACL_ROOT, 0, 0, 1, 0, TInstant::Max())));
 
         const auto result = runtime.GrabEdgeEvent<TEvFetchScriptResultsResponse>(edgeActor, TDuration::Seconds(10));
         UNIT_ASSERT(result);

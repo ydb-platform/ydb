@@ -35,6 +35,7 @@ struct TParseAndAnnotateSettings {
     bool EnableMatchRecognize = false;
     bool EnableOptimization = false;
     bool EnablePeephole = false;
+    bool WithFinalStageRules = false;
     bool EnableKeepWorld = false;
     TLangVersion LangVer = MinLangVersion;
     TStringBuf ExpectedError;
@@ -81,11 +82,11 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
         pipeline.AddCommonOptimization();
     }
     if (settings.EnablePeephole) {
-        pipeline.Add(CreateFunctorTransformer([typeAnnotationContext](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
+        pipeline.Add(CreateFunctorTransformer([typeAnnotationContext, withFinalStageRules = settings.WithFinalStageRules](TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) {
                          bool hasNonDeterministicFunctions = false;
                          // The final stage deliberately removes AssumeUnique and AssumeDistinct.
                          return PeepHoleOptimizeNode(input, output, ctx, *typeAnnotationContext, /*typeAnnotator=*/nullptr,
-                                                     hasNonDeterministicFunctions, {.WithFinalStageRules = false});
+                                                     hasNonDeterministicFunctions, {.WithFinalStageRules = withFinalStageRules});
                      }), "Peephole");
     }
     auto transformer = pipeline.Build();
@@ -464,6 +465,292 @@ Y_UNIT_TEST(SortedOverWideTopSort) {
     CheckConstraint<TSortedConstraintNode>(exprRoot, "Collect", "Sorted(z[desc];x[asc])");
 }
 
+Y_UNIT_TEST(SortedTupleKeyOverNarrowMap) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (AsList (String 'b) (String 'a)))
+        (let wide (ExpandMap (ToFlow list) (lambda '(item) '(item item))))
+        (let sorted (WideSort wide '('('0 (Bool 'False)))))
+        (let narrow (NarrowMap sorted (lambda '(key) (AsStruct '('key key)))))
+        (return (Commit! (Write! world res (Key) (Collect narrow) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TSortedConstraintNode>(exprRoot, "NarrowMap", "Sorted(key[desc])");
+}
+
+Y_UNIT_TEST(Chain1MapRebuildsOneRow) {
+    const TStringBuf rebuilt = "(AsStruct '('k (Member row 'k)) '('v (Int32 '0)))";
+    for (const bool rebuildInit : {false, true}) {
+        const TString query = TStringBuilder() << R"((
+            (let res (DataSink 'result))
+            (let rows (AsList (AsStruct '('k (Int32 '2)) '('v (Int32 '3))) (AsStruct '('k (Int32 '1)) '('v (Int32 '4)))))
+            (let sorted (Sort rows (Bool 'True) (lambda '(row) (Member row 'k))))
+            (let chain (Chain1Map sorted
+                (lambda '(row) )" << (rebuildInit ? rebuilt : "row")
+                                               << R"()
+                (lambda '(row prev) )" << (rebuildInit ? "row" : rebuilt)
+                                               << R"()))
+            (return (Commit! (Write! world res (Key) chain '()) res))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TSortedConstraintNode>(root, "Chain1Map", "Sorted(k[asc])");
+    }
+}
+
+Y_UNIT_TEST(Chain1MapRebuildsNestedKey) {
+    const auto query = R"((
+        (let res (DataSink 'result))
+        (let rows (AsList (AsStruct '('k '((Int32 '2) (Int32 '3)))) (AsStruct '('k '((Int32 '1) (Int32 '4))))))
+        (let sorted (Sort rows (Bool 'True) (lambda '(row) (Nth (Member row 'k) '0))))
+        (let chain (Chain1Map sorted (lambda '(row) row)
+            (lambda '(row prev) (AsStruct '('k '((Nth (Member row 'k) '0) (Int32 '0)))))))
+        (return (Commit! (Write! world res (Key) chain '()) res))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(query, ctx);
+    CheckConstraint<TSortedConstraintNode>(root, "Chain1Map", "Sorted(k/0[asc])");
+}
+
+Y_UNIT_TEST(SortedTupleKeyOverWideChain1Map) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (AsList (String 'b) (String 'a)))
+        (let wide (ExpandMap (ToFlow list) (lambda '(item) '(item item))))
+        (let sorted (WideSort wide '('('0 (Bool 'False)))))
+        (let chain (WideChain1Map sorted (lambda '(key) key) (lambda '(key prev) key)))
+        (let narrow (NarrowMap chain (lambda '(key) key)))
+        (return (Commit! (Write! world res (Key) (Collect narrow) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TSortedConstraintNode>(exprRoot, "WideSort", "Sorted(0[desc])");
+    CheckConstraint<TSortedConstraintNode>(exprRoot, "WideChain1Map", "Sorted(0[desc])");
+}
+
+Y_UNIT_TEST(WideChain1MapDropsUnusedStateAndKeepsSort) {
+    for (const auto projection : {
+             "(NarrowMap chain (lambda '(unused k) (AsStruct '('a k) '('b k))))",
+             "(NarrowMap (Take (WideMap chain (lambda '(unused k) k)) (Uint64 '1)) (lambda '(k) (AsStruct '('a k) '('b k))))",
+         }) {
+        const TString s = TStringBuilder() << R"((
+        (let res (DataSink 'result))
+        (let wide (ExpandMap (ToFlow (AsList (Int32 '1) (Int32 '2))) (lambda '(k) k)))
+        (let sorted (WideSort wide '('('0 (Bool 'False)))))
+        (let chain (WideChain1Map sorted (lambda '(k) k k) (lambda '(k prev key) prev k)))
+        (let result )" << projection << R"()
+        (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+    ))";
+
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(s, ctx, {.EnablePeephole = true, .WithFinalStageRules = true});
+        CheckConstraint<TSortedConstraintNode>(root, "WideChain1Map", "Sorted(0[desc])");
+        CheckConstraint<TSortedConstraintNode>(root, "NarrowMap", "Sorted(a,b[desc])");
+        CheckConstraint<TSortedConstraintNode>(root, "Collect", "Sorted(a,b[desc])");
+    }
+}
+
+Y_UNIT_TEST(WideChain1MapKeyEncodings) {
+    for (const bool sameEncoding : {false, true}) {
+        // ToString(1) and ToBytes(49) both produce the string "1".
+        const TString query = TStringBuilder() << R"((
+            (let res (DataSink 'result))
+            (let rows (AsList (AsStruct '('k (Uint8 '1))) (AsStruct '('k (Uint8 '49)))))
+            (let rows (AssumeDistinct (AssumeUnique rows '('k)) '('k)))
+            (let wide (ExpandMap (ToFlow rows) (lambda '(row) (Member row 'k))))
+            (let chain (WideChain1Map wide (lambda '(a) (ToString a))
+                (lambda '(a prev) ()" << (sameEncoding ? "ToString" : "ToBytes")
+                                               << R"( a))))
+            (let result (NarrowMap chain (lambda '(key) (AsStruct '('key key)))))
+            (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", sameEncoding ? "Unique((key))" : "");
+        CheckConstraint<TDistinctConstraintNode>(root, "Collect", sameEncoding ? "Distinct((key))" : "");
+    }
+}
+
+Y_UNIT_TEST(Chain1MapNestedKeyEncodings) {
+    const auto query = R"((
+        (let res (DataSink 'result))
+        (let rows (AsList (AsStruct '('k (Uint8 '1))) (AsStruct '('k (Uint8 '49)))))
+        (let rows (AssumeDistinct (AssumeUnique rows '('k)) '('k)))
+        (let chain (Chain1Map rows
+            (lambda '(row) (AsStruct '('keys '((Member row 'k) (ToString (Member row 'k))))))
+            (lambda '(row prev) (AsStruct '('keys '((Member row 'k) (ToBytes (Member row 'k))))))))
+        (return (Commit! (Write! world res (Key) chain '()) res))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(query, ctx);
+    CheckConstraint<TUniqueConstraintNode>(root, "Chain1Map", "Unique((keys/0))");
+    CheckConstraint<TDistinctConstraintNode>(root, "Chain1Map", "Distinct((keys/0))");
+}
+
+Y_UNIT_TEST(WideTupleKeyConstraints) {
+    for (const auto input : {
+             "wide",
+             "(WideChain1Map wide (lambda '(k) k) (lambda '(k prev) k))",
+             "(WideChain1Map wide (lambda '(k) '((Nth k '0) (Nth k '1))) (lambda '(k prev) k))",
+             "(WideChain1Map wide (lambda '(k) k) (lambda '(k prev) '((Nth k '0) (Nth k '1))))",
+         }) {
+        const TString query = TStringBuilder() << R"((
+            (let res (DataSink 'result))
+            (let rows (AsList (AsStruct '('k '((Int32 '1) (Int32 '2)))) (AsStruct '('k '((Int32 '3) (Int32 '4))))))
+            (let rows (AssumeChopped (AssumeDistinct (AssumeUnique rows '('k)) '('k)) '('k)))
+            (let wide (ExpandMap (ToFlow rows) (lambda '(row) (Member row 'k))))
+            (let result (NarrowMap )" << input << R"( (lambda '(k) (AsStruct '('key k)))))
+            (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TUniqueConstraintNode>(root, "Collect", "Unique((key))");
+        CheckConstraint<TDistinctConstraintNode>(root, "Collect", "Distinct((key))");
+        CheckConstraint<TChoppedConstraintNode>(root, "Collect", "Chopped((key))");
+    }
+}
+
+Y_UNIT_TEST(WideCondense1SwitchKey) {
+    for (const auto comparison : {"(AggrNotEquals k b)", "(AggrNotEquals (StablePickle k) (StablePickle b))", "(AggrNotEquals '(k) '(b))", "(AggrNotEquals '((StablePickle k)) '((StablePickle b)))"}) {
+        for (const TStringBuf update : {"b", "k", "(Int32 '0)", "other"}) {
+            // Only changes to b can split the run. The unrelated slot may change freely.
+            const TString query = TStringBuilder() << R"((
+                (let res (DataSink 'result))
+                (let rows (AsList (Int32 '1) (Int32 '1) (Int32 '1)))
+                (let wide (ExpandMap (ToFlow rows) (lambda '(k) k)))
+                (let sorted (WideSort wide '('('0 (Bool 'True)))))
+                (let groups (WideCondense1 sorted (lambda '(k) k k (Int32 '0))
+                    (lambda '(k a b other) )" << comparison
+                                                   << R"()
+                    (lambda '(k a b other) a )" << update
+                                                   << R"( (Int32 '2))))
+                (let result (NarrowMap groups (lambda '(a b other) (AsStruct '('key a)))))
+                (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+            ))";
+            TExprContext ctx;
+            const auto root = ParseAndAnnotate(query, ctx);
+            const bool grouped = update == "b" || update == "k";
+            CheckConstraint<TUniqueConstraintNode>(root, "Collect", grouped ? "Unique((key))" : "");
+            CheckConstraint<TDistinctConstraintNode>(root, "Collect", grouped ? "Distinct((key))" : "");
+        }
+    }
+}
+
+Y_UNIT_TEST(WideChain1MapMixingPreviousAndCurrentTupleKeys) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (AsList '((Int32 '1) (Int32 '9)) '((Int32 '2) (Int32 '0))))
+        (let wide (ExpandMap (ToFlow list) (lambda '(key) key)))
+        (let sorted (WideSort wide '('('0 (Bool 'True)))))
+        (let chain (WideChain1Map sorted
+            (lambda '(key) (Nth key '0) (Nth key '1))
+            (lambda '(key prev0 prev1) prev0 (Nth key '1))))
+        (let narrow (NarrowMap chain (lambda '(a b) '(a b))))
+        (return (Commit! (Write! world res (Key) (Collect narrow) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TSortedConstraintNode>(exprRoot, "WideSort", "Sorted(0[asc])");
+    CheckConstraint<TSortedConstraintNode>(exprRoot, "WideChain1Map", "");
+}
+
+Y_UNIT_TEST(WideChain1MapOnlyCurrentKeyRemainsUniqueAndDistinct) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let rows (AsList (AsStruct '('k (Int32 '1))) (AsStruct '('k (Int32 '2)))))
+        (let rows (AssumeDistinct (AssumeUnique rows '('k)) '('k)))
+        (let wide (ExpandMap (ToFlow rows) (lambda '(row) (Member row 'k))))
+        (let chain (WideChain1Map wide
+            (lambda '(key) key key)
+            (lambda '(key prevKey prevFirst) key prevFirst)))
+        (let result (NarrowMap chain (lambda '(key first) (AsStruct '('key key) '('first first)))))
+        (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TUniqueConstraintNode>(exprRoot, "Collect", "Unique((key))");
+    CheckConstraint<TDistinctConstraintNode>(exprRoot, "Collect", "Distinct((key))");
+}
+
+Y_UNIT_TEST(WideChain1MapDoesNotInferEqualityOfProjectedColumns) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let rows (AsList (AsStruct '('k (Int32 '1))) (AsStruct '('k (Int32 '2)))))
+        (let rows (AssumeDistinct (AssumeUnique rows '('k)) '('k)))
+        (let wide (ExpandMap (ToFlow rows) (lambda '(row) (Member row 'k) (Member row 'k))))
+        (let chain (WideChain1Map wide (lambda '(a b) a) (lambda '(a b prev) b)))
+        (let result (NarrowMap chain (lambda '(key) (AsStruct '('key key)))))
+        (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TUniqueConstraintNode>(exprRoot, "ExpandMap", "Unique(({0,1}))");
+    CheckConstraint<TUniqueConstraintNode>(exprRoot, "Collect", "");
+    CheckConstraint<TDistinctConstraintNode>(exprRoot, "Collect", "");
+}
+
+Y_UNIT_TEST(WideChain1MapDoesNotTraceCopiesThroughWideMap) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let rows (AsList (Int32 '2) (Int32 '1)))
+        (let sorted (Sort rows (Bool 'True) (lambda '(k) k)))
+        (let copies (ExpandMap (ToFlow sorted) (lambda '(k) k k)))
+        (let swapped (WideMap copies (lambda '(a b) b a)))
+        (let chain (WideChain1Map swapped (lambda '(a b) a) (lambda '(a b prev) b)))
+        (let result (NarrowMap chain (lambda '(key) (AsStruct '('key key)))))
+        (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TSortedConstraintNode>(exprRoot, "WideMap", "Sorted(0,1[asc])");
+    CheckConstraint<TSortedConstraintNode>(exprRoot, "Collect", "");
+}
+
+Y_UNIT_TEST(WideChain1MapPreviousColumnSplitsChoppedGroup) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let rows (AsList
+            (AsStruct '('a (Int32 '1)) '('b (Int32 '9)))
+            (AsStruct '('a (Int32 '2)) '('b (Int32 '0)))
+            (AsStruct '('a (Int32 '3)) '('b (Int32 '9)))))
+        (let rows (AssumeChopped rows '('a) '('b)))
+        (let wide (ExpandMap (ToFlow rows) (lambda '(row) (Member row 'a) (Member row 'b))))
+        (let chain (WideChain1Map wide (lambda '(a b) a b) (lambda '(a b prevA prevB) prevA b)))
+        (let result (NarrowMap chain (lambda '(a b) '(a b))))
+        (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TChoppedConstraintNode>(exprRoot, "WideChain1Map", "");
+}
+
+Y_UNIT_TEST(WideChain1MapSwappingColumnsDuplicatesCompositeKey) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let rows (AsList
+            (AsStruct '('a (Int32 '1)) '('b (Int32 '2)))
+            (AsStruct '('a (Int32 '2)) '('b (Int32 '1)))))
+        (let rows (AssumeDistinct (AssumeUnique rows '('a 'b)) '('a 'b)))
+        (let wide (ExpandMap (ToFlow rows) (lambda '(row) (Member row 'a) (Member row 'b))))
+        (let chain (WideChain1Map wide (lambda '(a b) a b) (lambda '(a b prevA prevB) b a)))
+        (let result (NarrowMap chain (lambda '(a b) '(a b))))
+        (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+    ))";
+
+    TExprContext exprCtx;
+    const auto exprRoot = ParseAndAnnotate(s, exprCtx);
+    CheckConstraint<TUniqueConstraintNode>(exprRoot, "WideChain1Map", "");
+    CheckConstraint<TDistinctConstraintNode>(exprRoot, "WideChain1Map", "");
+}
+
 Y_UNIT_TEST(SortedOverOrderedMultiMap) {
     const auto s = R"((
             (let res (DataSink 'result))
@@ -507,6 +794,106 @@ Y_UNIT_TEST(SortedOverNestedFlatMap) {
     TExprContext exprCtx;
     const auto exprRoot = ParseAndAnnotate(s, exprCtx);
     CheckConstraint<TSortedConstraintNode>(exprRoot, "LazyList", "Sorted(x[asc];z[asc])");
+}
+
+Y_UNIT_TEST(SortedOverListKeyProjection) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('items (ListType (DataType 'Uint32)))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'key) (Member row 'items)))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (Just (AsStruct '('k (Member row 'key)) '('v (Member row 'items)))))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(s, ctx);
+    CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "Sorted(k[asc];v[asc])");
+}
+
+Y_UNIT_TEST(SortedOverOptionalListFields) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType
+            '('items (OptionalType (ListType (DataType 'Uint32))))
+            '('key (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'items) (Member row 'key)))))
+        (let map (OrderedMap sorted (lambda '(row) (block '(
+            (let items (ListFromRange (Uint32 '0) (Member row 'key) (Uint32 '1)))
+            (let nested (OrderedMap items (lambda '(i) (AsStruct '('i i) '('v (Member row 'key))))))
+            (return (AsStruct '('copy (Member row 'items)) '('nested (Just nested)) '('wrapped (Just (Just nested)))))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(s, ctx);
+    CheckConstraint<TSortedConstraintNode>(root, "OrderedMap", "Sorted(copy[asc])");
+}
+
+Y_UNIT_TEST(SortedOverFilteredNestedList) {
+    for (const auto key : {"(Uint32 '0)", "(Member row 'key)"}) {
+        const TString s = TStringBuilder() << R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('subkey (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'key) (Member row 'subkey)))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (block '(
+            (let items (ListFromRange (Uint32 '0) (Member row 'subkey) (Uint32 '1)))
+            (let filtered (OrderedFlatMap items (lambda '(i) (OptionalIf (> i (Uint32 '1)) (AsStruct '('i i) '('k )"
+                                           << key << R"())))))
+            (let nested (OrderedFlatMap filtered (lambda '(i) (Just (AsStruct '('i (Member i 'i)) '('v (Member row 'subkey)))))))
+            (return (Just (AsStruct '('k (Member row 'key)) '('nested nested))))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+
+        for (bool optimize : {false, true}) {
+            TExprContext exprCtx;
+            const auto root = ParseAndAnnotate(s, exprCtx, {.EnableOptimization = optimize});
+            CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "Sorted(k[asc])");
+        }
+    }
+}
+
+Y_UNIT_TEST(SortedOverFlattenedNestedMaps) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('subkey (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'key) (Member row 'subkey)))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (block '(
+            (let items (ListFromRange (Uint32 '0) (Member row 'subkey) (Uint32 '1)))
+            (let inner (OrderedMap items (lambda '(i) (AsStruct '('v (Member row 'subkey))))))
+            (return (OrderedMap inner (lambda '(x) (AsStruct '('k (Member row 'key)) '('v (Member x 'v))))))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(s, ctx);
+    CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "Sorted(k[asc];v[asc])");
+}
+
+Y_UNIT_TEST(IfWithDifferentSortOrigins) {
+    for (const auto branches : {"(Member row 'key) (Member x 'subkey)", "(Member x 'subkey) (Member row 'key)"}) {
+        const TString s = TStringBuilder() << R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('subkey (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) (Member row 'key))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (block '(
+            (let items (Sort list (Bool 'True) (lambda '(i) (Member i 'subkey))))
+            (return (OrderedMap items (lambda '(x) (If (== (Member x 'subkey) (Uint32 '2)) )"
+                                           << branches << R"())))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(s, ctx);
+        CheckConstraint<TSortedConstraintNode>(root, "OrderedMap", "");
+        CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "");
+    }
 }
 
 Y_UNIT_TEST(SortedOverNestedOrderedFlatMapWithSort) {
@@ -1906,6 +2293,44 @@ Y_UNIT_TEST(WideChopperSingleGroupConstraintsWithoutKeys) {
 
 Y_UNIT_TEST(WideChopperSingleGroupConstraintsWithMultipleKeys) {
     CheckWideChopperSingleGroupConstraints("item (Int32 '0)", "key1 key2");
+}
+
+Y_UNIT_TEST(Condense1OverGroupedSessionStarts) {
+    const auto check = [](TStringBuf resetStart, TStringBuf extraSwitch, bool explicitGrouping) {
+        const TString query = TStringBuilder() << R"((
+            (let res (DataSink 'result))
+            (let rows (AsList
+                (AsStruct '('p (Int32 '0)) '('t (Int32 '1)))
+                (AsStruct '('p (Int32 '0)) '('t (Int32 '1)))
+                (AsStruct '('p (Int32 '1)) '('t (Int32 '2)))
+                (AsStruct '('p (Int32 '0)) '('t (Int32 '3)))))
+            (let grouped (AssumeChopped rows '('p) '('t)))
+            (let sessions (Chain1Map grouped
+                (lambda '(row) '(row (Member row 't)))
+                (lambda '(row prev) (If
+                    (AggrNotEquals (Member row 'p) (Member (Nth prev '0) 'p))
+                    '(row )" << resetStart << R"()
+                    '(row (If (AggrEquals (Member row 't) (Int32 '2)) (Member row 't) (Nth prev '1)))))))
+            )" << (explicitGrouping ? "(let sessions (AssumeChopped sessions '('('0 'p)) '('1)))" : "")
+                                               << R"(
+            (let result (Condense1 sessions
+                (lambda '(item) (AsStruct '('p (Member (Nth item '0) 'p)) '('s (Nth item '1))))
+                (lambda '(item state) (Or
+                    (AggrNotEquals (Member (Nth item '0) 'p) (Member state 'p))
+                    (AggrNotEquals (Nth item '1) (Member state 's)) )"
+                                               << extraSwitch << R"())
+                (lambda '(item state) state)))
+            (return (Commit! (Write! world res (Key) result '()) res))
+        ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(query, ctx);
+        CheckConstraint<TUniqueConstraintNode>(root, "Condense1", explicitGrouping ? "Unique((p,s))" : "");
+        CheckConstraint<TDistinctConstraintNode>(root, "Condense1", explicitGrouping ? "Distinct((p,s))" : "");
+    };
+    check("(Member row 't)", "", true);
+    check("(Member row 't)", "", false);
+    check("(Nth prev '1)", "", false);
+    check("(Member row 't)", "(Bool 'true)", false);
 }
 
 Y_UNIT_TEST(PartitionsByKeysWithCondense1) {
@@ -6050,6 +6475,47 @@ Y_UNIT_TEST(HoppingWindowAliasAfterTwoProjections) {
     const auto exprRoot = ParseAndAnnotate(s, exprCtx);
     CheckConstraints<TStreamingConstraintNode>(exprRoot, "Map", {"Streaming(renamed_time)", "Streaming(t|event_time)"});
     CheckConstraint<TStreamingConstraintNode>(exprRoot, "MultiHoppingCore", "Streaming(group0)");
+}
+
+Y_UNIT_TEST(Chain1MapStreamingEventTimeAliases) {
+    const TStringBuf query = R"((
+        (let data (AsList (AsStruct '('t (String '2024-01-01T00:00:01Z)))))
+        (let streaming (AssumeConstraints data '"{\"Streaming\" = [\"t\"]}"))
+        (let aliases (Map streaming (lambda '(row) (AsStruct '('a (Member row 't)) '('b (Member row 't))))))
+        (let chained (Chain1Map aliases
+            (lambda '(row) (AsStruct '('ts (Member row 'a))))
+            (lambda '(row prev) (AsStruct '('ts (Member row 'b))))))
+        (let traits (HoppingTraits (ListItemType (TypeOf chained))
+            (lambda '(row) (SafeCast (Member row 'ts) (OptionalType (DataType 'Timestamp))))
+            (Interval '1000) (Interval '2000) (Interval '500) 'true 'v1))
+        (let aggr (Aggregate chained '('group0) '() '('('hopping '('group0 traits)))))
+        (let res (DataSink 'result))
+        (return (Commit! (Write! world res (Key) aggr '()) res))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(query, ctx);
+    CheckStreamingEventTimeAliases(root, "Map", {"a", "b"});
+    CheckStreamingEventTimeAliases(root, "Chain1Map", {"ts"});
+    CheckConstraint<TStreamingConstraintNode>(root, "Aggregate", "Streaming(group0)");
+}
+
+Y_UNIT_TEST(WideChain1MapStreamingEventTimeAliases) {
+    const TStringBuf query = R"((
+        (let data (AsList (AsStruct '('t (String '2024-01-01T00:00:01Z)) '('value (String 'x)))))
+        (let streaming (AssumeConstraints data '"{\"Streaming\" = [\"t\"]}"))
+        (let aliases (ExpandMap (ToFlow streaming) (lambda '(row) (Member row 't) (Member row 't) (Member row 'value))))
+        (let chained (WideChain1Map aliases
+            (lambda '(a b value) a b value)
+            (lambda '(a b value x y z) b value a)))
+        (let result (NarrowMap chained (lambda '(x y z) (AsStruct '('ts x) '('y y) '('z z)))))
+        (let res (DataSink 'result))
+        (return (Commit! (Write! world res (Key) (Collect result) '()) res))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(query, ctx);
+    CheckStreamingEventTimeAliases(root, "ExpandMap", {"0", "1"});
+    CheckStreamingEventTimeAliases(root, "WideChain1Map", {"0"});
+    CheckStreamingEventTimeAliases(root, "NarrowMap", {"ts"});
 }
 
 Y_UNIT_TEST(StreamingEventTimeAliasesWideProjection) {

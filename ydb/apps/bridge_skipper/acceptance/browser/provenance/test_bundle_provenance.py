@@ -220,9 +220,20 @@ class BundleProvenanceTest(unittest.TestCase):
     def test_valid_pinned_archive_and_matching_staged_directory_are_accepted(self):
         args, upstream = self.preparation()
         self.prepare(args, upstream)
-        manifest = json.loads((args.output / PLATFORM / "bundle.json").read_text())
+        manifest_bytes = (args.output / PLATFORM / "bundle.json").read_bytes()
+        manifest = json.loads(manifest_bytes)
         self.assertEqual(manifest["platform"], PLATFORM)
         self.assertIn(BROWSER, manifest["files"])
+
+        archive, = args.output.glob("*.tar.gz")
+        external = json.loads((args.output / (archive.name + ".manifest.json")).read_text())
+        self.assertEqual(external, {**manifest, "archive_sha256": digest(archive)})
+        with tarfile.open(archive, "r:gz") as packed:
+            files = [member.name for member in packed if member.isfile()]
+            self.assertCountEqual(files, [*manifest["files"], "bundle.json"])
+            self.assertEqual(packed.extractfile("bundle.json").read(), manifest_bytes)
+            for name, expected in manifest["files"].items():
+                self.assertEqual(hashlib.sha256(packed.extractfile(name).read()).hexdigest(), expected, name)
 
     def test_preparation_rejects_tampered_pinned_archive(self):
         args, upstream = self.preparation()
@@ -338,16 +349,20 @@ class BundleProvenanceTest(unittest.TestCase):
     def test_linux_closure_accepts_recognized_glibc_requirements(self):
         browser, native = self.linux_closure_fixture()
 
-        def readelf(command, **kwargs):
-            if "--dynamic" in command:
-                return SimpleNamespace(stdout="Shared library: [libc.so.6]\n")
-            return SimpleNamespace(stdout=(
-                "Version needs section '.gnu.version_r' contains 1 entry:\n"
-                "  File: libc.so.6 Cnt: 1\n"
-                "  Name: GLIBC_2.17 Flags: none Version: 2\n"))
+        readelf = self.root / "tools" / "llvm-readelf"
+        dynamic = SimpleNamespace(stdout="Shared library: [libc.so.6]\n")
+        versions = SimpleNamespace(stdout=(
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  File: libc.so.6 Cnt: 1\n"
+            "  Name: GLIBC_2.17 Flags: none Version: 2\n"))
 
-        with mock.patch.object(self.preparer.subprocess, "run", side_effect=readelf):
-            self.preparer.linux_closure(browser, native, readelf=Path("readelf"))
+        with mock.patch.object(self.preparer.subprocess, "run", side_effect=[dynamic, versions]) as run:
+            self.preparer.linux_closure(browser, native, readelf=readelf)
+
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            [str(readelf), "--dynamic", str(browser)],
+            [str(readelf), "--version-info", str(browser)],
+        ])
 
     def test_linux_closure_rejects_unrecognized_version_output(self):
         browser, native = self.linux_closure_fixture()

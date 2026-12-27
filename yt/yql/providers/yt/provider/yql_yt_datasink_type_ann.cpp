@@ -2264,6 +2264,12 @@ private:
                 return TStatus::Error;
             }
 
+            if (tableInfo.Meta->Attrs.contains(YqlReadUdfAttribute)) {
+                ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() << TYtAlterTable::CallableName()
+                    << " cannot be applied to tables with the " << YqlReadUdfAttribute << " attribute"));
+                return TStatus::Error;
+            }
+
             if (tableInfo.RequiresRemap()) {
                 ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() << TYtAlterTable::CallableName()
                     << " cannot be applied to tables with QB2 premapper, inferred, yamred_dsv, or non-strict schemas"));

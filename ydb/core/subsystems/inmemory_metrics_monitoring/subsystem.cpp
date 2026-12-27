@@ -1,5 +1,6 @@
 #include "subsystem.h"
 #include "viewer.h"
+#include "counter_sampler.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/actorsystem.h>
@@ -7,6 +8,7 @@
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/core/subsystems/inmemory_metrics.h>
 #include <library/cpp/json/json_writer.h>
+#include <util/generic/guid.h>
 #include <util/generic/hash.h>
 #include <util/string/cast.h>
 #include <util/string/builder.h>
@@ -24,8 +26,11 @@ class TViewer : public TActorBootstrapped<TViewer> {
         TDuration Period;
         TMonotonic Deadline;
         bool IncludeHistory = false;
+        bool Overview = false;
+        TString Pool;
     };
 
+    const TString InstanceId = CreateGuidAsString();
     THashMap<ui64, TRequest> Pending;
     ui64 NextRequest = 0;
     bool WakeupScheduled = false;
@@ -34,7 +39,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         TStringBuilder response;
         response << "HTTP/1.1 " << status << "\r\nContent-Type: application/json; charset=utf-8\r\n"
             << "Cache-Control: no-store\r\n\r\n" << body;
-        Send(request.Sender, new NMon::TEvHttpInfoRes(response, request.SubRequestId,
+        Send(request.Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(response, request.SubRequestId,
             NMon::IEvHttpInfoRes::Custom), 0, request.Cookie);
     }
 
@@ -46,6 +51,8 @@ class TViewer : public TActorBootstrapped<TViewer> {
 
     void Handle(NMon::TEvHttpInfo::TPtr ev) {
         const auto& params = ev->Get()->Request.GetParams();
+        TStringBuf page = params.Get("page");
+        bool overview = page == "overview" || page == "dashboard" || page == "pool";
         if (params.Get("format") != "json") {
             TStringBuf uri = ev->Get()->Request.GetUri();
             if (uri.Before('?') == "/actors/metrics/" && uri.find_first_of("\r\n") == TStringBuf::npos) {
@@ -57,13 +64,12 @@ class TViewer : public TActorBootstrapped<TViewer> {
                     response << uri.SubStr(query);
                 }
                 response << "\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n";
-                Send(ev->Sender, new NMon::TEvHttpInfoRes(response, ev->Get()->SubRequestId,
+                Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(response, ev->Get()->SubRequestId,
                     NMon::IEvHttpInfoRes::Custom), 0, ev->Cookie);
                 return;
             }
-            Send(ev->Sender, new NMon::TEvHttpInfoRes(
-                (params.Get("page") == "overview" || params.Get("page") == "dashboard")
-                    ? RenderOverviewPage() : RenderPage(),
+            Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(
+                overview ? RenderOverviewPage() : RenderPage(),
                 ev->Get()->SubRequestId), 0, ev->Cookie);
             return;
         }
@@ -85,6 +91,17 @@ class TViewer : public TActorBootstrapped<TViewer> {
             return;
         }
         auto* registry = GetInMemoryMetrics();
+        request.Overview = overview && !request.IncludeHistory;
+        if (request.Overview && page == "pool") {
+            request.Pool = params.Get("pool");
+            if (registry && request.Pool != "default") {
+                const auto& pools = registry->GetConfig().Pools;
+                if (std::none_of(pools.begin(), pools.end(), [&](const TMetricPoolConfig& pool) { return pool.Name == request.Pool; })) {
+                    Error(request, "404 Not Found", "Unknown metric pool");
+                    return;
+                }
+            }
+        }
         const ui64 id = ++NextRequest;
         const bool accepted = registry && (request.IncludeHistory
             ? registry->RequestLineSnapshot(SelfId(), lineId, id)
@@ -97,7 +114,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         Pending.emplace(id, request);
         // All requests have the same timeout, so a new deadline cannot precede the armed wakeup.
         if (!WakeupScheduled) {
-            Schedule(request.Deadline, new TEvents::TEvWakeup());
+            Schedule(request.Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             WakeupScheduled = true;
         }
     }
@@ -111,7 +128,8 @@ class TViewer : public TActorBootstrapped<TViewer> {
         Pending.erase(it);
         auto* registry = GetInMemoryMetrics();
         Reply(request, "200 OK", SerializeSnapshot(ev->Get()->Snapshot, ev->Get()->Stats,
-            registry->GetConfig(), TInstant::Now(), request.Period, request.IncludeHistory));
+            registry->GetConfig(), InstanceId, TInstant::Now(), request.Period, request.IncludeHistory,
+            request.Overview ? std::span<const TMetricPoolUsage>(ev->Get()->Pools) : std::span<const TMetricPoolUsage>(), request.Pool));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr) {
@@ -128,7 +146,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         }
         WakeupScheduled = !Pending.empty();
         if (WakeupScheduled) {
-            Schedule(next, new TEvents::TEvWakeup());
+            Schedule(next, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -156,6 +174,7 @@ public:
 class TMonitoringSubSystem : public TInMemoryMetricsMonitoring {
     const TConfig Config;
     TActorId Viewer;
+    TActorId Sampler;
 
 public:
     explicit TMonitoringSubSystem(TConfig config)
@@ -167,14 +186,21 @@ public:
     }
 
     void OnAfterStart(TActorSystem& system) override {
-        Viewer = system.Register(new TViewer(), TMailboxType::ReadAsFilled, Config.ExecutorPool);
+        if (Config.Counters) {
+            Sampler = system.Register(CreateCounterSampler(Config.Counters), TMailboxType::ReadAsFilled, Config.ExecutorPool);
+        }
         if (Config.RegisterPage) {
+            Viewer = system.Register(new TViewer(), TMailboxType::ReadAsFilled, Config.ExecutorPool);
             Config.RegisterPage(system, Viewer);
         }
     }
 
     void OnBeforeStop(TActorSystem& system) override {
-        system.Send(new IEventHandle(Viewer, {}, new TEvents::TEvPoison()));
+        for (TActorId actor : {Viewer, Sampler}) {
+            if (actor) {
+                system.Send(new IEventHandle(actor, {}, new TEvents::TEvPoison()));
+            }
+        }
     }
 };
 } // namespace

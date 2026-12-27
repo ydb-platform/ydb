@@ -1,7 +1,9 @@
 #pragma once
 
+#include <util/generic/strbuf.h>
 #include <util/generic/string.h>
 
+#include <tuple>
 
 namespace NKikimr::NSQS {
 
@@ -25,6 +27,14 @@ TString ExtractSecurityToken(const TReq& request) {
     }
 
     return {};
+}
+
+// Returns user name, folder id and user SID
+inline std::tuple<TString, TString, TString> ParseCloudSecurityToken(TStringBuf token) {
+    const TString userName(token.NextTok(':'));
+    const TString folderId(token.NextTok(':'));
+    const TString userSID(token.NextTok(':'));
+    return {userName, folderId, userSID};
 }
 
 } // namespace NKikimr::NSQS

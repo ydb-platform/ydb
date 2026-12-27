@@ -2,6 +2,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <arrow/util/bit_util.h>
+
 #include <yql/essentials/public/udf/arrow/block_builder.h>
 #include <yql/essentials/public/udf/arrow/block_reader.h>
 #include <yql/essentials/public/udf/arrow/memory_pool.h>
@@ -434,6 +436,109 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
 
         for (auto tupleItems : testTuples) {
             delete[] tupleItems;
+        }
+    }
+
+    Y_UNIT_TEST(TestEqualNullsIgnoresHiddenTupleFields) {
+        TBlockLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* tuple = pb.NewTupleType({pb.NewDataType(NUdf::EDataSlot::Int32),
+                                       pb.NewDataType(NUdf::EDataSlot::String, true)});
+        auto* optionalTuple = pb.NewOptionalType(tuple);
+        auto* nestedTuple = pb.NewOptionalType(optionalTuple);
+        TBlockItem firstFields[] = {TBlockItem(i32(10)), TBlockItem()};
+        TBlockItem secondFields[] = {TBlockItem(i32(42)), TBlockItem(TStringRef("hidden", 6))};
+        for (auto* type : {optionalTuple, nestedTuple}) {
+            auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), type, *data.ArrowPool, 16, nullptr);
+            builder->Add(TBlockItem());
+            builder->Add(TBlockItem(firstFields));
+            builder->Add(TBlockItem(secondFields));
+            builder->Add(TBlockItem(secondFields));
+            if (type == nestedTuple) {
+                builder->Add(TBlockItem().MakeOptional());
+            }
+            auto datum = builder->Build(true);
+            auto& array = *datum.array();
+            arrow::BitUtil::ClearBit(array.buffers[0]->mutable_data(), 1);
+            arrow::BitUtil::ClearBit(array.buffers[0]->mutable_data(), 2);
+            array.SetNullCount(arrow::kUnknownNullCount);
+            auto slice = arrow::Datum(DeepSlice(array, 1, array.length - 1));
+            auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), {type},
+                                                       {NPackedTuple::EColumnRole::Key}, data.ArrowPool);
+            converter->ApplyEqualNulls({0});
+            TPackResult packed;
+            converter->Pack({slice}, packed);
+            const auto* layout = converter->GetTupleLayout();
+            const auto* first = packed.PackedTuples.data();
+            const auto* overflow = packed.Overflow.data();
+            const auto* second = first + layout->TotalRowSize;
+            UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui32>(first), ReadUnaligned<ui32>(second));
+            UNIT_ASSERT(layout->KeysEqual(first, overflow, second, overflow));
+            UNIT_ASSERT(!layout->KeysEqual(first, overflow, first + 2 * layout->TotalRowSize, overflow));
+            if (type == nestedTuple) {
+                UNIT_ASSERT(!layout->KeysEqual(first, overflow, first + 3 * layout->TotalRowSize, overflow));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestNestedOptional) {
+        TBlockLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* optInt = pb.NewDataType(NUdf::EDataSlot::Int32, true);
+        auto* optTuple = pb.NewOptionalType(pb.NewTupleType({optInt, optInt}));
+        TBlockItem tuple[] = {TBlockItem(i32(10)), TBlockItem(i32(1))};
+        TBlockItem innerNull[] = {TBlockItem(), TBlockItem(i32(2))};
+        const auto justNull = TBlockItem().MakeOptional();
+
+        struct TCase {
+            NMiniKQL::TType* Type;
+            TVector<TBlockItem> Items;
+            TVector<bool> SelfMatch;
+        };
+        const TVector<TCase> cases = {
+            {optTuple, {TBlockItem(tuple), TBlockItem(innerNull), TBlockItem()}, {true, false, false}},
+            {pb.NewOptionalType(optInt),
+             {TBlockItem(), justNull, TBlockItem(i32(5)), TBlockItem(i32(5)), TBlockItem()},
+             {false, false, true, true, false}},
+            {pb.NewOptionalType(optTuple),
+             {TBlockItem(), justNull, TBlockItem(innerNull), TBlockItem(tuple), TBlockItem(tuple)},
+             {false, false, false, true, true}},
+        };
+
+        using ERole = NPackedTuple::EColumnRole;
+        for (const auto& test : cases) {
+            auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), test.Type, *data.ArrowPool, test.Items.size(), nullptr);
+            for (const auto& item : test.Items) {
+                builder->Add(item);
+            }
+            auto datum = builder->Build(true);
+            auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), test.Type);
+            auto comparator = NMiniKQL::TBlockTypeHelper().MakeComparator(test.Type);
+            for (size_t offset : {0u, 1u}) {
+                const size_t count = test.Items.size() - 2 * offset;
+                auto input = offset ? arrow::Datum(DeepSlice(*datum.array(), offset, count)) : datum;
+                for (auto role : {ERole::Key, ERole::Payload}) {
+                    auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), {test.Type}, {role}, data.ArrowPool);
+                    TPackResult packed;
+                    converter->Pack({input}, packed);
+                    UNIT_ASSERT_VALUES_EQUAL(packed.NTuples, count);
+
+                    TVector<arrow::Datum> unpacked;
+                    converter->Unpack(packed, unpacked);
+                    UNIT_ASSERT_VALUES_EQUAL(unpacked.size(), 1);
+                    const auto* layout = converter->GetTupleLayout();
+                    const auto* overflow = packed.Overflow.data();
+                    for (size_t i = 0; i < count; ++i) {
+                        auto actual = reader->GetItem(*unpacked[0].array(), i);
+                        UNIT_ASSERT_C(comparator->Equals(test.Items[i + offset], actual), "row " << i);
+                        if (role == ERole::Key) {
+                            const auto* row = packed.PackedTuples.data() + i * layout->TotalRowSize;
+                            UNIT_ASSERT_VALUES_EQUAL_C(layout->KeysEqual(row, overflow, row, overflow),
+                                                       test.SelfMatch[i + offset], "row " << i);
+                        }
+                    }
+                }
+            }
         }
     }
 

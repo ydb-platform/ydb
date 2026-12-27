@@ -121,6 +121,7 @@ namespace NUnifiedAgent::NPrivate {
         ~TClientSession();
 
         void Send(TClientMessage&& message) override;
+        bool TrySend(TClientMessage&& message) override;
 
         NThreading::TFuture<void> CloseAsync(TInstant deadline) override;
 

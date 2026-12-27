@@ -1,5 +1,6 @@
 {#- All source sets share Gradle's errorprone configuration and its resolved version. -#}
-{%- set errorprone_needs_type_annotations = all_targets|selectattr('errorprone_requires_type_annotations')|length -%}
+{%- set errorprone_targets = [target] if test_errorprone_disabled else all_targets -%}
+{%- set errorprone_needs_type_annotations = errorprone_targets|selectattr('errorprone_requires_type_annotations')|length -%}
 
 {%- macro JavacFlags(task, target_javac_flags, has_errorprone, require_dis_errorprone, jdk_version) -%}
 {%-     set target_javac_flags = target_javac_flags -%}
@@ -110,7 +111,7 @@ tasks.{{ task }}.configure {
 {%-             else -%}
 {%-                 set javaCompile = 'named<JavaCompile>("compile' + testname|title + 'Java")' %}
 {%-             endif -%}
-{%-             set extra_target_errorprone = false if disable_errorprone else extra_target.use_errorprone -%}
+{%-             set extra_target_errorprone = false if test_errorprone_disabled else extra_target.use_errorprone -%}
 {{ JavacFlags(javaCompile, extra_target.javac.flags, extra_target_errorprone, with_errorprone or with_test_errorprones|length, jdk_version) }}
 {%-         endfor -%}
 {%-     else -%}

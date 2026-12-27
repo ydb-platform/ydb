@@ -104,7 +104,7 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
         rightKeyColumns = MakeNonNullKeys(rightInput, rightKeyColumns, join->Pos, ctx, props);
     }
 
-    // The inner join reads the left input again: a Replicate port gives it its own IDs,
+    // The inner join reads the left input again: a Replicate output gives it its own IDs,
     // so we can join on the same columns again without conflicts
     auto hub = TReplicate::Create(leftInput, join->Pos, props.InfoUnitRegistry);
     auto outerLeftInput = hub->AddOutput();
@@ -115,11 +115,11 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
     if (isFullJoin) {
         auto rightHub = TReplicate::Create(rightInput, join->Pos, props.InfoUnitRegistry);
         outerRightInput = rightHub->AddOutput();
-        auto rightPort = rightHub->AddOutput();
-        for (const auto& [source, target] : rightPort->GetRebindings().Items()) {
+        auto rightReplicateOutput = rightHub->AddOutput();
+        for (const auto& [source, target] : rightReplicateOutput->GetRebindings().Items()) {
             renameMap.Add(source, target);
         }
-        innerRightInput = rightPort;
+        innerRightInput = rightReplicateOutput;
     }
 
     // Build an inner join

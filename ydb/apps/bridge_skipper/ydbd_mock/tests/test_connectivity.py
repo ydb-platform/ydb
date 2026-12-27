@@ -83,9 +83,11 @@ class ReachabilityTest(unittest.TestCase):
         self.assertEqual(self.r.evaluate(), [(1, True)])
 
     def test_restart_forgets_everything(self):
-        self.r.record_ok(1, True, 7)
+        self.r.record_ok(1, False, 7)
+        self.assertFalse(self.r.connected(1))
         self.clock.advance(5)
         self.r.restart()
+        self.assertEqual(self.r.last_ready, {})
         self.assertTrue(self.r.connected(1))
         self.assertEqual(self.r.last_generation, {})
 

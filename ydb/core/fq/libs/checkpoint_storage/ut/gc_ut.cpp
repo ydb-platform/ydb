@@ -201,10 +201,10 @@ class TGcTestBase: public NUnitTest::TTestBase {
 
         TCoordinatorId coordinator("graph", 11);
 
-        auto request = std::make_unique<TEvCheckpointStorage::TEvNewCheckpointSucceeded>(sender, coordinator, checkpointUpperBound, type, 0);
+        auto request =
+            NActors::MakeEventUnique<TEvCheckpointStorage::TEvNewCheckpointSucceeded>(sender, coordinator, checkpointUpperBound, type, 0);
 
-        auto handle = MakeHolder<IEventHandle>(ActorGC, sender, request.release());
-        GetRuntime()->Send(handle.Release());
+        GetRuntime()->Send(IEventHandle::Create(ActorGC, sender, request.release()));
     }
 
     size_t CountGraphDescriptions() {

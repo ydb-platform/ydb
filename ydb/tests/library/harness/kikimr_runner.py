@@ -710,7 +710,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
 
         if len(pools) > 0:
             logger.info("Binding storage pools to domain %s: %s", self.domain_name, pools)
-            self.client.bind_storage_pools(self.domain_name, pools, token=root_token)
+            self.client.bind_storage_pools(self.domain_name, pools, token=root_token, timeout_seconds=timeout_seconds)
             default_pool_name = list(pools.keys())[0]
         else:
             default_pool_name = ""

@@ -125,12 +125,17 @@ Below are the features and limitations of YQL support in {{ ydb-short-name }} th
 
 * Multistatement transactions are allowed, that is, transactions consisting of a sequence of YQL expressions. During transaction execution, interaction with the client program is allowed; in other words, client interaction with the database may look like this: `begin a transaction and execute SELECT; analyze the SELECT results on the client; ...; execute UPDATE and commit the transaction`. Each of the queries within a transaction can also contain multiple YQL expressions. It is worth noting that if the transaction body is fully formed before accessing the database, the transaction can be processed more efficiently;
 * In {{ ydb-short-name }} it is not supported to mix DDL and DML queries in one transaction. The traditional concept of an [ACID](https://en.wikipedia.org/wiki/ACID) transaction applies specifically to DML queries, that is, queries that change data. DDL queries must be idempotent, that is, repeatable in case of an error. If you need to perform an action with a schema, each action will be transactional, but a set of actions will not;
-* Any errors invalidate the entire transaction as a whole, not an individual query, so after a transaction completes with an error reporting a [temporary failure](../../reference/ydb-sdk/error_handling.md), the transaction must be retried from the very beginning;
 * Reads in a transaction see all data changes that were made earlier in the same transaction;
 * All changes made within a transaction accumulate in the memory of the database server. They are not visible to other transactions until the current one completes successfully and are applied atomically at commit. The described scheme imposes a limitation: the volume of changes within a single transaction must fit in RAM. **Implementation detail:** if a transaction reads data from a table that it previously modified, the accumulated changes are written to shards prematurely — this affects efficiency (see the recommendation below). Prematurely written data is not visible to other transactions and is rolled back when the transaction is canceled;
 * For transaction efficiency, avoid reading from tables previously modified in the same transaction (read-after-write), as this leads to premature data writes to shards. For each table, perform all reads before modifications.
 
 For more information about YQL support in {{ ydb-short-name }} see the [YQL documentation](../../yql/reference/index.md).
+
+### Errors in an open transaction {#transaction-errors}
+
+A query error in an open transaction invalidates the entire transaction. For example, if a Table Service `ExecuteDataQuery` request with an open transaction ID (`tx_id`) fails to compile, the server ends the transaction even though the query did not execute. A subsequent valid `ExecuteDataQuery` request with the same `tx_id` returns [`NOT_FOUND`](../../reference/ydb-sdk/ydb-status-codes.md#not-found).
+
+If you need to correct the query, start a new transaction and run the entire sequence of operations with the corrected query. If a [temporary failure](../../reference/ydb-sdk/error_handling.md) allows a retry, run the entire sequence in a new transaction as well.
 
 ## Distributed transactions {#distributed-tx}
 

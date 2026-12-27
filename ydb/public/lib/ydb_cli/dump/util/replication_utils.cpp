@@ -74,7 +74,7 @@ TString GetSecretSettingName(TStringBuf secretName, const TString& secretSetting
 
 void AddSecretSettingIfNotEmpty(const std::string& secretName, const TString& secretSettingName, TVector<TString>& options) {
     if (!secretName.empty()) {
-        options.push_back(BuildOption(GetSecretSettingName(secretName, secretSettingName).c_str(), Quote(secretName)));
+        options.push_back(KeyValueToString(GetSecretSettingName(secretName, secretSettingName), secretName));
     }
 }
 

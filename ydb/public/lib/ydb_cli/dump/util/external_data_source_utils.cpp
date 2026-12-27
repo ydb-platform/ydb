@@ -1,6 +1,7 @@
 #include "external_data_source_utils.h"
 #include "query_utils.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/string/join.h>
@@ -25,14 +26,14 @@ TString BuildCreateExternalDataSourceQuery(
 {
     return std::format(
         "-- database: \"{}\"\n"
-        "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `{}`\n"
+        "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS {}\n"
         "WITH (\n"
         "{},\n"
         "{}"
         "{}\n"
         ");",
         db.c_str(),
-        description.self().name().c_str(),
+        NKikimr::QuoteYqlIdentifier(description.self().name()).c_str(),
         KeyValueToString("SOURCE_TYPE", description.source_type()),
         KeyValueToString("LOCATION", description.location()),
         description.properties().empty()
@@ -56,10 +57,9 @@ bool RewriteCreateExternalDataSourceQuery(
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
-        return false;
-    }
-    return RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues);
+    // Replace legacy unescaped object names before parsing the WITH clause.
+    return RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues)
+        && RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues);
 }
 
 }

@@ -88,15 +88,34 @@ public:
 
     template <class TColumnPredicate>
     TConclusion<std::optional<TResolvedPath>> ResolvePath(const TParsedJsonPath& jsonPath, const TColumnPredicate& isColumnAvailable) const {
-        auto match = ResolveSubColumnPath(jsonPath, [&](const TString& name) -> std::optional<ui32> {
-            const auto index = GetExactKeyIndexOptional(name);
-            return index && isColumnAvailable(*index) ? index : std::nullopt;
-        });
-        if (!match) {
+        const auto& [pathItems, pathTypes, startPositions] = jsonPath.Items;
+        YDB_LOG_VERIFY_OR_THROW(pathItems.size() == pathTypes.size());
+        YDB_LOG_VERIFY_OR_THROW(pathItems.size() == startPositions.size());
+
+        TString columnName;
+        columnName.reserve(EstimateSubcolumnNameSize(jsonPath.Source, pathItems.size()));
+        std::optional<ui32> columnIndex;
+        ui32 matchedItemsCount = 0;
+        for (ui32 i = 0; i < pathItems.size(); ++i) {
+            if (pathTypes[i] != NYql::NJsonPath::EJsonPathItemType::MemberAccess) {
+                break;
+            }
+            AppendSubcolumnName(columnName, pathItems[i]);
+            if (auto index = GetExactKeyIndexOptional(columnName); index && isColumnAvailable(*index)) {
+                columnIndex = index;
+                matchedItemsCount = i + 1;
+            }
+        }
+        if (!columnIndex) {
             return std::optional<TResolvedPath>();
         }
-        return std::optional<TResolvedPath>(
-            TResolvedPath{ match->ColumnIndex, GetValueType(match->ColumnIndex), std::move(match->RemainingPath) });
+
+        TString remainingPath;
+        // strict is required, because there is a memory problem in NYql::NJsonPath::ExecuteJsonPath with lax and BinaryJson
+        if (matchedItemsCount < startPositions.size()) {
+            remainingPath = "strict $" + TString(jsonPath.Source.data() + startPositions[matchedItemsCount], jsonPath.Source.size() - startPositions[matchedItemsCount]);
+        }
+        return std::optional<TResolvedPath>(TResolvedPath{ *columnIndex, GetValueType(*columnIndex), std::move(remainingPath) });
     }
 
     template <class TColumnPredicate>

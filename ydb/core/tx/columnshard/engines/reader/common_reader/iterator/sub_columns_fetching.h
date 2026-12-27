@@ -8,8 +8,8 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/dense_encoding/constructors.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/layout.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/partial.h>
-#include <ydb/core/formats/arrow/accessor/sub_columns/read_layout.h>
 #include <ydb/core/tx/columnshard/counters/sub_columns.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
 

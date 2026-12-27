@@ -7,6 +7,8 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/types/binary_json/write.h>
 
+#include <tuple>
+
 namespace NKikimr::NOlap::NReader::NCommon {
 namespace {
 
@@ -45,18 +47,6 @@ public:
         }
         return Ranges;
     }
-};
-
-class TCountingFilterArray: public NArrow::NAccessor::TTrivialArray {
-private:
-    std::shared_ptr<NArrow::NAccessor::IChunkedArray> DoApplyFilter(const NArrow::TColumnFilter& filter) const override {
-        ++FilterCalls;
-        return filter.Apply(std::make_shared<NArrow::NAccessor::TTrivialArray>(GetArray()));
-    }
-
-public:
-    using TTrivialArray::TTrivialArray;
-    mutable ui32 FilterCalls = 0;
 };
 
 struct TFixture {
@@ -140,6 +130,43 @@ struct TFixture {
         Metadata.AddOtherSubColumns()->SetGlobalPathId(100);
         Names.OtherPaths.emplace_back(std::make_shared<const TString>(name));
         return Append(header, TString(41, 'x'));
+    }
+
+    TPayload AddOthers(const std::vector<TString>& names, const std::vector<std::tuple<ui32, ui32, TString>>& triples) {
+        arrow::UInt32Builder rows;
+        arrow::UInt32Builder keys;
+        arrow::BinaryBuilder values;
+        NKikimrArrowAccessorProto::TOthersPayloadHeader header;
+        header.SetRecordsCount(triples.size());
+        for (const auto& name : names) {
+            Metadata.AddOtherSubColumns()->SetGlobalPathId(100 + Names.OtherPaths.size());
+            Names.OtherPaths.emplace_back(std::make_shared<const TString>(name));
+            header.AddPathStats();
+        }
+        for (const auto& [row, key, json] : triples) {
+            const auto encoded = NBinaryJson::SerializeToBinaryJson(json);
+            const auto* value = std::get_if<NBinaryJson::TBinaryJson>(&encoded);
+            UNIT_ASSERT(value);
+            UNIT_ASSERT(rows.Append(row).ok());
+            UNIT_ASSERT(keys.Append(key).ok());
+            UNIT_ASSERT(values.Append(value->data(), value->size()).ok());
+            auto* stats = header.MutablePathStats(key);
+            stats->SetRecordsCount(stats->GetRecordsCount() + 1);
+            stats->SetRawBytes(stats->GetRawBytes() + value->size());
+        }
+        const auto serialize = [&](arrow::ArrayBuilder& builder) {
+            std::shared_ptr<arrow::Array> array;
+            UNIT_ASSERT(builder.Finish(&array).ok());
+            const auto schema = arrow::schema({ arrow::field("val", array->type()) });
+            return Context().GetDefaultSerializer()->SerializePayload(arrow::RecordBatch::Make(schema, array->length(), { array }));
+        };
+        const auto indices = serialize(rows);
+        const auto keyIndices = serialize(keys);
+        const auto data = serialize(values);
+        header.SetRecordIndicesSize(indices.size());
+        header.SetKeysSize(keyIndices.size());
+        header.SetValuesSize(data.size());
+        return Append(header, indices + keyIndices + data);
     }
 
     TBlobRange FullRange() const {
@@ -235,6 +262,9 @@ struct TFixture {
 
     void ReadBody(TColumnChunkRestoreInfo& restore, const std::shared_ptr<TTestReadingAction>& action) const {
         auto blobs = Reply(action);
+        if (const auto& range = restore.GetOthersReadData()) {
+            restore.SetOthersBlob(blobs.ExtractVerified("test", *range));
+        }
         for (auto& [_, chunk] : restore.MutableChunks()) {
             chunk.SetBlobData(blobs.ExtractVerified("test", *chunk.GetBlobRangeOptional()));
         }
@@ -251,6 +281,18 @@ NSubColumns::TParsedJsonPath Parse(TStringBuf path) {
     auto parsed = NSubColumns::ParseJsonPath(path);
     UNIT_ASSERT_C(parsed.IsSuccess(), parsed.GetErrorMessage());
     return parsed.DetachResult();
+}
+
+void CheckValues(
+    const std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray>& partial, const TString& path, const std::vector<TString>& expected) {
+    auto accessor = partial->GetPathAccessor(Parse(path), partial->GetRecordsCount());
+    UNIT_ASSERT_C(accessor.IsSuccess(), accessor.GetErrorMessage());
+    std::vector<TString> values;
+    accessor.GetResult()->VisitValues([&](const std::optional<TStringBuf>& value) {
+        UNIT_ASSERT(value);
+        values.emplace_back(*value);
+    });
+    UNIT_ASSERT_VALUES_EQUAL(values, expected);
 }
 
 void CheckRanges(const std::shared_ptr<TTestReadingAction>& action, const std::initializer_list<TBlobRange>& ranges) {
@@ -279,12 +321,13 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         planner.InitNextReading(chunks, action, { R"("x")" }, { Parse("$.x") });
         fixture.CheckRange(action, selected.Offset, 4 + selected.HeaderSize + selected.BodySize);
         UNIT_ASSERT(!restore.HasPendingHeaders());
-        UNIT_ASSERT(!restore.GetPartialArray()->GetHeader().IsColumnHeaderLoaded(0));
+        UNIT_ASSERT_VALUES_EQUAL(restore.GetPartialArray()->GetHeader().GetColumnStats().GetColumnsCount(), 0);
         fixture.ReadBody(restore, action);
         const auto& header = restore.GetPartialArray()->GetHeader();
-        UNIT_ASSERT(header.IsColumnHeaderLoaded(0));
-        UNIT_ASSERT(!header.IsColumnHeaderLoaded(1));
-        UNIT_ASSERT(!header.IsOthersHeaderLoaded());
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnNameString(0), R"("x")");
+        UNIT_ASSERT_VALUES_EQUAL(header.GetOtherStats().GetColumnsCount(), 0);
+        UNIT_ASSERT(!restore.GetPartialArray()->HasSubColumnData(R"("unused")"));
         const auto result = restore.GetPartialArray()->GetPathAccessor(Parse("$.x"), 3);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
         std::vector<TString> values;
@@ -296,6 +339,79 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto complete = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, complete, { R"("x")" }, { Parse("$.x") });
         UNIT_ASSERT_VALUES_EQUAL(complete->GetExpectedBlobsCount(), 0);
+    }
+
+    Y_UNIT_TEST(ContinuationRebuildsSortedLocalIndices) {
+        TFixture fixture;
+        fixture.AddPlainJsonKey(R"("z")", { { 0, "1" }, { 1, "2" }, { 2, "3" } });
+        const auto added = fixture.AddPlainJsonKey(R"("a")", { { 0, "4" }, { 1, "5" }, { 2, "6" } });
+        auto first = fixture.Restore();
+        UNIT_ASSERT(first.InitMetadataReader().IsSuccess());
+        auto action = std::make_shared<TTestReadingAction>();
+        first.InitReading(action, { R"("z")" }, { Parse("$.z") }, false);
+        fixture.ReadBody(first, action);
+        const auto original = first.GetPartialArray();
+        UNIT_ASSERT(!original->HasSubColumnData(R"("a")"));
+        UNIT_ASSERT(original->HasSubColumnData(R"("missing")"));
+        UNIT_ASSERT_VALUES_EQUAL(original->GetHeader().GetColumnStats().GetColumnNameString(0), R"("z")");
+
+        auto next = fixture.Restore();
+        next.InitPartialReader(original);
+        action = std::make_shared<TTestReadingAction>();
+        next.InitReading(action, { R"("a")" }, { Parse("$.a") }, false);
+        fixture.CheckRange(action, added.Offset, 4 + added.HeaderSize + added.BodySize);
+        fixture.ReadBody(next, action);
+        const auto result = next.GetPartialArray();
+        UNIT_ASSERT(result != original);
+        UNIT_ASSERT_VALUES_EQUAL(result->GetHeader().GetColumnStats().GetColumnNameString(0), R"("a")");
+        UNIT_ASSERT_VALUES_EQUAL(result->GetHeader().GetColumnStats().GetColumnNameString(1), R"("z")");
+        CheckValues(result, "$.a", { "4", "5", "6" });
+        CheckValues(result, "$.z", { "1", "2", "3" });
+        UNIT_ASSERT(!original->HasSubColumnData(R"("a")"));
+    }
+
+    Y_UNIT_TEST(SlicedFilteredContinuationUsesSourceRows) {
+        TFixture fixture;
+        fixture.AddPlainJsonKey(R"("z")", { { 0, "1" }, { 1, "2" }, { 2, "3" } });
+        const auto added = fixture.AddPlainJsonKey(R"("a")", { { 0, "4" }, { 1, "5" }, { 2, "6" } });
+        auto first = fixture.Restore();
+        UNIT_ASSERT(first.InitMetadataReader().IsSuccess());
+        auto action = std::make_shared<TTestReadingAction>();
+        first.InitReading(action, { R"("z")" }, { Parse("$.z") }, false);
+        fixture.ReadBody(first, action);
+        auto filter = NArrow::TColumnFilter::BuildAllowFilter();
+        filter.Add(false, 1);
+        filter.Add(true, 1);
+        auto selected = filter.Apply(first.GetPartialArray()->ISlice(1, 2));
+        UNIT_ASSERT_VALUES_EQUAL(selected->GetRecordsCount(), 1);
+        auto next = fixture.Restore();
+        next.InitPartialReader(selected);
+        action = std::make_shared<TTestReadingAction>();
+        next.InitReading(action, { R"("a")" }, { Parse("$.a") }, false);
+        fixture.CheckRange(action, added.Offset, 4 + added.HeaderSize + added.BodySize);
+        fixture.ReadBody(next, action);
+        CheckValues(next.GetPartialArray(), "$.a", { "6" });
+        CheckValues(next.GetPartialArray(), "$.z", { "3" });
+        UNIT_ASSERT_VALUES_EQUAL(next.GetRecordsCount(), 3);
+    }
+
+    Y_UNIT_TEST(FilteredOthersKeepTheirRemappedKeys) {
+        TFixture fixture;
+        const auto others = fixture.AddOthers({ R"("z")", R"("a")" }, { { 0, 1, "10" }, { 1, 0, "20" }, { 2, 0, "30" } });
+        auto restore = fixture.Restore();
+        UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
+        auto action = std::make_shared<TTestReadingAction>();
+        restore.InitReading(action, { R"("z")" }, { Parse("$.z") }, false);
+        fixture.CheckRange(action, others.Offset, 4 + others.HeaderSize + others.BodySize);
+        fixture.ReadBody(restore, action);
+        auto filter = NArrow::TColumnFilter::BuildAllowFilter();
+        filter.Add(false, 1);
+        filter.Add(true, 2);
+        const auto partial = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(filter.Apply(restore.GetPartialArray()));
+        UNIT_ASSERT_VALUES_EQUAL(partial->GetHeader().GetOtherStats().GetColumnsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(partial->GetHeader().GetOtherStats().GetColumnNameString(0), R"("z")");
+        CheckValues(partial, "$.z", { "20", "30" });
+        UNIT_ASSERT(partial->HasSubColumnData(R"("a")"));
     }
 
     Y_UNIT_TEST(ReadsOnlySelectedHeaderBeforeDictionaryBody) {
@@ -313,8 +429,8 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         planner.InitNextReading(chunks, action, names, paths);
         fixture.ReadHeaders(restore, action, { selected });
         const auto& header = restore.GetPartialArray()->GetHeader();
-        UNIT_ASSERT(!header.IsColumnHeaderLoaded(1));
-        UNIT_ASSERT(!header.IsOthersHeaderLoaded());
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetOtherStats().GetColumnsCount(), 0);
         UNIT_ASSERT(restore.CanRestoreDictionaryOnly(names[0], paths[0]).value_or(false));
         auto body = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, body, names, paths);
@@ -337,9 +453,9 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         planner.InitNextReading(chunks, action, {}, {});
         fixture.ReadHeaders(restore, action, { first, second, others });
         const auto& header = restore.GetPartialArray()->GetHeader();
-        UNIT_ASSERT(header.IsColumnHeaderLoaded(0));
-        UNIT_ASSERT(header.IsColumnHeaderLoaded(1));
-        UNIT_ASSERT(header.IsOthersHeaderLoaded());
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnsCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetOtherStats().GetColumnsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetHeaderSize() + header.GetColumnsSize() + header.GetOthersSize(), fixture.Blob.size());
         auto complete = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, complete, {}, {});
         UNIT_ASSERT_VALUES_EQUAL(complete->GetExpectedBlobsCount(), 0);
@@ -360,7 +476,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto headers = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, headers, names, paths);
         fixture.ReadHeaders(restore, headers, { empty });
-        UNIT_ASSERT(restore.GetPartialArray()->GetHeader().IsColumnEmpty(0));
+        UNIT_ASSERT_VALUES_EQUAL(restore.GetPartialArray()->GetHeader().GetColumnStats().GetColumnsCount(), 0);
         UNIT_ASSERT(!restore.CanRestoreDictionaryOnly(names[0], paths[0]).value_or(false));
         auto body = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, body, names, paths);
@@ -368,7 +484,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         fixture.CheckRange(body, others.Offset, 4 + others.HeaderSize + others.BodySize);
         UNIT_ASSERT(restore.GetChunks().empty());
         UNIT_ASSERT(restore.GetOthersReadData());
-        UNIT_ASSERT(!restore.GetPartialArray()->GetHeader().IsOthersHeaderLoaded());
+        UNIT_ASSERT_VALUES_EQUAL(restore.GetPartialArray()->GetHeader().GetOtherStats().GetColumnsCount(), 0);
     }
 
     Y_UNIT_TEST(EmptyDictionaryCandidateProbesOnlyNextAncestor) {
@@ -388,7 +504,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto next = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, next, names, paths);
         fixture.ReadHeaders(restore, next, { ancestor });
-        UNIT_ASSERT(!restore.GetPartialArray()->GetHeader().IsColumnHeaderLoaded(2));
+        UNIT_ASSERT_VALUES_EQUAL(restore.GetPartialArray()->GetHeader().GetColumnStats().GetColumnsCount(), 1);
         auto body = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, body, names, paths);
         UNIT_ASSERT(planner.IsDictionaryOnly());
@@ -524,27 +640,22 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
     Y_UNIT_TEST(PlanningFilterReplansWithoutChangingOriginalRows) {
         TFixture fixture;
         const auto ancestor = fixture.AddPlainJsonKey(R"("a")", { { 0, R"({"b":10})" }, { 1, R"({"b":20})" }, { 2, R"({"b":30})" } });
-        fixture.AddKey(R"("a"."b")", 1);
+        fixture.AddPlainJsonKey(R"("a"."b")", { { 0, "1" } });
         std::vector<TColumnChunkRestoreInfo> chunks{ fixture.Restore() };
         auto& restore = chunks[0];
         UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
-        const auto partial = restore.GetPartialArray();
-        auto json = NBinaryJson::SerializeToBinaryJson("1");
-        const auto* value = std::get_if<NBinaryJson::TBinaryJson>(&json);
-        UNIT_ASSERT(value);
-        NArrow::NAccessor::TTrivialArray::TPlainBuilder<arrow::BinaryType> builder;
-        builder.AddRecord(0, std::string_view(value->data(), value->size()));
-        const auto original =
-            std::make_shared<TCountingFilterArray>(std::static_pointer_cast<NArrow::NAccessor::TTrivialArray>(builder.Finish(3))->GetArray());
-        partial->AddColumn(1, original);
         const auto path = Parse("$.a.b");
         const std::vector<TString> names{ R"("a"."b")" };
+        auto first = std::make_shared<TTestReadingAction>();
+        restore.InitReading(first, names, { path }, false);
+        fixture.ReadBody(restore, first);
+        const auto partial = restore.GetPartialArray();
 
         restore.SetPlanningFilter(std::make_shared<NArrow::TColumnFilter>(NArrow::TColumnFilter::BuildDenyFilter()));
         auto denied = std::make_shared<TTestReadingAction>();
         restore.InitReading(denied, names, { path }, false);
         UNIT_ASSERT_VALUES_EQUAL(denied->GetExpectedBlobsCount(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(original->FilterCalls, 0);
+        UNIT_ASSERT(restore.GetPartialArray() == partial);
 
         auto filter = std::make_shared<NArrow::TColumnFilter>(NArrow::TColumnFilter::BuildAllowFilter());
         filter->Add(false, 1);
@@ -553,22 +664,17 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto body = std::make_shared<TTestReadingAction>();
         restore.InitReading(body, names, { path }, false);
         fixture.CheckRange(body, ancestor.Offset, 4 + ancestor.HeaderSize + ancestor.BodySize);
-        UNIT_ASSERT(original->FilterCalls);
         UNIT_ASSERT(restore.GetPartialArray() == partial);
-        UNIT_ASSERT_VALUES_EQUAL(partial->GetRecordsCount(), 3);
-        const auto accessor = partial->GetPathAccessor(path, 3);
-        UNIT_ASSERT_C(accessor.IsSuccess(), accessor.GetErrorMessage());
-        UNIT_ASSERT(accessor.GetResult()->GetChunkedArrayAccessor() == original);
-        UNIT_ASSERT_VALUES_EQUAL(original->GetRecordsCount(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(original->GetNullsCount(), 2);
         fixture.ReadBody(restore, body);
+        UNIT_ASSERT(restore.GetPartialArray() != partial);
+        UNIT_ASSERT_VALUES_EQUAL(partial->GetHeader().GetColumnStats().GetColumnsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(partial->GetRecordsCount(), 3);
         TSubColumnsReadPlanner planner(false);
         auto complete = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, complete, names, { path });
         UNIT_ASSERT_VALUES_EQUAL(complete->GetExpectedBlobsCount(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(partial->GetRecordsCount(), 3);
 
-        const auto filtered = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(filter->Apply(partial));
+        const auto filtered = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(filter->Apply(restore.GetPartialArray()));
         UNIT_ASSERT_VALUES_EQUAL(filtered->GetRecordsCount(), 2);
         const auto result = filtered->GetPathAccessor(path, 2);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
@@ -642,7 +748,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
                 CheckRanges(action, { v2.Range(payload.Offset + 4 + payload.HeaderSize, 11), v1.Range(100, 11) });
             } else {
                 CheckRanges(action, { v2.Range(payload.Offset, 4 + payload.HeaderSize + payload.BodySize), v1.Range(100, payload.BodySize) });
-                UNIT_ASSERT(!chunks[0].GetPartialArray()->GetHeader().IsColumnHeaderLoaded(0));
+                UNIT_ASSERT_VALUES_EQUAL(chunks[0].GetPartialArray()->GetHeader().GetColumnStats().GetColumnsCount(), 0);
             }
             UNIT_ASSERT_VALUES_EQUAL(planner.IsDictionaryOnly(), v1Dictionary);
             for (const auto& chunk : chunks) {
@@ -655,19 +761,13 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         TFixture v2(41);
         TFixture v1(42);
         const auto payload = v2.AddPlainJsonKey(R"("x")", { { 0, "1" }, { 1, "2" }, { 2, "3" } });
-        NKikimrArrowAccessorProto::TSubColumnPayloadHeader payloadHeader;
-        UNIT_ASSERT(payloadHeader.ParseFromString(v2.Blob.substr(payload.Offset + 4, payload.HeaderSize)));
-        auto stats = NSubColumns::TDictStats::MakeBuilder();
-        stats.Add(TString(R"("x")"), 3, payloadHeader.GetRawBytes(), NArrow::NAccessor::IChunkedArray::EType::Array,
-            NSubColumns::EValueType::BinaryJson);
+        v2.Metadata.SetDictionaryId(7);
+        auto metadata = std::make_shared<NArrow::NAccessor::TSubColumnsAccessorData>(v2.Metadata)->WithPathNames(v2.Names);
+        auto array = NSubColumns::TConstructor().DeserializeFromString(v2.Blob, v2.Context(metadata));
+        UNIT_ASSERT_C(array.IsSuccess(), array.GetErrorMessage());
         NSubColumns::TSettings settings;
         settings.SetFormatVersion(1);
-        auto serialized = NSubColumns::BuildSubColumnsBlob(stats.Finish(), NSubColumns::TDictStats::BuildEmpty(), 0, settings,
-            { { v2.Blob.substr(payload.Offset + 4 + payload.HeaderSize, payload.BodySize),
-                std::make_shared<NArrow::NAccessor::TEmptyAdditionalData>() } },
-            {});
-        UNIT_ASSERT_C(serialized.IsSuccess(), serialized.GetErrorMessage());
-        v1.Blob = serialized.DetachResult().Blob;
+        v1.Blob = NSubColumns::TConstructor(settings).SerializeToBlobAndMeta(*array, v1.Context()).Blob;
         std::vector<TColumnChunkRestoreInfo> chunks{ v2.Restore(), TColumnChunkRestoreInfo(v1.FullRange(), v1.Context(), settings) };
         UNIT_ASSERT(chunks[0].InitMetadataReader().IsSuccess());
         TSubColumnsReadPlanner planner(false);

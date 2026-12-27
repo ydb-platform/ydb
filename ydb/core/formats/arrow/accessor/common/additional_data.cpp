@@ -40,13 +40,13 @@ TSubColumnsAccessorData::TSubColumnsAccessorData(
         YDB_LOG_ENSURE(PathNames && !Proto.GetDictionaryId());
     }
     if (PathNames) {
-        YDB_LOG_VERIFY(PathNames->KeyPaths.size() == static_cast<size_t>(Proto.GetKeySubColumns().size()));
-        YDB_LOG_VERIFY(PathNames->OtherPaths.size() == static_cast<size_t>(Proto.GetOtherSubColumns().size()));
+        YDB_LOG_ENSURE(PathNames->KeyPaths.size() == static_cast<size_t>(Proto.GetKeySubColumns().size()));
+        YDB_LOG_ENSURE(PathNames->OtherPaths.size() == static_cast<size_t>(Proto.GetOtherSubColumns().size()));
         for (const auto& path : PathNames->KeyPaths) {
-            YDB_LOG_VERIFY(path);
+            YDB_LOG_ENSURE(path);
         }
         for (const auto& path : PathNames->OtherPaths) {
-            YDB_LOG_VERIFY(path);
+            YDB_LOG_ENSURE(path);
         }
     }
 }

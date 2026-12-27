@@ -2,7 +2,6 @@ LIBRARY()
 
 SRCS(
     consumers.cpp
-    dictionary.cpp
     policy.cpp
 )
 

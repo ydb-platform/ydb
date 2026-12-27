@@ -3,8 +3,7 @@
 #include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/direct_builder.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/header.h>
-#include <ydb/core/formats/arrow/accessor/sub_columns/read_layout.h>
-#include <ydb/core/formats/arrow/accessor/sub_columns/reader.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/layout.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/ut_common/ut_helpers.h>
 #include <ydb/core/formats/arrow/serializer/abstract.h>
 
@@ -119,7 +118,7 @@ TString CheckColumnRoundtrip(const TColumnsData& columns, const ui32 denseVersio
     settings.SetFormatVersion(2);
     settings.SetDenseEncodingVersion(denseVersion);
     const TSubColumnsArray array(TColumnsData(columns), TOthersData::BuildEmpty(), arrow::binary(), Rows, settings);
-    auto serialized = array.SerializeToBlobAndMeta(Context(), settings);
+    auto serialized = Serialize(array, Context(), settings);
     UNIT_ASSERT_C(serialized.IsSuccess(), serialized.GetErrorMessage());
     auto payload = serialized.DetachResult().Blob;
     UNIT_ASSERT_VALUES_EQUAL(payload.find(ColumnPath), TString::npos);
@@ -248,7 +247,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
         TSettings settings;
         settings.SetFormatVersion(2);
         const TSubColumnsArray array(TColumnsData::BuildEmpty(Rows), TOthersData(others), arrow::binary(), Rows, settings);
-        auto serialized = array.SerializeToBlobAndMeta(Context(), settings);
+        auto serialized = Serialize(array, Context(), settings);
         UNIT_ASSERT_C(serialized.IsSuccess(), serialized.GetErrorMessage());
         const auto payload = serialized.DetachResult().Blob;
         for (const auto& path : paths) {
@@ -305,7 +304,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
         TSettings settings;
         settings.SetFormatVersion(2);
         const TSubColumnsArray array(arrow::binary(), Rows, settings);
-        auto serialized = array.SerializeToBlobAndMeta(Context(), settings);
+        auto serialized = Serialize(array, Context(), settings);
         UNIT_ASSERT_C(serialized.IsSuccess(), serialized.GetErrorMessage());
         const auto payload = serialized.DetachResult().Blob;
         const auto header = NV2::TOthersPayloadHeader::ReadHeader(payload, payload.size(), Rows, 0);
@@ -332,11 +331,11 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
         const TSubColumnsArray array(TColumnsData(columns), TOthersData::BuildEmpty(), arrow::binary(), Rows, settings);
         settings.SetFormatVersion(2);
         settings.SetDenseEncodingVersion(2);
-        UNIT_ASSERT(array.SerializeToBlobAndMeta(Context(), settings).IsFail());
+        UNIT_ASSERT(Serialize(array, Context(), settings).IsFail());
         settings.SetDenseEncodingVersion(1);
-        UNIT_ASSERT(array.SerializeToBlobAndMeta(Context(Rows - 1), settings).IsFail());
+        UNIT_ASSERT(Serialize(array, Context(Rows - 1), settings).IsFail());
         settings.SetFormatVersion(3);
-        UNIT_ASSERT(array.SerializeToBlobAndMeta(Context(), settings).IsFail());
+        UNIT_ASSERT(Serialize(array, Context(), settings).IsFail());
     }
 
     Y_UNIT_TEST(PendingChunkReadsBytesAndBindsDictionary) {

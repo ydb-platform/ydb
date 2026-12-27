@@ -1,4 +1,4 @@
-#include <ydb/core/formats/arrow/accessor/sub_columns/payload.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/layout.h>
 
 #include <google/protobuf/unknown_field_set.h>
 #include <library/cpp/testing/unittest/registar.h>

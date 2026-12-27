@@ -24,9 +24,7 @@ SRCS(
     GLOBAL constructor.cpp
     GLOBAL request.cpp
     header.cpp
-    payload.cpp
-    read_layout.cpp
-    reader.cpp
+    layout.cpp
     partial.cpp
     data_extractor.cpp
     json_extractors.cpp

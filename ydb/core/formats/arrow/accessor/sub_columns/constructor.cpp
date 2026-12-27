@@ -1,6 +1,6 @@
 #include "accessor.h"
 #include "constructor.h"
-#include "reader.h"
+#include "layout.h"
 
 #include <ydb/core/formats/arrow/accessor/common/additional_data.h>
 #include <ydb/core/formats/arrow/accessor/composite_serial/accessor.h>
@@ -107,7 +107,7 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstruct(
 TBlobWithAdditionalAccessorData TConstructor::DoSerializeToBlobAndMeta(
     const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const {
     const std::shared_ptr<TSubColumnsArray> arr = std::static_pointer_cast<TSubColumnsArray>(columnData);
-    return arr->SerializeToBlobAndMeta(externalInfo, Settings).DetachResult();
+    return Serialize(*arr, externalInfo, Settings).DetachResult();
 }
 
 TConclusion<std::shared_ptr<TGeneralContainer>> TConstructor::BuildOthersContainer(const TStringBuf data,

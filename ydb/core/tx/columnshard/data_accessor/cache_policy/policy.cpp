@@ -1,4 +1,3 @@
-#include "dictionary.h"
 #include "policy.h"
 
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
@@ -7,6 +6,22 @@
 #include <ydb/core/tx/general_cache/usage/service.h>
 
 namespace NKikimr::NOlap::NGeneralCache {
+
+TDictionaryStringInterner::TDictionaryStringInterner(const NActors::TActorId& ownerActorId)
+    : OwnerActorId(ownerActorId)
+{
+    YDB_LOG_ENSURE(!!OwnerActorId);
+}
+
+void TDictionaryStringInterner::VerifyActorContext() const {
+    YDB_LOG_ENSURE(NActors::TlsActivationContext);
+    YDB_LOG_ENSURE(NActors::TActorContext::AsActorContext().SelfID == OwnerActorId);
+}
+
+std::shared_ptr<const TString> TDictionaryStringInterner::Intern(const TString& value) {
+    VerifyActorContext();
+    return Pool.Intern(value);
+}
 
 std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>>
 TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& serviceActorId) {

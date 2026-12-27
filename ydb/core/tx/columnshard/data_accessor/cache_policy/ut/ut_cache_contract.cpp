@@ -1,4 +1,4 @@
-#include <ydb/core/tx/columnshard/data_accessor/cache_policy/dictionary.h>
+#include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 
 #include <ydb/library/actors/testlib/test_runtime.h>
 

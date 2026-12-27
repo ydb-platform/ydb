@@ -1,5 +1,7 @@
 #pragma once
 
+#include "interning/pool.h"
+
 #include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 #include <ydb/core/tx/columnshard/engines/portions/meta.h>
@@ -31,7 +33,17 @@ public:
     const TString Debug() const;
 };
 
-class TDictionaryStringInterner;
+class TDictionaryStringInterner {
+private:
+    const NActors::TActorId OwnerActorId;
+    TDictionaryStringPool Pool;
+
+public:
+    explicit TDictionaryStringInterner(const NActors::TActorId& ownerActorId);
+
+    void VerifyActorContext() const;
+    std::shared_ptr<const TString> Intern(const TString& value);
+};
 
 class TAccessorCacheObject {
 private:

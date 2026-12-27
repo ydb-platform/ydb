@@ -25,7 +25,6 @@ SRCS(
     ut_reader.cpp
     ut_writer.cpp
     ut_read_layout.cpp
-    ut_partial.cpp
 )
 
 YQL_LAST_ABI_VERSION()

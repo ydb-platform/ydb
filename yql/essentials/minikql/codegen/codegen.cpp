@@ -259,7 +259,6 @@ public:
 
         std::unique_ptr<llvm::Module> module(new llvm::Module("yql", Context_));
         Module_ = module.get();
-        std::string triple;
         if (EffectiveTarget_ == ETarget::Native && EffectiveSanitize_ == ESanitize::Auto) {
 #if defined(_asan_enabled_)
             EffectiveSanitize_ = ESanitize::Asan;
@@ -282,15 +281,16 @@ public:
 #endif
         }
 
+        auto triple = llvm::Triple(llvm::sys::getProcessTriple()).getArchName().str();
         switch (EffectiveTarget_) {
             case ETarget::Linux:
-                triple = "x86_64-unknown-linux-gnu";
+                triple += "-unknown-linux-gnu";
                 break;
             case ETarget::Darwin:
-                triple = "x86_64-apple-darwin";
+                triple += "-apple-darwin";
                 break;
             case ETarget::Windows:
-                triple = "x86_64-unknown-windows-msvc";
+                triple += "-unknown-windows-msvc";
                 break;
             default:
                 ythrow yexception() << "Failed to select target";
@@ -455,8 +455,14 @@ public:
         AddGlobalMapping("__umodti3", (const void*)&__umodti3);
 
         for (auto& function : Module_->getFunctionList()) {
-            function.addFnAttr("target-cpu", "x86-64");
-            function.addFnAttr("target-features", "+sse,+sse2");
+            if (targetMachine->getTargetTriple().isX86()) {
+                function.addFnAttr("target-cpu", "x86-64");
+                function.addFnAttr("target-features", "+sse,+sse2");
+            } else {
+                function.removeFnAttr("target-cpu");
+                function.removeFnAttr("target-features");
+                function.removeFnAttr("tune-cpu");
+            }
         }
 
         if (dumpTimers) {

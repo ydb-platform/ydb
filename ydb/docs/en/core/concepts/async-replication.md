@@ -185,9 +185,7 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, you can resume asynchronous replication.
-
-[Error handling](../recipes/async-replication/migration.md#replication-overload).
+After fixing the cause of a critical error, [resume asynchronous replication](../database-management/async-replication/management.md#replication-overload).
 
 {% endnote %}
 
@@ -221,7 +219,7 @@ The change commit interval directly affects the barrier emission interval in the
 
 After the replication process is completed, replicas become available both for reading and writing.
 
-[Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
+Before completing replication, [verify readiness for cutover](../recipes/async-replication/migration.md#readiness).
 
 {% note info %}
 
@@ -272,3 +270,4 @@ To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](.
 - [Migration using asynchronous replication](../recipes/async-replication/migration.md).
 - [Start replication with an initial scan](../database-management/async-replication/initial-scan.md).
 - [Initial synchronization using a backup](../database-management/async-replication/initial-sync.md).
+- [Managing replication](../database-management/async-replication/management.md).

@@ -185,9 +185,7 @@ replication-scope: прежний адрес раздела исходной с�
 
 {% note warning %}
 
-После устранения причины критичной ошибки асинхронную репликацию можно возобновить.
-
-[Обработка ошибок](../recipes/async-replication/migration.md#replication-overload).
+После устранения причины критичной ошибки [возобновите асинхронную репликацию](../database-management/async-replication/management.md#replication-overload).
 
 {% endnote %}
 
@@ -221,7 +219,7 @@ replication-scope: прежний адрес раздела исходной с�
 
 При завершении объекты-реплики становятся доступными как для чтения, так и для записи.
 
-[Проверка готовности к переключению](../recipes/async-replication/migration.md#readiness).
+Перед завершением [проверьте готовность к переключению](../recipes/async-replication/migration.md#readiness).
 
 {% note info %}
 
@@ -272,3 +270,4 @@ replication-scope: прежний адрес раздела исходной с�
 - [Миграция с использованием асинхронной репликации](../recipes/async-replication/migration.md).
 - [Запуск репликации с первоначальным сканированием](../database-management/async-replication/initial-scan.md).
 - [Первоначальная синхронизация через резервную копию](../database-management/async-replication/initial-sync.md).
+- [Управление репликацией](../database-management/async-replication/management.md).

@@ -17,7 +17,7 @@
 
 #include <ydb/public/lib/base/msgbus.h>
 
-#include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
+#include <yql/essentials/minikql/mkql_function_registry.h>
 
 #include <ydb/library/actors/core/defs.h>
 #include <ydb/library/actors/core/log_settings.h>

@@ -7,7 +7,6 @@
 #include <ydb/core/driver_lib/federated_query/federated_query.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
-#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
@@ -116,7 +115,8 @@
 #include <ydb/core/blobstorage/other/mon_vdisk_stream.h>
 
 #include <ydb/public/lib/deprecated/client/msgbus_client.h>
-#include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/grpc_common/constants.h>
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
 
 #include <ydb/library/grpc/server/actors/logger.h>
@@ -178,7 +178,6 @@
 #include <ydb/core/util/sig.h>
 
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
-#include <ydb/core/tablet/node_tablet_monitor.h>
 
 #include <ydb/library/actors/util/memory_track.h>
 #include <ydb/library/actors/prof/tag.h>

@@ -198,14 +198,6 @@
 
 #include <ydb/core/fq/libs/logs/log.h>
 
-#include <ydb/library/folder_service/folder_service.h>
-#include <ydb/library/folder_service/proto/config.pb.h>
-
-
-#include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
-#include <yql/essentials/parser/pg_wrapper/interface/comp_factory.h>
-#include <ydb/library/yql/utils/actor_log/log.h>
-
 #include <ydb/services/metadata/ds_table/service.h>
 #include <ydb/services/metadata/service.h>
 
@@ -248,6 +240,7 @@
 #include <ydb/library/actors/interconnect/rdma/cq_actor/cq_actor.h>
 #include <ydb/library/actors/interconnect/rdma/mem_pool.h>
 #include <ydb/library/actors/interconnect/rdma/rdma.h>
+#include <ydb/library/actors/memory_log/memlog.h>
 #include <ydb/core/retro_tracing_impl/distributed_collector/distributed_retro_collector.h>
 #include <ydb/library/actors/retro_tracing/collector/retro_collector.h>
 #include <ydb/library/actors/util/affinity.h>

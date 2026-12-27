@@ -238,9 +238,10 @@ private:
         if (Settings.IsEnabled(EFlag::ListOperators)) {
             auto collection = lookup.Collection().Ptr();
             if (collection->IsCallable("ToIndexDict") && collection->ChildrenSize() == 1) {
-                if (CheckExpressionNodeForPushdown(TExprBase(collection->ChildPtr(0))) && CheckExpressionNodeForPushdown(lookup.Lookup())) {
-                    return true;
-                }
+                collection = collection->ChildPtr(0);
+            }
+            if (CheckExpressionNodeForPushdown(TExprBase(collection)) && CheckExpressionNodeForPushdown(lookup.Lookup())) {
+                return true;
             }
         }
         return false;

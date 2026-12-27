@@ -13,15 +13,19 @@ using namespace NBridgeTest;
 namespace {
 
     // switch BridgeMode of the storage pool of its current generation
-    NKikimrBlobStorage::TConfigResponse ChangeStoragePoolBridgeMode(TEnvironmentSetup& env, ui64 storagePoolId,
-            bool bridgeMode) {
+    NKikimrBlobStorage::TConfigRequest MakeBridgeModeRequest(TEnvironmentSetup& env, ui64 storagePoolId, bool bridgeMode) {
         NKikimrBlobStorage::TConfigRequest request;
         auto *cmd = request.AddCommand()->MutableChangeStoragePoolBridgeMode();
         cmd->SetBoxId(1);
         cmd->SetStoragePoolId(storagePoolId);
         cmd->SetBridgeMode(bridgeMode);
         cmd->SetItemConfigGeneration(ReadStoragePool(env, storagePoolId).GetItemConfigGeneration());
-        return env.Invoke(request);
+        return request;
+    }
+
+    NKikimrBlobStorage::TConfigResponse ChangeStoragePoolBridgeMode(TEnvironmentSetup& env, ui64 storagePoolId,
+            bool bridgeMode) {
+        return env.Invoke(MakeBridgeModeRequest(env, storagePoolId, bridgeMode));
     }
 
     // piles of 9 nodes, each pile being a datacenter of its own; non-uniform storage is enabled
@@ -1542,8 +1546,9 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
     }
 
     // the part dropped by the pool made ordinary doesn't need its syncer anymore, so the group of another pool gets the only
-    // slot at once
-    Y_UNIT_TEST(MakeOrdinaryGivesSyncerSlotUp) {
+    // slot at once; it keeps the slot even if the node of the stopped syncer has reported it while the change of the pool was
+    // being committed, and BSC gets what the node has answered with after that
+    Y_UNIT_TEST_TWIN(MakeOrdinaryGivesSyncerSlotUp, reportWhileCommitting) {
         TSyncerTracker tracker;
         TEnvironmentSetup env(MakeTwoPileSettings());
         env.CreatePool();
@@ -1569,11 +1574,68 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
 
         const ui32 droppedPartId = tracker.Started.back().second;
         const auto [droppedPoolId, droppedGroupId] = poolAndGroup.at(droppedPartId);
-        const auto response = ChangeStoragePoolBridgeMode(env, droppedPoolId, false);
-        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        std::optional<NKikimrBlobStorage::TConfigResponse> response;
+        bool holdReports = reportWhileCommitting;
+        std::vector<std::unique_ptr<IEventHandle>> reports; // about the dropped part, made with its new group generation
+        if (reportWhileCommitting) {
+            const ui32 generation = GetGroupInfo(env, droppedGroupId).GetGroupGeneration();
+            auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
+            request->Record.MutableRequest()->CopyFrom(MakeBridgeModeRequest(env, droppedPoolId, false));
+            auto& commits = chain.AddHold([&](IEventHandle& ev) {
+                return ev.GetTypeRewrite() == TEvBlobStorage::EvPut &&
+                    ev.Get<TEvBlobStorage::TEvPut>()->Id.TabletID() == env.TabletId;
+            });
+            chain.Add([&holdReports, &reports, droppedPartId, generation](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (!holdReports || ev->GetTypeRewrite() != TEvBlobStorage::EvControllerUpdateSyncerState) {
+                    return true;
+                }
+                const auto& syncers = ev->Get<TEvBlobStorage::TEvControllerUpdateSyncerState>()->Record.GetSyncers();
+                if (std::ranges::none_of(syncers, [&](const auto& syncer) {
+                            return syncer.GetTargetGroupId() == droppedPartId &&
+                                syncer.GetBridgeProxyGroupGeneration() > generation;
+                        })) {
+                    return true;
+                }
+                reports.push_back(std::move(ev));
+                return false;
+            });
+            const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+            chain.Add([&response, edge](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetRecipientRewrite() != edge) {
+                    return true;
+                } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigResponse) {
+                    response = ev->Get<TEvBlobStorage::TEvControllerConfigResponse>()->Record.GetResponse();
+                }
+                return false; // edge actor gets only the events it is waiting for
+            });
+            env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+            env.Sim(TDuration::Seconds(1));
+            UNIT_ASSERT(commits.HasHeld());
+            tracker.Release(env, droppedPartId);
+            env.Sim(TDuration::Seconds(15)); // longer than the period of progress reports
+            UNIT_ASSERT(!response);
+            commits.Release();
+            env.Sim(TDuration::Seconds(1));
+            holdReports = false;
+            for (auto& report : reports) {
+                env.Runtime->Send(report.release(), env.Settings.ControllerNodeId);
+            }
+        } else {
+            response = ChangeStoragePoolBridgeMode(env, droppedPoolId, false);
+        }
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_C(response->GetSuccess(), response->GetErrorDescription());
         env.Sim(TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 1);
-        UNIT_ASSERT_VALUES_UNEQUAL(tracker.Started.back().second, droppedPartId);
+        const ui32 otherPartId = tracker.Started.back().second;
+        UNIT_ASSERT_VALUES_UNEQUAL(otherPartId, droppedPartId);
+
+        // the next stage of the other group gets the slot too
+        const size_t numStarted = tracker.Started.size();
+        tracker.Release(env, otherPartId);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.size(), numStarted + 1);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.back().second, otherPartId);
         UNIT_ASSERT_C(HasGroup(env.FetchBaseConfig(), droppedPartId), "part deleted before the delay passed");
 
         tracker.RunUntil(env, 1, "pile synchronized", [&] {

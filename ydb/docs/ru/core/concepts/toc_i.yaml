@@ -33,8 +33,6 @@ items:
   href: transactions.md
 - name: Вторичные индексы
   href: secondary_indexes.md
-- name: Синхронная репликация
-  href: synchronous-replication.md
 - name: Асинхронная репликация
   href: asynchronous-replication.md
 - name: Импорт и экспорт данных

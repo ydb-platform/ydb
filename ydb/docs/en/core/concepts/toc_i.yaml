@@ -26,8 +26,6 @@ items:
     mode: link
 - name: Transactions
   href: transactions.md
-- name: Synchronous replication
-  href: synchronous-replication.md
 - name: Asynchronous replication
   href: asynchronous-replication.md
   when: feature_async_replication

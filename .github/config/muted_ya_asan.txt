@@ -413,6 +413,7 @@ ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.Sinks_Oltp_Wr
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.WriteToTopic_Demo_22_RestartAfterCommit_Query
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.WriteToTopic_Demo_43_Query
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut unittest.[*/*] chunk
+ydb/tests/compatibility/common py3test.[test_default_columns.py */*] chunk
 ydb/tests/compatibility/common test_batch_operations.py.TestBatchOperations.test_batch_delete[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/common test_batch_operations.py.TestBatchOperations.test_batch_update[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/common test_checksum_table.py.TestChecksumTable.test_checksum_survives_upgrade[restart_stable-26-4-1_to_prestable-27-1-1]
@@ -760,6 +761,7 @@ ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWrit
 ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWriteRestartToAnotherVersion.test_restart_to_another_version[restart_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWriteRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWriteRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-True]
+ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceMixedCluster.test_exactly_once_query_restart[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRestart.test_exactly_once_pending_write_across_restart[restart_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRolling.test_exactly_once_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestReadFromMixedCluster.test_latest_then_rewind_past_consumer_commit[mixed_prestable-27-1-1_and_stable-26-4-1-external]
@@ -806,6 +808,7 @@ ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeA
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_join[rolling_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_multi_output[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_multi_output[rolling_stable-26-4-1_to_prestable-27-1-1-True]
+ydb/tests/compatibility/streaming test_streaming.py.TestTextChangeRestart.test_resume_pending_text_change_from_previous_version[restart_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]

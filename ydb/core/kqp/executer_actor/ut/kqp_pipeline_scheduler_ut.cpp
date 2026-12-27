@@ -299,9 +299,26 @@ Y_UNIT_TEST_SUITE(KqpPipelineScheduler) {
         g.Add({2});
         UNIT_ASSERT(g.Prepare({2, 1, 1, 1}));
         g.CheckSuspended({4, 5});
+        for (const auto& task : g.Graph.GetTasks()) {
+            UNIT_ASSERT_VALUES_EQUAL(task.Meta.DeferProbeScan, !Lookahead && task.Id == 4);
+        }
         UNIT_ASSERT(g.Scheduler.OnTaskFinished(1) == TVector<ui64>{4});
         UNIT_ASSERT(g.Scheduler.OnTaskFinished(2).empty());
         UNIT_ASSERT(g.Scheduler.OnTaskFinished(3) == TVector<ui64>{5});
+    }
+
+    Y_UNIT_TEST(EmbeddedProbeWithRunnableBuild) {
+        TGraph g;
+        g.AddScan();
+        auto* join = g.Add({0}, TStage::JOIN_BUILD);
+        join->AddBuildInputIndices(0);
+        join->AddTableOps()->MutableReadOlapRange();
+        UNIT_ASSERT(g.Prepare({2, 2}));
+        g.CheckSuspended({});
+        for (const auto& task : g.Graph.GetTasks()) {
+            UNIT_ASSERT_VALUES_EQUAL(task.Meta.DeferProbeScan, task.Id > 2);
+        }
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(1).empty());
     }
 
     Y_UNIT_TEST_TWIN(EmbeddedBuildScanReleasesOnlyItsProbe, Lookahead) {

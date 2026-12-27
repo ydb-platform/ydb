@@ -340,6 +340,9 @@ void FillTaskMeta(const TStageInfo& stageInfo, const TTask& task, NYql::NDqProto
         if (task.Meta.NotifyScanFinished) {
             protoTaskMeta.SetNotifyScanFinished(true);
         }
+        if (task.Meta.DeferProbeScan) {
+            protoTaskMeta.SetDeferProbeScan(true);
+        }
 
         FillTableMeta(stageInfo, protoTaskMeta.MutableTable());
         if (stageInfo.Meta.TableConstInfo->SysViewInfo) {

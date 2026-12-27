@@ -255,6 +255,8 @@ message TKqpTransaction {
         optional bool RequireSortedRead = 17;
         // A fused join's build scan can finish before the task consumes its probe.
         optional bool NotifyScanFinished = 18;
+        // Keep the fused probe idle while its join consumes the build input.
+        optional bool DeferProbeScan = 19;
     }
 
     optional EKqpTransactionType Type = 1;

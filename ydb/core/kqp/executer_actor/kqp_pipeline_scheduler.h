@@ -30,6 +30,7 @@ private:
     struct TTask {
         size_t Finish = 0; // Zero means this task cannot release a continuation.
         size_t ScanFinish = 0; // A fused build scan releases the join's probe independently.
+        bool DeferProbeScan = false;
         bool Ready = false;
     };
 

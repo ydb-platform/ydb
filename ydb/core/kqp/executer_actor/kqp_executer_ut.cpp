@@ -312,15 +312,16 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Expected default, maxed, maxed-1 or maxed-2");
     }
 
-    Y_UNIT_TEST_TWIN(PartialQueryExecutionFusedBuildScan, LegacyWorker) {
-        using NYql::NDq::TEvDqCompute::TEvState;
+    static TKikimrSettings FusedJoinSettings() {
         auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetAllowOlapDataQuery(true);
-        TKikimrRunner kikimr(settings);
-        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        return settings;
+    }
+
+    static NYdb::NQuery::TQueryClient PrepareFusedJoinTables(TKikimrRunner& kikimr) {
         auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
         for (const TString& table : {TString("ScanLeft"), TString("ScanRight")}) {
             const auto create = kikimr.RunCall([&] {
@@ -335,6 +336,14 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
             });
             UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
         }
+        return db;
+    }
+
+    Y_UNIT_TEST_TWIN(PartialQueryExecutionFusedBuildScan, LegacyWorker) {
+        using NYql::NDq::TEvDqCompute::TEvState;
+        TKikimrRunner kikimr{FusedJoinSettings()};
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = PrepareFusedJoinTables(kikimr);
 
         const auto starts = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksResponse>([](auto& ev) {
             if (LegacyWorker) {
@@ -371,6 +380,63 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT(!resumed.empty());
         UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1;1];[2;2]]");
+    }
+
+    Y_UNIT_TEST_TWIN(PartialQueryExecutionFusedProbeScan, Lookahead) {
+        using NScanPrivate::TEvScanExchange;
+        TKikimrRunner kikimr{FusedJoinSettings()};
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = PrepareFusedJoinTables(kikimr);
+        std::shared_ptr<const TPreparedQueryHolder> plan;
+        const auto compile = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            plan = ev->Get()->CompileResult->PreparedQuery;
+        });
+        THashSet<TString> tables;
+        const auto scans = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            if (const auto* scan = dynamic_cast<TEvDataShard::TEvKqpScan*>(ev->Get()->Ev.get())) {
+                tables.insert(scan->Record.GetTablePath());
+            }
+        });
+        bool suspended = false;
+        const auto acks = runtime.AddObserver<TEvScanExchange::TEvAckData>([&](auto& ev) {
+            suspended |= !ev->Get()->GetFreeSpace();
+        });
+        // Let the build send rows but hold back end-of-stream. The fused probe
+        // must register its fetcher without starting a tablet scan in pipelined mode.
+        TBlockEvents<TEvScanExchange::TEvFetcherFinished> finishes(runtime);
+        auto query = kikimr.RunInThreadPool([&] {
+            const TString mode = Lookahead ? "lookahead" : "pipelined";
+            return db.ExecuteQuery("PRAGMA ydb.EnablePartialQueryExecution = '" + mode + R"(';
+                PRAGMA ydb.UseBlockHashJoin = 'true';
+                PRAGMA ydb.OptShuffleElimination = 'true';
+                PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                PRAGMA ydb.OptimizerHints = 'JoinType(a b Broadcast) JoinOrder(a b)';
+                SELECT a.k, b.v FROM ScanLeft AS a JOIN ScanRight AS b ON a.v = b.k ORDER BY a.k;
+            )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        runtime.WaitFor("broadcast build and probe registration", [&] {
+            return (!finishes.empty() && ((!Lookahead && suspended) || tables.size() == 2))
+                || query.HasValue() || query.HasException();
+        }, TDuration::Seconds(10));
+        const auto beforeFinish = tables;
+        finishes.Stop().Unblock();
+        const auto result = runtime.WaitFuture(query, TDuration::Seconds(30));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1;1];[2;2]]");
+        UNIT_ASSERT(plan);
+        UNIT_ASSERT_VALUES_EQUAL(plan->GetPhysicalQuery().TransactionsSize(), 1);
+        const auto& stages = plan->GetPhysicalQuery().GetTransactions(0).GetStages();
+        const auto join = FindIf(stages, [](const auto& stage) {
+            return stage.GetPipelineBreaker() == NKqpProto::TKqpPhyStage::JOIN_BUILD;
+        });
+        UNIT_ASSERT_C(join != stages.end(), plan->GetPhysicalQuery().GetQueryAst());
+        UNIT_ASSERT_VALUES_EQUAL(join->InputsSize(), 1);
+        UNIT_ASSERT(join->GetInputs(0).HasBroadcast());
+        UNIT_ASSERT_VALUES_EQUAL(join->TableOpsSize(), 1);
+        UNIT_ASSERT(join->GetTableOps(0).HasReadOlapRange());
+        UNIT_ASSERT(beforeFinish.contains("/Root/ScanRight"));
+        UNIT_ASSERT_VALUES_EQUAL(beforeFinish.contains("/Root/ScanLeft"), Lookahead);
+        UNIT_ASSERT(tables.contains("/Root/ScanLeft"));
     }
 
     Y_UNIT_TEST_TWIN(PartialQueryExecutionColumnScan, Separated) {

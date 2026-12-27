@@ -233,9 +233,9 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvRegisterFetcher::TPtr& ev)
     YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_COMPUTE, "Received TEvRegisterFetcher",
         {"sender", ev->Sender});
     Y_ABORT_UNLESS(Fetchers.emplace(ev->Sender).second);
-    if (State == NDqProto::COMPUTE_STATE_UNKNOWN) {
-        // Confirm registration so the fetcher timeout does not include time
-        // waiting for TEvRun. PollSources grants space on the first execution.
+    if (State == NDqProto::COMPUTE_STATE_UNKNOWN || ScanData->WaitingForRead) {
+        // Confirm registration without starting the fetcher. PollSources grants
+        // space after the task resumes and the probe is ready to read.
         Send(ev->Sender, new TEvScanExchange::TEvAckData(0));
         return;
     }
@@ -264,7 +264,7 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev)
 }
 
 void TKqpScanComputeActor::PollSources(ui64 prevFreeSpace) {
-    if (!ScanData || ScanData->IsFinished() || Fetchers.empty()) {
+    if (!ScanData || ScanData->WaitingForRead || ScanData->IsFinished() || Fetchers.empty()) {
         return;
     }
     if (ScanDataInFlight) {

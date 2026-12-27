@@ -86,6 +86,7 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
         const auto& stage = tx->GetStages(index);
         std::optional<size_t> start = continuation;
         bool earlyScan = false;
+        bool deferProbeScan = false;
         switch (stage.GetPipelineBreaker()) {
             case TStage::NONE:
                 // Follow the probe through streaming stages, stopping at any
@@ -141,9 +142,12 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
                 if (stage.BuildInputIndicesSize() > 1) {
                     start.reset();
                 }
-                // An embedded table scan has no external probe stage.
                 if (!inputs.empty()) {
                     stack.push_back({inputs.begin()->second, continuation, false, joinProbe});
+                } else {
+                    // The join must drain its builds. Delay only the embedded
+                    // probe scan until the join asks for the first probe row.
+                    deferProbeScan = mode == TMode::PIPELINED;
                 }
                 break;
             }
@@ -160,6 +164,7 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
         // Only a direct input to the breaker can release its continuation.
         // A nested breaker may itself be that input.
         for (ui64 taskId : it->second.Tasks) {
+            Tasks[taskId].DeferProbeScan = deferProbeScan;
             if (earlyScan) {
                 ProbeScans[*probe].push_back(taskId);
             } else if (start) {
@@ -199,6 +204,7 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
     for (auto& task : graph.GetTasks()) {
         task.Meta.CreateSuspended = !IsReady(task.Id);
         task.Meta.NotifyScanFinished = Tasks[task.Id].ScanFinish != 0;
+        task.Meta.DeferProbeScan = task.Meta.ScanTask && Tasks[task.Id].DeferProbeScan;
     }
     YDB_LOG_DEBUG("Prepared query pipelines", {"pipelines", Pipelines.size()});
     return true;

@@ -52,7 +52,7 @@ TKqpScanFetcherActor::TKqpScanFetcherActor(const TActorId& executerId, ui32 stag
     , LockMode(lockMode)
     , CPULimits(cpuLimits)
     , UseBatchPool(useBatchPool)
-    , WaitingForCompute(createSuspended)
+    , WaitingForCompute(createSuspended || meta.GetDeferProbeScan())
     , ComputeActorIds(std::move(computeActors))
     , Snapshot(snapshot)
     , ShardsScanningPolicy(shardsScanningPolicy)
@@ -118,7 +118,7 @@ void TKqpScanFetcherActor::Bootstrap() {
 void TKqpScanFetcherActor::HandleExecute(TEvScanExchange::TEvAckData::TPtr& ev) {
     RegistrationFinished = true;
     if (!ev->Get()->GetFreeSpace()) {
-        // A suspended compute actor has registered but cannot accept data yet.
+        // A suspended task or deferred probe cannot accept data yet.
         // Another actor sharing this fetcher may already have resumed.
         return;
     }

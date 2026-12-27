@@ -61,25 +61,24 @@ std::shared_ptr<IChunkedArray> TSubColumnsPartialArray::DoISlice(const ui32 offs
         Header, PartialColumnsData.Slice(offset, count), std::move(others), GetDataType(), count, Settings);
 }
 
-TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> TSubColumnsPartialArray::ResolvePath(
+TConclusion<std::optional<TSubColumnsPartialArray::TResolvedPath>> TSubColumnsPartialArray::ResolvePath(
     const NSubColumns::TParsedJsonPath& path) const {
-    auto columnsResult = Header.GetColumnStats().ResolvePath(path, [this](const ui32 index) {
-        return !PartialColumnsData.IsColumnEmpty(index);
+    auto column = NSubColumns::ResolveSubColumnPath(path, [this](const TString& name) -> std::optional<ui32> {
+        const auto index = Header.FindColumnIndex(name);
+        return index && !Header.IsColumnEmpty(*index) && !PartialColumnsData.IsColumnEmpty(*index) ? index : std::nullopt;
     });
-    if (columnsResult.IsFail()) {
-        return columnsResult;
+    auto other = NSubColumns::ResolveSubColumnPath(path, [this](const TString& name) {
+        return OthersData ? OthersData->GetStats().GetExactKeyIndexOptional(std::string_view(name.data(), name.size()))
+                          : Header.FindOtherIndex(name);
+    });
+    if (!other || (column && column->RemainingPath.size() <= other->RemainingPath.size())) {
+        return column ? std::optional<TResolvedPath>(TResolvedPath{ std::move(*column), true }) : std::nullopt;
     }
-    auto othersResult = (OthersData ? OthersData->GetStats() : Header.GetOtherStats()).ResolvePath(path);
-    if (othersResult.IsFail()) {
-        return othersResult;
-    }
-    auto column = columnsResult.DetachResult();
-    auto other = othersResult.DetachResult();
-    if (!other || (column && NSubColumns::TDictStats::TResolvedPath::IsBetterOrEqualMatchThan(*column, *other))) {
-        return column ? std::optional<NSubColumns::TResolvedPathMatch>(NSubColumns::TResolvedPathMatch{ std::move(*column), true })
-                      : std::nullopt;
-    }
-    return NSubColumns::TResolvedPathMatch{ std::move(*other), false };
+    return TResolvedPath{ std::move(*other), false };
+}
+
+TSubColumnsPartialArray::TSubColumnsHeader& TSubColumnsPartialArray::MutableHeader() {
+    return Header;
 }
 
 bool TSubColumnsPartialArray::NeedFetch(const std::string_view colName) const {
@@ -117,13 +116,12 @@ NSubColumns::TReadRange TSubColumnsPartialArray::GetColumnReadRange(const ui32 c
 
 TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialArray::GetPathAccessor(
     const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const {
-    auto columnsResult = Header.GetColumnStats().ResolvePath(parsedPath, [this](const ui32 index) {
-        return PartialColumnsData.HasColumn(index) && !PartialColumnsData.IsColumnEmpty(index);
+    auto columnsPath = NSubColumns::ResolveSubColumnPath(parsedPath, [this](const TString& name) -> std::optional<ui32> {
+        const auto index = Header.FindColumnIndex(name);
+        return index && !Header.IsColumnEmpty(*index) && PartialColumnsData.HasColumn(*index) && !PartialColumnsData.IsColumnEmpty(*index)
+                   ? index
+                   : std::nullopt;
     });
-    if (columnsResult.IsFail()) {
-        return columnsResult;
-    }
-    auto columnsPath = columnsResult.DetachResult();
     std::optional<NSubColumns::TDictStats::TResolvedPath> othersPath;
     if (OthersData) {
         auto othersResult = OthersData->GetStats().ResolvePath(parsedPath);
@@ -132,12 +130,29 @@ TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialA
         }
         othersPath = othersResult.DetachResult();
     }
-    if (othersPath && (!columnsPath || !NSubColumns::TDictStats::TResolvedPath::IsBetterOrEqualMatchThan(*columnsPath, *othersPath))) {
+    if (othersPath && (!columnsPath || othersPath->RemainingPath.size() < columnsPath->RemainingPath.size())) {
         return OthersData->GetPathAccessor(std::move(*othersPath), recordsCount);
     }
     if (columnsPath) {
-        return std::make_shared<NSubColumns::TJsonPathAccessor>(
-            PartialColumnsData.GetAccessorVerified(columnsPath->ColumnIndex), std::move(columnsPath->RemainingPath), columnsPath->ValueType);
+        const auto& array = PartialColumnsData.GetAccessorVerified(columnsPath->ColumnIndex);
+        NSubColumns::EValueType valueType;
+        switch (array->GetDataType()->id()) {
+            case arrow::Type::BINARY:
+                valueType = NSubColumns::EValueType::BinaryJson;
+                break;
+            case arrow::Type::STRING:
+                valueType = NSubColumns::EValueType::String;
+                break;
+            case arrow::Type::DOUBLE:
+                valueType = NSubColumns::EValueType::Double;
+                break;
+            case arrow::Type::BOOL:
+                valueType = NSubColumns::EValueType::Bool;
+                break;
+            default:
+                return TConclusionStatus::Fail("Unsupported subcolumn value type");
+        }
+        return std::make_shared<NSubColumns::TJsonPathAccessor>(array, std::move(columnsPath->RemainingPath), valueType);
     }
     auto path = ResolvePath(parsedPath);
     if (path.IsFail()) {

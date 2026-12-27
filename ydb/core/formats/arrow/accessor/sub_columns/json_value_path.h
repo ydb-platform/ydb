@@ -1,17 +1,19 @@
 #pragma once
 
+#include <ydb/core/formats/arrow/accessor/abstract/accessor.h>
 #include <ydb/core/formats/arrow/accessor/common/value_type.h>
 
-#include <ydb/core/formats/arrow/accessor/abstract/accessor.h>
-#include <ydb/library/conclusion/result.h>
-#include <yql/essentials/minikql/jsonpath/parser/parser.h>
 #include <ydb/library/accessor/accessor.h>
+#include <ydb/library/conclusion/result.h>
 
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
+#include <yql/essentials/minikql/jsonpath/parser/parser.h>
 
-#include <memory>
 #include <functional>
+#include <memory>
+#include <optional>
+#include <utility>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -35,6 +37,44 @@ struct TParsedJsonPath {
     TJsonPathBuf Source;
     TSplittedJsonPath Items;
 };
+
+struct TSubColumnPathMatch {
+    ui32 ColumnIndex;
+    TString RemainingPath;
+};
+
+template <class TLookup>
+std::optional<TSubColumnPathMatch> ResolveSubColumnPath(const TParsedJsonPath& jsonPath, const TLookup& findAvailableIndex) {
+    const auto& [pathItems, pathTypes, startPositions] = jsonPath.Items;
+    YDB_LOG_ENSURE(pathItems.size() == pathTypes.size());
+    YDB_LOG_ENSURE(pathItems.size() == startPositions.size());
+
+    TString columnName;
+    columnName.reserve(EstimateSubcolumnNameSize(jsonPath.Source, pathItems.size()));
+    std::optional<ui32> columnIndex;
+    ui32 matchedItemsCount = 0;
+    for (ui32 i = 0; i < pathItems.size(); ++i) {
+        if (pathTypes[i] != NYql::NJsonPath::EJsonPathItemType::MemberAccess) {
+            break;
+        }
+        AppendSubcolumnName(columnName, pathItems[i]);
+        if (auto index = findAvailableIndex(columnName)) {
+            columnIndex = index;
+            matchedItemsCount = i + 1;
+        }
+    }
+    if (!columnIndex) {
+        return std::nullopt;
+    }
+
+    TString remainingPath;
+    // strict is required, because there is a memory problem in NYql::NJsonPath::ExecuteJsonPath with lax and BinaryJson
+    if (matchedItemsCount < startPositions.size()) {
+        remainingPath = "strict $" + TString(jsonPath.Source.data() + startPositions[matchedItemsCount],
+                                         jsonPath.Source.size() - startPositions[matchedItemsCount]);
+    }
+    return TSubColumnPathMatch{ *columnIndex, std::move(remainingPath) };
+}
 
 TConclusion<TParsedJsonPath> ParseJsonPathAsSubcolumn(TJsonPathBuf jsonPath);
 

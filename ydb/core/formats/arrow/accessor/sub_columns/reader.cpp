@@ -1,5 +1,4 @@
 #include "accessor.h"
-#include "header.h"
 #include "payload.h"
 #include "read_layout.h"
 #include "reader.h"
@@ -140,8 +139,12 @@ TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, con
     }
     const auto& paths = layout->GetPathNames();
 
-    std::vector<std::optional<TSubColumnPayloadHeader>> keyHeaders(paths.KeyPaths.size());
-    std::map<TStringBuf, std::shared_ptr<IChunkedArray>> keys;
+    struct TKeyColumn {
+        TSubColumnPayloadHeader Header;
+        std::shared_ptr<IChunkedArray> Array;
+    };
+
+    std::map<TStringBuf, TKeyColumn> keys;
     for (ui32 i = 0; i < paths.KeyPaths.size(); ++i) {
         const auto& range = layout->GetColumnReadRange(i);
         const TStringBuf payload(data.data() + range.Offset, range.Size);
@@ -155,27 +158,18 @@ TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, con
             return array;
         }
         if (header->GetProto().GetRecordsCount()) {
-            keys.emplace(*paths.KeyPaths[i], array.DetachResult());
+            keys.emplace(*paths.KeyPaths[i], TKeyColumn{ header.DetachResult(), array.DetachResult() });
         }
-        keyHeaders[i] = header.DetachResult();
     }
-    std::optional<TOthersPayloadHeader> othersHeader;
+    TOthersData others = TOthersData::BuildEmpty();
     if (const auto& range = layout->GetOthersReadRange()) {
         const TStringBuf payload(data.data() + range->Offset, range->Size);
         auto header = TOthersPayloadHeader::ReadHeader(payload, range->Size, externalInfo.GetRecordsCount(), paths.OtherPaths.size());
         if (header.IsFail()) {
             return header;
         }
-        othersHeader = header.DetachResult();
-    }
-    auto header = TSubColumnsHeader::BuildFromV2(*layout, keyHeaders, othersHeader);
-    if (header.IsFail()) {
-        return header;
-    }
-    TOthersData others = TOthersData::BuildEmpty();
-    if (othersHeader) {
-        const auto range = header->GetOthersReadRange();
-        auto result = header->ReadOthers(TString(data.data() + range.GetOffset(), range.GetSize()), externalInfo, true);
+        const auto body = header->GetBodyRange();
+        auto result = DeserializeOthersBody(TStringBuf(payload.data() + body.Offset, body.Size), *header, paths.OtherPaths, externalInfo);
         if (result.IsFail()) {
             return result;
         }
@@ -183,11 +177,15 @@ TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, con
     }
     TColumnsData columns = TColumnsData::BuildEmpty(externalInfo.GetRecordsCount());
     if (!keys.empty()) {
+        TDictStats::TBuilder statsBuilder;
         std::vector<std::shared_ptr<IChunkedArray>> arrays;
-        for (auto& [_, array] : keys) {
-            arrays.emplace_back(std::move(array));
+        for (auto& [name, column] : keys) {
+            const auto& header = column.Header.GetProto();
+            statsBuilder.Add(std::string_view(name.data(), name.size()), header.GetRecordsCount(), header.GetRawBytes(), column.Array->GetType(),
+                static_cast<EValueType>(header.GetValueType()));
+            arrays.emplace_back(std::move(column.Array));
         }
-        const auto& stats = header->GetColumnStats();
+        auto stats = statsBuilder.Finish();
         columns = TColumnsData(stats, std::make_shared<TGeneralContainer>(stats.BuildColumnsSchema(), std::move(arrays)));
     }
     return std::make_shared<TSubColumnsArray>(

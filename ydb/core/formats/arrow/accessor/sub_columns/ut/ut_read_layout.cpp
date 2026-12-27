@@ -27,6 +27,8 @@ struct TLayoutFixture {
     TMetadata Metadata;
     TPathNames Names;
     std::vector<std::optional<NV2::TSubColumnPayloadHeader>> Headers;
+    std::vector<TString> Prefixes;
+    TString OthersPrefix;
     std::optional<NV2::TOthersPayloadHeader> OthersHeader;
     ui64 PayloadSize = 0;
 
@@ -66,6 +68,7 @@ struct TLayoutFixture {
         auto header = NV2::TSubColumnPayloadHeader::ReadHeader(prefix, size, 3);
         UNIT_ASSERT_C(header.IsSuccess(), header.GetErrorMessage());
         Headers.emplace_back(header.DetachResult());
+        Prefixes.emplace_back(prefix);
     }
 
     void AddOthersPayload(const std::initializer_list<ui32>& counts) {
@@ -86,14 +89,12 @@ struct TLayoutFixture {
         auto header = NV2::TOthersPayloadHeader::ReadHeader(prefix, size, 3, Names.OtherPaths.size());
         UNIT_ASSERT_C(header.IsSuccess(), header.GetErrorMessage());
         OthersHeader = header.DetachResult();
+        OthersPrefix = prefix;
         PayloadSize += size;
     }
 
     TSubColumnsHeader BuildHeader() const {
-        const auto layout = Build(PayloadSize);
-        auto header = TSubColumnsHeader::BuildFromV2(layout, Headers, OthersHeader);
-        UNIT_ASSERT_C(header.IsSuccess(), header.GetErrorMessage());
-        return header.DetachResult();
+        return TSubColumnsHeader::BuildFromV2(Build(PayloadSize));
     }
 
     std::shared_ptr<TSubColumnsAccessorData> Resolve() const {
@@ -106,18 +107,6 @@ struct TLayoutFixture {
         return result.DetachResult();
     }
 };
-
-void CheckPath(const TSubColumnsHeader& header, const TStringBuf path, const ui32 index, const bool isColumn, const TStringBuf remaining) {
-    const auto parsed = ParseJsonPath(path);
-    UNIT_ASSERT_C(parsed.IsSuccess(), parsed.GetErrorMessage());
-    auto resolved = ResolveBestPath(header.GetColumnStats(), header.GetOtherStats(), parsed.GetResult());
-    UNIT_ASSERT_C(resolved.IsSuccess(), resolved.GetErrorMessage());
-    const auto& result = resolved.GetResult();
-    UNIT_ASSERT(result);
-    UNIT_ASSERT_VALUES_EQUAL(result->Path.ColumnIndex, index);
-    UNIT_ASSERT_VALUES_EQUAL(result->IsColumn, isColumn);
-    UNIT_ASSERT_VALUES_EQUAL(result->Path.RemainingPath, remaining);
-}
 }
 
 Y_UNIT_TEST_SUITE(TSubColumnsV2ReadLayout) {
@@ -142,7 +131,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2ReadLayout) {
         UNIT_ASSERT(layout.GetPathNames().OtherPaths[1] == fixture.Names.OtherPaths[1]);
     }
 
-    Y_UNIT_TEST(NormalHeaderSortsNonemptyPathsAndRetainsPhysicalRangesAndEncoding) {
+    Y_UNIT_TEST(MetadataCatalogDoesNotRequirePayloadHeaders) {
         TLayoutFixture fixture;
         fixture.AddKeyPayload(R"("z")", 2, EValueType::String, true, 1);
         fixture.AddKeyPayload(R"("a")", 3, EValueType::Double);
@@ -152,58 +141,90 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2ReadLayout) {
         fixture.AddOther(R"("unused")");
         fixture.AddOthersPayload({ 1, 2, 0 });
         const auto layout = fixture.Build(fixture.PayloadSize);
-        const auto header = fixture.BuildHeader();
-        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnsCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetOtherStats().GetColumnsCount(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnNameString(0), R"("a")");
-        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnNameString(1), R"("z")");
-        UNIT_ASSERT(header.GetColumnStats().GetValueType(0) == EValueType::Double);
-        UNIT_ASSERT(header.GetField(0)->type()->Equals(arrow::float64()));
-        UNIT_ASSERT(header.GetField(1)->type()->Equals(arrow::utf8()));
-        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnRecordsCount(0), 3);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnSize(1), 14);
-        for (ui32 index = 0; index < 2; ++index) {
-            const ui32 originalIndex = 1 - index;
-            const auto body = fixture.Headers[originalIndex]->GetBodyRange();
-            const auto range = header.GetColumnReadRange(index);
-            UNIT_ASSERT_VALUES_EQUAL(range.GetOffset(), layout.GetColumnReadRange(originalIndex).Offset + body.Offset);
-            UNIT_ASSERT_VALUES_EQUAL(range.GetSize(), body.Size);
-            UNIT_ASSERT(header.GetAccessorConstructor(index, TSettings().GetEncodingParams())
-                    .IsEqualTo(fixture.Headers[originalIndex]->BuildAccessorConstructor()));
+        auto header = fixture.BuildHeader();
+        UNIT_ASSERT(header.IsSubColumnsV2());
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnsCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnName(0), R"("z")");
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnName(1), R"("a")");
+        UNIT_ASSERT_VALUES_EQUAL(*header.FindColumnIndex(R"("a")"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(*header.FindOtherIndex(R"("a"."b")"), 1);
+        UNIT_ASSERT(!header.FindColumnIndex(R"("q")"));
+        UNIT_ASSERT(!header.FindOtherIndex(R"("a")"));
+        for (ui32 index = 0; index < 3; ++index) {
+            UNIT_ASSERT(!header.IsColumnHeaderLoaded(index));
+            UNIT_ASSERT(!header.IsColumnEmpty(index));
+            UNIT_ASSERT(!header.GetColumnRawBytes(index));
+            UNIT_ASSERT_VALUES_EQUAL(header.GetColumnReadRange(index).GetOffset(), layout.GetColumnReadRange(index).Offset);
+            UNIT_ASSERT_VALUES_EQUAL(header.GetColumnReadRange(index).GetSize(), layout.GetColumnReadRange(index).Size);
         }
-        const auto dictionary = BuildAdditionalAccessorData(header.GetAddressesProto().GetKeyColumns(1).GetAdditionalAccessorData());
-        const auto* sizes = dynamic_cast<const TDictionaryAccessorData*>(dictionary.get());
-        UNIT_ASSERT(sizes);
-        UNIT_ASSERT_VALUES_EQUAL(sizes->DictionaryBlobSize, 5);
-        UNIT_ASSERT_VALUES_EQUAL(sizes->PositionsBlobSize, 7);
+        UNIT_ASSERT(header.HasOthers());
+        UNIT_ASSERT(!header.IsOthersHeaderLoaded());
+        UNIT_ASSERT(header.FindOtherIndex(R"("unused")"));
+        UNIT_ASSERT_VALUES_EQUAL(header.GetOthersReadRange().GetOffset(), layout.GetOthersReadRange()->Offset);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetOthersReadRange().GetSize(), layout.GetOthersReadRange()->Size);
+
+        UNIT_ASSERT(header.InitColumnHeader(1, fixture.Prefixes[1], 3).IsSuccess());
+        UNIT_ASSERT(header.IsColumnHeaderLoaded(1));
+        UNIT_ASSERT(!header.IsColumnHeaderLoaded(0));
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnRecordsCount(1), 3);
+        UNIT_ASSERT_VALUES_EQUAL(*header.GetColumnRawBytes(1), 21);
+        UNIT_ASSERT(header.GetField(1)->type()->Equals(arrow::float64()));
         UNIT_ASSERT_VALUES_EQUAL(
-            header.GetOthersReadRange().GetOffset(), layout.GetOthersReadRange()->Offset + fixture.OthersHeader->GetBodyRange().Offset);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetOthersReadRange().GetSize(), 41);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetAddressesProto().GetOtherRecordsCount(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetAddressesProto().GetOtherColumns(0).GetSize(), 11);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetAddressesProto().GetOtherColumns(1).GetSize(), 13);
-        UNIT_ASSERT_VALUES_EQUAL(header.GetAddressesProto().GetOtherColumns(2).GetSize(), 17);
-        CheckPath(header, "$.z", 1, true, "");
-        CheckPath(header, "$.a.b.c.d", 0, false, "strict $.c.d");
-        CheckPath(header, "$.a.other", 0, true, "strict $.other");
-        CheckPath(header, "$.q", 1, false, "");
-        UNIT_ASSERT(!header.HasSubColumn(R"("unused")"));
+            header.GetColumnBodyReadRange(1).GetOffset(), layout.GetColumnReadRange(1).Offset + fixture.Headers[1]->GetBodyRange().Offset);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnBodyReadRange(1).GetSize(), 12);
+        UNIT_ASSERT(header.InitColumnHeader(2, fixture.Prefixes[2], 3).IsSuccess());
+        UNIT_ASSERT(header.IsColumnEmpty(2));
+        UNIT_ASSERT_VALUES_EQUAL(*header.FindColumnIndex(R"("a"."b"."c")"), 2);
+        UNIT_ASSERT(header.InitOthersHeader(fixture.OthersPrefix, 3).IsSuccess());
+        UNIT_ASSERT(header.IsOthersHeaderLoaded());
+        UNIT_ASSERT(!header.FindOtherIndex(R"("unused")"));
+        UNIT_ASSERT_VALUES_EQUAL(*header.FindOtherIndex(R"("q")"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetHeaderSize() + header.GetColumnsSize() + header.GetOthersSize(), fixture.PayloadSize);
     }
 
-    Y_UNIT_TEST(RequiresEveryPayloadHeaderBeforeBuildingNormalHeader) {
+    Y_UNIT_TEST(DictionaryDescriptorIsIndependentAndHeaderCopiesDoNotShareMutableState) {
         TLayoutFixture fixture;
-        fixture.AddKeyPayload(R"("a")");
+        fixture.AddKeyPayload(R"("z")", 2, EValueType::String, true, 1);
+        fixture.AddKeyPayload(R"("a")", 3, EValueType::Double);
+        auto header = fixture.BuildHeader();
+        auto copy = header;
+        UNIT_ASSERT(header.InitColumnHeader(0, fixture.Prefixes[0], 3).IsSuccess());
+        UNIT_ASSERT(!copy.IsColumnHeaderLoaded(0));
+        UNIT_ASSERT(!header.IsColumnHeaderLoaded(1));
+        UNIT_ASSERT(header.GetAccessorConstructor(0, TSettings().GetEncodingParams()).IsEqualTo(fixture.Headers[0]->BuildAccessorConstructor()));
+        const auto additional = header.GetColumnAdditionalData(0);
+        const auto* dictionary = dynamic_cast<const TDictionaryAccessorData*>(additional.get());
+        UNIT_ASSERT(dictionary);
+        UNIT_ASSERT_VALUES_EQUAL(dictionary->DictionaryBlobSize, 5);
+        UNIT_ASSERT_VALUES_EQUAL(dictionary->PositionsBlobSize, 7);
+        UNIT_ASSERT(header.GetField(0)->type()->Equals(arrow::utf8()));
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnRecordsCount(0), 2);
+        const ui32 headerSize = header.GetHeaderSize();
+        UNIT_ASSERT(header.InitColumnHeader(0, fixture.Prefixes[0], 3).IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(header.GetHeaderSize(), headerSize);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetHeaderSize() + header.GetColumnsSize(), fixture.PayloadSize);
+        UNIT_ASSERT(!header.HasOthers());
+        UNIT_ASSERT(header.IsOthersHeaderLoaded());
+    }
+
+    Y_UNIT_TEST(RejectsInvalidSelectedHeadersWithoutChangingCatalog) {
+        TLayoutFixture fixture;
+        fixture.AddKeyPayload(R"("a")", 3);
         fixture.AddOther(R"("b")");
         fixture.AddOthersPayload({ 1 });
-        const auto layout = fixture.Build(fixture.PayloadSize);
-        UNIT_ASSERT(TSubColumnsHeader::BuildFromV2(layout, {}, fixture.OthersHeader).IsFail());
-        auto headers = fixture.Headers;
-        headers[0].reset();
-        UNIT_ASSERT(TSubColumnsHeader::BuildFromV2(layout, headers, fixture.OthersHeader).IsFail());
-        UNIT_ASSERT(TSubColumnsHeader::BuildFromV2(layout, fixture.Headers, std::nullopt).IsFail());
+        auto header = fixture.BuildHeader();
+        UNIT_ASSERT(header.InitColumnHeader(1, fixture.Prefixes[0], 3).IsFail());
+        UNIT_ASSERT(header.InitColumnHeader(0, TStringBuf(fixture.Prefixes[0].data(), 3), 3).IsFail());
+        UNIT_ASSERT(header.InitColumnHeader(0, fixture.Prefixes[0], 2).IsFail());
+        UNIT_ASSERT(!header.IsColumnHeaderLoaded(0));
+        UNIT_ASSERT_VALUES_EQUAL(header.GetHeaderSize(), 0);
+        UNIT_ASSERT(header.InitOthersHeader(TStringBuf(fixture.OthersPrefix.data(), 3), 3).IsFail());
+        UNIT_ASSERT(!header.IsOthersHeaderLoaded());
+        UNIT_ASSERT_VALUES_EQUAL(*header.FindColumnIndex(R"("a")"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(*header.FindOtherIndex(R"("b")"), 0);
     }
 
-    Y_UNIT_TEST(QuotedMembersRemainDistinctAndArraySuffixIsPreserved) {
+    Y_UNIT_TEST(QuotedNamesRemainDistinctWithoutHeaderReads) {
         TLayoutFixture fixture;
         fixture.AddKeyPayload(R"("a.b")");
         fixture.AddKeyPayload(R"("a"."b")");
@@ -211,11 +232,11 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2ReadLayout) {
         fixture.AddKeyPayload(R"("")");
         fixture.AddKeyPayload(R"("items")");
         const auto header = fixture.BuildHeader();
-        CheckPath(header, R"($."a.b".c)", 2, true, "strict $.c");
-        CheckPath(header, "$.a.b.c", 1, true, "strict $.c");
-        CheckPath(header, R"($."a\"\\b".c)", 3, true, "strict $.c");
-        CheckPath(header, R"($."".tail)", 0, true, "strict $.tail");
-        CheckPath(header, "$.items[0,2].name", 4, true, "strict $[0,2].name");
+        for (ui32 i = 0; i < fixture.Names.KeyPaths.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(*header.FindColumnIndex(*fixture.Names.KeyPaths[i]), i);
+            UNIT_ASSERT(!header.IsColumnHeaderLoaded(i));
+        }
+        UNIT_ASSERT(!header.FindColumnIndex(R"("missing")"));
     }
 
     Y_UNIT_TEST(CopyAndMoveKeepOriginalMetadataAndInternedNamesAlive) {
@@ -246,6 +267,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2ReadLayout) {
         UNIT_ASSERT(layout->GetPathNames().KeyPaths[0].get() == value);
         UNIT_ASSERT(layout->GetPathNames().KeyPaths[0]->data() == bytes);
         UNIT_ASSERT_VALUES_EQUAL(*layout->GetPathNames().KeyPaths[0], R"("kept")");
+        UNIT_ASSERT_VALUES_EQUAL(*layout->FindColumnIndex(R"("kept")"), 0);
         layout.reset();
         UNIT_ASSERT(metadataLifetime.expired());
         UNIT_ASSERT(nameLifetime.expired());

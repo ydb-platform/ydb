@@ -52,7 +52,7 @@ private:
     using TBase = IChunkedArray;
     using TSubColumnsHeader = NSubColumns::TSubColumnsHeader;
 
-    const TSubColumnsHeader Header;
+    TSubColumnsHeader Header;
     TPartialColumnsData PartialColumnsData;
     std::optional<NSubColumns::TOthersData> OthersData;
     NSubColumns::TSettings Settings;
@@ -90,10 +90,15 @@ protected:
     virtual std::shared_ptr<IChunkedArray> DoISlice(ui32 offset, ui32 count) const override;
 
 public:
+    struct TResolvedPath {
+        NSubColumns::TSubColumnPathMatch Path;
+        bool IsColumn = false;
+    };
+
     TSubColumnsPartialArray(
         TSubColumnsHeader&& header, ui32 recordsCount, const std::shared_ptr<arrow::DataType>& dataType, const NSubColumns::TSettings& settings);
 
-    TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> ResolvePath(const NSubColumns::TParsedJsonPath& path) const;
+    TConclusion<std::optional<TResolvedPath>> ResolvePath(const NSubColumns::TParsedJsonPath& path) const;
 
     virtual bool HasWholeDataVolume() const override {
         return false;
@@ -114,6 +119,8 @@ public:
     const TSubColumnsHeader& GetHeader() const {
         return Header;
     }
+
+    TSubColumnsHeader& MutableHeader();
 
     const NSubColumns::TSettings& GetSettings() const {
         return Settings;

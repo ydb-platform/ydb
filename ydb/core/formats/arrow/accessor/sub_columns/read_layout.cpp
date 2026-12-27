@@ -24,6 +24,16 @@ const std::optional<TPayloadRange>& TReadLayout::GetOthersReadRange() const {
     return OthersRange;
 }
 
+std::optional<ui32> TReadLayout::FindColumnIndex(const TStringBuf name) const {
+    const auto it = PathIndexes.find(std::string_view(name.data(), name.size()));
+    return it != PathIndexes.end() && it->second < KeyRanges.size() ? std::optional<ui32>(it->second) : std::nullopt;
+}
+
+std::optional<ui32> TReadLayout::FindOtherIndex(const TStringBuf name) const {
+    const auto it = PathIndexes.find(std::string_view(name.data(), name.size()));
+    return it != PathIndexes.end() && it->second >= KeyRanges.size() ? std::optional<ui32>(it->second - KeyRanges.size()) : std::nullopt;
+}
+
 TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAccessorData> metadata, const ui64 payloadSize) {
     if (!metadata || !metadata->GetPathNames()) {
         return TConclusionStatus::Fail("SubColumns V2 path names must be loaded before planning reads");
@@ -45,10 +55,10 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
     result.KeyRanges.reserve(paths.KeyPaths.size());
     THashSet<ui64> ids;
     ids.reserve(pathsCount);
-    THashSet<TStringBuf> names;
-    names.reserve(pathsCount);
+    result.PathIndexes.reserve(pathsCount);
     auto addPath = [&](const ui64 id, const TString& name) {
-        return (pending ? !id : proto.GetDictionaryId() && id && ids.emplace(id).second) && names.emplace(name).second;
+        return (pending ? !id : proto.GetDictionaryId() && id && ids.emplace(id).second) &&
+               result.PathIndexes.emplace(std::string_view(name.data(), name.size()), result.PathIndexes.size()).second;
     };
     ui64 offset = 0;
     for (ui32 i = 0; i < paths.KeyPaths.size(); ++i) {

@@ -57,15 +57,11 @@ private:
     YDB_READONLY_DEF(std::optional<TString>, OthersBlobs);
     YDB_ACCESSOR_DEF(TString, SavedBlob);
     YDB_READONLY(bool, ReadingInitialized, false);
-    std::optional<NArrow::NAccessor::NSubColumns::NV2::TReadLayout> ReadLayout;
-    std::vector<std::optional<NArrow::NAccessor::NSubColumns::NV2::TSubColumnPayloadHeader>> ColumnHeaders;
-    std::optional<NArrow::NAccessor::NSubColumns::NV2::TOthersPayloadHeader> OthersHeader;
     std::map<std::pair<bool, ui32>, TPayloadHeaderRead> PayloadHeaders;
     YDB_READONLY_DEF(std::shared_ptr<NArrow::TColumnFilter>, BodyFilter);
     std::shared_ptr<NArrow::TColumnFilter> PlanningFilter;
 
     static ui32 GetHeaderPrefetchBytes();
-    TConclusionStatus BuildPartialReader();
     std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray> GetPlanningArray() const;
     TConclusionStatus FinishDictionaryOnly(const TSubColumnChunkRestoreInfo& chunk, const IDataSource& source);
 
@@ -76,7 +72,8 @@ public:
         const NArrow::NAccessor::TChunkConstructionData& chunkExternalInfo, const NArrow::NAccessor::NSubColumns::TSettings& settings);
 
     TConclusionStatus InitMetadataReader();
-    void InitHeaderReading(const std::shared_ptr<IBlobsReadingAction>& reading);
+    void InitHeaderReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
+        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, bool dictionaryOnly);
     TConclusion<ui64> ReadPayloadHeaders(
         const std::shared_ptr<IBlobsReadingAction>& reading, const TString& storageId, NBlobOperations::NRead::TCompositeReadBlobs& blobs);
     bool HasPendingHeaders() const;
@@ -90,7 +87,8 @@ public:
     TConclusion<bool> Finish(const std::shared_ptr<NArrow::TColumnFilter>& applyFilter, const IDataSource& source);
     std::optional<ui32> GetDictionaryPrefixSize(ui32 colIndex) const;
     bool HasPartialArray() const;
-    bool CanRestoreDictionaryOnly(const TString& subColumnName, const NArrow::NAccessor::NSubColumns::TParsedJsonPath& parsedPath) const;
+    std::optional<bool> CanRestoreDictionaryOnly(
+        const TString& subColumnName, const NArrow::NAccessor::NSubColumns::TParsedJsonPath& parsedPath) const;
     void InitReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
         const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, bool dictionaryOnly);
     const std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray>& GetPartialArray() const;
@@ -105,9 +103,6 @@ class TSubColumnsReadPlanner {
 private:
     bool DictionaryOnly;
     bool BodyReadingStarted = false;
-
-    bool AllChunksSupportDictionaryOnly(const std::vector<TColumnChunkRestoreInfo>& chunks, const std::vector<TString>& subColumns,
-        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) const;
 
 public:
     explicit TSubColumnsReadPlanner(bool dictionaryOnly);

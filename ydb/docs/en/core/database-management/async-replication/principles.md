@@ -189,7 +189,7 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, you can resume asynchronous replication. For the procedure, see [Errors and stopping replication](../../recipes/async-replication/migration.md#replication-overload).
+After fixing the cause of a critical error, you can resume asynchronous replication. For the procedure, see [Errors and stopping replication](management.md#replication-overload).
 
 {% endnote %}
 

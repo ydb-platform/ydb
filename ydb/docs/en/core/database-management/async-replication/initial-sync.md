@@ -190,7 +190,7 @@ Check the state and lag:
 
 After replication starts, the `paused` field in the description is replaced by `running`. Statistics include lag for replication and individual objects. Wait until the accumulated changes have been processed; a missing lag value does not mean zero lag. The value may be unavailable if a consumer stops, loses its session, or does not report fresh statistics. For more information, see [Change Data Replication](principles.md#replication-of-changes).
 
-Replication then continues transferring new changes. If the transfer is part of an application migration, follow the separate procedure for [completing asynchronous replication](principles.md#done) before switching writes to the target.
+Replication then continues transferring new changes. If the transfer is part of an application migration, [assess lag before stopping writes](../../recipes/async-replication/migration.md#replication-lag).
 
 ## Errors and Retries {#errors}
 

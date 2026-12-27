@@ -7,38 +7,21 @@
 
 namespace NKikimr::NOlap::NGeneralCache {
 
-TDictionaryStringInterner::TDictionaryStringInterner(const NActors::TActorId& ownerActorId)
-    : OwnerActorId(ownerActorId)
-{
-    YDB_LOG_ENSURE(!!OwnerActorId);
-}
-
-void TDictionaryStringInterner::VerifyActorContext() const {
-    YDB_LOG_ENSURE(NActors::TlsActivationContext);
-    YDB_LOG_ENSURE(NActors::TActorContext::AsActorContext().SelfID == OwnerActorId);
-}
-
-std::shared_ptr<const TString> TDictionaryStringInterner::Intern(const TString& value) {
-    VerifyActorContext();
-    return Pool.Intern(value);
-}
-
 std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>>
 TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& serviceActorId) {
     class TAccessorsCallback: public NDataAccessorControl::IAccessorCallback {
     private:
         const NActors::TActorId OwnerActorId;
         const std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>> Callback;
-        const std::shared_ptr<TDictionaryStringInterner> Interner;
         THashSet<TAddress> RequestedAddresses;
 
-        void OnAccessorsFetched(
+        virtual void OnAccessorsFetched(
             std::vector<std::shared_ptr<TPortionDataAccessor>>&& accessors, THashMap<TPortionAddress, TString>&& errors) override {
             THashMap<TAddress, TObject> objects;
-            for (auto& accessor : accessors) {
-                const TAddress address(OwnerActorId, accessor->GetPortionInfo().GetAddress());
+            for (auto&& i : accessors) {
+                const TAddress address(OwnerActorId, i->GetPortionInfo().GetAddress());
                 YDB_LOG_ENSURE(RequestedAddresses.erase(address));
-                objects.emplace(address, TObject(std::move(accessor), Interner));
+                objects.emplace(address, std::move(i));
             }
             THashMap<TAddress, TString> errorAddresses;
             for (auto& [portion, error] : errors) {
@@ -52,73 +35,83 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
     public:
         TAccessorsCallback(const NActors::TActorId& ownerActorId,
             const std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>>& callback,
-            const std::shared_ptr<TDictionaryStringInterner>& interner, THashSet<TAddress>&& requestedAddresses)
+            THashSet<TAddress>&& requestedAddresses)
             : OwnerActorId(ownerActorId)
             , Callback(callback)
-            , Interner(interner)
             , RequestedAddresses(std::move(requestedAddresses))
         {
         }
 
         ~TAccessorsCallback() override {
             if (RequestedAddresses) {
-                THashMap<TAddress, TString> errors;
-                for (const auto& address : RequestedAddresses) {
-                    errors.emplace(address,
-                        TStringBuilder() << "Unprocessed address " << address.Debug() << ". The main reason is the relocation of the tablet.");
+                THashMap<TAddress, TString> errorAddresses;
+                for (const auto& addr : RequestedAddresses) {
+                    errorAddresses[addr] = TStringBuilder{} << "Unprocessed address " << addr.Debug()
+                                                            << ". The main reason is the relocation of the tablet.";
                 }
-                Callback->OnReceiveData(OwnerActorId, {}, {}, std::move(errors));
+                Callback->OnReceiveData(OwnerActorId, {}, {}, std::move(errorAddresses));
             }
         }
     };
 
     class TObjectsProcessor: public NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy> {
     private:
-        using TAddress = TPortionsMetadataCachePolicy::TAddress;
-        using TObject = TPortionsMetadataCachePolicy::TObject;
-        using TSourceId = TPortionsMetadataCachePolicy::TSourceId;
+        using TAddress = TGlobalPortionAddress;
+        using TObject = std::shared_ptr<TPortionDataAccessor>;
+        using TSourceId = NActors::TActorId;
         using EConsumer = TPortionsMetadataCachePolicy::EConsumer;
         using TSelf = NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>;
+
         const NActors::TActorId ServiceActorId;
-        const std::shared_ptr<TDictionaryStringInterner> Interner;
 
-        void DoAskData(const THashMap<EConsumer, THashSet<TAddress>>& objectAddressesByConsumer, const std::shared_ptr<TSelf>& selfPtr,
+        class TActorRequestData {
+        private:
+            THashMap<TInternalPathId, NDataAccessorControl::TPortionsByConsumer> Data;
+            THashSet<TAddress> Requested;
+
+        public:
+            void Add(const EConsumer consumer, const TAddress& addr) {
+                Data[addr.GetPathId()].UpsertConsumer(consumer).AddPortion(addr.GetPortionId());
+                YDB_LOG_ENSURE(Requested.emplace(addr).second);
+            }
+
+            THashMap<TInternalPathId, NDataAccessorControl::TPortionsByConsumer> ExtractRequest() {
+                return std::move(Data);
+            }
+
+            THashSet<TAddress> ExtractRequestedAddresses() {
+                return std::move(Requested);
+            }
+        };
+
+        virtual void DoAskData(const THashMap<EConsumer, THashSet<TAddress>>& objectAddressesByConsumer, const std::shared_ptr<TSelf>& selfPtr,
             const ui64 cookie) const override {
-            struct TRequest {
-                THashMap<TInternalPathId, NDataAccessorControl::TPortionsByConsumer> Portions;
-                THashSet<TAddress> Addresses;
-            };
-
-            THashMap<TSourceId, TRequest> requests;
-            for (const auto& [consumer, addresses] : objectAddressesByConsumer) {
-                for (const auto& address : addresses) {
-                    auto& request = requests[address.GetTabletActorId()];
-                    request.Portions[address.GetPathId()].UpsertConsumer(consumer).AddPortion(address.GetPortionId());
-                    YDB_LOG_ENSURE(request.Addresses.emplace(address).second);
+            THashMap<NActors::TActorId, TActorRequestData> requests;
+            for (auto&& [c, addresses] : objectAddressesByConsumer) {
+                for (auto&& a : addresses) {
+                    requests[a.GetTabletActorId()].Add(c, a);
                 }
             }
-            for (auto& [owner, request] : requests) {
-                auto callback = std::make_shared<TAccessorsCallback>(owner, selfPtr, Interner, std::move(request.Addresses));
-                NActors::TActivationContext::Send(owner,
-                    std::make_unique<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>(std::move(request.Portions), std::move(callback)), 0,
-                    cookie);
+            for (auto&& i : requests) {
+                NActors::TActivationContext::Send(
+                    i.first, std::make_unique<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>(i.second.ExtractRequest(),
+                                 std::make_shared<TAccessorsCallback>(i.first, selfPtr, i.second.ExtractRequestedAddresses())), 0, cookie);
             }
         }
 
-        void DoOnReceiveData(const TSourceId sourceId, THashMap<TAddress, TObject>&& objects, THashSet<TAddress>&& removed,
-            THashMap<TAddress, TString>&& errors) const override {
+        virtual void DoOnReceiveData(const TSourceId sourceId, THashMap<TAddress, TObject>&& objectAddresses,
+            THashSet<TAddress>&& removedAddresses, THashMap<TAddress, TString>&& errors) const override {
             if (NActors::TActorSystem::IsStopped()) {
                 return;
             }
             NActors::TActivationContext::Send(
                 ServiceActorId, std::make_unique<NKikimr::NGeneralCache::NSource::TEvents<TPortionsMetadataCachePolicy>::TEvObjectsInfo>(
-                                    sourceId, std::move(objects), std::move(removed), std::move(errors)));
+                                    sourceId, std::move(objectAddresses), std::move(removedAddresses), std::move(errors)));
         }
 
     public:
-        explicit TObjectsProcessor(const NActors::TActorId& serviceActorId)
+        TObjectsProcessor(const NActors::TActorId& serviceActorId)
             : ServiceActorId(serviceActorId)
-            , Interner(std::make_shared<TDictionaryStringInterner>(serviceActorId))
         {
         }
     };
@@ -156,73 +149,6 @@ const TString TGlobalPortionAddress::Debug() const {
     return TStringBuilder{} << "TabletActorId: " << TabletActorId << ", InternalPortionAddress: {" << InternalPortionAddress.Debug() << "}";
 }
 
-class TAccessorCacheObject::TData {
-public:
-    std::shared_ptr<TPortionDataAccessor> Accessor;
-    std::shared_ptr<TDictionaryStringInterner> Interner;
-    ui64 MemorySize;
-
-    TData(std::shared_ptr<TPortionDataAccessor> accessor, std::shared_ptr<TDictionaryStringInterner> interner)
-        : Accessor(std::move(accessor))
-        , Interner(std::move(interner))
-        , MemorySize(sizeof(TGlobalPortionAddress) + sizeof(TAccessorCacheObject) + sizeof(TData))
-    {
-        YDB_LOG_ENSURE(Accessor);
-        MemorySize += Accessor->GetMetadataSize();
-        for (const auto& record : Accessor->GetRecordsVerified()) {
-            const auto data =
-                std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData());
-            if (!data) {
-                continue;
-            }
-            YDB_LOG_ENSURE(data->GetPathNames());
-            MemorySize += sizeof(*data) + data->GetProto().ByteSizeLong();
-            for (const auto* paths : { &data->GetPathNames()->KeyPaths, &data->GetPathNames()->OtherPaths }) {
-                MemorySize += paths->capacity() * sizeof(std::shared_ptr<const TString>);
-                for (const auto& path : *paths) {
-                    MemorySize += sizeof(TString) + path->capacity();
-                }
-            }
-        }
-    }
-};
-
-TAccessorCacheObject::TAccessorCacheObject(std::shared_ptr<TPortionDataAccessor> accessor, std::shared_ptr<TDictionaryStringInterner> interner)
-    : Data(std::make_shared<TData>(std::move(accessor), std::move(interner)))
-{
-}
-
-const std::shared_ptr<TPortionDataAccessor>& TAccessorCacheObject::GetPortionAccessorVerified() const {
-    if (Data->Interner) {
-        Data->Interner->VerifyActorContext();
-        THashMap<TChunkAddress, std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData>> additionalData;
-        for (const auto& record : Data->Accessor->GetRecordsVerified()) {
-            const auto data =
-                std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData());
-            if (!data) {
-                continue;
-            }
-            YDB_LOG_ENSURE(data->GetPathNames());
-            auto names = *data->GetPathNames();
-            for (auto* paths : { &names.KeyPaths, &names.OtherPaths }) {
-                for (auto& path : *paths) {
-                    path = Data->Interner->Intern(*path);
-                }
-            }
-            additionalData.emplace(record.GetAddress(), data->WithPathNames(std::move(names)));
-        }
-        if (!additionalData.empty()) {
-            Data->Accessor = std::make_shared<TPortionDataAccessor>(Data->Accessor->WithAdditionalAccessorData(std::move(additionalData)));
-        }
-        Data->Interner.reset();
-    }
-    return Data->Accessor;
-}
-
-ui64 TAccessorCacheObject::GetMemorySize() const {
-    return Data->MemorySize;
-}
-
 TPortionsMetadataCachePolicy::TSourceId TPortionsMetadataCachePolicy::GetSourceId(const TAddress& address) {
     return address.GetTabletActorId();
 }
@@ -232,7 +158,24 @@ TPortionsMetadataCachePolicy::EConsumer TPortionsMetadataCachePolicy::DefaultCon
 }
 
 size_t TPortionsMetadataCachePolicy::TSizeCalcer::operator()(const TObject& data) {
-    return data.GetMemorySize();
+    YDB_LOG_ENSURE(data);
+    size_t size = sizeof(TAddress) + data->GetMetadataSize();
+    for (const auto& record : data->GetRecordsVerified()) {
+        const auto metadata =
+            std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData());
+        if (!metadata) {
+            continue;
+        }
+        YDB_LOG_ENSURE(metadata->GetPathNames());
+        size += sizeof(*metadata) + metadata->GetProto().ByteSizeLong();
+        for (const auto* paths : { &metadata->GetPathNames()->KeyPaths, &metadata->GetPathNames()->OtherPaths }) {
+            size += paths->capacity() * sizeof(std::shared_ptr<const TString>);
+            for (const auto& path : *paths) {
+                size += sizeof(TString) + path->capacity();
+            }
+        }
+    }
+    return size;
 }
 
 TString TPortionsMetadataCachePolicy::GetCacheName() {

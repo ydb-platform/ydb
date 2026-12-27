@@ -1,7 +1,5 @@
 #pragma once
 
-#include "interning/pool.h"
-
 #include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 #include <ydb/core/tx/columnshard/engines/portions/meta.h>
@@ -33,34 +31,10 @@ public:
     const TString Debug() const;
 };
 
-class TDictionaryStringInterner {
-private:
-    const NActors::TActorId OwnerActorId;
-    TDictionaryStringPool Pool;
-
-public:
-    explicit TDictionaryStringInterner(const NActors::TActorId& ownerActorId);
-
-    void VerifyActorContext() const;
-    std::shared_ptr<const TString> Intern(const TString& value);
-};
-
-class TAccessorCacheObject {
-private:
-    class TData;
-    std::shared_ptr<TData> Data;
-
-public:
-    explicit TAccessorCacheObject(std::shared_ptr<TPortionDataAccessor> accessor, std::shared_ptr<TDictionaryStringInterner> interner = nullptr);
-
-    const std::shared_ptr<TPortionDataAccessor>& GetPortionAccessorVerified() const;
-    ui64 GetMemorySize() const;
-};
-
 class TPortionsMetadataCachePolicy {
 public:
     using TAddress = TGlobalPortionAddress;
-    using TObject = TAccessorCacheObject;
+    using TObject = std::shared_ptr<TPortionDataAccessor>;
     using TSourceId = NActors::TActorId;
     using EConsumer = NOlap::NBlobOperations::EConsumer;
 

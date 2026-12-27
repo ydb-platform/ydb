@@ -82,8 +82,8 @@ public:
         auto callback = ev->Get()->ExtractCallback();
         auto addresses = ev->Get()->ExtractAddresses();
 
-        THashMap<TPortionsMetadataCachePolicy::TAddress, TPortionsMetadataCachePolicy::TObject> objectAddresses;
-        THashSet<TPortionsMetadataCachePolicy::TAddress> removedAddresses;
+        THashMap<TGlobalPortionAddress, std::shared_ptr<TPortionDataAccessor>> objectAddresses;
+        THashSet<TGlobalPortionAddress> removedAddresses;
 
         if (WithRemovedAddresses) {
             // Move all requested addresses to removedAddresses to simulate removed portions
@@ -92,7 +92,7 @@ public:
             }
         }
 
-        THashMap<TPortionsMetadataCachePolicy::TAddress, TString> errors;
+        THashMap<TGlobalPortionAddress, TString> errors;
         ::NKikimr::NGeneralCache::NPublic::TErrorAddresses<TPortionsMetadataCachePolicy> errorAddresses(std::move(errors));
 
         // This calls TActorAccessorsManager::TAdapterCallback::DoOnResultReady

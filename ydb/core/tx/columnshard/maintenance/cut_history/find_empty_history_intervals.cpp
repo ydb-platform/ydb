@@ -36,10 +36,10 @@ TDuration ComputeContinuationDelay(const NKikimrConfig::TColumnShardConfig::TCut
 }
 
 struct TEvAccessorsReady: NActors::TEventLocal<TEvAccessorsReady, TEvFindEmptyHistoryIntervals::EvAccessorsReady> {
-    THashMap<TAddress, std::shared_ptr<NOlap::TPortionDataAccessor>> Accessors;
+    THashMap<TAddress, TCachePolicy::TObject> Accessors;
     bool Failed;
 
-    TEvAccessorsReady(THashMap<TAddress, std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors, bool failed)
+    TEvAccessorsReady(THashMap<TAddress, TCachePolicy::TObject>&& accessors, bool failed)
         : Accessors(std::move(accessors))
         , Failed(failed)
     {
@@ -56,11 +56,7 @@ class TMetadataCallback: public TCache::ICallback {
 
     void DoOnResultReady(THashMap<TCachePolicy::TAddress, TCachePolicy::TObject>&& accessors, THashSet<TCachePolicy::TAddress>&& removed,
         NGeneralCache::NPublic::TErrorAddresses<TCachePolicy>&& errors) override {
-        THashMap<TAddress, std::shared_ptr<NOlap::TPortionDataAccessor>> portions;
-        for (const auto& [address, accessor] : accessors) {
-            portions.emplace(address, accessor.GetPortionAccessorVerified());
-        }
-        TActivationContext::Send(Owner, std::make_unique<TEvAccessorsReady>(std::move(portions), !removed.empty() || errors.HasErrors()));
+        TActivationContext::Send(Owner, std::make_unique<TEvAccessorsReady>(std::move(accessors), !removed.empty() || errors.HasErrors()));
     }
 
 public:

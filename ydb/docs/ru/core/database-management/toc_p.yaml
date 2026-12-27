@@ -59,7 +59,7 @@ items:
   - name: Между базами и кластерами YDB
     href: ../recipes/async-replication/migration.md
   - name: Из других СУБД
-    href: ../integrations/data-migration/index.md
+    href: data-migration/index.md
     include:
       mode: link
-      path: ../integrations/data-migration/toc-data-migration.yaml
+      path: data-migration/toc-data-migration.yaml

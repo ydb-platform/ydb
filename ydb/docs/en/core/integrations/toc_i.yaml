@@ -19,11 +19,6 @@ items:
   include:
     mode: link
     path: ingestion/toc-ingestion.yaml
-- name: Data migrations
-  href: data-migration/index.md
-  include:
-    mode: link
-    path: data-migration/toc-data-migration.yaml
 - name: Schema migrations
   href: migration/index.md
   include:

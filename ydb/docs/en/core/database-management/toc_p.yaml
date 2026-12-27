@@ -66,7 +66,7 @@ items:
   - name: Between YDB databases and clusters
     href: ../recipes/async-replication/migration.md
   - name: From other database management systems
-    href: ../integrations/data-migration/index.md
+    href: data-migration/index.md
     include:
       mode: link
-      path: ../integrations/data-migration/toc-data-migration.yaml
+      path: data-migration/toc-data-migration.yaml

@@ -121,6 +121,8 @@ void ConfigureVolume(TEnvironmentSetup& env, const TString& diskId)
     volumeConfig.SetDiskId(diskId);
     volumeConfig.SetBlockSize(DefaultBlockSize);
     volumeConfig.SetStoragePoolName(DDiskPoolName);
+    volumeConfig.SetStorageMediaKind(
+        NYdb::NBS::NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP);
     volumeConfig.AddPartitions()->SetBlockCount(DefaultVolumeBlockCount);
 
     auto updateEvent =

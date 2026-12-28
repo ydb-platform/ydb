@@ -371,6 +371,8 @@ protected:
     const TMonotonic RequestStartTime;
     THashMap<ui32, TActorId> NodeSubscriptions;
     bool TrackRecoveryEpochs = false; // set by the requests that combine replies of several VDisks to confirm durability
+    // The replies received before the last mismatch can be relied on only if their VDisks have still had the data after it.
+    ui32 NumRecoveryEpochMismatches = 0;
 
 private:
     const TActorId Source;
@@ -378,7 +380,8 @@ private:
     TMessageRelevanceOwner RelevanceOwner;
     std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
     ui32 RequestsInFlight = 0;
-    TStackVec<ui64, TypicalDisksInSubring> RecoveryEpochs; // per order number, as known before sending the first request
+    // Per order number, as known before sending the first request, or as received with the last mismatching reply.
+    TStackVec<ui64, TypicalDisksInSubring> RecoveryEpochs;
     std::unique_ptr<IEventBase> Response;
     TGroupLatencyReport Latency;
     THPTimer Timer;

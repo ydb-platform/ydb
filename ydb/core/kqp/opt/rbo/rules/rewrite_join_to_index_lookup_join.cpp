@@ -10,45 +10,6 @@ namespace {
 using namespace NYql;
 using namespace NYql::NNodes;
 
-std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, bool& supported) {
-    TVector<TExpression> conjuncts;
-    // Ranges absorb conjuncts of the read predicate, so the fetched rows need the original one. A read with only
-    // point prefixes may carry it too (a lookup source read holds its whole predicate there).
-    if (read.OriginalPredicate.has_value()) {
-        const auto original = read.OriginalPredicate->SplitConjunct();
-        conjuncts.insert(conjuncts.end(), original.begin(), original.end());
-    } else if (read.HasRanges()) {
-        supported = false;
-        return std::nullopt;
-    }
-
-    if (filter) {
-        const auto filters = filter->GetFilterExpression().SplitConjunct();
-        conjuncts.insert(conjuncts.end(), filters.begin(), filters.end());
-    }
-
-    if (conjuncts.empty()) {
-        return std::nullopt;
-    }
-
-    // The filter is evaluated on a fetched row, so it can only refer to the fetched columns.
-    const auto& readOutputs = read.GetColumns();
-    for (const auto& conjunct : conjuncts) {
-        if (!conjunct.GetInputIUs(/*includeSubplanVars=*/true, /*includeCorrelatedDeps=*/true).IsSubsetOf(readOutputs)) {
-            supported = false;
-            return std::nullopt;
-        }
-        // The filter runs once per fetched row of every probe, so a row matched by several left rows is filtered
-        // several times. A volatile filter has to stay on the scan, which filters each row once.
-        if (!IsRepeatable(conjunct.Node)) {
-            supported = false;
-            return std::nullopt;
-        }
-    }
-
-    return MakeConjunction(conjuncts);
-}
-
 const TTypeAnnotationNode* StripOptional(const TTypeAnnotationNode* type) {
     return type && type->GetKind() == ETypeAnnotationKind::Optional ? type->Cast<TOptionalExprType>()->GetItemType() : type;
 }
@@ -336,20 +297,20 @@ bool CanMaterializeLookupKeys(TIntrusivePtr<IOperator> input, const TPlanProps& 
     return read.GetTableStorageType() == NYql::EStorageType::RowStorage && !read.GetRanges() && read.ForceIndex.empty();
 }
 
-bool CanMaterializeLookupStep(const IOperator& op) {
+bool CanMaterializeLookupStep(const IOperator& op, TUdfDeterminism& udfs) {
     if (op.Kind == EOperator::Map) {
-        return std::ranges::all_of(op.GetExpressions(), [](const auto& expr) { return IsRepeatable(expr.get().Node); });
+        return CanDuplicateOperator(op, udfs);
     }
     return op.Kind == EOperator::Filter || op.Kind == EOperator::Sort || op.Kind == EOperator::Limit;
 }
 
-bool CanMaterializeLookupRows(TIntrusivePtr<IOperator> input, const TPlanProps& props) {
+bool CanMaterializeLookupRows(TIntrusivePtr<IOperator> input, const TPlanProps& props, TUdfDeterminism& udfs) {
     const auto* type = input->GetTypeAnn();
     if (props.WithEffects || !type || !type->IsPersistable()) {
         return false;
     }
 
-    while (input->Parents.size() == 1 && CanMaterializeLookupStep(*input)) {
+    while (input->Parents.size() == 1 && CanMaterializeLookupStep(*input, udfs)) {
         input = input->GetChild(0);
     }
     if (input->Kind != EOperator::Source || input->Parents.size() > 1) {
@@ -437,7 +398,7 @@ TIntrusivePtr<IOperator> TryReverseSemiJoinLookup(const TOpJoin& join, bool mate
         return nullptr;
     }
     bool supported = true;
-    const auto filter = BuildFetchedRowFilter(read, nullptr, supported);
+    const auto filter = BuildFetchedRowFilter(read, nullptr, ctx.UdfDeterminism, supported);
     if (!supported) {
         return nullptr;
     }
@@ -484,7 +445,7 @@ std::optional<TKeyMatch> MatchMaterializedLookupKeys(const TOpJoin& join, const 
 // With streaming joins disabled, collect the left rows once. Only the lookup branch drops nulls and
 // duplicates. The ordinary join still sees every left row and checks all equalities, including residual keys.
 TIntrusivePtr<IOperator> TryMaterializedLookupJoin(const TOpJoin& join, const TString& joinKind, TRBOContext& ctx, TPlanProps& props) {
-    if ((joinKind != "Inner" && joinKind != "Left") || !CanMaterializeLookupRows(join.GetLeftInput(), props)) {
+    if ((joinKind != "Inner" && joinKind != "Left") || !CanMaterializeLookupRows(join.GetLeftInput(), props, ctx.UdfDeterminism)) {
         return nullptr;
     }
 
@@ -504,7 +465,7 @@ TIntrusivePtr<IOperator> TryMaterializedLookupJoin(const TOpJoin& join, const TS
         return nullptr;
     }
     bool supported = true;
-    const auto filter = BuildFetchedRowFilter(read, right->Filter.Get(), supported);
+    const auto filter = BuildFetchedRowFilter(read, right->Filter.Get(), ctx.UdfDeterminism, supported);
     if (!supported) {
         return nullptr;
     }
@@ -548,7 +509,7 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
     // Built from the original read, so a predicate pushed into it is re-applied to the fetched rows
     // even when the lookup probes a different table.
     bool filterSupported = true;
-    const auto fetchedRowFilter = BuildFetchedRowFilter(*read, rightFilter, filterSupported);
+    const auto fetchedRowFilter = BuildFetchedRowFilter(*read, rightFilter, ctx.UdfDeterminism, filterSupported);
     if (!filterSupported) {
         return nullptr;
     }

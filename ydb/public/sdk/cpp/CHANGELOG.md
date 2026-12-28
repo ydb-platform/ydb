@@ -1,3 +1,11 @@
+## v3.32.0
+
+* Fixed a deadlock when a Topic ACK handler releases the last producer reference. Write session event handlers and `WaitEvent` subscribers can now release the session during notification.
+
+* Fixed an unnecessary copy of typed rows in `TTableClient::BulkUpsert` when retries are enabled and the rows use the arena supplied in `TBulkUpsertSettings`.
+
+* Fixed `ExecuteQuery` losing the Arrow schema, record batches and truncation flag when combining result parts.
+
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
 
 * Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.

@@ -1486,6 +1486,50 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         test.FinishSync(1);
     }
 
+    // The slot kept has no syncer, so the ones running get the whole rate.
+    Y_UNIT_TEST(KeptSlotTakesNoRate) {
+        constexpr ui64 totalRate = 160'000'000;
+        TLimitedSyncersEnv test(2, 1);
+        auto& env = test.Env;
+        auto& tracker = test.Tracker;
+        std::map<ui32, ui64> rates;
+        NBridgeTest::TEventHold commits(env, [&](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvPut &&
+                ev.Get<TEvBlobStorage::TEvPut>()->Id.TabletID() == env.TabletId;
+        });
+        bool committing = false;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerNodeServiceSetUpdate) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record;
+                if (record.HasBridgeSyncNodeRateBytesPerSecond()) {
+                    rates[nodeId] = record.GetBridgeSyncNodeRateBytesPerSecond();
+                }
+            }
+            return (!committing || commits.Filter(nodeId, ev)) && tracker.OnEvent(nodeId, ev);
+        };
+        auto checkRates = [&](size_t numRunning) {
+            UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), numRunning);
+            for (const auto& [nodeId, targets] : tracker.NodeSyncers) {
+                if (!targets.empty()) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(rates[nodeId], totalRate / numRunning, "nodeId# " << nodeId);
+                }
+            }
+        };
+        SetBridgeSyncTotalRate(env, totalRate);
+        env.Sim(TDuration::Seconds(5));
+        checkRates(2);
+
+        const ui32 vertical = tracker.Started.front().second;
+        committing = true;
+        UNIT_ASSERT(test.Finish(vertical).empty());
+        UNIT_ASSERT(commits.HasHeld());
+        checkRates(1);
+        commits.Release();
+        env.Sim(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.back().second, vertical);
+        checkRates(2);
+    }
+
     // There is nothing to keep the slot for after the last stage.
     Y_UNIT_TEST(SyncedVerticalGroupGivesSlotUpBeforeCommit) {
         TLimitedSyncersEnv test(1, 1);
@@ -1545,6 +1589,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         auto& tracker = test.Tracker;
         const ui32 vertical = tracker.Started.front().second;
         UNIT_ASSERT(test.Finish(vertical) == std::vector<ui32>{vertical});
+        NBridgeTest::WaitUntil(env, [&] { return tracker.FindHeld(vertical); }, "syncer finished", TDuration::Seconds(1));
 
         const auto groups = env.GetGroups();
         const auto it = std::ranges::find_if(groups, [&](ui32 groupId) {
@@ -1555,14 +1600,12 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         request.AddCommand()->MutableDeleteSpecificGroups()->AddGroupIds(*it);
         const auto response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        tracker.Release(env, vertical); // the node learns that the group is gone when it reports the syncer
         env.Sim(TDuration::Seconds(5));
 
         UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 1);
         const ui32 next = tracker.Started.back().second;
         UNIT_ASSERT_VALUES_UNEQUAL(next, vertical);
-        std::erase_if(tracker.Held, [&](const auto& held) {
-            return held.second->template Get<NStorage::TEvNodeWardenNotifySyncerFinished>()->TargetGroupId.GetRawId() == vertical;
-        });
         UNIT_ASSERT(test.Finish(next) == std::vector<ui32>{next});
         test.FinishSync(1);
     }
@@ -1651,6 +1694,127 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         env.Sim(TDuration::Seconds(5));
         UNIT_ASSERT_GE(tracker.GetNumRunning(), TLimitedSyncersEnv::NumGroups - 1);
         test.FinishSync(TLimitedSyncersEnv::NumGroups);
+    }
+
+    // The group has been vertical before the limit was turned off, which doesn't matter when the limit is back.
+    Y_UNIT_TEST(LimitTurnedOffAndBackPicksVerticalGroupAnew) {
+        TLimitedSyncersEnv test(TLimitedSyncersEnv::NumGroups, 1); // no group waits, so BSC has no syncers to start
+        auto& env = test.Env;
+        const auto running = test.GetRunning();
+        const ui32 before = *running.begin();
+        const ui32 after = *running.rbegin();
+        UNIT_ASSERT(test.Finish(before) == std::vector<ui32>{before});
+
+        for (ui32 maxSyncers : {0, 1}) {
+            NBridgeTest::SetBridgeSyncMaxSyncers(env, maxSyncers);
+            env.Sim(TDuration::Seconds(5));
+        }
+        UNIT_ASSERT(test.GetRunning() == running);
+        UNIT_ASSERT(test.Finish(after).empty());
+        for (ui32 target : running) {
+            if (target != after) {
+                const auto started = test.Finish(target);
+                UNIT_ASSERT(started.empty() || started == std::vector<ui32>{after});
+            }
+        }
+        UNIT_ASSERT(test.GetRunning() == std::set<ui32>{after});
+        test.FinishSync(1);
+    }
+
+    // The parts of a group finish their stages at once, and only one of the commits succeeds, as each of them changes the
+    // group generation. The other part starts the stage anew in its turn.
+    Y_UNIT_TEST(VerticalGroupLosingCommitGivesSlotUp) {
+        NBridgeTest::TSyncerTracker tracker;
+        TEnvironmentSetup env{{
+            .NodeCount = 24,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 3,
+            .AutomaticBootstrap = true,
+        }};
+        NBridgeTest::CreatePoolAndGetGroup(env, 2);
+        const auto groups = env.GetGroups();
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+        const auto racing = NBridgeTest::GetPileGroups(env, groups[0]);
+        const auto waiting = NBridgeTest::GetPileGroups(env, groups[1]);
+
+        // the reports of both syncers get to BSC while another transaction waits for execution, so their commits are queued
+        bool holdReports = false;
+        std::vector<std::unique_ptr<IEventHandle>> reports;
+        const ui32 controllerNodeId = env.Settings.ControllerNodeId;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (holdReports && nodeId == controllerNodeId) {
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerUpdateSyncerState) {
+                    const auto& syncers = ev->Get<TEvBlobStorage::TEvControllerUpdateSyncerState>()->Record.GetSyncers();
+                    if (std::ranges::any_of(syncers, [](const auto& syncer) { return syncer.GetFinished(); })) {
+                        reports.push_back(std::move(ev));
+                        return false;
+                    }
+                } else if (reports.size() == 2 && ev->GetTypeName().Contains("TEvActivateExecution")) {
+                    holdReports = false;
+                    for (auto& report : std::exchange(reports, {})) {
+                        env.Runtime->Send(report.release(), nodeId);
+                    }
+                    env.Runtime->Send(ev.release(), nodeId);
+                    return false;
+                }
+            }
+            return tracker.OnEvent(nodeId, ev);
+        };
+
+        for (ui32 pile : {1, 2}) {
+            NBridgeTest::SwitchBridgePileState(env, pile, NKikimrBridge::TClusterState::DISCONNECTED);
+            NBridgeTest::WaitForPileState(env, pile, NKikimrBridge::TClusterState::DISCONNECTED);
+        }
+        tracker.Hold = true;
+        for (ui32 pile : {1, 2}) {
+            NBridgeTest::SwitchBridgePileState(env, pile, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+            NBridgeTest::WaitForPileState(env, pile, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+        }
+        NBridgeTest::WaitUntil(env, [&] { return tracker.GetNumRunning() == 4; }, "syncers of all parts running");
+        env.Sim(TDuration::Seconds(10));
+
+        // the completion of the syncer run with the current generation of the group
+        auto finish = [&](ui32 groupId, ui32 target) {
+            const ui32 generation = NBridgeTest::GetGroupInfo(env, groupId).GetGroupGeneration();
+            NBridgeTest::WaitUntil(env, [&] {
+                std::erase_if(tracker.Held, [&](const auto& held) {
+                    const auto *msg = held.second->template Get<NStorage::TEvNodeWardenNotifySyncerFinished>();
+                    return msg->TargetGroupId.GetRawId() == target && msg->BridgeProxyGroupGeneration != generation;
+                });
+                return tracker.FindHeld(target);
+            }, "syncer finished", TDuration::Seconds(1));
+            tracker.Release(env, target);
+            env.Sim(TDuration::Seconds(5));
+        };
+        auto isRunning = [&](ui32 target) {
+            return std::ranges::any_of(tracker.NodeSyncers, [&](const auto& item) { return item.second.contains(target); });
+        };
+
+        NBridgeTest::SetBridgeSyncMaxSyncers(env, 2);
+        for (ui32 pile : {1, 2}) {
+            finish(groups[1], waiting[pile]);
+            UNIT_ASSERT(!isRunning(waiting[pile]));
+        }
+        NBridgeTest::SetBridgeSyncVerticalSlots(env, 2);
+        const auto stagesBefore = NBridgeTest::GetGroupInfo(env, groups[0]).GetBridgeGroupState();
+        holdReports = true;
+        for (ui32 pile : {1, 2}) {
+            finish(groups[0], racing[pile]);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(reports.size(), 2);
+        env.RestartNode(2); // its registration makes BSC start one transaction from another
+        NBridgeTest::WaitUntil(env, [&] { return !holdReports; }, "reports delivered", TDuration::Seconds(1));
+        env.Sim(TDuration::Seconds(5));
+
+        const auto stagesAfter = NBridgeTest::GetGroupInfo(env, groups[0]).GetBridgeGroupState();
+        UNIT_ASSERT_VALUES_EQUAL(ui32(stagesAfter.GetPile(1).GetStage()), ui32(stagesBefore.GetPile(1).GetStage()) + 1);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(stagesAfter.GetPile(2).GetStage()), ui32(stagesBefore.GetPile(2).GetStage()));
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 2);
+        UNIT_ASSERT(isRunning(racing[1]));
+        UNIT_ASSERT(!isRunning(racing[2]));
+        env.Runtime->FilterFunction = {};
     }
 
     // The nodes of the pile restart while the stage of its vertical group is being committed, and BSC has nowhere to start

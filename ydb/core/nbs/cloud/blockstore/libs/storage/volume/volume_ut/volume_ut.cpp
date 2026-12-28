@@ -34,6 +34,9 @@ using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
 
 namespace NCompatProto = NNbs1CompatApi::NBlockStore::NProto;
 
+constexpr auto DirectMediaKind =
+    NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP;
+
 struct TScopedNbsService: TDisableCopyMove
 {
     TScopedNbsService()
@@ -89,6 +92,7 @@ public:
         auto* config = request->Record.MutableVolumeConfig();
         config->SetDiskId("test-volume");
         config->SetBlockSize(4096);
+        config->SetStorageMediaKind(static_cast<ui32>(DirectMediaKind));
         config->AddPartitions()->SetBlockCount(1024);
 
         Runtime.SendToPipe(VolumeTabletId, edge, request.release());
@@ -203,6 +207,9 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         UNIT_ASSERT_VALUES_EQUAL(4096u, response.GetVolume().GetBlockSize());
         UNIT_ASSERT_VALUES_EQUAL(1024u, response.GetVolume().GetBlocksCount());
         UNIT_ASSERT_VALUES_EQUAL(1u, response.GetVolume().GetPartitionsCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<ui32>(DirectMediaKind),
+            static_cast<ui32>(response.GetVolume().GetStorageMediaKind()));
         UNIT_ASSERT_VALUES_EQUAL(0u, response.ClientsSize());
     }
 
@@ -280,6 +287,9 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
             UNIT_ASSERT_VALUES_EQUAL(
                 4096u,
                 response.GetVolume().GetBlockSize());
+            UNIT_ASSERT_VALUES_EQUAL(
+                static_cast<ui32>(DirectMediaKind),
+                static_cast<ui32>(response.GetVolume().GetStorageMediaKind()));
         }
 
         const std::array removePipes = {pipeA, pipeB};

@@ -1,6 +1,10 @@
+#include <ydb/core/blobstorage/dsproxy/group_sessions.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
+
+#include <util/system/type_name.h>
 
 namespace {
 
@@ -9,11 +13,13 @@ struct TRecoveryEpochTest {
     TIntrusivePtr<TBlobStorageGroupInfo> Info;
     std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> HeldEvents;
 
-    explicit TRecoveryEpochTest(bool replPausedAtStart = false)
+    explicit TRecoveryEpochTest(bool replPausedAtStart = false,
+            TBlobStorageGroupType erasure = TBlobStorageGroupType::Erasure4Plus2Block, ui32 maxNumOfSlowDisks = 2)
         : Env({
-            .NodeCount = 8,
+            .NodeCount = erasure.BlobSubgroupSize(),
             .VDiskReplPausedAtStart = replPausedAtStart,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .Erasure = erasure,
+            .MaxNumOfSlowDisks = maxNumOfSlowDisks,
             .EnablePhantomFlagStorage = true,
         })
     {}
@@ -258,6 +264,303 @@ void TestPhantomCheck(EUnfencedPeer scenario) {
     }
 }
 
+// A disk answers its request, then it loses its data and recovers from the other ones, which haven't received their requests
+// yet. All of this takes less time than DS proxy relies on a reply for.
+struct TWipeDuringRequestTest : TRecoveryEpochTest {
+    const TBlobStorageGroupType Type;
+    const ui64 TabletId = 1;
+    const TString Data = TString(4096, 'X');
+    ui32 Wiped = 0;
+    TLogoBlobID BlobId;
+
+    explicit TWipeDuringRequestTest(TBlobStorageGroupType type = TBlobStorageGroupType::Erasure4Plus2Block,
+            ui32 maxNumOfSlowDisks = 2)
+        // the wiped disk must not obtain the lost part through the replication
+        : TRecoveryEpochTest(true, type, maxNumOfSlowDisks)
+        , Type(type)
+    {
+        CreateGroup();
+        Wiped = PickOrder();
+        do { // the wiped disk has to store a part
+            BlobId = TLogoBlobID(TabletId, 1, 1, 0, Data.size(), BlobId.Cookie() + 1);
+        } while (Info->GetIdxInSubgroup(Info->GetVDiskId(Wiped), BlobId.Hash()) >= Type.TotalPartCount());
+    }
+
+    void PutAllParts() {
+        TDataPartSet parts;
+        Type.SplitData(static_cast<TErasureType::ECrcMode>(BlobId.CrcMode()), Data, parts);
+        for (ui32 idx = 0; idx < Type.TotalPartCount(); ++idx) {
+            Env.PutBlob(Info->GetVDiskInSubgroup(idx, BlobId.Hash()), TLogoBlobID(BlobId, idx + 1),
+                parts.Parts[idx].OwnedString.ConvertToString());
+        }
+    }
+
+    static bool IsSyncRequest(ui32 type) {
+        return type == TEvBlobStorage::EvVSync || type == TEvBlobStorage::EvVSyncFull;
+    }
+
+    template <typename TRecord>
+    bool IsRelevant(TStringBuf requestActorType, const TActorId& requestActorId, const TRecord& record) {
+        const IActor *actor = Env.Runtime->GetActor(requestActorId);
+        return actor && TypeName(*actor).Contains(requestActorType) &&
+            record.GetVDiskID().GetGroupID() == Info->GroupID.GetRawId();
+    }
+
+    void WipeAndRecover() {
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(Info->GetActorId(Wiped));
+        const ui64 epoch = GetEpoch(Wiped);
+        Env.Wipe(nodeId, pdiskId, vslotId, Info->GetVDiskId(Wiped));
+        Env.Sim(TDuration::Seconds(5));
+        UNIT_ASSERT_UNEQUAL(GetEpoch(Wiped), epoch);
+        // the wipe doesn't change the group generation, so the request is not going to be restarted
+        UNIT_ASSERT_VALUES_EQUAL(Env.GetGroupInfo(Info->GroupID.GetRawId())->GroupGeneration, Info->GroupGeneration);
+    }
+
+    // Without numLate disks there is no quorum unless the wiped one is counted. They get their requests only if DS proxy doesn't
+    // reply without them.
+    template <typename TVRequest, typename TVResult, typename TResult>
+    TAutoPtr<TEventHandle<TResult>> Query(std::unique_ptr<IEventBase> request, TStringBuf requestActorType, ui32 numLate = 0) {
+        ui32 numReplies = 0;
+        Env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            const ui32 type = ev->GetTypeRewrite();
+            if (type == TVRequest::EventType) {
+                const auto& record = ev->Get<TVRequest>()->Record;
+                return !IsRelevant(requestActorType, ev->Sender, record) || GetOrder(record.GetVDiskID()) == Wiped || Hold(nodeId, ev);
+            } else if (type == TVResult::EventType) {
+                numReplies += IsRelevant(requestActorType, ev->GetRecipientRewrite(), ev->Get<TVResult>()->Record);
+            }
+            return true;
+        };
+
+        const ui32 proxyNodeId = Env.Settings.ControllerNodeId;
+        const TActorId edge = Env.Runtime->AllocateEdgeActor(proxyNodeId, __FILE__, __LINE__);
+        const TInstant start = Env.Now();
+        Env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, Info->GroupID, request.release());
+        });
+        Env.Sim(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(numReplies, 1);
+        UNIT_ASSERT(!HeldEvents.empty());
+
+        WipeAndRecover();
+
+        // the wiped disk must not learn about the request from the others after its recovery
+        Env.Runtime->FilterFunction = [this](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            return !IsSyncRequest(ev->GetTypeRewrite()) || Hold(nodeId, ev);
+        };
+        const auto late = std::prev(HeldEvents.end(), numLate);
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> lateRequests(std::make_move_iterator(late),
+            std::make_move_iterator(HeldEvents.end()));
+        HeldEvents.erase(late, HeldEvents.end());
+        ReleaseHeldEvents();
+        auto waitForResult = [&] {
+            return Env.WaitForEdgeActorEvent<TResult>(edge, false, Env.Now() + TDuration::MilliSeconds(500));
+        };
+        auto result = waitForResult();
+        if (!result) {
+            for (auto& [nodeId, ev] : lateRequests) {
+                Env.Runtime->Send(ev.release(), nodeId);
+            }
+            result = waitForResult();
+        }
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
+        // DS proxy starts confirming the reply of the wiped disk 5 seconds before it expires
+        UNIT_ASSERT_LT(Env.Now(), start + VDiskCooldownTimeoutOnProxy - TDuration::Seconds(5));
+        return result;
+    }
+
+    void CheckWrittenQuorum(const TLogoBlobID& id) {
+        TSubgroupPartLayout layout;
+        for (ui32 idx = 0; idx < Type.BlobSubgroupSize(); ++idx) {
+            const TVDiskID vdiskId = Info->GetVDiskInSubgroup(idx, id.Hash());
+            Env.WithQueueId(vdiskId, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+                using TVGet = TEvBlobStorage::TEvVGet;
+                const auto index = Env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(queue, [&] {
+                    return TVGet::CreateExtremeIndexQuery(vdiskId, TInstant::Max(), NKikimrBlobStorage::FastRead,
+                        TVGet::EFlags::ShowInternals, {}, {id});
+                });
+                UNIT_ASSERT_VALUES_EQUAL(index->Record.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(index->Record.ResultSize(), 1);
+                for (const ui32 partId : index->Record.GetResult(0).GetParts()) {
+                    layout.AddItem(idx, partId - 1, Type);
+                }
+            });
+        }
+        UNIT_ASSERT_C(Info->CheckQuorumForLayout(id.Hash(), layout), "the blob is not fully written: "
+            << layout.ToString(Type));
+    }
+
+    void CheckQuorum(const std::function<bool(TActorId, const TVDiskID&)>& isExecutedBy) {
+        TBlobStorageGroupInfo::TGroupVDisks disks(&Info->GetTopology());
+        for (ui32 order = 0; order < Info->GetTotalVDisksNum(); ++order) {
+            const TVDiskID vdiskId = Info->GetVDiskId(order);
+            Env.WithQueueId(vdiskId, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+                if (isExecutedBy(queue, vdiskId)) {
+                    disks |= {&Info->GetTopology(), vdiskId};
+                }
+            });
+        }
+        UNIT_ASSERT_C(Info->CheckQuorumForGroup(disks), "the command is executed only by " << disks.ToString());
+    }
+
+    void TestRestoringGet(bool isIndexOnly) {
+        PutAllParts();
+        const auto result = Query<TEvBlobStorage::TEvVGet, TEvBlobStorage::TEvVGetResult, TEvBlobStorage::TEvGetResult>(
+            NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(BlobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead,
+                true /*mustRestoreFirst*/, isIndexOnly),
+            isIndexOnly ? "TBlobStorageGroupIndexRestoreGetRequest" : "TBlobStorageGroupGetRequest");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ResponseSz, 1);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Responses[0].Status, NKikimrProto::OK, result->Get()->ToString());
+        CheckWrittenQuorum(BlobId);
+    }
+};
+
+// The write to one of the disks fails, and the one that takes its place was reconnecting when DS proxy started the request, so its
+// epoch wasn't known. It is the only written disk that the wiped one has recovered from.
+void TestPutToReconnectedDisk() {
+    constexpr TStringBuf requestActorType = "TBlobStorageGroupPutRequest";
+    TWipeDuringRequestTest t(TBlobStorageGroupType::ErasureMirror3dc, 1); // two held writes don't cause an acceleration
+    auto& runtime = *t.Env.Runtime;
+    const ui32 proxyNodeId = t.Env.Settings.ControllerNodeId;
+    const TActorId edge = runtime.AllocateEdgeActor(proxyNodeId, __FILE__, __LINE__);
+    auto sendToProxy = [&](std::unique_ptr<IEventBase> request) {
+        runtime.WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, t.Info->GroupID, request.release());
+        });
+    };
+
+    const ui32 wipedIdx = t.Info->GetIdxInSubgroup(t.Info->GetVDiskId(t.Wiped), t.BlobId.Hash());
+    auto getOrder = [&](ui32 realmOffset, ui32 row) {
+        const ui32 idx = (wipedIdx + realmOffset) % 3 + row * 3;
+        return t.Info->GetOrderNumber(t.Info->GetVDiskInSubgroup(idx, t.BlobId.Hash()));
+    };
+    const ui32 failed = getOrder(1, 0);
+    const ui32 replacement = getOrder(1, 1);
+    const ui32 omitted = getOrder(2, 0); // its data center supplies no baselines to the wiped disk
+
+    sendToProxy(NActors::MakeEventUnique<TEvBlobStorage::TEvStatus>(TInstant::Max()));
+    t.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(edge, false);
+    t.Env.Sim(TDuration::Seconds(1)); // let all the queues connect
+    sendToProxy(NActors::MakeEventUnique<TEvGetQueuesInfo>(NKikimrBlobStorage::PutTabletLog));
+    const auto queues = t.Env.WaitForEdgeActorEvent<TEvQueuesInfo>(edge, false);
+    auto getQueue = [&](ui32 order) {
+        return queues->Get()->Queues[order]->ActorId;
+    };
+    auto resetQueue = [&](ui32 order) {
+        runtime.Send(IEventHandle::Create(getQueue(order), edge, NActors::NewEvent<TEvBSQueueResetConnection>()), proxyNodeId);
+    };
+
+    std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> puts;
+    ui32 numReplies = 0;
+    runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        const ui32 type = ev->GetTypeRewrite();
+        if (type == TEvBlobStorage::EvVCheckReadiness) {
+            return ev->Sender != getQueue(replacement) || t.Hold(nodeId, ev);
+        } else if (type == TEvBlobStorage::EvVPut) {
+            const auto& record = ev->Get<TEvBlobStorage::TEvVPut>()->Record;
+            if (t.IsRelevant(requestActorType, ev->Sender, record) && t.GetOrder(record.GetVDiskID()) != t.Wiped) {
+                puts.emplace_back(nodeId, std::move(ev));
+                return false;
+            }
+        } else if (type == TEvBlobStorage::EvVPutResult) {
+            numReplies += t.IsRelevant(requestActorType, ev->GetRecipientRewrite(),
+                ev->Get<TEvBlobStorage::TEvVPutResult>()->Record);
+        }
+        return true;
+    };
+    resetQueue(replacement);
+    t.Env.Sim(TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(t.HeldEvents.size(), 1);
+    const TInstant start = t.Env.Now();
+    sendToProxy(NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(t.BlobId, t.Data, TInstant::Max()));
+    t.Env.Sim(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(numReplies, 1);
+    UNIT_ASSERT_VALUES_EQUAL(puts.size(), 2);
+
+    runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        auto isOmitted = [&](const auto& record) {
+            return record.GetTargetVDiskID().GetGroupID() == t.Info->GroupID.GetRawId() &&
+                t.GetOrder(record.GetSourceVDiskID()) == t.Wiped &&
+                VDiskIDFromVDiskID(record.GetTargetVDiskID()).FailRealm == t.Info->GetVDiskId(omitted).FailRealm;
+        };
+        switch (ev->GetTypeRewrite()) {
+            case TEvBlobStorage::EvVSync:
+                return !isOmitted(ev->Get<TEvBlobStorage::TEvVSync>()->Record) || t.Hold(nodeId, ev);
+            case TEvBlobStorage::EvVSyncFull:
+                return !isOmitted(ev->Get<TEvBlobStorage::TEvVSyncFull>()->Record) || t.Hold(nodeId, ev);
+        }
+        return true;
+    };
+    t.ReleaseHeldEvents(); // the replacement gets connected
+    const ui64 replacementEpoch = t.GetEpoch(replacement);
+    const ui64 omittedEpoch = t.GetEpoch(omitted);
+    t.WipeAndRecover();
+    UNIT_ASSERT_UNEQUAL(t.GetEpoch(replacement), replacementEpoch);
+    UNIT_ASSERT_VALUES_EQUAL(t.GetEpoch(omitted), omittedEpoch);
+
+    // the wiped disk must not learn about the blob from the others after its recovery
+    runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        return !t.IsSyncRequest(ev->GetTypeRewrite()) || t.Hold(nodeId, ev);
+    };
+    resetQueue(failed);
+    for (auto& [nodeId, ev] : puts) {
+        runtime.Send(std::move(ev), nodeId);
+    }
+    const auto result = t.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false,
+        t.Env.Now() + TDuration::MilliSeconds(500));
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
+    // DS proxy starts confirming the reply of the wiped disk 5 seconds before it expires
+    UNIT_ASSERT_LT(t.Env.Now(), start + VDiskCooldownTimeoutOnProxy - TDuration::Seconds(5));
+    t.CheckWrittenQuorum(t.BlobId);
+}
+
+// The queues for the status requests are reconnecting, while the ones for the writes are working. The parts have to be written
+// again after a mismatch, and these writes don't need one more confirmation.
+void TestPutWithoutStatusReplies(TBlobStorageGroupType erasure, TEvBlobStorage::TEvPut::ETactic tactic) {
+    TRecoveryEpochTest t(false, erasure);
+    t.CreateGroup();
+    const ui32 groupId = t.Info->GroupID.GetRawId();
+    auto isRelevant = [&](const TActorId& requestActorId, const auto& record) {
+        const IActor *actor = t.Env.Runtime->GetActor(requestActorId);
+        return actor && TypeName(*actor).Contains("TBlobStorageGroupPutRequest") && record.GetVDiskID().GetGroupID() == groupId;
+    };
+    t.Env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        return ev->GetTypeRewrite() != TEvBlobStorage::EvVPut ||
+            !isRelevant(ev->Sender, ev->Get<TEvBlobStorage::TEvVPut>()->Record) || t.Hold(nodeId, ev);
+    };
+    const TActorId edge = t.Env.Runtime->AllocateEdgeActor(t.Env.Settings.ControllerNodeId, __FILE__, __LINE__);
+    const TString data(1024, 'X');
+    t.Env.Runtime->WrapInActorContext(edge, [&] {
+        SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 0, data.size(), 1), data,
+            TInstant::Max(), NKikimrBlobStorage::TabletLog, tactic));
+    });
+    t.Env.Sim(TDuration::MilliSeconds(10));
+    UNIT_ASSERT(!t.HeldEvents.empty());
+    const ui32 changed = t.GetOrder(t.HeldEvents.front().second->Get<TEvBlobStorage::TEvVPut>()->Record.GetVDiskID());
+    t.RequestBaseline(changed ? 0 : 1, changed, true);
+
+    ui32 numStatusReplies = 0;
+    t.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+        if (ev->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult) {
+            auto& record = ev->Get<TEvBlobStorage::TEvVStatusResult>()->Record;
+            // the request actor sends the reply to itself with another status when there is nothing else to wait for
+            if (isRelevant(ev->GetRecipientRewrite(), record) && record.GetStatus() == NKikimrProto::OK) {
+                record.SetStatus(NKikimrProto::NOTREADY);
+                record.ClearIncarnationGuid();
+                ++numStatusReplies;
+            }
+        }
+        return true;
+    };
+    t.ReleaseHeldEvents();
+    const auto res = t.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge);
+    t.Env.Runtime->FilterFunction = {};
+    UNIT_ASSERT(numStatusReplies);
+    UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ToString());
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(RecoveryEpoch) {
@@ -372,6 +675,7 @@ Y_UNIT_TEST_SUITE(RecoveryEpoch) {
             ->GetSubgroup("subsystem", "wipemon");
         const auto mismatches = counters->GetCounter("RecoveryEpochMismatches", true);
         const auto unknown = counters->GetCounter("RecoveryEpochUnknown", true);
+        const auto statusQueries = counters->GetCounter("StatusQueries", true);
         const TString data(1024, 'X');
         ui32 cookie = 0;
         auto sendPut = [&] {
@@ -403,14 +707,106 @@ Y_UNIT_TEST_SUITE(RecoveryEpoch) {
         const auto& [_, put] = t.HeldEvents.front();
         const ui32 changed = t.GetOrder(put->Get<TEvBlobStorage::TEvVPut>()->Record.GetVDiskID());
         t.RequestBaseline(changed ? 0 : 1, changed, true);
-        t.Env.Runtime->FilterFunction = {};
+        const ui32 numParts = t.HeldEvents.size();
+        std::set<std::pair<ui32, TLogoBlobID>> written;
+        t.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            const IActor *actor = t.Env.Runtime->GetActor(ev->GetRecipientRewrite());
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVPutResult && actor &&
+                    TypeName(*actor).Contains("TBlobStorageGroupPutRequest")) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvVPutResult>()->Record;
+                const TLogoBlobID partId = LogoBlobIDFromLogoBlobID(record.GetBlobID());
+                UNIT_ASSERT_C(written.emplace(t.GetOrder(record.GetVDiskID()), partId).second, "the part is written again");
+            }
+            return true;
+        };
+        const i64 initialStatusQueries = statusQueries->Val();
         t.ReleaseHeldEvents();
         waitPut(edge);
+        t.Env.Runtime->FilterFunction = {};
         UNIT_ASSERT_VALUES_EQUAL(mismatches->Val() - initialMismatches, 1);
+        // No disk has lost its data, so it's enough to ask them about that.
+        UNIT_ASSERT_GE(statusQueries->Val() - initialStatusQueries, numParts);
 
         // The reply has updated the epoch known to the queue.
         waitPut(sendPut());
         UNIT_ASSERT_VALUES_EQUAL(mismatches->Val() - initialMismatches, 1);
         UNIT_ASSERT_VALUES_EQUAL(unknown->Val(), initialUnknown);
+    }
+
+    Y_UNIT_TEST(PutWithoutStatusReplies_block42) {
+        TestPutWithoutStatusReplies(TBlobStorageGroupType::Erasure4Plus2Block, TEvBlobStorage::TEvPut::TacticDefault);
+    }
+
+    Y_UNIT_TEST(PutWithoutStatusReplies_mirror3of4) {
+        TestPutWithoutStatusReplies(TBlobStorageGroupType::ErasureMirror3of4, TEvBlobStorage::TEvPut::TacticMaxThroughput);
+    }
+
+    Y_UNIT_TEST(PutDoesNotCountLostPart) {
+        TWipeDuringRequestTest t;
+        t.Query<TEvBlobStorage::TEvVPut, TEvBlobStorage::TEvVPutResult, TEvBlobStorage::TEvPutResult>(
+            NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(t.BlobId, t.Data, TInstant::Max()), "TBlobStorageGroupPutRequest");
+        t.CheckWrittenQuorum(t.BlobId);
+    }
+
+    Y_UNIT_TEST(MultiPutDoesNotCountLostPart) {
+        TWipeDuringRequestTest t;
+        const TLogoBlobID first = t.BlobId;
+        auto getIdx = [&](const TLogoBlobID& id) {
+            return t.Info->GetIdxInSubgroup(t.Info->GetVDiskId(t.Wiped), id.Hash());
+        };
+        do { // the parts of both blobs have to be stored by the same disks
+            t.BlobId = TLogoBlobID(t.TabletId, 1, 1, 0, t.Data.size(), t.BlobId.Cookie() + 1);
+        } while (getIdx(t.BlobId) != getIdx(first));
+
+        // DS proxy writes the blobs together, because they arrive at the same time
+        const TActorId edge = t.Env.Runtime->AllocateEdgeActor(t.Env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        t.Env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, t.Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvPut>(first, t.Data, TInstant::Max()));
+        });
+        t.Env.Runtime->DestroyActor(edge); // both blobs are written by one request, so it's enough to wait for the other result
+        t.Query<TEvBlobStorage::TEvVMultiPut, TEvBlobStorage::TEvVMultiPutResult, TEvBlobStorage::TEvPutResult>(
+            NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(t.BlobId, t.Data, TInstant::Max()), "TBlobStorageGroupPutRequest");
+        t.CheckWrittenQuorum(first);
+        t.CheckWrittenQuorum(t.BlobId);
+    }
+
+    Y_UNIT_TEST(PutToReconnectedDiskDoesNotCountLostPart) {
+        TestPutToReconnectedDisk();
+    }
+
+    Y_UNIT_TEST(RestoringGetDoesNotCountLostPart) {
+        TWipeDuringRequestTest().TestRestoringGet(false);
+    }
+
+    Y_UNIT_TEST(IndexRestoringGetDoesNotCountLostPart) {
+        TWipeDuringRequestTest().TestRestoringGet(true);
+    }
+
+    Y_UNIT_TEST(BlockDoesNotCountWipedDisk) {
+        TWipeDuringRequestTest t;
+        const ui32 generation = 10;
+        t.Query<TEvBlobStorage::TEvVBlock, TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvBlockResult>(
+            NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(t.TabletId, generation, TInstant::Max()),
+            "TBlobStorageGroupBlockRequest", t.Type.Handoff());
+        t.CheckQuorum([&](TActorId queue, const TVDiskID& vdiskId) {
+            const auto result = t.Env.SyncQuery<TEvBlobStorage::TEvVGetBlockResult, TEvBlobStorage::TEvVGetBlock>(queue,
+                t.TabletId, vdiskId, TInstant::Max());
+            return result->Record.GetStatus() == NKikimrProto::OK && result->Record.GetGeneration() == generation;
+        });
+    }
+
+    Y_UNIT_TEST(CollectGarbageDoesNotCountWipedDisk) {
+        TWipeDuringRequestTest t;
+        t.Query<TEvBlobStorage::TEvVCollectGarbage, TEvBlobStorage::TEvVCollectGarbageResult,
+            TEvBlobStorage::TEvCollectGarbageResult>(NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(t.TabletId, 1,
+            1, 0, true, 1, 1, nullptr, nullptr, TInstant::Max(), false), "TBlobStorageGroupCollectGarbageRequest",
+            t.Type.Handoff());
+        const TKeyBarrier barrier(t.TabletId, 0, 1, 1, false);
+        t.CheckQuorum([&](TActorId queue, const TVDiskID& vdiskId) {
+            const auto result = t.Env.SyncQuery<TEvBlobStorage::TEvVGetBarrierResult, TEvBlobStorage::TEvVGetBarrier>(queue,
+                vdiskId, barrier, barrier, nullptr, false);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+            return result->Record.KeysSize() == 1;
+        });
     }
 }

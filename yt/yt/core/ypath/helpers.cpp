@@ -32,7 +32,7 @@ std::pair<TYPath, std::string> DirNameAndBaseName(const TYPath& path)
         return {};
     }
 
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.Advance() != ETokenType::EndOfStream) {
         if (tokenizer.GetSuffix().empty()) {
             const auto& prefix = tokenizer.GetPrefix();
@@ -52,7 +52,7 @@ std::pair<TYPath, std::string> DirNameAndBaseName(const TYPath& path)
 
 bool IsPathPointingToAttributes(const TYPath& path)
 {
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.Advance() != ETokenType::EndOfStream) {
         if (tokenizer.GetType() == ETokenType::At) {
             return true;
@@ -75,7 +75,7 @@ TYPath StripAttributes(const TYPath& path)
         return {};
     }
 
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     while (tokenizer.Advance() != ETokenType::EndOfStream) {
         if (tokenizer.GetType() == ETokenType::At) {
             const auto& prefix = tokenizer.GetPrefix();

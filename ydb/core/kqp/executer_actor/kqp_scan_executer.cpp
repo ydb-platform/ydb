@@ -108,6 +108,7 @@ private:
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvDqCompute::TEvState, HandleComputeState);
                 hFunc(TEvDqCompute::TEvNodeState, HandleNodeState);
+                hFunc(TEvKqp::TEvSendCsScanStats, HandleCsScanStats);
                 hFunc(TEvDqCompute::TEvChannelData, HandleChannelData);    // from CA
                 hFunc(TEvDqCompute::TEvResumeExecution, HandleResultData); // from Fast Channels
                 hFunc(TEvKqpExecuter::TEvStreamDataAck, HandleStreamAck);

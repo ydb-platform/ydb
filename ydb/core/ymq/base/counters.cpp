@@ -25,7 +25,7 @@ static const TString QUEUE_LABEL = "queue";
 extern const TString TOTAL_COUNTER_LABEL = "total";
 static const TString QUERY_TYPE = "query_type";
 static const TString STATUS_CODE = "status_code";
-static constexpr bool ResetDerivativeOnly = true; // gauges hold the contributions of their writers (queue leader, topic read balancer)
+static constexpr bool ResetDerivativeOnly = true; // gauges hold the contributions of their writers (serving node, topic read balancer)
 
 static const NMonitoring::TBucketBounds FastActionsDurationBucketsMs = {
     5,
@@ -513,9 +513,9 @@ TQueueCounters::TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
     InitCounters();
 }
 
-void TQueueCounters::InitCounters(bool forLeaderNode) {
+void TQueueCounters::InitCounters(bool forServingNode) {
     if (AggregatedCounters) {
-        DetailedCounters.Init(QueueCounters.SqsCounters, forLeaderNode);
+        DetailedCounters.Init(QueueCounters.SqsCounters, forServingNode);
         return;
     }
 
@@ -529,7 +529,7 @@ void TQueueCounters::InitCounters(bool forLeaderNode) {
     }
 
 
-    if (forLeaderNode) {
+    if (forServingNode) {
         INIT_COUNTER(QueueCounters.SqsCounters, RequestsThrottled, ELifetime::Expiring, EValueType::Derivative, ELaziness::OnStart);
 
 
@@ -628,29 +628,29 @@ void TQueueCounters::InitCounters(bool forLeaderNode) {
 
     for (EAction action = static_cast<EAction>(EAction::Unknown + 1); action < EAction::ActionsArraySize; action = static_cast<EAction>(action + 1)) {
         if (IsActionForQueue(action)) {
-            if (forLeaderNode && IsProxyAction(action) || !forLeaderNode && !IsProxyAction(action)) {
-                SqsActionCounters[action].Init(*Cfg, QueueCounters.SqsCounters, action, forLeaderNode ? ELifetime::Expiring : ELifetime::Persistent);
+            if (forServingNode && IsActionWithExistingQueue(action) || !forServingNode && !IsActionWithExistingQueue(action)) {
+                SqsActionCounters[action].Init(*Cfg, QueueCounters.SqsCounters, action, forServingNode ? ELifetime::Expiring : ELifetime::Persistent);
             }
         }
         if (IsActionForQueueYMQ(action) && QueueCounters.YmqCounters && !AggregatedCounters) {
-            if (forLeaderNode && IsProxyAction(action) || !forLeaderNode && !IsProxyAction(action)) {
+            if (forServingNode && IsActionWithExistingQueue(action) || !forServingNode && !IsActionWithExistingQueue(action)) {
                 YmqActionCounters[action].Init(
                         *Cfg, QueueCounters.YmqCounters, action, METHOD_LABLE, ACTION_CNTR_PREFIX,
-                        forLeaderNode ? ELifetime::Expiring : ELifetime::Persistent
+                        forServingNode ? ELifetime::Expiring : ELifetime::Persistent
                 );
             }
         }
     }
 
-    DetailedCounters.Init(QueueCounters.SqsCounters, forLeaderNode);
+    DetailedCounters.Init(QueueCounters.SqsCounters, forServingNode);
 }
 
-void TQueueCounters::TDetailedCounters::Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters, bool forLeaderNode) {
+void TQueueCounters::TDetailedCounters::Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters, bool forServingNode) {
     if (!GetConfiguration_Duration) {
         INIT_HISTOGRAM_COUNTER(queueCounters, GetConfiguration_Duration, ELifetime::Expiring, DurationBucketsMs, ELaziness::OnDemand);
     }
 
-    if (forLeaderNode) {
+    if (forServingNode) {
         TransactionCounters = new TTransactionCounters();
         TransactionCounters->Init(queueCounters, true);
 
@@ -706,9 +706,9 @@ void TQueueCounters::RemoveCounters() {
         couple.YmqCounters->RemoveSubgroup(QUEUE_LABEL, QueueName);
 }
 
-TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForLeaderNode() {
+TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForServingNode() {
     TIntrusivePtr<TQueueCounters> counters = new TQueueCounters(*this);
-    counters->NotLeaderNodeCounters = this;
+    counters->NotServingNodeCounters = this;
     counters->InitCounters(true);
     if (AggregatedParent) {
         counters->SetAggregatedParent(AggregatedParent);
@@ -716,8 +716,8 @@ TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForLeaderNode() {
     return counters;
 }
 
-TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForNotLeaderNode() {
-    return NotLeaderNodeCounters;
+TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForNotServingNode() {
+    return NotServingNodeCounters;
 }
 
 void TUserCounters::InitCounters(const TString& userName) {
@@ -741,7 +741,7 @@ void TUserCounters::InitCounters(const TString& userName) {
     // ToDo. Errors codes here. Will probably need this in Ymq counters further
     DetailedCounters.Init(UserCounters, *Cfg);
 
-    AggregatedQueueCounters = CreateQueueCountersImpl(TOTAL_COUNTER_LABEL, Cfg->GetYandexCloudMode() ? TOTAL_COUNTER_LABEL : TString(), true, true)->GetCountersForLeaderNode();
+    AggregatedQueueCounters = CreateQueueCountersImpl(TOTAL_COUNTER_LABEL, Cfg->GetYandexCloudMode() ? TOTAL_COUNTER_LABEL : TString(), true, true)->GetCountersForServingNode();
 
     if (AggregatedParent) {
         AggregatedQueueCounters->SetAggregatedParent(AggregatedParent->AggregatedQueueCounters);
@@ -948,6 +948,7 @@ void TMonitoringCounters::InitCounters() {
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesDone, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesRows, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesErrors, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
+    INIT_COUNTER(MonitoringCounters, QueueQuotaLocalLimitSwitches, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
 }
 
 } // namespace NKikimr::NSQS

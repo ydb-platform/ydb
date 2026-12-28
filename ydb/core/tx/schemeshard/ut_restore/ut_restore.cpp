@@ -4880,12 +4880,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         NKqp::CompareYson(data.YsonStr, content);
     }
 
-    // A Parquet checksum is checked after the rows are written: the import fails, the
-    // rows stay.
-    Y_UNIT_TEST(ShouldFailOnParquetChecksumAfterWritingRows) {
+    // Row uploads commit before checksum validation. Direct import validates before attaching the part.
+    Y_UNIT_TEST_FLAG(ShouldFailOnParquetChecksumMismatch, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions());
         runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(EnableDataShardDirectPartImport);
 
         const TVector<std::pair<TString, TMaybe<TString>>> rows = {
             {"a1", TString(24_KB, 'a')},
@@ -4905,7 +4905,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED), "checksum mismatch");
 
         auto content = ReadTable(runtime, TTestTxConfig::FakeHiveTablets, "Table", {"key"}, {"key", "value"});
-        NKqp::CompareYson(data.YsonStr, content);
+        NKqp::CompareYson(EnableDataShardDirectPartImport ? EmptyYsonStr : data.YsonStr, content);
     }
 
     // A row group above the read buffer is rejected by the footer; the limit is a
@@ -5113,6 +5113,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions());
         runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
+        runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(false);
 
         const auto data = MultiRowGroupParquetTestData();
 

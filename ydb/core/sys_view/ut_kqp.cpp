@@ -1,5 +1,6 @@
 #include "ut_common.h"
 
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
@@ -467,7 +468,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(EmptyScanRanges, UseSource) {
+    Y_UNIT_TEST_QUAD(EmptyScanRanges, UseSource, NewRbo) {
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;
         constexpr auto nodes = "/Root/.sys/nodes";
         constexpr auto authGroups = "/Root/.sys/auth_groups";
@@ -476,7 +477,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         constexpr auto resourcePools = "/Root/.sys/resource_pools";
         constexpr auto resourcePoolCatalog = "/Root/.metadata/workload_manager/pools";
 
-        NKqp::TKikimrSettings settings;
+        NKqp::TKikimrSettings settings(NKqp::RowTablePlanConfig(NewRbo));
         settings.SetUseRealThreads(false).SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(UseSource);
         NKqp::TKikimrRunner kikimr(settings);
@@ -497,7 +498,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         EStatus expectedStatus = EStatus::SUCCESS;
         const auto tasks = runtime.AddObserver<NKqp::TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
             for (const auto& task : ev->Get()->Record.GetTasks()) {
-                if constexpr (UseSource) {
+                if constexpr (NewRbo || UseSource) {
                     for (const auto& input : task.GetInputs()) {
                         NKikimrKqp::TKqpSysViewSourceSettings source;
                         if (input.HasSource() && input.GetSource().GetSettings().UnpackTo(&source)

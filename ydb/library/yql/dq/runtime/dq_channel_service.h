@@ -30,12 +30,29 @@ struct TChannelInfo {
 };
 
 struct TChannelFullInfo : public TChannelInfo {
+    explicit TChannelFullInfo(const TDqChannelSettings& settings)
+        : TChannelFullInfo(settings.ChannelId, {}, {}, settings.SrcStageId, settings.DstStageId, settings.Level)
+    {
+        UseBlockMetadataQuota = settings.UseBlockMetadataQuota();
+    }
+
     TChannelFullInfo(ui64 channelId, NActors::TActorId outputActorId, NActors::TActorId inputActorId, ui32 srcStageId, ui32 dstStageId, TCollectStatsLevel level)
         : TChannelInfo(channelId, outputActorId, inputActorId), SrcStageId(srcStageId), DstStageId(dstStageId), Level(level)
     {}
     ui32 SrcStageId;
     ui32 DstStageId;
     TCollectStatsLevel Level;
+    bool UseBlockMetadataQuota = false;
+
+    // The block serializer emits one chunk per block. A payload adds one byte to its size,
+    // so control messages (zero or one byte) retain their original charge.
+    static ui64 BlockQuotaBytes(ui64 bytes) {
+        return bytes > 1 ? BlockMetadataSize : bytes;
+    }
+
+    ui64 QuotaBytes(ui64 bytes) const {
+        return UseBlockMetadataQuota ? BlockQuotaBytes(bytes) : bytes;
+    }
 };
 
 class TDataChunk {

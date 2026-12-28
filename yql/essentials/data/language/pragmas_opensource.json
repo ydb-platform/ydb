@@ -294,6 +294,12 @@
     "max_values": 1
   },
   {
+    "name": "yt.EnableHasItemsOverRead",
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
+  },
+  {
     "name": "yt.EnableHybridSortWithAuxColumns",
     "allow_in_project_settings": true,
     "min_values": 0,

@@ -5,8 +5,10 @@
 #include "keyvalue_state.h"
 #include "ut/keyvalue_test_enums.h"
 #include <ydb/public/lib/base/msgbus.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/blobstorage/dsproxy/mock/model.h>
+#include <ydb/library/testlib/helpers.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/random/fast.h>
 #include <util/generic/serialized_enum.h>
@@ -1302,6 +1304,39 @@ Y_UNIT_TEST(TestWriteReadPatchRead) {
     CmdPatch("key", "key2", diffs, NKikimrClient::TKeyValueRequest::MAIN, tc);
     CmdRead({"key2"}, NKikimrClient::TKeyValueRequest::REALTIME,
         {"matur"}, {}, tc);
+}
+
+Y_UNIT_TEST_TWIN(TestPatchWaitsForCommit, WithRead) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    bool activeZone = false;
+    tc.Prepare(INITIAL_TEST_DISPATCH_NAME, [](TTestActorRuntime &){}, activeZone);
+    CmdWrite("key", "value", NKikimrClient::TKeyValueRequest::MAIN, NKikimrClient::TKeyValueRequest::REALTIME, tc);
+
+    NActors::TBlockEvents<TEvTablet::TEvCommitResult> commits(*tc.Runtime, [&](const auto& ev) {
+        return ev->Get()->TabletID == tc.TabletId;
+    });
+    auto request = WithRead ? MakeReadRequest(1, {"key"}) : std::make_unique<TEvKeyValue::TEvRequest>();
+    auto *patch = request->Record.AddCmdPatch();
+    patch->SetOriginalKey("key");
+    patch->SetPatchedKey("patched");
+    patch->SetStorageChannel(NKikimrClient::TKeyValueRequest::MAIN);
+    auto *diff = patch->AddDiffs();
+    diff->SetOffset(0);
+    diff->SetValue("V");
+    SendRequestEvent(std::move(request), tc);
+
+    tc.Runtime->WaitFor("patch commit held", [&] { return !commits.empty(); }, TDuration::Seconds(5));
+    UNIT_ASSERT(!tc.Runtime->GrabEdgeEvent<TEvKeyValue::TEvResponse>(tc.Edge, TDuration::MilliSeconds(100)));
+    commits.Stop().Unblock();
+    const auto response = ReceiveKeyValueResponse(tc);
+    UNIT_ASSERT_EQUAL(response.GetStatus(), NMsgBusProxy::MSTATUS_OK);
+    UNIT_ASSERT_VALUES_EQUAL(response.PatchResultSize(), 1);
+    UNIT_ASSERT_EQUAL(response.GetPatchResult(0).GetStatus(), NKikimrProto::OK);
+    if (WithRead) {
+        CheckReadResponse(response, 1, {"value"});
+    }
+    CmdRead({"patched"}, NKikimrClient::TKeyValueRequest::REALTIME, {"Value"}, {}, tc);
 }
 
 Y_UNIT_TEST(TestWriteReadDeleteWithRestartsAndCatchCollectGarbageEvents) {

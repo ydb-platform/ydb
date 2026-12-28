@@ -1,5 +1,6 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <util/system/type_name.h>
 
@@ -11,6 +12,7 @@ class TLateReplyTest {
 public:
     TEnvironmentSetup Env;
     TIntrusivePtr<TBlobStorageGroupInfo> Info;
+    bool OlderVDisks = false; // which don't send the incarnation GUID in ALREADY replies to CollectGarbage
 
     explicit TLateReplyTest(TBlobStorageGroupType type)
         : Env({
@@ -56,6 +58,12 @@ public:
         };
         Env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             const ui32 type = ev->GetTypeRewrite();
+            if (OlderVDisks && type == TEvBlobStorage::EvVCollectGarbageResult) {
+                auto& record = ev->Get<TEvBlobStorage::TEvVCollectGarbageResult>()->Record;
+                if (record.GetStatus() == NKikimrProto::ALREADY) {
+                    record.ClearIncarnationGuid();
+                }
+            }
             if (!hold) {
                 return !IsSyncRequest(type);
             } else if (type == TVRequest::EventType && isRequestActor(ev->Sender)) {
@@ -116,8 +124,9 @@ private:
 };
 
 // Some of the VDisks have already executed the command by the time it is repeated, so they reply ALREADY.
-void TestRepeatedCollectGarbage(bool executedByWiped) {
+void TestRepeatedCollectGarbage(bool executedByWiped, bool olderVDisks) {
     TLateReplyTest test(TBlobStorageGroupType::Erasure4Plus2Block);
+    test.OlderVDisks = olderVDisks;
     const ui64 tabletId = 1;
     const ui32 wiped = 0;
     const std::vector<ui32> others{1, 2, 3, 4, 5}; // the minimal quorum together with the wiped VDisk
@@ -222,11 +231,11 @@ Y_UNIT_TEST_SUITE(LateReply) {
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, generation);
     }
 
-    Y_UNIT_TEST(RepeatedCollectGarbageExecutedByWipedVDisk) {
-        TestRepeatedCollectGarbage(true);
+    Y_UNIT_TEST_TWIN(RepeatedCollectGarbageExecutedByWipedVDisk, OlderVDisks) {
+        TestRepeatedCollectGarbage(true, OlderVDisks);
     }
 
-    Y_UNIT_TEST(RepeatedCollectGarbageExecutedByOtherVDisks) {
-        TestRepeatedCollectGarbage(false);
+    Y_UNIT_TEST_TWIN(RepeatedCollectGarbageExecutedByOtherVDisks, OlderVDisks) {
+        TestRepeatedCollectGarbage(false, OlderVDisks);
     }
 }

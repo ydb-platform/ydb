@@ -669,6 +669,18 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false, bool 
          )",
          R"([[4];[5];[6];[8];[9];[10];[12]])"},
 
+        // The grouping-set branches can independently evaluate the reviewed UDF.
+        {R"(
+            SELECT t1.a FROM `/Root/t1` as t1
+            WHERE t1.b IN (
+                SELECT t2.b FROM `/Root/t2` as t2
+                WHERE t2.a < t1.a AND Digest::IntHash64(CAST(t2.a AS Uint64)) >= 0
+                GROUP BY ROLLUP(t2.b, t2.d)
+            )
+            ORDER BY t1.a;
+         )",
+         R"([[4];[5];[6];[8];[9];[10];[12]])"},
+
         // The self-join and the IN subquery consume the same filtered source.
         {R"(
             $filtered = SELECT t.a FROM `/Root/t1` AS t
@@ -724,8 +736,8 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false, bool 
         // Only the peephole path turns a call without arguments into a parameter.
         R"(CurrentUtcTimestamp() > Timestamp("2000-01-01T00:00:00Z"))",
         R"(CurrentUtcDate(t2.a) > Date("2000-01-01"))",
-        // This UDF is deterministic, but nothing says so for UDFs in general.
-        "Digest::IntHash64(CAST(t2.a AS Uint64)) >= 0",
+        // The inner UDF depends on the floating-point rounding mode.
+        "Math::Round(Math::Rint(CAST(t2.a AS Double)), 0) >= 0.0",
     };
 
     for (const auto& predicate : nondeterministicPredicates) {

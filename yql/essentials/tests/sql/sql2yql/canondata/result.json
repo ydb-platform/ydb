@@ -10268,11 +10268,25 @@
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-correlated_count_empty_/sql.yql"
         }
     ],
+    "test_sql2yql.test[select_yql-correlated_cross_empty]": [
+        {
+            "checksum": "2d287c423d582f749e57e4b53b3a589c",
+            "size": 1738,
+            "uri": "https://{canondata_backend}/1942415/3f53aeb71120f34418469b7b3d9a80ad0e1257d7/resource.tar.gz#test_sql2yql.test_select_yql-correlated_cross_empty_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[select_yql-correlated_in_sort_extra_column]": [
         {
             "checksum": "85bc9d560d383a92207c338286d47c9e",
             "size": 1700,
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-correlated_in_sort_extra_column_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-correlated_join_keys]": [
+        {
+            "checksum": "9ae2c1739c2c8cf7dfce50e2770168fe",
+            "size": 1876,
+            "uri": "https://{canondata_backend}/1871182/1165292314d48e4b9d08e9dd876c26ec35ce7bb7/resource.tar.gz#test_sql2yql.test_select_yql-correlated_join_keys_/sql.yql"
         }
     ],
     "test_sql2yql.test[select_yql-correlated_key_types]": [
@@ -10294,6 +10308,13 @@
             "checksum": "2dd5a2f2148e28f2e264c2f6059d7d72",
             "size": 1582,
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-correlated_order_by_unique_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[select_yql-correlated_preserved]": [
+        {
+            "checksum": "459eead7500315f7c6483f746dd2df03",
+            "size": 2907,
+            "uri": "https://{canondata_backend}/1942671/53dd0a8ca02f7d71eae02989669624d950ad18f1/resource.tar.gz#test_sql2yql.test_select_yql-correlated_preserved_/sql.yql"
         }
     ],
     "test_sql2yql.test[select_yql-correlated_projection_group_by]": [
@@ -20213,9 +20234,19 @@
             "uri": "file://test_sql_format.test_select_yql-correlated_count_empty_/formatted.sql"
         }
     ],
+    "test_sql_format.test[select_yql-correlated_cross_empty]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-correlated_cross_empty_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[select_yql-correlated_in_sort_extra_column]": [
         {
             "uri": "file://test_sql_format.test_select_yql-correlated_in_sort_extra_column_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-correlated_join_keys]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-correlated_join_keys_/formatted.sql"
         }
     ],
     "test_sql_format.test[select_yql-correlated_key_types]": [
@@ -20231,6 +20262,11 @@
     "test_sql_format.test[select_yql-correlated_order_by_unique]": [
         {
             "uri": "file://test_sql_format.test_select_yql-correlated_order_by_unique_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-correlated_preserved]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-correlated_preserved_/formatted.sql"
         }
     ],
     "test_sql_format.test[select_yql-correlated_projection_group_by]": [

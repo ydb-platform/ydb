@@ -1291,22 +1291,26 @@ namespace NKikimr {
         }
     }
 
-    // Counts the successful replies that can't be relied on together with the others: the VDisk could have supplied a baseline
-    // to a peer recovering lost data before applying the request. This doesn't affect the outcome of the request.
+    // Finds the successful replies that can't be relied on together with the others: the VDisk could have supplied a baseline
+    // to a peer recovering lost data before applying the request, and this peer could have replied before losing the data. As
+    // the request is applied by now, it is enough to make sure that the other VDisks still have their data after this moment.
+    // The same applies to a VDisk whose epoch wasn't known at the beginning because its queue wasn't connected.
     void TBlobStorageGroupRequestActor::CompareRecoveryEpoch(const IEventBase& ev) {
         auto compare = [&](const auto& record) {
             if (record.GetStatus() != NKikimrProto::OK && record.GetStatus() != NKikimrProto::ALREADY) {
                 return;
             }
             const TVDiskIdShort vdiskId(VDiskIDFromVDiskID(record.GetVDiskID()));
-            const ui64 sampled = RecoveryEpochs[Info->GetOrderNumber(vdiskId)];
+            ui64& sampled = RecoveryEpochs[Info->GetOrderNumber(vdiskId)];
             const ui64 received = record.GetRecoveryEpoch();
-            if (!sampled || !received) {
+            if (!received) { // a VDisk of an older version, only VDiskCooldownTimeoutOnProxy limits the use of its reply
                 ++*Mon->NodeMon->RecoveryEpochUnknown;
             } else if (sampled != received) {
                 ++*Mon->NodeMon->RecoveryEpochMismatches;
                 DSP_LOG_INFO_S("DSR20", "RecoveryEpoch mismatch VDiskId# " << vdiskId << " sampled# " << sampled
                     << " received# " << received);
+                ++NumRecoveryEpochMismatches;
+                sampled = received; // a peer that loses its data later makes the VDisk change this epoch too
             }
         };
 

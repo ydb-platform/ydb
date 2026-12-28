@@ -22,7 +22,7 @@ namespace NKikimr {
     };
 
     struct TServiceInitializerContext {
-        const NKikimrConfig::TAppConfig& AppConfig;
+        NKikimrConfig::TAppConfig& AppConfig;
         const TBasicKikimrServicesMask& ServicesMask;
         ui32 NodeId;
         TAppData* AppData;

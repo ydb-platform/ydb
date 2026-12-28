@@ -216,7 +216,7 @@ public:
 
             TabletIds.emplace_back(tabletId);
         }
-        if (FromRootPipe && TabletIds.empty() && Self->PendingParentReleaseRequests.empty()) {
+        if (FromRootPipe && TabletIds.empty() && !Self->IsMigrationBatchPending()) {
             db.Table<Schema::State>().Key(TSchemeIds::ActiveMigrationFilter).Delete();
             FinishedMigration = true;
         }

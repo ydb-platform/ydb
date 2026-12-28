@@ -20110,6 +20110,26 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         runtime.WaitFor("tenant applied forced reassignment", [&] { return tablet->TabletStorageInfo->Version > version; });
     }
 
+    Y_UNIT_TEST(TestMigrationWaitForRiseAfterDeleteAndLock) {
+        TTenantMigrationTest test;
+        auto& runtime = test.Runtime;
+        test.Create(2, TTabletTypes::Dummy);
+        const auto locked = test.Create(3, TTabletTypes::Dummy);
+        TBlockEvents<TEvHive::TEvReleaseTabletsReply> release(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(test.Start(2, true), NKikimrProto::OK);
+        runtime.WaitFor("batch released by root", [&] { return !release.empty(); });
+        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
+        release.Stop().Unblock();
+        UNIT_ASSERT(WaitUntil(runtime, [&] {
+            return QueryMigration(runtime, test.Tenant, test.Sender).GetMigrationProgress() == 2;
+        }));
+        SendDeleteTestTablet(runtime, test.Tenant, MakeHolder<TEvHive::TEvDeleteTablet>(MakeTabletID(false, 1), 2, 0));
+        UNIT_ASSERT(nextBatch.empty());
+        SendLockTabletExecution(runtime, test.Tenant, locked, 0);
+        runtime.WaitFor("both tablets excused from boot", [&] { return !nextBatch.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(nextBatch.size(), 1);
+    }
+
     Y_UNIT_TEST(TestTenantHiveRestartsWhileDeletingTabletAwaitingRelease) {
         TTenantMigrationTest test;
         auto& runtime = test.Runtime;
@@ -20198,35 +20218,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         RebootTablet(runtime, test.Tenant, test.Sender);
         UNIT_ASSERT(QueryMigration(runtime, test.Tenant, test.Sender).GetMigrationState() == NKikimrHive::MIGRATION_READY);
         UNIT_ASSERT(afterCompletion.empty());
-    }
-
-    Y_UNIT_TEST(TestDuplicateReleaseReplyDuringMigrationRestart) {
-        TTenantMigrationTest test;
-        auto& runtime = test.Runtime;
-        const auto id = test.Create(2, TTabletTypes::Dummy);
-        TBlockEvents<TEvHive::TEvReleaseTabletsReply> release(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(test.Start(1, true), NKikimrProto::OK);
-        runtime.WaitFor("first release reply", [&] { return !release.empty(); });
-
-        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
-        auto* tenant = dynamic_cast<NHive::THive*>(runtime.FindActor(ResolveTablet(runtime, test.Tenant)));
-        UNIT_ASSERT(tenant);
-        release.Stop().Unblock();
-        runtime.WaitFor("migration subscribed to restart", [&] {
-            return !tenant->FindTablet(id)->ActorsToNotifyOnRestart.empty();
-        });
-        const auto waiter = tenant->FindTablet(id)->ActorsToNotifyOnRestart.back();
-        UNIT_ASSERT(nextBatch.empty());
-
-        auto duplicate = MakeHolder<TEvHive::TEvReleaseTabletsReply>();
-        duplicate->Record.AddTabletIDs(id);
-        runtime.SendToPipe(test.Tenant, test.Sender, duplicate.Release());
-        runtime.SimulateSleep(TDuration::MilliSeconds(100));
-        UNIT_ASSERT_C(nextBatch.empty(), "duplicate release advanced migration while restart was pending");
-
-        runtime.Send(new IEventHandle(waiter, tenant->SelfId(), new NHive::TEvPrivate::TEvRestartComplete({id, 0}, "OK")));
-        runtime.WaitFor("next batch requested after restart", [&] { return !nextBatch.empty(); }, TDuration::Seconds(30));
-        UNIT_ASSERT_VALUES_EQUAL(nextBatch.size(), 1);
     }
 
     Y_UNIT_TEST(TestRootHiveRestartAfterReleaseCommit) {
@@ -20650,6 +20641,43 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         info->SetGeneration(generation);
         info->SetBootMode(NKikimrLocal::BOOT_MODE_LEADER);
         return sync;
+    }
+
+    Y_UNIT_TEST(TestMigrationWaitForRiseSurvivesTenantRestart) {
+        TTenantMigrationTest test;
+        auto& runtime = test.Runtime;
+        const auto first = test.Create(2, TTabletTypes::Dummy);
+        const auto second = test.Create(3, TTabletTypes::Dummy);
+        TBlockEvents<TEvHive::TEvReleaseTabletsReply> release(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(test.Start(2, true), NKikimrProto::OK);
+        runtime.WaitFor("batch released by root", [&] { return !release.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(release.front()->Get()->Record.TabletIDsSize(), 2);
+
+        TBlockEvents<TEvHive::TEvSeizeTablets> nextBatch(runtime);
+        auto duplicate = MakeHolder<TEvHive::TEvReleaseTabletsReply>();
+        duplicate->Record.CopyFrom(release.front()->Get()->Record);
+        release.Stop().Unblock();
+        UNIT_ASSERT(WaitUntil(runtime, [&] {
+            return QueryMigration(runtime, test.Tenant, test.Sender).GetMigrationProgress() == 2;
+        }));
+        runtime.SendToPipe(test.Tenant, test.Sender, duplicate.Release());
+
+        auto report = [&](ui64 id, ELocalTabletReport kind) {
+            const auto info = GetHiveTabletInfo(runtime, test.Tenant, id, test.Sender);
+            runtime.SendToPipe(test.Tenant, test.Sender, MakeLocalTabletReport(kind, id, info.GetGeneration()).Release());
+            // Fence the Local report's transaction before checking the wait or rebooting.
+            runtime.SendToPipe(test.Tenant, test.Sender, new TEvHive::TEvSetDown(Max<ui32>(), false));
+            UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvHive::TEvSetDownReply>(test.Sender, TDuration::Seconds(30)));
+        };
+        report(first, ELocalTabletReport::OnlineTablets);
+        UNIT_ASSERT(nextBatch.empty());
+
+        RebootTablet(runtime, test.Tenant, test.Sender);
+        report(second, ELocalTabletReport::InbootTablets);
+        UNIT_ASSERT_C(nextBatch.empty(), "starting a leader after recovery advanced the batch");
+        report(second, ELocalTabletReport::OnlineTablets);
+        runtime.WaitFor("both leaders confirmed", [&] { return !nextBatch.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(nextBatch.size(), 1);
     }
 
     Y_UNIT_TEST(TestStoppedTabletRejectsLocalReports) {

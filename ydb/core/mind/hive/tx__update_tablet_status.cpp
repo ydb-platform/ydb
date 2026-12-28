@@ -120,6 +120,9 @@ public:
                 tablet->Statistics.SetLastAliveTimestamp(now.MilliSeconds());
                 if (tablet->IsLeader()) {
                     TLeaderTabletInfo& leader(tablet->AsLeader());
+                    if (leader.IsRunning()) {
+                        Self->FinishMigrationWaitForRise(TabletId, db, SideEffects);
+                    }
                     // ActorsToNotify also holds callers waiting for channel reassignment.
                     if (leader.ChannelProfileNewGroup.none()) {
                         leader.NotifyTabletCreated(txc, SideEffects);

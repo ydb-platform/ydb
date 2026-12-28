@@ -187,7 +187,6 @@ protected:
     friend class TResumeTabletWaitActor;
     friend class TInitMigrationWaitActor;
     friend class TQueryMigrationWaitActor;
-    friend class TReleaseTabletsWaitActor;
     friend class TDrainNodeWaitActor;
     friend class THiveStorageBalancer;;
     friend struct TNodeInfo;
@@ -542,6 +541,7 @@ protected:
     std::unordered_set<TTabletId> DeletedTabletsAwaitingParentRelease;
     // IDs ready to release after import commits, including tablets deleted since import.
     std::unordered_set<TTabletId> PendingParentReleaseRequests;
+    std::unordered_set<TTabletId> MigrationTabletsWaitingToRise;
     std::optional<ui32> PendingSeizeCookie;
     NKikimrHive::TEvSeizeTablets MigrationFilter;
     TBridgeInfo::TPtr BridgeInfo;
@@ -813,6 +813,8 @@ protected:
 
     void SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* request);
     ui32 SendToRootHivePipe(IEventBase* payload, bool track);
+    bool IsMigrationBatchPending() const;
+    void FinishMigrationWaitForRise(TTabletId tabletId, NIceDb::TNiceDb& db, TSideEffects& sideEffects);
     void RequestNextMigrationBatch();
     void SendPendingParentReleases();
     void SendToConsolePipe(IEventBase* payload, bool track);

@@ -299,6 +299,7 @@ public:
                     }
 
                     if (BootMode == NKikimrHive::TABLET_BOOT_MODE_EXTERNAL) {
+                        Self->FinishMigrationWaitForRise(TabletId, db, SideEffects);
                         // Make sure any running tablets are stopped
                         for (TFollowerTabletInfo& follower : tablet->Followers) {
                             follower.InitiateStop(SideEffects, EHiveEventReason::BootingSuppressed);

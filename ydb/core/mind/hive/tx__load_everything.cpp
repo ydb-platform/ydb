@@ -58,6 +58,7 @@ public:
         Self->BlockedOwners.clear();
         Self->DeletedTabletsAwaitingParentRelease.clear();
         Self->MigrationFilter.Clear();
+        Self->MigrationTabletsWaitingToRise.clear();
         Self->BridgePiles.clear();
         Self->RecentNodeEvents.Clear();
         Self->RecentTabletEvents.Clear();
@@ -590,6 +591,14 @@ public:
                     }
                 }
 
+                if (tabletRowset.GetValueOrDefault<Schema::Tablet::MigrationWaitForRise>()) {
+                    if (Self->MigrationFilter.HasFilterDomain() && Self->MigrationFilter.GetWaitForTabletsToRise()
+                            && tablet.CanBootAfterMigration()) {
+                        Self->MigrationTabletsWaitingToRise.insert(tabletId);
+                    } else {
+                        db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::MigrationWaitForRise>(false);
+                    }
+                }
                 tablet.SeizedByChild = tabletRowset.GetValueOrDefault<Schema::Tablet::SeizedByChild>();
                 tablet.ParentReleaseState = tabletRowset.GetValueOrDefault<Schema::Tablet::NeedToReleaseFromParent>()
                     ? EParentReleaseState::AwaitingReply : EParentReleaseState::Released;
@@ -1057,9 +1066,13 @@ public:
         YDB_LOG_NOTICE("THive::TTxLoadEverything::Complete",
             {"logPrefix", GetLogPrefix()},
             {"databaseConfig", Self->DatabaseConfig.ShortDebugString()});
+        Self->PendingParentReleaseRequests = Self->DeletedTabletsAwaitingParentRelease;
         ui64 tabletsTotal = 0;
         for (auto it = Self->Tablets.begin(); it != Self->Tablets.end(); ++it) {
             ++tabletsTotal;
+            if (it->second.ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                Self->PendingParentReleaseRequests.insert(it->first);
+            }
             if (it->second.ChannelProfileNewGroup.any()) {
                 it->second.IsMarkedForReassign = true;
                 Self->UpdateCounterTabletsReassigning(+1);

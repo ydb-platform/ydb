@@ -119,6 +119,11 @@ public:
         return ParentReleaseState != EParentReleaseState::Released;
     }
 
+    bool CanBootAfterMigration() const {
+        return !IsBootingSuppressed() && (State == ETabletState::ReadyToWork
+            || State == ETabletState::GroupAssignment || State == ETabletState::BlockStorage);
+    }
+
     bool IsReadyToAssignGroups() const {
         return !SeizedByChild && !IsWaitingForParentRelease() && State == ETabletState::GroupAssignment && !BoundChannels.empty();
     }

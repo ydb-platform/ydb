@@ -34,6 +34,7 @@ public:
                 if (tablet->IsStarting()) {
                     Self->UpdateCounterTabletsStarting(-1);
                 }
+                Self->FinishMigrationWaitForRise(tabletId, db, SideEffects);
                 tablet->State = ETabletState::Deleting;
                 Self->RecordTabletEvent(*tablet, EHiveEventType::Deleting, EHiveEventReason::OwnerRequest);
                 db.Table<Schema::Tablet>().Key(tablet->Id).Update<Schema::Tablet::State, Schema::Tablet::LeaderNode>(ETabletState::Deleting, 0);

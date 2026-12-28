@@ -103,6 +103,7 @@ public:
         }
 
         if (tablet->IsLockedToActor()) {
+            Self->FinishMigrationWaitForRise(TabletId, db, SideEffects);
             // Make sure running tablets will be stopped
             for (auto& follower : tablet->Followers) {
                 follower.InitiateStop(SideEffects, EHiveEventReason::LockRequest);

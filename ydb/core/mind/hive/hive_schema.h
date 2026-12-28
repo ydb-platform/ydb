@@ -107,6 +107,8 @@ struct Schema : NIceDb::Schema {
         struct BackupPileId : Column<128, NScheme::NTypeIds::Uint32> {};
         struct BackupPileAddedGeneration : Column<129, NScheme::NTypeIds::Uint64> {};
 
+        struct MigrationWaitForRise : Column<130, NScheme::NTypeIds::Bool> {};
+
         using TKey = TableKey<ID>;
         using TColumns = TableColumns<
             ID,
@@ -138,7 +140,8 @@ struct Schema : NIceDb::Schema {
             IsBackup,
             ConfirmedStorageVersion,
             BackupPileId,
-            BackupPileAddedGeneration
+            BackupPileAddedGeneration,
+            MigrationWaitForRise
         >;
     };
 

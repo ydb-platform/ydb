@@ -709,18 +709,11 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
         node->Ping();
     }
     ProcessNodePingQueue();
-    PendingParentReleaseRequests.insert(DeletedTabletsAwaitingParentRelease.begin(), DeletedTabletsAwaitingParentRelease.end());
     TSideEffects sideEffects;
     sideEffects.Reset(SelfId());
     std::vector<TReassignOperation> reassigns;
     for (auto& tab : Tablets) {
         TLeaderTabletInfo& tablet = tab.second;
-        if (tablet.ParentReleaseState == EParentReleaseState::AwaitingReply) {
-            YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
-                {"logPrefix", GetLogPrefix()},
-                {"tabletId", tablet.Id});
-            PendingParentReleaseRequests.insert(tablet.Id);
-        }
         if (tablet.IsDeleting()) {
             BlockStorageForDelete(tablet.Id, sideEffects);
         } else if (tablet.IsWaitingForParentRelease()) {
@@ -1447,8 +1440,24 @@ ui32 THive::SendToRootHivePipe(IEventBase* payload, bool track) {
     return cookie;
 }
 
+bool THive::IsMigrationBatchPending() const {
+    return !PendingParentReleaseRequests.empty() || !MigrationTabletsWaitingToRise.empty();
+}
+
+void THive::FinishMigrationWaitForRise(TTabletId tabletId, NIceDb::TNiceDb& db, TSideEffects& sideEffects) {
+    if (MigrationTabletsWaitingToRise.contains(tabletId)) {
+        db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::MigrationWaitForRise>(false);
+        // Keep the batch blocked until the transaction recording this outcome commits.
+        sideEffects.Callback([this, tabletId] {
+            if (MigrationTabletsWaitingToRise.erase(tabletId)) {
+                RequestNextMigrationBatch();
+            }
+        });
+    }
+}
+
 void THive::RequestNextMigrationBatch() {
-    if (MigrationState == NKikimrHive::MIGRATION_ACTIVE && PendingParentReleaseRequests.empty() && !PendingSeizeCookie) {
+    if (MigrationState == NKikimrHive::MIGRATION_ACTIVE && !IsMigrationBatchPending() && !PendingSeizeCookie) {
         PendingSeizeCookie = SendToRootHivePipe(new TEvHive::TEvSeizeTablets(MigrationFilter), true);
     }
 }

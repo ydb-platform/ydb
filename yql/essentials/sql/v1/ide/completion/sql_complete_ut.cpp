@@ -333,6 +333,7 @@ Y_UNIT_TEST(Create) {
         {.Kind = Keyword, .Content = "BACKUP COLLECTION"},
         {.Kind = Keyword, .Content = "EXTERNAL"},
         {.Kind = Keyword, .Content = "GROUP"},
+        {.Kind = Keyword, .Content = "MODULE"},
         {.Kind = Keyword, .Content = "OBJECT"},
         {.Kind = Keyword, .Content = "OR REPLACE"},
         {.Kind = Keyword, .Content = "RESOURCE POOL"},
@@ -351,6 +352,15 @@ Y_UNIT_TEST(Create) {
 
     auto engine = MakeSqlCompletionEngineUT();
     UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE "), expected);
+}
+
+Y_UNIT_TEST(CreateModule) {
+    auto engine = MakeSqlCompletionEngineUT();
+    const TVector<TCandidate> from = {{.Kind = Keyword, .Content = "FROM"}};
+    const TVector<TCandidate> with = {{.Kind = Keyword, .Content = "WITH()", .CursorShift = 1}};
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo "), from);
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo FROM packages "), with);
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo FROM storage.`geo.tar` "), with);
 }
 
 Y_UNIT_TEST(CreateTable) {
@@ -391,6 +401,7 @@ Y_UNIT_TEST(Drop) {
         {.Kind = Keyword, .Content = "BACKUP COLLECTION"},
         {.Kind = Keyword, .Content = "EXTERNAL"},
         {.Kind = Keyword, .Content = "GROUP"},
+        {.Kind = Keyword, .Content = "MODULE"},
         {.Kind = Keyword, .Content = "OBJECT"},
         {.Kind = Keyword, .Content = "RESOURCE POOL"},
         {.Kind = Keyword, .Content = "SECRET"},

@@ -92,6 +92,8 @@ sql_stmt_core:
   | drop_symlink_stmt
   | kill_session_stmt
   | checksum_table_stmt
+  | create_module_stmt
+  | drop_module_stmt
 ;
 
 expr:
@@ -703,6 +705,12 @@ upsert_object_stmt: UPSERT OBJECT object_ref
     LPAREN TYPE object_type_ref RPAREN
     create_object_features?
 ;
+
+create_module_stmt: CREATE MODULE object_ref FROM module_source with_table_settings;
+// A single name denotes a table. After a dot the second name is an object key in the external data source.
+module_source: an_id (DOT an_id)?;
+drop_module_stmt: DROP MODULE object_ref;
+
 create_object_stmt: CREATE OBJECT (IF NOT EXISTS)? object_ref
     LPAREN TYPE object_type_ref RPAREN
     create_object_features?
@@ -1667,6 +1675,7 @@ keyword_as_compat:
   | MICROSECONDS
   | MILLISECONDS
   | MODIFY
+  | MODULE
   | NANOSECONDS
   // | NATURAL
   | NEXT
@@ -1915,6 +1924,7 @@ keyword_compat: (
   | MICROSECONDS
   | MILLISECONDS
   | MODIFY
+  | MODULE
   | NANOSECONDS
   | NATURAL
   | NEXT
@@ -2299,6 +2309,7 @@ MEASURES: M E A S U R E S;
 MICROSECONDS: M I C R O S E C O N D S;
 MILLISECONDS: M I L L I S E C O N D S;
 MODIFY: M O D I F Y;
+MODULE: M O D U L E;
 NANOSECONDS: N A N O S E C O N D S;
 NATURAL: N A T U R A L;
 NEXT: N E X T;

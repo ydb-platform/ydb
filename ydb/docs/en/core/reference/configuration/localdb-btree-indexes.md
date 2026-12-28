@@ -32,7 +32,14 @@ feature_flags:
   enable_local_dbbtree_index_v2: true
 ```
 
-[Check the effective configuration](feature_flags.md#check-availability) for the nodes that run the affected tablets. Existing SSTs keep their on-disk format until rewritten. When LocalDB loads an SST containing both indexes, it selects V2 while the V2 flag is enabled and selects V1 while the flag is disabled.
+[Check the effective configuration](feature_flags.md#check-availability) for the nodes that run the affected tablets.
+
+Changing the flags leaves the on-disk format of existing SSTs unchanged. During compaction, LocalDB merges data from the selected SSTs into new SSTs and builds their indexes according to the current flag settings.
+
+When LocalDB loads an SST, it selects an index for reads based on which indexes the SST contains:
+
+- If the SST contains both indexes, LocalDB selects V2 when `enable_local_dbbtree_index_v2` is enabled and V1 when it is disabled.
+- If the SST contains only one index, LocalDB uses that index regardless of the `enable_local_dbbtree_index_v2` setting.
 
 ## Rollback {#localdb-btree-index-rollback}
 
@@ -40,6 +47,6 @@ To return to the V1 read path for SSTs written with both indexes, set `enable_lo
 
 A V1-only YDB binary can read SSTs with V1 indexes, including dual-written SSTs.
 
-A rollback to a binary without V2 support is blocked as long as any V2-only SSTs remain. The current binary continues to read those SSTs through V2 after the flag is disabled. Before downgrading, use the settings above to rewrite all V2-only SSTs with V1 indexes while still running a V2-capable binary.
+If any V2-only SSTs remain, keep running a YDB version that supports V2. With the settings above, LocalDB reads those SSTs through V2 and writes new SSTs with V1 indexes during compaction. You can roll back to a version without V2 support only after all V2-only SSTs are gone.
 
 {% endif %}

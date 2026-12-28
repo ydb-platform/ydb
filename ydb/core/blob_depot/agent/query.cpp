@@ -12,7 +12,8 @@ namespace NKikimr::NBlobDepot {
         bool RequiresEncryptionKey(IEventHandle& ev) {
             switch (ev.GetTypeRewrite()) {
                 case TEvBlobStorage::EvPut: return !ev.Get<TEvBlobStorage::TEvPut>()->AlreadyEncrypted;
-                case TEvBlobStorage::EvGet: return !ev.Get<TEvBlobStorage::TEvGet>()->IsIndexOnly;
+                case TEvBlobStorage::EvGet: return !ev.Get<TEvBlobStorage::TEvGet>()->IsIndexOnly &&
+                    !ev.Get<TEvBlobStorage::TEvGet>()->PhantomCheck;
                 case TEvBlobStorage::EvRange: return !ev.Get<TEvBlobStorage::TEvRange>()->IsIndexOnly;
                 case TEvBlobStorage::EvDiscover: return ev.Get<TEvBlobStorage::TEvDiscover>()->ReadBody;
                 case TEvBlobStorage::EvPatch: return true;
@@ -69,8 +70,10 @@ namespace NKikimr::NBlobDepot {
 
         switch (type) {
             case TEvBlobStorage::EvGet:
+                // The BlobDepot has all the data when the group is being recommissioned or has no physical part, so its index
+                // tells phantoms. A check of the physical part has a forced generation then and is forwarded below.
                 doForward = ev->Get<TEvBlobStorage::TEvGet>()->Decommission
-                    || ev->Get<TEvBlobStorage::TEvGet>()->PhantomCheck;
+                    || (ev->Get<TEvBlobStorage::TEvGet>()->PhantomCheck && ProxyId && !IsRecommissioning());
                 Y_ABORT_UNLESS(!doForward || !ev->Get<TEvBlobStorage::TEvGet>()->MustRestoreFirst);
                 doForward |= ev->Get<TEvBlobStorage::TEvGet>()->ReplicationTarget.has_value();
                 break;

@@ -11,6 +11,7 @@ namespace NKikimr::NBlobDepot {
         class TGetQuery : public TBlobStorageQuery<TEvBlobStorage::TEvGet> {
             std::unique_ptr<TEvBlobStorage::TEvGetResult> Response;
             ui32 AnswersRemain;
+            const bool IsIndexOnly = Request.IsIndexOnly || Request.PhantomCheck; // the index is enough to find a phantom
             // The response waits for these blocks, but the reads do not. A query confirms one block at a time.
             std::vector<ui64> BlocksToConfirm;
 
@@ -144,7 +145,7 @@ namespace NKikimr::NBlobDepot {
                 } else if (const TResolvedValue *value = result.GetResolvedValue(); !value) {
                     r.Status = NKikimrProto::NODATA;
                     --AnswersRemain;
-                } else if (Request.IsIndexOnly && !(Agent.ManagedBridgeChild && Request.MustRestoreFirst)) {
+                } else if (IsIndexOnly && !(Agent.ManagedBridgeChild && Request.MustRestoreFirst)) {
                     r.Status = NKikimrProto::OK;
                     --AnswersRemain;
                 } else {
@@ -189,7 +190,7 @@ namespace NKikimr::NBlobDepot {
                 std::visit(TOverloaded{
                     [&](TReadOutcome::TOk& ok) {
                         resp.Status = NKikimrProto::OK;
-                        if (!Request.IsIndexOnly) {
+                        if (!IsIndexOnly) {
                             resp.Buffer = std::move(ok.Data);
                         }
                     },
@@ -210,7 +211,7 @@ namespace NKikimr::NBlobDepot {
 
             void CheckAndFinish() {
                 if (!AnswersRemain && Response && BlocksToConfirm.empty()) {
-                    if (!Request.IsIndexOnly) {
+                    if (!IsIndexOnly) {
                         for (size_t i = 0, count = Response->ResponseSz; i < count; ++i) {
                             const auto& item = Response->Responses[i];
                             if (item.Status == NKikimrProto::OK) {
@@ -226,6 +227,10 @@ namespace NKikimr::NBlobDepot {
             }
 
             void EndWithSuccess() {
+                for (ui32 i = 0; Request.PhantomCheck && i < Response->ResponseSz; ++i) {
+                    auto& r = Response->Responses[i];
+                    r.LooksLikePhantom = r.Status == NKikimrProto::NODATA;
+                }
                 TraceResponse(std::nullopt);
                 TBlobStorageQuery::EndWithSuccess(std::move(Response));
             }

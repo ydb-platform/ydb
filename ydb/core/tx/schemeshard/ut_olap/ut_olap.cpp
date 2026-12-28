@@ -4427,6 +4427,95 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         }
     }
 
+    Y_UNIT_TEST(AlterColumnTableIndexErrorStatus) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                Columns { Name: "data" Type: "Utf8" }
+                KeyColumnNames: "timestamp"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString invalidSubColumnIndex = R"(
+            Name: "Table"
+            AlterSchema {
+                UpsertIndexes {
+                    Name: "bloom_data"
+                    ClassName: "BLOOM_FILTER"
+                    BloomFilter {
+                        ColumnNames: ["data"]
+                        FalsePositiveProbability: 0.1
+                        DataExtractor {
+                            ClassName: "SUB_COLUMN"
+                            SubColumn { SubColumnName: "field" }
+                        }
+                    }
+                }
+            }
+        )";
+
+        for (const bool existingIndex : {false, true}) {
+            if (existingIndex) {
+                TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                    AlterUpsertBloomFilterIndex("Table", "bloom_data", "data", 0.1));
+                env.TestWaitNotification(runtime, txId);
+            }
+
+            // Parsing and schema validation must both preserve StatusInvalidParameter.
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                AlterUpsertBloomFilterIndex("Table", "bloom_data", "data", 0.0),
+                {{NKikimrScheme::StatusInvalidParameter, "update parse error: Invalid index 'bloom_data': false_positive_probability"}});
+            env.TestWaitNotification(runtime, txId);
+
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", invalidSubColumnIndex,
+                {{NKikimrScheme::StatusInvalidParameter,
+                    "schema update error: Invalid index 'bloom_data': Sub-column indexes require a JsonDocument column"}});
+            env.TestWaitNotification(runtime, txId);
+
+            // Errors without an explicit status must still be reported as scheme errors.
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                AlterUpsertBloomFilterIndex("Table", "bloom_data", "missing_column", 0.1),
+                {{NKikimrScheme::StatusSchemeError, "no column with name missing_column"}});
+            env.TestWaitNotification(runtime, txId);
+
+            auto descr = DescribePath(runtime, "/MyRoot/Table");
+            const auto& schema = descr.GetPathDescription().GetColumnTableDescription().GetSchema();
+            UNIT_ASSERT_VALUES_EQUAL(schema.IndexesSize(), existingIndex ? 1 : 0);
+            if (existingIndex) {
+                UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes(0).GetName(), "bloom_data");
+                UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes(0).GetBloomFilter().GetFalsePositiveProbability(), 0.1);
+            }
+        }
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "Table")",
+            {{NKikimrScheme::StatusSchemeError, "no data for update"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // StatusAlreadyExists from parsing or applying an update must not turn a rejected ALTER into success.
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema {
+                AddColumns { Name: "extra" Type: "Utf8" }
+                AddColumns { Name: "extra" Type: "Utf8" }
+            }
+        )", {{NKikimrScheme::StatusSchemeError, "column 'extra' duplication for add"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { AddColumns { Name: "data" Type: "Utf8" } }
+        )", {{NKikimrScheme::StatusSchemeError, "column 'data' already exists"}});
+        env.TestWaitNotification(runtime, txId);
+    }
+
     Y_UNIT_TEST(LocalIndexesWithoutSchemeObjects) {
         // Verify that bloom filter indexes work correctly without EnableLocalIndexAsSchemeObject.
         // Column table bloom filters should be created in the column shard schema,

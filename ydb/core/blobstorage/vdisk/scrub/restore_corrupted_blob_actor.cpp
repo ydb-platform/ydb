@@ -60,13 +60,13 @@ namespace NKikimr {
             void AddFromSegment(const TMemRecLogoBlob& memRec, const TDiskPart *outbound, const TKeyLogoBlob& key,
                     ui64 /*circaLsn*/, const void* /*sst*/) {
                 const NMatrix::TVectorType local = memRec.GetLocalParts(GType);
-                if ((local & Item->Needed).Empty()) {
-                    return; // no useful parts here
+                if (local.Empty()) {
+                    return;
                 }
                 // Metadata-only parts have no payload to read from PDisk.
                 for (ui32 i = local.FirstPosition(); i != local.GetSize(); i = local.NextPosition(i)) {
                     const TLogoBlobID partId(key.LogoBlobID(), i + 1);
-                    if (Item->Needed.Get(i) && !GType.PartSize(partId)) {
+                    if (!GType.PartSize(partId)) {
                         Item->SetPartData(partId, TRope());
                     }
                 }
@@ -80,11 +80,9 @@ namespace NKikimr {
 
                     case TBlobType::ManyHugeBlobs:
                         for (ui32 i = local.FirstPosition(); i != local.GetSize(); i = local.NextPosition(i), ++extr.Begin) {
-                            if (Item->Needed.Get(i)) {
-                                const TLogoBlobID partId(key.LogoBlobID(), i + 1);
-                                ReadQ.emplace_back(*extr.Begin, Item, NMatrix::TVectorType::MakeOneHot(i,
-                                    local.GetSize()), partId);
-                            }
+                            const TLogoBlobID partId(key.LogoBlobID(), i + 1);
+                            ReadQ.emplace_back(*extr.Begin, Item, NMatrix::TVectorType::MakeOneHot(i,
+                                local.GetSize()), partId);
                         }
                         break;
 
@@ -98,9 +96,7 @@ namespace NKikimr {
                     const NMatrix::TVectorType local = memRec.GetLocalParts(GType);
                     TDiskBlob blob(data, local, GType, key.LogoBlobID());
                     for (auto it = blob.begin(); it != blob.end(); ++it) {
-                        if (Item->Needed.Get(it.GetPartId() - 1)) {
-                            Item->SetPartData(TLogoBlobID(key.LogoBlobID(), it.GetPartId()), it.GetPart());
-                        }
+                        Item->SetPartData(TLogoBlobID(key.LogoBlobID(), it.GetPartId()), it.GetPart());
                     }
                 } else {
                     // process possible on-disk huge blob stored in fresh segment
@@ -159,10 +155,10 @@ namespace NKikimr {
                 }
             }
 
-            // filter out the read queue -- remove items that are already available or not needed
+            // filter out the read queue -- remove commands with no new parts or with the known corrupted location
             auto remove = [](const TReadCmd& item) {
-                const NMatrix::TVectorType missing = item.Item->Needed - item.Item->GetAvailableParts();
-                return (missing & item.Parts).Empty() || item.Location.Includes(item.Item->CorruptedPart);
+                return (item.Parts - item.Item->GetAvailableParts()).Empty()
+                    || item.Location.Includes(item.Item->CorruptedPart);
             };
             ReadQ.erase(std::remove_if(ReadQ.begin(), ReadQ.end(), remove), ReadQ.end());
 
@@ -197,9 +193,7 @@ namespace NKikimr {
                 TRope rope(msg->Data.ToString());
                 TDiskBlob blob(&rope, cmd->Parts, Info->Type, item.BlobId);
                 for (auto it = blob.begin(); it != blob.end(); ++it) {
-                    if (item.Needed.Get(it.GetPartId() - 1)) {
-                        item.SetPartData(TLogoBlobID(item.BlobId, it.GetPartId()), it.GetPart());
-                    }
+                    item.SetPartData(TLogoBlobID(item.BlobId, it.GetPartId()), it.GetPart());
                 }
                 const NMatrix::TVectorType& avail = item.GetAvailableParts();
                 if (avail.IsSupersetOf(item.Needed)) {

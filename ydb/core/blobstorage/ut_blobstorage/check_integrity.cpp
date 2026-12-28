@@ -531,9 +531,23 @@ Y_UNIT_TEST_SUITE(CheckIntegrityBlock42) {
         check.PutCorruptedPart(handoff, 1);
         check.Env.PutBlob(handoff, TLogoBlobID(check.Id, handoffPartId), check.Parts[handoffPartId - 1]);
 
+        std::optional<NKikimrProto::EReplyStatus> restoreStatus;
+        check.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvRestoreCorruptedBlobResult) {
+                for (const auto& item : ev->Get<TEvRestoreCorruptedBlobResult>()->Items) {
+                    if (item.BlobId == check.Id) {
+                        restoreStatus = item.Status;
+                    }
+                }
+            }
+            return true;
+        };
+
         auto result = check.Request();
         UNIT_ASSERT_VALUES_EQUAL_C(result->Status, NKikimrProto::OK, result->ErrorReason);
         UNIT_ASSERT_C(result->PlacementStatus == TEvBlobStorage::TEvCheckIntegrityResult::PS_BLOB_IS_RECOVERABLE, result->ToString());
+        UNIT_ASSERT_C(restoreStatus, "Corrupted part restoration was not attempted");
+        UNIT_ASSERT_VALUES_EQUAL(*restoreStatus, NKikimrProto::OK);
     }
 
     PARITY_BLOCK_TEST(PlacementBlobIsRecoverableRestoredPartNotWritten) {

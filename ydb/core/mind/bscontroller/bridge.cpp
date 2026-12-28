@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include <ydb/core/base/nameservice.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/util/format.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/base/utility.h>
@@ -109,6 +110,8 @@ public:
                             syncerState.StandbyDirty = EStandbyDirty::Data;
                             syncerState.StandbyWritersUnknown = false;
                             syncerState.StandbyRetiredNodes.clear();
+                            syncerState.StandbyLeaseCutoff = pileState == NKikimrBridge::TClusterState::HOT_STANDBY
+                                ? Self->StandbyLeaseSerial : 0;
                             if (pileState == NKikimrBridge::TClusterState::HOT_STANDBY) {
                                 if (!retiredNodes) {
                                     retiredNodes = GetRetiredStaticNodes();
@@ -2318,6 +2321,12 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
         TActivationContext::Schedule(retryAt, new IEventHandle(TEvPrivate::EvRetrySyncers, 0, SelfId(), {}, nullptr, 0));
     }
 
+    // One barrier covers all seals started in this batch, after the proxy generations were fenced.
+    if (std::exchange(StandbyLeaseSyncNeeded, false) && StandbyBrokerPipe) {
+        auto request = MakeHolder<NNodeBroker::TEvNodeBroker::TEvSyncNodesRequest>();
+        request->Record.SetSeqNo(StandbySubscription);
+        NTabletPipe::SendData(SelfId(), StandbyBrokerPipe, request.Release(), NextStandbySealId);
+    }
     UpdateBridgeSyncNodeRates(nodesToUpdate);
     SendSyncersToNodes(nodesToUpdate);
 }
@@ -2404,7 +2413,72 @@ void TBlobStorageController::MarkAllStandbyDirty() {
     }
 }
 
+void TBlobStorageController::WatchStandbyLeases() {
+    if (!StandbyBrokerPipe && BridgeInfo && AppData()->DynamicNameserviceConfig) {
+        ++StandbySubscription;
+        StandbyBrokerPipe = Register(NTabletPipe::CreateClient(SelfId(), MakeNodeBrokerID(), NTabletPipe::TClientConfig{}));
+    }
+}
+
+void TBlobStorageController::ForgetStandbyLeases() {
+    if (StandbyBrokerPipe) {
+        NTabletPipe::CloseAndForgetClient(SelfId(), StandbyBrokerPipe);
+    }
+    RetiredDynamicWriters.clear();
+}
+
+void TBlobStorageController::Handle(NNodeBroker::TEvNodeBroker::TEvUpdateNodes::TPtr& ev) {
+    const auto& record = ev->Get()->GetRecord();
+    if (!StandbyBrokerPipe || record.GetSeqNo() != StandbySubscription) {
+        return;
+    }
+    // Never infer expiration from absence, a local clock, or a missed heartbeat. Even an ID
+    // reissued and retired again while in standby gets a new serial beyond the original cutoff.
+    const auto& dyn = AppData()->DynamicNameserviceConfig;
+    for (const auto& update : record.GetUpdates()) {
+        if (update.HasNode()) {
+            RetiredDynamicWriters.erase(update.GetNode().GetNodeId());
+        } else if (update.HasRemovedNode() || update.HasExpiredNode()) {
+            const TNodeId id = update.HasRemovedNode() ? update.GetRemovedNode() : update.GetExpiredNode();
+            if (dyn && id > dyn->MaxStaticNodeId && id >= dyn->MinDynamicNodeId && id <= dyn->MaxDynamicNodeId &&
+                    FindNode(id)) {
+                RetiredDynamicWriters[id] = ++StandbyLeaseSerial;
+            }
+        }
+    }
+}
+
+void TBlobStorageController::Handle(NNodeBroker::TEvNodeBroker::TEvSyncNodesResponse::TPtr& ev) {
+    if (!StandbyBrokerPipe || ev->Get()->Record.GetSeqNo() != StandbySubscription) {
+        return;
+    }
+    // Node Broker delivers all preceding changes on the subscription before this reply.
+    // Until the reply arrives the ordinary seal timeout and thorough pass remain in force.
+    bool changed = false;
+    for (const auto target : StandbySealingTargets) {
+        auto it = TargetGroupToSyncerState.find(target);
+        if (it == TargetGroupToSyncerState.end()) {
+            continue;
+        }
+        auto& state = it->second;
+        if (!state.StandbySealId || state.StandbySealId > ev->Cookie || state.StandbySealDone) {
+            continue;
+        }
+        for (const auto& [id, serial] : RetiredDynamicWriters) {
+            const auto* node = FindNode(id);
+            if (serial <= state.StandbyLeaseCutoff && node && !node->ConnectedServerId && !node->Registered) {
+                changed |= state.StandbySealPendingNodes.erase(id) != 0;
+            }
+        }
+    }
+    if (changed) {
+        ScheduleSyncers();
+    }
+}
+
 void TBlobStorageController::OnStandbyWriterLost(TNodeId nodeId) {
+    WatchStandbyLeases();
+    RetiredDynamicWriters.erase(nodeId);
     for (auto& [targetGroupId, syncerState] : TargetGroupToSyncerState) {
         syncerState.StandbyRetiredNodes.erase(nodeId);
         syncerState.StandbySealSentNodes.erase(nodeId); // it is asked again when it registers
@@ -2414,6 +2488,7 @@ void TBlobStorageController::OnStandbyWriterLost(TNodeId nodeId) {
 
 void TBlobStorageController::OnStandbyWriterRegistered(TNodeId nodeId,
         NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *response) {
+    RetiredDynamicWriters.erase(nodeId);
     for (auto& [targetGroupId, syncerState] : TargetGroupToSyncerState) {
         syncerState.StandbyRetiredNodes.erase(nodeId);
         syncerState.StandbySealExcludedNodes.erase(nodeId);
@@ -2446,6 +2521,10 @@ void TBlobStorageController::StartStandbySeal(TSyncerState& syncerState, const T
         if (nodeId && !syncerState.StandbySealExcludedNodes.contains(nodeId) &&
                 !syncerState.StandbyRetiredNodes.contains(nodeId)) {
             syncerState.StandbySealPendingNodes.insert(nodeId);
+            if (const auto it = RetiredDynamicWriters.find(nodeId); it != RetiredDynamicWriters.end() &&
+                    it->second <= syncerState.StandbyLeaseCutoff && !node.ConnectedServerId && !node.Registered) {
+                StandbyLeaseSyncNeeded = true;
+            }
             if (node.Registered) {
                 nodesToUpdate.insert(nodeId);
             }

@@ -1,6 +1,9 @@
 #include "bridge_pile_ops.h"
 
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/nameservice.h>
+#include <ydb/core/base/tabletid.h>
+#include <ydb/core/mind/node_broker.h>
 
 using namespace NBridgeTest;
 
@@ -963,6 +966,91 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         env.Runtime->Send(oldDisconnect.release(), controllerNodeId);
         env.Runtime->Send(newReply.release(), writerNodeId);
         WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
+    }
+
+    void CheckExpiredWriter(bool reuse) {
+        using TBroker = NNodeBroker::TEvNodeBroker;
+        TEnvironmentSetup env(MakeSettings());
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        constexpr ui32 writer = 100;
+        const ui32 controller = env.Settings.ControllerNodeId;
+        // Leave a historical, disconnected node in the controller without a running NodeWarden.
+        const auto edge = env.Runtime->AllocateEdgeActor(controller, __FILE__, __LINE__);
+        auto get = std::make_unique<TEvBlobStorage::TEvControllerGetGroup>();
+        get->Record.SetNodeID(writer);
+        get->Record.AddGroupIDs(groupId);
+        env.Runtime->SendToPipe(env.TabletId, edge, get.release(), Max<ui64>(), TTestActorSystem::GetPipeConfigWithRetries());
+        env.Sim(TDuration::Seconds(5));
+
+        auto& dyn = env.Runtime->GetNode(controller)->AppData->DynamicNameserviceConfig;
+        dyn = new TDynamicNameserviceConfig();
+        dyn->MaxStaticNodeId = 99;
+        dyn->MinDynamicNodeId = 100;
+        dyn->MaxDynamicNodeId = 200;
+        ui64 subscription = 0;
+        ui32 barriers = 0;
+        ui32 target = 0;
+        ui32 scans = 0;
+        // The bridge test cluster has no Node Broker. Model its initial snapshot and ordered barrier reply.
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvClientConnected) {
+                const auto* connected = ev->Get<TEvTabletPipe::TEvClientConnected>();
+                if (connected->TabletId == MakeNodeBrokerID() && connected->Status != NKikimrProto::OK) {
+                    NKikimrNodeBroker::TVersionInfo version;
+                    version.SetSupportDeltaProtocol(true);
+                    auto reply = new TEvTabletPipe::TEvClientConnected(MakeNodeBrokerID(), NKikimrProto::OK,
+                        connected->ClientId, edge, true, false, 1, version.SerializeAsString());
+                    env.Runtime->Send(IEventHandle::Create(ev->Recipient, ev->Sender, reply), nodeId);
+                    return false;
+                }
+            } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->Type == TBroker::EvSubscribeNodesRequest) {
+                ev->DropRewrite();
+                subscription = ev->Get<TBroker::TEvSubscribeNodesRequest>()->Record.GetSeqNo();
+                NKikimrNodeBroker::TUpdateNodes update;
+                update.SetSeqNo(subscription);
+                update.MutableEpoch()->SetVersion(1);
+                update.AddUpdates()->SetExpiredNode(writer);
+                env.Runtime->Send(IEventHandle::Create(ev->Sender, edge, new TBroker::TEvUpdateNodes(update)), nodeId);
+                return false;
+            } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->Type == TBroker::EvSyncNodesRequest) {
+                ev->DropRewrite();
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get<TBroker::TEvSyncNodesRequest>()->Record.GetSeqNo(), subscription);
+                if (reuse && !barriers) {
+                    NKikimrNodeBroker::TUpdateNodes update;
+                    update.SetSeqNo(subscription);
+                    update.MutableEpoch()->SetVersion(2);
+                    update.AddUpdates()->MutableNode()->SetNodeId(writer);
+                    env.Runtime->Send(IEventHandle::Create(ev->Sender, edge, new TBroker::TEvUpdateNodes(update)), nodeId);
+                }
+                ++barriers;
+                auto reply = new TBroker::TEvSyncNodesResponse();
+                reply->Record.SetSeqNo(subscription);
+                env.Runtime->Send(IEventHandle::Create(ev->Sender, edge, reply, 0, ev->Cookie), nodeId);
+                return false;
+            } else if (target && ev->GetTypeRewrite() == TEvBlobStorage::EvAssimilate &&
+                    ev->Recipient == MakeBlobStorageProxyID(target)) {
+                ++scans;
+            }
+            return true;
+        };
+        env.RestartNode(8); // a disconnect makes BSC start watching leases
+        WaitUntil(env, [&] { return subscription != 0; }, "controller subscribes to Node Broker");
+        env.Sim(TDuration::Seconds(30));
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::HOT_STANDBY);
+        env.Sim(TDuration::Minutes(2));
+        target = GetPileGroups(env, groupId).at(1);
+        RejoinPile(env, 1);
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(barriers);
+        UNIT_ASSERT_VALUES_EQUAL(scans != 0, reuse);
+    }
+
+    Y_UNIT_TEST(ExpiredDynamicWriterDoesNotForceScan) {
+        CheckExpiredWriter(false);
+    }
+
+    Y_UNIT_TEST(ReissuedDynamicWriterForcesScan) {
+        CheckExpiredWriter(true);
     }
 
     Y_UNIT_TEST(WriterLostBeforeStandbyIsReconciledAfterFence) {

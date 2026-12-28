@@ -579,6 +579,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     }
 
     if (Loaded) {
+        WatchStandbyLeases();
         ApplyStorageConfig();
         ReconcileDataCenterStates();
     }
@@ -1214,10 +1215,27 @@ void TBlobStorageController::ValidateInternalState() {
 }
 
 void TBlobStorageController::Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev) {
+    if (ev->Get()->ClientId == StandbyBrokerPipe) {
+        NKikimrNodeBroker::TVersionInfo version;
+        if (ev->Get()->Status == NKikimrProto::OK && version.ParseFromString(ev->Get()->VersionInfo) &&
+                version.GetSupportDeltaProtocol()) {
+            auto request = MakeHolder<NNodeBroker::TEvNodeBroker::TEvSubscribeNodesRequest>();
+            request->Record.SetSeqNo(StandbySubscription);
+            request->Record.SetCachedVersion(0);
+            NTabletPipe::SendData(SelfId(), StandbyBrokerPipe, request.Release());
+        } else {
+            ForgetStandbyLeases();
+        }
+        return;
+    }
     ConsoleInteraction->Handle(ev);
 }
 
 void TBlobStorageController::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+    if (ev->Get()->ClientId == StandbyBrokerPipe) {
+        ForgetStandbyLeases();
+        return;
+    }
     if (ev->Get()->ClientId == CmsPipe) {
         // The CMS pipe actor has died (e.g. exhausted its retry policy after
         // a CMS tablet restart). Drop the stale actor id so that the next
@@ -1276,6 +1294,8 @@ STFUNC(TBlobStorageController::StateWork) {
         hFunc(TEvBlobStorage::TEvControllerReplaceConfigRequest, ConsoleInteraction->Handle);
         hFunc(TEvBlobStorage::TEvControllerFetchConfigRequest, ConsoleInteraction->Handle);
         hFunc(TEvBlobStorage::TEvControllerValidateConfigResponse, ConsoleInteraction->Handle);
+        hFunc(NNodeBroker::TEvNodeBroker::TEvUpdateNodes, Handle);
+        hFunc(NNodeBroker::TEvNodeBroker::TEvSyncNodesResponse, Handle);
         hFunc(TEvTabletPipe::TEvClientConnected, Handle);
         hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
         hFunc(TEvBlobStorage::TEvGetBlockResult, ConsoleInteraction->Handle);
@@ -1363,6 +1383,7 @@ void TBlobStorageController::PassAway() {
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
+    ForgetStandbyLeases();
     if (CmsPipe) {
         NTabletPipe::CloseAndForgetClient(SelfId(), CmsPipe);
     }

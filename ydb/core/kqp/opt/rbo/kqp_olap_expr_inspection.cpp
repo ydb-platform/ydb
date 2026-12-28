@@ -124,14 +124,8 @@ void InspectOlapExpressionImpl(const TExprNode::TPtr& node, TOlapFilterInspectio
 
     if (const auto maybeBinaryOp = TMaybeNode<TKqpOlapFilterBinaryOp>(node)) {
         const auto binaryOp = maybeBinaryOp.Cast();
-        // Native comparisons can bind a column directly by its ID atom.
-        for (const auto& operand : {binaryOp.Left().Ptr(), binaryOp.Right().Ptr()}) {
-            if (operand->IsAtom()) {
-                AddColumn(inspection, TString(operand->Content()));
-            } else {
-                InspectOlapExpressionImpl(operand, inspection);
-            }
-        }
+        InspectOlapExpressionImpl(binaryOp.Left().Ptr(), inspection);
+        InspectOlapExpressionImpl(binaryOp.Right().Ptr(), inspection);
         return;
     }
 
@@ -170,8 +164,7 @@ void InspectOlapExpressionImpl(const TExprNode::TPtr& node, TOlapFilterInspectio
 
     if (const auto maybeApply = TMaybeNode<TKqpOlapApply>(node)) {
         inspection.HasOlapApply = true;
-        // The kernel lambda sees values. Its arguments bind the storage columns.
-        InspectOlapExpressionImpl(maybeApply.Cast().Args().Ptr(), inspection);
+        InspectOlapExpressionImpl(maybeApply.Cast().Lambda().Ptr(), inspection);
         return;
     }
 

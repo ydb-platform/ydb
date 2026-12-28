@@ -67,9 +67,7 @@ public:
 
     void SetRequestedLimit(const ui64 value) {
         AFL_VERIFY(!RequestedLimit);
-        // Reader limit counters are 32-bit. Leave larger limits to the outer Take
-        // instead of truncating them and stopping the shard before all needed rows are read.
-        if (value == 0 || value > Max<ui32>()) {
+        if (value == 0 || value >= Max<i64>()) {
             return;
         }
         RequestedLimit = value;

@@ -69,14 +69,14 @@ public:
         return *Kikimr.GetTestServer().GetRuntime();
     }
 
-    TExecuteQueryResult RunQuery(const TString& sql, const TExecuteQuerySettings& settings = NoRetryExecuteQuerySettings()) {
+    TExecuteQueryResult RunQuery(const TString& sql, const TTxControl& txControl = TTxControl::NoTx()) {
         return Kikimr.RunCall([&] {
-            return QueryClient.ExecuteQuery(sql, TTxControl::NoTx(), settings).ExtractValueSync();
+            return QueryClient.ExecuteQuery(sql, txControl, NoRetryExecuteQuerySettings()).ExtractValueSync();
         });
     }
 
-    TExecuteQueryResult Execute(const TString& sql) {
-        auto result = RunQuery(sql);
+    TExecuteQueryResult Execute(const TString& sql, const TTxControl& txControl = TTxControl::NoTx()) {
+        auto result = RunQuery(sql, txControl);
         UNIT_ASSERT_C(result.IsSuccess(), sql << "\n" << result.GetIssues().ToString());
         return result;
     }
@@ -311,8 +311,9 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         const auto buildId = backfill.front()->Get()->Record.GetId();
         test.CheckSchemaWithoutRebuildIndex();
 
-        test.Execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)");
-        test.Execute("DELETE FROM TestTable WHERE Key = 2u;");
+        const auto snapshotRW = TTxControl::BeginTx(TTxSettings::SnapshotRW()).CommitTx();
+        test.Execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)", snapshotRW);
+        test.Execute("DELETE FROM TestTable WHERE Key = 2u;", snapshotRW);
         test.Execute(R"(UPDATE TestTable SET Value = "covered" WHERE Key = 3u;)");
         test.Execute(R"(INSERT INTO TestTable (Key, Tag, Value) VALUES (5u, 10u, "inserted");)");
         backfill.Stop().Unblock();
@@ -491,7 +492,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
                 INDEX idx GLOBAL SYNC ON (Tag)
             );
         )");
-        test.Execute("UPSERT INTO TestTable (Key, Tag, ExtraTag) VALUES (1u, 10u, 100u);");
+        test.Execute("UPSERT INTO TestTable (Key, Tag, ExtraTag) VALUES (1u, 10u, 100u), (2u, 20u, 200u);");
 
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
         Y_DEFER { backfill.Stop().Unblock(); };
@@ -505,8 +506,13 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         const auto indexes = test.DescribeIndexes();
         UNIT_ASSERT(std::is_permutation(indexes.begin(), indexes.end(), expected.begin(), expected.end()));
 
+        const auto snapshotRW = TTxControl::BeginTx(TTxSettings::SnapshotRW()).CommitTx();
+        test.Execute("DELETE FROM TestTable WHERE Key = 1u;", snapshotRW);
+        test.Execute("UPDATE TestTable SET ExtraTag = 300u WHERE Key = 2u;", snapshotRW);
         backfill.Stop().Unblock();
         AssertSuccessResult(runtime.WaitFuture(build));
+        test.CheckRows(R"(SELECT COALESCE(ExtraTag, 0ul), COALESCE(Key, 0ul)
+            FROM `/Root/TestTable/extra_idx/indexImplTable` ORDER BY ExtraTag, Key;)", "[[300u;2u]]");
     }
 
     Y_UNIT_TEST(SerializesOwnerChangeWithRebuild) {

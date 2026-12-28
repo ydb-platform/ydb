@@ -761,10 +761,6 @@ public:
 
         auto consumer = State_->Configuration->Consumer.Get();
         if (auto hint = GetSetting(settings.Ref(), "consumer")) {
-            if (!State_->StreamingTopicsReadByDefault) {
-                ctx.AddError(TIssue(ctx.GetPosition(hint->Pos()), "CONSUMER hint is only supported in streaming queries"));
-                return {};
-            }
             consumer = TString(hint->Tail().Content());
         }
         if (consumer) {
@@ -778,8 +774,7 @@ public:
         Add(props, SharedReading, ToString(useSharedReading), pos, ctx);
         Add(props, ReconnectPeriod, ToString(clusterConfiguration->ReconnectPeriod), pos, ctx);
         Add(props, Format, format, pos, ctx);
-        const bool groupByConsumer = State_->EnableConsumerHint && State_->StreamingTopicsReadByDefault && useSharedReading &&
-                                     clusterConfiguration->ReadGroup.empty() && consumer;
+        const bool groupByConsumer = State_->EnableConsumerHint && useSharedReading && clusterConfiguration->ReadGroup.empty() && consumer;
         Add(props, ReadGroup, groupByConsumer ? *consumer : clusterConfiguration->ReadGroup, pos, ctx);
 
         if (clusterConfiguration->UseSsl) {

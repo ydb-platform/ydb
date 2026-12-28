@@ -1150,27 +1150,23 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
             distinctAggregationTraitsPostAggregate.KeyColumns.push_back(TInfoUnit(resultColName));
         }
     } else if (distinctAll) {
-        // This case covers distinct all on just columns without aggregation functions.
-        auto groupRef = GetCallable(lambda.Body().Ptr(), "YqlGroupRef");
-        TInfoUnit originalColName;
-        if (groupRef) {
-            originalColName = TInfoUnit(GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap));
-            resultColName = originalColName.GetFullName();
-        } else {
-            auto body = lambda.Body().Ptr();
-            if (IsExpression(body)) {
-                originalColName = TInfoUnit(resultColName);
-                expressionsMapPreAgg.emplace_back(resultColName, lambda.Ptr(), false);
-            } else {
-                auto member = TCoMember(body);
-                originalColName = TInfoUnit(member.Name().StringValue());
-                expressionsMapPreAgg.emplace_back(originalColName.GetFullName(), lambda.Ptr(), false);
-            }
+        const auto body = lambda.Body().Ptr();
+        if (!groupByKeysExpressionsMap.empty() && GetCallable(body, "YqlGroupRef")) {
+            // ProcessAggregationsInResultItems adds each GROUP BY key once.
+            return;
         }
 
-        const auto distinctAggTraits = BuildAggregationTraits(originalColName.GetFullName(), "distinct", resultColName, ctx, pos);
+        const bool isExpression = IsExpression(body);
+        const TInfoUnit key(isExpression ? resultColName : TCoMember(body).Name().StringValue());
+        const auto keyName = key.GetFullName();
+        // Aliases of the same column share a Map field and DISTINCT key.
+        if (isExpression || aggregationUniqueColNames.insert(keyName).second) {
+            expressionsMapPreAgg.emplace_back(key, lambda.Ptr(), false);
+            distinctAggregationTraitsPostAggregate.KeyColumns.push_back(key);
+        }
+
+        const auto distinctAggTraits = BuildAggregationTraits(keyName, "distinct", resultColName, ctx, pos);
         distinctAggregationTraitsPostAggregate.AggTraitsList.push_back(distinctAggTraits);
-        distinctAggregationTraitsPostAggregate.KeyColumns.push_back(originalColName.GetFullName());
     }
 }
 
@@ -2047,6 +2043,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         TVector<TString> leftSideAliases;
         TString rightSideAlias;
 
+        THashMap<TString, TExprNode::TListType> implicitUsingColumns;
         if (joinOps) {
             for (ui32 i = 0; i < joinOps->Tail().ChildrenSize(); ++i) {
                 ui32 tableInputsCount = 0;
@@ -2120,6 +2117,39 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         .Build()
                     .Done().Ptr();
                     // clang-format on
+                    // Typed SQL records the equal-named ON keys merged by star
+                    // expansion. A later equality extends the same merged key.
+                    if (join->ChildrenSize() > 2) {
+                        for (const auto& pair : join->Child(2)->Children()) {
+                            const auto name = SplitAliasedMemberName(TString(pair->Head().Content())).second;
+                            auto& columns = implicitUsingColumns[name];
+                            if (columns.empty()) {
+                                columns.push_back(pair->HeadPtr());
+                            }
+                            columns.push_back(pair->TailPtr());
+                        }
+                    }
+                    // Stable YqlSelect emits only the first pair for a merged key.
+                    // Extend it only when the new input joins an existing member.
+                    for (size_t k = 0; k < joinKeys.size(); k += 2) {
+                        const auto& a = joinKeys[k];
+                        const auto& b = joinKeys[k + 1];
+                        if (a.GetColumnName() != b.GetColumnName()) {
+                            continue;
+                        }
+                        auto* columns = implicitUsingColumns.FindPtr(a.GetColumnName());
+                        if (!columns) {
+                            continue;
+                        }
+                        const auto& right = a.GetAlias() == rightSideAlias ? a : b;
+                        const auto& left = a.GetAlias() == rightSideAlias ? b : a;
+                        const auto contains = [&](const TInfoUnit& key) {
+                            return AnyOf(*columns, [&](const auto& column) { return TInfoUnit(TString(column->Content())) == key; });
+                        };
+                        if (right.GetAlias() == rightSideAlias && contains(left) && !contains(right)) {
+                            columns->push_back(ctx.NewAtom(join->Pos(), right.GetFullName()));
+                        }
+                    }
                     tableInputsCount = 0;
                     leftSideAliases.push_back(rightSideAlias);
                 }
@@ -2496,11 +2526,26 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                     }
                     TExprNode::TPtr outputColumn;
                     TExprNode::TPtr inputColumn;
+                    TExprNode::TPtr mapLambda;
 
                     // Output column is given as the second element of the list
                     if (columnSpec->IsList()) {
                         outputColumn = columnSpec->Child(0);
                         inputColumn = columnSpec->Child(1);
+                        // The bound name still points to an original input,
+                        // while the star row exposes the merged key. Preserve
+                        // its coalescing instead of selecting only that input.
+                        const auto* rowType = resultItem->Tail().GetTypeAnn()->Cast<TStructExprType>();
+                        const auto* columns = implicitUsingColumns.FindPtr(TString(outputColumn->Content()));
+                        if (columns && !rowType->FindItem(inputColumn->Content()) && rowType->FindItem(outputColumn->Content())) {
+                            auto row = ctx.NewArgument(columnSpec->Pos(), "row");
+                            TExprNode::TListType values;
+                            for (const auto& column : *columns) {
+                                values.push_back(ctx.NewCallable(columnSpec->Pos(), "Member", {row, column}));
+                            }
+                            mapLambda = ctx.NewLambda(columnSpec->Pos(), ctx.NewArguments(columnSpec->Pos(), {row}),
+                                ctx.NewCallable(columnSpec->Pos(), "Coalesce", std::move(values)));
+                        }
                     }
                     else {
                         outputColumn = columnSpec;
@@ -2518,15 +2563,17 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         }
                     }
 
-                    // clang-format off
-                    auto mapLambda = Build<TCoLambda>(ctx, node->Pos())
-                        .Args({"arg"})
-                        .Body<TCoMember>()
-                            .Struct("arg")
-                            .Name(inputColumn)
-                        .Build()
-                        .Done().Ptr();
+                    if (!mapLambda) {
+                        // clang-format off
+                        mapLambda = Build<TCoLambda>(ctx, node->Pos())
+                            .Args({"arg"})
+                            .Body<TCoMember>()
+                                .Struct("arg")
+                                .Name(inputColumn)
+                            .Build()
+                            .Done().Ptr();
                         // clang-format on
+                    }
 
                     processResultColumn(outputColumn, mapLambda);
                 }

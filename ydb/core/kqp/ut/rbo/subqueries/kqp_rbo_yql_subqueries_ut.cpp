@@ -133,6 +133,31 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false) {
 
     auto queryClient = kikimr.GetQueryClient();
 
+    // A scalar subquery must preserve its optional type even for a single-row aggregate.
+    {
+        auto querySession = queryClient.GetSession().GetValueSync().GetSession();
+        const auto check = [&](const TString& sql, const TString& type, const TString& expected) {
+            const auto result = querySession.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), sql << " " << result.GetIssues().ToString());
+            const auto& rows = result.GetResultSet(0);
+            UNIT_ASSERT_VALUES_EQUAL_C(rows.GetColumnsMeta().at(0).Type.ToString(), type, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(rows), expected, sql);
+        };
+
+        check("SELECT COUNT(*) FROM `/Root/t1`;", "Uint64", "[[12u]]");
+        check("$n = SELECT COUNT(*) FROM `/Root/t1`; SELECT $n;", "Uint64?", "[[[12u]]]");
+        check("SELECT (SELECT 123ul);", "Uint64?", "[[[123u]]]");
+        check("SELECT (SELECT MAX(a) FROM `/Root/t1`);", "Int64?", "[[[12]]]");
+
+        // On empty input a global count returns one row, while a grouped count returns none.
+        check("SELECT (SELECT COUNT(*) FROM `/Root/t1` WHERE a < 0);", "Uint64?", "[[[0u]]]");
+        check("SELECT (SELECT COUNT(*) FROM `/Root/t1` WHERE a < 0 GROUP BY b);", "Uint64?", "[[#]]");
+        check(R"(
+            SELECT (SELECT COUNT(*) FROM `/Root/t2` AS t2 WHERE t2.a < t1.a)
+            FROM `/Root/t1` AS t1 WHERE t1.a = 1;
+        )", "Uint64?", "[[[0u]]]");
+    }
+
     std::vector<std::pair<std::string, std::string>> cases = {
         {R"(
             SELECT t1.a FROM `/Root/t1` as t1

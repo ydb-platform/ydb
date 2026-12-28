@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/opt/physical/predicate_collector.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
+#include <ydb/core/kqp/ut/common/kqp_olap_plan_helpers.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
@@ -2336,6 +2337,9 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             )"
         };
 
+        // The nested CASE is `If(Or($str_param = "One", $str_param = "Two"), ...)`: `Or` over the parameter-only
+        // comparisons is a short-circuit processor on the column shard which materializes a single-row result and breaks
+        // the row space of the filter program (see KqpOlapFilter::ConstantPredicateInIfCondition). Push it as one OlapApply.
         for (ui32 i = 0; i < queries.size(); ++i) {
             const auto query = queries[i];
             auto result =
@@ -2344,7 +2348,12 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                     .ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
             auto ast = *result.GetStats()->GetAst();
-            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos, TStringBuilder() << "Olap filter not pushed down. Query: " << query);
+            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos,
+                TStringBuilder() << "Olap filter not pushed down. Query: " << query << " AST: " << ast);
+            UNIT_ASSERT_C(ast.find("KqpOlapOr") == std::string::npos, ast);
+            if (i > 0) {
+                UNIT_ASSERT_C(ast.find("KqpOlapApply") != std::string::npos, ast);
+            }
         }
     }
 
@@ -2719,6 +2728,72 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             auto executed = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
             CompareYson(R"([[4;["aa"]]])", FormatResultSetYson(executed.GetResultSet(0)));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(LargeLimitThroughOlapProjection, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        TKikimrRunner kikimr(settings);
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schemeResult = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/LargeLimitProj` (
+                id Int64 NOT NULL,
+                name Utf8,
+                jsonDoc JsonDocument,
+                PRIMARY KEY (id)
+            )
+            PARTITION BY HASH(id)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto sessionResult = queryClient.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(sessionResult);
+        auto session = sessionResult.GetSession();
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        rows.AddListItem().BeginStruct().AddMember("id").Int64(1).AddMember("name").Utf8("foo").AddMember("jsonDoc").JsonDocument(R"({"file":"aa","name":"red"})").EndStruct();
+        rows.AddListItem().BeginStruct().AddMember("id").Int64(2).AddMember("name").Utf8("foo").AddMember("jsonDoc").JsonDocument(R"({"file":"aa","name":"blue"})").EndStruct();
+        rows.AddListItem().BeginStruct().AddMember("id").Int64(3).AddMember("name").Utf8("foo").AddMember("jsonDoc").JsonDocument(R"({"file":"bb","name":"green"})").EndStruct();
+        rows.AddListItem().BeginStruct().AddMember("id").Int64(4).AddMember("name").Utf8("bar").AddMember("jsonDoc").JsonDocument(R"({"file":"aa","name":"gold"})").EndStruct();
+        rows.EndList();
+        auto seeded = kikimr.GetTableClient().BulkUpsert("/Root/LargeLimitProj", rows.Build()).GetValueSync();
+        UNIT_ASSERT_C(seeded.IsSuccess(), seeded.GetIssues().ToString());
+
+        // 2^32 + 1 used to become a shard limit of one, discarding a matching row.
+        for (const ui64 limit : {ui64(Max<ui32>()) + 2, ui64(Max<ui32>()), ui64(Max<ui32>()) + 1, Max<ui64>()}) {
+            const TString query = TStringBuilder() << R"(
+                PRAGMA Kikimr.OptEnableOlapPushdownProjections = "true";
+                SELECT id,
+                    JSON_VALUE(jsonDoc, "$.file") AS file,
+                    JSON_VALUE(jsonDoc, "$.name") AS label
+                FROM `/Root/LargeLimitProj`
+                WHERE name = 'foo' AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+                LIMIT )" << limit << ";";
+
+            auto explained = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
+            const TString ast(*explained.GetStats()->GetAst());
+            const TOlapPhysicalPlan physical(ast);
+            if (!NewRbo && limit == Max<ui64>()) {
+                // The legacy optimizer removes Take(Uint64_MAX) as an identity.
+                UNIT_ASSERT_C(!physical.HasSetting("ItemsLimit"), ast);
+            } else {
+                physical.CheckItemsLimit(limit);
+            }
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapProjection"), ast);
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), ast);
+
+            auto executed = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
+            CompareYsonUnordered(R"([[1;["aa"];["red"]];[2;["aa"];["blue"]]])",
+                FormatResultSetYson(executed.GetResultSet(0)), query);
         }
     }
 

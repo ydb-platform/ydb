@@ -3,6 +3,10 @@
 
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/public/decimal/yql_decimal.h>
+
+#include <cstdio>
 
 using namespace NYql;
 using namespace NYql::NNodes;
@@ -250,6 +254,63 @@ namespace {
         return Nothing();
     }
 
+    bool GetDecimalParams(const TTypeAnnotationNode* type, ui8& precision, ui8& scale) {
+        while (type && type->GetKind() == ETypeAnnotationKind::Optional) {
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        }
+        if (!type || type->GetKind() != ETypeAnnotationKind::Data || type->Cast<TDataExprType>()->GetSlot() != EDataSlot::Decimal) {
+            return false;
+        }
+        const auto* params = type->Cast<TDataExprParamsType>();
+        return TryFromString(params->GetParamOne(), precision) && TryFromString(params->GetParamTwo(), scale);
+    }
+
+    // Only lossless Decimal casts preserve equality with the stored sketch keys.
+    bool PreservesDecimalValues(const TExprBase& expr) {
+        if (auto cast = expr.Maybe<TCoSafeCast>()) {
+            auto value = cast.Cast().Value();
+            ui8 p = 0, s = 0, targetP = 0, targetS = 0;
+            return GetDecimalParams(value.Ref().GetTypeAnn(), p, s)
+                && GetDecimalParams(expr.Ref().GetTypeAnn(), targetP, targetS)
+                && targetS >= s && targetP - targetS >= p - s && PreservesDecimalValues(value);
+        }
+        if (auto just = expr.Maybe<TCoJust>()) {
+            return PreservesDecimalValues(just.Cast().Input());
+        }
+        if (auto present = expr.Maybe<TCoIfPresent>()) {
+            return PreservesDecimalValues(present.Cast().Optional());
+        }
+        return expr.Maybe<TCoMember>() || expr.Maybe<TCoArgument>();
+    }
+
+    // Decimal literals compare exactly as scaled integers: through double, values beyond 2^53 collapse into one point.
+    // Nothing for inf, nan and exponent forms, which compare correctly through double.
+    static TMaybe<i8> CompareDecimalLiterals(const TString& left, const TString& right) {
+        const auto fractionDigits = [](const TString& value) -> TMaybe<ui8> {
+            if (value.find_first_of("eE") != TString::npos) {
+                return Nothing();
+            }
+            const auto dot = value.find('.');
+            const size_t digits = dot == TString::npos ? 0 : value.size() - dot - 1;
+            if (digits > NYql::NDecimal::MaxPrecision) {
+                return Nothing();
+            }
+            return static_cast<ui8>(digits);
+        };
+        const auto leftScale = fractionDigits(left);
+        const auto rightScale = fractionDigits(right);
+        if (!leftScale || !rightScale) {
+            return Nothing();
+        }
+        const ui8 scale = std::max(*leftScale, *rightScale);
+        const auto l = NYql::NDecimal::FromString(left, NYql::NDecimal::MaxPrecision, scale);
+        const auto r = NYql::NDecimal::FromString(right, NYql::NDecimal::MaxPrecision, scale);
+        if (!NYql::NDecimal::IsNormal(l) || !NYql::NDecimal::IsNormal(r)) {
+            return Nothing();
+        }
+        return (l < r) ? -1 : (l > r) ? 1 : 0;
+    }
+
     i8 CompareValuesImpl(const TString& left, const TString& right, const TString columnType) {
         if (columnType == "Bool") {
             ui8 l = FromString<bool>(left);
@@ -292,6 +353,11 @@ namespace {
             float r = FromString<float>(right);
             return (l < r) ? -1 : (l > r) ? 1 : 0;
         } else if (columnType == "Double" || columnType.StartsWith("Decimal")) {
+            if (columnType.StartsWith("Decimal")) {
+                if (const auto result = CompareDecimalLiterals(left, right)) {
+                    return *result;
+                }
+            }
             double l = FromString<double>(left);
             double r = FromString<double>(right);
             return (l < r) ? -1 : (l > r) ? 1 : 0;
@@ -469,6 +535,61 @@ namespace {
         }
     }
 
+    // ANALYZE hashes a Decimal value as its 16-byte TInt128 scaled to the column. The key of a literal is built
+    // from the literal's own precision and scale and rescaled exactly; NoMatch if no stored value can equal it.
+    struct TDecimalSketchKey {
+        bool NoMatch = false;
+        NYql::NDecimal::TInt128 Value = 0;
+    };
+
+    TMaybe<TDecimalSketchKey> MakeDecimalSketchKey(NYql::NNodes::TExprBase literal, const TString& value, const TString& columnType) {
+        unsigned columnPrecision = 0;
+        unsigned columnScale = 0;
+        if (std::sscanf(columnType.c_str(), "Decimal(%u,%u)", &columnPrecision, &columnScale) != 2) {
+            return Nothing();
+        }
+
+        if (auto just = literal.Maybe<NYql::NNodes::TCoJust>()) {
+            literal = just.Cast().Input();
+        }
+        ui8 literalPrecision = 0;
+        ui8 literalScale = 0;
+        if (!GetDecimalParams(literal.Ref().GetTypeAnn(), literalPrecision, literalScale)) {
+            // an integer literal is a Decimal of scale 0
+            const NYql::TTypeAnnotationNode* type = literal.Ref().GetTypeAnn();
+            if (!type || type->GetKind() != ETypeAnnotationKind::Data || !IsDataTypeIntegral(type->Cast<TDataExprType>()->GetSlot())) {
+                return Nothing();
+            }
+            literalPrecision = NYql::NDecimal::MaxPrecision;
+        }
+
+        auto key = NYql::NDecimal::FromString(value, literalPrecision, literalScale);
+        if (!NYql::NDecimal::IsNormal(key)) {
+            return Nothing();
+        }
+        if (columnScale >= literalScale) {
+            for (ui32 i = literalScale; i < columnScale; ++i) {
+                key *= 10;
+                if (!NYql::NDecimal::IsNormal(key, columnPrecision)) {
+                    return TDecimalSketchKey{.NoMatch = true};
+                }
+            }
+        } else {
+            NYql::NDecimal::TInt128 divisor = 1;
+            for (ui32 i = columnScale; i < literalScale; ++i) {
+                divisor *= 10;
+            }
+            if (key % divisor != 0) {
+                return TDecimalSketchKey{.NoMatch = true};
+            }
+            key /= divisor;
+        }
+        if (!NYql::NDecimal::IsNormal(key, columnPrecision)) {
+            return TDecimalSketchKey{.NoMatch = true};
+        }
+        return TDecimalSketchKey{.Value = key};
+    }
+
     TMaybe<ui32> EstimateEqualityPredicateBySketchImpl(NYql::NNodes::TExprBase maybeLiteral, TString columnType,
                                         const std::shared_ptr<NKikimr::TCountMinSketch>& countMinSketch) {
         const TMaybe<TString> literal = ExtractLiteral(maybeLiteral);
@@ -504,7 +625,16 @@ namespace {
             } else if (columnType == "Float") {
                 float val = FromString<float>(value);
                 return countMinSketch->Probe(reinterpret_cast<const char*>(&val), sizeof(val));
-            } else if (columnType == "Double" || columnType.StartsWith("Decimal")) {
+            } else if (columnType.StartsWith("Decimal")) {
+                const auto key = MakeDecimalSketchKey(maybeLiteral, value, columnType);
+                if (!key) {
+                    return Nothing();
+                }
+                if (key->NoMatch) {
+                    return 0u;
+                }
+                return countMinSketch->Probe(reinterpret_cast<const char*>(&key->Value), sizeof(key->Value));
+            } else if (columnType == "Double") {
                 double val = FromString<double>(value);
                 return countMinSketch->Probe(reinterpret_cast<const char*>(&val), sizeof(val));
             } else if (columnType == "Date") {
@@ -672,6 +802,9 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
 
             if (const auto countMinSketch = Stats->ColumnStatistics->Data[attributeName].CountMinSketch) {
                 const auto columnType = Stats->ColumnStatistics->Data[attributeName].Type;
+                if (columnType.StartsWith("Decimal") && !PreservesDecimalValues(left)) {
+                    return DefaultEqualitySelectivity(Stats, attributeName);
+                }
                 TMaybe<ui32> estimation = EstimateEqualityPredicateBySketch(right, columnType, countMinSketch);
                 if (!estimation.Defined() || !Stats->Nrows) {
                     return DefaultEqualitySelectivity(Stats, attributeName);
@@ -840,6 +973,7 @@ std::shared_ptr<TTreeNode> TPredicateSelectivityComputer::ConvertInequalityToRan
     }
 
     std::shared_ptr<TTreeNode> node = CreateLeafNode(leftAttr);
+    node->CanProbeDecimalSketch = !node->ColumnType.StartsWith("Decimal") || PreservesDecimalValues(*leftPtr);
     node->Selectivity = ComputeInequalitySelectivity(*leftPtr, *rightPtr, collectMembers, inequalitySign);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
@@ -934,6 +1068,7 @@ std::shared_ptr<TTreeNode> TPredicateSelectivityComputer::ConvertEqualityToRange
     }
 
     std::shared_ptr<TTreeNode> node = CreateLeafNode(leftAttr);
+    node->CanProbeDecimalSketch = !node->ColumnType.StartsWith("Decimal") || PreservesDecimalValues(*leftPtr);
     node->Selectivity = ComputeEqualitySelectivity(*leftPtr, *rightPtr, collectMembers);
 
     TMaybe<TString> literal = ExtractLiteral(*rightPtr);
@@ -985,7 +1120,7 @@ std::shared_ptr<TTreeNode> TPredicateSelectivityComputer::ProcessSetPredicate(
     return node;
 }
 
-double TPredicateSelectivityComputer::ReComputeEstimation(TString attributeName, TPredicateRange& mergedRange) {
+double TPredicateSelectivityComputer::ReComputeEstimation(TString attributeName, TPredicateRange& mergedRange, bool canProbeDecimalSketch) {
     // unbounded range
     if (!mergedRange.LeftBound.Defined() && !mergedRange.RightBound.Defined()) {
         return 1.0;
@@ -1013,6 +1148,9 @@ double TPredicateSelectivityComputer::ReComputeEstimation(TString attributeName,
 
         if (const auto countMinSketch = Stats->ColumnStatistics->Data[attributeName].CountMinSketch) {
             const auto columnType = Stats->ColumnStatistics->Data[attributeName].Type;
+            if (columnType.StartsWith("Decimal") && !canProbeDecimalSketch) {
+                return DefaultEqualitySelectivity(Stats, attributeName);
+            }
             TMaybe<ui32> estimation = EstimateEqualityPredicateBySketch(
                 mergedRange.Left.GetRef(),
                 columnType,
@@ -1284,9 +1422,10 @@ double TPredicateSelectivityComputer::ComputeSelectivity(const std::shared_ptr<T
                 resSelectivity *= ComputeSelectivity(column.second.front(), tableAliases);
             } else {
                 TString columnType = column.second.front()->ColumnType;
+                const bool canProbe = AllOf(column.second, [](const auto& leaf) { return leaf->CanProbeDecimalSketch; });
                 TMaybe<TPredicateRange> mergedRange = IntersectOverlappingConjunctions(column.second, columnType);
                 if (mergedRange.Defined()) {
-                    resSelectivity *= ReComputeEstimation(column.first, mergedRange.GetRef());
+                    resSelectivity *= ReComputeEstimation(column.first, mergedRange.GetRef(), canProbe);
                 } else {
                     // in case of no overlaps, zero selectivity
                     return 0.0;
@@ -1325,6 +1464,7 @@ double TPredicateSelectivityComputer::ComputeSelectivity(const std::shared_ptr<T
                 resSelectivity += ComputeSelectivity(column.second.front(), tableAliases);
             } else {
                 TString columnType = column.second.front()->ColumnType;
+                const bool canProbe = AllOf(column.second, [](const auto& leaf) { return leaf->CanProbeDecimalSketch; });
                 TMaybe<TVector<TPredicateRange>> allMergedRanges = UnionOverlappingDisjunctions(column.second, columnType);
                 if (allMergedRanges.Defined()) {
                     for (auto& mergedRange : allMergedRanges.GetRef()) {
@@ -1332,7 +1472,7 @@ double TPredicateSelectivityComputer::ComputeSelectivity(const std::shared_ptr<T
                         if (!mergedRange.LeftBound.Defined() && !mergedRange.RightBound.Defined()) {
                             return 1.0;
                         }
-                        resSelectivity += ReComputeEstimation(column.first, mergedRange);
+                        resSelectivity += ReComputeEstimation(column.first, mergedRange, canProbe);
                     }
                 } else {
                     // in case of no overlaps, zero selectivity

@@ -48,7 +48,8 @@ public:
     {}
 
     void Bootstrap() {
-        const TString database = Request->NormalizePath(Request->GetProtoRequest()->database());
+        const auto& request = *Request->GetProtoRequest();
+        const TString database = Request->NormalizePath(request.database());
         const auto& userToken = Request->GetInternalToken();
         YDB_LOG_INFO_COMP(NKikimrServices::DISCOVERY, "ListEndpoints request",
             {"database", database},
@@ -76,10 +77,18 @@ public:
             }
         }
         // Request-specific hostnames need raw entries instead of the shared serialized response.
+        const bool longPolling = IsDiscoveryLongPollingEnabled();
         const bool unfiltered = Request->GetEndpointId().empty()
-            && Request->GetProtoRequest()->Getservice().empty() && HostnamePrefix.empty();
+            && request.service().empty() && HostnamePrefix.empty();
+        NDiscovery::TDiscoveryPoll poll;
+        if (unfiltered && longPolling && !request.snapshot_hash().empty()) {
+            poll = {request.snapshot_hash(), Request->SslServer()};
+            Request->SetFinishAction([system = TActivationContext::ActorSystem(), self = SelfId()] {
+                system->Send(self, new TEvents::TEvPoisonPill);
+            });
+        }
         Discoverer = Register(CreateDiscoverer(&MakeEndpointsBoardPath,
-            database, unfiltered, SelfId(), CacheId));
+            database, unfiltered && (Request->AllowLongPolling || !longPolling), SelfId(), CacheId, std::move(poll)));
 
         // request self node info
         Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(SelfId().NodeId()));
@@ -101,7 +110,13 @@ public:
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
             hFunc(TEvInterconnect::TEvNodeInfo, Handle);
             hFunc(TEvDiscovery::TEvError, Handle);
+            sFunc(TEvents::TEvPoison, Cancel);
         }
+    }
+
+    void Cancel() {
+        Request->ReplyWithRpcStatus(grpc::StatusCode::CANCELLED, {}, {});
+        PassAway();
     }
 
     void Handle(TEvDiscovery::TEvDiscoveryData::TPtr &ev) {
@@ -140,6 +155,7 @@ public:
             case TEvDiscovery::TEvError::RESOLVE_ERROR: return Ydb::StatusIds::UNAVAILABLE;
             case TEvDiscovery::TEvError::DATABASE_NOT_EXIST: return Ydb::StatusIds::NOT_FOUND;
             case TEvDiscovery::TEvError::ACCESS_DENIED: return Ydb::StatusIds::NOT_FOUND;
+            case TEvDiscovery::TEvError::REDISCOVERY_REQUESTED: return Ydb::StatusIds::ABORTED;
             default: return Ydb::StatusIds::BAD_REQUEST;
         }
     }

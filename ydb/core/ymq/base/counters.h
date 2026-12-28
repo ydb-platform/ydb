@@ -162,13 +162,14 @@ public:
             return *this;
         }
 
+        // Replaces only this writer's contribution: the topic read balancer adds its own values to the same queue gauges.
         TAggregatingCounterFacade& operator=(i64 value) {
             auto* lazyCounter = Parent;
             i64 diff = 0;
             if (lazyCounter) {
                 auto& counter = *lazyCounter->EnsureCreated();
-                auto prevValue = AtomicSwap(&counter.GetAtomic(), value);
-                diff = value - prevValue;
+                diff = value - AtomicSwap(&lazyCounter->Written, value);
+                counter += diff;
                 lazyCounter = lazyCounter->AggregatedParent;
             }
 
@@ -330,6 +331,7 @@ protected:
     TIntrusivePtr<TImpl> Impl;
     TLazyCachedCounterBase* AggregatedParent = nullptr;
     std::atomic<TTargetCounterType*> Counter;
+    TAtomic Written = 0; // this writer's contribution to an absolute counter
 };
 
 } // namespace NDetails

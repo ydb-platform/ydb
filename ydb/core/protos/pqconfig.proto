@@ -263,11 +263,16 @@ message TMirrorPartitionConfig {
         message IamCredentials {
             optional string Endpoint = 1;
             optional string ServiceAccountKey = 2 [(Ydb.sensitive) = true];
+            optional string ServiceAccountKeySecretName = 3;
         }
         oneof Credentials {
             string OauthToken = 1 [(Ydb.sensitive) = true];
             string JwtParams = 2 [(Ydb.sensitive) = true];
             IamCredentials Iam = 3;
+            // Secret references require upgraded mirror readers. Mixed-version and
+            // rollback use is unsupported until control-plane admission is available.
+            string OauthTokenSecretName = 4;
+            string JwtParamsSecretName = 5;
         }
     }
 
@@ -279,8 +284,9 @@ message TMirrorPartitionConfig {
     optional TCredentials Credentials = 7;
     optional string Database = 8;
     optional bool UseSecureConnection = 9 [default = false];
-    optional bool SyncWriteTime = 10 [default = false];
+    reserved 10; // was SyncWriteTime; mirrored topics always sync source write time (PQv1 API)
     optional bool MirrorConsumerOffsets = 11 [default = false];
+    optional bool MirrorProducerId = 12 [default = true];
 }
 
 message TPartitionConfig {
@@ -380,6 +386,23 @@ message TPQTabletConfig {
     }
     optional TTopicId Id = 49;
 
+    // Source service-consumer id identifying the replication that created this topic.
+    optional string ReplicationSourceConsumer = 50;
+
+    optional bool SplitByPartitionKey = 52;
+
+    // Source topic config version successfully applied by replication; excludes split/merge progress.
+    optional uint64 ReplicatedConfigVersion = 53;
+
+    message TAfterReplicationConfig {
+        optional uint32 MinPartitionCount = 1;
+        optional uint32 MaxPartitionCount = 2;
+        optional TMirrorPartitionConfig MirrorFrom = 3;
+    }
+    // Original source settings from the snapshot identified by ReplicatedConfigVersion.
+    // A present message without MirrorFrom means the source is not a mirror.
+    optional TAfterReplicationConfig AfterReplicationConfig = 54;
+
     optional uint64 CacheSize = 1 [default = 104857600]; //100Mb, per tablet
     optional TPartitionConfig PartitionConfig = 2; //mandatory
     repeated uint32 PartitionIds = 3; //will be filled by schemeshard, don't touch. Deprecated by Partitions (id: 31)
@@ -451,6 +474,8 @@ message TPQTabletConfig {
         optional uint32 MetricsLevel = 21;
         // The ID of the Monitoring project that will be used as the value of `project` label for detailed metrics level.
         optional string MonitoringProjectId = 22;
+
+        optional bool ReplicateOffsets = 23 [default = true];
     }
 
     repeated TConsumer Consumers = 37;
@@ -850,6 +875,13 @@ message TUserInfo {
     optional uint64 OffsetRewindSum = 5;
     optional uint64 ReadRuleGeneration = 6;
     optional uint64 PartitionSessionId = 7;
+    // Whether the consumer has ever committed past the partition StartOffset.
+    // Equivalent to (Offset > StartOffset): true means a real committed position in the
+    // live data range; false means the consumer is still at/before the retention boundary
+    // (never committed into live data, or was clamped back to StartOffset).
+    // Persisted with user info; recalculated on partition init from final StartOffset.
+    // Exposed to clients/proxies as ClientHasAnyCommits (TCmdGetClientOffsetResult) and
+    // used for first-commit distributed commits when the partition has parents after a split.
     optional bool AnyCommits = 8;
     optional string CommittedMetadata = 9;
 }

@@ -116,6 +116,25 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(!replication->GetConfig().GetInitialScan());
     }
 
+    Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
+        // A replication that takes over its destination tables must start working, not wait paused
+        // for an import that will never come: the tables already hold the data. Getting this wrong
+        // creates the targets and then never starts a worker.
+        NKikimrReplication::TReplicationConfig config;
+        config.SetInitialScan(false);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Paused);
+
+        config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Ready);
+
+        config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Paused);
+
+        config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN);
+        config.SetInitialScan(true);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Ready);
+    }
+
     struct TLagSetup {
         TReplication::TPtr Replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
             NKikimrReplication::TReplicationConfig(), "/Root/db");
@@ -147,6 +166,41 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(10));
         s.Target->UpdateLag(1, TDuration::Seconds(1));
         UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(5));
+    }
+
+    Y_UNIT_TEST(LagCallbackTracksAggregateChanges) {
+        TLagSetup s;
+        TVector<std::optional<TDuration>> changes;
+        s.Replication->SetLagChangedCallback([&] {
+            changes.push_back(s.Replication->GetLag());
+        });
+
+        s.Target->UpdateLag(1, TDuration::Seconds(1)); // Maximum stays at five.
+        s.Target->AddWorker(3);
+        s.Target->InvalidateLag(3); // Already unavailable.
+        s.Target->RemoveWorker(3);
+        s.Target->RemoveWorker(2); // Maximum drops to the other target's two.
+        s.Other->RemoveWorker(1);
+        s.Replication->RemoveTarget(s.Other->GetId());
+        const auto added = s.Replication->AddTarget(ui64(100), TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/new", "/Root/new_replica"));
+        s.Replication->RemoveTarget(added->GetId());
+        const auto next = s.Replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/next", "/Root/next_replica"));
+        s.Replication->RemoveTarget(next);
+
+        const TVector<std::optional<TDuration>> expected{
+            std::nullopt, TDuration::Seconds(5), TDuration::Seconds(2),
+            std::nullopt, TDuration::Seconds(1), std::nullopt, TDuration::Seconds(1),
+            std::nullopt, TDuration::Seconds(1)};
+        UNIT_ASSERT_VALUES_EQUAL(changes.size(), expected.size());
+        for (size_t i = 0; i < changes.size(); ++i) {
+            UNIT_ASSERT_C(changes[i] == expected[i], "lag callback " << i);
+        }
+
+        s.Replication->SetLagChangedCallback({});
+        s.Target->InvalidateLag(1);
+        UNIT_ASSERT_VALUES_EQUAL(changes.size(), expected.size());
     }
 
     Y_UNIT_TEST(InvalidWorkerLagCannotBeMasked) {
@@ -199,9 +253,9 @@ Y_UNIT_TEST_SUITE(Replication) {
         const auto base = replication->AddTarget(TReplication::ETargetKind::Table,
             std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica"));
         const auto index = replication->AddTarget(TReplication::ETargetKind::IndexTable,
-            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value"));
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value", false));
         const auto otherIndex = replication->AddTarget(TReplication::ETargetKind::IndexTable,
-            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/other", "/Root/replica/other"));
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/other", "/Root/replica/other", false));
         replication->UpdateLag(base, TDuration::Seconds(1));
         replication->UpdateLag(index, TDuration::Seconds(20));
         replication->UpdateLag(otherIndex, TDuration::Seconds(20));
@@ -229,7 +283,7 @@ Y_UNIT_TEST_SUITE(Replication) {
         const auto base = replication->AddTarget(TReplication::ETargetKind::Table,
             std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica"));
         const auto index = replication->AddTarget(TReplication::ETargetKind::IndexTable,
-            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value"));
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value", false));
         replication->UpdateLag(base, TDuration::Seconds(1));
         UNIT_ASSERT(!replication->GetLag());
 

@@ -50,10 +50,12 @@ public:
         return std::make_shared<TProcessGuard>(MakeServiceId(selfId.NodeId()), processId, stages);
     }
 
-    static std::shared_ptr<TProcessGuard> BuildProcessGuard(const ui64 processId, const std::vector<std::shared_ptr<TStageFeatures>>& stages) {
+    // A background process runs in a separate bucket if the policy has one, so it does not compete with the other processes.
+    static std::shared_ptr<TProcessGuard> BuildProcessGuard(
+        const ui64 processId, const std::vector<std::shared_ptr<TStageFeatures>>& stages, const bool background = false) {
         auto& context = NActors::TActorContext::AsActorContext();
         const NActors::TActorId& selfId = context.SelfID;
-        return std::make_shared<TProcessGuard>(MakeServiceId(selfId.NodeId()), processId, stages);
+        return std::make_shared<TProcessGuard>(MakeServiceId(selfId.NodeId()), processId, stages, background);
     }
 
     static bool SendToAllocation(const ui64 processId, const ui64 scopeId, const ui64 groupId,
@@ -86,7 +88,8 @@ public:
     }
     static NActors::IActor* CreateService(const TConfig& config, TIntrusivePtr<::NMonitoring::TDynamicCounters> signals) {
         Register(config);
-        return new TMemoryLimiterActor(config, GetMemoryLimiterName(), signals, GetConsumerKind(), GetHardLimitMultiplier());
+        return new TMemoryLimiterActor(config, GetMemoryLimiterName(), signals, GetConsumerKind(), GetHardLimitMultiplier(),
+            TMemoryLimiterPolicy::HasBackgroundBucket);
     }
 };
 
@@ -95,6 +98,7 @@ public:
     static const inline TString Name = "Scan";
     static const inline NMemory::EMemoryConsumerKind ConsumerKind = NMemory::EMemoryConsumerKind::ColumnTablesScanGroupedMemory;
     static constexpr ui64 HardLimitMultiplier = 1;
+    static constexpr bool HasBackgroundBucket = false;
 };
 
 using TScanMemoryLimiterOperator = TServiceOperatorImpl<TScanMemoryLimiterPolicy>;
@@ -104,6 +108,7 @@ public:
     static const inline TString Name = "Comp";
     static const inline NMemory::EMemoryConsumerKind ConsumerKind = NMemory::EMemoryConsumerKind::ColumnTablesCompGroupedMemory;
     static constexpr ui64 HardLimitMultiplier = 4;
+    static constexpr bool HasBackgroundBucket = false;
 };
 
 using TCompMemoryLimiterOperator = TServiceOperatorImpl<TCompMemoryLimiterPolicy>;
@@ -113,6 +118,8 @@ public:
     static const inline TString Name = "Dedu";
     static const inline NMemory::EMemoryConsumerKind ConsumerKind = NMemory::EMemoryConsumerKind::ColumnTablesDeduplicationGroupedMemory;
     static constexpr ui64 HardLimitMultiplier = 1;
+    // Export scans share the pool with the duplicate filters. Their own bucket has the limit of a regular one, which overcommits the pool.
+    static constexpr bool HasBackgroundBucket = true;
 };
 
 using TDeduplicationMemoryLimiterOperator = TServiceOperatorImpl<TDeduplicationMemoryLimiterPolicy>;

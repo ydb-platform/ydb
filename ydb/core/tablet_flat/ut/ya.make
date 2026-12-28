@@ -62,6 +62,7 @@ SRCS(
     ut_slice_loader.cpp
     ut_vacuum.cpp
     ut_versions.cpp
+    ut_scan_delta.cpp
     ut_backup.cpp
 )
 

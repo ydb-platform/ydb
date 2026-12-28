@@ -3,6 +3,7 @@
 #include "lightweight_schema.h"
 
 #include <ydb/core/change_exchange/change_record.h>
+#include <ydb/core/io_formats/json/json_number_tokens.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -12,6 +13,7 @@
 
 namespace NKikimrTxDataShard {
     class TEvApplyReplicationChanges_TChange;
+    class TEvApplyReplicationChanges_TUpdates;
 }
 
 namespace NKikimr::NReplication::NService {
@@ -36,7 +38,12 @@ public:
     void RewriteTxId(ui64 value) override;
 
 private:
+    void ParseJsonBody();
+    bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges_TUpdates& to, TStringBuf section,
+        TMemoryPool& pool, TString& error) const;
+
     NJson::TJsonValue JsonBody;
+    NFormats::TJsonNumberTokens JsonNumbers;
     TLightweightSchema::TCPtr Schema;
     ui64 WriteTxId = 0;
 
@@ -48,21 +55,22 @@ class TChangeRecordBuilder: public NChangeExchange::TChangeRecordBuilder<TChange
 public:
     using TBase::TBase;
 
+    static bool ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error);
+
     TSelf& WithSourceId(const TString& sourceId) {
         GetRecord()->SourceId = sourceId;
         return static_cast<TSelf&>(*this);
     }
 
-    template <typename T>
-    TSelf& WithBody(T&& body) {
-        auto res = NJson::ReadJsonTree(body, &GetRecord()->JsonBody);
-        Y_ABORT_UNLESS(res);
-        return static_cast<TBase*>(this)->WithBody(std::forward<T>(body));
-    }
-
     TSelf& WithSchema(TLightweightSchema::TCPtr schema) {
         GetRecord()->Schema = schema;
         return static_cast<TSelf&>(*this);
+    }
+
+    TIntrusivePtr<TChangeRecord> Build() {
+        auto record = TBase::Build();
+        record->ParseJsonBody();
+        return record;
     }
 
 }; // TChangeRecordBuilder

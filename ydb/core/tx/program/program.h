@@ -74,6 +74,11 @@ public:
     bool HasProcessingColumnIds() const {
         return !!Program || !!OverrideProcessingColumnsVector;
     }
+    // Columns and their order expected in the result of a read without a program
+    const std::optional<std::vector<ui32>>& GetOverrideProcessingColumnsVector() const {
+        return OverrideProcessingColumnsVector;
+    }
+
     void OverrideProcessingColumns(const std::vector<TString>& data, const NArrow::NSSA::IColumnResolver& resolver) {
         if (data.empty()) {
             return;
@@ -113,7 +118,7 @@ public:
     }
 
     [[nodiscard]] TConclusion<std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>> ApplyProgram(
-        std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>&& collection, const std::shared_ptr<NArrow::NSSA::IDataSource>& source) const;
+        std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>&& collection) const;
     [[nodiscard]] TConclusion<std::shared_ptr<arrow::RecordBatch>> ApplyProgram(
         const std::shared_ptr<arrow::RecordBatch>& batch, const NArrow::NSSA::IColumnResolver& resolver) const;
 

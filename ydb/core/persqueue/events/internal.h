@@ -248,9 +248,15 @@ struct TEvPQ {
         EvTopicSqsActionMetrics,
         EvProcessBatchKeys,
         EvProcessBatchKeysResult,
+        // Reserve the same event slots as main for wire compatibility.
+        EvResetOffsetRequest,
+        EvResetOffsetResponse,
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
+        EvUnused,
+        EvApplyReplicationConfig,
+        EvReadBalancerChanged,
         EvEnd,
     };
 
@@ -346,6 +352,8 @@ struct TEvPQ {
         bool IsDirectWrite;
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
+        TActorId MirrorerActor;
+        // Set when the write comes from the mirrorer but the actor id is not known yet.
         bool FromMirrorer = false;
     };
 
@@ -1369,6 +1377,13 @@ struct TEvPQ {
     struct TEvReplicationData : public TEventLocal<TEvReplicationData, EvReplicationData> {
         THashMap<TString, ui64> OffsetsByConsumers;
         TMaybe<ui64> MirroredOffset;
+        TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    };
+
+    struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
     };
 
     struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {

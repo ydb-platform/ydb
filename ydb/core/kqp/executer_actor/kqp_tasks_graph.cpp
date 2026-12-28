@@ -1541,6 +1541,7 @@ void TKqpTasksGraph::FillOutputDesc(NYql::NDqProto::TTaskOutput& outputDesc, con
 void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const TTaskInput& input, bool serializeAsyncIoSettings, bool& enableMetering) const {
     const auto& snapshot = GetMeta().Snapshot;
     const auto& lockTxId = GetMeta().LockTxId;
+    const auto& lockNodeId = GetMeta().LockNodeId;
 
     switch (input.Type()) {
         case NYql::NDq::TTaskInputType::Source:
@@ -1575,6 +1576,21 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
                 if (snapshot.IsValid()) {
                     input.Meta.FullTextSourceSettings->MutableSnapshot()->SetStep(snapshot.Step);
                     input.Meta.FullTextSourceSettings->MutableSnapshot()->SetTxId(snapshot.TxId);
+                }
+
+                if (lockTxId) {
+                    input.Meta.FullTextSourceSettings->SetLockTxId(*lockTxId);
+                    input.Meta.FullTextSourceSettings->SetLockNodeId(lockNodeId);
+                }
+
+                if (GetMeta().LockMode) {
+                    input.Meta.FullTextSourceSettings->SetLockMode(*GetMeta().LockMode);
+                }
+
+                const ui64 effectiveSpanId = GetMeta().GetEffectiveQuerySpanId(
+                    GetMeta().QuerySpanId, input.Meta.FullTextSourceSettings->GetTable().GetPath());
+                if (effectiveSpanId) {
+                    input.Meta.FullTextSourceSettings->SetQuerySpanId(effectiveSpanId);
                 }
 
                 inputDesc.MutableSource()->MutableSettings()->PackFrom(*input.Meta.FullTextSourceSettings);
@@ -1861,6 +1877,7 @@ void TKqpTasksGraph::RestoreTasksGraphInfo(const TVector<NKikimrKqp::TKqpNodeRes
         newTask.Meta.TaskParams.insert(taskInfo.GetTaskParams().begin(), taskInfo.GetTaskParams().end());
         newTask.Meta.ReadRanges.assign(taskInfo.GetReadRanges().begin(), taskInfo.GetReadRanges().end());
         newTask.Meta.ExecuterId = GetMeta().ExecuterId;
+        AddQueryPathParam(newTask, GetMeta().UserRequestContext);
 
         if (taskInfo.HasMetaId()) {
             newTask.SetMetaId(taskInfo.GetMetaId());
@@ -2464,7 +2481,6 @@ void TKqpTasksGraph::BuildReadTasksFromSource(TStageInfo& stageInfo, const TVect
 
         FillReadTaskFromSource(task, sourceName, structuredToken, resourceSnapshot, nodeOffset++);
 
-        AddQueryPathParam(task, GetMeta().UserRequestContext);
         if (externalSource.GetType() == "PqSource" && i == 0) {   // Only first task will check partition count.
             task.Meta.TaskParams.emplace("partition_count_check_enabled", "true");
         }
@@ -2533,6 +2549,9 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
     NKikimrKqp::TKqpFullTextSourceSettings* settings = input.Meta.FullTextSourceSettings;
 
     settings->SetIndex(fullTextSource.GetIndex());
+    if (fullTextSource.HasMainTableCovered()) {
+        settings->SetMainTableCovered(fullTextSource.GetMainTableCovered());
+    }
     settings->SetDatabase(GetMeta().Database);
 
     const auto& poolId = GetMeta().UserRequestContext->PoolId;
@@ -2576,6 +2595,16 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
         }
 
         settings->MutableQuerySettings()->SetQuery(TString(queryBuilder));
+    }
+
+    for (const auto& query : fullTextSource.GetQuerySettings().GetPatternQueries()) {
+        const auto value = ExtractPhyValue(
+            stageInfo, query.GetPattern(),
+            TxAlloc->HolderFactory, TxAlloc->TypeEnv, NUdf::TUnboxedValuePod());
+        auto* resolved = settings->MutableQuerySettings()->AddPatternQueries();
+        resolved->SetPattern(TString(value.AsStringRef()));
+        resolved->SetEscape(query.GetEscape());
+        resolved->SetMode(query.GetMode());
     }
 
     for (const auto& token : fullTextSource.GetQuerySettings().GetTokens()) {
@@ -3095,7 +3124,6 @@ void TKqpTasksGraph::BuildExternalSinks(const NKqpProto::TKqpSink& sink, TKqpTas
             // "fq.restart_count"
         }
     }
-    AddQueryPathParam(task, GetMeta().UserRequestContext);
 
     auto& output = task.Outputs[sink.GetOutputIndex()];
     output.Type = TTaskOutputType::Sink;
@@ -3396,6 +3424,7 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
                 task.Meta.ExecuterId = GetMeta().ExecuterId;
                 FillSecureParamsFromStage(task.Meta.SecureParams, stage);
                 BuildSinks(stage, stageInfo, task);
+                AddQueryPathParam(task, GetMeta().UserRequestContext);
             }
 
             BuildKqpStageChannels(stageInfo, GetMeta().TxId, GetMeta().AllowWithSpilling, tx.Body->EnableShuffleElimination());
@@ -3492,19 +3521,24 @@ TKqpTasksGraph::TKqpTasksGraph(
             GetMeta().StreamResult = true;
             break;
         case NKqpProto::TKqpPhyTx::TYPE_SCAN: {
-            size_t resultsSize = Transactions.at(0).Body->ResultsSize();
-            YQL_ENSURE(resultsSize != 0);
+            GetMeta().IsScan = true;
 
-            GetMeta().StreamResult = Transactions.at(0).Body->GetResults(0).GetIsStream();
-
-            if (GetMeta().StreamResult) {
-                YQL_ENSURE(resultsSize == 1);
-            } else {
-                for (size_t i = 1; i < resultsSize; ++i) {
-                    YQL_ENSURE(Transactions.at(0).Body->GetResults(i).GetIsStream() == GetMeta().StreamResult);
+            // A scan query may be split into several physical transactions: a precompute phase
+            // followed by the main one. Results of the precompute phase are materialized and passed
+            // to the next transaction as parameters, so they may freely mix DqCnValue and collected
+            // DqCnResult connections. Only query-visible results are streamed to the client.
+            size_t streamedResults = 0;
+            for (const auto& tx : Transactions) {
+                for (ui32 i = 0; i < tx.Body->ResultsSize(); ++i) {
+                    const auto& result = tx.Body->GetResults(i);
+                    if (result.GetIsStream() && result.HasQueryResultIndex()) {
+                        ++streamedResults;
+                    }
                 }
             }
-            GetMeta().IsScan = true;
+
+            YQL_ENSURE(streamedResults <= 1, "Scan query has multiple streaming results");
+            GetMeta().StreamResult = (streamedResults == 1);
         }   break;
         default:
             YQL_ENSURE(false, "Unsupported physical tx type: " << (ui32)*txsType);

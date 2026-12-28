@@ -102,7 +102,7 @@ public:
     };
 
     TStreamingQueryFetcherActor(const TString& databaseId, const TSettings& settings)
-        : TBase(NKikimrServices::SYSTEM_VIEWS)
+        : TBase(NKikimrServices::SYSTEM_VIEWS, {}, {}, /* isSystemUser */ true)
         , DatabaseId(databaseId)
         , Settings(settings)
     {

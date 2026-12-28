@@ -26,10 +26,13 @@ SRCS(
     console_configuration_info_collector.cpp
     console_configuration_info_collector.h
     console_impl.h
+    console_database_read_only.cpp
+    console_database_read_only.h
     console_tenants_manager.cpp
     console_tenants_manager.h
     console__add_config_subscription.cpp
     console__alter_tenant.cpp
+    console__set_tenant_data_read_only.cpp
     console__replace_yaml_config.cpp
     console__cleanup_subscriptions.cpp
     console__configure.cpp
@@ -83,6 +86,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/cache
     ydb/library/actors/core
     ydb/library/actors/http
     ydb/core/actorlib_impl
@@ -96,6 +100,7 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/mind
     ydb/core/node_whiteboard
+    ydb/core/path_aliasing
     ydb/core/protos
     ydb/core/tablet
     ydb/core/tablet_flat

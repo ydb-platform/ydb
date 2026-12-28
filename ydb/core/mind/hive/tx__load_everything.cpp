@@ -1,12 +1,16 @@
 #include "hive_impl.h"
 #include "hive_log.h"
 
+#include <util/generic/scope.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
 
 namespace NKikimr {
 namespace NHive {
 
 class TTxLoadEverything : public TTransactionBase<THive> {
+    THive::TLoadSideEffects SideEffects;
+
 public:
     TTxLoadEverything(THive *hive)
         : TBase(hive)
@@ -18,6 +22,13 @@ public:
         YDB_LOG_NOTICE("THive::TTxLoadEverything::Execute",
             {"logPrefix", GetLogPrefix()});
 
+        SideEffects.Reset(Self->SelfId());
+        SideEffects.WaitQueueRequested = false;
+        SideEffects.ResourceReactionRequested = false;
+        Y_ABORT_UNLESS(!Self->LoadSideEffects);
+        Self->LoadSideEffects = &SideEffects;
+        Y_DEFER { Self->LoadSideEffects = nullptr; };
+
         TAppData* appData = AppData();
         TDomainsInfo* domainsInfo = appData->DomainsInfo.Get();
         TTabletId rootHiveId = domainsInfo->GetHive();
@@ -25,6 +36,11 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
+        Self->DataCenters.clear();
+        Self->PendingFollowerUpdates.Updates.clear();
+        Self->ProcessFollowerUpdatesScheduled = false;
+        Self->StopTenantTabletsQueue = {};
+        Self->ResumeTenantTabletsQueue = {};
         Self->Nodes.clear();
         Self->NodeSegments.clear();
         Self->TabletCategories.clear();
@@ -39,6 +55,16 @@ public:
         Self->Domains.clear();
         Self->BlockedOwners.clear();
         Self->BridgePiles.clear();
+
+        Self->ResetTotalResourceValues();
+        Self->TabletCounters->Simple()[NHive::COUNTER_NODES_DOWN].Set(0);
+        Self->TabletCounters->Simple()[NHive::COUNTER_NODES_FROZEN].Set(0);
+
+        for (const auto& [_, node] : Self->NodesInfo) {
+            if (auto dcId = node.Location.GetDataCenterId()) {
+                Self->DataCenters.try_emplace(dcId);
+            }
+        }
 
         Self->Domains[Self->RootDomainKey].Path = Self->RootDomainName;
         Self->Domains[Self->RootDomainKey].HiveId = rootHiveId;
@@ -63,6 +89,7 @@ public:
             auto availabilityRowset = db.Table<Schema::TabletAvailabilityRestrictions>().Select();
             auto operationsRowset = db.Table<Schema::OperationsLog>().Select();
             auto bridgePileRowset = db.Table<Schema::BridgePile>().Select();
+            auto groupRowset = db.Table<Schema::Group>().Select();
             if (!tabletRowset.IsReady()
                     || !tabletChannelRowset.IsReady()
                     || !tabletChannelGenRowset.IsReady()
@@ -80,7 +107,8 @@ public:
                     || !categoryRowset.IsReady()
                     || !availabilityRowset.IsReady()
                     || !operationsRowset.IsReady()
-                    || !bridgePileRowset.IsReady())
+                    || !bridgePileRowset.IsReady()
+                    || !groupRowset.IsReady())
                 return false;
         }
 
@@ -492,6 +520,11 @@ public:
                 tablet.LockedToActor = tabletRowset.GetValueOrDefault<Schema::Tablet::LockedToActor>();
                 tablet.LockedReconnectTimeout = TDuration::MilliSeconds(tabletRowset.GetValueOrDefault<Schema::Tablet::LockedReconnectTimeout>());
                 if (tablet.LockedToActor) {
+                    if (tablet.NodeId != 0) {
+                        // A lock suppresses local execution; discard stale placement from older versions.
+                        tablet.NodeId = 0;
+                        db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::LeaderNode>(0);
+                    }
                     TNodeId nodeId = tablet.LockedToActor.NodeId();
                     auto it = Self->Nodes.find(nodeId);
                     if (it == Self->Nodes.end()) {
@@ -501,7 +534,7 @@ public:
                     }
                     it->second.LockedTablets.insert(&tablet);
                     if (Self->CurrentConfig.GetLockedTabletsSendMetrics()) {
-                        tablet.BecomeUnknown(tablet.Hive.FindNode(tablet.LockedToActor.NodeId()));
+                        tablet.BecomeUnknown(&it->second);
                     }
                 }
 
@@ -521,7 +554,10 @@ public:
                 }
 
                 if (tablet.NodeId == 0) {
-                    if (!tablet.LockedToActor || !Self->CurrentConfig.GetLockedTabletsSendMetrics()) {
+                    if (tablet.IsDeleting()
+                            || !tablet.LockedToActor
+                            || !Self->CurrentConfig.GetLockedTabletsSendMetrics())
+                    {
                         tablet.BecomeStopped();
                     }
                 } else {
@@ -952,6 +988,15 @@ public:
             }
         }
 
+        if (SideEffects.WaitQueueRequested) {
+            SideEffects.Callback([hive = Self] { hive->ProcessWaitQueue(); });
+        }
+        if (SideEffects.ResourceReactionRequested) {
+            SideEffects.Callback([hive = Self] { hive->ReactToResourceChange(); });
+        }
+        if (SideEffects.LocalSettingsChanged) {
+            SideEffects.Callback([hive = Self] { hive->UpdateLocalSettings(); });
+        }
         return true;
     }
 
@@ -984,6 +1029,7 @@ public:
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
         Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
+        SideEffects.Complete(ctx);
         ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
 
         if (!Self->PendingFollowerUpdates.Empty()) {
@@ -991,9 +1037,10 @@ public:
             Self->ProcessFollowerUpdatesScheduled = true;
         }
 
-        for (const auto& [dcId, dcInfo] : Self->DataCenters) {
-            if (!dcInfo.IsRegistered()) {
-                Self->Schedule(TDuration::Seconds(1), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
+        for (auto& [dcId, dcInfo] : Self->DataCenters) {
+            if (!dcInfo.IsRegistered() && !dcInfo.UpdateScheduled && !dcInfo.Followers.empty()) {
+                dcInfo.UpdateScheduled = true;
+                Self->Schedule(Self->GetDataCenterChangeReactionPeriod(), new TEvPrivate::TEvUpdateDataCenterFollowers(dcId));
             }
         }
 

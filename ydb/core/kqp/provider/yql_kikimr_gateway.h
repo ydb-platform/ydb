@@ -1313,6 +1313,7 @@ struct TReplicationSettings : public TReplicationSettingsBase {
     TMaybe<TRowConsistency> RowConsistency;
     TMaybe<TGlobalConsistency> GlobalConsistency;
     TMaybe<bool> InitialScan;
+    TMaybe<TString> Bootstrap;
     TMaybe<NKikimrReplication::TAvailabilityPeriod> AvailabilityPeriod;
 
     TRowConsistency& EnsureRowConsistency() {
@@ -1346,6 +1347,7 @@ struct TAlterReplicationSettings {
 struct TDropReplicationSettings {
     TString Name;
     bool Cascade = false;
+    NKikimrReplication::ESourceCleanupPolicy SourceCleanup = NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP;
 };
 
 struct TTransferSettings : public TReplicationSettingsBase {

@@ -279,6 +279,10 @@ private:
     }
 
     void Handle(NPQ::NMLP::TEvReadResponse::TPtr& ev) {
+        if (ev->Get()->WaitDuration) {
+            TotalWaitDuration_ += ev->Get()->WaitDuration;
+            Retried_ = true;
+        }
         const auto status = ev->Get()->Status;
         if (status != Ydb::StatusIds::SUCCESS) {
             if (status == Ydb::StatusIds::SCHEME_ERROR) {

@@ -21,6 +21,10 @@ namespace NKikimr::NSqsTopic {
     std::expected<TRichQueueUrl, TString> ParseQueueUrl(const TStringBuf queueUrl);
     std::expected<TRichQueueUrl, TString> ParseQueueUrlPath(const TStringBuf path);
 
+    // Inverse of the Java SDK Apache transport rewrite that replaces every "//" with "/%2F".
+    // A QueueUrl for an absolute topic name has a second "//" before the topic.
+    TString UndoJavaSdkDoubleSlash(TStringBuf path);
+
     TString PackQueueUrlPath(const TRichQueueUrl& queueUrl);
 
     // Public SQS QueueUrl prefix: scheme://host[:port] without a trailing slash.

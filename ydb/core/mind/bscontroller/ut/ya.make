@@ -3,6 +3,7 @@ UNITTEST_FOR(ydb/core/mind/bscontroller)
 SRCS(
     grouper_ut.cpp
     group_mapper_ut.cpp
+    layout_helpers_ut.cpp
     mv_object_map_ut.cpp
 )
 

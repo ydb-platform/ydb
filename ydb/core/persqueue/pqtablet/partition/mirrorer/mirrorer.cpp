@@ -2,13 +2,16 @@
 
 #include <ydb/core/persqueue/common/percentiles.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
+#include <ydb/core/persqueue/common/proxy/mirror_credentials.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
-#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
 #include <ydb/public/lib/base/msgbus.h>
 #include <ydb/public/sdk/cpp/src/client/topic/common/replication.h>
+#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT Service
 
@@ -133,12 +136,20 @@ void TMirrorer::Bootstrap(const TActorContext& ctx) {
 void TMirrorer::StartInit(const TActorContext& ctx) {
     Become(&TThis::StateInitConsumer);
     LastInitStageTimestamp = ctx.Now();
-    ctx.Send(SelfId(), new TEvPQ::TEvInitCredentials);
+    ++CredentialsGeneration;
+    CredentialsRequestInFlight = false;
+    if (auto initializer = std::exchange(CredentialsInitializer, {})) {
+        ctx.Send(initializer, new TEvents::TEvPoisonPill());
+    }
+    ctx.Send(SelfId(), new TEvPQ::TEvInitCredentials, 0, CredentialsGeneration);
 }
 
 void TMirrorer::Handle(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx) {
     YDB_LOG_NOTICE("Killed",
         {"logPrefix", NPQ_LOG_PREFIX});
+    if (auto initializer = std::exchange(CredentialsInitializer, {})) {
+        ctx.Send(initializer, new TEvents::TEvPoisonPill());
+    }
     if (ReadSession)
         ReadSession->Close(TDuration::Zero());
     ReadSession = nullptr;
@@ -152,7 +163,7 @@ bool AppendToWriteRequest(
     TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage& message,
     bool& incorrectRequest,
     ui64& nextOffset,
-    bool syncWriteTime
+    bool mirrorProducerId
 ) {
     if (!request.HasCmdWriteOffset()) {
         if (request.CmdWriteSize() > 0) {
@@ -168,19 +179,21 @@ bool AppendToWriteRequest(
 
     auto write = request.AddCmdWrite();
     write->SetData(GetSerializedData(message));
-    TString producerId{message.GetProducerId()};
-    for (const auto& item : message.GetMeta()->Fields) {
-        if (item.first == "_encoded_producer_id") {
-            producerId = Base64Decode(item.second);
-            break;
+    if (mirrorProducerId) {
+        TString producerId{message.GetProducerId()};
+        for (const auto& item : message.GetMeta()->Fields) {
+            if (item.first == "_encoded_producer_id") {
+                producerId = Base64Decode(item.second);
+                break;
+            }
         }
+        write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     }
-    write->SetSourceId(NSourceIdEncoding::EncodeSimple(producerId));
     write->SetSeqNo(message.GetSeqNo());
     write->SetCreateTimeMS(message.GetCreateTime().MilliSeconds());
-    if (syncWriteTime) {
-        write->SetWriteTimeMS(message.GetWriteTime().MilliSeconds());
-    }
+    // SyncWriteTime removed; mirrored topics always preserve source write time
+    // (same as PQv1 remote_mirror_rule + client_write_disabled).
+    write->SetWriteTimeMS(message.GetWriteTime().MilliSeconds());
     write->SetDisableDeduplication(true);
     write->SetUncompressedSize(message.GetUncompressedSize());
 
@@ -201,7 +214,7 @@ bool TMirrorer::AddToWriteRequest(
     bool& incorrectRequest,
     ui64& nextOffset
 ) {
-    return AppendToWriteRequest(request, message, incorrectRequest, nextOffset, Config.GetSyncWriteTime());
+    return AppendToWriteRequest(request, message, incorrectRequest, nextOffset, Config.GetMirrorProducerId());
 }
 
 void TMirrorer::ProcessError(const TActorContext& ctx, const TString& msg) {
@@ -319,6 +332,8 @@ void TMirrorer::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext&
 
 void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorContext& ctx) {
     ctx.Schedule(UPDATE_COUNTERS_INTERVAL, new TEvPQ::TEvUpdateCounters);
+    // Observe runtime flag changes even when the source sends no new messages.
+    TryToSendReplicationData(ctx);
     ctx.Send(PartitionActor, new TEvPQ::TEvMirrorerCounters(Counters));
     Counters.Cumulative().ResetCounters();
     Counters.Percentile().ResetCounters();
@@ -355,17 +370,13 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
             {"logPrefix", NPQ_LOG_PREFIX},
             {"offsetToRead", OffsetToRead},
             {"endOffset", EndOffset},
-            {"confirmedEndOffset", ConfirmedEndOffset}
-        );
-        YDB_LOG_NOTICE(
-            "[STATE] replication offsets",
+            {"confirmedEndOffset", ConfirmedEndOffset});
+        YDB_LOG_NOTICE("[STATE] replication offsets",
             {"logPrefix", NPQ_LOG_PREFIX},
             {"replicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
             {"offsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},
-            {"lastReplicationDataTimestamp", LastReplicationDataTimestamp}
-        );
-        YDB_LOG_NOTICE(
-            "[STATE] bytes in flight messages in write request queue",
+            {"lastReplicationDataTimestamp", LastReplicationDataTimestamp});
+        YDB_LOG_NOTICE("[STATE] bytes in flight messages in write request queue",
             {"logPrefix", NPQ_LOG_PREFIX},
             {"bytesInFlight", BytesInFlight},
             {"writeInFlightSize", WriteInFlight.size()},
@@ -421,20 +432,37 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
 }
 
 void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
+    const auto& tabletConfig = ev->Get()->Config;
+    if (NewTabletConfig && tabletConfig.HasReplicatedConfigVersion()
+        && NewTabletConfig->GetVersion() <= tabletConfig.GetReplicatedConfigVersion()) {
+        NewTabletConfig = Nothing();
+    }
     bool equalConfigs = google::protobuf::util::MessageDifferencer::Equals(
         Config,
-        ev->Get()->Config.GetPartitionConfig().GetMirrorFrom()
+        tabletConfig.GetPartitionConfig().GetMirrorFrom()
     );
+    const auto& topicConverter = ev->Get()->TopicConverter;
+    PQ_ENSURE(topicConverter);
+    const bool equalPathsContext = TopicConverter->GetDatabase() == topicConverter->GetDatabase()
+        && TopicConverter->GetPrimaryPath() == topicConverter->GetPrimaryPath();
+    TopicConverter = topicConverter;
     YDB_LOG_NOTICE("Got new config, equal with previous",
         {"logPrefix", NPQ_LOG_PREFIX},
-        {"previous", equalConfigs});
-    if (!equalConfigs) {
-        Config = ev->Get()->Config.GetPartitionConfig().GetMirrorFrom();
+        {"previous", equalConfigs && equalPathsContext});
+    if (!equalConfigs || !equalPathsContext) {
+        Config = tabletConfig.GetPartitionConfig().GetMirrorFrom();
         YDB_LOG_NOTICE("Changing config",
             {"logPrefix", NPQ_LOG_PREFIX});
 
         StartInit(ctx);
     }
+
+    for (const auto& [consumer, offset] : ReplicatedOffsetsByConsumers) {
+        // Keep any newer upstream update, including offsets still waiting for mirrored data.
+        OffsetsByConsumers.try_emplace(consumer, offset);
+    }
+    ReplicatedOffsetsByConsumers.clear();
+    TryToSendReplicationData(ctx);
 }
 
 void TMirrorer::TryToRead(const TActorContext& ctx) {
@@ -510,12 +538,33 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     for (const auto& p : EndPartitionSessionEvent->GetAdjacentPartitionIds()) {
         relation->AddAdjacentPartitionIds(p);
     }
+    const auto& ranges = EndPartitionSessionEvent->GetChildPartitionKeyRanges();
+    if (relation->ChildPartitionIdsSize() == 2 && ranges.size() == 2) {
+        // SchemeShard assigns the first child ID to the lower range.
+        for (size_t left : {0u, 1u}) {
+            const auto& boundary = ranges[left].ToBound;
+            if (boundary && !boundary->empty() && boundary == ranges[1 - left].FromBound) {
+                request->Record.SetSplitBoundary(TString{*boundary});
+                if (left == 1) {
+                    relation->MutableChildPartitionIds()->SwapElements(0, 1);
+                }
+                break;
+            }
+        }
+    }
     Send(PartitionActor, std::move(request));
     EndPartitionSessionEvent = std::nullopt;
 }
 
 void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
-    if (OffsetsByConsumers.empty() && !MirroredOffsetToSend) {
+    const bool schemaReplicationEnabled = AppData(ctx)->FeatureFlags.GetEnableTopicSchemaReplication();
+    if (!schemaReplicationEnabled) {
+        // The receiver may have dropped the last sent config while the flag was disabled.
+        LastSentConfigVersion = Nothing();
+    }
+    const bool sendConfig = schemaReplicationEnabled && NewTabletConfig
+        && (!LastSentConfigVersion || *LastSentConfigVersion != NewTabletConfig->GetVersion());
+    if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !sendConfig) {
         return;
     }
 
@@ -529,7 +578,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         offsetsByConsumersToSend[consumer] = offsetToSend;
     }
 
-    if (offsetsByConsumersToSend.empty() && !MirroredOffsetToSend.Defined()) {
+    if (offsetsByConsumersToSend.empty() && !MirroredOffsetToSend && !sendConfig) {
         return;
     }
 
@@ -544,17 +593,23 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         }
     }
 
-    YDB_LOG_DEBUG("Sending replication data to consumers",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
-        {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
-        {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},
-        {"MirroredOffsetToSend", MirroredOffsetToSend ? ToString(*MirroredOffsetToSend) : "none"});
+    if (sendConfig) {
+        event->TabletConfig = *NewTabletConfig;
+        LastSentConfigVersion = NewTabletConfig->GetVersion();
+    }
 
     if (MirroredOffsetToSend) {
         event->MirroredOffset = *MirroredOffsetToSend;
         MirroredOffsetToSend = Nothing();
     }
+
+    YDB_LOG_DEBUG("Sending replication data to consumers",
+        {"logPrefix", NPQ_LOG_PREFIX},
+        {"offsetsByConsumersToSend", FormatOffsetsByConsumers(offsetsByConsumersToSend)},
+        {"ReplicatedOffsetsByConsumers", FormatOffsetsByConsumers(ReplicatedOffsetsByConsumers)},
+        {"OffsetsByConsumers", FormatOffsetsByConsumers(OffsetsByConsumers)},
+        {"MirroredOffsetToSend", event->MirroredOffset ? ToString(*event->MirroredOffset) : "none"},
+        {"NewTabletConfig", event->TabletConfig ? event->TabletConfig->DebugString() : "none"});
 
     ctx.Send(PartitionActor, event.Release());
 }
@@ -567,7 +622,18 @@ void TMirrorer::Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx
     TryToSendReplicationData(ctx);
 }
 
-void TMirrorer::HandleInitCredentials(TEvPQ::TEvInitCredentials::TPtr& /*ev*/, const TActorContext& ctx) {
+void TMirrorer::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
+    // The new balancer needs pending configs even if they were sent to its predecessor.
+    LastSentConfigVersion = Nothing();
+    TryToSendReplicationData(ctx);
+}
+
+void TMirrorer::HandleInitCredentials(TEvPQ::TEvInitCredentials::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Cookie != 0 && ev->Cookie != CredentialsGeneration) {
+        YDB_LOG_DEBUG("Ignoring stale credentials init",
+            {"logPrefix", NPQ_LOG_PREFIX}, {"cookie", ev->Cookie}, {"generation", CredentialsGeneration});
+        return;
+    }
     if (CredentialsRequestInFlight) {
         YDB_LOG_WARN("Credentials request already inflight",
             {"logPrefix", NPQ_LOG_PREFIX});
@@ -578,35 +644,28 @@ void TMirrorer::HandleInitCredentials(TEvPQ::TEvInitCredentials::TPtr& /*ev*/, c
 
     auto factory = AppData(ctx)->PersQueueMirrorReaderFactory;
     PQ_ENSURE(factory);
-    auto future = factory->GetCredentialsProvider(Config.GetCredentials());
-    future.Subscribe(
-        [
-            actorSystem = ctx.ActorSystem(),
-            selfId = SelfId()
-        ](const NThreading::TFuture<NYdb::TCredentialsProviderFactoryPtr>& result) {
-            THolder<TEvPQ::TEvCredentialsCreated> ev;
-            if (result.HasException()) {
-                TString error;
-                try {
-                    result.TryRethrow();
-                } catch(...) {
-                    error = CurrentExceptionMessage();
-                }
-                ev = MakeHolder<TEvPQ::TEvCredentialsCreated>(error);
-            } else {
-                ev = MakeHolder<TEvPQ::TEvCredentialsCreated>(result.GetValue());
-            }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release()));
-        }
-    );
+    CredentialsInitializer = ctx.Register(CreateMirrorCredentialsInitializer(
+        SelfId(), CredentialsGeneration, Config.GetCredentials(),
+        NPersQueue::NormalizeFullPath(TopicConverter->GetDatabase().GetOrElse(TString())),
+        TopicConverter->GetPrimaryPath(), factory
+    ));
     CredentialsRequestInFlight = true;
 }
 
 void TMirrorer::HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Cookie != 0 && ev->Cookie != CredentialsGeneration) {
+        YDB_LOG_DEBUG("Ignoring stale credentials",
+            {"logPrefix", NPQ_LOG_PREFIX}, {"cookie", ev->Cookie}, {"generation", CredentialsGeneration});
+        return;
+    }
+    CredentialsInitializer = {};
     CredentialsRequestInFlight = false;
     if (ev->Get()->Error) {
         ProcessError(ctx, TStringBuilder() << "cannot initialize credentials provider: " << ev->Get()->Error.value());
-        ScheduleWithIncreasingTimeout<TEvPQ::TEvInitCredentials>(SelfId(), ConsumerInitInterval, CONSUMER_INIT_INTERVAL_MAX, ctx);
+        ctx.Schedule(ConsumerInitInterval, std::make_unique<IEventHandle>(
+            SelfId(), SelfId(), new TEvPQ::TEvInitCredentials(), 0, CredentialsGeneration
+        ));
+        ConsumerInitInterval = Min(ConsumerInitInterval * 2, CONSUMER_INIT_INTERVAL_MAX);
         return;
     }
 
@@ -641,8 +700,13 @@ void TMirrorer::HandleWakeup(const TActorContext& ctx) {
     TryToSendReplicationData(ctx);
 }
 
-void TMirrorer::CreateConsumer(TEvPQ::TEvCreateConsumer::TPtr&, const TActorContext& ctx) {
-    if (CredentialsRequestInFlight) {
+void TMirrorer::CreateConsumer(TEvPQ::TEvCreateConsumer::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Cookie != CredentialsGeneration) {
+        YDB_LOG_DEBUG("Ignoring stale consumer creation",
+            {"logPrefix", NPQ_LOG_PREFIX}, {"cookie", ev->Cookie}, {"generation", CredentialsGeneration});
+        return;
+    }
+    if (CredentialsRequestInFlight || !CredentialsProvider) {
         // защита от гонки между TEvInitCredentials, TEvCredentialsCreated и TEvCreateConsumer
         // когда придёт TEvCredentialsCreated актор ещё раз отправит себе TEvCreateConsumer
         YDB_LOG_WARN("Wait for credentials response",
@@ -748,7 +812,8 @@ static EStaleReadStatus ReadSessionStaleStatus(const TActorContext& ctx, bool ha
 }
 
 void TMirrorer::TryUpdateWriteTimetsamp(const TActorContext &ctx) {
-    if (!Config.GetSyncWriteTime() || WriteRequestInFlight || !StreamStatus) {
+    // SyncWriteTime removed; mirrored topics always sync source write-time watermark.
+    if (WriteRequestInFlight || !StreamStatus) {
         return;
     }
     const EStaleReadStatus staleStatus = ReadSessionStaleStatus(ctx, LastReadOffset.Defined(), LastInitStageTimestamp, StreamStatus.Get());
@@ -779,11 +844,26 @@ void TMirrorer::AddMessagesToQueue(
                     {"replicationData", replicationData.DebugString()});
 
                 for (const auto& [consumer, offset] : replicationData.GetOffsetsByConsumers()) {
-                    auto& pendingOffset = OffsetsByConsumers[consumer];
-                    pendingOffset = Max(pendingOffset, offset);
+                    OffsetsByConsumers[consumer] = offset;
+                }
+                if (replicationData.HasConfig()) {
+                    NewTabletConfig = std::move(*replicationData.MutableConfig());
+
+                    // A later config change replays cached offsets. Do not replay a dropped
+                    // consumer's progress if the source reuses its name.
+                    y_absl::flat_hash_set<TStringBuf> consumers;
+                    for (const auto& consumer : NewTabletConfig->GetConsumers()) {
+                        consumers.insert(consumer.GetName());
+                    }
+                    const auto dropped = [&](const auto& entry) {
+                        return !consumers.contains(entry.first);
+                    };
+                    y_absl::erase_if(OffsetsByConsumers, dropped);
+                    y_absl::erase_if(ReplicatedOffsetsByConsumers, dropped);
                 }
             } else {
-                LOG_E("Failed to parse replication service message, payloadSize: " << msg.GetData().size());
+                YDB_LOG_ERROR("Failed to parse replication service message",
+                    {"logPrefix", NPQ_LOG_PREFIX}, {"payloadSize", msg.GetData().size()});
             }
             continue;
         }
@@ -817,7 +897,7 @@ void TMirrorer::ScheduleConsumerCreation(const TActorContext& ctx) {
 
     YDB_LOG_NOTICE("Schedule consumer creation",
         {"logPrefix", NPQ_LOG_PREFIX});
-    ScheduleWithIncreasingTimeout<TEvPQ::TEvCreateConsumer>(SelfId(), ConsumerInitInterval, CONSUMER_INIT_INTERVAL_MAX, ctx);
+    ScheduleWithIncreasingTimeout<TEvPQ::TEvCreateConsumer>(SelfId(), ConsumerInitInterval, CONSUMER_INIT_INTERVAL_MAX, ctx, CredentialsGeneration);
 }
 
 TString TMirrorer::BuildLogPrefix() const {

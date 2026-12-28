@@ -43,6 +43,8 @@ ui32 TSelectBuilder::AddFactory(const TStringBuf& udafName, size_t paramCount) {
 
 TString TSelectBuilder::Build(const TStringBuf& table, std::optional<ui64> tabletId) const {
     TStringBuilder res;
+    // Bound the total in-flight data per node pair when many scans send large partial aggregates.
+    res << "PRAGMA ydb.DqChannelVersion = \"2\";\n";
     for (const auto& [udaf, factory] : Udaf2Factory) {
         TStringBuilder paramsStr;
         for (size_t i = 0; i < factory.ParamCount; ++i) {

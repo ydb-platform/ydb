@@ -103,7 +103,7 @@ std::pair<absl::flat_hash_map<TString, ui64>, absl::flat_hash_map<TString, bool>
         const TString cluster = StripString(TString(name));
         value = StripString(value);
         ui64 weight = 0;
-        if (cluster.empty() || !TryFromString(value, weight) || weights.contains(cluster)) {
+        if (cluster.empty() || !TryFromString(value, weight)) {
             if (!cluster.empty() && value == "-") {
                 clusterClientWriteOverrides[cluster] = false;
             } else if (!cluster.empty() && value == "+") {

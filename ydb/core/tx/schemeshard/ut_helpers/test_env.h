@@ -43,6 +43,8 @@ namespace NSchemeShardUT_Private {
         OPTION(bool, EnableFulltextIndexPrefix, true);
         OPTION(bool, EnableFulltextIndexRowId, true);
         OPTION(std::optional<bool>, EnableCompactFulltextIndex, std::nullopt);
+        OPTION(std::optional<bool>, EnableFulltextIndexTtl, std::nullopt);
+        OPTION(bool, EnableVectorIndexTtl, false);
         OPTION(bool, EnableSuperLemmer, false);
         OPTION(std::optional<bool>, EnablePersistentQueryStats, std::nullopt);
         OPTION(std::optional<bool>, EnablePersistentPartitionStats, std::nullopt);
@@ -129,6 +131,7 @@ namespace NSchemeShardUT_Private {
             TSchemeShardFactory ssFactory = &CreateFlatTxSchemeShard, std::shared_ptr<NKikimr::NDataShard::IExportFactory> dsExportFactory = {});
 
         TFakeHiveState::TPtr GetHiveState() const;
+        ui64 GetCoordinatorStep() const { return CoordinatorState->CurrentStep; }
         TAutoPtr<ITabletScheduledEventsGuard> EnableSchemeshardPipeRetries(TTestActorRuntime& runtime);
         ui32 ReliablePropose(TTestActorRuntime& runtime, TEvSchemeShard::TEvModifySchemeTransaction* evTx, const TVector<TEvSchemeShard::EStatus>& expectedResults = {NKikimrScheme::StatusAccepted});
         ui32 ReliablePropose(TTestActorRuntime& runtime, TEvSchemeShard::TEvCancelTx* evTx, const TVector<TEvSchemeShard::EStatus>& expectedResults = {NKikimrScheme::StatusAccepted});

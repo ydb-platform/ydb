@@ -8,6 +8,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
 #include <util/generic/string.h>
+#include <util/generic/maybe.h>
 
 namespace NKikimr {
 namespace NPQ {
@@ -29,7 +30,9 @@ public:
         std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionSplit> splits,
         std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionMerge> merges,
         std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionBoundary> setBoundaries,
-        const NActors::TActorId& parentActorId);
+        const NActors::TActorId& parentActorId,
+        TMaybe<NKikimrPQ::TPQTabletConfig> tabletConfig = Nothing(),
+        TMaybe<ui32> totalGroupCount = Nothing());
 
 public:
     void Bootstrap(const NActors::TActorContext &ctx);
@@ -62,6 +65,8 @@ private:
     const std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionSplit> Splits;
     const std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionMerge> Merges;
     const std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionBoundary> SetBoundaries;
+    TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    const TMaybe<ui32> TotalGroupCount;
     NActors::TActorId ParentActorId;
     NActors::TActorId SchemePipeActorId;
 };

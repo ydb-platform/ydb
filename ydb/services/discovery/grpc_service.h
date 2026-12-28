@@ -22,7 +22,13 @@ namespace NGRpcService {
      using TGrpcServiceBase<Ydb::Discovery::V1::DiscoveryService>::TGrpcServiceBase;
 
   private:
-     void SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger);
+     void SetServerOptions(const NYdbGrpc::TServerOptions& options) override {
+         TGrpcServiceBase::SetServerOptions(options);
+         MaxInFlight_ = options.MaxGlobalRequestInFlight;
+     }
+
+     size_t MaxInFlight_ = 0;
+     void SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) override;
  };
 
 } // namespace NGRpcService

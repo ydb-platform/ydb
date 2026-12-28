@@ -1,16 +1,48 @@
 #include "common.h"
 
+#include <ydb/core/base/feature_flags_service.h>
+#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
 #include <ydb/core/sys_view/common/registry.h>
+#include <ydb/library/actors/core/mon.h>
 #include <ydb/library/testlib/s3_recipe_helper/s3_recipe_helper.h>
 #include <ydb/library/testlib/solomon_helpers/solomon_emulator_helpers.h>
+#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/public/lib/ydb_cli/commands/interactive/common/json_utils.h>
 
 #include <fmt/format.h>
 
 #include <random>
+
+namespace {
+
+struct TMockMonHttpRequest : NMonitoring::IMonHttpRequest {
+    TCgiParameters Params_;
+
+    explicit TMockMonHttpRequest(const TString& params) {
+        Params_.Scan(params);
+    }
+
+    const TCgiParameters& GetParams() const override { return Params_; }
+    IOutputStream& Output() override { Y_ABORT("Not implemented"); }
+    HTTP_METHOD GetMethod() const override { Y_ABORT("Not implemented"); }
+    TStringBuf GetPath() const override { Y_ABORT("Not implemented"); }
+    TStringBuf GetPathInfo() const override { Y_ABORT("Not implemented"); }
+    TStringBuf GetUri() const override { Y_ABORT("Not implemented"); }
+    const TCgiParameters& GetPostParams() const override { Y_ABORT("Not implemented"); }
+    TStringBuf GetPostContent() const override { Y_ABORT("Not implemented"); }
+    const THttpHeaders& GetHeaders() const override { Y_ABORT("Not implemented"); }
+    TStringBuf GetHeader(TStringBuf) const override { Y_ABORT("Not implemented"); }
+    TStringBuf GetCookie(TStringBuf) const override { Y_ABORT("Not implemented"); }
+    TString GetRemoteAddr() const override { Y_ABORT("Not implemented"); }
+    TString GetServiceTitle() const override { Y_ABORT("Not implemented"); }
+    NMonitoring::IMonPage* GetPage() const override { Y_ABORT("Not implemented"); }
+    NMonitoring::IMonHttpRequest* MakeChild(NMonitoring::IMonPage*, const TString&) const override { Y_ABORT("Not implemented"); }
+};
+
+} // namespace
 
 namespace NKikimr::NKqp {
 
@@ -22,7 +54,141 @@ using namespace NTestUtils;
 using namespace NFederatedQueryTest;
 using namespace NYdb::NConsoleClient::NAi;
 
+namespace {
+
+class THoppingWindowTestFixture : public TStreamingTestFixture {
+public:
+    void Init(bool enabled, bool watermarks = false) {
+        auto& config = SetupAppConfig();
+        config.MutableFeatureFlags()->SetEnableHoppingWindowStartCheck(enabled);
+        config.MutableTableServiceConfig()->SetEnableWatermarks(watermarks);
+        config.MutableTableServiceConfig()->SetEnableWatermarksAdvanced(watermarks);
+        CreateTopic("hoppingInput");
+        CreatePqSource("hoppingSource");
+    }
+
+    void WriteEvent(i32 key, TInstant time) {
+        WriteTopicMessage("hoppingInput", fmt::format(R"({{"Key":{},"Ts":"{}"}})", key, time.ToString()));
+    }
+
+    void WaitCheckpoint() {
+        const auto completed = GetCounters()->GetSubgroup("subsystem", "checkpoint_coordinator")
+            ->GetCounter("CompletedCheckpoints", true);
+        const auto initial = completed->Val();
+        NTestUtils::WaitFor(TDuration::Seconds(15), "hopping state and source offsets checkpointed", [&](TString& error) {
+            error = TStringBuilder() << "Completed " << completed->Val() << ", need " << initial + 2;
+            return completed->Val() >= initial + 2;
+        });
+    }
+
+    void CheckEvictedKeysAfterRestart(bool watermarks) {
+        Init(/* enabled */ true, watermarks);
+        CreateTopic("hoppingOutput");
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY hoppingQuery AS DO BEGIN
+                PRAGMA ydb.MaxTasksPerStage = "1";
+                PRAGMA ydb.OverridePlanner = @@ [
+                    {{ "tx": 0, "stage": 0, "tasks": 1 }},
+                    {{ "tx": 0, "stage": 1, "tasks": 1 }}
+                ] @@;
+                $windows = SELECT Key, COUNT(*) AS Count, HOP_START() AS Ts
+                    FROM hoppingSource.hoppingInput WITH (
+                        FORMAT = "json_each_row", SCHEMA (Key Int32 NOT NULL, Ts String NOT NULL) {}
+                    )
+                    GROUP BY {}, Key;
+                INSERT INTO hoppingSource.hoppingOutput
+                    SELECT Unwrap(CAST(Key AS String) || ":" || CAST(Count AS String) || ":" || CAST(Ts AS String))
+                    FROM $windows;
+            END DO
+        )", watermarks
+                ? R"(, WATERMARK = CAST(Ts AS Timestamp) - Interval("PT0S"), WATERMARK_IDLE_TIMEOUT = "PT1H")"
+                : "",
+            watermarks
+                ? R"(HoppingWindow(Unwrap(CAST(Ts AS Timestamp)), "PT1S", "PT1S"))"
+                : R"(HOP(Unwrap(CAST(Ts AS Timestamp)), "PT1S", "PT1S", "PT0S"))"));
+
+        // Keep explicit event-time watermarks within the source's five-minute future limit.
+        const auto base = TInstant::Seconds(TInstant::Now().Seconds());
+        const auto output = [&](i32 key, ui64 count, ui64 second) {
+            return fmt::format("{}:{}:{}", key, count, (base + TDuration::Seconds(second)).ToStringUpToSeconds());
+        };
+        std::vector<std::string> expected = {output(1, 1, 0)};
+        WriteEvent(1, base);
+        WriteEvent(2, base + TDuration::Seconds(20));
+        ReadTopicMessages("hoppingOutput", expected);
+
+        // Key 1 has been removed after its window closed. Neither it nor a new
+        // key may recreate a window behind the global event-time frontier.
+        WriteEvent(1, base);
+        WriteEvent(3, base);
+        WriteEvent(2, base + TDuration::Seconds(40));
+        expected.push_back(output(2, 1, 20));
+        ReadTopicMessages("hoppingOutput", expected);
+        WaitCheckpoint();
+        ExecQuery("ALTER STREAMING QUERY hoppingQuery SET (RUN = FALSE)");
+        CheckScriptExecutionsCount(1, 0);
+
+        // No new watermark has arrived after restart: the restored minimum
+        // window start must reject both returning and previously unseen keys.
+        WriteEvent(1, base);
+        WriteEvent(4, base);
+        WriteEvent(2, base + TDuration::Seconds(40));
+        WriteEvent(2, base + TDuration::Seconds(60));
+        ExecQuery("ALTER STREAMING QUERY hoppingQuery SET (RUN = TRUE)");
+        CheckScriptExecutionsCount(2, 1);
+        expected.push_back(output(2, 2, 40)); // The open aggregate must also survive the checkpoint.
+        ReadTopicMessages("hoppingOutput", expected);
+        WaitCheckpoint();
+        EnsureTopicEndOffset("hoppingOutput", expected.size());
+    }
+};
+
+} // anonymous namespace
+
 Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
+    Y_UNIT_TEST_TWIN_F(HoppingEvictedKeysInOrdinaryQuery, Enabled, THoppingWindowTestFixture) {
+        Init(Enabled);
+        const auto base = TInstant::ParseIso8601("2026-09-24T00:00:00Z");
+        for (ui32 day = 1; day <= 3; ++day) {
+            WriteEvent(1, base);
+            WriteEvent(2, base + TDuration::Days(day));
+        }
+        const auto results = ExecQuery(R"(
+            PRAGMA ydb.MaxTasksPerStage = "1";
+            PRAGMA ydb.OverridePlanner = @@ [
+                { "tx": 0, "stage": 0, "tasks": 1 },
+                { "tx": 0, "stage": 1, "tasks": 1 }
+            ] @@;
+            SELECT Key, COUNT(*) AS Count, HOP_START() AS Ts
+            FROM hoppingSource.hoppingInput WITH (
+                FORMAT = "json_each_row", SCHEMA (Key Int32 NOT NULL, Ts String NOT NULL)
+            )
+            GROUP BY HOP(Unwrap(CAST(Ts AS Timestamp)), "PT1S", "PT1S", "PT0S"), Key
+            ORDER BY Key, Ts;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        std::vector<std::pair<i32, TInstant>> expected;
+        // With the flag disabled, preserve the old behavior, including reopening
+        // the same already emitted window for key 1 on every late event.
+        for (ui32 i = 0; i < (Enabled ? 1 : 3); ++i) {
+            expected.emplace_back(1, base);
+        }
+        for (ui32 day = 1; day <= 3; ++day) {
+            expected.emplace_back(2, base + TDuration::Days(day));
+        }
+        size_t index = 0;
+        CheckScriptResult(results.front(), 3, expected.size(), [&](NYdb::TResultSetParser& row) {
+            UNIT_ASSERT_VALUES_EQUAL(row.ColumnParser("Key").GetInt32(), expected[index].first);
+            UNIT_ASSERT_VALUES_EQUAL(row.ColumnParser("Count").GetUint64(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(*row.ColumnParser("Ts").GetOptionalTimestamp(), expected[index].second);
+            ++index;
+        });
+    }
+
+    Y_UNIT_TEST_TWIN_F(HoppingEvictedKeysBeforeAndAfterRestart, Watermarks, THoppingWindowTestFixture) {
+        CheckEvictedKeysAfterRestart(Watermarks);
+    }
+
     Y_UNIT_TEST_F(CreateAndAlterStreamingQuery, TStreamingWithSchemaSecretsTestFixture) {
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
 
@@ -1665,6 +1831,151 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         Sleep(TDuration::Seconds(1));
     }
 
+    Y_UNIT_TEST_OCTET_F(StreamingQueryWithStreamLookupJoinLocalTable, WithFeatureFlag, WithFullscanFlag, WithColumns, TStreamingTestFixture) {
+        if (!WithFeatureFlag && (WithFullscanFlag || WithColumns)) {
+            // legal, but nothing to check
+            return;
+        }
+        LogSettings
+            .AddLogPriority(NKikimrServices::KQP_COMPUTE, NLog::PRI_TRACE);
+        {
+            auto& setupAppConfig = SetupAppConfig();
+            setupAppConfig.MutableQueryServiceConfig()->SetProgressStatsPeriodMs(0);
+            setupAppConfig.MutableTableServiceConfig()->SetEnableDqSourceStreamLookupJoin(true);
+            setupAppConfig.MutableFeatureFlags()->SetEnableDqSourceStreamLookupJoinLocalLookups(WithFeatureFlag);
+            setupAppConfig.MutableFeatureFlags()->SetEnableDqSourceStreamLookupJoinFullscan(WithFullscanFlag);
+            setupAppConfig.MutableFeatureFlags()->SetEnableNodeShutdownHints(true);
+        }
+
+        const auto pqGateway = SetupMockPqGateway();
+
+        constexpr char inputTopicName[] = "sljInputTopicName";
+        constexpr char outputTopicName[] = "sljOutputTopicName";
+        CreateTopic(inputTopicName);
+        CreateTopic(outputTopicName);
+
+        constexpr char pqSourceName[] = "pqSourceName";
+        CreatePqSource(pqSourceName);
+
+        constexpr char ydbTable[] = "lookup";
+        ExecQuery(fmt::format(R"(
+            CREATE TABLE `{table}` (
+                fqdn String NOT NULL,
+                payload String,
+                PRIMARY KEY (fqdn)
+            ) {with_columns})",
+            "table"_a = ydbTable,
+            "with_columns"_a = WithColumns ? "WITH (STORE = COLUMN)" : ""
+        ));
+
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host1.example.com", "P1"))",
+            "table"_a = ydbTable
+        ));
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host3.example.com", "P3"))",
+            "table"_a = ydbTable
+        ));
+
+        constexpr char queryName[] = "streamingQuery";
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $ydb_lookup = SELECT * FROM `{ydb_table}`;
+
+                $pq_source = SELECT * FROM `{pq_source}`.`{input_topic}` WITH (
+                    FORMAT = "json_each_row",
+                    SCHEMA (
+                        time Int32 NOT NULL,
+                        event String,
+                        host String
+                    )
+                );
+
+                $joined = SELECT l.payload AS payload, p.* FROM $pq_source AS p
+                LEFT JOIN /*+ streamlookup(TTL 1) */ ANY $ydb_lookup AS l
+                ON (l.fqdn = p.host);
+
+                INSERT INTO `{pq_source}`.`{output_topic}`
+                SELECT Unwrap(event || "-" || (payload ?? "NULL")) FROM $joined
+            END DO;)",
+            "query_name"_a = queryName,
+            "pq_source"_a = pqSourceName,
+            "ydb_table"_a = ydbTable,
+            "input_topic"_a = inputTopicName,
+            "output_topic"_a = outputTopicName
+        ),
+        WithFeatureFlag ? EStatus::SUCCESS : EStatus::GENERIC_ERROR,
+        WithFeatureFlag ? "" : "local table lookups are disabled. Please contact your system administrator to enable it");
+        if (!WithFeatureFlag) {
+            return;
+        }
+
+        CheckScriptExecutionsCount(1, 1);
+
+        auto readSession = pqGateway->WaitReadSession(inputTopicName);
+        const std::vector<IMockPqReadSession::TMessage> sampleMessages = {
+            {0, R"({"time": 0, "event": "A", "host": "host1.example.com"})"},
+            {1, R"({"time": 1, "event": "B", "host": "host3.example.com"})"},
+            {2, R"({"time": 2, "event": "A", "host": "host1.example.com"})"},
+            {2, R"({"time": 2, "event": "C", "host": "host2.example.com"})"},
+        };
+        readSession->AddDataReceivedEvent(sampleMessages);
+
+        const std::vector<TString> sampleResult = {"A-P1", "B-P3", "A-P1", "C-NULL"};
+        pqGateway->WaitWriteSession(outputTopicName)->ExpectMessages(sampleResult);
+
+        readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, {NIssue::TIssue("Test pq session failure")});
+
+        readSession = pqGateway->WaitReadSession(inputTopicName);
+        readSession->AddDataReceivedEvent(sampleMessages);
+        auto writeSession = pqGateway->WaitWriteSession(outputTopicName);
+        writeSession->ExpectMessages(sampleResult);
+
+        Sleep(TDuration::Seconds(2));
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host1.example.com", "P4"))",
+            "table"_a = ydbTable
+        ));
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host2.example.com", "P5"))",
+            "table"_a = ydbTable
+        ));
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host3.example.com", "P6"))",
+            "table"_a = ydbTable
+        ));
+        readSession->AddDataReceivedEvent(sampleMessages);
+        writeSession->ExpectMessages({"A-P4", "B-P6", "A-P4", "C-P5"});
+
+        {
+            TMockMonHttpRequest monReq("force_shutdown=all");
+            auto edgeActor = GetRuntime().AllocateEdgeActor();
+            auto kqpProxy = NKikimr::NKqp::MakeKqpProxyID(GetRuntime().GetNodeId(0));
+            GetRuntime().Send(kqpProxy, edgeActor, new NActors::NMon::TEvHttpInfo(monReq));
+            GetRuntime().template GrabEdgeEvent<NActors::NMon::TEvHttpInfoRes>(edgeActor, TDuration::Seconds(5));
+        }
+
+        Sleep(TDuration::Seconds(2));
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host1.example.com", "P7"))",
+            "table"_a = ydbTable
+        ));
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host2.example.com", "P8"))",
+            "table"_a = ydbTable
+        ));
+        ExecQuery(fmt::format(R"(UPSERT INTO `{table}` (fqdn, payload) VALUES ("host3.example.com", "P9"))",
+            "table"_a = ydbTable
+        ));
+        readSession->AddDataReceivedEvent(sampleMessages);
+        writeSession->ExpectMessages({"A-P7", "B-P9", "A-P7", "C-P8"});
+
+        CheckScriptExecutionsCount(1, 1);
+        const auto results = ExecQuery(
+            "SELECT ast_compressed FROM `.metadata/script_executions`;"
+        );
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        CheckScriptResult(results[0], 1, 1, [](TResultSetParser& result) {
+            const auto& ast = result.ColumnParser(0).GetOptionalString();
+            UNIT_ASSERT(ast);
+            UNIT_ASSERT_STRING_CONTAINS(*ast, "DqCnStreamLookup");
+        });
+    }
+
     Y_UNIT_TEST_F(StreamingQueryWithLocalYdbJoin, TStreamingTestFixture) {
         constexpr char inputTopicName[] = "streamingQueryWithLocalYdbJoinInputTopic";
         constexpr char outputTopicName[] = "streamingQueryWithLocalYdbJoinOutputTopic";
@@ -1852,8 +2163,17 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
     Y_UNIT_TEST_F(StreamingQueryUnderSecureScriptExecutions, TStreamingTestFixture) {
         auto& appConfig = SetupAppConfig();
-        appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(true);
-        GetRuntime().GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(true);
+        appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(false);
+        auto& runtime = GetRuntime();
+        const TVector<TString> admins = { BUILTIN_ACL_ROOT, "maintenance@" BUILTIN_ACL_DOMAIN };
+        runtime.GetAppData().AdministrationAllowedSIDs = admins;
+
+        const auto switchAccess = [&](bool allowed) {
+            appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(!allowed);
+            runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(!allowed);
+            runtime.Send(MakeKqpProxyID(runtime.GetNodeId()), runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());
+            UpdateConfig(appConfig);
+        };
 
         constexpr char inputTopicName[] = "streamingQueryUnderSecureScriptExecutionsInputTopic";
         constexpr char outputTopicName[] = "streamingQueryUnderSecureScriptExecutionsOutputTopic";
@@ -1876,7 +2196,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             "output_topic"_a = outputTopicName
         ));
 
-        Sleep(TDuration::Seconds(1));
+        switchAccess(/* allowed */ false);
         WriteTopicMessage(inputTopicName, R"({"key": "key1", "value": "value1"})");
         ReadTopicMessage(outputTopicName, R"({"key": "key1", "value": "value1"})");
 
@@ -1917,50 +2237,64 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             UNIT_ASSERT_VALUES_EQUAL(result.GetList().size(), 0);
         }
 
-        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
-        ExecQuery("GRANT ALL ON `/Root/.metadata` TO `" BUILTIN_ACL_ROOT "`");
-        ExecQuery("GRANT ALL ON `/Root/.metadata/streaming` TO `" BUILTIN_ACL_ROOT "`");
+        constexpr char reader[] = "reader@" BUILTIN_ACL_DOMAIN;
+        for (const auto* path : { "/Root", "/Root/.metadata", "/Root/.metadata/streaming" }) {
+            ExecQuery(fmt::format("GRANT ALL ON `{path}` TO `{sid}`", "path"_a = path, "sid"_a = reader));
+        }
 
-        const auto testNoAccess = [&]() {
-            ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/queries`", EStatus::SCHEME_ERROR, "Cannot find table");
-            ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/checkpoints/checkpoints_metadata`", EStatus::SCHEME_ERROR, "Cannot find table");
+        auto readerClient = GetKikimrRunner()->GetQueryClient(TClientSettings().AuthToken(reader));
+        const auto checkInheritedAccess = [&](bool allowed) {
+            for (const auto* table : { "queries", "checkpoints/checkpoints_metadata" }) {
+                const auto sql = fmt::format("SELECT COUNT(*) FROM `.metadata/streaming/{table}`", "table"_a = table);
+                WaitFor(TEST_OPERATION_TIMEOUT, TString(sql), [&](TString& error) {
+                    const auto result = readerClient.ExecuteQuery(sql, TTxControl::NoTx()).ExtractValueSync();
+                    error = result.GetIssues().ToString();
+                    return allowed ? result.IsSuccess() : result.GetStatus() == EStatus::SCHEME_ERROR && error.Contains("Cannot find table");
+                });
+            }
         };
-        const auto testAccessAllowed = [&]() {
-            const auto& resultQueries = ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/queries`");
-            UNIT_ASSERT_VALUES_EQUAL(resultQueries.size(), 1);
+        const auto checkAdminAccess = [&]() {
+            const auto edge = runtime.AllocateEdgeActor();
+            runtime.Send(
+                NYql::NDq::MakeCheckpointStorageID(), edge, new NFq::TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest("acl-test"));
+            const auto response =
+                runtime.GrabEdgeEvent<NFq::TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse>(edge, TEST_OPERATION_TIMEOUT);
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_C(!response->Get()->Issues, response->Get()->Issues.ToOneLineString());
 
-            CheckScriptResult(resultQueries[0], 1, 1, [](TResultSetParser& parser) {
-                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser(0).GetUint64(), 1);
-            });
+            for (const auto& sid : admins) {
+                auto client = GetKikimrRunner()->GetQueryClient(TClientSettings().AuthToken(sid));
 
-            const auto& resultCheckpoints = ExecQuery("SELECT COUNT(*) FROM `.metadata/streaming/checkpoints/checkpoints_metadata`");
-            UNIT_ASSERT_VALUES_EQUAL(resultCheckpoints.size(), 1);
-        };
-        const auto switchAccess = [&](bool allowed) {
-            auto& runtime = GetRuntime();
-            runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(!allowed);
-
-            appConfig.MutableFeatureFlags()->SetEnableSecureScriptExecutions(!allowed);
-
-            UpdateConfig(appConfig);
-
-            Sleep(TDuration::Seconds(1));
-
-            ExecQuery(fmt::format(R"(
-                ALTER STREAMING QUERY `{query_name}` SET (
-                    RUN = FALSE
-                ))",
-                "query_name"_a = queryName
-            ));
+                for (const auto* table : { "queries", "checkpoints/coordinators_sync", "checkpoints/checkpoints_metadata",
+                         "checkpoints/checkpoints_graphs_description", "checkpoints/states" }) {
+                    const auto sql =
+                        fmt::format("SELECT COUNT(*) FROM `.metadata/streaming/{table}`; DELETE FROM `.metadata/streaming/{table}` WHERE FALSE",
+                            "table"_a = table);
+                    const auto result = client.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+                }
+            }
         };
 
-        testNoAccess();
+        checkAdminAccess();
+        checkInheritedAccess(/* allowed */ false);
 
         switchAccess(/* allowed */ true);
-        testAccessAllowed();
+        checkInheritedAccess(/* allowed */ true);
+        checkAdminAccess();
+        ExecQuery("ALTER STREAMING QUERY streamingQuery SET (RUN = TRUE)");
 
         switchAccess(/* allowed */ false);
-        testNoAccess();
+        switchAccess(/* allowed */ true);
+        switchAccess(/* allowed */ false);
+        const auto disposition = TInstant::Now();
+        const std::string message = R"({"key": "key2", "value": "value2"})";
+        WriteTopicMessage(inputTopicName, message);
+        ReadTopicMessage(outputTopicName, message, disposition);
+        ExecQuery("ALTER STREAMING QUERY streamingQuery SET (RUN = FALSE)");
+        checkAdminAccess();
+        checkInheritedAccess(/* allowed */ false);
+        ExecQuery("DROP STREAMING QUERY streamingQuery");
     }
 
     Y_UNIT_TEST_F(OffsetsRecoveryAfterManualAndInternalRetry, TStreamingTestFixture) {
@@ -2131,10 +2465,10 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         ReadTopicMessage(outputTopicName, "A-2025-08-24T00:00:00.000000Z-P1-1");
 
         Sleep(TDuration::Seconds(2));
-        auto readDisposition = TInstant::Now();
+        const auto readDisposition = TInstant::Now();
 
-        // Write failure message for key B
-        WriteTopicMessage(inputTopicName, R"({"time": "2025-08-24T00:00:00.000000Z", "event": "B", "host": "host2.example.com"})");
+        // Keep the failure message in the open window so it is not dropped as late after recovery.
+        WriteTopicMessage(inputTopicName, R"({"time": "2025-08-25T00:00:00.000000Z", "event": "B", "host": "host2.example.com"})");
 
         // Wait script execution retry
         WaitFor(TDuration::Seconds(10), "wait retry", [&](TString& error) {
@@ -2162,18 +2496,14 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 {"fqdn": "host2.example.com", "payload": "P2"             })");
         Sleep(TDuration::Seconds(2));
 
-        // Check that offset is restored
+        // Both B messages must be counted after the failed message is replayed from the restored offset.
         WriteTopicMessage(inputTopicName, R"({"time": "2025-08-25T00:00:00.000000Z", "event": "B", "host": "host2.example.com"})");
-        ReadTopicMessage(outputTopicName, "B-2025-08-24T00:00:00.000000Z-P2-1", readDisposition);
 
-        Sleep(TDuration::Seconds(1));
-        readDisposition = TInstant::Now();
-
-        // Check that HOP state is restored
+        // Close the window and check both the restored HOP state for A and the replayed input for B.
         WriteTopicMessage(inputTopicName, R"({"time": "2025-08-26T00:00:00.000000Z", "event": "A", "host": "host1.example.com"})");
         ReadTopicMessages(outputTopicName, {
             "A-2025-08-25T00:00:00.000000Z-P1-1",
-            "B-2025-08-25T00:00:00.000000Z-P2-1"
+            "B-2025-08-25T00:00:00.000000Z-P2-2"
         }, readDisposition, /* sort */ true);
     }
 

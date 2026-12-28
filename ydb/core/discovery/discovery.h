@@ -3,6 +3,7 @@
 #include <ydb/core/base/events.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/bridge.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -15,6 +16,8 @@ struct TEvDiscovery {
     enum EEv {
         EvError = EventSpaceBegin(TKikimrEvents::ES_DISCOVERY),
         EvDiscoveryData,
+        EvTriggerRediscovery,
+        EvRediscoveryComplete,
         EvEnd
     };
 
@@ -24,6 +27,7 @@ struct TEvDiscovery {
             RESOLVE_ERROR,
             DATABASE_NOT_EXIST,
             ACCESS_DENIED,
+            REDISCOVERY_REQUESTED,
         };
 
         EStatus Status;
@@ -35,6 +39,16 @@ struct TEvDiscovery {
         {
         }
     };
+
+    struct TEvTriggerRediscovery : public TEventLocal<TEvTriggerRediscovery, EvTriggerRediscovery> {
+        explicit TEvTriggerRediscovery(TPathId databaseId)
+            : DatabaseId(databaseId)
+        {}
+
+        const TPathId DatabaseId;
+    };
+
+    struct TEvRediscoveryComplete : public TEventLocal<TEvRediscoveryComplete, EvRediscoveryComplete> {};
 
     struct TEvDiscoveryData : public TEventLocal<TEvDiscoveryData, EvDiscoveryData> {
         TString CachedMessage;
@@ -48,8 +62,17 @@ struct TEvDiscovery {
 
 namespace NDiscovery {
 
+struct TDiscoveryPoll {
+    TString SnapshotHash;
+    bool Ssl = false;
+    TPathId DatabaseId = {};
+};
+
 class TCachedMessageData {
 public:
+    bool LongPollingEnabled = false;
+    TString SnapshotHash;
+    TString SnapshotHashSsl;
     TString CachedMessage;
     TString CachedMessageSsl;
 
@@ -74,12 +97,13 @@ public:
                         const TBridgeInfo::TPtr& bridgeInfo,
                         const TString& endpointId = {},
                         const TSet<TString>& services = {},
-                        TEvStateStorage::TEvBoardInfo::EStatus status = TEvStateStorage::TEvBoardInfo::EStatus::Ok)
+                        TEvStateStorage::TEvBoardInfo::EStatus status = TEvStateStorage::TEvBoardInfo::EStatus::Ok,
+                        bool longPolling = false)
         : InfoEntries(std::move(infoEntries))
         , BridgeInfo(bridgeInfo)
         , Status(status)
     {
-        UpdateCache(nameserviceResponse, bridgeInfo, endpointId, services);
+        UpdateCache(nameserviceResponse, bridgeInfo, endpointId, services, longPolling);
     }
 
     void UpdateEntries(TMap<TActorId, TEvStateStorage::TBoardInfoEntry>&& newInfoEntries);
@@ -87,9 +111,9 @@ public:
     void UpdateCache(const THolder<TEvInterconnect::TEvNodeInfo>& nameserviceResponse,
                         const TBridgeInfo::TPtr& bridgeInfo,
                         const TString& endpointId = {},
-                        const TSet<TString>& services = {});
+                        const TSet<TString>& services = {}, bool longPolling = false);
 
-    TEvDiscovery::TEvDiscoveryData* ToEvent(bool returnSerializedMessage) const;
+    TEvDiscovery::TEvDiscoveryData* ToEvent(bool returnSerializedMessage, bool allowEmpty = false) const;
 };
 
 }
@@ -104,7 +128,9 @@ IActor* CreateDiscoverer(
     const TString& database,
     bool returnSerializedMessage,
     const TActorId& replyTo,
-    const TActorId& cacheId);
+    const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
+
+bool IsDiscoveryLongPollingEnabled();
 
 // Used to reduce number of requests to Board
 IActor* CreateDiscoveryCache(const TString& endpointId = {}, const TMaybe<TActorId>& nameserviceActorId = {});

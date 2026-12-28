@@ -63,6 +63,17 @@ public:
         }
 
         if (Replication->GetState() == TReplication::EState::Removing) {
+            if (record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON) {
+                NIceDb::TNiceDb db(txc.DB);
+                // An older controller may have admitted this FORCE as ordinary DROP.
+                for (auto* target : Replication->GetTargets()) {
+                    if (target->GetStreamState() != TReplication::EStreamState::Removed) {
+                        target->SetStreamState(TReplication::EStreamState::Removed);
+                        db.Table<Schema::SrcStreams>().Key(Replication->GetId(), target->GetId()).Update(
+                            NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()));
+                    }
+                }
+            }
             Replication->SetDropOp(PubEv->Sender, std::make_pair(opId.GetTxId(), opId.GetPartId()));
             return true;
         }
@@ -120,14 +131,19 @@ public:
                 target->Shutdown(ctx);
             }
 
-            target->SetStreamState(TReplication::EStreamState::Removing);
+            target->SetStreamState(record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
+                ? TReplication::EStreamState::Removed
+                : TReplication::EStreamState::Removing);
             db.Table<Schema::SrcStreams>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
+            const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
             // Keep the creator until its submitted ALTER has finished; the imported table is detached afterwards.
-            if (!attaching && (record.GetCascade() || detachIndex)) {
-                target->SetDstState(TReplication::EDstState::Removing);
+            if (!attaching && (record.GetCascade() || detachIndex || topic)) {
+                // Preserve a topic that existed before switchover attached it.
+                const bool detachTopic = topic && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()));
+                target->SetDstState(detachTopic ? TReplication::EDstState::Alter : TReplication::EDstState::Removing);
                 db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
                 );

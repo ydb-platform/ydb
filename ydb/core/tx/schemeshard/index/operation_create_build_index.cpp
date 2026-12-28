@@ -187,6 +187,14 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
         *outTx.MutableCreateTable() = std::move(implTableDesc);
         outTx.SetInternal(tx.GetInternal());
 
+        // Index tables with independent replication targets get the replica config even when they
+        // are populated by the builder during bootstrap import.
+        if (tableInfo->IsImportingReplica()
+            && NTableIndex::HasReplicatedImplTables(GetIndexType(indexDesc)))
+        {
+            *outTx.MutableCreateTable()->MutableReplicationConfig() = tableInfo->ReplicationConfig();
+        }
+
         return CreateInitializeBuildIndexImplTable(NextPartId(opId, result), outTx, localSequences);
     };
 

@@ -39,6 +39,51 @@ bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63)__";
         UNIT_ASSERT_EQUAL("5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31", signature.CalcSignature(superSecretAmazonKey));
     }
 
+    // SDK signer: urlEncode keeps '/', URI.normalize collapses "//" to "/".
+    // Apache then sends that "//" as "/%2F". The signature below is for the
+    // normalized path /v1/5/Root/1/q/1/c, not for the wire path.
+    Y_UNIT_TEST(JavaSdkQueueUrlSignature) {
+        const TString request = \
+R"__(POST /v1/5/%2FRoot/1/q/1/c HTTP/1.1
+Host:example.amazonaws.com
+X-Amz-Date:20150830T123600Z
+Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=5ccf318a93c5f15c4e72fbddfc74d363345e30e8d38698a4507363c91f8e128a)__";
+
+        const TString canonicalizedRequest = \
+R"__(POST
+/v1/5/Root/1/q/1/c
+
+host:example.amazonaws.com
+x-amz-date:20150830T123600Z
+
+host;x-amz-date
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)__";
+
+        TAwsRequestSignV4 signature(request);
+        UNIT_ASSERT_EQUAL(canonicalizedRequest, signature.GetCanonicalRequest());
+        UNIT_ASSERT_EQUAL("5ccf318a93c5f15c4e72fbddfc74d363345e30e8d38698a4507363c91f8e128a", signature.CalcSignature(superSecretAmazonKey));
+
+        // A literal percent in a field is still encoded once (% -> %25). The transport
+        // escape of the database slash is not encoded a second time.
+        const TString percentName = \
+R"__(POST /v1/5/%2FRoot/1/q/4/c%31 HTTP/1.1
+Host:example.amazonaws.com
+X-Amz-Date:20150830T123600Z
+Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=00)__";
+        TAwsRequestSignV4 percentSignature(percentName);
+        UNIT_ASSERT(percentSignature.GetCanonicalRequest().Contains("/v1/5/Root/1/q/4/c%2531\n"));
+        UNIT_ASSERT(!percentSignature.GetCanonicalRequest().Contains("%252F"));
+
+        // Not a QueueUrl: a literal %2F stays double-encoded, as SigV4 requires.
+        const TString plain = \
+R"__(POST /documents/%2Fsecret HTTP/1.1
+Host:example.amazonaws.com
+X-Amz-Date:20150830T123600Z
+Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/sqs/aws4_request, SignedHeaders=host;x-amz-date, Signature=00)__";
+        TAwsRequestSignV4 plainSignature(plain);
+        UNIT_ASSERT(plainSignature.GetCanonicalRequest().Contains("/documents/%252Fsecret\n"));
+    }
+
     Y_UNIT_TEST(TestParsesSqsServiceFromCredential) {
         const TString request = \
 R"__(POST / HTTP/1.1

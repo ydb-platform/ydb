@@ -337,7 +337,10 @@ Y_UNIT_TEST_SUITE(BasicStatistics) {
     }
 
     Y_UNIT_TEST(StatisticsOnShardsRestart) {
-        TTestEnv env(1, 1);
+        // Zero disables the writing-buffer timer. The default 100ms flush exhausts the simulated runtime event limit.
+        TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
+            settings.AppConfig->MutableColumnShardConfig()->SetWritingBufferDurationMs(0);
+        });
 
         auto& runtime = *env.GetServer().GetRuntime();
 

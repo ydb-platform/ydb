@@ -5,6 +5,11 @@
 namespace NKikimr::NOlap {
 
 std::optional<TInstant> TTierInfo::ScalarToInstant(const std::shared_ptr<arrow::Scalar>& scalar) const {
+    if (!scalar || !scalar->is_valid) {
+        // NULL in the TTL column never expires (the same rule as for row tables).
+        // With nullable key columns the max value of the first PK column of a portion may be NULL.
+        return TInstant::Max();
+    }
     const ui64 unitsInSeconds = TtlUnitsInSecond ? TtlUnitsInSecond : 1;
     switch (scalar->type->id()) {
         case arrow::Type::TIMESTAMP:

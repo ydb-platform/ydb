@@ -24,6 +24,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/library/services/services.pb.h>
+#include <ydb/library/table_creator/acl.h>
 #include <ydb/library/table_creator/table_creator.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 #include <ydb/public/api/protos/ydb_operation.pb.h>
@@ -336,10 +337,7 @@ public:
 
 private:
     static NACLib::TDiffACL GetTableACL(const bool enableSecureScriptExecutions) {
-        NACLib::TDiffACL acl;
-        acl.ClearAccess();
-        acl.SetInterruptInheritance(enableSecureScriptExecutions);
-        return acl;
+        return NTableCreator::MakeTableUseACL(enableSecureScriptExecutions, AppData()->AdministrationAllowedSIDs);
     }
 
     static IActor* GetScriptExecutionsCreator(const bool enableSecureScriptExecutions) {

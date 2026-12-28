@@ -4,6 +4,7 @@
 #include <ydb/library/logger/actor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/iam/iam.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <library/cpp/logger/log.h>
@@ -14,6 +15,13 @@
 namespace NKikimr::NPQ {
 
 constexpr ui64 MaxMessageSize = 150_MB;
+
+bool MirrorCredentialsNeedResolution(const NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials);
+TString GetMirrorCredentialsSecretName(const NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials);
+bool SetMirrorCredentialsSecretValue(
+    NKikimrPQ::TMirrorPartitionConfig::TCredentials& credentials,
+    const TString& value
+);
 
 class IPersQueueMirrorReaderFactory {
 public:
@@ -38,6 +46,9 @@ public:
         const NKikimrPQ::TMirrorPartitionConfig::TCredentials& cred
     ) const noexcept {
         try {
+            if (MirrorCredentialsNeedResolution(cred)) {
+                ythrow yexception() << "unresolved secret reference in mirror credentials";
+            }
             return GetCredentialsProviderImpl(cred);
         } catch(...) {
             return NThreading::MakeErrorFuture<NYdb::TCredentialsProviderFactoryPtr>(std::current_exception());
@@ -89,6 +100,20 @@ protected:
         switch (cred.GetCredentialsCase()) {
             case NKikimrPQ::TMirrorPartitionConfig::TCredentials::CREDENTIALS_NOT_SET: {
                 return NThreading::MakeFuture(NYdb::CreateInsecureCredentialsProviderFactory());
+            }
+            case NKikimrPQ::TMirrorPartitionConfig::TCredentials::kOauthToken: {
+                return NThreading::MakeFuture(NYdb::CreateOAuthCredentialsProviderFactory(cred.GetOauthToken()));
+            }
+            case NKikimrPQ::TMirrorPartitionConfig::TCredentials::kJwtParams: {
+                NYdb::TIamJwtContent params;
+                params.JwtContent = cred.GetJwtParams();
+                return NThreading::MakeFuture(NYdb::CreateIamJwtParamsCredentialsProviderFactory(params));
+            }
+            case NKikimrPQ::TMirrorPartitionConfig::TCredentials::kIam: {
+                NYdb::TIamJwtContent params;
+                params.Endpoint = cred.GetIam().GetEndpoint();
+                params.JwtContent = cred.GetIam().GetServiceAccountKey();
+                return NThreading::MakeFuture(NYdb::CreateIamJwtParamsCredentialsProviderFactory(params));
             }
             default: {
                 ythrow yexception() << "unsupported credentials type " << ui64(cred.GetCredentialsCase());

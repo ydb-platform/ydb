@@ -4,6 +4,7 @@ UNITTEST_FOR(ydb/library/yql/providers/s3/actors)
 
 SRCS(
     yql_arrow_push_down_ut.cpp
+    yql_s3_actor_stats_ut.cpp
 )
 
 PEERDIR(
@@ -16,9 +17,13 @@ IF (CLANG AND NOT WITH_VALGRIND)
 
     SRCS(
         yql_arrow_column_converters_ut.cpp
+        yql_s3_read_actor_ut.cpp
+        yql_s3_source_queue_ut.cpp
     )
 
     PEERDIR(
+        ydb/library/yql/providers/common/http_gateway/mock
+        ydb/library/yql/providers/common/ut_helpers
         ydb/library/yql/udfs/common/clickhouse/client
     )
 

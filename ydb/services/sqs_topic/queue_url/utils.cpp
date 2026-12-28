@@ -5,6 +5,7 @@
 #include <util/string/ascii.h>
 #include <util/string/builder.h>
 #include <util/string/split.h>
+#include <util/string/subst.h>
 
 #include <expected>
 
@@ -86,6 +87,12 @@ namespace NKikimr::NSqsTopic {
     std::expected<TRichQueueUrl, TString> ParseQueueUrl(const TStringBuf queueUrl) {
         const auto [host, path] = NUrl::SplitUrlToHostAndPath(queueUrl);
         return ParseQueueUrlPath(path);
+    }
+
+    TString UndoJavaSdkDoubleSlash(TStringBuf path) {
+        TString restored{path};
+        SubstGlobal(restored, "/%2F", "//");
+        return restored;
     }
 
     std::expected<TRichQueueUrl, TString> ParseQueueUrlPath(const TStringBuf path) {

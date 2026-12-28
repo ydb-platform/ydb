@@ -8,9 +8,17 @@
 namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
 
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type) {
+    // Every index whose impl tables are maintained incrementally (and thus can be replicated
+    // through the changefeeds of those impl tables).
     return type == NKikimrSchemeOp::EIndexTypeGlobal
         || type == NKikimrSchemeOp::EIndexTypeGlobalUnique
-        || type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree;
+        || type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+        || type == NKikimrSchemeOp::EIndexTypeGlobalJson
+        || type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact;
 }
 
 void MaybeGuardIndexWithBaseCdcScanLock(
@@ -127,8 +135,9 @@ void CheckWorkingDirOnPropose(const TPath::TChecker& checks, bool isTableIndex) 
 
 void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
-    bool isInsideTableIndexPath,
-    TTxId op)
+    const TPath& path,
+    TTxId op,
+    bool internal)
 {
     checks
         .NotEmpty()
@@ -137,11 +146,14 @@ void CheckSrcDirOnPropose(
         .IsResolved()
         .NotDeleted()
         .IsTable()
-        .NotAsyncReplicaTable()
         .NotUnderDeleting();
 
     if (checks) {
-        if (!isInsideTableIndexPath) {
+        if (!internal || !path.IsImportingReplica()) {
+            checks.NotAsyncReplicaTable();
+        }
+
+        if (!path.IsInsideTableIndexPath(false)) {
             checks.IsCommonSensePath();
         }
 

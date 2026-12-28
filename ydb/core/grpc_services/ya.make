@@ -162,6 +162,7 @@ PEERDIR(
     ydb/library/persqueue/topic_parser
     ydb/library/protobuf_printer
     ydb/library/yaml_config
+    ydb/library/yaml_json
     ydb/library/cloud_permissions
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/public/types
@@ -210,4 +211,5 @@ RECURSE_FOR_TESTS(
     ut
     grpc_request_check_actor_ut
     grpc_request_tracing_ut
+    ut_cms
 )

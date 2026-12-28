@@ -592,6 +592,96 @@ Y_UNIT_TEST_SUITE(TPlan2SvgLoad) {
         UNIT_ASSERT(simplified.Config.Simplified);
     }
 
+    Y_UNIT_TEST(MultipleResultSets) {
+        // RBO wraps the results of SELECT 1; SELECT 2; in a single execution.
+        const TString resultSets = R"({
+            "Node Type":"ResultSets","PlanNodeType":"ResultSets",
+            "Nodes":[{"NodeId":1,"Tasks":2}],
+            "QueryMemoryUsageMB":{"TimeMs":[0],"TaskMemoryMB":[8],"ExtraMemoryMB":[0],
+                "ChannelMemoryMB":[0],"ArrowMemoryMB":[0]},
+            "Plans":[
+                {"Node Type":"ResultSet","PlanNodeType":"ResultSet","Plans":[
+                    {"Node Type":"Map","PlanNodeId":1,"Operators":[{"Name":"Map [column0 := 1]"}]}]},
+                {"Node Type":"ResultSet","PlanNodeType":"ResultSet","Plans":[
+                    {"Node Type":"Map","PlanNodeId":6,"Operators":[{"Name":"Map [column0 := 2]"}]}]}
+            ]
+        })";
+        const TString plans = TStringBuilder() << R"({"Plan":{"Node Type":"Query","Plans":[)"
+            << resultSets << R"(]},"SimplifiedPlan":)" << resultSets << "}";
+        for (bool simplified : {false, true}) {
+            TVisualizer viz;
+            viz.LoadPlans(plans, simplified);
+            UNIT_ASSERT_VALUES_EQUAL(viz.Plans.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->Nodes.size(), 1);
+            UNIT_ASSERT(viz.Plans[1]->Nodes.empty());
+            UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->QueryMemory.PeakMB, 8);
+            UNIT_ASSERT_VALUES_EQUAL(viz.Plans[1]->QueryMemory.PeakMB, 8);
+
+            const auto svg = viz.PrintSvg();
+            AssertWellFormed(svg, "multiple result sets");
+            const auto first = svg.find("Map [column0 := 1]");
+            const auto second = svg.find("Map [column0 := 2]");
+            UNIT_ASSERT(first < second && second != TString::npos);
+            const auto peak = "<title>Sampled peak query memory 8.00MB,";
+            UNIT_ASSERT(svg.find(peak) < first);
+            UNIT_ASSERT(svg.find(peak, first) < second);
+        }
+    }
+
+    Y_UNIT_TEST(SequentialResultSetsUseExecutionTimestamps) {
+        // Combined histories use the earliest stage base. Results need not be
+        // listed in execution order, and the first sample can be delayed.
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[{
+            "Node Type":"ResultSets","PlanNodeType":"ResultSets",
+            "Nodes":[{"NodeId":1,"BaseTimeMs":1100}],
+            "QueryMemoryUsageMB":{"TimeMs":[10,80,100,125,150],"TaskMemoryMB":[32,0,4,8,0],
+                "ExtraMemoryMB":[0,0,0,0,0],"ChannelMemoryMB":[4,0,0,0,0],"ArrowMemoryMB":[0,0,0,0,0]},
+            "Plans":[
+                {"Node Type":"ResultSet","Plans":[{"Node Type":"Map","Stats":{"BaseTimeMs":1100}}]},
+                {"Node Type":"ResultSet","Plans":[{"Node Type":"Map","Stats":{"BaseTimeMs":1000}}]}
+            ]
+        }]}})"));
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans.size(), 2);
+        const auto& early = *viz.Plans[1];
+        const auto& late = *viz.Plans[0];
+        UNIT_ASSERT(early.Nodes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(late.Nodes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(early.MaxTime, 80);
+        UNIT_ASSERT_VALUES_EQUAL(early.QueryMemory.PeakMB, 36);
+        UNIT_ASSERT_VALUES_EQUAL(late.TimeOffset, 100);
+        UNIT_ASSERT_VALUES_EQUAL(late.MaxTime, 50);
+        UNIT_ASSERT_VALUES_EQUAL(late.QueryMemory.PeakMB, 8);
+        UNIT_ASSERT_VALUES_EQUAL(late.QueryMemory.PeaksMB[2], 0);
+        UNIT_ASSERT_VALUES_EQUAL(viz.MaxTime, 150);
+
+        const auto svg = viz.PrintSvg();
+        const auto x = [&](ui64 ms) { return viz.Config.TimelineLeft + ms * viz.Config.TimelineWidth / 150; };
+        UNIT_ASSERT(svg.Contains(TStringBuilder() << "<polygon points='" << x(100) << ",35 " << x(100) << ",25 "
+            << x(125) << ",15 " << x(150) << ",35"));
+        UNIT_ASSERT(svg.Contains(TStringBuilder() << "<polygon points='" << x(10) << ",35 " << x(10) << ",15 "
+            << x(80) << ",35"));
+    }
+
+    Y_UNIT_TEST(ResultSetMemoryUsesLocalTimeEvenWhenExecutionsOverlap) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[{
+            "Node Type":"ResultSets","PlanNodeType":"ResultSets","Plans":[
+                {"Node Type":"ResultSet","Plans":[{"Node Type":"Map","Stats":{"BaseTimeMs":1000}}],
+                 "QueryMemoryUsageMB":{"TimeMs":[0,105],"TaskMemoryMB":[64,0],"ExtraMemoryMB":[0,0],
+                    "ChannelMemoryMB":[0,0],"ArrowMemoryMB":[0,0]}},
+                {"Node Type":"ResultSet","Plans":[{"Node Type":"Map","Stats":{"BaseTimeMs":1100}}],
+                 "QueryMemoryUsageMB":{"TimeMs":[3],"TaskMemoryMB":[8],"ExtraMemoryMB":[0],
+                    "ChannelMemoryMB":[0],"ArrowMemoryMB":[0]}}
+            ]
+        }]}})"));
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->MaxTime, 105);
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans[1]->MaxTime, 3);
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans[1]->TimeOffset, 100);
+        UNIT_ASSERT_VALUES_EQUAL(viz.MaxTime, 105);
+    }
+
     Y_UNIT_TEST(SimplifiedResultSetPreservesTopOperator) {
         const TString plans = R"({"SimplifiedPlan":{
             "Node Type":"ResultSet","PlanNodeType":"ResultSet","Plans":[{

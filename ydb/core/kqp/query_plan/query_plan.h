@@ -42,8 +42,8 @@ TString SerializeScriptPlan(const TVector<const TString>& queryPlans);
 // Shared runtime query statistics, published under the root Query node's Stats.
 NJson::TJsonValue BuildQueryStats(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId);
 
-// Merge per-execution samples for a single plan spanning all transactions.
-NJson::TJsonValue BuildQueryMemoryHistory(const NKqpProto::TKqpStatsQuery& queryStats);
+// Attach the memory samples from the executions that produced each RBO result.
+void AddRboQueryMemory(NJson::TJsonValue& root, const NKqpProto::TKqpStatsQuery& queryStats);
 
 TString SerializeRBOExplainPlan(NJson::TJsonValue txPlan, const NJson::TJsonValue& queryStats = {}, bool enableCompilerOptimizations = false);
 TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId = "", bool enableCompilerOptimizations = false);

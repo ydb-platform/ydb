@@ -370,6 +370,43 @@ Y_UNIT_TEST_SUITE(KqpQueryPlanSerialization) {
         UNIT_ASSERT_VALUES_EQUAL(history["TaskMemoryMB"], ParsePlan("[10, 20, 0]"));
     }
 
+    Y_UNIT_TEST(RboResultSetsKeepExecutionMemoryOnTheirOwnClocks) {
+        const TString tx = R"({
+            "SimplifiedPlan":{"Node Type":"ResultSets"},
+            "Plans":[{"Node Type":"ResultSets","PlanNodeType":"ResultSets","Plans":[
+                {"Node Type":"ResultSet","Plans":[{"StageGuid":"first"}]},
+                {"Node Type":"ResultSet","Plans":[{"StageGuid":"second"}]}
+            ]}]
+        })";
+        NKqpProto::TKqpStatsQuery stats;
+        auto* first = stats.AddExecutions();
+        auto* stage = first->AddStages();
+        stage->SetStageGuid("first");
+        stage->SetBaseTimeMs(1000);
+        first->AddQueryMemoryUsageMB()->SetTaskMemoryMB(64);
+        // A release can be timestamped after the next execution has started.
+        first->AddQueryMemoryUsageMB()->SetTimeMs(105);
+        first->AddTxPlansWithStats(AddExecStatsToTxPlan(tx, *first, true));
+
+        auto* second = stats.AddExecutions();
+        stage = second->AddStages();
+        stage->SetStageGuid("second");
+        stage->SetBaseTimeMs(1100);
+        auto* sample = second->AddQueryMemoryUsageMB();
+        sample->SetTimeMs(3);
+        sample->SetTaskMemoryMB(8);
+        second->AddTxPlansWithStats(AddExecStatsToTxPlan(tx, *second, true));
+
+        const auto plan = ParsePlan(SerializeAnalyzePlan(stats));
+        const auto& group = plan["Plan"]["Plans"][0];
+        UNIT_ASSERT(!group.Has("QueryMemoryUsageMB"));
+        const auto& results = group["Plans"];
+        UNIT_ASSERT_VALUES_EQUAL(results[0]["QueryMemoryUsageMB"]["TimeMs"], ParsePlan("[0,105]"));
+        UNIT_ASSERT_VALUES_EQUAL(results[0]["QueryMemoryUsageMB"]["TaskMemoryMB"], ParsePlan("[64,0]"));
+        UNIT_ASSERT_VALUES_EQUAL(results[1]["QueryMemoryUsageMB"]["TimeMs"], ParsePlan("[3]"));
+        UNIT_ASSERT_VALUES_EQUAL(results[1]["QueryMemoryUsageMB"]["TaskMemoryMB"], ParsePlan("[8]"));
+    }
+
     Y_UNIT_TEST(AnalyzeMergesTransactionsOfTheSameRboQuery) {
         auto first = MakeRboPlan("first");
         const auto secondStage = MakeRboPlan("second", 8);

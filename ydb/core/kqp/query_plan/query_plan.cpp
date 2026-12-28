@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <functional>
 #include <regex>
+#include <set>
 
 namespace NKikimr::NKqp {
 
@@ -1376,7 +1377,7 @@ TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const 
     return SerializeTxPlans(txPlans, "", writer.Str());
 }
 
-NJson::TJsonValue BuildQueryMemoryHistory(const NKqpProto::TKqpStatsQuery& queryStats) {
+static NJson::TJsonValue BuildQueryMemoryHistory(const TVector<const NDqProto::TDqExecutionStats*>& executions) {
     // All stages of one execution share a clock. The combined RBO plan uses
     // the earliest stage base, including stages with no memory samples.
     auto baseTime = [](const NDqProto::TDqExecutionStats& execution) -> ui64 {
@@ -1388,17 +1389,17 @@ NJson::TJsonValue BuildQueryMemoryHistory(const NKqpProto::TKqpStatsQuery& query
         return 0;
     };
     ui64 first = 0;
-    for (const auto& execution : queryStats.GetExecutions()) {
-        if (const auto base = baseTime(execution); base && (!first || base < first)) {
+    for (const auto* execution : executions) {
+        if (const auto base = baseTime(*execution); base && (!first || base < first)) {
             first = base;
         }
     }
     // Execution order need not match the order of samples on different nodes' clocks.
     TVector<std::pair<ui64, const NDqProto::TDqQueryMemoryHistoryItem*>> samples;
-    for (const auto& execution : queryStats.GetExecutions()) {
-        const auto base = baseTime(execution);
+    for (const auto* execution : executions) {
+        const auto base = baseTime(*execution);
         const auto offset = base ? base - first : 0;
-        for (const auto& sample : execution.GetQueryMemoryUsageMB()) {
+        for (const auto& sample : execution->GetQueryMemoryUsageMB()) {
             samples.emplace_back(offset + sample.GetTimeMs(), &sample);
         }
     }
@@ -1410,6 +1411,47 @@ NJson::TJsonValue BuildQueryMemoryHistory(const NKqpProto::TKqpStatsQuery& query
         AppendQueryMemorySample(history, time, *sample);
     }
     return history;
+}
+
+void AddRboQueryMemory(NJson::TJsonValue& root, const NKqpProto::TKqpStatsQuery& queryStats) {
+    const auto& executions = queryStats.GetExecutions();
+    if (executions.size() == 1 || !root.Has("PlanNodeType") || root["PlanNodeType"] != "ResultSets") {
+        TVector<const NDqProto::TDqExecutionStats*> all;
+        for (const auto& execution : executions) {
+            all.push_back(&execution);
+        }
+        if (auto history = BuildQueryMemoryHistory(all); history.IsDefined()) {
+            root["QueryMemoryUsageMB"] = std::move(history);
+        }
+        return;
+    }
+
+    // Match by stage, not by timestamp: a late release can overlap the next
+    // execution. Multiple stages of a result can belong to the same execution.
+    THashMap<TString, int> executionByStage;
+    for (int i = 0; i < executions.size(); ++i) {
+        for (const auto& stage : executions[i].GetStages()) {
+            executionByStage[stage.GetStageGuid()] = i;
+        }
+    }
+    root.EraseValue("QueryMemoryUsageMB");
+    for (auto& result : root["Plans"].GetArraySafe()) {
+        std::set<int> indices;
+        ModifyPlan(result, [&](NJson::TJsonValue& node) {
+            if (const auto* guid = node.GetValueByPath("StageGuid")) {
+                if (const auto* index = executionByStage.FindPtr(guid->GetStringSafe())) {
+                    indices.insert(*index);
+                }
+            }
+        });
+        TVector<const NDqProto::TDqExecutionStats*> matching;
+        for (int index : indices) {
+            matching.push_back(&executions[index]);
+        }
+        if (auto history = BuildQueryMemoryHistory(matching); history.IsDefined()) {
+            result["QueryMemoryUsageMB"] = std::move(history);
+        }
+    }
 }
 
 NJson::TJsonValue BuildQueryStats(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId) {

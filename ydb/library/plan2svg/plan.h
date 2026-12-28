@@ -74,6 +74,8 @@ public:
         : GroupId(groupId), NodeType(nodeType), Config(config), Viz(viz) {}
 
     void Load(const NJson::TJsonValue& node);
+    void SetQueryMemory(TQueryMemoryHistory history);
+    void LoadNodes(const NJson::TJsonValue& nodes);
     void MergeTotalCpu(const std::shared_ptr<TSingleMetric>& cpuTime);
     // stage is taken by value on purpose: callers pass Stages.back(), and loading
     // the sub-plans appends to Stages. A reference would be left dangling by the

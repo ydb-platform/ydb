@@ -164,6 +164,20 @@ Y_UNIT_TEST_SUITE(AlterExpressionValidationSchema) {
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ContextColumnsSize(), 4u);
     }
 
+    Y_UNIT_TEST(GeneratedContextRejectsMissingDefaultExpressionMetadata) {
+        auto snapshot = MakeSnapshot();
+        snapshot.Columns.at(4).DefaultExpression.Clear();
+        TTable delta;
+        AddGenerated(delta, "h", "g + v");
+
+        const auto result = BuildAlterValidationInput(snapshot, delta);
+
+        const auto& error = std::get<TAlterValidationError>(result);
+        UNIT_ASSERT_VALUES_EQUAL(error.Status, StatusIds::INTERNAL_ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(error.Issues.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(error.Issues.begin()->GetMessage(), "Missing default expression metadata for column: g");
+    }
+
     Y_UNIT_TEST(MixedTargetsAndParameterizedTypesOutliveInputs) {
         const auto result = [] {
             auto snapshot = MakeSnapshot();

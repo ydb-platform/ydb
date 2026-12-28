@@ -79,8 +79,14 @@ TAlterValidationResult BuildAlterValidationInput(const NSchemeCache::TSchemeCach
             existingTargets.emplace(column.Name, &column);
         } else if (needsRowContext) {
             auto& description = addExistingColumn(column);
-            if (column.IsDefaultFromExpression() && column.DefaultExpression->IsGenerated()) {
-                description.MutableDefaultFromExpression()->SetWritable(false);
+            if (column.IsDefaultFromExpression()) {
+                if (!column.DefaultExpression) {
+                    return Error(StatusIds::INTERNAL_ERROR,
+                        TStringBuilder() << "Missing default expression metadata for column: " << column.Name);
+                }
+                if (column.DefaultExpression->IsGenerated()) {
+                    description.MutableDefaultFromExpression()->SetWritable(false);
+                }
             }
         }
     }

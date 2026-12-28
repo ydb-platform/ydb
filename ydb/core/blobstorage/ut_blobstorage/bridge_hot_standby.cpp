@@ -968,7 +968,9 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
     }
 
-    void CheckExpiredWriter(bool reuse) {
+    enum class EWriterLease { Expired, Reissued, Unknown };
+
+    void CheckDynamicWriter(EWriterLease lease) {
         using TBroker = NNodeBroker::TEvNodeBroker;
         TEnvironmentSetup env(MakeSettings());
         const ui32 groupId = CreatePoolAndGetGroup(env);
@@ -980,6 +982,11 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         get->Record.SetNodeID(writer);
         get->Record.AddGroupIDs(groupId);
         env.Runtime->SendToPipe(env.TabletId, edge, get.release(), Max<ui64>(), TTestActorSystem::GetPipeConfigWithRetries());
+        // GetGroup with a nonzero node id sends its result to the warden, not the pipe client.
+        const auto connection = env.WaitForEdgeActorEvent<TEvTabletPipe::TEvClientConnected>(edge, false,
+            env.Runtime->GetClock() + TDuration::Seconds(10));
+        UNIT_ASSERT(connection);
+        UNIT_ASSERT_VALUES_EQUAL(connection->Get()->Status, NKikimrProto::OK);
         env.Sim(TDuration::Seconds(5));
 
         auto& dyn = env.Runtime->GetNode(controller)->AppData->DynamicNameserviceConfig;
@@ -1009,13 +1016,15 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                 NKikimrNodeBroker::TUpdateNodes update;
                 update.SetSeqNo(subscription);
                 update.MutableEpoch()->SetVersion(1);
-                update.AddUpdates()->SetExpiredNode(writer);
+                if (lease != EWriterLease::Unknown) {
+                    update.AddUpdates()->SetExpiredNode(writer);
+                }
                 env.Runtime->Send(IEventHandle::Create(ev->Sender, edge, new TBroker::TEvUpdateNodes(update)), nodeId);
                 return false;
             } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->Type == TBroker::EvSyncNodesRequest) {
                 ev->DropRewrite();
                 UNIT_ASSERT_VALUES_EQUAL(ev->Get<TBroker::TEvSyncNodesRequest>()->Record.GetSeqNo(), subscription);
-                if (reuse && !barriers) {
+                if (lease == EWriterLease::Reissued && !barriers) {
                     NKikimrNodeBroker::TUpdateNodes update;
                     update.SetSeqNo(subscription);
                     update.MutableEpoch()->SetVersion(2);
@@ -1041,16 +1050,20 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         target = GetPileGroups(env, groupId).at(1);
         RejoinPile(env, 1);
         env.Runtime->FilterFunction = {};
-        UNIT_ASSERT(barriers);
-        UNIT_ASSERT_VALUES_EQUAL(scans != 0, reuse);
+        UNIT_ASSERT_VALUES_EQUAL(barriers != 0, lease != EWriterLease::Unknown);
+        UNIT_ASSERT_VALUES_EQUAL(scans != 0, lease != EWriterLease::Expired);
     }
 
     Y_UNIT_TEST(ExpiredDynamicWriterDoesNotForceScan) {
-        CheckExpiredWriter(false);
+        CheckDynamicWriter(EWriterLease::Expired);
     }
 
     Y_UNIT_TEST(ReissuedDynamicWriterForcesScan) {
-        CheckExpiredWriter(true);
+        CheckDynamicWriter(EWriterLease::Reissued);
+    }
+
+    Y_UNIT_TEST(UnknownDynamicWriterForcesScan) {
+        CheckDynamicWriter(EWriterLease::Unknown);
     }
 
     Y_UNIT_TEST(WriterLostBeforeStandbyIsReconciledAfterFence) {

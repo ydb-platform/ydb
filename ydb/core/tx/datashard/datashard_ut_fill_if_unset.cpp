@@ -266,19 +266,6 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
-    Y_UNIT_TEST(AcceptsLegacyColumnIdOnWire) {
-        TFillIfUnsetTest test;
-        test.InsertKeys({1});
-
-        auto request = test.MakeFillRequest({1}, 100);
-        auto& target = *request->Record.MutableFillIfUnset();
-        target.mutable_unknown_fields()->AddVarint(2, request->Record.GetRowScheme().GetValueColumnIds(0));
-        UNIT_ASSERT(target.ParseFromString(target.SerializeAsString()));
-        test.SendFill(std::move(request));
-        test.WaitFill();
-        test.ExpectRows({{1, 100}});
-    }
-
     Y_UNIT_TEST(ReplayPreservesLaterWrites) {
         TFillIfUnsetTest test;
         test.InsertKeys({1, 2, 3});

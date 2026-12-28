@@ -965,6 +965,33 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
     }
 
+    Y_UNIT_TEST(WriterLostBeforeStandbyIsReconciledAfterFence) {
+        TEnvironmentSetup env(MakeSettings());
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        constexpr ui32 writerNodeId = 8;
+        env.StopNode(writerNodeId);
+        env.Sim(TDuration::Seconds(30));
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::HOT_STANDBY);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_EQUAL(GetPileState(env, 1), NKikimrBridge::TClusterState::HOT_STANDBY);
+        WaitForStandbyReconciliation(env);
+        const auto piles = GetPileGroups(env, groupId);
+
+        // Model a write whose background copy failed while the writer could not report the miss.
+        // Write directly to the source so that no connected proxy marks the standby dirty.
+        const TString data = "unreported standby miss";
+        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        PutToPileGroup(env, piles[0], 1, id, data);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, piles[1], 9, id, data), NKikimrProto::NODATA);
+
+        RejoinPile(env, 1);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, piles[1], 9, id, data), NKikimrProto::OK);
+
+        env.StartNode(writerNodeId);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, piles[0], writerNodeId, id, data), NKikimrProto::OK);
+    }
+
     // The node BSC has lost may write to the standby without telling what it misses. The part reconciled since is not
     // taken for clean: the seal waits for the node, and then the part is reconciled after the fence.
     Y_UNIT_TEST(LostWriterIsReconciledAfterFence) {

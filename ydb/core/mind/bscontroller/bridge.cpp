@@ -84,11 +84,8 @@ public:
                         }
                         auto& syncerState = it->second;
                         if (!promotion) {
-                            // the part of the pile entering HOT_STANDBY holds unknown state, and the writers after its
-                            // fence get the group from this BSC; the promoted one is known to have missed what it has
-                            // been marked for, and the writers lost while it has been in standby are still lost
+                            // A fresh standby needs a full scan. Promotion keeps the misses since the last scan.
                             syncerState.StandbyDirty = EStandbyDirty::Data;
-                            syncerState.StandbyLostWriters.clear();
                             syncerState.StandbyWritersUnknown = false;
                         }
                         syncerState.StandbySealId = 0;
@@ -2381,7 +2378,6 @@ void TBlobStorageController::MarkAllStandbyDirty() {
 
 void TBlobStorageController::OnStandbyWriterLost(TNodeId nodeId) {
     for (auto& [targetGroupId, syncerState] : TargetGroupToSyncerState) {
-        syncerState.StandbyLostWriters.insert(nodeId);
         syncerState.StandbySealSentNodes.erase(nodeId); // it is asked again when it registers
         syncerState.StandbySealFlushSentNodes.erase(nodeId);
     }
@@ -2390,7 +2386,6 @@ void TBlobStorageController::OnStandbyWriterLost(TNodeId nodeId) {
 void TBlobStorageController::OnStandbyWriterRegistered(TNodeId nodeId,
         NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *response) {
     for (auto& [targetGroupId, syncerState] : TargetGroupToSyncerState) {
-        syncerState.StandbyLostWriters.erase(nodeId);
         syncerState.StandbySealExcludedNodes.erase(nodeId);
     }
     // the node may have written to the part with the configuration it has got before the seal started, and it is not
@@ -2414,16 +2409,14 @@ void TBlobStorageController::StartStandbySeal(TSyncerState& syncerState, const T
     syncerState.StandbySealSentNodes.clear();
     syncerState.StandbySealFlushSentNodes.clear();
     syncerState.StandbySealFlushing = false;
+    // Even a node disconnected before HOT_STANDBY can learn the new group generation from a VDisk
+    // and write without reporting misses to BSC. Wait for it to register or time out like any lost writer.
     for (const auto& [nodeId, node] : Nodes) {
-        if (node.Registered && !syncerState.StandbySealExcludedNodes.contains(nodeId)) {
-            syncerState.StandbySealPendingNodes.insert(nodeId);
-            nodesToUpdate.insert(nodeId);
-        }
-    }
-    // the lost ones answer when they register
-    for (const TNodeId nodeId : syncerState.StandbyLostWriters) {
         if (!syncerState.StandbySealExcludedNodes.contains(nodeId)) {
             syncerState.StandbySealPendingNodes.insert(nodeId);
+            if (node.Registered) {
+                nodesToUpdate.insert(nodeId);
+            }
         }
     }
     StandbySealingTargets.insert(syncerState.TargetGroupId);

@@ -2550,9 +2550,7 @@ private:
         TMonotonic StandbyNotBefore;
         TBackoffTimer StandbyRetryBackoff{100, 30000};
 
-        // The writers BSC can't learn the misses of: the nodes lost since the part entered standby (that haven't
-        // registered again), and the ones of the time before BSC started, unless the part has been reset since.
-        THashSet<TNodeId> StandbyLostWriters;
+        // Writers from before BSC started may be unknown unless the part has been reset since.
         bool StandbyWritersUnknown = true;
 
         // When the pile goes NOT_SYNCHRONIZED_2 right from HOT_STANDBY, the part has to have missed nothing written before

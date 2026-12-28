@@ -72,6 +72,72 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         UNIT_ASSERT_VALUES_EQUAL(sourceOp["ReadColumns"].GetArraySafe()[1].GetStringSafe(), "value");
     }
 
+    Y_UNIT_TEST(S3ProjectedPartitionsUseRuntimeListingForExplain) {
+        const TString bucket = "test_plan_s3_projected_partitions";
+        auto s3Client = MakeS3Client();
+        CreateBucket(bucket, s3Client);
+        for (int hour = 1; hour <= 3; ++hour) {
+            UploadObject(bucket, fmt::format("events/hour={}/first.json", hour), TEST_CONTENT, s3Client);
+            UploadObject(bucket, fmt::format("events/hour={}/second.json", hour), TEST_CONTENT, s3Client);
+        }
+
+        NKikimrConfig::TAppConfig appConfig;
+        auto* queryServiceConfig = appConfig.MutableQueryServiceConfig();
+        queryServiceConfig->SetAllExternalDataSourcesAreAvailable(true);
+        auto* s3Config = queryServiceConfig->MutableS3();
+        s3Config->SetMaxFilesPerQuery(3);
+        s3Config->SetMaxDirectoriesAndFilesPerQuery(3);
+        auto kikimr = NTestUtils::MakeKikimrRunner(appConfig);
+
+        auto tableClient = kikimr->GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        const TString createSource = fmt::format(R"sql(
+            CREATE EXTERNAL DATA SOURCE projected_s3 WITH (
+                SOURCE_TYPE="ObjectStorage",
+                LOCATION="{location}",
+                AUTH_METHOD="NONE"
+            );
+        )sql", "location"_a = GetBucketLocation(bucket));
+        auto schemeResult = session.ExecuteSchemeQuery(createSource).GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        auto queryClient = kikimr->GetQueryClient();
+        const auto explain = [&](int lastHour) {
+            const TString sql = fmt::format(R"sql(
+                PRAGMA s3.UseRuntimeListing = "true";
+                $projection = @@{{
+                    "projection.enabled": "true",
+                    "projection.hour.type": "integer",
+                    "projection.hour.min": "1",
+                    "projection.hour.max": "3",
+                    "storage.location.template": "hour=${{hour}}"
+                }}@@;
+                SELECT value FROM projected_s3.`events/` WITH (
+                    FORMAT = json_each_row,
+                    FILE_PATTERN = "*.json",
+                    SCHEMA (key Utf8, value Utf8, hour Int32 NOT NULL),
+                    PARTITIONED_BY = (hour),
+                    projection = $projection
+                )
+                WHERE hour <= {last_hour} AND value = "trololo"
+                LIMIT 1;
+            )sql", "last_hour"_a = lastHour);
+            return queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx(),
+                TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
+        };
+
+        // One selected partition contains two files, below the compile-time limit.
+        const auto singlePartition = explain(1);
+        UNIT_ASSERT_C(singlePartition.IsSuccess(), singlePartition.GetIssues().ToString());
+
+        // Two selected partitions have four files. With runtime listing, EXPLAIN
+        // should only need their prefixes, which fit under the limit of three.
+        const auto twoPartitions = explain(2);
+        UNIT_ASSERT_C(twoPartitions.IsSuccess(), twoPartitions.GetIssues().ToString());
+        UNIT_ASSERT(twoPartitions.GetStats());
+        UNIT_ASSERT(twoPartitions.GetStats()->GetPlan());
+    }
+
     Y_UNIT_TEST(S3Sink) {
         {
             Aws::S3::S3Client s3Client = MakeS3Client();

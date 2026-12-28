@@ -1,12 +1,9 @@
 # -*- coding: utf-8 -*-
-import logging
 import math
 from datetime import datetime, timedelta
-from decimal import Decimal
 
 import pytest
 
-from ydb import _apis, convert
 from ydb.tests.datashard.lib.types_of_variables import (
     cleanup_type_name,
     non_pk_types,
@@ -226,65 +223,29 @@ class TestDefaultColumns(RestartToAnotherVersionFixture):
 
     def add_columns(self):
         ddl_settings = ydb.RetrySettings(max_retries=0)
+        read_settings = ydb.BaseRequestSettings().with_timeout(10)
         with ydb.QuerySessionPool(self.driver) as session_pool:
             for i, type_name in enumerate(self.all_types):
                 column_name = f"V_{cleanup_type_name(type_name)}"
-                default = type_to_literal_lambda[type_name](i)
                 query = f"""
                     ALTER TABLE `{self.table_name}`
-                    ADD COLUMN {column_name} {type_name} NOT NULL DEFAULT {default};
+                    ADD COLUMN {column_name} {type_name} NOT NULL DEFAULT {type_to_literal_lambda[type_name](i)};
                 """
                 try:
                     session_pool.execute_with_retries(query, retry_settings=ddl_settings)
                 except (
-                    ydb.issues.BadSession,
-                    ydb.issues.ConnectionLost,
-                    ydb.issues.DeadlineExceed,
-                    ydb.issues.SessionExpired,
-                    ydb.issues.Timeout,
-                    ydb.issues.Unavailable,
-                    ydb.issues.Undetermined,
-                ) as error:
-                    # The column may have been added before the response was lost.
+                    ydb.issues.BadSession, ydb.issues.SessionExpired, ydb.issues.Undetermined,
+                    ydb.issues.ConnectionLost, ydb.issues.Unavailable, ydb.issues.DeadlineExceed, ydb.issues.Timeout,
+                ) as ddl_error:
+                    # Check the schema after a lost response. check_table verifies the default values.
                     try:
-                        self.check_added_column(session_pool, column_name, type_name, default)
-                    except (AssertionError, ydb.issues.Error) as check_error:
-                        error.add_note(f"Could not verify {column_name}: {check_error}")
-                    else:
-                        logging.getLogger(__name__).warning("Verified %s after ADD COLUMN failed: %s", column_name, error)
-                        continue
-                    raise
-
-    def check_added_column(self, session_pool, column_name, type_name, default):
-        # The SDK's table description omits column defaults.
-        request = _apis.ydb_table.DescribeTableRequest(path=f"{self.database_path}/{self.table_name}")
-        settings = ydb.BaseRequestSettings().with_timeout(10)
-
-        def describe_table():
-            response = self.driver(request, _apis.TableService.Stub, _apis.TableService.DescribeTable, settings=settings)
-            ydb.issues._process_response(response.operation)
-            description = _apis.ydb_table.DescribeTableResult()
-            assert response.operation.result.Unpack(description), response.operation
-            return description
-
-        read_settings = ydb.RetrySettings(max_retries=3, idempotent=True)
-        description = ydb.retry_operation_sync(describe_table, read_settings)
-        column = next((column for column in description.columns if column.name == column_name), None)
-        assert column is not None, f"Column {column_name} is missing"
-        # A non-optional type is NOT NULL, including decimals whose not_null flag is omitted.
-        assert column.type == string_to_ydb_type[type_name].proto, f"Unexpected column type: {column}"
-        assert column.HasField("from_literal"), f"Column has no literal default: {column}"
-        actual = convert._to_native_value(column.from_literal.type, column.from_literal.value, ydb.QueryClientSettings())
-        result_sets = session_pool.execute_with_retries(
-            f"SELECT CAST({default} AS {type_name}) AS expected;",
-            retry_settings=read_settings,
-            settings=settings,
-        )
-        expected = result_sets[0].rows[0].expected
-        if type_name == "DyNumber":
-            # DescribeTable and ExecuteQuery may format the same number differently.
-            actual, expected = Decimal(actual), Decimal(expected)
-        assert actual == expected, f"Column {column_name} has default {actual!r}, expected {expected!r}"
+                        result, = session_pool.execute_with_retries(
+                            f"SELECT {column_name} FROM `{self.table_name}` LIMIT 0;", settings=read_settings,
+                        )
+                    except ydb.issues.Error as read_error:
+                        raise ddl_error from read_error
+                    if result.columns[0].type != string_to_ydb_type[type_name].proto:
+                        raise
 
     def drop_columns(self):
         queries = []

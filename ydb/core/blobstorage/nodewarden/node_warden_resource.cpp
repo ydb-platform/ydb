@@ -7,7 +7,6 @@
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/library/pdisk_io/file_params.h>
 #include <ydb/library/pdisk_io/wcache.h>
-#include <library/cpp/streams/zstd/zstd.h>
 #include <util/string/split.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
@@ -247,7 +246,7 @@ void TNodeWarden::Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
         return;
     }
 
-    Send(ev->Sender, new TEvNodeWardenStorageConfig(StorageConfig, SelfManagementEnabled, BridgeInfo));
+    Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo));
     if (ev->Get()->Subscribe) {
         StorageConfigSubscribers.insert(ev->Sender);
     }
@@ -296,7 +295,7 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     }
 
     for (const TActorId& subscriber : StorageConfigSubscribers) {
-        Send(subscriber, new TEvNodeWardenStorageConfig(StorageConfig, SelfManagementEnabled, BridgeInfo, CommittedStorageConfig));
+        Send(subscriber, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo, CommittedStorageConfig));
     }
 
     if (StorageConfig->HasConfigComposite()) {
@@ -308,20 +307,12 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
                 {"marker", "NW49"},
                 {"Error", error});
         } else if (mainConfigYaml) {
-            std::optional<TString> storageConfigYaml = GetStorageYaml(*StorageConfig);
-            std::optional<ui64> storageConfigYamlVersion = storageConfigYaml
-                ? std::make_optional(NYamlConfig::GetStorageMetadata(*storageConfigYaml).Version.value_or(0))
-                : std::nullopt;
-
             // TODO(alexvru): make this blocker for confirmation?
-            PersistConfig(std::move(mainConfigYaml), mainConfigYamlVersion, std::move(storageConfigYaml),
-                storageConfigYamlVersion);
+            PersistConfig(std::move(mainConfigYaml), mainConfigYamlVersion);
         }
-    } else {
-        Y_DEBUG_ABORT_UNLESS(!StorageConfig->HasCompressedStorageYaml());
     }
 
-    TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, 0, ev->Sender, SelfId(),
+    TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, 0, ev->Sender, SelfId(),
         nullptr, ev->Cookie));
 
     if (BridgeInfo) {
@@ -384,20 +375,7 @@ void TNodeWarden::ApplyStateStorageConfig() {
 
     auto changed = [](const TStateStorageInfo& prev, const TStateStorageInfo& cur) {
 
-        auto equalGroup = [](const auto& g1, const auto& g2) {
-            auto equalRing = [](const auto& r1, const auto& r2) {
-                return r1.IsDisabled == r2.IsDisabled
-                    && r1.UseRingSpecificNodeSelection == r2.UseRingSpecificNodeSelection
-                    && r1.Replicas == r2.Replicas;
-            };
-            return g1.Rings.size() == g2.Rings.size()
-                && g1.NToSelect == g2.NToSelect
-                && g1.WriteOnly == g2.WriteOnly
-                && g1.State == g2.State
-                && std::equal(g1.Rings.begin(), g1.Rings.end(), g2.Rings.begin(), equalRing);
-        };
-        return prev.RingGroups.size() != cur.RingGroups.size()
-            || !std::equal(prev.RingGroups.begin(), prev.RingGroups.end(), cur.RingGroups.begin(), equalGroup)
+        return prev.RingGroups != cur.RingGroups
             || prev.StateStorageVersion != cur.StateStorageVersion
             || prev.ClusterStateGeneration != cur.ClusterStateGeneration
             || prev.ClusterStateGuid != cur.ClusterStateGuid
@@ -455,11 +433,11 @@ void TNodeWarden::ApplyStateStorageConfig() {
                             as->RegisterLocalService(replicaId, as->Register(factory(info, index), TMailboxType::ReadAsFilled,
                                 AppData()->SystemPoolId));
                         } else if (which == &StateStorageInfo && !newActorIds.contains(replicaId)) {
-                            Send(replicaId, new TEvStateStorage::TEvUpdateGroupConfig(info, nullptr, nullptr));
+                            Send(replicaId, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(info, nullptr, nullptr));
                         } else if (which == &BoardInfo && !newActorIds.contains(replicaId)) {
-                            Send(replicaId, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, info, nullptr));
+                            Send(replicaId, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, info, nullptr));
                         } else if (which == &SchemeBoardInfo && !newActorIds.contains(replicaId)) {
-                            Send(replicaId, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+                            Send(replicaId, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, nullptr, info));
                         }
                         newActorIds.insert(replicaId);
                     }
@@ -483,13 +461,13 @@ void TNodeWarden::ApplyStateStorageConfig() {
     YDB_LOG_INFO("Updating state storage proxy configuration",
         {"marker", "NW50"});
     if (StateStorageProxyConfigured) {
-        Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvUpdateGroupConfig(StateStorageInfo, BoardInfo,
+        Send(MakeStateStorageProxyID(), NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(StateStorageInfo, BoardInfo,
             SchemeBoardInfo));
     } else {
         const TActorId newInstance = as->Register(CreateStateStorageProxy(StateStorageInfo, BoardInfo, SchemeBoardInfo),
             TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
         const TActorId stubInstance = as->RegisterLocalService(MakeStateStorageProxyID(), newInstance);
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, stubInstance, newInstance, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, stubInstance, newInstance, nullptr, 0));
         StateStorageProxyConfigured = true;
     }
 
@@ -500,7 +478,7 @@ void TNodeWarden::ApplyStateStorageConfig() {
                 {"marker", "NW43"},
                 {"replicaId", replicaId});
             const TActorId actorId = as->RegisterLocalService(replicaId, TActorId());
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
 }
@@ -577,7 +555,7 @@ void TNodeWarden::Handle(TEvNodeWardenQueryBaseConfig::TPtr ev) {
     SendToController(std::move(request), cookie);
 
     ConfigInFlight.emplace(cookie, [this, sender = ev->Sender, cookie = ev->Cookie](TEvBlobStorage::TEvControllerConfigResponse *ev) {
-        auto response = std::make_unique<TEvNodeWardenBaseConfig>();
+        auto response = NActors::MakeEventUnique<TEvNodeWardenBaseConfig>();
         if (!ev) {
             response->ErrorReason = "pipe to BSC disconnected";
         } else if (auto *record = ev->Record.MutableResponse(); record->GetSuccess() && record->StatusSize() == 1) {
@@ -590,7 +568,7 @@ void TNodeWarden::Handle(TEvNodeWardenQueryBaseConfig::TPtr ev) {
 }
 
 void TNodeWarden::Handle(TEvNodeWardenListLocalDDisks::TPtr ev) {
-    auto res = std::make_unique<TEvNodeWardenListLocalDDisksResult>();
+    auto res = NActors::MakeEventUnique<TEvNodeWardenListLocalDDisksResult>();
     for (auto& [k, v] : LocalVDisks) {
         if (v.RuntimeData && v.RuntimeData->DDisk) {
             auto vdId = v.GetVSlotId().GetVDiskServiceId();

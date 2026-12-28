@@ -126,7 +126,7 @@ public:
     void Flush() override {
     }
 
-    ui64 Pop(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, ui64 bytes) override {
+    ui64 Pop(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, ui64 bytes, ui64 maxRows) override {
         batch.clear();
         ui64 valuesCount = 0;
         ui64 usedBytes = 0;
@@ -138,7 +138,7 @@ public:
 
         // Calc values count.
         for (auto iter = Values.cbegin(), end = Values.cend();
-            usedBytes < bytes && iter != end && iter->HasValue();
+            usedBytes < bytes && valuesCount < maxRows && iter != end && iter->HasValue();
             ++iter)
         {
             ++valuesCount;

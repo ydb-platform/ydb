@@ -92,7 +92,7 @@ public:
                 }
 
                 // figure out if it is possible to restore this blob
-                const bool restorable = Info->GetQuorumChecker().GetBlobState(layout, {&Info->GetTopology()}) &
+                const bool restorable = TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&Info->GetTopology()}) &
                     TBlobStorageGroupInfo::EBSF_RECOVERABLE;
                 if (restorable) {
                     CTEST << "/Y";
@@ -114,10 +114,10 @@ public:
 
             CTEST << Endl;
 
-            auto query = std::make_unique<TEvBlobStorage::TEvRange>(tabletId, TLogoBlobID(tabletId, generation, 0, 0, 0, 0),
-                    TLogoBlobID(tabletId, generation, Max<ui32>(), 0, TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie),
-                    false, TInstant::Max());
-            SendToBSProxy(GetActorContext(), Info->GroupID, query.release());
+            SendToBSProxy(GetActorContext(), Info->GroupID,
+                NActors::NewEvent<TEvBlobStorage::TEvRange>(tabletId, TLogoBlobID(tabletId, generation, 0, 0, 0, 0),
+                        TLogoBlobID(tabletId, generation, Max<ui32>(), 0, TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie),
+                        false, TInstant::Max()));
             auto resp = WaitForSpecificEvent<TEvBlobStorage::TEvRangeResult>(&TRangeFaultToleranceTest::ProcessUnexpectedEvent);
             CTEST << resp->Get()->ToString() << Endl;
             UNIT_ASSERT_VALUES_EQUAL(resp->Get()->Status, expectedStatus);

@@ -1,5 +1,6 @@
 #include "yql_yt_native_folders.h"
 
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/interface/error_codes.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>

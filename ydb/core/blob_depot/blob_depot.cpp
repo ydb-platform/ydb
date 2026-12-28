@@ -13,7 +13,7 @@
 namespace NKikimr::NBlobDepot {
 
     TBlobDepot::TBlobDepot(TActorId tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
         , TabletCountersPtr(new TProtobufTabletCounters<
                 NKikimrBlobDepot::ESimpleCounters_descriptor,
@@ -45,6 +45,7 @@ namespace NKikimr::NBlobDepot {
             hFunc(TEvBlobDepot::TEvCommitBlobSeq, Handle);
             hFunc(TEvBlobDepot::TEvDiscardSpoiledBlobSeq, Handle);
             hFunc(TEvBlobDepot::TEvResolve, Data->Handle);
+            hFunc(TEvBlobDepot::TEvBridgeScan, Handle);
             hFunc(TEvBlobDepot::TEvBlock, BlocksManager->Handle);
             hFunc(TEvBlobDepot::TEvQueryBlocks, BlocksManager->Handle);
             hFunc(TEvBlobDepot::TEvCollectGarbage, BarrierServer->Handle);
@@ -149,6 +150,7 @@ namespace NKikimr::NBlobDepot {
                 hFunc(TEvBlobDepot::TEvApplyConfig, Handle);
 
                 fFunc(TEvBlobDepot::EvRegisterAgent, handleFromAgentPipe);
+                fFunc(TEvBlobDepot::EvBridgeScan, handleFromAgentPipe);
                 fFunc(TEvBlobDepot::EvAllocateIds, handleFromAgentPipe);
                 fFunc(TEvBlobDepot::EvCommitBlobSeq, handleFromAgentPipe);
                 fFunc(TEvBlobDepot::EvDiscardSpoiledBlobSeq, handleFromAgentPipe);
@@ -171,6 +173,7 @@ namespace NKikimr::NBlobDepot {
                 cFunc(TEvPrivate::EvKickSpaceMonitor, KickSpaceMonitor);
 
                 hFunc(TEvTablet::TEvMoveData, Handle);
+                fFunc(TEvPrivate::EvRecommissionLeasesExpired, OnRecommissionLeasesExpired);
                 cFunc(TEvPrivate::EvMoveDataContinue, ContinueMoveData);
                 hFunc(TEvMoveDataBlobCopied, Handle);
 
@@ -213,13 +216,13 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::PassAway() {
         // An unlimited-deadline restore waiting for space can have no other event in flight.
-        for (const auto& [key, eventType] : InternalHotWriteWaiters) {
+        for (const auto& [key, waiter] : InternalHotWriteWaiters) {
             const TActorId actor = key.second;
             if (actor != SelfId() && actor != GroupAssimilatorId) {
-                TActivationContext::Send(new IEventHandle(eventType, 0, actor, SelfId(), nullptr, 0));
+                TActivationContext::Send(new IEventHandle(waiter.EventType, 0, actor, SelfId(), nullptr, 0));
             }
         }
-        for (const TActorId& actorId : {GroupAssimilatorId, CopyBlobActorId}) {
+        for (const TActorId& actorId : {GroupAssimilatorId, CopyBlobActorId, RecommissionerId}) {
             if (actorId) {
                 TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
             }

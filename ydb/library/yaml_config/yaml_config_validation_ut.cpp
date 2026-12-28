@@ -526,7 +526,6 @@ selector_config:
                 return true;
             }
             bool VerifyMainConfig(const TString&) const override { return true; }
-            bool VerifyStorageConfig(const TString&) const override { return true; }
             NYamlConfig::EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config,
                 std::vector<TString>& errors) const override
             {
@@ -888,7 +887,6 @@ selector_config:
         public:
             bool VerifyReplaceRequest(const Ydb::Config::ReplaceConfigRequest&, Ydb::StatusIds::StatusCode&, NYql::TIssues&) const override { return true; }
             bool VerifyMainConfig(const TString&) const override { return true; }
-            bool VerifyStorageConfig(const TString&) const override { return true; }
             TVector<TVector<TString>> GetValidationDependencies() const override {
                 return {{"/auth_config"}, {"/log_config"}};
             }
@@ -930,7 +928,6 @@ config:
         public:
             bool VerifyReplaceRequest(const Ydb::Config::ReplaceConfigRequest&, Ydb::StatusIds::StatusCode&, NYql::TIssues&) const override { return true; }
             bool VerifyMainConfig(const TString&) const override { return true; }
-            bool VerifyStorageConfig(const TString&) const override { return true; }
             TVector<TVector<TString>> GetValidationDependencies() const override { return {}; }
             EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig&, std::vector<TString>&) const override {
                 ++Calls;

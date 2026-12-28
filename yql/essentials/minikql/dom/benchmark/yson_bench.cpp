@@ -21,7 +21,7 @@ BENCHMARK(YsonValidate);
 
 void YsonParse(benchmark::State& state) {
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Memory");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Memory");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo, /*functionRegistry=*/nullptr);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     const auto document = NYql::NDom::NTest::GetYsonDocument();
@@ -35,7 +35,7 @@ BENCHMARK(YsonParse);
 
 void YsonSerialize(benchmark::State& state) {
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Memory");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Memory");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo, /*functionRegistry=*/nullptr);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     const auto dom = NYql::NDom::TryParseYsonDom(NYql::NDom::NTest::GetYsonDocument(), &builder);
@@ -50,7 +50,7 @@ BENCHMARK(YsonSerialize);
 
 void YsonSerializeText(benchmark::State& state) {
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Memory");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Memory");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo, /*functionRegistry=*/nullptr);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     const auto dom = NYql::NDom::TryParseYsonDom(NYql::NDom::NTest::GetYsonDocument(), &builder);
@@ -65,7 +65,7 @@ BENCHMARK(YsonSerializeText);
 
 void YsonSerializePrettyText(benchmark::State& state) {
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    NKikimr::NMiniKQL::TMemoryUsageInfo memInfo("Memory");
+    NKikimr::NMiniKQL::TMemoryUsageHolder memInfo("Memory");
     NKikimr::NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo, /*functionRegistry=*/nullptr);
     NKikimr::NMiniKQL::TDefaultValueBuilder builder(holderFactory);
     const auto dom = NYql::NDom::TryParseYsonDom(NYql::NDom::NTest::GetYsonDocument(), &builder);

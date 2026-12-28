@@ -39,6 +39,7 @@ public:
     void SetCounter(::NMonitoring::TDynamicCounterPtr counter,
                     const TVector<std::pair<TString, TString>>& subgroups,
                     const std::tuple<TString, TString, bool>& expiring) {
+        LastUpdateTimestamp = TInstant::Zero();
         for (const auto& subgroup : subgroups) {
            counter = counter->GetSubgroup(subgroup.first, subgroup.second);
         }
@@ -47,6 +48,8 @@ public:
                                                                std::get<1>(expiring),
                                                                std::get<2>(expiring));
     }
+
+    void ResetCounter();
 };
 
 } //NPQ

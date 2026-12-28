@@ -67,6 +67,8 @@ struct ITestService
     virtual TFuture<void> GetSlowCallCanceled() const = 0;
     virtual TFuture<void> GetServerStreamsAborted() const = 0;
     virtual TFuture<TAttachmentsOutputStreamStatistics> GetStreamingStatistics() const = 0;
+    virtual i64 GetErrorCodeCount(TStringBuf method, TErrorCode code) = 0;
+    virtual void DisableRequestTimeout() = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(ITestService)

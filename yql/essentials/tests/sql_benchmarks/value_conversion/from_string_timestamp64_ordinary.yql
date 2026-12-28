@@ -1,0 +1,5 @@
+SELECT
+    CAST(operand AS Timestamp64) AS result
+FROM
+    Input
+;

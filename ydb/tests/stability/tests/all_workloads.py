@@ -7,6 +7,8 @@ from copy import deepcopy
 import logging
 import yatest.common
 
+from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
+
 _all_stress_utils = None
 
 
@@ -16,6 +18,7 @@ def _init_stress_utils():
     if _all_stress_utils is not None:
         return
 
+    is_bridge = yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None))
     _all_stress_utils = {
         'Cdc': {
             'pre_nemesis_args': [
@@ -50,9 +53,10 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/kafka/kafka_streams_test'
         },
         'NodeBroker': {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--mon-endpoint", "http://{node_host}:8765",
-                     ],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--mon-endpoint", "http://{node_host}:8765",
+            ] + (['{bridge_pile_arg}'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/node_broker/node_broker'
         },
         'Olap': {
@@ -134,7 +138,9 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
-                "--prefix", "streaming_stress/run_{global_run_id}"
+                "--path", "streaming_stress/run_{global_run_id}",
+                "--streamlookup",
+                "--mon-endpoint", "http://{node_host}:8765",
             ],
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },

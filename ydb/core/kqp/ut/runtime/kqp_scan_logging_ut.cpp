@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 
@@ -11,8 +12,8 @@ using namespace NYdb::NTable;
 
 namespace {
 
-TKikimrSettings AppSettings(const TCapturedLog& logStream) {
-    TKikimrSettings serverSettings;
+TKikimrSettings AppSettings(const TCapturedLog& logStream, const NKikimrConfig::TAppConfig& appConfig) {
+    TKikimrSettings serverSettings(appConfig);
     serverSettings.LogCapture = logStream;
 
     return serverSettings;
@@ -28,11 +29,12 @@ void FillTableWithData(NQuery::TQueryClient& db, ui64 numRows=300) {
     }
 }
 
-void RunTestForQuery(const std::string& query, const std::string& expectedLog, bool enabledLogs) {
+void RunTestForQuery(const std::string& query, const std::string& expectedLog, bool enabledLogs,
+                     const NKikimrConfig::TAppConfig& appConfig = {}) {
     TCapturedLog logsStream;
     {
         Cerr << "cwd: " << NFs::CurrentWorkingDirectory() << Endl;
-        TKikimrRunner kikimr(AppSettings(logsStream));
+        TKikimrRunner kikimr(AppSettings(logsStream, appConfig));
 
         if (enabledLogs) {
             kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_TASKS_RUNNER, NActors::NLog::PRI_DEBUG);
@@ -81,7 +83,7 @@ Y_UNIT_TEST_TWIN(WideCombine, EnabledLogs) {
     RunTestForQuery(query, "[DqHashCombine]", EnabledLogs);
 }
 
-Y_UNIT_TEST_TWIN(GraceJoin, EnabledLogs) {
+Y_UNIT_TEST_QUAD(GraceJoin, EnabledLogs, NewRbo) {
     auto query = R"(
         --!syntax_v1
         PRAGMA ydb.CostBasedOptimizationLevel='0';
@@ -91,7 +93,7 @@ Y_UNIT_TEST_TWIN(GraceJoin, EnabledLogs) {
         order by t1.Value
     )";
 
-    RunTestForQuery(query, "[GraceJoin]", EnabledLogs);
+    RunTestForQuery(query, NewRbo ? "[BlockHashJoin]" : "[GraceJoin]", EnabledLogs, RowTablePlanConfig(NewRbo));
 }
 
 Y_UNIT_TEST(ReadDecimalWithTraceLogs) {

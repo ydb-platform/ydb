@@ -22,10 +22,24 @@ namespace NKikimr {
     {
         const NKikimrProto::EReplyStatus Status;
         const ui64 DbBirthLsn;
+        bool IntactRestart;
 
-        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn)
+        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn, bool intactRestart)
             : Status(status)
             , DbBirthLsn(dbBirthLsn)
+            , IntactRestart(intactRestart)
+        {}
+    };
+
+    struct TEvPeerSyncedForGeneration : TEventLocal<TEvPeerSyncedForGeneration, TEvBlobStorage::EvPeerSyncedForGeneration> {
+        TVDiskID Peer;
+        bool HasSnapshot;
+        bool HasGenerationStartLsn;
+
+        TEvPeerSyncedForGeneration(TVDiskID peer, bool hasSnapshot, bool hasGenerationStartLsn)
+            : Peer(peer)
+            , HasSnapshot(hasSnapshot)
+            , HasGenerationStartLsn(hasGenerationStartLsn)
         {}
     };
 
@@ -45,8 +59,18 @@ namespace NKikimr {
             ESyncStatus LastSyncStatus = TSyncStatusVal::Unknown;
             TSyncState SyncState = {};
             TInstant SchTime = {};
+            TMonotonic SchTimeMonotonic = {};
             TInstant LastTry = {};
             TInstant LastGood = {};
+            // Local to this Skeleton lifetime. A restart must collect fresh evidence.
+            std::optional<ui32> ReportedGeneration;
+            // Set after the full scan has been applied. Do not recover it from an incremental cursor.
+            std::optional<ui32> SnapshotGeneration;
+            ui64 SnapshotGuid = 0;
+
+            bool HasSnapshot(ui32 generation, ui64 guid) const {
+                return SnapshotGeneration == generation && SnapshotGuid == guid;
+            }
 
             TPeerSyncState();
             void Serialize(IOutputStream &s) const;
@@ -69,6 +93,9 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         struct TPeerGuidInfo {
             NKikimrBlobStorage::TSyncGuidInfo Info;
+            // load the Final GUID from the recovery log at startup
+            // update it when queuing a peer GUID commit on a writable VDisk
+            ui64 FinalGuidForReply = 0;
 
             void Serialize(NKikimrVDiskData::TSyncerVDiskEntry &pb) const;
             void Parse(const NKikimrVDiskData::TSyncerVDiskEntry &pb);
@@ -184,9 +211,9 @@ namespace NKikimr {
         void ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval);
-
-        void RecoverLocally(const TVDiskIdShort &vdisk, const TSyncState &syncState);
     };
 
     using TSyncNeighborsPtr = TIntrusivePtr<TSyncNeighbors>;
@@ -214,6 +241,9 @@ namespace NKikimr {
         const TString VDiskLogPrefix;
         TSyncNeighborsPtr Neighbors;
         NSyncer::TLocalSyncerState LocalSyncerState;
+        std::optional<ui32> ConfirmLocalFinalGeneration;
+        // The Syncer owns this until it starts the Scheduler.
+        bool RequireMetadataSnapshot = false;
         const TActorId NotifyId;
         std::optional<NKikimrConfig::TStoredCompatibilityInfo> StoredCompatibilityInfo;
         NKikimrConfig::TStoredCompatibilityInfo CurrentCompatibilityInfo;
@@ -231,9 +261,7 @@ namespace NKikimr {
                     TContiguousSpan entryPoint);
 
 
-        // we call this func during local recovery to apply last changes from recovery log
-        // FIXME: looks like we MUST NOT call this function!!!!!!!!!!!!!!!!!!!!!!!!
-        void PutFromRecoveryLog(const TVDiskIdShort &vdisk, const TSyncState &syncState);
+        void PutFromRecoveryLog(const TVDiskIdShort& vdisk, const TSyncState& syncState, bool afterEntryPoint);
         TString Serialize(const TBlobStorageGroupInfo *info) const;
         void Serialize(TSyncerDataSerializer &s, const TBlobStorageGroupInfo *info) const;
         bool CheckCompatibility(TString& errorReason);

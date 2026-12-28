@@ -1,0 +1,17 @@
+$apply = ($items) -> {
+    $result = YQL::Switch(
+        YQL::Iterator($items),
+        AsAtom('0'),
+        AsTuple(AsAtom('0'), AsAtom('1')),
+        ($branch) -> ($branch),
+        AsTuple(AsAtom('2')),
+        ($branch) -> ($branch)
+    );
+    RETURN ListLast(YQL::ForwardList($result));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

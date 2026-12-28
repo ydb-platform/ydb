@@ -20,6 +20,13 @@ WITH ( <parameter_name> [= <parameter_value>] [, ... ] )
 * `QUEUE_SIZE` (Int32) — an optional field that defines the size of the waiting queue. The system can hold no more than $CONCURRENT_QUERY_LIMIT + QUEUE_SIZE$ queries at a time. If the value is `-1`, there is no limit. Default value: `-1`. Valid values: $-1, [0, 2^{31}-1]$.
 * `DATABASE_LOAD_CPU_THRESHOLD` (Int32) — an optional field that sets the CPU load threshold for the entire database, after which queries are not sent for execution and remain in the queue. If the value is `-1`, there is no limit. Default value: `-1`. Valid values: $-1, [0, 100]$.
 * `TOTAL_CPU_LIMIT_PERCENT_PER_NODE` (Double) — an optional field that sets the percentage of available CPU that all queries on the node in this resource pool can use. If the value is `-1`, there is no limit. Default value: `-1`. Valid values: $-1, [0, 100]$.
+* `TOTAL_CPU_GUARANTEE_PERCENT_PER_NODE` (Double) — an optional field that sets the percentage of available CPU guaranteed to the resource pool on each node. If the value is `-1`, there is no guarantee. Default value: `-1`. Valid values: $-1, [0, 100]$.
+
+{% note warning %}
+
+If you use CPU guarantees, keep the workload in the `default` pool to a minimum. By default, the scheduler does not account for queries in this pool when allocating CPU. A heavy workload in `default` can leave other pools with less CPU than their guaranteed share. To prevent this, use [classifiers](create-resource-pool-classifier.md) to route queries to other pools or explicitly specify a pool when running a query.
+
+{% endnote %}
 
 ## Notes {#remark}
 

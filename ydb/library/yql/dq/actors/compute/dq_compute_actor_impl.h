@@ -26,7 +26,6 @@
 #include <ydb/library/yql/dq/actors/dq.h>
 #include <ydb/library/yql/dq/actors/compute/dq_request_context.h>
 #include <ydb/library/yql/dq/runtime/streaming/dq_compute_actor_watermarks.h>
-#include <ydb/library/yql/dq/comp_nodes/operator_memory_quota/dq_operator_memory_quota.h>
 
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
@@ -158,7 +157,7 @@ protected:
 
     void ScheduleNextTimeoutChunk(TDuration remaining) {
         this->Schedule(Min(TimeoutChunkSize, remaining),
-            new NActors::TEvents::TEvWakeup(EEvWakeupTag::TimeoutTag));
+            NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::TimeoutTag));
     }
 
 public:
@@ -187,9 +186,12 @@ public:
             }
 
             if (auto reportStatsSettings = RuntimeSettings.ReportStatsSettings) {
+                if (reportStatsSettings->DelayFirstReport) {
+                    LastSendStatsTime = NActors::TActivationContext::Monotonic();
+                }
                 if (reportStatsSettings->MaxInterval) {
                     CA_LOG_D("Set periodic stats " << reportStatsSettings->MaxInterval << ", has checkpoints: " << (Checkpoints ? "true" : "false"));
-                    this->Schedule(reportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(reportStatsSettings->MaxInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
             }
 
@@ -223,9 +225,19 @@ protected:
         NWilson::TTraceId traceId = {},
         TIntrusivePtr<NActors::TProtoArenaHolder> arena = nullptr,
         const TGUCSettings::TPtr& GUCSettings = nullptr)
+        : TDqComputeActorBase(executerId, txId, TDqTaskSettings(task, std::move(arena)), std::move(asyncIoFactory),
+            functionRegistry, settings, memoryLimits, ownMemoryQuota, passExceptions, taskCounters, std::move(traceId), GUCSettings)
+    {}
+
+    TDqComputeActorBase(const NActors::TActorId& executerId, const TTxId& txId, TDqTaskSettings&& task,
+        IDqAsyncIoFactory::TPtr asyncIoFactory,
+        const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
+        const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
+        bool ownMemoryQuota, bool passExceptions, const ::NMonitoring::TDynamicCounterPtr& taskCounters,
+        NWilson::TTraceId traceId, const TGUCSettings::TPtr& GUCSettings = nullptr)
         : ExecuterId(executerId)
         , TxId(txId)
-        , Task(task, std::move(arena))
+        , Task(std::move(task))
         , CoreRuntimeSettings(DeserializeRuntimeSettingsFromProto(Task.GetProgram().GetRuntimeSettings()))
         , RuntimeSettings(settings)
         , MemoryLimits(memoryLimits)
@@ -237,8 +249,7 @@ protected:
         , WatermarkGeneratorTracker(LogPrefix, taskCounters)
         , TaskCounters(taskCounters)
         , MetricsReporter(taskCounters)
-        , ComputeActorSpan(NKikimr::TWilsonKqp::ComputeActor, NWilson::TTraceId(traceId), "ComputeActor")
-        , LifecycleSpan(6, std::move(traceId), "ComputeActor lifecycle", NWilson::EFlags::AUTO_END)
+        , ComputeActorSpan(NKikimr::TWilsonKqp::ComputeActor, std::move(traceId), "ComputeActor")
         , Running(!Task.GetCreateSuspended())
         , PassExceptions(passExceptions)
     {
@@ -402,8 +413,7 @@ protected:
         Y_ASSERT(!Terminated);
 
         auto guard = BindAllocator();
-        // memory hungry operators reach the task memory quota through this thread-local binding
-        TDqOperatorMemoryQuotaScope operatorQuotaScope(MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr);
+        TDqMemoryQuota::TExecutionScope quotaScope(MemoryQuota.Get());
 
         if (State == NDqProto::COMPUTE_STATE_FINISHED) {
             if (!DoHandleChannelsAfterFinishImpl()) {
@@ -663,7 +673,7 @@ protected:
 protected:
     void PassAway() override {
         Y_ABORT_UNLESS(Terminated);
-        LifecycleEvents.Event(LifecycleSpan, 10, "compute PassAway requested", NWilson::TSpanEventBudget::EKind::Terminal);
+        LifecycleEvents.Event(ComputeActorSpan, 10, "compute PassAway requested", NWilson::TSpanEventBudget::EKind::Terminal);
         NActors::TActorBootstrapped<TDerived>::PassAway();
     }
 
@@ -676,14 +686,13 @@ protected:
             return;
         }
 
-        LifecycleEvents.Event(LifecycleSpan, 10, "compute termination entered", NWilson::TSpanEventBudget::EKind::Terminal);
-        if (LifecycleSpan) {
-            LifecycleSpan.Attribute("ydb.compute.termination_success", success);
+        LifecycleEvents.Event(ComputeActorSpan, 10, "compute termination entered", NWilson::TSpanEventBudget::EKind::Terminal);
+        if (ComputeActorSpan) {
+            ComputeActorSpan.Attribute("ydb.compute.termination_success", success);
         }
         try {
             if (MemoryQuota) {
-                // everything below dies without an operator quota, maybe under the scope of the current execution
-                MemoryQuota->UnbindOperatorQuota();
+                MemoryQuota->UnbindExecutionQuotas();
                 MemoryQuota->TryReleaseQuota();
             }
 
@@ -757,17 +766,30 @@ protected:
         FinishLifecycleTrace("terminate_completed");
     }
 
+    void FinishResumeHandler(bool failed) {
+        if (ResumeSpan) {
+            ResumeSpan.Attribute("ydb.handler.wall_us", static_cast<i64>((TMonotonic::Now() - ResumeStarted).MicroSeconds()));
+            ResumeSpan.Attribute("ydb.handler.thread_cpu_us", static_cast<i64>(ThreadCPUTime() - ResumeCpuStarted));
+            ResumeSpan.Attribute("ydb.handler.threw", failed);
+            ResumeSpan.End();
+        }
+    }
+
+    void AnnotateTaskBoundary(const char* boundary) {
+        FinishResumeHandler(false);
+        if (ComputeActorSpan && ComputeActorSpan.GetTraceId().GetVerbosity() >= 10) {
+            ComputeActorSpan.Attribute("ydb.compute.end_boundary", TString(boundary));
+            ComputeActorSpan.Attribute("ydb.compute.resume_handlers", static_cast<i64>(ResumeHandlers));
+            ComputeActorSpan.Attribute("ydb.compute.measured_resume_handlers", static_cast<i64>(MeasuredResumeHandlers));
+            ComputeActorSpan.Attribute("ydb.trace.event_budget.scope", TString("compute_task"));
+            LifecycleEvents.Annotate(ComputeActorSpan);
+        }
+    }
+
     void FinishLifecycleTrace(const char* boundary) {
-        if (LifecycleSpan) {
-            LifecycleSpan.Attribute("ydb.task_id", static_cast<i64>(Task.GetId()));
-            LifecycleSpan.Attribute("ydb.stage_id", static_cast<i64>(Task.GetStageId()));
-            LifecycleSpan.Attribute("ydb.compute.end_boundary", TString(boundary));
-            LifecycleSpan.Attribute("ydb.compute.resume_handlers", static_cast<i64>(ResumeHandlers));
-            LifecycleSpan.Attribute("ydb.compute.measured_resume_handlers", static_cast<i64>(MeasuredResumeHandlers));
-            LifecycleSpan.Attribute("ydb.trace.event_budget.scope", TString("compute_lifecycle"));
-            LifecycleEvents.Event(LifecycleSpan, 10, "compute termination completed", NWilson::TSpanEventBudget::EKind::Terminal);
-            LifecycleEvents.Annotate(LifecycleSpan);
-            LifecycleSpan.End();
+        if (ComputeActorSpan) {
+            AnnotateTaskBoundary(boundary);
+            ComputeActorSpan.End();
         }
     }
 
@@ -829,19 +851,42 @@ protected:
         }
         IssuesToMessage(issues, record.MutableIssues());
 
+        const bool keepAlive = !forceTerminate && Checkpoints && State == NDqProto::COMPUTE_STATE_FINISHED;
+        NWilson::TSpan pending;
+        ui64 reportTime = 0;
         if (ComputeActorSpan) {
-            ComputeActorSpan.End();
+            AnnotateTaskBoundary("final_report");
+            if (!keepAlive && ComputeActorSpan.GetTraceId().GetVerbosity() >= 10) {
+                // Capture the Task boundary before the report can close Stage.
+                // Keep only a local handle for synchronous cleanup attributes.
+                pending = std::move(ComputeActorSpan);
+                reportTime = NWilson::TSpan::NowUnixNano();
+            } else {
+                ComputeActorSpan.End();
+            }
         }
 
         this->Send(ExecuterId, execEv.Release());
-
-        if (!forceTerminate && Checkpoints && State == NDqProto::COMPUTE_STATE_FINISHED) {
-            // checkpointed CAs must not self-destroy
+        if (keepAlive) {
             return;
         }
 
-        TerminateSources(NDqProto::EComputeState_Name(State), State == NDqProto::COMPUTE_STATE_FINISHED);
-        Terminate(State == NDqProto::COMPUTE_STATE_FINISHED, NDqProto::EComputeState_Name(State));
+        const auto cleanupStart = pending ? TMonotonic::Now() : TMonotonic{};
+        auto finishCleanup = [&](bool completed) {
+            if (pending) {
+                pending.Attribute("ydb.compute.cleanup_us", static_cast<i64>((TMonotonic::Now() - cleanupStart).MicroSeconds()));
+                pending.Attribute("ydb.compute.cleanup_completed", completed);
+                pending.EndAt(reportTime);
+            }
+        };
+        try {
+            TerminateSources(NDqProto::EComputeState_Name(State), State == NDqProto::COMPUTE_STATE_FINISHED);
+            Terminate(State == NDqProto::COMPUTE_STATE_FINISHED, NDqProto::EComputeState_Name(State));
+        } catch (...) {
+            finishCleanup(false);
+            throw;
+        }
+        finishCleanup(true);
     }
 
     void ErrorFromIssue(TIssuesIds::EIssueCode issueCode, const TString& message) {
@@ -890,10 +935,10 @@ protected:
             Checkpoints // After finish graph should continue checkpoints distribution
         )) {
             ResumeEventScheduled = true;
-            if (LifecycleSpan && LifecycleSpan.GetTraceId().GetVerbosity() >= 10) {
+            if (ComputeActorSpan && ComputeActorSpan.GetTraceId().GetVerbosity() >= 10) {
                 ResumeScheduledAt = TMonotonic::Now();
             }
-            this->Send(this->SelfId(), new TEvDqCompute::TEvResumeExecution{source});
+            this->Send(this->SelfId(), NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(source));
         }
     }
 
@@ -909,7 +954,7 @@ protected: //TDqComputeActorChannels::ICallbacks
     // void PeerFinished(ui64 channelId) is pure and must be overridded in derived class
 
     void TraceChannelProgress(const char* name, const TDqComputeActorChannels::TChannelTraceInfo& info) override {
-        LifecycleEvents.Event(LifecycleSpan, 10, name, [&] {
+        LifecycleEvents.Event(ComputeActorSpan, 10, name, [&] {
             NWilson::TKeyValueList attributes;
             attributes["channel_id"] = static_cast<i64>(info.ChannelId);
             attributes["sequence_no"] = static_cast<i64>(info.SeqNo);
@@ -1305,7 +1350,7 @@ protected:
     void HandleExecuteBase(TEvDqCompute::TEvResumeExecution::TPtr& ev) {
         ++ResumeHandlers;
         ResumeEventScheduled = false;
-        const bool traceHandler = LifecycleEvents.Event(LifecycleSpan, 10, "compute resume handled", [&] {
+        const bool traceHandler = LifecycleEvents.Event(ComputeActorSpan, 10, "compute resume handled", [&] {
             NWilson::TKeyValueList attributes;
             attributes["source"] = static_cast<i64>(ev->Get()->Source);
             attributes["running"] = Running;
@@ -1315,32 +1360,21 @@ protected:
             return attributes;
         });
         ResumeScheduledAt = {};
-        NWilson::TSpan handlerSpan;
-        TMonotonic started;
-        ui64 cpuStarted = 0;
         if (traceHandler) {
             ++MeasuredResumeHandlers;
-            handlerSpan = LifecycleSpan.CreateChild(10, "Compute resume handler", NWilson::EFlags::AUTO_END);
-            started = TMonotonic::Now();
-            cpuStarted = ThreadCPUTime();
+            ResumeSpan = ComputeActorSpan.CreateChild(10, "Compute resume handler", NWilson::EFlags::AUTO_END);
+            ResumeStarted = TMonotonic::Now();
+            ResumeCpuStarted = ThreadCPUTime();
         }
-        auto finishHandler = [&](bool failed) {
-            if (handlerSpan) {
-                handlerSpan.Attribute("ydb.handler.wall_us", static_cast<i64>((TMonotonic::Now() - started).MicroSeconds()));
-                handlerSpan.Attribute("ydb.handler.thread_cpu_us", static_cast<i64>(ThreadCPUTime() - cpuStarted));
-                handlerSpan.Attribute("ydb.handler.threw", failed);
-                handlerSpan.End();
-            }
-        };
         try {
             if (Running) {
                 DoExecute();
             }
         } catch (...) {
-            finishHandler(true);
+            FinishResumeHandler(true);
             throw;
         }
-        finishHandler(false);
+        FinishResumeHandler(false);
     }
 
     void HandleExecuteBase(TEvDqCompute::TEvChannelsInfo::TPtr& ev) {
@@ -1414,6 +1448,7 @@ protected:
                 }
 
                 if (ComputeActorSpan) {
+                    AnnotateTaskBoundary("timeout");
                     ComputeActorSpan.EndError(
                         TStringBuilder()
                             << "Timeout event from compute actor " << this->SelfId()
@@ -1439,7 +1474,7 @@ protected:
 
                     const auto statsInterval = RuntimeSettings.ReportStatsSettings->MaxInterval;
                     CA_LOG_T("Schedule next periodic stats " << statsInterval);
-                    this->Schedule(statsInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(statsInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
                 break;
             }
@@ -1526,7 +1561,7 @@ protected:
 
         if (ev->Sender != ExecuterId) {
             if (ComputeActorSpan) {
-                ComputeActorSpan.End();
+                FinishLifecycleTrace("forwarded_report");
             }
 
             NActors::TActivationContext::Send(ev->Forward(ExecuterId));
@@ -2102,7 +2137,7 @@ protected:
             DefaultMonitoringPage(str, cgi);
         }
 
-        this->Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+        this->Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
     }
 
 protected:
@@ -2127,7 +2162,9 @@ protected:
         NDqProto::TWatermark watermark;
         NDqProto::TCheckpoint checkpoint;
 
-        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes) : 0;
+        // Row capacity limits data only. Control records can still be popped at the head of the queue.
+        const ui64 freeRows = outputInfo.AsyncOutput->GetFreeRows();
+        const ui64 dataSize = !outputInfo.Finished && freeRows ? sink->Pop(dataBatch, bytes, freeRows) : 0;
         const bool hasWatermark = sink->Pop(watermark);
         const bool hasCheckpoint = sink->Pop(checkpoint);
         if (!dataSize && !hasCheckpoint) {
@@ -2335,7 +2372,7 @@ protected:
 
         CA_LOG_T("Poll inputs");
         for (auto& [inputIndex, transform] : InputTransformsMap) {
-            if (auto resume = transform.PollAsyncInput(MetricsReporter, RuntimeSettings.AsyncInputPushLimit, &LifecycleSpan, &LifecycleEvents)) {
+            if (auto resume = transform.PollAsyncInput(MetricsReporter, RuntimeSettings.AsyncInputPushLimit, &ComputeActorSpan, &LifecycleEvents)) {
                 if (!pollResult || *pollResult == EResumeSource::CAPollAsyncNoSpace) {
                     pollResult = resume;
                 }
@@ -2350,7 +2387,7 @@ protected:
 
         CA_LOG_T("Poll sources");
         for (auto& [inputIndex, source] : SourcesMap) {
-            if (auto resume =  source.PollAsyncInput(MetricsReporter, RuntimeSettings.AsyncInputPushLimit, &LifecycleSpan, &LifecycleEvents)) {
+            if (auto resume =  source.PollAsyncInput(MetricsReporter, RuntimeSettings.AsyncInputPushLimit, &ComputeActorSpan, &LifecycleEvents)) {
                 if (!pollResult || *pollResult == EResumeSource::CAPollAsyncNoSpace) {
                     pollResult = resume;
                 }
@@ -2419,7 +2456,7 @@ protected:
 
         // Resources must be cleaned up from compute actor handler, so just schedule failure event
         CA_LOG_E("Sink[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2433,7 +2470,7 @@ protected:
         }
 
         CA_LOG_E("OutputTransform[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2484,13 +2521,13 @@ protected:
         }
         if (checkTime && WatermarksTracker.AddScheduledIdlenessCheck(*checkTime)) {
             CA_LOG_T("Schedule next idleness check at " << checkTime);
-            this->Schedule(*checkTime, new TEvPrivate::TEvCheckIdleness(*checkTime));
+            this->Schedule(*checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(*checkTime));
         }
     }
 
     void ScheduleSourceIdlenessCheck(TInstant checkTime) {
         CA_LOG_T("Schedule next source idleness check at " << checkTime);
-        this->Schedule(checkTime, new TEvPrivate::TEvCheckIdleness(checkTime));
+        this->Schedule(checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(checkTime));
     }
 
     bool AllAsyncOutputsFinished() const {
@@ -2993,10 +3030,8 @@ protected:
         CA_LOG_D("Send stats to executor actor " << ExecuterId << " TaskId: " << Task.GetId()
             << " Stats: " << dbgPrintStats());
 
-        if (ComputeActorSpan) {
-            ComputeActorSpan.End();
-        }
-
+        // A periodic report is not a terminal task state.
+        LifecycleEvents.Event(ComputeActorSpan, 10, "compute periodic stats");
         this->Send(ExecuterId, evState.release(), NActors::IEventHandle::FlagTrackDelivery);
 
         LastSendStatsTime = now;
@@ -3062,8 +3097,10 @@ protected:
     ::NMonitoring::TDynamicCounterPtr TaskCounters;
     TDqComputeActorMetrics MetricsReporter;
     NWilson::TSpan ComputeActorSpan;
-    NWilson::TSpan LifecycleSpan;
     NWilson::TSpanEventBudget LifecycleEvents;
+    NWilson::TSpan ResumeSpan;
+    TMonotonic ResumeStarted;
+    ui64 ResumeCpuStarted = 0;
     TMonotonic ResumeScheduledAt;
     ui64 ResumeHandlers = 0;
     ui64 MeasuredResumeHandlers = 0;

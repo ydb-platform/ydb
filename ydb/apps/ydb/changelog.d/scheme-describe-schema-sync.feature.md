@@ -1,0 +1,1 @@
+`ydb scheme describe` shows the schema sync section of an asynchronous replication: last round, object count, objects that are not active with their kind (table or topic) and paths that are not replicated.

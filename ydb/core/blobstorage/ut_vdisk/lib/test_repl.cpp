@@ -88,7 +88,7 @@ class TReadUntilSuccessActor : public TActorBootstrapped<TReadUntilSuccessActor>
             {"blobsSize", blobsSize});
 
         Become(&TThis::StateFunc);
-        ctx.Schedule(RepeatTimeout, new TEvents::TEvWakeup());
+        ctx.Schedule(RepeatTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
         SendAllMessages(ctx);
     }
 
@@ -151,7 +151,7 @@ class TReadUntilSuccessActor : public TActorBootstrapped<TReadUntilSuccessActor>
     void HandleWakeup(const TActorContext &ctx) {
         if (!Counter)
             SendAllMessages(ctx);
-        ctx.Schedule(RepeatTimeout, new TEvents::TEvWakeup());
+        ctx.Schedule(RepeatTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 
@@ -254,7 +254,7 @@ private:
 
         if (Proxy->IsEof()) {
             ExpectedSetPtr->Finish();
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             ctx.Send(QueueId, new TEvents::TEvPoisonPill);
             Die(ctx);
         } else {

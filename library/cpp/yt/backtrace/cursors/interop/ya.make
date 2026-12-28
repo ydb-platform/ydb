@@ -6,6 +6,10 @@ IF (ARCH_X86_64 AND NOT OS_WINDOWS)
     SRCS(
         interop_x86_64.cpp
     )
+ELSEIF (ARCH_AARCH64 AND OS_LINUX)
+    SRCS(
+        interop_aarch64.cpp
+    )
 ELSE()
     SRCS(
         interop_dummy.cpp

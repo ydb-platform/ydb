@@ -1,0 +1,32 @@
+name: Validate YDB CLI changelog fragments
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ydb/apps/ydb/changelog.d/**'
+      - 'ydb/apps/ydb/towncrier.toml'
+      - '.github/actions/prepare_release/**'
+      - '.github/workflows/ydb_cli_validate_changelog_fragments.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: Preview fragments and test changelog generation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/prepare_release/
+            /ydb/apps/ydb/changelog.d/
+            /ydb/apps/ydb/towncrier.toml
+      - name: Validate and preview pending entries
+        working-directory: ydb/apps/ydb
+        run: python3 "$GITHUB_WORKSPACE/.github/actions/prepare_release/changelog.py"
+      - name: Test release changelog generation
+        run: python3 .github/actions/prepare_release/test_changelog.py

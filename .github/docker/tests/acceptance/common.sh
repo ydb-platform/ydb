@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+export DOCKER_DEFAULT_PLATFORM=${DOCKER_DEFAULT_PLATFORM:-linux/amd64}
+
 capture_container() {
     local container=$1
 
@@ -59,7 +61,6 @@ start_detached() {
     docker run \
         --detach \
         --pull never \
-        --platform linux/amd64 \
         --hostname localhost \
         --name "$name" \
         "$@" \
@@ -257,7 +258,6 @@ hash_certificate_bundle() {
 
     docker run --rm \
         --pull never \
-        --platform linux/amd64 \
         --entrypoint bash \
         --volume "${directory}:/certs:ro" \
         "$IMAGE" \

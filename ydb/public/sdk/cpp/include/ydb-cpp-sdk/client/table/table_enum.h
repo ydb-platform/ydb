@@ -31,6 +31,7 @@ enum class EBuildIndexState {
     Rejected = 8,
 };
 
+//! Index kinds supported by table creation and alteration.
 enum class EIndexType {
     GlobalSync,
     GlobalAsync,
@@ -47,6 +48,7 @@ enum class EIndexType {
     Unknown = std::numeric_limits<int>::max()
 };
 
+//! Reported state of a table compaction operation.
 enum class ECompactState {
     Unspecified = 0,
     InProgress = 1,
@@ -54,6 +56,7 @@ enum class ECompactState {
     Cancelled = 3,
 };
 
+//! Reported state of validating and applying a NOT NULL constraint.
 enum class ESetNotNullState {
     Unspecified = 0,
     Preparing = 1,
@@ -63,6 +66,7 @@ enum class ESetNotNullState {
     Cancelled = 5,
 };
 
+//! Reported state of an operation that collects table statistics.
 enum class EAnalyzeState {
     Unspecified = 0,
     Enqueued = 1,
@@ -72,6 +76,7 @@ enum class EAnalyzeState {
     Failed = 5,
 };
 
+//! Selects the row data included in changefeed records.
 enum class EChangefeedMode {
     KeysOnly /* "KEYS_ONLY" */,
     Updates /* "UPDATES" */,
@@ -82,6 +87,7 @@ enum class EChangefeedMode {
     Unknown = std::numeric_limits<int>::max()
 };
 
+//! Selects the wire representation of changefeed records.
 enum class EChangefeedFormat {
     Json /* "JSON" */,
     DynamoDBStreamsJson /* "DYNAMODB_STREAMS_JSON" */,
@@ -90,6 +96,7 @@ enum class EChangefeedFormat {
     Unknown = std::numeric_limits<int>::max()
 };
 
+//! Reported state of a changefeed, including its initial scan phase.
 enum class EChangefeedState {
     Enabled,
     Disabled,

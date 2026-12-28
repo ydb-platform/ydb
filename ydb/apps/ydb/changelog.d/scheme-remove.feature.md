@@ -1,0 +1,1 @@
+Added `ydb scheme rm` to remove scheme objects. Removing a directory tree or a backup collection with all its snapshots requires `--recursive`. Use `--force` to skip the confirmation prompt in scripts.

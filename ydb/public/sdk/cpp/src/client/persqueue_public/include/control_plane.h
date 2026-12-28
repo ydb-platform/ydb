@@ -160,8 +160,10 @@ struct TDescribeTopicResult : public TStatus {
         GETTER(bool, AllowUnauthenticatedRead);
         GETTER(std::optional<ui32>, PartitionsPerTablet);
         GETTER(std::optional<ui32>, AbcId);
+        GETTER(std::optional<ui64>, TopicId);
         GETTER(std::optional<std::string>, AbcSlug);
         GETTER(std::optional<std::string>, FederationAccount);
+        GETTER(std::optional<std::string>, WriteMode);
         GETTER(std::optional<ui32>, MetricsLevel);
         GETTER(std::optional<std::string>, AdvancedMonitoringSettings);
         GETTER(std::optional<std::string>, ReplicationConsumer);
@@ -197,8 +199,10 @@ struct TDescribeTopicResult : public TStatus {
         bool AllowUnauthenticatedWrite_;
         std::optional<ui32> PartitionsPerTablet_;
         std::optional<ui32> AbcId_;
+        std::optional<ui64> TopicId_;
         std::optional<std::string> AbcSlug_;
         std::string FederationAccount_;
+        std::optional<std::string> WriteMode_;
         std::optional<ui32> MetricsLevel_;
         std::optional<std::string> AdvancedMonitoringSettings_;
         std::optional<std::string> ReplicationConsumer_;
@@ -313,8 +317,11 @@ struct TTopicSettings : public TOperationRequestSettings<TDerived> {
     FLUENT_SETTING_OPTIONAL(ui32, PartitionsPerTablet);
 
     FLUENT_SETTING_OPTIONAL(ui32, AbcId);
+    FLUENT_SETTING_OPTIONAL(ui64, TopicId);
     FLUENT_SETTING_OPTIONAL(std::string, AbcSlug);
     FLUENT_SETTING_OPTIONAL(std::string, FederationAccount);
+    // Omit on alter to keep the current mode. Supported values: available, unavailable, prohibited.
+    FLUENT_SETTING_OPTIONAL(std::string, WriteMode);
     FLUENT_SETTING_OPTIONAL(ui32, MetricsLevel);
     FLUENT_SETTING_OPTIONAL(std::string, AdvancedMonitoringSettings);
     FLUENT_SETTING_OPTIONAL(std::string, ReplicationConsumer);
@@ -347,8 +354,10 @@ struct TTopicSettings : public TOperationRequestSettings<TDerived> {
         AllowUnauthenticatedWrite_ = settings.AllowUnauthenticatedWrite();
         PartitionsPerTablet_ = settings.PartitionsPerTablet();
         AbcId_ = settings.AbcId();
+        TopicId_ = settings.TopicId();
         AbcSlug_ = settings.AbcSlug();
         FederationAccount_ = settings.FederationAccount();
+        WriteMode_ = settings.WriteMode();
         MetricsLevel_ = settings.MetricsLevel();
         AdvancedMonitoringSettings_ = settings.AdvancedMonitoringSettings();
         ReplicationConsumer_ = settings.ReplicationConsumer();

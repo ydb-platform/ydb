@@ -54,8 +54,12 @@ public:
             NIceDb::TUpdate<Schema::Replications::Config>(record.GetConfig().SerializeAsString()),
             NIceDb::TUpdate<Schema::Replications::Database>(record.GetDatabase()),
             NIceDb::TUpdate<Schema::Replications::State>(initialState),
-            NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState)
+            NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState),
+            NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(false)
         );
+        if (IsSchemaSync(record.GetConfig())) {
+            PersistSchemaSyncState(db, rid, TSchemaSyncState());
+        }
         if (record.HasLocation()) {
             record.MutableConfig()->MutableLocation()->CopyFrom(record.GetLocation());
         }

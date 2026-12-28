@@ -66,8 +66,8 @@ def _node_pinned_driver(node, database="/Root", timeout=10):
     )
     config.disable_discovery = True
     driver = ydb.Driver(driver_config=config)
-    driver.wait(timeout=timeout)
     try:
+        driver.wait(timeout=timeout)
         yield driver
     finally:
         driver.stop()
@@ -983,6 +983,26 @@ class TestWarmupGrpcIsolation:
             ready_driver.stop()
 
         logger.info("GrpcIsolation scenario PASSED")
+
+    def test_lost_session_gets_bad_session_after_restart(self):
+        target = self.nodes[sorted(self.nodes)[-1]]
+        with _node_pinned_driver(target, database=self.database) as driver:
+            lost_session_id = driver.table_client.session().create().session_id
+
+        logger.info("Restarting node %d; session %s dies with it", target.node_id, lost_session_id)
+        target.stop()
+        time.sleep(2)
+        target.start()
+
+        # Send the stale ID on the first query after reconnecting. Warmup can finish at any time.
+        # KqpProxy::WarmupGateHoldsOnlyLocalWork covers the case with the gate held closed.
+        with _node_pinned_driver(target, database=self.database, timeout=NODE_READY_TIMEOUT_SECONDS) as driver:
+            lost_session = driver.table_client.session()
+            lost_session._state.set_id(lost_session_id)
+            with pytest.raises(ydb.BadSession):
+                lost_session.transaction().execute(
+                    "SELECT 1", commit_tx=True, settings=ydb.BaseRequestSettings().with_timeout(10),
+                )
 
 
 _WARMUP_MARKERS = (

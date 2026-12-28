@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListFlatMap(bounds, ($range) -> (ListFromRange($range.0, $range.1)))) AS value
+FROM
+    Input
+;

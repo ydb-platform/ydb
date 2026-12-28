@@ -1,0 +1,10 @@
+$apply = ($items) -> {
+    $groups = YQL::GroupingCore(YQL::Iterator($items), ($key, $item) -> ($key != $item), ($item) -> ($item));
+    RETURN ListLast(YQL::ForwardList(YQL::Map($groups, ($group) -> ($group.0))));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

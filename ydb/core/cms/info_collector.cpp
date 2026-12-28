@@ -306,6 +306,7 @@ void TInfoCollector::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr& e
         }
 
         const auto& config = record.GetStatus(0).GetBaseConfig();
+        Info->SetSupportsStaticGroupDonorReporting(config.GetSupportsStaticGroupDonorReporting());
         if (config.HasHasDDiskPools()) {
             Info->SetHasDDiskPools(config.GetHasDDiskPools());
         }
@@ -477,6 +478,7 @@ void TInfoCollector::Handle(TEvWhiteboard::TEvVDiskStateResponse::TPtr& ev) {
         return;
     }
 
+    Info->AddNodeVDiskState(nodeId, record);
     for (ui32 i = 0; i < record.VDiskStateInfoSize(); ++i) {
         auto* info = record.MutableVDiskStateInfo(i);
         const auto id = VDiskIDFromVDiskID(info->GetVDiskId());

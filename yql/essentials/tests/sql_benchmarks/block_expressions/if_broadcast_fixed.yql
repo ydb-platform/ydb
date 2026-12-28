@@ -1,0 +1,5 @@
+SELECT
+    IF(Opaque(TRUE), 2L, index) AS value
+FROM
+    Input
+;

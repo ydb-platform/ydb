@@ -76,6 +76,24 @@ Y_UNIT_TEST_SUITE(NPageCollection) {
         return meta.Finish();
     }
 
+    Y_UNIT_TEST(DescriptorMemoryFootprint)
+    {
+        auto raw = MakeMeta();
+        const TLargeGlobId id(0, TLogoBlobID(10, 20, 30, 1, raw.size(), 0), raw.size());
+        const TPageCollection first(id, raw);
+        const TOuterPageCollection second(id, raw);
+        const auto usage = first.GetMetadataMemoryUsage();
+        const ui64 minimumBytes = sizeof(TPageCollection) + raw.GetAllocationSize() + Blobs.size() * sizeof(ui64);
+        UNIT_ASSERT(usage >= minimumBytes);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetMetadataMemoryUsage(), usage);
+
+        auto oversizedRaw = TSharedData::Uninitialized(raw.size() + 4096);
+        ::memcpy(oversizedRaw.mutable_data(), raw.data(), raw.size());
+        oversizedRaw.TrimBack(raw.size());
+        const TPageCollection oversized(id, std::move(oversizedRaw));
+        UNIT_ASSERT_VALUES_EQUAL(oversized.GetMetadataMemoryUsage(), usage + 4096);
+    }
+
     Y_UNIT_TEST(Align)
     {
         const std::array<ui64, 3> steps = {{ 200, 500, 1000 }};
@@ -580,6 +598,8 @@ Y_UNIT_TEST_SUITE(NPageCollection) {
 
         auto blob = writer.Make();
         NTable::NPage::TExtBlobs extBlobs(blob, TLogoBlobID(1, 2, 3, 1, blob.size(), 0));
+        UNIT_ASSERT_VALUES_EQUAL(extBlobs.GetMetadataMemoryUsage(),
+            sizeof(NTable::NPage::TExtBlobs) + blob.size() + TSharedData::OverheadSize);
 
         // For independently addressed blobs, Offset equals pageId (index in Array)
         //   0:   0,  1:   1,  2:   2,  3:   3,  4:   4
@@ -761,14 +781,20 @@ Y_UNIT_TEST_SUITE(NPageCollection) {
         UNIT_ASSERT_VALUES_EQUAL(tmeta.GetPageSize(0), 260);
         UNIT_ASSERT_VALUES_EQUAL(tmeta.GetPageType(0), (ui32)NTable::NPage::EPage::Skip);
 
-        // GetLocation(0) should assert — test by checking the type instead
-        // (calling GetLocation(0) would trigger Y_ENSURE for Skip type)
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            tmeta.GetPageOffsetAndType(0), yexception,
+            "Cannot get location for skip page entry by pageId");
 
         // Structural page 1 (Frames): byte range [260, 360)
-        auto loc1 = tmeta.GetLocation(1);
-        UNIT_ASSERT_VALUES_EQUAL(loc1.GetByteOffset(), 260);
+        const auto [offset, type] = tmeta.GetPageOffsetAndType(1);
+        UNIT_ASSERT(offset.IsByteOffset());
+        UNIT_ASSERT_VALUES_EQUAL(offset.AsByteOffset(), 260);
+        UNIT_ASSERT(type == NTable::NPage::EPage::Frames);
+        const auto loc1 = tmeta.CompleteLocation(1, offset, type);
+        UNIT_ASSERT(loc1.Offset == offset);
+        UNIT_ASSERT(loc1.Type == type);
         UNIT_ASSERT_VALUES_EQUAL(loc1.Size, 100);
-        UNIT_ASSERT(loc1.Type == NTable::NPage::EPage::Frames);
+        UNIT_ASSERT_VALUES_EQUAL(loc1.Crc32, NPageCollection::Checksum(framesPage));
 
         // Structural page 2 (Schem2): byte range [360, 410)
         auto loc2 = tmeta.GetLocation(2);

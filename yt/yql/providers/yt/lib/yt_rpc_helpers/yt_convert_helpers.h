@@ -1,7 +1,13 @@
+#pragma once
+
 #include <yt/cpp/mapreduce/interface/common.h>
 
+#include <yt/yt/client/ypath/public.h>
+
 namespace NYql::NDqs {
-    
+
+NYT::NYPath::TRichYPath ConvertYPathFromOld(const NYT::TRichYPath& richYPath);
+
 template<typename T>
 void ConfigureTransaction(T& request, const ui32* dw) {
     // P. S. No proper way to convert it
@@ -10,7 +16,7 @@ void ConfigureTransaction(T& request, const ui32* dw) {
 }
 template<typename T>
 void ConfigureTransaction(T& request, NYT::TRichYPath& richYPath) {
-    
+
     if (richYPath.TransactionId_) {
         ConfigureTransaction(request, richYPath.TransactionId_->dw);
     }

@@ -14,6 +14,10 @@ namespace NKikimr::NKqp::NOpt {
 
 struct TKqpOptimizeContext;
 
+TAutoPtr<NYql::IGraphTransformer> CreateKqpJoinKeyCastsTransformer(
+    const TIntrusivePtr<TKqpOptimizeContext>& kqpCtx, NYql::TTypeAnnotationContext& types
+);
+
 TAutoPtr<NYql::IGraphTransformer> CreateKqpLogOptTransformer(
     TIntrusivePtr<TKqpOptimizeContext>& kqpCtx,
     NYql::TTypeAnnotationContext& typesCtx, 

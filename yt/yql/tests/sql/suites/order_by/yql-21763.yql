@@ -1,0 +1,3 @@
+USE plato;
+
+SELECT key1 AS alias FROM Input ORDER BY key1 DESC;

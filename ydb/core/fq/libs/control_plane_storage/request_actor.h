@@ -173,8 +173,8 @@ protected:
     void Subscribe(NYdb::TAsyncStatus& status, std::shared_ptr<std::vector<NYdb::TResultSet>> resultSets = nullptr) {
         status.Subscribe([actorSystem = NActors::TActivationContext::ActorSystem(), selfId = this->SelfId(), resultSets](
                              const NYdb::TAsyncStatus& status) mutable {
-            actorSystem->Send(
-                new IEventHandle(selfId, selfId, new TEvControlPlaneStorageInternal::TEvDbRequestResult(status, std::move(resultSets))));
+            actorSystem->Send(IEventHandle::Create(
+                selfId, selfId, NActors::NewEvent<TEvControlPlaneStorageInternal::TEvDbRequestResult>(status, std::move(resultSets))));
         });
     }
 

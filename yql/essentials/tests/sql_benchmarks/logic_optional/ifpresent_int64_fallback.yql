@@ -1,0 +1,5 @@
+SELECT
+    YQL::IfPresent(value, ($present) -> ($present + 1), fallback) AS result
+FROM
+    Input
+;

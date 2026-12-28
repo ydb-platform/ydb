@@ -9,6 +9,19 @@
 using namespace NWilson;
 
 Y_UNIT_TEST_SUITE(TSpan) {
+    Y_UNIT_TEST(DelayedExportKeepsLogicalEnd) {
+        NActors::TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeWilsonUploaderId(), edge);
+        TSpan task(10, TTraceId::NewTraceId(10, 4095), "Task", EFlags::AUTO_END, runtime.GetActorSystem(0));
+        const auto reported = TSpan::NowUnixNano();
+        task.Attribute("cleanup_us", static_cast<i64>(123));
+        task.EndAt(reported);
+        const auto event = runtime.GrabEdgeEvent<TEvWilson>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->Span.end_time_unix_nano(), reported);
+    }
+
     Y_UNIT_TEST(ConstructTerminatedTimestamps) {
         NActors::TTestActorRuntimeBase runtime;
         runtime.Initialize();

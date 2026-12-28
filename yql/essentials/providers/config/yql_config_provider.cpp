@@ -151,7 +151,7 @@ public:
             return false;
         }
         const auto flagIt = Flags_.find(pragma.Value.front());
-        return flagIt != Flags_.end() && flagIt->second.AllowInProjectSettings && (!Policy_ || Policy_(pragma.Value.front()));
+        return flagIt != Flags_.end() && flagIt->second.Meta.AllowInProjectSettings && (!Policy_ || Policy_(pragma.Value.front()));
     }
 
     TStringBuf GetName() const override {

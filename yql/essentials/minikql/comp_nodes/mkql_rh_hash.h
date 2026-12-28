@@ -10,6 +10,7 @@
 #include <span>
 
 #include <yql/essentials/minikql/mkql_rh_hash_utils.h>
+#include <yql/essentials/utils/hash.h>
 #include <yql/essentials/utils/meta/struct.h>
 #include <yql/essentials/utils/prefetch.h>
 
@@ -268,8 +269,7 @@ private:
     };
 
     Y_FORCE_INLINE char* MakeIterator(const ui64 hash, char* data, ui64 capacityShift) {
-        // https://probablydance.com/2018/06/16/fibonacci-hashing-the-optimization-that-the-world-forgot-or-a-better-alternative-to-integer-modulo/
-        ui64 bucket = ((SelfHash_ ^ hash) * 11400714819323198485LLU) >> capacityShift;
+        ui64 bucket = NYql::FibbonacciHash(SelfHash_ ^ hash) >> capacityShift;
         char* ptr = data + AsDeriv().GetCellSize() * bucket;
         return ptr;
     }

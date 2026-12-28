@@ -403,7 +403,7 @@ THolder<NKikimr::TEvPQ::TEvGetMLPConsumerStateResponse> GetConsumerState(std::sh
     auto tabletId = GetTabletId(setup, database, topic, partitionId);
 
     ForwardToTablet(setup->GetRuntime(), tabletId, setup->GetRuntime().AllocateEdgeActor(),
-        new NKikimr::TEvPQ::TEvGetMLPConsumerStateRequest(topic, consumer, partitionId));
+        NActors::NewEvent<NKikimr::TEvPQ::TEvGetMLPConsumerStateRequest>(topic, consumer, partitionId));
     auto response = setup->GetRuntime().GrabEdgeEvent<NKikimr::TEvPQ::TEvGetMLPConsumerStateResponse>(TDuration::Seconds(30));
     UNIT_ASSERT_C(response, "GetConsumerState timed out");
     return response;
@@ -461,10 +461,10 @@ TPipeBreakGuard::TPipeBreakGuard(
             broken->fetch_add(1);
             const ui64 subscribeCookie = ev->Get()->Options.SubscribeCookie;
 
-            rt->Send(new IEventHandle(
+            rt->Send(IEventHandle::Create(
                 ev->Sender,
                 ev->Recipient,
-                new TEvPipeCache::TEvDeliveryProblem(tabletId, true /*notDelivered*/),
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true /*notDelivered*/),
                 0,
                 subscribeCookie));
             ev.Reset();

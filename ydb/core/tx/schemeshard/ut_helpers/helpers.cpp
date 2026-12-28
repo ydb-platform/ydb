@@ -475,7 +475,7 @@ namespace NSchemeShardUT_Private {
         entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
         entry.Operation = op;
         entry.ShowPrivatePath = true;
-        runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender, new TEvRequest(request.Release())));
+        runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(std::move(request))));
 
         auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
         UNIT_ASSERT(ev);
@@ -1986,6 +1986,7 @@ namespace NSchemeShardUT_Private {
                                         (let acl '('AclByteSizeLimit (Uint64 '%lu)))
                                         (let columns '('TableColumnsLimit (Uint64 '%lu)))
                                         (let columnColumns '('ColumnTableColumnsLimit (Uint64 '%lu)))
+                                        (let tiers '('TiersLimit (Uint64 '%lu)))
                                         (let colName '('TableColumnNameLengthLimit (Uint64 '%lu)))
                                         (let keyCols '('TableKeyColumnsLimit (Uint64 '%lu)))
                                         (let indices '('TableIndicesLimit (Uint64 '%lu)))
@@ -1998,11 +1999,11 @@ namespace NSchemeShardUT_Private {
                                         (let pqPartitions '('PQPartitionsLimit (Uint64 '%lu)))
                                         (let exports '('ExportsLimit (Uint64 '%lu)))
                                         (let imports '('ImportsLimit (Uint64 '%lu)))
-                                        (let ret (AsList (UpdateRow 'SubDomains key '(depth paths child acl columns columnColumns colName keyCols indices streams shards pathShards consCopy maxPathLength extraSymbols pqPartitions exports imports))))
+                                        (let ret (AsList (UpdateRow 'SubDomains key '(depth paths child acl columns columnColumns tiers colName keyCols indices streams shards pathShards consCopy maxPathLength extraSymbols pqPartitions exports imports))))
                                         (return ret)
                                     )
                                  )", domainId, limits.MaxDepth, limits.MaxPaths, limits.MaxChildrenInDir, limits.MaxAclBytesSize,
-                               limits.MaxTableColumns, limits.MaxColumnTableColumns, limits.MaxTableColumnNameLength, limits.MaxTableKeyColumns,
+                               limits.MaxTableColumns, limits.MaxColumnTableColumns, limits.MaxTiers, limits.MaxTableColumnNameLength, limits.MaxTableKeyColumns,
                                limits.MaxTableIndices, limits.MaxTableCdcStreams,
                                limits.MaxShards, limits.MaxShardsInPath, limits.MaxConsistentCopyTargets,
                                limits.MaxPathElementLength, escapedStr.c_str(), limits.MaxPQPartitions,
@@ -2882,7 +2883,7 @@ namespace NSchemeShardUT_Private {
     // class TFakeDataReq {
     TFakeDataReq::TFakeDataReq(NActors::TTestActorRuntime &runtime, ui64 txId, const TString &table, const TString &query)
         : Runtime(runtime)
-        , Env(Alloc)
+        , Env(Alloc, /*voidWithEffects=*/true)
         , TxId(txId)
         , Table(table)
         , Query(query)
@@ -3364,8 +3365,8 @@ namespace NSchemeShardUT_Private {
     }
 
     void SendNextValRequest(TTestActorRuntime& runtime, const TActorId& sender, const TString& path) {
-        auto request = MakeHolder<NSequenceProxy::TEvSequenceProxy::TEvNextVal>(path);
-        runtime.Send(new IEventHandle(NSequenceProxy::MakeSequenceProxyServiceID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(NSequenceProxy::MakeSequenceProxyServiceID(), sender,
+            NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextVal>(path)));
     }
 
     i64 WaitNextValResult(

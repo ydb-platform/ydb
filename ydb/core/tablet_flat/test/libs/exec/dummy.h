@@ -4,6 +4,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/util_fmt_abort.h>
+#include <ydb/core/tablet_flat/util_fmt_line.h>
 #include <ydb/library/actors/core/actor.h>
 #include <util/system/type_name.h>
 
@@ -16,7 +17,7 @@ namespace NFake {
         virtual NFake::TEvExecute* OnFinished() = 0;
     };
 
-    class TDummy : public TActor<TDummy>, public TExecuted {
+    class TDummy : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDummy>>, public TExecuted {
         enum EState {
             Boot    = 1,
             Work    = 2,
@@ -37,7 +38,7 @@ namespace NFake {
 
         TDummy(const TActorId &tablet, TInfo *info, const TActorId& owner,
                 ui32 flags = 0 /* ORed EFlg enum */)
-            : TActor(&TDummy::Inbox, NKikimrServices::TActivity::FAKE_ENV_A)
+            : TTabletActor(&TDummy::Inbox, NKikimrServices::TActivity::FAKE_ENV_A)
             , TTabletExecutedFlat(info, tablet, nullptr)
             , Owner(owner)
             , Flags(flags)

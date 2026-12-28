@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST('123456789012345678901234567890.125' AS DyNumber)) AS operand
+FROM
+    Input
+;

@@ -565,7 +565,11 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             } else {
                 PutImpl.Blobs[blobIdx].Span.EndError(putResult->ErrorReason);
             }
-            SendResponse(std::move(putResult), TimeStatsEnabled ? &TimeStats : nullptr,
+            TBlobStorageGroupProxyTimeStats* timeStats = nullptr;
+            if (TimeStatsEnabled && ResponsesSent == PutImpl.Blobs.size()) {
+                timeStats = &TimeStats;
+            }
+            SendResponse(std::move(putResult), timeStats,
                 PutImpl.Blobs[blobIdx].Recipient, PutImpl.Blobs[blobIdx].Cookie, false);
             PutImpl.Blobs[blobIdx].Replied = true;
         }

@@ -948,12 +948,7 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
         ) {
             StreamStatus = MakeHolder<TPersQueueReadEvent::TPartitionSessionStatusEvent>(*streamStatus);
             TryRewindCommittedOffset(ctx);
-<<<<<<< HEAD
             ctx.Schedule(TDuration::Seconds(1), new TEvPQ::TEvRequestPartitionStatus);
-            TryUpdateWriteTimetsamp(ctx);
-=======
-            ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvPQ::TEvRequestPartitionStatus>());
->>>>>>> e5bcd16316e (remove update wtime estimate event (#65148))
         }
     } else if (auto* commitAck = std::get_if<TPersQueueReadEvent::TCommitOffsetAcknowledgementEvent>(&event.value())) {
         LOG_I(

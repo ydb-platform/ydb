@@ -161,6 +161,9 @@ def test_whole_pile_lease_survives_ticks_and_sync_lag(cluster):
                                          scope_for=e.engine._scope_for, kind_for=e.engine._kind_for,
                                          mode_for=e.engine._mode_for, enabled_types=["bridge"])
     assert scheduler.tick() == 0
+    stats = scheduler.status()["injection_statistics"]["bridge"]
+    assert stats["selected"] == stats["rejected"] == stats["recovery_unavailable"] == 1
+    assert stats["started"] == 0
     synchronized = True
     assert scheduler.tick() == 1
     e.probe.tick()
@@ -180,3 +183,51 @@ def test_whole_pile_lease_survives_ticks_and_sync_lag(cluster):
     view["database_status"][0]["storage"] = {"pools": [{"groups": [{"vdisks": disks}]}]}
     e.probe.tick()
     assert e.engine.operations()[0]["state"] == "recovered" and scheduler.tick() == 1
+
+
+def test_injection_statistics_outlive_history_and_exclude_manual(cluster):
+    e = setup_engine(cluster)
+    e.engine._mode_for = lambda _: GuardMode.BYPASS
+    target = slot_target(e.inventory, 0, 0)
+    for _ in range(105):
+        e.engine.inject("tablet", target)
+    e.engine.inject("tablet", target, source="manual")
+    stats = e.engine.statistics(["tablet", "unused"])
+    assert len(e.engine.operations()) == 100
+    assert stats["tablet"]["selected"] == stats["tablet"]["started"] == stats["tablet"]["succeeded"] == 105
+    assert not any(stats["unused"].values())
+
+
+@pytest.mark.parametrize("outcome", ["finished", "error"])
+def test_statistics_count_one_fanout_and_wait_for_receipts(cluster, outcome):
+    results = iter(["finished", "unknown", "running", outcome])
+    e = setup_engine(cluster, send=lambda cmd: lambda: next(results))
+    e.engine._plan_inject = lambda n, t: [dispatch(n, t, "inject", {}) for _ in range(2)]
+    e.engine.inject("slot", slot_target(e.inventory, 0, 0))
+    for _ in range(2):
+        e.engine.poll_executions()
+        stats = e.engine.statistics([])["slot"]
+        assert stats["pending"] == stats["started"] == 1
+        assert stats["succeeded"] == stats["failed"] == 0
+    e.engine.poll_executions()
+    e.engine.poll_executions()
+    stats = e.engine.statistics([])["slot"]
+    assert stats["pending"] == 0
+    assert stats["succeeded"] == int(outcome == "finished")
+    assert stats["failed"] == int(outcome == "error")
+
+
+def test_statistics_count_failed_delivery_once_and_ignore_previous_run(cluster):
+    sends = iter([lambda: "finished", False, lambda: "finished", lambda: "running"])
+    e = setup_engine(cluster, send=lambda cmd: next(sends))
+    e.engine._plan_inject = lambda n, t: [dispatch(n, t, "inject", {}) for _ in range(2)]
+    with pytest.raises(RuntimeError, match="dispatch failed"):
+        e.engine.inject("slot", slot_target(e.inventory, 0, 0))
+    e.engine.poll_executions()
+    stats = e.engine.statistics([])["slot"]
+    assert stats["selected"] == stats["started"] == stats["failed"] == 1
+    assert stats["pending"] == stats["succeeded"] == 0
+    e.engine.inject("slot", slot_target(e.inventory, 0, 1))
+    e.engine.reset_statistics()
+    e.engine.poll_executions()
+    assert not any(e.engine.statistics(["slot"])["slot"].values())

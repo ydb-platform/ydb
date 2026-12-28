@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -90,8 +91,48 @@ class FaultEngine:
         self._operations_lock = threading.Lock()
         self._operations = {}
         self._receipts = {}
+        self._injection_counts = {}
+        self._pending_injections = set()
         self._poll_stop = threading.Event()
         self._poll_thread = None
+
+    @staticmethod
+    def _empty_counts():
+        return dict(selected=0, rejected=0, recovery_unavailable=0, started=0, succeeded=0, failed=0, pending=0)
+
+    def reset_statistics(self):
+        with self._operations_lock:
+            self._injection_counts.clear()
+            # Late agent receipts from the previous run must not affect this run.
+            self._pending_injections.clear()
+
+    def statistics(self, enabled):
+        with self._operations_lock:
+            counts = {name: self._empty_counts() for name in enabled}
+            counts.update(deepcopy(self._injection_counts))
+            return counts
+
+    @contextmanager
+    def _selection(self, name, source):
+        if source != "boundary":
+            yield
+            return
+        with self._operations_lock:
+            counts = self._injection_counts.setdefault(name, self._empty_counts())
+            counts["selected"] += 1
+        try:
+            yield
+        except Exception as error:
+            # Delivery errors already have an operation and are counted with its receipts.
+            if not hasattr(error, "operation_id"):
+                with self._operations_lock:
+                    if isinstance(error, FaultRejected):
+                        counts["rejected"] += 1
+                        if isinstance(error, RecoveryUnavailable):
+                            counts["recovery_unavailable"] += 1
+                    else:
+                        counts["failed"] += 1
+            raise
 
     @property
     def can_restore(self):
@@ -132,17 +173,34 @@ class FaultEngine:
                             command["status"] = "not_sent"
                 self._execution_summary(row)
 
-    @staticmethod
-    def _execution_summary(row):
+    def _execution_summary(self, row):
         statuses = {c["status"] for c in row["commands"]}
         status = next((s for s in ("failed", "unknown", "running", "pending", "not_sent") if s in statuses), "succeeded")
         row["execution"] = {"status": status}
+
+        # Count a fan-out once, only after delivery and all successful receipts
+        # (or the first failure). Operation history itself is capped at 100.
+        key = row["operation_id"]
+        if key not in self._pending_injections or row["delivery"] == "sending":
+            return
+        if row["delivery"] == "failed":
+            status = "failed"
+        if status in ("succeeded", "failed"):
+            self._pending_injections.remove(key)
+            counts = self._injection_counts[row["type"]]
+            counts["pending"] -= 1
+            counts[status] += 1
 
     def _execution_result(self, operation_id, execution_id, result):
         with self._operations_lock:
             row = self._operations.get(operation_id)
             if row is None:
                 return
+            if row["source"] == "boundary" and all(c["status"] == "pending" for c in row["commands"]):
+                self._pending_injections.add(operation_id)
+                counts = self._injection_counts[row["type"]]
+                counts["started"] += 1
+                counts["pending"] += 1
             command = next(c for c in row["commands"] if c["execution_id"] == execution_id)
             status = result.get("status", "unknown")
             command.update(status={"finished": "succeeded", "error": "failed"}.get(status, status),
@@ -263,7 +321,7 @@ class FaultEngine:
 
     def inject(self, nemesis_type, target, *, source="boundary", hold_sec=None):
         # Serializes manual/scheduler admission and dispatch across the shared engine.
-        with self._lock:
+        with self._lock, self._selection(nemesis_type, source):
             if self._stopping.is_set():
                 raise FaultRejected("Nemesis is stopping")
             self.check_topology()

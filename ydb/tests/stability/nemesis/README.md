@@ -144,6 +144,19 @@ curl -fsS -X POST "$URL/api/scheduler/stop"
 curl -fsS "$URL/api/problems" | jq .
 ```
 
+The scheduler returns `injection_statistics` per type, including unused enabled
+types. The stability harness attaches the stop snapshot to Allure as **Nemesis
+Injection Statistics**. Counts cover one scheduler run in the current orchestrator
+process. A new start after stop resets them. Manual operations are excluded.
+
+- `selected` counts scheduler choices. `rejected` counts admission refusals,
+  including the `recovery_unavailable` subset.
+- `started` counts operations that reached dispatch. Each fan-out counts once.
+- `succeeded` requires all commands to finish successfully. `failed` includes
+  planning errors, failed delivery and agent errors. `pending` includes
+  outstanding or unknown execution results at snapshot time. Recovery is
+  tracked separately.
+
 **Stop** also requests early restoration of pending reversible faults, including
 manual ones. Recovery checks continue. Before ending the test, check **Operations**
 and the workload again. On a distributed cluster, run **Warden Checks → Run Checks**
@@ -157,6 +170,13 @@ It reserves the full impact across all targets before sending commands to agents
 Each pile has independent storage and slot limits. A fault spanning piles must fit
 every affected pile. These limits account for faults injected by Nemesis.
 Check cluster health separately before starting.
+
+Before a whole-pile injection and before releasing its reservation, storage
+Viewers in all piles must agree on node counts and the primary, with all other
+piles synchronized. Current Viewers must report complete database sync counts.
+YDB 26.3 (`/viewer/cluster` version 8) lacks these counters. For this API only,
+Nemesis requires matching, nonempty, fully operational storage groups in each
+pile. Mixed evidence and incomplete views keep the reservation blocked.
 
 | Resource | Limit |
 | --- | --- |

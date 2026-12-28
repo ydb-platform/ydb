@@ -1,5 +1,6 @@
 #pragma once
 
+#include <util/generic/map.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
 #include <util/string/builder.h>
@@ -431,81 +432,90 @@ public:
     {}
 
     void Construct() {
-        auto edges = Graph_.GetEdges();
-
-        EraseIf(
-            edges,
-            [](const THyperedge& edge) {
-                return edge.IsReversed || !edge.IsSimple() || edge.JoinKind != InnerJoin || edge.LeftAny || edge.RightAny;
-            }
-        );
-
-        ConstructImpl(edges);
+        InferEdges();
+        AssignEqualityIds();
     }
 
 private:
-    void ConstructImpl(const TVector<THyperedge>& edges) {
-        std::vector<TJoinColumn> joinCondById;
-        for (const auto& edge: edges) {
-            for (const auto& [lhs, rhs]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-                if (IsEqualNullsKey(lhs, rhs)) {
-                    continue;
-                }
-                joinCondById.push_back(lhs);
-                joinCondById.push_back(rhs);
+    static bool IsInnerEquality(const THyperedge& edge) {
+        return edge.JoinKind == InnerJoin && !edge.LeftAny && !edge.RightAny;
+    }
+
+    bool SameType(const TJoinColumn& lhs, const TJoinColumn& rhs) const {
+        const auto& left = *Graph_.GetNodes()[Graph_.GetNodeId(lhs.RelName)].RelationOptimizerNode;
+        const auto& right = *Graph_.GetNodes()[Graph_.GetNodeId(rhs.RelName)].RelationOptimizerNode;
+        return left.Kind == RelNodeType && right.Kind == RelNodeType &&
+            HaveSameKeyType(static_cast<const TRelOptimizerNode&>(left), lhs,
+                            static_cast<const TRelOptimizerNode&>(right), rhs);
+    }
+
+    void InferEdges() {
+        // Visit pairs in column order so inferred edges have a stable order.
+        TMap<TJoinColumn, size_t> columns;
+        auto id = [&](const TJoinColumn& column) {
+            return columns.try_emplace(column, columns.size()).first->second;
+        };
+        TDisjointSets components(0);
+        for (const auto& edge : Graph_.GetEdges()) {
+            if (edge.IsReversed || !edge.IsSimple() || !IsInnerEquality(edge)) {
+                continue;
             }
-        }
-        std::sort(joinCondById.begin(), joinCondById.end());
-        joinCondById.erase(std::unique(joinCondById.begin(), joinCondById.end()), joinCondById.end());
-
-        THashMap<TJoinColumn, size_t, TJoinColumn::THashFunction> idByJoinCond;
-        for (size_t i = 0; i < joinCondById.size(); ++i) {
-            idByJoinCond[joinCondById[i]] = i;
-        }
-
-        TDisjointSets connectedComponents(joinCondById.size());
-        for (const auto& edge: edges) {
-            const auto& left = Relation(edge.Left);
-            const auto& right = Relation(edge.Right);
-            for (const auto& [lhs, rhs]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-                if (IsEqualNullsKey(lhs, rhs) || !HaveSameKeyType(left, lhs, right, rhs)) {
-                    continue;
-                }
-                connectedComponents.UnionSets(idByJoinCond[lhs], idByJoinCond[rhs]);
-            }
-        }
-
-        for (size_t i = 0; i < joinCondById.size(); ++i) {
-            for (size_t j = 0; j < i; ++j) {
-                if (connectedComponents.CanonicSetElement(i) == connectedComponents.CanonicSetElement(j) &&
-                    joinCondById[i].RelName != joinCondById[j].RelName) {
-                    Connect(joinCondById[i], joinCondById[j]);
+            for (const auto& [lhs, rhs] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+                if (!IsEqualNullsKey(lhs, rhs) && SameType(lhs, rhs)) {
+                    const auto l = id(lhs);
+                    const auto r = id(rhs);
+                    components.Expand(columns.size());
+                    components.UnionSets(l, r);
                 }
             }
         }
 
-        // A global class can justify inferring a key, but it does not prove
-        // a child has enforced it. Give each column its own ID for the local
-        // proof. Classes of two need only exact duplicate elimination.
-        TVector<std::optional<ui32>> ids(joinCondById.size());
-        ui32 nextId = 0;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            if (connectedComponents.SizeOfSet(i) > 2) {
-                ids[i] = nextId++;
+        for (auto i = columns.begin(); i != columns.end(); ++i) {
+            for (auto j = columns.begin(); j != i; ++j) {
+                if (components.CanonicSetElement(i->second) == components.CanonicSetElement(j->second) &&
+                    i->first.RelName != j->first.RelName) {
+                    Connect(i->first, j->first);
+                }
+            }
+        }
+    }
+
+    // A complex edge cannot justify inferring a new edge, but once its
+    // comparison is enforced it participates in the same local proof.
+    // Only repeated columns can be part of a cycle of equalities. Count
+    // each predicate once, ignoring its reversed copy used by traversal.
+    void AssignEqualityIds() {
+        THashMap<TJoinColumn, std::optional<ui32>, TJoinColumn::THashFunction> ids;
+        ui32 next = 0;
+        auto count = [&](const TJoinColumn& column) {
+            auto [it, first] = ids.try_emplace(column);
+            if (!first && !it->second) {
+                it->second = next++;
+            }
+        };
+        for (const auto& edge : Graph_.GetEdges()) {
+            if (edge.IsReversed || !IsInnerEquality(edge)) {
+                continue;
+            }
+            for (const auto& [lhs, rhs] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+                if (!IsEqualNullsKey(lhs, rhs)) {
+                    count(lhs);
+                    count(rhs);
+                }
             }
         }
         for (auto& edge : Graph_.GetEdges()) {
             for (auto&& [lhs, rhs] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
                 lhs.EqualityId.reset();
                 rhs.EqualityId.reset();
-                if (edge.JoinKind != InnerJoin || edge.LeftAny || edge.RightAny || IsEqualNullsKey(lhs, rhs)) {
+                if (!IsInnerEquality(edge) || IsEqualNullsKey(lhs, rhs)) {
                     continue;
                 }
-                const auto* l = idByJoinCond.FindPtr(lhs);
-                const auto* r = idByJoinCond.FindPtr(rhs);
-                if (l && r && connectedComponents.CanonicSetElement(*l) == connectedComponents.CanonicSetElement(*r)) {
-                    lhs.EqualityId = ids[*l];
-                    rhs.EqualityId = ids[*r];
+                const auto l = ids.at(lhs);
+                const auto r = ids.at(rhs);
+                if (l && r && SameType(lhs, rhs)) {
+                    lhs.EqualityId = l;
+                    rhs.EqualityId = r;
                 }
             }
         }
@@ -529,10 +539,6 @@ private:
             reverse.LeftJoinKeys.push_back(rhs);
             reverse.RightJoinKeys.push_back(lhs);
         }
-    }
-
-    const TRelOptimizerNode& Relation(const TNodeSet& side) const {
-        return static_cast<const TRelOptimizerNode&>(*Graph_.GetNodes()[GetLowestSetBit(side)].RelationOptimizerNode);
     }
 
     TJoinHypergraph<TNodeSet>& Graph_;

@@ -142,17 +142,17 @@ private:
         }
     }
 
-    // Estimate residual equalities once per cut from the source columns'
-    // statistics. Multiplying their selectivities assumes independence.
-    std::optional<double> EstimateFilters(const TOrientation& inputs) const {
-        if (inputs.Filters().empty()) {
+    // TJoinKeys already removed implied comparisons. Assume independence
+    // only among the remaining filters and price them once per cut.
+    std::optional<double> EstimateFilters(const TJoinKeys& keys) const {
+        if (keys.Filters.empty()) {
             return std::nullopt;
         }
         auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
             return Graph_.GetNodes()[Graph_.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
         };
         double selectivity = 1.;
-        for (const auto& [left, right] : inputs.Filters()) {
+        for (const auto& [left, right] : keys.Filters) {
             selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
         }
         return selectivity;
@@ -176,7 +176,7 @@ private:
             it->second.Incident = first.Incident | second.Incident;
             it->second.Equalities = keys.SaveEqualities();
         }
-        const TJoinContext context{it->second.Plans, GetHints(set), set == Root_, EstimateFilters(inputs)};
+        const TJoinContext context{it->second.Plans, GetHints(set), set == Root_, EstimateFilters(keys)};
         const TSide left{lhs.Plans, keys.Left};
         const TSide right{rhs.Plans, keys.Right};
 

@@ -1,5 +1,6 @@
 #include "../kqp_opt_property_solver.h"
 #include "../kqp_opt_join_tree_builder.h"
+#include "../kqp_opt_make_join_hypergraph.h"
 #include "../properties/distribution.h"
 
 #include <ydb/core/kqp/opt/cbo/bench/kqp_join_hypergraph_generator.h>
@@ -411,7 +412,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                 const auto inputs = cut.Preferred();
                 UNIT_ASSERT(!inputs.Flipped && inputs.PrimaryEdge().LeftAny);
                 UNIT_ASSERT_VALUES_EQUAL(inputs.EdgeCount(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(inputs.Filters().size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(inputs.FilterEdges().size(), 1);
             } else {
                 UNIT_ASSERT(!cut.IsValid());
             }
@@ -679,6 +680,82 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             const auto hinted = solve(hints);
             UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.Nrows, 6);
             UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.ByteSize, 240);
+        }
+    }
+
+    Y_UNIT_TEST(NullExtensionCanMakeAnEqualityNecessaryAgain) {
+        // The extra AB -> C edge is due at A | BC. Both columns come
+        // from BC, so its earlier proof suffices unless this join can
+        // replace them both with NULL.
+        for (auto kind : {InnerJoin, LeftJoin, RightJoin, OuterJoin, Exclusion}) {
+            TGraph graph;
+            for (auto name : {"a", "b", "c"}) {
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10)));
+            }
+            const TSet a(1), b(2), c(4);
+            graph.AddEdge({b, c, InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "x"}}});
+            graph.AddEdge({a, b | c, kind, false, false, false, {{"a", "id"}}, {{"b", "id"}}});
+            graph.AddEdge({a | b, c, InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "x"}}});
+            TTransitiveClosureConstructor(graph).Construct();
+            const TJoinKeys child(TJoinCut(graph, b, c).AsGiven(), {}, {});
+            const TJoinKeys parent(TJoinCut(graph, a, b | c).AsGiven(), {}, child.SaveEqualities());
+            const bool nullExtended = kind == LeftJoin || kind == OuterJoin || kind == Exclusion;
+            UNIT_ASSERT_VALUES_EQUAL(parent.Filters.size(), nullExtended ? 1 : 0);
+        }
+    }
+
+    Y_UNIT_TEST(EquivalentResidualsKeepParentEstimate) {
+        auto leaf = [](TString name) {
+            TOptimizerStatistics stats(BaseTable, 10, 2, 80);
+            stats.ColumnStatistics = MakeIntrusive<TOptimizerStatistics::TColumnStatMap>();
+            stats.ColumnStatistics->Data[name + "_x"].NumUniqueVals = 10;
+            return std::make_shared<TRelOptimizerNode>(name, stats);
+        };
+        auto solve = [&](TString extra, bool distribution) {
+            auto bd = std::make_shared<TJoinOptimizerNode>(leaf("b"), leaf("d"),
+                TVector<TJoinColumn>{{"b", "b_x"}}, TVector<TJoinColumn>{{"d", "d_x"}},
+                InnerJoin, EJoinAlgoType::Undefined, false, false);
+            auto abd = std::make_shared<TJoinOptimizerNode>(leaf("a"), bd,
+                TVector<TJoinColumn>{{"a", "a_id"}}, TVector<TJoinColumn>{{"b", "b_id"}},
+                LeftJoin, EJoinAlgoType::Undefined, false, false);
+            auto abcd = std::make_shared<TJoinOptimizerNode>(abd, leaf("c"),
+                TVector<TJoinColumn>{{"a", "a_z"}, {"b", "b_x"}}, TVector<TJoinColumn>{{"c", "c_z"}, {"c", "c_x"}},
+                InnerJoin, EJoinAlgoType::Undefined, false, false);
+            if (!extra.empty()) {
+                abcd->LeftJoinKeys.emplace_back("d", extra);
+                abcd->RightJoinKeys.emplace_back("c", "c_x");
+            }
+            auto root = std::make_shared<TJoinOptimizerNode>(abcd, leaf("e"),
+                TVector<TJoinColumn>{{"a", "a_id"}}, TVector<TJoinColumn>{{"e", "e_id"}},
+                InnerJoin, EJoinAlgoType::Undefined, false, false);
+            const auto hints = TOptimizerHints::Parse("JoinOrder(((a c) (b d)) e)");
+            auto graph = MakeJoinHypergraph<TSet>(root, hints, false);
+            auto fsm = AssignShuffleOrderings(graph);
+            TProvider provider;
+            auto plan = distribution
+                ? TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve(hints)
+                : TPropertyJoinSolver(graph, provider, Timeout).Solve(hints);
+            return MaterializeJoinTree(graph, plan);
+        };
+
+        // At AC LEFT JOIN BD the first comparison with c.x rejects unmatched
+        // rows. Since BD enforces b.x = d.x, a second comparison adds nothing.
+        for (bool distribution : {false, true}) {
+            const auto one = solve({}, distribution);
+            const auto two = solve("d_x", distribution);
+            const auto& child = static_cast<const TJoinOptimizerNode&>(*two->LeftArg);
+            UNIT_ASSERT(child.StatsBeforeFilter);
+            UNIT_ASSERT_VALUES_EQUAL(child.StatsBeforeFilter->Nrows, 40);
+            UNIT_ASSERT_DOUBLES_EQUAL(child.Stats.Nrows, 4., 1e-9);
+            UNIT_ASSERT_VALUES_EQUAL(child.PostJoinConditions.size(), 1);
+            UNIT_ASSERT_DOUBLES_EQUAL(child.Stats.ByteSize, one->LeftArg->Stats.ByteSize, 1e-9);
+            UNIT_ASSERT_DOUBLES_EQUAL(two->Stats.Nrows, one->Stats.Nrows, 1e-9);
+            UNIT_ASSERT_DOUBLES_EQUAL(two->Stats.Cost, one->Stats.Cost, 1e-9);
+
+            const auto independent = solve("d_y", distribution);
+            const auto& other = static_cast<const TJoinOptimizerNode&>(*independent->LeftArg);
+            UNIT_ASSERT_VALUES_EQUAL(other.PostJoinConditions.size(), 2);
+            UNIT_ASSERT_LT(other.Stats.Nrows, child.Stats.Nrows);
         }
     }
 

@@ -60,7 +60,7 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
         if (exchange.Right) {
             result->ShuffleRightSideBy = edge.RightJoinKeys;
         }
-        result->PostJoinConditions = std::move(cut).TakeFilters();
+        result->PostJoinConditions.assign(keys.Filters.begin(), keys.Filters.end());
         return {std::move(result), left.Relations | right.Relations, keys.SaveEqualities()};
     };
     return std::static_pointer_cast<TJoinOptimizerNode>(build(build, root).Plan);

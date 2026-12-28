@@ -3,7 +3,6 @@
 #include "kqp_opt_join_hypergraph.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
-#include <library/cpp/iterator/zip.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/bitmap.h>
 
@@ -12,15 +11,6 @@
 #include <limits>
 
 namespace NKikimr::NKqp {
-
-inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
-    for (const auto& [a, b] : conditions) {
-        if (a == left && b == right && IsEqualNullsKey(a, b) == IsEqualNullsKey(left, right)) {
-            return true;
-        }
-    }
-    return false;
-}
 
 // Resolve all predicates at a cut, including those on cycles. An edge is
 // due at the lowest join containing its whole eligibility set. It bridges
@@ -74,7 +64,6 @@ public:
 
     bool IsValid() const { return Forward_ || Reverse_; }
     bool CanSwap() const { return Forward_ && Reverse_; }
-    auto TakeFilters() && { return std::move(Filters_); }
 
     // One resolution per unordered pair. Keep every edge available for
     // physical choices, even when some ON comparisons are redundant.
@@ -84,7 +73,7 @@ public:
 
         const TNodeSet& Left() const { return Flipped ? Cut.Right_ : Cut.Left_; }
         const TNodeSet& Right() const { return Flipped ? Cut.Left_ : Cut.Right_; }
-        const auto& Filters() const { return Cut.Filters_; }
+        const auto& FilterEdges() const { return Cut.FilterEdges_; }
 
         const TEdge& PrimaryEdge() const { return Edge(0); }
         size_t EdgeCount() const { return Cut.Edges_.size(); }
@@ -167,21 +156,7 @@ private:
                 return true;
             });
         }
-        if (Filters_.empty()) {
-            return;
-        }
-        // An inner join already guarantees its ON equalities. On an outer
-        // join the same predicate can still reject null-extended rows.
-        const auto& op = *Edges_.front();
-        if (op.JoinKind == InnerJoin && !op.LeftAny && !op.RightAny) {
-            EraseIf(Filters_, [&](const auto& filter) {
-                const auto& [a, b] = filter;
-                return AnyOf(Edges_, [&](const TEdge* edge) {
-                    const auto keys = Zip(edge->LeftJoinKeys, edge->RightJoinKeys);
-                    return ContainsCondition(keys, a, b) || ContainsCondition(keys, b, a);
-                });
-            });
-        } else if (!CanApplyFilters(op)) {
+        if (!FilterEdges_.empty() && !CanApplyFilters(*Edges_.front())) {
             Forward_ = Reverse_ = false;
         }
     }
@@ -194,12 +169,8 @@ private:
                 Forward_ = Reverse_ = false;
                 return;
             case ERole::MovableEquality:
-                break;
-        }
-        for (const auto& [l, r] : Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
-            if (!ContainsCondition(Filters_, l, r) && !ContainsCondition(Filters_, r, l)) {
-                Filters_.emplace_back(l, r);
-            }
+                FilterEdges_.push_back(&e);
+                return;
         }
     }
 
@@ -210,8 +181,9 @@ private:
         if (left || right) {
             const TOrientation inputs{*this, op.IsReversed};
             const auto& output = left ? inputs.Left() : inputs.Right();
-            for (const auto& [a, b] : Filters_) {
-                if (!output[Graph_.GetNodeId(a.RelName)] || !output[Graph_.GetNodeId(b.RelName)]) {
+            const auto visible = [&](const TJoinColumn& column) { return output[Graph_.GetNodeId(column.RelName)]; };
+            for (const auto* edge : FilterEdges_) {
+                if (!AllOf(edge->LeftJoinKeys, visible) || !AllOf(edge->RightJoinKeys, visible)) {
                     return false;
                 }
             }
@@ -223,7 +195,7 @@ private:
     const TNodeSet Right_;
     const TGraph& Graph_;
     TStackVec<const TEdge*, 8> Edges_;
-    TVector<std::pair<TJoinColumn, TJoinColumn>> Filters_;
+    TStackVec<const TEdge*, 2> FilterEdges_;
     bool Forward_ = true;
     bool Reverse_ = true;
 };

@@ -8,82 +8,93 @@
 
 #include <algorithm>
 #include <optional>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
-// A group knows just the equalities already enforced inside it. For example,
-// A.x = C.z and A.y = C.z do not make A.x and A.y equal before joining C.
-// Keep a union-find forest per relation set. A cut works on a local copy.
+// Left and Right are the ON keys for one join. Filters apply to its output.
+// Both search and materialization select comparisons in that order. A filter
+// must never justify dropping a key that determines which rows match.
 class TJoinKeys {
+    // At a union-find root, NonNull distinguishes "equal" from "equal or both NULL".
+    // A LEFT JOIN can null-extend an entire class from its right input.
+    struct TLink {
+        ui32 Parent;
+        bool NonNull;
+    };
+
 public:
-    using TEqualities = TVector<ui32>;
+    using TEqualities = TVector<TLink>;
 
     TJoinKeyList Left;
     TJoinKeyList Right;
+    TStackVec<std::pair<const TJoinColumn&, const TJoinColumn&>, 2> Filters;
 
-    // Both search and materialization select independent ON comparisons.
-    // Only the winning tree may require a particular edge's literal keys.
-    Y_FORCE_INLINE TJoinKeys(const auto& inputs, TConstArrayRef<ui32> left, TConstArrayRef<ui32> right,
+    Y_FORCE_INLINE TJoinKeys(const auto& inputs, const TEqualities& left, const TEqualities& right,
                              std::optional<size_t> requiredEdge = std::nullopt) {
-        Merge(left, right);
+        const auto& op = inputs.PrimaryEdge();
+        Merge(left, right, op.JoinKind);
+
+        // Only the winner needs a particular edge's literal hash arguments.
+        // Include them first, even if the hash repeats an argument.
         if (requiredEdge) {
-            Require(inputs.Edge(*requiredEdge));
+            AddKeys(inputs.Edge(*requiredEdge), true);
         }
         for (size_t i = 0; i < inputs.EdgeCount(); ++i) {
             if (i != requiredEdge) {
-                Add(inputs.Edge(i));
+                AddKeys(inputs.Edge(i), false);
             }
         }
-        // A post-join filter is a guarantee for the parent only. Using it
-        // to drop an ON key here could change which rows match.
-        RecordEqualities(inputs.Filters());
+        for (const auto* edge : inputs.FilterEdges()) {
+            AddFilters(*edge, op.JoinKind == InnerJoin && !op.LeftAny && !op.RightAny);
+        }
     }
 
+    // The parent inherits only facts actually established in this subtree.
+    // A.x = C.z and A.y = C.z do not imply A.x = A.y before joining C.
     TEqualities SaveEqualities() const {
-        return {Parent_.begin(), Parent_.end()};
+        return {Links_.begin(), Links_.end()};
     }
 
 private:
-    // The children have disjoint columns. Links always point to smaller
-    // IDs, so min chooses the link from the child that owns the column.
-    void Merge(TConstArrayRef<ui32> left, TConstArrayRef<ui32> right) {
+    // The children have disjoint columns. An unused slot points to itself,
+    // so the smaller parent is always the link from the owning child.
+    void Merge(TConstArrayRef<TLink> left, TConstArrayRef<TLink> right, EJoinKind kind) {
+        const bool full = kind == OuterJoin || kind == Exclusion;
+        bool extendLeft = full || kind == RightJoin;
+        bool extendRight = full || kind == LeftJoin;
         if (left.size() < right.size()) {
             std::swap(left, right);
+            std::swap(extendLeft, extendRight);
         }
-        Parent_.assign(left.begin(), left.end());
-        for (size_t i = 0; i < right.size(); ++i) {
-            Parent_[i] = std::min(Parent_[i], right[i]);
-        }
-    }
-
-    void RecordEqualities(const auto& keys) {
-        for (const auto& [left, right] : keys) {
-            if (TrackEquality(left, right)) {
-                Unite(*left.EqualityId, *right.EqualityId);
+        Links_.assign(left.begin(), left.end());
+        if (extendLeft) {
+            for (auto& link : Links_) {
+                link.NonNull = false;
             }
         }
-    }
-
-    // DQ requires every hash argument in ON, including repeated arguments.
-    // Start with that edge so an equivalent key can drop out.
-    void Require(const auto& edge) {
-        for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-            Left.Add(left);
-            Right.Add(right);
+        for (size_t i = 0; i < right.size(); ++i) {
+            Links_[i].Parent = std::min(Links_[i].Parent, right[i].Parent);
+            Links_[i].NonNull |= !extendRight && right[i].NonNull;
         }
-        RecordEqualities(Zip(Left, Right));
     }
 
-    // If AB guarantees A.x = B.x, either crossing key connects C.x to
-    // that class. Even if a later outer join null-extends AB, the retained
-    // ordinary equality still rejects the row.
-    void Add(const auto& edge) {
+    static bool Contains(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
+        for (const auto& [a, b] : conditions) {
+            if (a == left && b == right && IsEqualNullsKey(a, b) == IsEqualNullsKey(left, right)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void AddKeys(const auto& edge, bool required) {
         for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-            if (TrackEquality(left, right)) {
-                if (!Unite(*left.EqualityId, *right.EqualityId)) {
+            if (Tracked(left, right)) {
+                if (!Enforce(*left.EqualityId, *right.EqualityId) && !required) {
                     continue;
                 }
-            } else if (!Left.empty() && ContainsCondition(Zip(Left, Right), left, right)) {
+            } else if (!required && !Left.empty() && Contains(Zip(Left, Right), left, right)) {
                 continue;
             }
             Left.Add(left);
@@ -91,33 +102,54 @@ private:
         }
     }
 
-    static bool TrackEquality(const TJoinColumn& left, const TJoinColumn& right) {
+    void AddFilters(const auto& edge, bool guaranteesKeys) {
+        for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+            // Unlike ON keys, a filter can arrive in either orientation.
+            const auto contains = [&](const auto& keys) {
+                return Contains(keys, left, right) || Contains(keys, right, left);
+            };
+            if (Tracked(left, right)) {
+                if (!Enforce(*left.EqualityId, *right.EqualityId)) {
+                    continue;
+                }
+            } else if (contains(Filters) || (guaranteesKeys && contains(Zip(Left, Right)))) {
+                continue;
+            }
+            Filters.emplace_back(left, right);
+        }
+    }
+
+    static bool Tracked(const TJoinColumn& left, const TJoinColumn& right) {
         return left.EqualityId && right.EqualityId && !IsEqualNullsKey(left, right);
     }
 
-    bool Unite(ui32 a, ui32 b) {
+    // Return true if this ordinary equality adds a restriction. After
+    // A LEFT JOIN (B JOIN D ON B.x = D.x), B.x = C.x rejects unmatched
+    // rows. A subsequent D.x = C.x adds nothing.
+    bool Enforce(ui32 a, ui32 b) {
         const auto last = std::max(a, b);
-        while (Parent_.size() <= last) {
-            Parent_.push_back(Parent_.size());
+        while (Links_.size() <= last) {
+            Links_.push_back({static_cast<ui32>(Links_.size()), false});
         }
         a = Find(a);
         b = Find(b);
         if (a == b) {
-            return false;
+            return !std::exchange(Links_[a].NonNull, true);
         }
-        Parent_[std::max(a, b)] = std::min(a, b);
+        Links_[std::max(a, b)] = {std::min(a, b), false};
+        Links_[std::min(a, b)].NonNull = true;
         return true;
     }
 
     ui32 Find(ui32 id) {
-        while (Parent_[id] != id) {
-            Parent_[id] = Parent_[Parent_[id]];
-            id = Parent_[id];
+        while (Links_[id].Parent != id) {
+            Links_[id].Parent = Links_[Links_[id].Parent].Parent;
+            id = Links_[id].Parent;
         }
         return id;
     }
 
-    TStackVec<ui32, 32> Parent_;
+    TStackVec<TLink, 32> Links_;
 };
 
 } // namespace NKikimr::NKqp

@@ -1383,11 +1383,7 @@ private:
                     ev->Record.SetUpsertIfExists(true);
                 }
                 if (ColumnBuild) {
-                    auto& target = *ev->Record.MutableFillIfUnset();
-                    target.SetBuildIndexId(ColumnBuild->BuildId);
-                    if (ColumnBuild->ColumnIds.size() == 1) {
-                        target.SetColumnId(ColumnBuild->ColumnIds.front());
-                    }
+                    ev->Record.MutableFillIfUnset()->SetBuildIndexId(ColumnBuild->BuildId);
                 }
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);

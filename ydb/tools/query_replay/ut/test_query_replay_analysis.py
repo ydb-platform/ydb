@@ -7,19 +7,21 @@ import subprocess
 import pytest
 import yatest.common
 
+from ydb.core.protos import kqp_pb2, kqp_replay_pb2
+
 from helpers import YT_BINARY
 
 
-def replay(tmp_path, scripts, *, sql='SELECT 1;', plan=None, options=(), expected_code=0):
+def replay(tmp_path, scripts, *, sql='SELECT 1;', plan=None, options=(), expected_code=0, message=None):
     capture = tmp_path / 'capture.json'
-    capture.write_text(json.dumps({
+    capture.write_bytes(message.SerializeToString() if message is not None else json.dumps({
         'query_id': 'example',
         'query_cluster': 'local',
         'query_database': '/Root',
         'query_text': sql,
         'query_plan': json.dumps(plan or {'tables': []}, indent=2),
         'table_metadata': '[]',
-    }))
+    }).encode())
     args = [yatest.common.binary_path(YT_BINARY), '--query', str(capture), *options]
     for name, source in scripts.items():
         path = tmp_path / f'{name} script.py'
@@ -45,6 +47,7 @@ print("loading")
 def analyze(context):
     print("diagnostic")
     context["old_plan"]["tables"].append("changed")
+    context["replay_message"]["QueryType"] = "changed"
     return {"features": {"pid": os.getpid()}, "checks": [{"name": "example", "status": "fail"}]}
 ''',
         'inspect': '''
@@ -52,6 +55,8 @@ import os
 def analyze(context):
     assert context["version"] == 1 and context["query_id"] == "example"
     assert context["replay_status"] == "success"
+    assert context["replay_message"]["QueryType"] == "QUERY_TYPE_SQL_DML"
+    assert context["replay_message"]["FormatVersion"] == 2
     assert "Plan" in context["new_plan"]
     return {"features": {"pid": os.getpid(), "old": context["old_plan"], "nested": [True, None, 2.5]}}
 ''',
@@ -69,6 +74,7 @@ def test_analysis_compile_error(tmp_path):
 requires = ["old_plan"]
 def analyze(context):
     assert context["new_plan"] is None
+    assert context["replay_message"]["QueryDatabase"] == "/Root"
     return {"features": {"tables": len(context["old_plan"]["tables"])}}
 ''',
     }, sql='SELECT FROM;')
@@ -108,7 +114,7 @@ def test_analysis_invalid_results(tmp_path):
 def test_analysis_worker_recovery(tmp_path, bad_script):
     bad, good = replay(tmp_path, {
         'bad': bad_script,
-        'good': 'def analyze(ctx): return {"features": {"id": ctx["query_id"]}}',
+        'good': 'def analyze(ctx): return {"features": {"id": ctx["replay_message"]["QueryId"]}}',
     }, options=['--analysis-timeout', '3'], expected_code=1)
     assert bad['analysis_status'] == 'error'
     assert good['analysis_status'] == 'ok' and good['features']['id'] == 'example'
@@ -127,3 +133,34 @@ def test_analysis_options(tmp_path):
         result = subprocess.run([yatest.common.binary_path(YT_BINARY), *args], cwd=tmp_path,
                                 capture_output=True, timeout=30, text=True)
         assert result.returncode != 0 and error in result.stderr, result.stderr
+
+
+def test_analysis_replay_message(tmp_path):
+    message = kqp_replay_pb2.TQueryReplay(
+        FormatVersion=2, QueryId='example', QueryCluster='local', QueryDatabase='/Root',
+        QueryType=kqp_pb2.QUERY_TYPE_SQL_GENERIC_QUERY, QueryText=b'SELECT 1;',
+        QueryPlan='{"tables":[]}', CreatedAtSeconds=1700000000, KqpEnableSpilling=False,
+    )
+    message.TableServiceConfig.EnableNewRBO = False
+    message.ColumnStatistics.FormatVersion = 1
+    message.ColumnStatistics.Tables['/Root/t'].Columns['key'].CountMinSketch = bytes(range(256))
+    message.NewRboRuleFirings.add(StageName='stage', RuleName='rule')
+    [row] = replay(tmp_path, {'inspect': '''
+import base64
+import json
+
+def analyze(context):
+    msg = context["replay_message"]
+    assert msg["QueryType"] == "QUERY_TYPE_SQL_GENERIC_QUERY"
+    assert base64.b64decode(msg["QueryText"]) == b"SELECT 1;"
+    assert msg["CreatedAtSeconds"] == "1700000000"
+    assert msg["KqpEnableSpilling"] is False
+    assert msg["FeatureFlags"]["EnableColumnStatistics"] is True
+    assert msg["TableServiceConfig"]["EnableNewRBO"] is False
+    assert msg["NewRboRuleFirings"] == [{"StageName": "stage", "RuleName": "rule"}]
+    column = msg["ColumnStatistics"]["Tables"]["/Root/t"]["Columns"]["key"]
+    assert base64.b64decode(column["CountMinSketch"]) == bytes(range(256))
+    assert json.loads(msg["QueryPlan"]) == context["old_plan"]
+    return {"features": {"query_type": msg["QueryType"]}}
+'''}, message=message, options=['--feature-flag', 'EnableColumnStatistics=true'])
+    assert row['features'] == {'query_type': 'QUERY_TYPE_SQL_GENERIC_QUERY'}

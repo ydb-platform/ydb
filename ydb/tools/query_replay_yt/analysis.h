@@ -6,6 +6,9 @@
 #include <util/ysaveload.h>
 
 class TShellCommand;
+namespace NKikimrKqp {
+class TQueryReplay;
+}
 
 namespace NQueryReplay {
 
@@ -33,7 +36,7 @@ public:
     explicit TAnalysisWorker(const TAnalysisConfig& config);
     ~TAnalysisWorker();
 
-    TVector<NJson::TJsonValue> Analyze(TStringBuf queryId, TStringBuf status, TStringBuf oldPlan, TStringBuf newPlan);
+    TVector<NJson::TJsonValue> Analyze(TStringBuf queryId, TStringBuf status, const NKikimrKqp::TQueryReplay* replay, TStringBuf newPlan);
 
 private:
     void Start();

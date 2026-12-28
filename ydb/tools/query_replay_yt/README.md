@@ -20,7 +20,7 @@ Each compilation starts from its own capture or the legacy defaults. Explicit va
 
 ## Analyze plans with Python
 
-Add one or more `--analysis-script NAME=PATH` options to `query_replay_yt`. With no scripts, replay does not start Python. The [example script](examples/reads.py) compares the number of read operations in the two plans.
+Add one or more `--analysis-script NAME=PATH` options to `query_replay_yt`. With no scripts, replay does not start Python. The [read comparison](examples/reads.py) reports the change in read operations by query type. The [entry point check](examples/query_type.py) also runs without plans.
 
 ```bash
 query_replay_yt --query capture.pb --analysis-script reads=examples/reads.py
@@ -32,7 +32,7 @@ On YT, provide a separate destination for analysis. The failure table keeps its 
 
 ```bash
 query_replay_yt --cluster hahn --src-path //path/queries --dst-path //path/failures \
-    --analysis-script reads=examples/reads.py --analysis-script custom=custom.py \
+    --analysis-script reads=examples/reads.py --analysis-script entry=examples/query_type.py \
     --analysis-dst //path/metrics
 ```
 
@@ -41,13 +41,36 @@ The client uploads the selected files. Each mapper runs the embedded worker with
 ### Script interface
 
 ```python
-requires = ["old_plan"]
+requires = []
 
 def analyze(context):
-    return {"features": {"tables": len(context["old_plan"]["tables"])}}
+    message = context["replay_message"]
+    if message is None:
+        return {"checks": [{"name": "scan_compiled", "status": "skip"}]}
+    query_type = message.get("QueryType")
+    status = "skip"
+    if query_type == "QUERY_TYPE_SQL_SCAN":
+        status = "pass" if context["new_plan"] is not None else "fail"
+    return {
+        "features": {"query_type": query_type},
+        "checks": [{"name": "scan_compiled", "status": status}],
+    }
 ```
 
-The worker calls `analyze(context)` with a dictionary containing `version` (currently 1), `query_id`, `replay_status`, `old_plan` and `new_plan`. Plans are parsed from the full JSON before output truncation. An unavailable plan is `None`. By default both plans are required. Declare `requires = ["old_plan"]` to analyze captures even if compilation fails, or `requires = []` to handle missing plans yourself. Keep each result independent of previous calls because YT splits and retries jobs.
+The worker calls `analyze(context)` with a fresh dictionary for each script on both local and YT runs.
+
+| Key | Value |
+| --- | --- |
+| `version` | Python context version (1), independent of the capture format |
+| `query_id`, `replay_status` | Query identifier and outcome of the built-in replay comparison |
+| `replay_message` | Full decoded [TQueryReplay](../../core/protos/kqp_replay.proto) after CLI overrides. Legacy JSON is normalized to V2. A malformed YT record that cannot be decoded gives `None`. |
+| `old_plan`, `new_plan` | Parsed original and replayed JSON plans before truncation, or `None` if unavailable |
+
+The message uses protobuf JSON with original field names. `QueryType` is an enum name such as `QUERY_TYPE_SQL_DML` (Data Query), `QUERY_TYPE_SQL_SCAN` (Scan Query), or `QUERY_TYPE_SQL_GENERIC_QUERY` (Query Service). Concurrent result sets use `QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY`. A missing or unrecognized legacy query type defaults to DML. `QueryPlan` contains the original JSON string. Use `old_plan` to navigate it directly.
+
+Inspect `QueryParameterTypes`, `TableMetadata`, `FeatureFlags`, `TableServiceConfig`, `ColumnStatistics`, `NewRboRuleFirings` and other fields as nested dictionaries or lists. Absent optional fields and empty collections may be omitted. Use `.get()` for optional inputs. Protobuf 64-bit integers are decimal strings. Bytes such as SQL, sketches and histograms are base64 strings. For example, `base64.b64decode(message["QueryText"])` recovers the SQL bytes. Treat these inputs as sensitive and emit only the metrics needed.
+
+Both plans are required by default. Declare `requires = ["old_plan"]` to analyze captures even if compilation fails, or `requires = []` to handle missing plans yourself. Keep each result independent of previous calls because YT splits and retries jobs.
 
 Return a dictionary with optional `features` (an object of JSON metrics) and `checks` (a list of objects with a nonempty `name` and a `status` of `pass`, `fail` or `skip`). Values must be JSON serializable with finite numbers. Results are limited to 1 MiB per script. Set `--analysis-timeout SECONDS` to change the 30-second per-script limit. After a timeout or crash the next analysis starts a fresh worker.
 

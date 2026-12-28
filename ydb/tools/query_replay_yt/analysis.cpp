@@ -1,5 +1,8 @@
 #include "analysis.h"
 
+#include <ydb/core/protos/kqp_replay.pb.h>
+#include <google/protobuf/util/json_util.h>
+
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/resource/resource.h>
@@ -130,13 +133,12 @@ NJson::TJsonValue TAnalysisWorker::Exchange(const NJson::TJsonValue& request) {
 }
 
 TVector<NJson::TJsonValue> TAnalysisWorker::Analyze(
-    TStringBuf queryId, TStringBuf status, TStringBuf oldPlan, TStringBuf newPlan)
+    TStringBuf queryId, TStringBuf status, const NKikimrKqp::TQueryReplay* replay, TStringBuf newPlan)
 {
     NJson::TJsonValue context;
     context["version"] = 1;
     context["query_id"] = queryId;
     context["replay_status"] = status;
-    context["old_plan"] = oldPlan;
     context["new_plan"] = newPlan;
 
     TVector<NJson::TJsonValue> rows;
@@ -145,8 +147,16 @@ TVector<NJson::TJsonValue> TAnalysisWorker::Analyze(
         NJson::TJsonValue row;
         try {
             NJson::TJsonValue request;
-            // Send both untruncated plans just once per query, or again after a restart.
+            // Send the full message (including QueryPlan) once, or again after a restart.
             if (rows.empty() || !Process) {
+                if (replay && !context.Has("replay_message")) {
+                    google::protobuf::util::JsonPrintOptions options;
+                    options.preserve_proto_field_names = true;
+                    TString json;
+                    const auto result = google::protobuf::util::MessageToJsonString(*replay, &json, options);
+                    Y_ENSURE(result.ok(), "Cannot encode replay message for analysis: " << result.ToString());
+                    context["replay_message"] = std::move(json);
+                }
                 request["context"] = context;
             }
             request["path"] = script.Path;

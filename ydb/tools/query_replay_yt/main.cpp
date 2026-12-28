@@ -221,8 +221,8 @@ public:
     }
 
     void Analyze(NYT::TTableWriter<NYT::TNode>* out, TStringBuf id, TStringBuf status,
-                 TStringBuf oldPlan, TStringBuf newPlan) {
-        for (const auto& result : Worker->Analyze(id, status, oldPlan, newPlan)) {
+                 const NKikimrKqp::TQueryReplay* replay, TStringBuf newPlan) {
+        for (const auto& result : Worker->Analyze(id, status, replay, newPlan)) {
             if (out) {
                 out->AddRow(NYT::NodeFromJsonValue(result), 1);
             } else {
@@ -240,7 +240,7 @@ public:
             if (response) {
                 status = response->Status == TQueryReplayEvents::Success ? "success" : GetFailReason(response->Status);
             }
-            Analyze(out, replay->GetQueryId(), status, replay->GetQueryPlan(),
+            Analyze(out, replay->GetQueryId(), status, replay.get(),
                 response ? TStringBuf(response->Plan) : TStringBuf());
         }
         return response;
@@ -265,7 +265,7 @@ public:
                 if (Worker) {
                     const auto id = row.HasKey("query_id") && row["query_id"].IsString()
                         ? TStringBuf(row["query_id"].AsString()) : TStringBuf();
-                    Analyze(out, id, "qr_internal_error", {}, {});
+                    Analyze(out, id, "qr_internal_error", nullptr, {});
                 }
                 continue;
             }

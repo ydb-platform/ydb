@@ -29,6 +29,10 @@ def load_script(path, digest):
 def run(script, request):
     requires, analyze = script
     context = request.copy()
+    # Decode a fresh message per script so mutations cannot leak between checks.
+    message = json.loads(request["replay_message"]) if "replay_message" in request else None
+    context["replay_message"] = message
+    context["old_plan"] = message.get("QueryPlan") if message else None
     for key in ("old_plan", "new_plan"):
         context[key] = json.loads(context[key]) if context[key] else None
     missing = [key for key in requires if context[key] is None]
@@ -57,7 +61,6 @@ for line in requests:
         path = message["path"]
         if path not in scripts:
             scripts[path] = load_script(path, message["hash"])
-        # Decode fresh plans for each script so mutations cannot affect other checks.
         row = run(scripts[path], request)
         output = json.dumps(row, allow_nan=False).encode()
         if len(output) > 1024 * 1024:

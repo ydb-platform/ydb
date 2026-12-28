@@ -583,13 +583,14 @@ void TCommandImportFileBase::Config(TConfig& config) {
 
     const TImportFileSettings defaults;
     config.Opts->AddLongOption("batch-bytes",
-            "Use portions of this size in bytes to parse and upload file data."
-            " Remember that in worse case memory consumption will be: \n"
-            "    batch-bytes * (threads * 2 + max-in-flight)")
+            "Target input size per batch in bytes. Parsed values and pending requests can use more memory.")
         .DefaultValue(HumanReadableSize(defaults.BytesPerRequest_, SF_BYTES)).StoreResult(&BytesPerRequest);
+    const bool delimited = InputFormat == EDataFormat::Csv || InputFormat == EDataFormat::Tsv;
+    // Keep fewer protobuf batches in memory when parsing outpaces the server.
+    constexpr ui64 defaultCsvRequests = 64;
     config.Opts->AddLongOption("max-in-flight",
-        "Maximum number of in-flight requests; increase to load big files faster (more memory needed)")
-        .DefaultValue(defaults.MaxInFlightRequests_).StoreResult(&MaxInFlightRequests);
+        "Maximum number of concurrent requests. Lower this to reduce memory usage.")
+        .DefaultValue(delimited ? defaultCsvRequests : defaults.MaxInFlightRequests_).StoreResult(&MaxInFlightRequests);
     config.Opts->AddLongOption("threads",
         "Maximum number of threads; number of available processors if not specified")
         .DefaultValue(defaults.Threads_).StoreResult(&Threads);
@@ -721,6 +722,13 @@ void TCommandImportFromCsv::Config(TConfig& config) {
     config.Opts->AddLongOption("null-value", "Value that would be interpreted as NULL, no NULL value by default")
             .RequiredArgument("STRING").StoreResult(&NullValue);
     // TODO: quoting/quote_char
+}
+
+void TCommandImportFromCsv::Parse(TConfig& config) {
+    TCommandImportFileBase::Parse(config);
+    if (SendFormat == ESendFormat::ApacheArrow && !config.ParseResult->Has("max-in-flight")) {
+        MaxInFlightRequests = TImportFileSettings().MaxInFlightRequests_;
+    }
 }
 
 int TCommandImportFromCsv::Run(TConfig& config) {

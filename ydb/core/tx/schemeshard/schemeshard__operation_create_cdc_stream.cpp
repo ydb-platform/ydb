@@ -51,9 +51,21 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
     return false;
 }
 
-bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
-    return featureFlags.GetEnableCdcKeyRangePartitioning()
-        && IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
+bool ShouldUseKeyRangePartitioning(
+    const NKikimrSchemeOp::TCdcStreamDescription& streamDesc,
+    ui64 tablePartitionCount,
+    ui64 maxShardsInPath,
+    const TFeatureFlags& featureFlags)
+{
+    if (!featureFlags.GetEnableCdcKeyRangePartitioning()
+        || !IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning"))
+    {
+        return false;
+    }
+
+    const bool requiresKeyRange = streamDesc.GetResolvedTimestampsIntervalMs() > 0;
+    const TCdcPqPartParams keyRangeParams{.TotalGroupCount = static_cast<ui32>(tablePartitionCount)};
+    return requiresKeyRange || keyRangeParams.ShardsToCreate() <= maxShardsInPath;
 }
 
 class TPropose: public TSubOperationState {
@@ -374,7 +386,10 @@ public:
             return result;
         }
 
-        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op, AppData()->FeatureFlags);
+        Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op,
+            context.SS->Tables.at(tablePath.Base()->PathId)->GetPartitions().size(),
+            tablePath.DomainInfo()->GetSchemeLimits().MaxShardsInPath, AppData()->FeatureFlags);
         if (!partitioningMode) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
             return result;
@@ -739,9 +754,11 @@ void DoCreateLock(
 
 std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
+    ui64 tablePartitionCount,
+    ui64 maxShardsInPath,
     const TFeatureFlags& featureFlags)
 {
-    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), tablePartitionCount, maxShardsInPath, featureFlags)) {
         return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
 
@@ -765,7 +782,7 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     const ui64 minPartitionCountLimit = maxPartitionCountLimit / 4;
 
     // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
-    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), tablePartitionCount, maxShardsInPath, featureFlags)) {
         const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
         return TCdcPqPartParams{
             .TotalGroupCount = totalGroupCount,

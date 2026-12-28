@@ -15,6 +15,7 @@
 #include <ydb/core/protos/feature_flags.pb.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace NKikimr {
 
@@ -26,6 +27,7 @@ class TDatabaseMetadataCache : public TActorBootstrapped<TDatabaseMetadataCache>
 public:
     enum EEv {
         EvRefreshCache = EventSpaceBegin(TKikimrEvents::ES_DB_METADATA_CACHE),
+        EvRetryBoard,
         EvEnd
     };
 
@@ -33,6 +35,40 @@ public:
         "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_DB_METADATA_CACHE)");
 
     struct TEvRefreshCache : TEventLocal<TEvRefreshCache, EvRefreshCache> {};
+
+    struct TEvRetryBoard : TEventLocal<TEvRetryBoard, EvRetryBoard> {
+        const ui64 Generation;
+
+        explicit TEvRetryBoard(ui64 generation)
+            : Generation(generation)
+        {}
+    };
+
+    class TBoardRetry {
+        TDuration Delay = TDuration::Zero();
+        ui64 Generation = 0;
+        bool Pending = false;
+
+    public:
+        std::optional<std::pair<ui64, TDuration>> OnFailure() {
+            if (Pending) {
+                return std::nullopt;
+            }
+            const TBoardRetrySettings settings;
+            Delay = Delay ? Min(Delay * 2, settings.MaxDelayMs) : settings.StartDelayMs;
+            Pending = true;
+            return std::make_pair(++Generation, Delay);
+        }
+
+        bool OnTimer(ui64 generation) {
+            return generation == Generation && std::exchange(Pending, false);
+        }
+
+        void Reset() {
+            Pending = false;
+            Delay = TDuration::Zero();
+        }
+    };
 
     using TBoardInfoEntries = TMap<TActorId, TEvStateStorage::TBoardInfoEntry>;
 
@@ -48,6 +84,7 @@ private:
     TBoardInfoEntries BoardInfo;
     TActorId PublishActor;
     TActorId SubscribeActor;
+    TBoardRetry BoardRetry;
     bool RequestInProgress = false;
     ::NMonitoring::TDynamicCounterPtr Counters;
     static const inline TString HEALTHCHECK_REQUESTS_MADE_COUNTER = "DbMetadataCache/HealthCheckRequestsMade";
@@ -97,9 +134,32 @@ private:
                                                        EBoardLookupMode::Subscription));
     }
 
-    void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
-        if (ev->Get()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+    void Handle(TEvRetryBoard::TPtr& ev) {
+        if (BoardRetry.OnTimer(ev->Get()->Generation)) {
             SubscribeToBoard();
+        }
+    }
+
+    bool AcceptBoardReply(TActorId sender, TEvStateStorage::TEvBoardInfo::EStatus status) {
+        if (!SubscribeActor || sender != SubscribeActor) {
+            return false;
+        }
+        if (status == TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
+            BoardRetry.Reset();
+            return true;
+        }
+        // The failed lookup terminates. Spread retries across database nodes.
+        SubscribeActor = {};
+        if (auto retry = BoardRetry.OnFailure()) {
+            const auto [generation, delay] = *retry;
+            const auto us = AppData()->RandomProvider->Uniform(delay.MicroSeconds() / 2, delay.MicroSeconds() + 1);
+            Schedule(TDuration::MicroSeconds(us), new TEvRetryBoard(generation));
+        }
+        return false;
+    }
+
+    void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
+        if (!AcceptBoardReply(ev->Sender, ev->Get()->Status)) {
             return;
         }
         BoardInfo = std::move(ev->Get()->InfoEntries);
@@ -107,8 +167,7 @@ private:
     }
 
     void Handle(TEvStateStorage::TEvBoardInfoUpdate::TPtr& ev) {
-        if (ev->Get()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
-            SubscribeToBoard();
+        if (!AcceptBoardReply(ev->Sender, ev->Get()->Status)) {
             return;
         }
         auto& updates = ev->Get()->Updates;
@@ -211,7 +270,11 @@ public:
 
     void CleanUp() {
         Send(PublishActor, new TEvents::TEvPoison);
-        Send(SubscribeActor, new TEvents::TEvPoison);
+        BoardRetry.Reset();
+        if (SubscribeActor) {
+            Send(SubscribeActor, new TEvents::TEvPoison);
+            SubscribeActor = {};
+        }
     }
 
     void PassAway() override {
@@ -222,6 +285,7 @@ public:
     STATEFN(StateWait) {
         switch (ev->GetTypeRewrite()) {
             IgnoreFunc(TEvRefreshCache);
+            hFunc(TEvRetryBoard, Handle);
             hFunc(TEvStateStorage::TEvBoardInfo, Handle);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
             hFunc(NHealthCheck::TEvSelfCheckResult, Handle);
@@ -237,6 +301,7 @@ public:
             cFunc(EvRefreshCache, RefreshCache);
             hFunc(NHealthCheck::TEvSelfCheckResult, Handle);
             hFunc(NHealthCheck::TEvSelfCheckRequestProto, Handle);
+            hFunc(TEvRetryBoard, Handle);
             hFunc(TEvStateStorage::TEvBoardInfo, Handle);
             hFunc(TEvStateStorage::TEvBoardInfoUpdate, Handle);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
@@ -251,6 +316,7 @@ public:
             IgnoreFunc(TEvRefreshCache);
             hFunc(NHealthCheck::TEvSelfCheckResult, Handle);
             hFunc(NHealthCheck::TEvSelfCheckRequestProto, Handle);
+            hFunc(TEvRetryBoard, Handle);
             hFunc(TEvStateStorage::TEvBoardInfo, Handle);
             hFunc(TEvStateStorage::TEvBoardInfoUpdate, Handle);
             cFunc(TEvents::TEvPoison::EventType, PassAway);

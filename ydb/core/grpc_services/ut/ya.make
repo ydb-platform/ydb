@@ -5,6 +5,7 @@ IF (SANITIZER_TYPE)
 ENDIF()
 
 SRCS(
+    db_metadata_cache_ut.cpp
     rpc_calls_ut.cpp
     rpc_bridge_ut.cpp
     rpc_load_rows_ut.cpp

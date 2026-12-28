@@ -6519,6 +6519,68 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             "[[1u;[42u];[43u];[101u]];[2u;[50u];[51u];[102u]]]");
     }
 
+    Y_UNIT_TEST(PublicAlterRejectsSchemaLookupFailures) {
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        using EStatus = TNavigate::EStatus;
+
+        TTableRpcFixture fixture;
+        fixture.Exec(ValueTableDDL());
+        fixture.Exec("CREATE TABLE ColumnTable (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k)) WITH (STORE = COLUMN);");
+        auto& runtime = fixture.Runtime();
+
+        auto check = [&](const TString& table, StatusIds::StatusCode status, TStringBuf issue, auto changeResult) {
+            TTableProposals proposals;
+            auto propose = ObserveTableProposals(runtime, table, proposals);
+            auto request = MakeRpcAlterTable(table);
+            AddRpcAlterColumn(request, "v").mutable_default_from_expression()->set_expression(DefaultExpr);
+
+            const auto path = SplitPath(request.path());
+            size_t lookups = 0;
+            auto navigate = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](const auto& ev) {
+                auto& result = *ev->Get()->Request;
+                if (result.ResultSet.size() != 1) {
+                    return;
+                }
+                const auto& entry = result.ResultSet.front();
+                if (entry.Path == path && entry.Operation == TNavigate::OpTable
+                    && entry.SyncVersion && entry.Access == NACLib::AlterSchema) {
+                    UNIT_ASSERT_VALUES_EQUAL(entry.Status, EStatus::Ok);
+                    ++lookups;
+                    changeResult(result);
+                }
+            });
+
+            const auto operation = RunTableRpcWithoutValidation<TAlterTableRpc>(runtime, std::move(request));
+            CheckRpcStatus(operation, status);
+            CheckTableRpcIssue(operation, issue);
+            UNIT_ASSERT_VALUES_EQUAL(lookups, 1u);
+            UNIT_ASSERT(proposals.empty());
+        };
+
+        auto failLookup = [](EStatus status) {
+            return [status](TNavigate& result) {
+                result.ResultSet.front().Status = status;
+                ++result.ErrorCount;
+            };
+        };
+        check("TestTable", StatusIds::UNAUTHORIZED, "Access denied to table schema", failLookup(EStatus::AccessDenied));
+        for (const auto status : {EStatus::LookupError, EStatus::RedirectLookupError}) {
+            check("TestTable", StatusIds::UNAVAILABLE, "Cannot load the table schema for validation", failLookup(status));
+        }
+        check("TestTable", StatusIds::UNAVAILABLE, "Table schema version is unavailable", [](TNavigate& result) {
+            auto& entry = result.ResultSet.front();
+            UNIT_ASSERT(entry.TableId.SchemaVersion);
+            entry.TableId.SchemaVersion = 0;
+        });
+        check("TestTable", StatusIds::INTERNAL_ERROR, "Unexpected schema lookup result count for column expression validation",
+            [](TNavigate& result) {
+                result.ResultSet.clear();
+            });
+        check("ColumnTable", StatusIds::UNSUPPORTED, "Column expressions are supported only in row tables", [](TNavigate& result) {
+            UNIT_ASSERT_VALUES_EQUAL(result.ResultSet.front().Kind, TNavigate::KindColumnTable);
+        });
+    }
+
     Y_UNIT_TEST(PublicAlterDefaultChecksValidatedSchemaVersion) {
         TTableRpcFixture fixture;
         fixture.Exec(ValueTableDDL());

@@ -53,6 +53,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
         TString Error; // a describe that failed with SCHEME_ERROR or UNAUTHORIZED, waiting for its confirmation
+        bool Denied = false; // that describe failed with UNAUTHORIZED
         ui64 TargetId = 0;
         TString StreamName;
         bool Recheck = false; // the identity check after the walk
@@ -774,6 +775,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     // Gone, or not describable by this account: one fresh listing per directory tells the two apart.
     void QueueConfirmation(TRequest& req, const NYdb::TStatus& status) {
         req.Error = StatusString(status);
+        req.Denied = status.GetStatus() == NYdb::EStatus::UNAUTHORIZED;
         ConfirmQueue[TString(ExtractParent(req.SrcPath))].push_back(std::move(req));
         MaybeDone();
     }
@@ -827,11 +829,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         YDB_LOG_WARN("Object cannot be described",
             {"path", failed.SrcPath},
             {"error", failed.Error});
-        if (Known.contains(std::make_pair(object.SrcPath, object.Identity))) {
+        const bool topic = object.Kind == TReplication::ETargetKind::Topic;
+        // A target made before the catalog may follow this object: its adoption waits for a describe.
+        const bool legacy = failed.Denied && (topic ? Request.LegacyTopics : Request.LegacyTables).contains(object.SrcPath);
+        if (legacy || Known.contains(std::make_pair(object.SrcPath, object.Identity))) {
             // An error has no creation step to tie it to the listed object: never fail a followed object on it.
             if (failed.Backoff.HasMore()) {
                 auto retry = failed;
                 retry.Error.clear();
+                retry.Denied = false;
                 const ui64 id = NextId++;
                 Schedule(retry.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
                 Waiting.emplace(id, std::move(retry));
@@ -845,7 +851,6 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
-        const bool topic = object.Kind == TReplication::ETargetKind::Topic;
         Result->NotReplicatedObjects.push_back({failed.SrcPath,
             TStringBuilder() << "Cannot describe " << (topic ? "topic" : "table") << ": " << failed.Error, topic});
     }

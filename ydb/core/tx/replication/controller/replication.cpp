@@ -299,6 +299,7 @@ class TReplication::TImpl: public TLagProvider {
             }
             if (target->GetKind() == ETargetKind::Table) {
                 request.LegacyDstPaths.push_back(CanonizePath(target->GetDstPath()));
+                request.LegacyTables.insert(CanonizePath(target->GetSrcPath()));
             } else if (target->GetKind() == ETargetKind::Topic) {
                 request.LegacyTopics.insert(CanonizePath(target->GetSrcPath()));
             }

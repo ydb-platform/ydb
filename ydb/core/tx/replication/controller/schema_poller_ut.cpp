@@ -2135,6 +2135,31 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         }
     }
 
+    // A target made before the catalog may follow the undescribable object: it stays seen, undescribed, for adoption to wait.
+    Y_UNIT_TEST(UnauthorizedLegacyObjectStaysUndescribed) {
+        for (const bool topic : {false, true}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            const TString path = topic ? "/Root/app/topic" : "/Root/app/t";
+            f.State->Dirs["/Root/app"] = {topic ? Entry("topic", EType::Topic, 10, 20) : Entry("t", EType::Table, 1, 9)};
+            f.State->Errors[(topic ? "topic:" : "table:") + path] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::UNAUTHORIZED);
+
+            auto request = f.TopicRequest();
+            request.KnownVersion = 41;
+            (topic ? request.LegacyTopics : request.LegacyTables).insert(path);
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+            const auto& object = result->Objects[0];
+            UNIT_ASSERT_VALUES_EQUAL(object.SrcPath, path);
+            UNIT_ASSERT(object.Undescribed);
+            UNIT_ASSERT(object.Targets.empty());
+            UNIT_ASSERT(!result->Version);
+            UNIT_ASSERT(result->NotReplicatedObjects.empty());
+        }
+    }
+
     // Both listings show a replacement of a known table that this account cannot describe: the known table retires.
     Y_UNIT_TEST(UnauthorizedTableReplacementRetiresKnownTable) {
         TFixture f;

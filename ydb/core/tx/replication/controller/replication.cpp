@@ -600,6 +600,7 @@ public:
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
+        config.SetAllowRowForTopicsInGlobal(Config.GetAllowRowForTopicsInGlobal());
         if (Config.HasSchemaSync()) {
             config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
         } else {

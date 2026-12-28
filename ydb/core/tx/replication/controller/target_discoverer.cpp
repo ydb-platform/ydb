@@ -324,9 +324,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             if (IsReplication()) {
-                const bool row = Config.GetConsistencySettings().GetLevelCase()
-                    == NKikimrReplication::TConsistencySettings::kRow;
-                if (auto error = CheckTopic(row, result.GetTopicDescription())) {
+                if (auto error = CheckTopic(AllowsTopicMirroring(), result.GetTopicDescription())) {
                     return RejectTarget(ev->Cookie, error);
                 }
                 if (TopicMirrorError) {
@@ -357,6 +355,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
         Pending.erase(it);
         MaybeReply();
+    }
+
+    bool AllowsTopicMirroring() const {
+        const auto& consistency = Config.GetConsistencySettings();
+        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
     }
 
     void AddFailure(const TString& src, const TString& error) {

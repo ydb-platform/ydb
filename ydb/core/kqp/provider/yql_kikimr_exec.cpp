@@ -1198,6 +1198,9 @@ namespace {
             } else if (name == "initial_scan") {
                 YQL_ENSURE(setting.Value().Maybe<TCoBool>());
                 dstSettings.InitialScan = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+            } else if (name == "allow_row_for_topics_in_global") {
+                YQL_ENSURE(setting.Value().Maybe<TCoBool>());
+                dstSettings.AllowRowForTopicsInGlobal = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
             } else if (name == "consumer") {
                 if (!setting.Value().Maybe<TCoString>() && !setting.Value().Maybe<TCoUtf8>()) {
                     ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER must be a string literal"));

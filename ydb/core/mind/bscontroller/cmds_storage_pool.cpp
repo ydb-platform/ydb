@@ -851,7 +851,7 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TReassignGroupDisk& cmd,
-            NKikimrBlobStorage::TConfigResponse::TStatus& /*status*/) {
+            TStatus& /*status*/, EGroupRepairOperation operation) {
         // find matching TVSlotInfo entity
         const TVDiskID vdiskId(TGroupId::FromProto(&cmd, &NKikimrBlobStorage::TReassignGroupDisk::GetGroupId),
             cmd.GetGroupGeneration(), cmd.GetFailRealmIdx(), cmd.GetFailDomainIdx(), cmd.GetVDiskIdx());
@@ -869,28 +869,22 @@ namespace NKikimr::NBsController {
         const ui32 orderNumber = group->Topology->GetOrderNumber(vdiskId);
         const TVSlotId vslotId = group->VDisksInGroup[orderNumber]->VSlotId;
 
-        TPDiskId targetPDiskId;
-        if (cmd.HasTargetPDiskId()) {
-            const NKikimrBlobStorage::TPDiskId& proto = cmd.GetTargetPDiskId();
-            const TPDiskId pdiskId(proto.GetNodeId(), proto.GetPDiskId());
-            if (!PDisks.Find(pdiskId)) {
-                throw TExError() << "TargetPDiskId# " << pdiskId.ToString() << " not found";
-            }
-            targetPDiskId = pdiskId;
-        }
-
-        if (TargetLocationMigration) {
-            // The probe covered this generation, but a policy update need not change it.
-            // Recompute the entire move from the current pool and live slots before fitting.
+        if (operation == EGroupRepairOperation::TargetLocationMigration) {
+            // A pool policy or decommission status can change without advancing the group generation.
             const TStoragePoolInfo& pool = StoragePools.Get().at(group->StoragePoolId);
-            const std::vector<const TVSlotInfo*> moves = Self.SelectTargetLocationMoves(*group, pool.GetTargetLocationFilters());
-            if (moves.empty() || moves.front()->VSlotId != vslotId) {
+            Migration = Self.PlanTargetLocationMigration(*group, pool.GetTargetLocationFilters());
+            if (!Migration.HasMoves() || Migration.Preferred.Slots.front() != vslotId) {
                 throw TExError() << "target location migration no longer applicable";
             }
-            for (const TVSlotInfo* slot : moves) {
-                ExplicitReconfigureMap.emplace(slot->VSlotId, TPDiskId());
-            }
         } else {
+            TPDiskId targetPDiskId;
+            if (cmd.HasTargetPDiskId()) {
+                const auto& target = cmd.GetTargetPDiskId();
+                targetPDiskId = TPDiskId(target.GetNodeId(), target.GetPDiskId());
+                if (!PDisks.Find(targetPDiskId)) {
+                    throw TExError() << "TargetPDiskId# " << targetPDiskId.ToString() << " not found";
+                }
+            }
             ExplicitReconfigureMap.emplace(vslotId, targetPDiskId);
         }
         if (cmd.GetSuppressDonorMode()) {

@@ -239,12 +239,20 @@ namespace NKikimr {
 
     NKikimrBlobStorage::TConfigRequest RedactConfigRequest(NKikimrBlobStorage::TConfigRequest request);
 
+    namespace NBsController {
+        // Local request metadata. Only self-heal can relax the checks for degraded groups.
+        enum class EGroupRepairOperation : ui8 {
+            None = 0,
+            SelfHeal,
+            GroupLayoutSanitizer,
+            TargetLocationMigration,
+        };
+    }
+
     struct TEvBlobStorage::TEvControllerConfigRequest : TEventPB<TEvBlobStorage::TEvControllerConfigRequest,
         NKikimrBlobStorage::TEvControllerConfigRequest, TEvBlobStorage::EvControllerConfigRequest>
     {
-        bool SelfHeal = false;
-        bool GroupLayoutSanitizer = false;
-        bool TargetLocationMigration = false;
+        NBsController::EGroupRepairOperation RepairOperation = NBsController::EGroupRepairOperation::None;
         std::optional<NBsController::THostRecordMap> EnforceHostRecords;
         TEvControllerConfigRequest() = default;
         TString ToString() const override;

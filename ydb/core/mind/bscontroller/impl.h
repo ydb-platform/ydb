@@ -2067,9 +2067,29 @@ private:
     void ProcessVDiskStatus(TNodeId nodeId, const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
 
     void UpdateSelfHealCounters();
+    struct TTargetLocationPlan {
+        enum class ESparePolicy : ui8 {
+            Regular = 0,
+            Evacuation,
+            ReserveForEvacuation,
+        };
+
+        struct TMove {
+            std::vector<TVSlotId> Slots;
+            ESparePolicy Spares = ESparePolicy::Regular;
+
+            void Add(const TVSlotInfo* slot);
+        };
+
+        TMove Preferred;
+        TMove Fallback;
+
+        bool HasMoves() const;
+    };
+
     std::optional<std::pair<TBoxStoragePoolId, TGroupId>> TargetLocationCursor;
     void CheckTargetLocations();
-    std::vector<const TVSlotInfo*> SelectTargetLocationMoves(const TGroupInfo& group,
+    TTargetLocationPlan PlanTargetLocationMigration(const TGroupInfo& group,
         const TStoragePoolInfo::TPDiskFilters& targets) const;
 
     void ValidateInternalState();

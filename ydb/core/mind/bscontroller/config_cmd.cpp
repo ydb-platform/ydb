@@ -12,9 +12,7 @@ namespace NKikimr::NBsController {
             const TActorId NotifyId;
             const ui64 Cookie;
             const NKikimrBlobStorage::TConfigRequest Cmd;
-            const bool SelfHeal;
-            const bool GroupLayoutSanitizer;
-            const bool TargetLocationMigration;
+            const EGroupRepairOperation RepairOperation;
             std::optional<THostRecordMap> EnforceHostRecords;
             THolder<TEvBlobStorage::TEvControllerConfigResponse> Ev;
             NKikimrBlobStorage::TConfigResponse *Response;
@@ -26,15 +24,13 @@ namespace NKikimr::NBsController {
 
         public:
             TTxConfigCmd(const NKikimrBlobStorage::TConfigRequest &cmd, const TActorId &notifyId, ui64 cookie,
-                    bool selfHeal, bool groupLayoutSanitizer, std::optional<THostRecordMap> enforceHostRecords,
-                    TBlobStorageController* controller, bool targetLocationMigration = false)
+                    TBlobStorageController* controller, EGroupRepairOperation repairOperation = EGroupRepairOperation::None,
+                    std::optional<THostRecordMap> enforceHostRecords = std::nullopt)
                 : TTransactionBase(controller)
                 , NotifyId(notifyId)
                 , Cookie(cookie)
                 , Cmd(cmd)
-                , SelfHeal(selfHeal)
-                , GroupLayoutSanitizer(groupLayoutSanitizer)
-                , TargetLocationMigration(targetLocationMigration)
+                , RepairOperation(repairOperation)
                 , EnforceHostRecords(std::move(enforceHostRecords))
                 , Ev(new TEvBlobStorage::TEvControllerConfigResponse())
                 , Response(Ev->Record.MutableResponse())
@@ -260,15 +256,14 @@ namespace NKikimr::NBsController {
                 }
                 State.emplace(*Self, hostRecords, TActivationContext::Now(), TActivationContext::Monotonic(),
                     storageConfig ? &storageConfig.value() : nullptr);
-                State->TargetLocationMigration = TargetLocationMigration;
                 State->CheckConsistency();
 
                 YDB_LOG_INFO_COMP(BS_CONTROLLER_AUDIT, "Generic command",
                     {"marker", "BSCA02"},
                     {"uniqueId", State->UniqueId},
                     {"request", RedactConfigRequest(Cmd)},
-                    {"selfHeal", SelfHeal},
-                    {"targetLocationMigration", TargetLocationMigration});
+                    {"selfHeal", RepairOperation == EGroupRepairOperation::SelfHeal},
+                    {"targetLocationMigration", RepairOperation == EGroupRepairOperation::TargetLocationMigration});
 
                 for (const auto& step : Cmd.GetCommand()) {
                     WrapCommand([&] {
@@ -286,7 +281,9 @@ namespace NKikimr::NBsController {
                             }
                         }
                         const auto availabilityDomainId = AppData()->DomainsInfo->GetDomain()->DomainUid;
-                        Self->FitGroupsForUserConfig(*State, availabilityDomainId, Cmd, std::move(expectedSlotSize), status, !SelfHeal && !GroupLayoutSanitizer);
+                        const bool requireCorrectLayout = RepairOperation != EGroupRepairOperation::SelfHeal
+                            && RepairOperation != EGroupRepairOperation::GroupLayoutSanitizer;
+                        Self->FitGroupsForUserConfig(*State, availabilityDomainId, Cmd, std::move(expectedSlotSize), status, requireCorrectLayout);
 
                         const TDuration passed = TDuration::Seconds(timer.Passed());
                         switch (step.GetCommandCase()) {
@@ -339,7 +336,7 @@ namespace NKikimr::NBsController {
                     }
                 }
 
-                if (Success && SelfHeal && !Self->SelfHealEnable) {
+                if (Success && RepairOperation == EGroupRepairOperation::SelfHeal && !Self->SelfHealEnable) {
                     Success = false;
                     Error = "SelfHeal is disabled, transaction rollback";
                 }
@@ -350,7 +347,7 @@ namespace NKikimr::NBsController {
                     .SuppressFailModelChecking = Cmd.GetIgnoreGroupFailModelChecks(),
                     .SuppressDegradedGroupsChecking = Cmd.GetIgnoreDegradedGroupsChecks(),
                     .SuppressDisintegratedGroupsChecking = Cmd.GetIgnoreDisintegratedGroupsChecks(),
-                    .AllowDegradedWithSinglePhantomsOnly = SelfHeal,
+                    .AllowDegradedWithSinglePhantomsOnly = RepairOperation == EGroupRepairOperation::SelfHeal,
                     .TreatPhantomsOnlyVDisksAsWorking = Cmd.GetTreatPhantomsOnlyVDisksAsWorking(),
                 };
                 Success = Success && Self->ValidateConfigUpdates(*State, validationParameters, &Error, Response);
@@ -372,13 +369,13 @@ namespace NKikimr::NBsController {
                     {"status", Success ? "commit" : "rollback"},
                     {"error", Error});
 
-                if (SelfHeal) {
+                if (RepairOperation == EGroupRepairOperation::SelfHeal) {
                     const auto counter = Success
                         ? NBlobStorageController::COUNTER_SELFHEAL_REASSIGN_BSC_OK
                         : NBlobStorageController::COUNTER_SELFHEAL_REASSIGN_BSC_ERR;
                     Self->TabletCounters->Cumulative()[counter].Increment(1);
                 }
-                if (GroupLayoutSanitizer) {
+                if (RepairOperation == EGroupRepairOperation::GroupLayoutSanitizer) {
                     const auto counter = Success
                         ? NBlobStorageController::COUNTER_GROUP_LAYOUT_SANITIZER_BSC_OK
                         : NBlobStorageController::COUNTER_GROUP_LAYOUT_SANITIZER_BSC_ERR;
@@ -421,6 +418,7 @@ namespace NKikimr::NBsController {
                     NKikimrBlobStorage::TConfigResponse::TStatus& status) {
                 state.SanitizingRequests.clear();
                 state.ExplicitReconfigureMap.clear();
+                state.Migration = {};
                 state.SuppressDonorMode.clear();
                 switch (cmd.GetCommandCase()) {
 #define HANDLE_COMMAND(NAME) \
@@ -440,7 +438,8 @@ namespace NKikimr::NBsController {
                     HANDLE_COMMAND(ProposeStoragePools)
                     HANDLE_COMMAND(ReadSettings)
                     HANDLE_COMMAND(QueryBaseConfig)
-                    HANDLE_COMMAND(ReassignGroupDisk)
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kReassignGroupDisk:
+                        return state.ExecuteStep(cmd.GetReassignGroupDisk(), status, RepairOperation);
                     HANDLE_COMMAND(MergeBoxes)
                     HANDLE_COMMAND(MoveGroups)
                     HANDLE_COMMAND(ChangeGroupSizeInUnits)
@@ -524,15 +523,15 @@ namespace NKikimr::NBsController {
                 group->AddFailRealmStates(state);
             }
             TabletCounters->Cumulative()[NBlobStorageController::COUNTER_CONFIG_COUNT].Increment(1);
-            Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, false, false, std::nullopt, this));
+            Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, this));
         }
 
         void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerConfigRequest::TPtr &ev) {
             TabletCounters->Cumulative()[NBlobStorageController::COUNTER_CONFIG_COUNT].Increment(1);
-            if (ev->Get()->SelfHeal) {
+            if (ev->Get()->RepairOperation == EGroupRepairOperation::SelfHeal) {
                 TabletCounters->Cumulative()[NBlobStorageController::COUNTER_SELFHEAL_REASSIGN_BSC_REQUESTS].Increment(1);
             }
-            if (ev->Get()->GroupLayoutSanitizer) {
+            if (ev->Get()->RepairOperation == EGroupRepairOperation::GroupLayoutSanitizer) {
                 TabletCounters->Cumulative()[NBlobStorageController::COUNTER_GROUP_LAYOUT_SANITIZER_BSC_REQUESTS].Increment(1);
             }
 
@@ -541,8 +540,8 @@ namespace NKikimr::NBsController {
             YDB_LOG_DEBUG_COMP(BS_CONTROLLER, "Execute TEvControllerConfigRequest",
                 {"marker", "BSCTXCC01"},
                 {"request", RedactConfigRequest(request)});
-            Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, ev->Get()->SelfHeal, ev->Get()->GroupLayoutSanitizer,
-                ev->Get()->EnforceHostRecords, this, ev->Get()->TargetLocationMigration));
+            Execute(new TTxConfigCmd(request, ev->Sender, ev->Cookie, this, ev->Get()->RepairOperation,
+                ev->Get()->EnforceHostRecords));
         }
 
 } // NKikimr::NBsController

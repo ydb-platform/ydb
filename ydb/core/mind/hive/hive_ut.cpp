@@ -5048,7 +5048,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
     void WaitForStorageBalancer(TTestActorRuntime& runtime, const TActorId& hiveActor) {
         TDispatchOptions options;
-        // The controller's target location timer uses the same private event ID.
+        // Private event IDs can be reused by other actors, including the controller.
         options.FinalEvents.emplace_back([hiveActor](const IEventHandle& event) {
             return event.GetTypeRewrite() == NHive::TEvPrivate::EvStorageBalancerOut
                 && event.GetRecipientRewrite() == hiveActor;

@@ -32,13 +32,14 @@ struct TMigrationEnv : TEnvironmentSetup {
     const TGroupGeometryInfo Geometry;
 
     explicit TMigrationEnv(ui32 pools = 1, TErasureType::EErasureSpecies erasure = TBlobStorageGroupType::ErasureMirror3dc,
-            ui32 racksPerDC = 4)
-        : TEnvironmentSetup(4 * racksPerDC, [erasure, racksPerDC](ui32 nodeId) {
-            ui32 dataCenter = DataCenter(nodeId, racksPerDC);
+            ui32 racksPerDC = 4, ui32 nodesPerRack = 1)
+        : TEnvironmentSetup(4 * racksPerDC * nodesPerRack, [erasure, racksPerDC, nodesPerRack](ui32 nodeId) {
+            const ui32 rack = 1 + (nodeId - 1) / nodesPerRack;
+            ui32 dataCenter = DataCenter(rack, racksPerDC);
             if (erasure == TBlobStorageGroupType::Erasure4Plus2Block) {
                 dataCenter = 1;
             }
-            return TNodeLocation(ToString(dataCenter), TString(), ToString(nodeId), ToString(nodeId));
+            return TNodeLocation(ToString(dataCenter), TString(), ToString(rack), ToString(nodeId));
         })
         , Geometry(CreateGroupGeometry(erasure))
     {
@@ -105,7 +106,8 @@ struct TMigrationEnv : TEnvironmentSetup {
         std::unique_ptr<IEventHandle> held;
         Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
             if (event->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigRequest
-                    && event->Get<TEvBlobStorage::TEvControllerConfigRequest>()->TargetLocationMigration) {
+                    && event->Get<TEvBlobStorage::TEvControllerConfigRequest>()->RepairOperation
+                        == EGroupRepairOperation::TargetLocationMigration) {
                 held = std::move(event);
                 return false;
             }
@@ -608,7 +610,7 @@ Y_UNIT_TEST_SUITE(StoragePoolTargetLocations) {
         UNIT_ASSERT_VALUES_EQUAL(disk->GetDecommitStatus(), NKikimrBlobStorage::DECOMMIT_IMMINENT);
     }
 
-    void CheckEvacuationBeforeOrdinaryMove(TMigrationEnv& env, ui32 groupSize) {
+    void CheckEvacuationOrder(TMigrationEnv& env, ui32 groupSize, bool freeRackFirst = false) {
         TRequest enable;
         enable.AddCommand()->MutableEnableSelfHeal()->SetEnable(true);
         env.Apply(enable);
@@ -616,37 +618,44 @@ Y_UNIT_TEST_SUITE(StoragePoolTargetLocations) {
         const auto& original = Group(before, 1);
         UNIT_ASSERT_VALUES_EQUAL(original.VSlotIdSize(), groupSize);
         std::vector<TVSlotId> expected;
-        std::set<ui32> racks;
+        std::set<ui32> nodes;
+        std::set<TString> occupiedRacks;
         for (const auto& slot : original.GetVSlotId()) {
             expected.emplace_back(slot);
-            racks.insert(slot.GetNodeId());
+            nodes.insert(slot.GetNodeId());
+            occupiedRacks.insert(env.LocationGenerator(slot.GetNodeId()).GetRackId());
         }
-        const auto dataCenter = [&](ui32 nodeId) {
-            return env.LocationGenerator(nodeId).GetDataCenter().value();
-        };
-        const TString sourceDC = dataCenter(expected[0].NodeId);
-        UNIT_ASSERT_VALUES_EQUAL(dataCenter(expected[1].NodeId), sourceDC);
-        std::set<TPDiskId> spares;
+        const TNodeLocation source = env.LocationGenerator(expected[0].NodeId);
+        UNIT_ASSERT(env.LocationGenerator(expected[1].NodeId).GetDataCenter() == source.GetDataCenter());
+        std::set<TPDiskId> freeRackSpares;
+        std::optional<TPDiskId> sameRackSpare;
         for (const auto& disk : before.GetPDisk()) {
-            if (disk.GetType() == NKikimrBlobStorage::ROT && !racks.contains(disk.GetNodeId())
-                    && dataCenter(disk.GetNodeId()) == sourceDC) {
-                spares.emplace(disk.GetNodeId(), disk.GetPDiskId());
+            const ui32 nodeId = disk.GetNodeId();
+            const TNodeLocation location = env.LocationGenerator(nodeId);
+            if (disk.GetType() != NKikimrBlobStorage::ROT || nodes.contains(nodeId)
+                    || location.GetDataCenter() != source.GetDataCenter()) {
+                continue;
+            }
+            if (location.GetRackId() == source.GetRackId()) {
+                sameRackSpare.emplace(nodeId, disk.GetPDiskId());
+            } else if (!occupiedRacks.contains(location.GetRackId())) {
+                freeRackSpares.emplace(nodeId, disk.GetPDiskId());
             }
         }
-        UNIT_ASSERT(spares.size() >= 2);
-        // The mapper prefers the smaller ID on a tie. Only that spare accepts evacuations.
-        const TPDiskId unrestricted = *spares.begin();
-        const TPDiskId ordinaryOnly = *spares.rbegin();
-        racks.erase(expected[0].NodeId);
-        racks.erase(expected[1].NodeId);
-        racks.insert(unrestricted.NodeId);
-        racks.insert(ordinaryOnly.NodeId);
+        UNIT_ASSERT(freeRackSpares.size() >= 2);
+        UNIT_ASSERT_VALUES_EQUAL(sameRackSpare.has_value(), freeRackFirst);
+        // Prefer the unrestricted spare on a tie. With two nodes per rack it is
+        // in position 0's rack, so position 0 must leave before position 1 can use it.
+        const TPDiskId unrestricted = sameRackSpare.value_or(*freeRackSpares.begin());
+        const TPDiskId ordinaryOnly = *freeRackSpares.rbegin();
+        nodes.erase(expected[0].NodeId);
+        nodes.erase(expected[1].NodeId);
+        nodes.insert(unrestricted.NodeId);
+        nodes.insert(ordinaryOnly.NodeId);
         TFilterList targets;
         targets.SetPurpose(TFilterList::TargetLocations);
-        for (const ui32 rack : racks) {
-            auto* location = targets.AddFilters()->AddProperty()->MutableLocation();
-            location->SetDataCenter(dataCenter(rack));
-            location->SetRack(ToString(rack));
+        for (const ui32 nodeId : nodes) {
+            targets.AddFilters()->AddProperty()->MutableLocation()->SetUnit(ToString(nodeId));
         }
         env.UpdateFilters(1, targets);
         std::unique_ptr<IEventHandle> held = env.HoldMigration();
@@ -700,15 +709,25 @@ Y_UNIT_TEST_SUITE(StoragePoolTargetLocations) {
             expected[position] = destination;
             ++generation;
         };
-        move(1, unrestricted);
-        move(0, ordinaryOnly);
+        if (freeRackFirst) {
+            move(0, ordinaryOnly);
+            move(1, unrestricted);
+        } else {
+            move(1, unrestricted);
+            move(0, ordinaryOnly);
+        }
         env.Sim(TDuration::Minutes(2));
         checkReady();
     }
 
     Y_UNIT_TEST(Block42EvacuatesBeforeUsingOrdinarySpare) {
         TMigrationEnv env(1, TBlobStorageGroupType::Erasure4Plus2Block);
-        CheckEvacuationBeforeOrdinaryMove(env, 8);
+        CheckEvacuationOrder(env, 8);
+    }
+
+    Y_UNIT_TEST(Block42FreesRackForBlockedEvacuation) {
+        TMigrationEnv env(1, TBlobStorageGroupType::Erasure4Plus2Block, 4, 2);
+        CheckEvacuationOrder(env, 8, true);
     }
 
     Y_UNIT_TEST(Mirror3dcEvacuatesBeforeUsingOrdinarySpare) {
@@ -717,7 +736,7 @@ Y_UNIT_TEST_SUITE(StoragePoolTargetLocations) {
         TRequest settings;
         settings.AddCommand()->MutableUpdateSettings()->AddAllowMultipleRealmsOccupation(false);
         env.Apply(settings);
-        CheckEvacuationBeforeOrdinaryMove(env, 9);
+        CheckEvacuationOrder(env, 9);
     }
 
     Y_UNIT_TEST(BlockedPoolDoesNotStallOthersAndResumesAfterRestart) {

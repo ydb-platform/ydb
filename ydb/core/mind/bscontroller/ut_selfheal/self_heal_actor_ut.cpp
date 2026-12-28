@@ -94,7 +94,7 @@ TActorId ValidateCmd(const TActorId& parentId, TTestActorSystem& runtime, ui32 g
     runtime.DestroyActor(timeoutId);
     UNIT_ASSERT_EQUAL(res->GetTypeRewrite(), TEvBlobStorage::TEvControllerConfigRequest::EventType);
     auto *m = res->Get<TEvBlobStorage::TEvControllerConfigRequest>();
-    UNIT_ASSERT(m->SelfHeal);
+    UNIT_ASSERT(m->RepairOperation == EGroupRepairOperation::SelfHeal);
     auto& record = m->Record;
     auto& request = record.GetRequest();
     UNIT_ASSERT_VALUES_EQUAL(request.GetIsSelfHealReasonDecommit(), isSelfHealReasonDecommit);

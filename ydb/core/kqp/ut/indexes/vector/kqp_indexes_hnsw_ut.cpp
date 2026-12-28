@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
@@ -368,6 +369,111 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         stale = false;
         readShards.clear();
         search(NYdb::NQuery::TTxSettings::SnapshotRO());
+    }
+
+    void CheckHnswDependentSearchSnapshot(bool snapshotRead, const TString& database) {
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        if (database.empty()) {
+            runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot = false;
+        }
+        auto client = kikimr.GetQueryClient();
+        const auto created = kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                CREATE TABLE Vectors (id Uint64 NOT NULL, emb String, PRIMARY KEY (id),
+                    INDEX idx GLOBAL USING hnsw ON (emb)
+                    WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                          levels=1, clusters=1, min_rows=1));
+            )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto writeVector = [&](ui32 x) {
+            const auto result = kikimr.RunCall([&] {
+                const TString query = TStringBuilder() << "UPSERT INTO Vectors (id, emb) VALUES "
+                    << "(1u, Untag(Knn::ToBinaryStringFloat([" << x << ".0f, 0.0f]), \"FloatVector\"));";
+                return client.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        writeVector(1);
+
+        THashSet<TActorId> postingReaders;
+        std::optional<TRowVersion> postingSnapshot;
+        const auto observeReads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            const auto& read = ev->Get()->Record;
+            if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
+                postingReaders.insert(ev->Sender);
+                UNIT_ASSERT(read.HasSnapshot());
+                const TRowVersion version(read.GetSnapshot().GetStep(), read.GetSnapshot().GetTxId());
+                if (!postingSnapshot) {
+                    postingSnapshot = version;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(version, *postingSnapshot);
+            }
+        });
+        bool captureFirstPhase = true;
+        NActors::TBlockEvents<TEvKqpExecuter::TEvTxResponse> firstPhase(runtime, [&](const auto& ev) {
+            if (captureFirstPhase && !postingReaders.empty()
+                    && ev->Get()->ExecutionType == TEvKqpExecuter::TEvTxResponse::EExecutionType::Data) {
+                captureFirstPhase = false;
+                return true;
+            }
+            return false;
+        });
+        const auto sender = runtime.AllocateEdgeActor();
+        NActors::TBlockEvents<TEvKqp::TEvQueryResponse> queryResult(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == sender;
+        });
+        auto request = MakeSQLRequest(R"(
+            $q = (SELECT emb FROM `/Root/Vectors` VIEW idx
+                ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1);
+            SELECT id, Knn::EuclideanDistance(emb, $q) AS distance FROM `/Root/Vectors` VIEW idx
+            ORDER BY distance LIMIT 1;
+        )");
+        auto& query = *request->Record.MutableRequest();
+        query.SetDatabase(database);
+        query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL);
+        auto& txSettings = *query.MutableTxControl()->mutable_begin_tx();
+        if (snapshotRead) {
+            txSettings.mutable_snapshot_read_only();
+        } else {
+            txSettings.mutable_stale_read_only();
+        }
+        runtime.Send(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release());
+        Y_DEFER { firstPhase.Unblock(); };
+        runtime.WaitFor("first HNSW search to finish", [&] { return !firstPhase.empty() || !queryResult.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(queryResult.empty(), queryResult.front()->Get()->Record.GetResponse().DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(firstPhase.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(postingReaders.size(), 1u);
+        const auto& snapshot = firstPhase.front()->Get()->Snapshot;
+        UNIT_ASSERT(snapshot.IsValid());
+        UNIT_ASSERT(postingSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion(snapshot.Step, snapshot.TxId), *postingSnapshot);
+
+        // The first result already contains [1, 0]. Commit a new embedding
+        // before the session can use that result to start the second search.
+        writeVector(2);
+        firstPhase.Stop().Unblock();
+
+        runtime.WaitFor("dependent HNSW search to finish", [&] { return !queryResult.empty(); }, TDuration::Seconds(30));
+        const auto& result = queryResult.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetYdbStatus(), Ydb::StatusIds::SUCCESS, result.GetResponse().DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(postingReaders.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResponse().YdbResultsSize(), 1);
+        TResultSetParser rows(TResultSet(result.GetResponse().GetYdbResults(0)));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("id").GetUint64(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("distance").GetOptionalFloat().value(), 0.0f);
+        UNIT_ASSERT(!rows.TryNextRow());
+    }
+
+    Y_UNIT_TEST_TWIN(HnswDependentSearchSnapshot, SnapshotRead) {
+        CheckHnswDependentSearchSnapshot(SnapshotRead, "/Root");
+    }
+
+    Y_UNIT_TEST(HnswDependentSearchSnapshotWithoutDatabase) {
+        CheckHnswDependentSearchSnapshot(false, {});
     }
 
     void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending, bool enableScoreTransport = true) {

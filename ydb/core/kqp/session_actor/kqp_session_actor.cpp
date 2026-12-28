@@ -1311,7 +1311,12 @@ public:
         if (QueryState->NeedPersistentSnapshot()) {
             AcquirePersistentSnapshot();
             co_return;
-        } else if (QueryState->NeedSnapshot(*Config)) {
+        }
+        if (const auto* posting = FindHnswSnapshotTable()) {
+            AcquireMvccSnapshot(TTableId(posting->GetOwnerId(), posting->GetTableId(), posting->GetVersion()));
+            co_return;
+        }
+        if (QueryState->NeedSnapshot(*Config)) {
             AcquireMvccSnapshot();
             co_return;
         }
@@ -1359,7 +1364,38 @@ public:
         }
     }
 
-    void AcquireMvccSnapshot() {
+    const NKqpProto::TKqpPhyTableId* FindHnswSnapshotTable() const {
+        const auto& txCtx = *QueryState->TxCtx;
+        const auto& transactions = QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions();
+        if (txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
+                || transactions.size() < 2 || !AppData()->FeatureFlags.GetEnableHnswIndex() || txCtx.GetSnapshot().IsValid()
+                || QueryState->UserRequestContext->IsStreamingQuery) {
+            return nullptr;
+        }
+
+        // A snapshot selected by the vector reader is local to that physical
+        // transaction. Hold a query snapshot if another table read follows it.
+        bool hasLaterTableRead = false;
+        for (auto tx = transactions.rbegin(); tx != transactions.rend(); ++tx) {
+            if (hasLaterTableRead) {
+                for (const auto& stage : tx->GetStages()) {
+                    for (const auto& input : stage.GetInputs()) {
+                        if (input.HasVectorSearch() && input.GetVectorSearch().HasHnswEfSearch()
+                                && !input.GetVectorSearch().GetHasPrefix()) {
+                            return &input.GetVectorSearch().GetPostingTable();
+                        }
+                    }
+                }
+            } else {
+                hasLaterTableRead = AnyOf(tx->GetTables(), [](const auto& table) {
+                    return table.GetKind() == NKqpProto::TABLE_KIND_DS || table.GetKind() == NKqpProto::TABLE_KIND_OLAP;
+                });
+            }
+        }
+        return nullptr;
+    }
+
+    void AcquireMvccSnapshot(std::optional<TTableId> databaseTable = std::nullopt) {
         QueryState->AcquireSnapshotSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::SessionAcquireSnapshot,
             QueryState->KqpSessionSpan.GetTraceId(), {
                 .Name = "Acquire snapshot",
@@ -1373,7 +1409,7 @@ public:
             {"traceId", TraceId()});
         auto timeout = QueryState->QueryDeadlines.TimeoutAt - TAppData::TimeProvider->Now();
 
-        auto* snapMgr = CreateKqpSnapshotManager(Settings.Database, timeout);
+        auto* snapMgr = CreateKqpSnapshotManager(Settings.Database, timeout, databaseTable);
         auto snapMgrActorId = RegisterWithSameMailbox(snapMgr);
 
         auto ev = NActors::MakeEventUnique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));

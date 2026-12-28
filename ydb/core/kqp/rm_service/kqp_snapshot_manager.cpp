@@ -1,5 +1,7 @@
 #include "kqp_snapshot_manager.h"
 
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
@@ -23,8 +25,9 @@ namespace {
 
 class TSnapshotManagerActor: public TActorBootstrapped<TSnapshotManagerActor> {
 public:
-    TSnapshotManagerActor(const TString& database, TDuration queryTimeout)
+    TSnapshotManagerActor(const TString& database, TDuration queryTimeout, std::optional<TTableId> databaseTable)
         : Database(database)
+        , DatabaseTable(databaseTable)
         , RequestTimeout(queryTimeout)
         , SnapshotTimeout(MultiplyWithSaturation(RequestTimeout, SnapshotToRequestTimeoutRatio))
         , RefreshInterval(Min(MultiplyWithSaturation(RequestTimeout, RefreshToRequestTimeoutRatio), MaxRefreshDuration))
@@ -62,12 +65,15 @@ private:
 
         if (MvccSnapshot) {
             YDB_LOG_ENSURE(ev->Get()->Tables.empty());
-            auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
-                Database, std::move(ev->Get()->TableIds), std::move(Orbit), std::move(ev->Get()->SessionId)),
-                0, 0, std::move(ev->TraceId));
-
+            TableIds = ev->Get()->TableIds;
+            SessionId = std::move(ev->Get()->SessionId);
+            AcquireTraceId = std::move(ev->TraceId);
             Become(&TThis::StateAwaitAcquireResult);
+            if (Database.empty() && DatabaseTable) {
+                ResolveSnapshotDatabase(*DatabaseTable, /* byDomain */ false);
+            } else {
+                AcquireReadSnapshot(Database);
+            }
         } else {
             YDB_LOG_ENSURE(ev->Get()->TableIds.empty());
             auto req = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
@@ -85,8 +91,43 @@ private:
         }
     }
 
+    void ResolveSnapshotDatabase(const TTableId& id, bool byDomain) {
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
+        auto& entry = request->ResultSet.emplace_back();
+        entry.TableId = id;
+        entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
+        entry.Operation = byDomain ? NSchemeCache::TSchemeCacheNavigate::OpPath : NSchemeCache::TSchemeCacheNavigate::OpTable;
+        entry.ShowPrivatePath = true;
+        entry.RedirectRequired = false;
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.release()), 0, byDomain);
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& request = *ev->Get()->Request;
+        const auto* entry = request.ResultSet.empty() ? nullptr : &request.ResultSet.front();
+        const bool byDomain = ev->Cookie;
+        if (request.ErrorCount || !entry || (byDomain ? entry->Path.empty() : !entry->DomainInfo)) {
+            ReplyErrorAndDie(NKikimrIssues::TStatusIds::SCHEME_ERROR,
+                NYql::TIssues{NYql::TIssue("Cannot resolve the database for the read snapshot")});
+            return;
+        }
+        if (byDomain) {
+            AcquireReadSnapshot(CanonizePath(entry->Path));
+        } else {
+            ResolveSnapshotDatabase(TTableId(entry->DomainInfo->DomainKey), /* byDomain */ true);
+        }
+    }
+
+    void AcquireReadSnapshot(const TString& database) {
+        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
+            NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                database, std::move(TableIds), std::move(Orbit), std::move(SessionId)), 0, 0, std::move(AcquireTraceId));
+    }
+
     STATEFN(StateAwaitAcquireResult) {
         switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
             hFunc(TEvents::TEvPoison, Handle);
             default:
@@ -312,7 +353,11 @@ private:
 
 private:
     const TString Database;
+    const std::optional<TTableId> DatabaseTable;
     TVector<NKikimrTxUserProxy::TCreateVolatileSnapshotTx::TTable> Tables;
+    TVector<TTableId> TableIds;
+    TString SessionId;
+    NWilson::TTraceId AcquireTraceId;
     TActorId ClientActorId;
     IKqpGateway::TKqpSnapshot Snapshot;
     NLWTrace::TOrbit Orbit;
@@ -332,8 +377,8 @@ private:
 
 } // anonymous namespace
 
-IActor* CreateKqpSnapshotManager(const TString& database, TDuration queryTimeout) {
-    return new TSnapshotManagerActor(database, queryTimeout);
+IActor* CreateKqpSnapshotManager(const TString& database, TDuration queryTimeout, std::optional<TTableId> databaseTable) {
+    return new TSnapshotManagerActor(database, queryTimeout, databaseTable);
 }
 
 } // namespace NKqp

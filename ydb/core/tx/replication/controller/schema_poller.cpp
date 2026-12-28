@@ -38,7 +38,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         DescribeTable,
         DescribeTopic,
         CheckKnown,
-        ConfirmListed, // lists a directory again for the topics whose describe failed with SCHEME_ERROR
+        ConfirmListed, // lists a directory again for the objects whose describe failed with SCHEME_ERROR or UNAUTHORIZED
         CheckScan, // best effort: a failure leaves the scan unconfirmed for a later round
         ListAncestor, // a directory between the database and a scope root, to tie the root to the database
     };
@@ -52,7 +52,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         size_t ObjectIdx = 0;
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
-        TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
+        TString Error; // a describe that failed with SCHEME_ERROR or UNAUTHORIZED, waiting for its confirmation
         ui64 TargetId = 0;
         TString StreamName;
         bool Recheck = false; // the identity check after the walk
@@ -429,6 +429,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             return Vanished(*req);
         }
+        if (result.GetStatus() == NYdb::EStatus::UNAUTHORIZED && !FailsReplicationOnObjectError()) {
+            return QueueConfirmation(*req, result);
+        }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
                 return;
@@ -474,11 +477,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         const auto& result = ev->Get()->Result;
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
-            // Gone, or not describable by this account: one fresh listing per directory tells the two apart.
-            req->Error = StatusString(result);
-            const TString parent(ExtractParent(req->SrcPath));
-            ConfirmQueue[parent].push_back(std::move(*req));
-            return MaybeDone();
+            return QueueConfirmation(*req, result);
+        }
+        if (result.GetStatus() == NYdb::EStatus::UNAUTHORIZED && !FailsReplicationOnObjectError()) {
+            return QueueConfirmation(*req, result);
         }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
@@ -769,6 +771,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         return seen;
     }
 
+    // Gone, or not describable by this account: one fresh listing per directory tells the two apart.
+    void QueueConfirmation(TRequest& req, const NYdb::TStatus& status) {
+        req.Error = StatusString(status);
+        ConfirmQueue[TString(ExtractParent(req.SrcPath))].push_back(std::move(req));
+        MaybeDone();
+    }
+
     void StartConfirmations() {
         for (auto& [parent, batch] : ConfirmQueue) {
             ConfirmBatches[parent] = std::move(batch);
@@ -798,28 +807,28 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         MaybeDone();
     }
 
-    // The fresh listing decides whether the topic the walk listed is still the one at its path.
+    // The fresh listing decides whether the object the walk listed is still the one at its path.
     void ConfirmOne(const TRequest& failed, const NYdb::NScheme::TSchemeEntry* entry) {
-        auto& topic = Result->Objects[failed.ObjectIdx];
-        const bool same = entry && IsKind(entry->Type, TReplication::ETargetKind::Topic)
-            && ToString(entry->CreatedAt.TxId) == topic.Identity;
+        auto& object = Result->Objects[failed.ObjectIdx];
+        const bool same = entry && IsKind(entry->Type, object.Kind)
+            && ToString(entry->CreatedAt.TxId) == object.Identity;
         if (!same) {
-            YDB_LOG_DEBUG("Topic vanished before describe",
+            YDB_LOG_DEBUG("Object vanished before describe",
                 {"path", failed.SrcPath});
-            if (entry && Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                // The followed topic is gone and something else stands at its path.
-                ReplacedPaths.insert(topic.SrcPath);
+            if (entry && Known.contains(std::make_pair(object.SrcPath, object.Identity))) {
+                // The followed object is gone and something else stands at its path.
+                ReplacedPaths.insert(object.SrcPath);
             }
             VanishedObjects.insert(failed.ObjectIdx);
             SeenObjects.erase(failed.SrcPath);
             return;
         }
-        // Still listed as the same topic: this account cannot describe it.
-        YDB_LOG_WARN("Topic cannot be described",
+        // Still listed as the same object: this account cannot describe it.
+        YDB_LOG_WARN("Object cannot be described",
             {"path", failed.SrcPath},
             {"error", failed.Error});
-        if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-            // An error has no creation step to tie it to the listed topic: never fail a followed topic on it.
+        if (Known.contains(std::make_pair(object.SrcPath, object.Identity))) {
+            // An error has no creation step to tie it to the listed object: never fail a followed object on it.
             if (failed.Backoff.HasMore()) {
                 auto retry = failed;
                 retry.Error.clear();
@@ -830,13 +839,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             return KeepUndescribed(failed);
         }
-        if (KnownKinds.contains(topic.SrcPath)) {
+        if (KnownKinds.contains(object.SrcPath)) {
             // Both listings agree on a replacement of a known object: the known one is gone.
-            ReplacedPaths.insert(topic.SrcPath);
+            ReplacedPaths.insert(object.SrcPath);
         }
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
-        Result->NotReplicatedObjects.push_back({failed.SrcPath, TStringBuilder() << "Cannot describe topic: " << failed.Error, true});
+        const bool topic = object.Kind == TReplication::ETargetKind::Topic;
+        Result->NotReplicatedObjects.push_back({failed.SrcPath,
+            TStringBuilder() << "Cannot describe " << (topic ? "topic" : "table") << ": " << failed.Error, topic});
     }
 
     // Listing and describe disagree on the object (a stale side, or another database: TxIds repeat there, steps differ).
@@ -1276,7 +1287,7 @@ private:
     THashSet<size_t> VanishedObjects;
     THashSet<size_t> Ineligible;
     THashSet<TString> ReplacedPaths; // known objects replaced by an object this round skips
-    THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
+    THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed describes by directory, not yet listed again
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
     bool Partial = false; // an object was left undescribed

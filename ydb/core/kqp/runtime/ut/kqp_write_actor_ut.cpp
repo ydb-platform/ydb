@@ -84,12 +84,14 @@ struct TCallbacks : IDqComputeActorAsyncOutput::ICallbacks {
     TVector<ui64> SavedCheckpoints;
     bool Finished = false;
     NYql::TIssues Errors;
+    NYql::NDqProto::StatusIds::StatusCode ErrorStatus = {};
 
     void ResumeExecution(EResumeSource) override {
         ++Resumes;
     }
 
-    void OnAsyncOutputError(ui64, const NYql::TIssues& issues, NYql::NDqProto::StatusIds::StatusCode) override {
+    void OnAsyncOutputError(ui64, const NYql::TIssues& issues, NYql::NDqProto::StatusIds::StatusCode status) override {
+        ErrorStatus = status;
         Errors.AddIssues(issues);
     }
 

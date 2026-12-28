@@ -760,7 +760,7 @@ namespace NKikimr {
                 SyncerCtx->VCtx->VDiskLogPrefix);
             GInfo = change.NewInfo;
             if (!SchedulerId && Phase != TPhaseVal::PhaseInconsistency) {
-                SyncerData->RequireMetadataSnapshot = change.RequireMetadataSnapshot;
+                SyncerData->StartFullSync = change.StartFullSync;
             }
         }
 

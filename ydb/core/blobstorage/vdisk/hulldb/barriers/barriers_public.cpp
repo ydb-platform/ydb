@@ -22,7 +22,7 @@ namespace NKikimr {
             : TBase(settings, std::move(arena))
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
             , MemView(std::make_unique<TMemView>(
-                TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
+                settings.HullCtx->IngressCache, settings.HullCtx->InitialGroupInfo,
                 settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
             , SoftBarriersSuspended(settings.HullCtx->WaitForMetadataOnStartup)
         {}
@@ -35,7 +35,7 @@ namespace NKikimr {
             : TBase(settings, pb, entryPointLsn, std::move(arena))
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
             , MemView(std::make_unique<TMemView>(
-                TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
+                settings.HullCtx->IngressCache, settings.HullCtx->InitialGroupInfo,
                 settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
             , SoftBarriersSuspended(settings.HullCtx->WaitForMetadataOnStartup)
         {}

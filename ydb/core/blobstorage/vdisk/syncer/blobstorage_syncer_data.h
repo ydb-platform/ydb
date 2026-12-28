@@ -243,7 +243,7 @@ namespace NKikimr {
         NSyncer::TLocalSyncerState LocalSyncerState;
         std::optional<ui32> ConfirmLocalFinalGeneration;
         // The Syncer owns this until it starts the Scheduler.
-        bool RequireMetadataSnapshot = false;
+        bool StartFullSync = false;
         const TActorId NotifyId;
         std::optional<NKikimrConfig::TStoredCompatibilityInfo> StoredCompatibilityInfo;
         NKikimrConfig::TStoredCompatibilityInfo CurrentCompatibilityInfo;

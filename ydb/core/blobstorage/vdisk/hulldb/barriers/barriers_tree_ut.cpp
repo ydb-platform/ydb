@@ -15,16 +15,16 @@ namespace NKikimr {
         class TWriter {
         public:
             TWriter()
-                : Info(TBlobStorageGroupType::Erasure4Plus2Block, 1, 4)
+                : Info(MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::Erasure4Plus2Block, 1u, 4u))
             {
                 TVDiskID vdisk0(0, 1, 0, 0 /*domain*/, 0 /*vdisk*/);
                 TVDiskID vdisk1(0, 1, 0, 1 /*domain*/, 0 /*vdisk*/);
                 TVDiskID vdisk2(0, 1, 0, 2 /*domain*/, 0 /*vdisk*/);
                 TVDiskID vdisk3(0, 1, 0, 3 /*domain*/, 0 /*vdisk*/);
-                Cache0 = TIngressCache::Create(Info.PickTopology(), vdisk0);
-                Cache1 = TIngressCache::Create(Info.PickTopology(), vdisk1);
-                Cache2 = TIngressCache::Create(Info.PickTopology(), vdisk2);
-                Cache3 = TIngressCache::Create(Info.PickTopology(), vdisk3);
+                Cache0 = TIngressCache::Create(Info->PickTopology(), vdisk0);
+                Cache1 = TIngressCache::Create(Info->PickTopology(), vdisk1);
+                Cache2 = TIngressCache::Create(Info->PickTopology(), vdisk2);
+                Cache3 = TIngressCache::Create(Info->PickTopology(), vdisk3);
             }
 
             void Write(NBarriers::TMemView &memView, const TKeyBarrier &key, ui32 collectGen, ui32 collectStep) {
@@ -43,20 +43,66 @@ namespace NKikimr {
             }
 
             TBlobStorageGroupType GetGType() const {
-                return Info.Type;
+                return Info->Type;
             }
 
+            TIntrusivePtr<TBlobStorageGroupInfo> Info;
+
         private:
-            TBlobStorageGroupInfo Info;
             TIngressCachePtr Cache0;
             TIngressCachePtr Cache1;
             TIngressCachePtr Cache2;
             TIngressCachePtr Cache3;
         };
 
+        Y_UNIT_TEST(BarrierQuorumChangesWithRealmRoles) {
+            using TDC = NKikimrBlobStorage::TDataCenterState;
+            using TState = NKikimrBlobStorage::TGroupState;
+            auto makeInfo = [](ui32 generation, TMirror3dcGroupState state) {
+                TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::Zero(), generation);
+                dynamic.Mirror3dcState = state;
+                return MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupInfo::TTopology(
+                    TBlobStorageGroupType::ErasureMirror3dc, 3, 3, 1), std::move(dynamic), "");
+            };
+            TIntrusivePtr<TBlobStorageGroupInfo> normal = makeInfo(1, {});
+            TIntrusivePtr<TBlobStorageGroupInfo> solo = makeInfo(2,
+                {TState::DC_SOLO_INV1, {TDC::EXCLUDED, TDC::INCLUDED, TDC::EXCLUDED}});
+            TIngressCachePtr cache = TIngressCache::Create(normal->PickTopology(), normal->GetVDiskId(3));
+            NBarriers::TMemView view(cache, normal, true, false);
+            TKeyBarrier pending(42, 1, 15, 2, false);
+            TBarrierIngress ingress = TBarrierIngress::CreateFromRaw(0b000111000);
+            view.Update(TKeyBarrier(42, 1, 15, 1, false), TMemRecBarrier(14, 100, ingress));
+            view.Update(pending, TMemRecBarrier(14, 200, TBarrierIngress(ui8(3))));
+            NBarriers::TMemViewSnap before = view.GetSnapshot();
+
+            ui32 advances = 0;
+            auto onAdvance = [&](ui64 tablet, ui8 channel, const NBarriers::TCurrentBarrier& barrier) {
+                UNIT_ASSERT_VALUES_EQUAL(tablet, 42);
+                UNIT_ASSERT_VALUES_EQUAL(channel, 1);
+                UNIT_ASSERT_VALUES_EQUAL(barrier.CollectStep, 100);
+                ++advances;
+            };
+            view.UpdateGroupInfo(solo, onAdvance);
+            UNIT_ASSERT_VALUES_EQUAL(advances, 1);
+            TMaybe<NBarriers::TCurrentBarrier> soft, hard;
+            before.GetBarrier(42, 1, soft, hard);
+            UNIT_ASSERT(!soft && !ingress.IsQuorum(before.GetGroupInfo()));
+            NBarriers::TMemViewSnap after = view.GetSnapshot();
+            after.GetBarrier(42, 1, soft, hard);
+            UNIT_ASSERT(soft && soft->CollectStep == 100 && ingress.IsQuorum(after.GetGroupInfo()));
+
+            // Merge another sync with the pending command using the new generation.
+            view.Update(pending, TMemRecBarrier(14, 200, TBarrierIngress::CreateFromRaw(0b000110000)));
+            view.UpdateGroupInfo(makeInfo(3, {}), onAdvance);
+            view.GetSnapshot().GetBarrier(42, 1, soft, hard);
+            UNIT_ASSERT(soft && soft->CollectStep == 200);
+            UNIT_ASSERT_VALUES_EQUAL(advances, 1);
+            UNIT_ASSERT(ingress.IsQuorum(after.GetGroupInfo()));
+        }
+
         Y_UNIT_TEST(Tree) {
             TWriter writer;
-            NBarriers::TMemView memView(writer.GetCache0(), true, true);
+            NBarriers::TMemView memView(writer.GetCache0(), writer.Info, true, true);
             TMaybe<NBarriers::TCurrentBarrier> soft;
             TMaybe<NBarriers::TCurrentBarrier> hard;
 
@@ -75,7 +121,7 @@ namespace NKikimr {
 
         Y_UNIT_TEST(MemViewSnapshots) {
             TWriter writer;
-            NBarriers::TMemView memView(writer.GetCache0(), true, true);
+            NBarriers::TMemView memView(writer.GetCache0(), writer.Info, true, true);
 
             const ui64 tabletId = 893475;
             const ui64 otherTabletId = 893476; // hashes to a different shard
@@ -130,7 +176,7 @@ namespace NKikimr {
 
         Y_UNIT_TEST_TWIN(CompleteTabletDeletion, dropBarriers) {
             TWriter writer;
-            NBarriers::TMemView memView(writer.GetCache0(), true, dropBarriers);
+            NBarriers::TMemView memView(writer.GetCache0(), writer.Info, true, dropBarriers);
             TMaybe<NBarriers::TCurrentBarrier> soft;
             TMaybe<NBarriers::TCurrentBarrier> hard;
 
@@ -197,7 +243,7 @@ namespace NKikimr {
 
         Y_UNIT_TEST_TWIN(MarkTabletsDeletedBulk, dropBarriers) {
             TWriter writer;
-            NBarriers::TMemView memView(writer.GetCache0(), true, dropBarriers);
+            NBarriers::TMemView memView(writer.GetCache0(), writer.Info, true, dropBarriers);
             TMaybe<NBarriers::TCurrentBarrier> soft;
             TMaybe<NBarriers::TCurrentBarrier> hard;
 
@@ -251,7 +297,7 @@ namespace NKikimr {
 
         Y_UNIT_TEST_TWIN(LateBarrierAfterTabletDeletion, dropBarriers) {
             TWriter writer;
-            NBarriers::TMemView memView(writer.GetCache0(), true, dropBarriers);
+            NBarriers::TMemView memView(writer.GetCache0(), writer.Info, true, dropBarriers);
             TMaybe<NBarriers::TCurrentBarrier> soft;
             TMaybe<NBarriers::TCurrentBarrier> hard;
 

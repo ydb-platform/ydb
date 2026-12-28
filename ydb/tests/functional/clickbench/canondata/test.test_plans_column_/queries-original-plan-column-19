@@ -98,6 +98,7 @@
                                                                             ],
                                                                             "FunctionType": 2,
                                                                             "KernelIdx": 0,
+                                                                            "RightTypeId": 3,
                                                                             "YqlOperationId": 11
                                                                         }
                                                                     }

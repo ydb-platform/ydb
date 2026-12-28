@@ -84,8 +84,8 @@
                                                                     "unique1"
                                                                 ],
                                                                 "E-Cost": "0",
-                                                                "E-Rows": "400",
-                                                                "E-Size": "5000",
+                                                                "E-Rows": "126093.6346",
+                                                                "E-Size": "1012.076743",
                                                                 "LookupKeyColumns": [
                                                                     "unique1"
                                                                 ],
@@ -95,7 +95,7 @@
                                                                 "PlanNodeType": "Connection",
                                                                 "Plans": [
                                                                     {
-                                                                        "Node Type": "InnerJoin (ScalarHash)-Filter-Filter",
+                                                                        "Node Type": "InnerJoin (Map)-Filter",
                                                                         "Operators": [
                                                                             {
                                                                                 "Condition": "t1.unique2 = subq1.d1",
@@ -104,10 +104,10 @@
                                                                                         "InternalOperatorId": 1
                                                                                     },
                                                                                     {
-                                                                                        "InternalOperatorId": 2
+                                                                                        "ExternalPlanNodeId": 9
                                                                                     }
                                                                                 ],
-                                                                                "Name": "InnerJoin (ScalarHash)"
+                                                                                "Name": "InnerJoin (Map)"
                                                                             },
                                                                             {
                                                                                 "Inputs": [
@@ -117,15 +117,6 @@
                                                                                 ],
                                                                                 "Name": "Filter",
                                                                                 "Predicate": "Exist(item.unique2) AND item.unique2 < 42"
-                                                                            },
-                                                                            {
-                                                                                "Inputs": [
-                                                                                    {
-                                                                                        "ExternalPlanNodeId": 9
-                                                                                    }
-                                                                                ],
-                                                                                "Name": "Filter",
-                                                                                "Predicate": "Exist(item.d1)"
                                                                             }
                                                                         ],
                                                                         "PlanNodeId": 11,
@@ -158,7 +149,7 @@
                                                                                 "PlanNodeType": "Connection",
                                                                                 "Plans": [
                                                                                     {
-                                                                                        "Node Type": "LeftJoin (ScalarHash)-Filter",
+                                                                                        "Node Type": "LeftJoin (Map)",
                                                                                         "Operators": [
                                                                                             {
                                                                                                 "Condition": "i1.f1 = subq1.v1.x2",
@@ -167,19 +158,10 @@
                                                                                                         "ExternalPlanNodeId": 7
                                                                                                     },
                                                                                                     {
-                                                                                                        "InternalOperatorId": 1
-                                                                                                    }
-                                                                                                ],
-                                                                                                "Name": "LeftJoin (ScalarHash)"
-                                                                                            },
-                                                                                            {
-                                                                                                "Inputs": [
-                                                                                                    {
                                                                                                         "ExternalPlanNodeId": 6
                                                                                                     }
                                                                                                 ],
-                                                                                                "Name": "Filter",
-                                                                                                "Predicate": "Exist(item.v1.x2)"
+                                                                                                "Name": "LeftJoin (Map)"
                                                                                             }
                                                                                         ],
                                                                                         "PlanNodeId": 8,
@@ -210,7 +192,7 @@
                                                                                                 "PlanNodeType": "Connection",
                                                                                                 "Plans": [
                                                                                                     {
-                                                                                                        "Node Type": "LeftJoin (ScalarHash)-Filter",
+                                                                                                        "Node Type": "LeftJoin (Map)",
                                                                                                         "Operators": [
                                                                                                             {
                                                                                                                 "Condition": "v1.x1 = v2.y2",
@@ -219,19 +201,10 @@
                                                                                                                         "ExternalPlanNodeId": 4
                                                                                                                     },
                                                                                                                     {
-                                                                                                                        "InternalOperatorId": 1
-                                                                                                                    }
-                                                                                                                ],
-                                                                                                                "Name": "LeftJoin (ScalarHash)"
-                                                                                                            },
-                                                                                                            {
-                                                                                                                "Inputs": [
-                                                                                                                    {
                                                                                                                         "ExternalPlanNodeId": 3
                                                                                                                     }
                                                                                                                 ],
-                                                                                                                "Name": "Filter",
-                                                                                                                "Predicate": "Exist(item.y2)"
+                                                                                                                "Name": "LeftJoin (Map)"
                                                                                                             }
                                                                                                         ],
                                                                                                         "PlanNodeId": 5,

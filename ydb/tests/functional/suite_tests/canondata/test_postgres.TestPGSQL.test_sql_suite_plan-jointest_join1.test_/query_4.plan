@@ -29,7 +29,7 @@
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "TopSort-InnerJoin (ScalarHash)-Filter-Filter",
+                                        "Node Type": "TopSort-InnerJoin (Map)-Filter",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -48,10 +48,10 @@
                                                         "InternalOperatorId": 2
                                                     },
                                                     {
-                                                        "InternalOperatorId": 3
+                                                        "ExternalPlanNodeId": 3
                                                     }
                                                 ],
-                                                "Name": "InnerJoin (ScalarHash)"
+                                                "Name": "InnerJoin (Map)"
                                             },
                                             {
                                                 "Inputs": [
@@ -61,15 +61,6 @@
                                                 ],
                                                 "Name": "Filter",
                                                 "Predicate": "Exist(item.j)"
-                                            },
-                                            {
-                                                "Inputs": [
-                                                    {
-                                                        "ExternalPlanNodeId": 3
-                                                    }
-                                                ],
-                                                "Name": "Filter",
-                                                "Predicate": "Exist(item.k)"
                                             }
                                         ],
                                         "PlanNodeId": 5,

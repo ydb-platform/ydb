@@ -13,11 +13,6 @@ from test_base import BaseSuiteRunner, get_test_suites
 
 
 class TestPGSQL(BaseSuiteRunner):
-    table_service_config = {
-        "use_scalar_hash_join_for_map": True,
-        "enable_window_functions_v2": True,
-    }
-
     def execute_assert(self, left, right, message):
         assert left == right, message
 

@@ -30,7 +30,7 @@
                                 "Plans": [
                                     {
                                         "CTE Name": "precompute",
-                                        "Node Type": "Limit-Filter-InnerJoin (ScalarHash)-Filter-InnerJoin (ScalarHash)-Filter-ConstantExpr",
+                                        "Node Type": "Limit-Filter-InnerJoin (Map)-ConstantExpr-Filter-InnerJoin (Map)-Filter",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -63,15 +63,23 @@
                                                 "Condition": "b.Sum0 = a._yql_join_key0",
                                                 "Inputs": [
                                                     {
+                                                        "InternalOperatorId": 4
+                                                    },
+                                                    {
                                                         "InternalOperatorId": 3
                                                     }
                                                 ],
-                                                "Name": "InnerJoin (ScalarHash)"
+                                                "Name": "InnerJoin (Map)"
+                                            },
+                                            {
+                                                "Inputs": [],
+                                                "Member": "precompute",
+                                                "Name": "Member"
                                             },
                                             {
                                                 "Inputs": [
                                                     {
-                                                        "InternalOperatorId": 4
+                                                        "InternalOperatorId": 5
                                                     }
                                                 ],
                                                 "Name": "Filter",
@@ -81,13 +89,13 @@
                                                 "Condition": "t.thousand = b.Sum0",
                                                 "Inputs": [
                                                     {
-                                                        "InternalOperatorId": 5
+                                                        "InternalOperatorId": 6
                                                     },
                                                     {
-                                                        "InternalOperatorId": 6
+                                                        "Other": "ConstantExpression"
                                                     }
                                                 ],
-                                                "Name": "InnerJoin (ScalarHash)"
+                                                "Name": "InnerJoin (Map)"
                                             },
                                             {
                                                 "Inputs": [
@@ -97,11 +105,6 @@
                                                 ],
                                                 "Name": "Filter",
                                                 "Predicate": "Exist(item.thousand)"
-                                            },
-                                            {
-                                                "Inputs": [],
-                                                "Member": "precompute",
-                                                "Name": "Member"
                                             }
                                         ],
                                         "PlanNodeId": 8,

@@ -47,7 +47,7 @@
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "Aggregate-LeftJoin (ScalarHash)-Filter",
+                                        "Node Type": "Aggregate-LeftJoin (Map)",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -65,19 +65,10 @@
                                                         "ExternalPlanNodeId": 11
                                                     },
                                                     {
-                                                        "InternalOperatorId": 2
-                                                    }
-                                                ],
-                                                "Name": "LeftJoin (ScalarHash)"
-                                            },
-                                            {
-                                                "Inputs": [
-                                                    {
                                                         "ExternalPlanNodeId": 8
                                                     }
                                                 ],
-                                                "Name": "Filter",
-                                                "Predicate": "Exist(item._equijoin_column_0) AND Exist(item.hundred)"
+                                                "Name": "LeftJoin (Map)"
                                             }
                                         ],
                                         "PlanNodeId": 12,
@@ -125,7 +116,7 @@
                                                 "PlanNodeType": "Connection",
                                                 "Plans": [
                                                     {
-                                                        "Node Type": "InnerJoin (ScalarHash)-Filter-Filter",
+                                                        "Node Type": "InnerJoin (Map)-Filter",
                                                         "Operators": [
                                                             {
                                                                 "Condition": "t2.thousand = t3.unique2",
@@ -134,10 +125,10 @@
                                                                         "InternalOperatorId": 1
                                                                     },
                                                                     {
-                                                                        "InternalOperatorId": 2
+                                                                        "ExternalPlanNodeId": 3
                                                                     }
                                                                 ],
-                                                                "Name": "InnerJoin (ScalarHash)"
+                                                                "Name": "InnerJoin (Map)"
                                                             },
                                                             {
                                                                 "Inputs": [
@@ -147,15 +138,6 @@
                                                                 ],
                                                                 "Name": "Filter",
                                                                 "Predicate": "Exist(item.thousand)"
-                                                            },
-                                                            {
-                                                                "Inputs": [
-                                                                    {
-                                                                        "ExternalPlanNodeId": 3
-                                                                    }
-                                                                ],
-                                                                "Name": "Filter",
-                                                                "Predicate": "Exist(item.unique2)"
                                                             }
                                                         ],
                                                         "PlanNodeId": 7,

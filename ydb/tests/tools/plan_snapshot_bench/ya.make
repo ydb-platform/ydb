@@ -16,6 +16,7 @@ PEERDIR(
     ydb/core/kqp/opt/rbo
     ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/provider
+    ydb/core/statistics
     ydb/library/yql/dq/type_ann
     ydb/public/api/protos
     yql/essentials/ast

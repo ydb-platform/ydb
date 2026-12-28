@@ -16,6 +16,7 @@ SRCS(
     oidc_credentials_ut.cpp
     completion_ut.cpp
     embedded_client_ut.cpp
+    experimental_help_ut.cpp
     tablet_ut.cpp
     workload_stats_loop_ut.cpp
 )

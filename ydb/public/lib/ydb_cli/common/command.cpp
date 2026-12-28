@@ -369,13 +369,25 @@ void TClientCommand::CheckForExecutableOptions(TConfig& config) {
     }
 }
 
+void TClientCommand::PrintHelpDescription(TStringStream& stream, const NColorizer::TColors& colors, bool isTree) const {
+    stream << Endl << Endl
+        << colors.BoldColor() << "Description" << colors.OldColor() << ": " << Description << Endl;
+    if (IsExperimental()) {
+        stream << colors.BoldColor() << "Experimental:" << colors.OldColor()
+               << (isTree ? " These commands use" : " This command uses")
+               << " a draft YDB API and may change or be removed in future releases." << Endl;
+    } else if (ExperimentalNote) {
+        stream << colors.BoldColor() << "Experimental:" << colors.OldColor() << " " << ExperimentalNote << Endl;
+    }
+    stream << Endl;
+}
+
 void TClientCommand::Config(TConfig& config) {
     config.Opts = &Opts;
     config.OnlyExplicitProfile = OnlyExplicitProfile;
     TStringStream stream;
     NColorizer::TColors colors = NConsoleClient::AutoColors(Cout);
-    stream << Endl << Endl
-        << colors.BoldColor() << "Description" << colors.OldColor() << ": " << Description << Endl << Endl;
+    PrintHelpDescription(stream, colors, false);
     PrintParentOptions(stream, config, colors);
     config.Opts->SetCmdLineDescr(stream.Str());
 }
@@ -549,6 +561,10 @@ void TClientCommand::RenderCommandDescription(
             stream << TString(DESCRIPTION_ALIGNMENT - namePartLength, ' ');
         else
             stream << ' ';
+        // The current command has its own help notice. Label only the top of each draft subtree.
+        if (type != BEGIN && IsExperimental() && (!Parent || !Parent->IsExperimental())) {
+            stream << "[Experimental] ";
+        }
         if (shortForm) {
             TStringBuf descr(Description), line;
             while (descr.ReadLine(line) && line.empty()) {
@@ -616,9 +632,8 @@ void TClientCommandTree::Config(TConfig& config) {
     SetFreeArgTitle(0, "<subcommand>", commands);
     TStringStream stream;
     NColorizer::TColors colors = NConsoleClient::AutoColors(Cout);
-    stream << Endl << Endl
-        << colors.BoldColor() << "Description" << colors.OldColor() << ": " << Description << Endl << Endl
-        << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
+    PrintHelpDescription(stream, colors, true);
+    stream << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
     RenderCommandDescription(stream, config.HelpCommandVerbosityLevel > 1, colors, BEGIN, "", true);
     stream << Endl;
     PrintParentOptions(stream, config, colors);
@@ -698,6 +713,19 @@ bool TClientCommandTree::HasOptionsToShow() {
         }
     }
     return false;
+}
+
+bool TClientCommandTree::IsExperimental() const {
+    bool hasVisibleCommands = false;
+    for (const auto& [_, command] : SubCommands) {
+        if (command->Visible) {
+            if (!command->IsExperimental()) {
+                return false;
+            }
+            hasVisibleCommands = true;
+        }
+    }
+    return hasVisibleCommands;
 }
 
 void TClientCommandTree::RenderCommandDescription(

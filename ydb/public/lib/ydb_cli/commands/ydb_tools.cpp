@@ -45,7 +45,9 @@ void TToolsCommand::Config(TConfig& config) {
 ////////////////////////////////////////////////////////////////////////////////
 TCommandDump::TCommandDump()
     : TToolsCommand("dump", {}, "Dump specified database directory or table into local directory")
-{}
+{
+    ExperimentalNote = "Exporting asynchronous replications and transfers uses a draft YDB API and may change in future releases.";
+}
 
 void TCommandDump::Config(TConfig& config) {
     TToolsCommand::Config(config);
@@ -131,7 +133,9 @@ int TCommandDump::Run(TConfig& config) {
 ////////////////////////////////////////////////////////////////////////////////
 TCommandRestore::TCommandRestore()
     : TToolsCommand("restore", {}, "Restore database from local dump into specified directory")
-{}
+{
+    ExperimentalNote = "With --replace, checking asynchronous replication dependencies uses a draft YDB API and may change in future releases.";
+}
 
 void TCommandRestore::Config(TConfig& config) {
     TToolsCommand::Config(config);

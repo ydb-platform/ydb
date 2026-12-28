@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge join-pile` command to connect a provisioned pile or [return](../../../../concepts/bridge.md#rejoin) a pile to the cluster after maintenance or recovery. `rejoin` is an alias of `join-pile`. The pile transitions from `DISCONNECTED` to `NOT_SYNCHRONIZED`, synchronizes in the background, and then automatically becomes `SYNCHRONIZED`.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General command syntax:

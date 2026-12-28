@@ -144,7 +144,7 @@ struct TEvPQ {
         EvPipeDisconnected,
         EvReserveBytes,
         EvPartitionLabeledCountersDrop,
-        EvUpdateWriteTimestamp,
+        EvReservedUpdateWriteTimestamp,
         EvHandleWriteResponse,
         EvQuotaDeadlineCheck,
         EvRegisterMessageGroup,
@@ -531,17 +531,6 @@ struct TEvPQ {
 
         ui64 Cookie;
         TString ClientId;
-    };
-
-
-    struct TEvUpdateWriteTimestamp : public TEventLocal<TEvUpdateWriteTimestamp, EvUpdateWriteTimestamp> {
-        TEvUpdateWriteTimestamp(const ui64 cookie, const ui64 writeTimestamp)
-        : Cookie(cookie)
-        , WriteTimestamp(writeTimestamp)
-        {}
-
-        ui64 Cookie;
-        ui64 WriteTimestamp;
     };
 
 

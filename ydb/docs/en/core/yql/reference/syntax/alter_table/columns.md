@@ -11,7 +11,7 @@ Builds a new column with the specified name, type, and options for the specified
 ALTER TABLE table_name ADD COLUMN column_name column_data_type [FAMILY <family_name>] [NULL | NOT NULL] [DEFAULT <default_value>] [COMPRESSION([algorithm=<algorithm_name>[, level=<value>]])] [ENCODING([OFF|DICT])];
 ```
 
-When adding a `NOT NULL` column, you must also specify `DEFAULT` so that the new column can be populated in existing rows.
+If `DEFAULT` is specified, existing rows are filled with that value. A `NOT NULL` column requires a default: without it, the new column cannot be populated in existing rows.
 
 
 ## Request parameters

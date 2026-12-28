@@ -6,6 +6,8 @@
 
 When using `BulkUpsert` to insert data into [columnar tables](../../concepts/datamodel/table.md#column-oriented-tables), you must provide values for **all** columns, including `NULL` values.
 
+`BulkUpsert` does not apply [`DEFAULT`](../../yql/reference/syntax/create_table/index.md#column-options) values. If a column has a default, include that column in the request.
+
 {% endnote %}
 
 Below are code examples that use the built‑in {{ ydb-short-name }} SDK bulk upsert facilities:

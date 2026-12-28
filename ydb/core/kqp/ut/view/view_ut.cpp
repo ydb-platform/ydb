@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <yql/essentials/sql/sql.h>
 #include <yql/essentials/sql/v1/translation/sql.h>
@@ -681,8 +682,8 @@ Y_UNIT_TEST_SUITE(TSelectFromViewTest) {
         );
     }
 
-    Y_UNIT_TEST(ReadTestCasesFromFiles) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReadTestCasesFromFiles, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto session = kikimr.GetQueryClient().GetSession().ExtractValueSync().GetSession();
 
         InitializeTablesAndSecondaryViews(session);

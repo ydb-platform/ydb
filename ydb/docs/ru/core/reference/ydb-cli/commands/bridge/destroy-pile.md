@@ -4,6 +4,8 @@
 
 С помощью команды `admin cluster bridge destroy-pile` можно удалить части отключённого pile в группах хранения вместе со всеми их данными и перевести pile в состояние `INACTIVE`. Операция необратима.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 {% note warning %}

@@ -9,4 +9,5 @@ FROM (
             series_id
         FROM series
     )
-);
+)
+ORDER BY series_id;

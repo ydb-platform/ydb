@@ -1,4 +1,9 @@
 ydb/core/blobstorage/dsproxy/ut_fat TBlobStorageProxyTest.TestPutGetRestoreDropped_CrcNone_ErasureMirror3of4
+ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterIntactRestart+inv2
+ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterIntactRestart-inv2
+ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterRenameWithFreshVotes+inv2
+ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterRenameWithFreshVotes-inv2
+ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryPreservesKeep
 ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionDrainsAndReopens
@@ -43,8 +48,6 @@ ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGeneri
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.InnerProductMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.ManhattanMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.MatchesGenericAndFallsBack
-ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract+CompilerOptimizations
-ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapScanCleanup.OrphanedScanKeepsItsPortions
 ydb/core/kqp/ut/olap KqpOlapSysView.StatsSysViewTierNameAfterIndexChanges
@@ -70,7 +73,6 @@ ydb/core/kqp/ut/service KqpService.PatternCache
 ydb/core/mind/address_classification/ut TNetClassifierTest.TestInitFromBadlyFormattedFile
 ydb/core/mind/address_classification/ut TNetClassifierTest.TestInitFromFile
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolObservability
-ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
 ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct_tablet/partition_ut TPartitionDirectTest.ShouldReplayAddHostAfterCompaction
 ydb/core/persqueue/pqtablet/partition/mlp/ut TMLPConsumerTests.FetchThrottledAtMinMessages
 ydb/core/persqueue/public/schema/ut DlqAcl.AlterTopicWithMlpConsumerFailsWhenDlqTopicDoesNotExist
@@ -87,13 +89,7 @@ ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer
 ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large unittest.sole chunk
 ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperations
-ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet-GlobalConsistency
-ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart-GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.ShouldRemoveDroppedIndexTargetWhenReplicationResumesBeforeItsDropCompletes
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionCancelsDstCreate
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ParkedTableTargetSurvivesRestart
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.PauseCompletesWhenTheLastJoinFails
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAndRecreateKeepsOnlyNewMessages
 ydb/core/tx/schemeshard/ut_subdomain TSchemeShardSubDomainTest.LS
 ydb/library/query_actor/ut QueryActorTest.StreamQuery
@@ -255,6 +251,7 @@ ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tp
 ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tpch[9]
 ydb/tests/functional/tpc/medium py3test.[test_clickbench.py] chunk
 ydb/tests/functional/ydb_cli test_ydb_scheme.py.TestSchemeDescribe.test_describe_replication_topology
+ydb/tests/stability/nemesis/ut test_local_process.py.test_restore_after_exit_leaves_replacement_paused
 ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_same_process
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_scheme_board_workload.py] chunk

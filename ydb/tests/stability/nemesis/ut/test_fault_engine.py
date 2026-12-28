@@ -1,6 +1,9 @@
 """Failure budgets and recovery on two block-4-2 piles sharing an agent."""
+import io
+import json
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,7 +15,9 @@ from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.failure_model imp
     ClusterTopologyModel, FailureModelConfigError, FailureModelGuard, GuardMode, ImpactScope,
 )
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.fault_engine import FaultEngine, FaultRejected
+from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.metrics import NemesisMetrics
 from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.recovery_probe import RecoveryProbe
+from ydb.tests.tools.nemesis.library import monitor
 
 
 def test_disk_failure_domains():
@@ -96,7 +101,10 @@ def setup_engine(cluster, send=None):
     probe = RecoveryProbe(guard=guard, hc_source=reporter, clock=lambda: now[0],
                           min_hold_sec=0, node_piles_source=lambda: dict(membership))
     delivered = []
+    mon = monitor.Monitor()
+    metrics = NemesisMetrics(mon=mon)
     engine = FaultEngine(
+        metrics=metrics,
         guard=guard, inventory=inventory, recovery_probe=probe,
         plan_inject=lambda n, t: [dispatch(n, t, "inject", {})],
         plan_extract=lambda n, t: [dispatch(n, t, "extract", {})],
@@ -114,7 +122,7 @@ def setup_engine(cluster, send=None):
         ]}}
     publish(list(membership))
     return SimpleNamespace(
-        engine=engine, guard=guard, inventory=inventory, probe=probe,
+        engine=engine, guard=guard, inventory=inventory, probe=probe, metrics=metrics, mon=mon,
         membership=membership, publish=publish, delivered=delivered)
 
 
@@ -163,7 +171,9 @@ def test_whole_pile_lease_survives_ticks_and_sync_lag(cluster):
     assert scheduler.tick() == 0
     stats = scheduler.status()["injection_statistics"]["bridge"]
     assert stats["selected"] == stats["rejected"] == stats["recovery_unavailable"] == 1
-    assert stats["started"] == 0
+    assert stats["started"] == 0 and stats["bridge_not_ready"] == 1
+    assert e.metrics.recent_events(1)[0]["reason"] == "bridge_not_ready"
+    assert sensor(e.mon, "bridge", "Rejected", reason="bridge_not_ready") == 1
     synchronized = True
     assert scheduler.tick() == 1
     e.probe.tick()
@@ -192,10 +202,12 @@ def test_injection_statistics_outlive_history_and_exclude_manual(cluster):
     for _ in range(105):
         e.engine.inject("tablet", target)
     e.engine.inject("tablet", target, source="manual")
-    stats = e.engine.statistics(["tablet", "unused"])
+    stats = e.metrics.injection_statistics(["tablet", "unused"])
     assert len(e.engine.operations()) == 100
     assert stats["tablet"]["selected"] == stats["tablet"]["started"] == stats["tablet"]["succeeded"] == 105
     assert not any(stats["unused"].values())
+    assert sensor(e.mon, "tablet", "Succeeded") == 105
+    assert sensor(e.mon, "tablet", "Succeeded", source="manual") == 1
 
 
 @pytest.mark.parametrize("outcome", ["finished", "error"])
@@ -206,15 +218,18 @@ def test_statistics_count_one_fanout_and_wait_for_receipts(cluster, outcome):
     e.engine.inject("slot", slot_target(e.inventory, 0, 0))
     for _ in range(2):
         e.engine.poll_executions()
-        stats = e.engine.statistics([])["slot"]
+        stats = e.metrics.injection_statistics([])["slot"]
         assert stats["pending"] == stats["started"] == 1
         assert stats["succeeded"] == stats["failed"] == 0
     e.engine.poll_executions()
     e.engine.poll_executions()
-    stats = e.engine.statistics([])["slot"]
+    stats = e.metrics.injection_statistics([])["slot"]
     assert stats["pending"] == 0
     assert stats["succeeded"] == int(outcome == "finished")
     assert stats["failed"] == int(outcome == "error")
+    assert sensor(e.mon, "slot", "Failed", reason="agent") == stats["failed"]
+    assert sensor(e.mon, "slot", "Started") == 1
+    assert sensor(e.mon, "slot", "Pending") == 0
 
 
 def test_statistics_count_failed_delivery_once_and_ignore_previous_run(cluster):
@@ -224,10 +239,90 @@ def test_statistics_count_failed_delivery_once_and_ignore_previous_run(cluster):
     with pytest.raises(RuntimeError, match="dispatch failed"):
         e.engine.inject("slot", slot_target(e.inventory, 0, 0))
     e.engine.poll_executions()
-    stats = e.engine.statistics([])["slot"]
+    stats = e.metrics.injection_statistics([])["slot"]
     assert stats["selected"] == stats["started"] == stats["failed"] == 1
     assert stats["pending"] == stats["succeeded"] == 0
+    assert sensor(e.mon, "slot", "Failed", reason="dispatch") == 1
     e.engine.inject("slot", slot_target(e.inventory, 0, 1))
-    e.engine.reset_statistics()
+    e.metrics.begin_scheduler_run(["slot"])
     e.engine.poll_executions()
-    assert not any(e.engine.statistics(["slot"])["slot"].values())
+    assert not any(e.metrics.injection_statistics(["slot"])["slot"].values())
+
+
+def sensor(mon, name, suffix, source="boundary", **labels):
+    labels.update(component="nemesis_orchestrator", nemesis=name, source=source, name="NemesisInjection" + suffix)
+    # Inspect the exported registry. Looking up a counter can create a new series.
+    rows = json.loads(monitor.encoder.dumps(mon.registry, format="json"))["sensors"]
+    values = [row["value"] for row in rows if row["labels"] == labels]
+    assert len(values) == 1
+    return values[0]
+
+
+def test_late_receipt_updates_monium_only(cluster):
+    results = iter(["finished", "running", "error"])
+    e = setup_engine(cluster, send=lambda cmd: lambda: next(results))
+    e.engine.inject("slot", slot_target(e.inventory, 0, 0))
+    e.metrics.begin_scheduler_run(["slot"])
+    e.engine.inject("slot", slot_target(e.inventory, 0, 1))
+    e.engine.poll_executions()
+    stats = e.metrics.injection_statistics([])["slot"]
+    assert stats["succeeded"] == 0 and stats["pending"] == 1
+    assert sensor(e.mon, "slot", "Succeeded") == sensor(e.mon, "slot", "Pending") == 1
+    e.engine.poll_executions()
+    stats = e.metrics.injection_statistics([])["slot"]
+    assert stats["failed"] == 1 and stats["pending"] == stats["succeeded"] == 0
+    assert sensor(e.mon, "slot", "Selected") == 2 and stats["selected"] == 1
+
+
+def test_scheduler_stop_allure_and_monium_share_sensors(cluster, monkeypatch):
+    from flask import Flask
+    from ydb.tests.library.stability import deploy
+    from ydb.tests.stability.nemesis.routers import orchestrator_router as router
+
+    e = setup_engine(cluster)
+    e.engine._mode_for = lambda _: GuardMode.BYPASS
+    target = slot_target(e.inventory, 0, 0)
+    scheduler = BoundaryNemesisScheduler(guard=e.guard, inventory=e.inventory, engine=e.engine,
+                                         enabled_types=["tablet", "unused"])
+    monkeypatch.setattr(monitor, "_MONITOR", e.mon)
+    monkeypatch.setattr(router, "nemesis_scheduler", scheduler)
+    app = Flask(__name__)
+    app.register_blueprint(router.blueprint)
+    client = app.test_client()
+    # The test controls choices so only the start/stop lifecycle runs in the thread.
+    monkeypatch.setattr(scheduler, "_run", scheduler._stop.wait)
+    for count in (2, 1):
+        assert client.post("/api/scheduler/start", json={}).json["status"] == "ok"
+        for _ in range(count):
+            e.engine.inject("tablet", target)
+        assert client.post("/api/scheduler/start", json={}).json["status"] == "ok"
+        response = client.post("/api/scheduler/stop")
+        monkeypatch.setattr(deploy.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(response.data))
+        attach = Mock()
+        monkeypatch.setattr(deploy.allure, "attach", attach)
+        harness = SimpleNamespace(_get_orchestrator_endpoint=lambda: "http://localhost")
+        assert deploy.StressUtilDeployer._set_schedules_enabled(harness, False, [])
+        attach.assert_called_once()
+        stats = json.loads(attach.call_args.args[0])
+        assert stats == response.json["scheduler"]["injection_statistics"]
+        assert stats["tablet"]["succeeded"] == count and not any(stats["unused"].values())
+    rows = monitor.app.test_client().get("/sensors").json["sensors"]
+    values = {row["labels"]["name"]: row["value"] for row in rows
+              if row["labels"].get("nemesis") == "tablet" and row["labels"].get("source") == "boundary"}
+    assert values["NemesisInjectionSelected"] == values["NemesisInjectionSucceeded"] == 3
+    assert values["NemesisInjectionPending"] == 0
+
+
+def test_planning_errors_and_rejections_never_start_dispatch(cluster):
+    e = setup_engine(cluster)
+    target = slot_target(e.inventory, 0, 0)
+    e.engine._plan_inject = Mock(side_effect=[[], ValueError("invalid plan")])
+    with pytest.raises(FaultRejected):
+        e.engine.inject("slot", target)
+    with pytest.raises(ValueError):
+        e.engine.inject("slot", target)
+    stats = e.metrics.injection_statistics([])["slot"]
+    assert stats["selected"] == 2 and stats["started"] == 0
+    assert stats["rejected"] == sensor(e.mon, "slot", "Rejected", reason="admission") == 1
+    assert stats["failed"] == sensor(e.mon, "slot", "Failed", reason="planning") == 1
+    assert not e.delivered

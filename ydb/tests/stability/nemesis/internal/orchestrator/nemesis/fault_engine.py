@@ -31,14 +31,21 @@ from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.hc_model import (
     hc_predicate_for,
     needs_baseline,
 )
+from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.metrics import NullNemesisMetrics
 
 
 class FaultRejected(RuntimeError):
     status_code = 409
+    reason = "admission"
 
 
 class RecoveryUnavailable(FaultRejected):
     status_code = 503
+    reason = "recovery_unavailable"
+
+
+class BridgeNotReady(RecoveryUnavailable):
+    reason = "bridge_not_ready"
 
 
 class DispatchFailed(RuntimeError):
@@ -68,7 +75,7 @@ class FaultEngine:
                  mode_for=guard_mode_for, recovery_sec_for=recovery_sec_for,
                  recovery_mode_for=catalog_recovery_mode_for,
                  stuck_timeout_for=stuck_timeout_for, confirm_timeout_for=confirm_timeout_for,
-                 predicate_for=hc_predicate_for, admission=None, bridge_ready=None):
+                 predicate_for=hc_predicate_for, admission=None, bridge_ready=None, metrics=None):
         self._guard = guard
         self._inventory = inventory
         self._plan_inject = plan_inject
@@ -91,47 +98,20 @@ class FaultEngine:
         self._operations_lock = threading.Lock()
         self._operations = {}
         self._receipts = {}
-        self._injection_counts = {}
-        self._pending_injections = set()
+        self.metrics = metrics if metrics is not None else NullNemesisMetrics()
         self._poll_stop = threading.Event()
         self._poll_thread = None
 
-    @staticmethod
-    def _empty_counts():
-        return dict(selected=0, rejected=0, recovery_unavailable=0, started=0, succeeded=0, failed=0, pending=0)
-
-    def reset_statistics(self):
-        with self._operations_lock:
-            self._injection_counts.clear()
-            # Late agent receipts from the previous run must not affect this run.
-            self._pending_injections.clear()
-
-    def statistics(self, enabled):
-        with self._operations_lock:
-            counts = {name: self._empty_counts() for name in enabled}
-            counts.update(deepcopy(self._injection_counts))
-            return counts
-
     @contextmanager
     def _selection(self, name, source):
-        if source != "boundary":
-            yield
-            return
-        with self._operations_lock:
-            counts = self._injection_counts.setdefault(name, self._empty_counts())
-            counts["selected"] += 1
+        self.metrics.injection_event(name, source, "selected")
         try:
             yield
         except Exception as error:
-            # Delivery errors already have an operation and are counted with its receipts.
+            # Delivery failures already have an operation and are handled below.
             if not hasattr(error, "operation_id"):
-                with self._operations_lock:
-                    if isinstance(error, FaultRejected):
-                        counts["rejected"] += 1
-                        if isinstance(error, RecoveryUnavailable):
-                            counts["recovery_unavailable"] += 1
-                    else:
-                        counts["failed"] += 1
+                reason = error.reason if isinstance(error, FaultRejected) else "planning"
+                self.metrics.injection_event(name, source, reason)
             raise
 
     @property
@@ -178,34 +158,29 @@ class FaultEngine:
         status = next((s for s in ("failed", "unknown", "running", "pending", "not_sent") if s in statuses), "succeeded")
         row["execution"] = {"status": status}
 
-        # Count a fan-out once, only after delivery and all successful receipts
-        # (or the first failure). Operation history itself is capped at 100.
-        key = row["operation_id"]
-        if key not in self._pending_injections or row["delivery"] == "sending":
-            return
         if row["delivery"] == "failed":
-            status = "failed"
-        if status in ("succeeded", "failed"):
-            self._pending_injections.remove(key)
-            counts = self._injection_counts[row["type"]]
-            counts["pending"] -= 1
-            counts[status] += 1
+            outcome = "dispatch"
+        elif row["delivery"] == "accepted" and status in ("succeeded", "failed"):
+            outcome = "agent" if status == "failed" else "succeeded"
+        else:
+            return
+        self.metrics.injection_event(row["type"], row["source"], outcome, row["operation_id"])
 
     def _execution_result(self, operation_id, execution_id, result):
         with self._operations_lock:
             row = self._operations.get(operation_id)
             if row is None:
                 return
-            if row["source"] == "boundary" and all(c["status"] == "pending" for c in row["commands"]):
-                self._pending_injections.add(operation_id)
-                counts = self._injection_counts[row["type"]]
-                counts["started"] += 1
-                counts["pending"] += 1
             command = next(c for c in row["commands"] if c["execution_id"] == execution_id)
             status = result.get("status", "unknown")
             command.update(status={"finished": "succeeded", "error": "failed"}.get(status, status),
                            ret_code=result.get("ret_code"), error=result.get("error"))
             self._execution_summary(row)
+
+    def _send_injections(self, plan, commands, operation_id):
+        self.metrics.injection_event(plan.nemesis_type, plan.source, "started", operation_id)
+        for cmd in commands:
+            self._send_inject(cmd, operation_id)
 
     def _send_inject(self, cmd, operation_id):
         self._execution_result(operation_id, cmd.execution_id, {"status": "running"})
@@ -369,7 +344,7 @@ class FaultEngine:
                 if not view.fits(footprint):
                     raise FaultRejected("Rejected by failure model")
                 if footprint.whole_piles and not (self._bridge_ready and self._bridge_ready()):
-                    raise RecoveryUnavailable("Bridge synchronization is not confirmed")
+                    raise BridgeNotReady("Bridge synchronization is not confirmed")
                 if footprint.slots_by_pile:
                     baseline = self._recovery_probe.pile_compute_baseline(counts)
                     if baseline is None:
@@ -386,8 +361,7 @@ class FaultEngine:
                 self._record_operation(operation_id, plan, tracked=False, restorable=False)
                 commands = [replace(c, lease_id=operation_id) for c in commands]
                 try:
-                    for cmd in commands:
-                        self._send_inject(cmd, operation_id)
+                    self._send_injections(plan, commands, operation_id)
                 except Exception as error:
                     self._update_operation(operation_id, state="delivery_failed", delivery="failed", error=str(error))
                     error.operation_id = operation_id
@@ -428,8 +402,7 @@ class FaultEngine:
                                     nemesis_type=nemesis_type, source=source)
                 raise
             try:
-                for cmd in commands:
-                    self._send_inject(cmd, lease)
+                self._send_injections(plan, commands, lease)
                 self._update_operation(lease, state="recovering", delivery="accepted")
             except Exception as error:
                 self._update_operation(lease, state="recovering", delivery="failed", error=str(error))

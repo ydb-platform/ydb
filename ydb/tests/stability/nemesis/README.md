@@ -147,15 +147,27 @@ curl -fsS "$URL/api/problems" | jq .
 The scheduler returns `injection_statistics` per type, including unused enabled
 types. The stability harness attaches the stop snapshot to Allure as **Nemesis
 Injection Statistics**. Counts cover one scheduler run in the current orchestrator
-process. A new start after stop resets them. Manual operations are excluded.
+process. The report reads the change in the orchestrator's monlib sensors
+since scheduler start. Manual operations and late results from previous runs
+are excluded. A new start after stop leaves the cumulative counters intact.
 
 - `selected` counts scheduler choices. `rejected` counts admission refusals,
-  including the `recovery_unavailable` subset.
+  including the `recovery_unavailable` subset. Its `bridge_not_ready` subset
+  counts refusals due to unconfirmed bridge synchronization.
 - `started` counts operations that reached dispatch. Each fan-out counts once.
 - `succeeded` requires all commands to finish successfully. `failed` includes
   planning errors, failed delivery and agent errors. `pending` includes
   outstanding or unknown execution results at snapshot time. Recovery is
   tracked separately.
+
+The same transitions produce `nemesis_metric` events and Monium sensors on
+`/sensors`. Filter by `component=nemesis_orchestrator`, `nemesis` and
+`source=boundary` (scheduler) or `source=manual`. The counters are
+`NemesisInjectionSelected`, `NemesisInjectionStarted`, `NemesisInjectionSucceeded`,
+`NemesisInjectionRejected` (reason `admission`, `recovery_unavailable` or
+`bridge_not_ready`) and `NemesisInjectionFailed` (reason `planning`, `dispatch`
+or `agent`). The `NemesisInjectionPending` gauge covers all outstanding operations
+in the process. Existing agent and per-command metrics keep their original meaning.
 
 **Stop** also requests early restoration of pending reversible faults, including
 manual ones. Recovery checks continue. Before ending the test, check **Operations**

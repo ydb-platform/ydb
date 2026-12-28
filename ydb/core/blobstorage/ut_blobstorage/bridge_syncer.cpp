@@ -376,13 +376,6 @@ void TestSyncerQuotaDelay(EDelayedCopy outcome) {
     UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanItems", "target"), 0);
 }
 
-void SetBridgeSyncTotalRate(TEnvironmentSetup& env, ui64 total) {
-    NKikimrBlobStorage::TConfigRequest request;
-    request.AddCommand()->MutableUpdateSettings()->AddBridgeSyncTotalRateBytesPerSecond(total);
-    const auto response = env.Invoke(request);
-    UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
-}
-
 struct TSyncerRead {
     TInstant Time;
     ui32 NodeId;
@@ -565,7 +558,7 @@ struct THeldSyncersEnv {
             }
             return true;
         };
-        SetBridgeSyncTotalRate(Env, TotalRate);
+        NBridgeTest::SetBridgeSyncTotalRate(Env, TotalRate);
         Env.Sim(TDuration::Seconds(5));
         NBridgeTest::SwitchBridgePileState(Env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
         NBridgeTest::WaitForPileState(Env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
@@ -1239,7 +1232,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerQuota) {
         THeldSyncersEnv test;
         auto& env = test.Env;
         test.DropRates = true;
-        SetBridgeSyncTotalRate(env, 0);
+        NBridgeTest::SetBridgeSyncTotalRate(env, 0);
         env.Sim(TDuration::Seconds(5));
         test.CheckRates(THeldSyncersEnv::TotalRate);
 
@@ -1515,7 +1508,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
                 }
             }
         };
-        SetBridgeSyncTotalRate(env, totalRate);
+        NBridgeTest::SetBridgeSyncTotalRate(env, totalRate);
         env.Sim(TDuration::Seconds(5));
         checkRates(2);
 

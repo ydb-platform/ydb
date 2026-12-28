@@ -1123,13 +1123,23 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
         UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
 
+        const auto plainSender = runtime.AllocateEdgeActor();
+        auto plainRequest = MakeHolder<TEvController::TEvDescribeReplication>();
+        env.GetPathId("/Root/replication").ToProto(plainRequest->Record.MutablePathId());
+        ForwardToTablet(runtime, controller, plainSender, plainRequest.Release());
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
+            plainSender, TDuration::MilliSeconds(100)));
+
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
         test.WaitMirror(false);
         pending.Stop().Unblock();
 
-        auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
-        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TargetsSize(), 1);
-        UNIT_ASSERT(!reply->Get()->Record.GetTargets(0).HasLagMilliSeconds());
+        for (const auto& sender : {env.GetSender(), plainSender}) {
+            auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(sender, TDuration::Seconds(1));
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TargetsSize(), 1);
+            UNIT_ASSERT(!reply->Get()->Record.GetTargets(0).HasLagMilliSeconds());
+        }
     }
 
     Y_UNIT_TEST(DrainsBacklogWhenSourceClientModificationsAreDisabled) {

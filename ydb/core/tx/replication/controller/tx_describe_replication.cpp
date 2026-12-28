@@ -661,15 +661,26 @@ public:
                 }
             }
         }
-        if (Replication && (merged || !carry.IncludeScanProgress)) {
-            ctx.Send(to, BuildResult(Replication, false, carry.IncludeScanProgress, merged ? &*merged : &fresh).Release());
+        THolder<TEvController::TEvDescribeReplicationResult> reply;
+        if (merged) {
+            reply = BuildResult(Replication, false, carry.IncludeScanProgress, &*merged);
         } else if (last) {
-            ctx.Send(to, Result.Release());
+            reply = std::move(Result);
         } else {
-            auto result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
-            result->Record.CopyFrom(Result->Record);
-            ctx.Send(to, result.Release());
+            reply = MakeHolder<TEvController::TEvDescribeReplicationResult>();
+            reply->Record.CopyFrom(Result->Record);
         }
+
+        if (Replication && !carry.IncludeScanProgress && !merged) {
+            for (auto& target : *reply->Record.MutableTargets()) {
+                target.ClearInitialScanProgress();
+            }
+            auto& state = *reply->Record.MutableState();
+            if (state.HasStandBy()) {
+                state.MutableStandBy()->ClearInitialScanProgress();
+            }
+        }
+        ctx.Send(to, reply.Release());
     }
 
     void Complete(const TActorContext& ctx) override {

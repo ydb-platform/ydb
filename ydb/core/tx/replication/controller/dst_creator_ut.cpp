@@ -728,6 +728,79 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
     }
 
+    // Serial and Int32 NOT NULL describe as the same Int32 column.
+    void CreateIdTable(TEnv<>& env, const TString& name, bool serial) {
+        NKikimrSchemeOp::TIndexedTableCreationConfig config;
+        auto& table = *config.MutableTableDescription();
+        table.SetName(name);
+        auto* id = table.AddColumns();
+        id->SetName("id");
+        id->SetType("Int32");
+        id->SetNotNull(true);
+        auto* value = table.AddColumns();
+        value->SetName("value");
+        value->SetType("Utf8");
+        table.AddKeyColumnNames("id");
+        if (serial) {
+            id->SetDefaultFromSequence("_serial_column_id");
+            auto* sequence = config.AddSequenceDescription();
+            sequence->SetName("_serial_column_id");
+            sequence->SetMinValue(1);
+            sequence->SetDataType("Int32");
+        }
+        env.CreateIndexedTable("/Root", config);
+    }
+
+    TEvPrivate::TEvCreateDstResult::TPtr AttachIdTable(bool srcSerial, bool dstSerial, bool switchover) {
+        TEnv env;
+        CreateIdTable(env, "Table", srcSerial);
+        CreateIdTable(env, "Replica", dstSerial);
+        if (!switchover) {
+            SetImportState(env, "/Root/Replica", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        }
+
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replica",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false /* initialScan */,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = switchover,
+        }));
+
+        return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+    }
+
+    void SequenceDefaultMismatch(bool srcSerial, bool switchover) {
+        const auto ev = AttachIdTable(srcSerial, !srcSerial, switchover);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSchemeError, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, TStringBuilder()
+            << "Column sequence default mismatch: name: id, expected: " << (srcSerial ? "sequence" : "none")
+            << ", got: " << (srcSerial ? "none" : "sequence"));
+    }
+
+    Y_UNIT_TEST_TWIN(SerialSourceRefusesPlainDestination, Switchover) {
+        SequenceDefaultMismatch(true, Switchover);
+    }
+
+    Y_UNIT_TEST_TWIN(PlainSourceRefusesSerialDestination, Switchover) {
+        SequenceDefaultMismatch(false, Switchover);
+    }
+
+    Y_UNIT_TEST_TWIN(SerialSourceAcceptsSerialDestination, Switchover) {
+        const auto ev = AttachIdTable(true, true, Switchover);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
+    }
+
     void Basic(
             const TString& replicatedPath,
             EReplicationMode mode = EReplicationMode::ReadOnly,

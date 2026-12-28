@@ -19,8 +19,9 @@ ENDIF()
 
 IF (OS_LINUX)
     ALLOCATOR(TCMALLOC_256K)
-    LINKER_SCRIPT(strip_debug.ld)
 ENDIF()
+
+INCLUDE(${ARCADIA_ROOT}/ydb/apps/ydbd/fix_large_binary_linkage.inc)
 
 IF (OS_DARWIN)
     STRIP()

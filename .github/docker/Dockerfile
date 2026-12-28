@@ -33,6 +33,13 @@ RUN ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DNO_EXPORT
     && ./ya tool strip /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
     && rm -rf ~/.ya
 
+FROM scratch AS binaries
+ARG TARGETARCH
+COPY --from=builder \
+    /ydbwork/out/ydb/apps/ydbd/ydbd \
+    /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
+    /${TARGETARCH}/
+
 FROM ubuntu:22.04
 RUN apt-get update  \
     && apt-get install --no-install-recommends -y libidn12 libaio1 jq util-linux \
@@ -45,10 +52,8 @@ RUN mkdir -p /ydb_data/cluster/kikimr_configs \
 COPY main/.github/docker/files/ /
 RUN chmod +x /health_check /initialize_local_ydb /ydb \
     && ln -s /ydb /usr/local/bin/ydb
-COPY --from=builder \
-    /ydbwork/out/ydb/apps/ydbd/ydbd \
-    /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
-    /
+ARG TARGETARCH
+COPY --from=binaries --chmod=755 /${TARGETARCH}/ydbd /${TARGETARCH}/local_ydb /
 
 # pass envs to container runtime
 ENV GRPC_PORT=2136

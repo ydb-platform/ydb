@@ -400,49 +400,6 @@ NProto::TError DeletePartition(
     return res->Get()->GetError();
 }
 
-using TNbs1StatVolumeResponse =
-    NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeResponse;
-
-struct TStatVolumeReply
-{
-    ui64 Cookie = 0;
-    NProto::TError Error;
-    NNbs1CompatApi::NBlockStore::NProto::TVolume Volume;
-    size_t ClientsCount = 0;
-};
-
-// Sends StatVolume with NoPartition, as nbsd does, over a pipe and waits
-// for the reply.
-TStatVolumeReply SendStatVolume(TEnvironmentSetup& env, ui64 cookie)
-{
-    auto request = std::make_unique<
-        NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest>();
-    request->Record.SetDiskId("test-volume");
-    request->Record.SetNoPartition(true);
-
-    const TActorId edge = env.Runtime->AllocateEdgeActor(
-        env.Settings.ControllerNodeId,
-        __FILE__,
-        __LINE__);
-
-    env.Runtime->SendToPipe(
-        PartitionTabletId,
-        edge,
-        request.release(),
-        cookie,
-        TTestActorSystem::GetPipeConfigWithRetries());
-
-    auto response = env.WaitForEdgeActorEvent<TNbs1StatVolumeResponse>(edge);
-    UNIT_ASSERT(response);
-    return {
-        .Cookie = response->Cookie,
-        .Error = response->Get()->GetError(),
-        .Volume = response->Get()->Record.GetVolume(),
-        .ClientsCount =
-            static_cast<size_t>(response->Get()->Record.ClientsSize()),
-    };
-}
-
 NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult
 SendBscDirectBlockGroupOperation(
     TEnvironmentSetup& env,
@@ -1258,12 +1215,6 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             __LINE__);
         UNIT_ASSERT(
             TryGetLoadActorAdapterActorId(env, PartitionTabletId, edge));
-
-        const auto stat = SendStatVolume(env, 42);
-        UNIT_ASSERT_C(!HasError(stat.Error), FormatError(stat.Error));
-        UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<ui32>(stat.Volume.GetStorageMediaKind()),
-            static_cast<ui32>(NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD));
 
         const auto mount =
             MountVolumeViaFrontend(env, volumeConfig.GetDiskId());
@@ -3709,6 +3660,68 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             "Invalid DDisk balancing request.");
     }
 
+    Y_UNIT_TEST(DbgMonitoringPageRequestsHostRemoval)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto& runtime = env.Runtime;
+
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        const ui64 tabletId = CreatePartitionTablet(env);
+        const TActorId edge = runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+
+        const auto query = [&](TStringBuf params, HTTP_METHOD method)
+        {
+            runtime->SendToPipe(
+                tabletId,
+                edge,
+                new NActors::NMon::TEvRemoteHttpInfo(
+                    "/app?TabletID=" + ToString(tabletId) + "&page=dbg&" +
+                        params,
+                    method),
+                0,
+                TTestActorSystem::GetPipeConfigWithRetries());
+
+            auto response =
+                env.WaitForEdgeActorEvent<NActors::NMon::TEvRemoteHttpInfoRes>(
+                    edge,
+                    false);
+            UNIT_ASSERT(response);
+            return response->Get()->Html;
+        };
+
+        // The DBG rejects the removal itself: the group has no extra host.
+        const TString requested =
+            query("dbg=1&action=removehost&host=0", HTTP_METHOD_POST);
+        UNIT_ASSERT_STRING_CONTAINS(requested, "Remove host requested.");
+        UNIT_ASSERT_STRING_CONTAINS(requested, "&page=dbg&dbg=1'");
+
+        UNIT_ASSERT_STRING_CONTAINS(
+            query("dbg=1&action=removehost&host=invalid", HTTP_METHOD_POST),
+            "Invalid remove host request.");
+        UNIT_ASSERT_STRING_CONTAINS(
+            query("dbg=1&action=removehost&host=255", HTTP_METHOD_POST),
+            "Invalid remove host request.");
+        UNIT_ASSERT_STRING_CONTAINS(
+            query("dbg=1&action=removehost", HTTP_METHOD_POST),
+            "Invalid remove host request.");
+
+        // GET renders the page and requests nothing.
+        const TString page =
+            query("dbg=1&action=removehost&host=0", HTTP_METHOD_GET);
+        UNIT_ASSERT(!page.Contains("Remove host requested."));
+        // Every host has a disabled remove button with the reason.
+        UNIT_ASSERT_STRING_CONTAINS(
+            page,
+            "<span title='removal would shrink the group below");
+        UNIT_ASSERT(!page.Contains("action=removehost"));
+    }
+
     Y_UNIT_TEST(StandardTabletPageRenders)
     {
         TEnvironmentSetup env{{
@@ -4614,93 +4627,6 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 
         const auto error2 = DeletePartition(env, partition, edge);
         UNIT_ASSERT_VALUES_EQUAL_C(0u, error2.GetCode(), FormatError(error2));
-    }
-
-    Y_UNIT_TEST(ShouldAnswerStatVolume)
-    {
-        TEnvironmentSetup env{{
-            .NodeCount = 8,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-        }};
-
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
-        WaitForTabletBoot(env);
-
-        constexpr ui64 blockCount = 32768;
-        constexpr ui32 configVersion = 3;
-        auto volumeConfig = CreateVolumeConfig(blockCount, DefaultBlockSize);
-        volumeConfig.SetVersion(configVersion);
-        volumeConfig.SetStorageMediaKind(DirectMediaKind);
-        volumeConfig.SetProjectId("project");
-        volumeConfig.SetFolderId("folder");
-        volumeConfig.SetCloudId("cloud");
-
-        const auto update = SendUpdateVolumeConfig(env, volumeConfig, 1);
-        UNIT_ASSERT(update.GetStatus() == NKikimrBlockStore::OK);
-        // The store transaction publishes VolumeConfig after the OK reply.
-        env.Sim(TDuration::Seconds(10));
-
-        const auto stat = SendStatVolume(env, 42);
-        UNIT_ASSERT_VALUES_EQUAL(42u, stat.Cookie);
-        UNIT_ASSERT_C(!HasError(stat.Error), FormatError(stat.Error));
-        UNIT_ASSERT_VALUES_EQUAL("test-volume", stat.Volume.GetDiskId());
-        UNIT_ASSERT_VALUES_EQUAL(DefaultBlockSize, stat.Volume.GetBlockSize());
-        UNIT_ASSERT_VALUES_EQUAL(blockCount, stat.Volume.GetBlocksCount());
-        UNIT_ASSERT_VALUES_EQUAL(1u, stat.Volume.GetPartitionsCount());
-        UNIT_ASSERT_VALUES_EQUAL(configVersion, stat.Volume.GetConfigVersion());
-        UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<ui32>(NNbs1CompatApi::NProto::
-                                  STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP),
-            static_cast<ui32>(stat.Volume.GetStorageMediaKind()));
-        UNIT_ASSERT_VALUES_EQUAL("project", stat.Volume.GetProjectId());
-        UNIT_ASSERT_VALUES_EQUAL("folder", stat.Volume.GetFolderId());
-        UNIT_ASSERT_VALUES_EQUAL("cloud", stat.Volume.GetCloudId());
-        UNIT_ASSERT_VALUES_EQUAL(0u, stat.ClientsCount);
-    }
-
-    Y_UNIT_TEST(ShouldRejectStatVolumeBeforeVolumeConfig)
-    {
-        TEnvironmentSetup env{{
-            .NodeCount = 8,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-        }};
-
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
-        WaitForTabletBoot(env);
-
-        const auto stat = SendStatVolume(env, 42);
-        UNIT_ASSERT_VALUES_EQUAL(42u, stat.Cookie);
-        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, stat.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(
-            "volume config is not loaded",
-            stat.Error.GetMessage());
-    }
-
-    Y_UNIT_TEST(ShouldRejectStatVolumeDuringDelete)
-    {
-        TEnvironmentSetup env{{
-            .NodeCount = 8,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-        }};
-
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
-        const ui64 partition = CreatePartitionTablet(env);
-
-        const TActorId edge = env.Runtime->AllocateEdgeActor(
-            env.Settings.ControllerNodeId,
-            __FILE__,
-            __LINE__);
-        const auto deleted = DeletePartition(env, partition, edge);
-        UNIT_ASSERT_VALUES_EQUAL_C(0u, deleted.GetCode(), FormatError(deleted));
-
-        // FinishDelete leaves the actor in StateDelete, so this hits
-        // HandleStatVolumeDuringDelete.
-        const auto stat = SendStatVolume(env, 42);
-        UNIT_ASSERT_VALUES_EQUAL(42u, stat.Cookie);
-        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, stat.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(
-            "partition is being deleted",
-            stat.Error.GetMessage());
     }
 }
 

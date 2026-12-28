@@ -612,7 +612,7 @@ NThreading::TFuture<TVector<TDbgSnapshot>> TFastPathService::GatherMonSnapshots(
     if (dbgIndex) {
         if (*dbgIndex < DirectBlockGroups.size()) {
             futures.push_back(DirectBlockGroups[*dbgIndex]->BuildMonSnapshot(
-                EDbgMonSnapshotDetail::PerVChunk));
+                EDbgMonSnapshotDetail::Full));
         }
     } else {
         for (const auto& dbg: DirectBlockGroups) {

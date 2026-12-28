@@ -6,6 +6,7 @@
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
@@ -221,7 +222,9 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         TString StreamPath;
         TWorkerId Root{0, 0, 0};
 
-        explicit TSetup(bool mockService = true) {
+        explicit TSetup(bool mockService = true, bool keyRangeEnabled = false)
+            : Env(TFeatureFlags().SetEnableCdcKeyRangePartitioning(keyRangeEnabled))
+        {
             auto& runtime = Env.GetRuntime();
             LookupEdge = runtime.AllocateEdgeActor();
             runtime.SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -272,6 +275,8 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
             const auto desc = Env.GetDescription("/Root/table");
             for (const auto& stream : desc.GetPathDescription().GetTable().GetCdcStreams()) {
+                UNIT_ASSERT_VALUES_EQUAL(stream.GetPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
+                    keyRangeEnabled);
                 StreamPath = "/Root/table/" + stream.GetName();
             }
             UNIT_ASSERT_C(StreamPath, desc.ShortDebugString());
@@ -373,7 +378,11 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
             tx.MutableAlterPersQueueGroup()->SetName("streamImpl");
             auto& split = *tx.MutableAlterPersQueueGroup()->AddSplit();
             split.SetPartition(0);
-            split.SetSplitBoundary(TString(1, '\x80'));
+            if (Env.GetRuntime().GetAppData().FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+                split.SetSplitBoundary(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make<ui32>(150)}));
+            } else {
+                split.SetSplitBoundary(TString(1, '\x80'));
+            }
 
             auto resp = Env.Send<TEvTxUserProxy::TEvProposeTransactionStatus>(MakeTxProxyID(), ev.Release());
             const auto status = resp->Get()->Record.GetStatus();
@@ -490,11 +499,29 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(s.WaitStarted(children, TDuration::Seconds(30)).size(), 2);
     }
 
+    Y_UNIT_TEST(ShouldStartChildrenOnlyOnDataEndWhenControllerRestartsAfterSplit) {
+        // given
+        TSetup s;
+        auto& runtime = s.Env.GetRuntime();
+        const auto children = s.SplitRoot();
+
+        // when
+        s.RebootController();
+        s.Handshake({s.Root});
+
+        // then
+        const auto dispatchTimeout = runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        UNIT_ASSERT_EXCEPTION(s.WaitStarted(children, TDuration::Seconds(30)), NActors::TEmptyEventQueueException);
+        runtime.SetDispatchTimeout(dispatchTimeout);
+        s.DataEnd(children);
+        UNIT_ASSERT_VALUES_EQUAL(s.WaitStarted(children, TDuration::Seconds(30)).size(), 2);
+    }
+
     // No faults: the real service reads the parent to the end, reports DataEnd,
     // and the controller starts the children. Rows written after the split
     // can only reach the replica through the children.
-    Y_UNIT_TEST(EndToEndSplit) {
-        TSetup s(false);
+    Y_UNIT_TEST_TWIN(EndToEndSplit, KeyRangeEnabled) {
+        TSetup s(false, KeyRangeEnabled);
         s.SplitRoot();
 
         s.Upsert(101, 200);

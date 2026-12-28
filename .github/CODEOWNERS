@@ -272,8 +272,10 @@
 /ydb/public/tools/local_ydb/ @ydb-platform/appteam
 
 /ydb/core/security @ydb-platform/Security
+/ydb/core/tx/schemeshard/schemeshard__operation_alter_secret.cpp @ydb-platform/Security
 /ydb/core/tx/schemeshard/ut_login* @ydb-platform/Security
 /ydb/core/tx/schemeshard/ut_login_large @ydb-platform/Security
+/ydb/core/tx/schemeshard/ut_secret/ut_secret.cpp @ydb-platform/Security
 /ydb/library/aclib @ydb-platform/Security
 /ydb/library/login @ydb-platform/Security
 /ydb/library/security @ydb-platform/Security

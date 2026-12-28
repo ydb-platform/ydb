@@ -247,7 +247,7 @@ def _initialize_app_body():
                     controller.spec_for(plan.target)
 
         engine = FaultEngine(
-            guard=failure_guard, inventory=inventory,
+            guard=failure_guard, inventory=inventory, metrics=metrics,
             bridge_ready=lambda: bridge_ready(
                 inventory, topology.pile_names,
                 lambda h: f"http://{orchestrator_router.agent_http_host(h)}:{orchestrator_router.mon_port}"),

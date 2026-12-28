@@ -25,7 +25,7 @@ public:
     bool ApplyUpdate(const TOlapSchema& currentSchema, const TOlapIndexUpsert& upsert, IErrorCollector& errors);
 
     void SerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& indexSchema) const;
-    TConclusionStatus DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& indexSchema);
+    [[nodiscard]] TConclusionStatus DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& indexSchema);
 };
 
 class TOlapIndexesDescription {
@@ -75,8 +75,8 @@ public:
 
     bool ApplyUpdate(const TOlapSchema& currentSchema, const TOlapIndexesUpdate& schemaUpdate, IErrorCollector& errors, ui32& nextEntityId);
 
-    bool Parse(const NKikimrSchemeOp::TColumnTableSchema& tableSchema, IErrorCollector& errors);
-    bool ValidateForSchema(const TOlapSchema& schema, IErrorCollector& errors) const;
+    [[nodiscard]] bool Parse(const NKikimrSchemeOp::TColumnTableSchema& tableSchema, IErrorCollector& errors);
+    [[nodiscard]] bool ValidateForSchema(const TOlapSchema& schema, IErrorCollector& errors) const;
     void Serialize(NKikimrSchemeOp::TColumnTableSchema& tableSchema) const;
     bool ValidateForStore(const NKikimrSchemeOp::TColumnTableSchema& opSchema, IErrorCollector& errors) const;
     bool ValidateNoDuplicateMinMaxAndBloomFilterIndexes(const TOlapSchema& currentSchema, IErrorCollector& errors) const;

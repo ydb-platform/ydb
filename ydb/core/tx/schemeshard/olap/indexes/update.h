@@ -39,7 +39,7 @@ namespace NKikimr::NSchemeShard {
             return IndexConstructor;
         }
 
-        TConclusionStatus DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexRequested& requestedProto);
+        [[nodiscard]] TConclusionStatus DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexRequested& requestedProto);
         void SerializeToProto(NKikimrSchemeOp::TOlapIndexRequested& requestedProto) const;
     };
 
@@ -49,6 +49,6 @@ namespace NKikimr::NSchemeShard {
         YDB_READONLY_DEF(TSet<TString>, DropIndexes);
         YDB_READONLY_DEF(TVector<TOlapMoveIndex>, MoveIndexes);
     public:
-        bool Parse(const NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest, IErrorCollector& errors);
+        [[nodiscard]] bool Parse(const NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest, IErrorCollector& errors);
     };
 }

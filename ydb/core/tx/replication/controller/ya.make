@@ -82,6 +82,7 @@ SRCS(
     tx_assign_tx_id.cpp
     tx_alter_dst_result.cpp
     tx_alter_replication.cpp
+    tx_bootstrap_progress.cpp
     tx_assign_stream_name.cpp
     tx_create_dst_result.cpp
     tx_create_replication.cpp

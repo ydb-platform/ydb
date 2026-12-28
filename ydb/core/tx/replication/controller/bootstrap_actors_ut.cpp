@@ -3,6 +3,7 @@
 #include "bootstrapper.h"
 #include "private_events.h"
 #include "replication.h"
+#include "target_table.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -261,6 +262,80 @@ TEvYdbProxy::TEvGetExportToS3OperationResponse* ExportOperation(ui64 id, NYdb::E
     metadata.set_progress(progress);
     operation.mutable_metadata()->PackFrom(metadata);
     return new TEvYdbProxy::TEvGetExportToS3OperationResponse(Status(status), std::move(operation));
+}
+
+// Drives a replication as the controller does, applying the releases it reports.
+class TReplicationHost: public TActorBootstrapped<TReplicationHost> {
+public:
+    explicit TReplicationHost(TReplication::TPtr replication, const TActorId& edge)
+        : Replication(std::move(replication))
+        , Edge(edge)
+    {
+    }
+
+    void Bootstrap(const TActorContext& ctx) {
+        Become(&TThis::StateWork);
+        Replication->Progress(ctx);
+    }
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(TEvPrivate::TEvBootstrapReleased, Handle);
+            HFunc(TEvPrivate::TEvDropReplication, Handle);
+        }
+    }
+
+private:
+    void Handle(TEvPrivate::TEvBootstrapReleased::TPtr& ev, const TActorContext& ctx) {
+        const auto& msg = *ev->Get();
+        Replication->ResetBootstrapReleaser();
+        Replication->MutableBootstrap().ApplyRelease(msg.ExportId, msg.ImportId, bool(msg.Error));
+        Send(Edge, new TEvPrivate::TEvBootstrapReleased(msg.ReplicationId, msg.ExportId, msg.ImportId, msg.Error));
+        Replication->Progress(ctx);
+    }
+
+    void Handle(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext&) {
+        Send(Edge, new TEvPrivate::TEvDropReplication(ev->Get()->ReplicationId));
+    }
+
+    TReplication::TPtr Replication;
+    const TActorId Edge;
+};
+
+// A source whose credentials are inline, or only named by a secret that must be resolved first.
+TReplication::TPtr AutoImportReplication(bool inlineToken, TReplication::EState state, EPhase phase,
+        ui64 exportId, ui64 importId)
+{
+    NKikimrReplication::TReplicationConfig config;
+    auto& params = *config.MutableSrcConnectionParams();
+    params.SetEndpoint("localhost:1");
+    params.SetDatabase("/Root");
+    if (inlineToken) {
+        params.MutableOAuthToken()->SetToken("root@builtin");
+    } else {
+        params.MutableOAuthToken()->SetTokenSecretName("/Root/token");
+    }
+    config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT);
+    auto& storage = *config.MutableBootstrapStorage()->MutableExternalDataSource();
+    storage.SetPath("/Root/storage");
+    StoragePathId.ToProto(storage.MutablePathId());
+    auto replication = MakeIntrusive<TReplication>(ReplicationId, PathId, config, "/Root");
+    replication->SetState(state);
+    auto& bootstrap = replication->MutableBootstrap();
+    bootstrap.Phase = phase;
+    bootstrap.Id = "bootstrap-id";
+    bootstrap.Attempt = 1;
+    bootstrap.ExportId = exportId;
+    bootstrap.ImportId = importId;
+    return replication;
+}
+
+void ExpectLocalImportReleased(TActorEnv& env) {
+    env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+    env.ReplyImport<TEvImport::TEvCancelImportResponse>({}, Ydb::StatusIds::SUCCESS);
+    env.AllocateAndForward<TEvImport::TEvForgetImportRequest>({});
+    env.ReplyImport<TEvImport::TEvForgetImportResponse>({}, Ydb::StatusIds::SUCCESS);
+    UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
 }
 
 } // anonymous namespace
@@ -1438,7 +1513,118 @@ Y_UNIT_TEST_SUITE(BootstrapStorageResolver) {
         UNIT_ASSERT(!location);
     }
 }
+
 Y_UNIT_TEST_SUITE(BootstrapReleaseLifecycle) {
+    // A Done replication keeps no source connection once its release is over.
+    Y_UNIT_TEST(DoneDropsSourceConnectionAfterRelease) {
+        TActorEnv env;
+        TActorId proxy;
+        TActorId releaser;
+        bool poisoned = false;
+        auto cancel = env.Runtime.AddObserver<TEvYdbProxy::TEvCancelOperationRequest>([&](auto& ev) {
+            proxy = ev->GetRecipientRewrite();
+            releaser = ev->Sender;
+            ev.Reset();
+        });
+        auto poison = env.Runtime.AddObserver<TEvents::TEvPoison>([&](auto& ev) {
+            poisoned = poisoned || (proxy && ev->GetRecipientRewrite() == proxy);
+        });
+        auto replication = AutoImportReplication(true, TReplication::EState::Done, EPhase::Completed, 5, 0);
+        replication->SetDesiredState(TReplication::EState::Done);
+        env.Runtime.Register(new TReplicationHost(replication, env.Parent));
+        env.Runtime.WaitFor("the export cancel", [&] { return bool(proxy); });
+        UNIT_ASSERT(!poisoned);
+        env.Runtime.Send(releaser, proxy, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::NOT_FOUND)));
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+        env.Runtime.WaitFor("the source connection to be stopped", [&] { return poisoned; });
+        UNIT_ASSERT(!replication->GetYdbProxy());
+    }
+    // DONE, and a Done replication after a restart, release the local import without the source's secret.
+    Y_UNIT_TEST(DoneReleasesWithoutSourceCredentials) {
+        for (const auto state : {TReplication::EState::Paused, TReplication::EState::Done}) {
+            TActorEnv env;
+            auto replication = AutoImportReplication(false, state, EPhase::Completed, 5, 7);
+            replication->SetDesiredState(TReplication::EState::Done);
+            env.Runtime.Register(new TReplicationHost(replication, env.Parent));
+            ExpectLocalImportReleased(env);
+            UNIT_ASSERT_EQUAL(replication->GetState(), state);
+            UNIT_ASSERT(replication->GetBootstrap().Released);
+        }
+    }
+    // DONE before the import id was persisted, then a restart: the release still finds and ends the import.
+    Y_UNIT_TEST(DoneBeforeImportIdReleasesImport) {
+        TActorEnv env;
+        env.ServeStorage();
+        auto replication = AutoImportReplication(false, TReplication::EState::Done, EPhase::Importing, 5, 0);
+        replication->SetDesiredState(TReplication::EState::Done);
+        replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/source", "/Root/replica"));
+        auto& bootstrap = replication->MutableBootstrap();
+        bootstrap.Prefix = "seed/bootstrap-id/attempt-1";
+        bootstrap.Complete();
+        UNIT_ASSERT_EQUAL(bootstrap.Phase, EPhase::Completed);
+        UNIT_ASSERT_EQUAL(bootstrap.CreatePending, EPhase::Importing);
+
+        env.Runtime.Register(new TReplicationHost(replication, env.Parent));
+        ExpectImportLookup(env, Uid);
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/1", "/Root/replica"}}).Release());
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+        env.ReplyImport<TEvImport::TEvCancelImportResponse>({}, Ydb::StatusIds::SUCCESS);
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>({});
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>({}, Ydb::StatusIds::SUCCESS);
+        env.ExpectForward<TEvSchemeShard::TEvDescribeScheme>();
+        env.ReplyPathNotExist();
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+        UNIT_ASSERT(replication->GetBootstrap().Released);
+    }
+
+    // An ownership transfer after the create: the lookup matches the persisted creator and still ends the import.
+    Y_UNIT_TEST(OwnershipTransferKeepsLostImportOwn) {
+        TActorEnv env;
+        env.ServeStorage();
+        auto replication = AutoImportReplication(false, TReplication::EState::Done, EPhase::Importing, 5, 0);
+        replication->SetDesiredState(TReplication::EState::Done);
+        replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/source", "/Root/replica"));
+        auto& bootstrap = replication->MutableBootstrap();
+        bootstrap.Prefix = "seed/bootstrap-id/attempt-1";
+        bootstrap.ImportOwner = "alice@builtin";
+        bootstrap.Complete();
+
+        env.Runtime.Register(new TReplicationHost(replication, env.Parent));
+        ExpectImportLookup(env, Uid, false); // not the replication's current owner
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/1", "/Root/replica"}}, {.Owner = "alice@builtin"}).Release());
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+        env.ReplyImport<TEvImport::TEvCancelImportResponse>({}, Ydb::StatusIds::SUCCESS);
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>({});
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>({}, Ydb::StatusIds::SUCCESS);
+        env.ExpectForward<TEvSchemeShard::TEvDescribeScheme>();
+        env.ReplyPathNotExist();
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+        UNIT_ASSERT(replication->GetBootstrap().Released);
+    }
+
+    // An owner lookup error during a FORCE drop keeps the cleanup owed: nothing is removed until the import is ruled out.
+    Y_UNIT_TEST(DropWaitsForOwnerLookup) {
+        TActorEnv env;
+        env.ServeStorage();
+        auto replication = AutoImportReplication(false, TReplication::EState::Removing, EPhase::Importing, 0, 0);
+        replication->SetDropSourceCleanupAbandon(true);
+        replication->MutableBootstrap().Prefix = "seed/bootstrap-id/attempt-1";
+        env.Runtime.Register(new TReplicationHost(replication, env.Parent));
+        env.AllocateAndForward<TEvSchemeShard::TEvDescribeScheme>({});
+        env.ReplyPathNotExist();
+        UNIT_ASSERT(!env.Grab<TEvPrivate::TEvDropReplication>(env.Parent, TDuration::Seconds(30)));
+        UNIT_ASSERT(!replication->GetBootstrap().Released);
+        ExpectImportLookup(env, Uid);
+        env.ReplyPipe(ImportNotFound().Release());
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+        UNIT_ASSERT(replication->GetBootstrap().Released);
+        UNIT_ASSERT(env.Grab<TEvPrivate::TEvDropReplication>(env.Parent, TDuration::Minutes(1)));
+    }
+
     // A release that reports an error leaves the obligation owed, so it is run again before the destinations go.
     Y_UNIT_TEST(ReleaseErrorKeepsCleanupOwed) {
         TReplication::TBootstrap bootstrap;
@@ -1481,6 +1667,53 @@ Y_UNIT_TEST_SUITE(BootstrapReleaseLifecycle) {
         UNIT_ASSERT(!bootstrap.ResumesOnRetry());
         bootstrap.Phase = EPhase::Importing;
         UNIT_ASSERT(bootstrap.ResumesOnRetry());
+    }
+
+    // DROP before the export id was persisted, then a restart: the source's export is found and released.
+    Y_UNIT_TEST(DropBeforeExportIdReleasesExport) {
+        TActorEnv env;
+        env.ServeStorage();
+        std::optional<std::pair<TActorId, TActorId>> list, cancel, forget; // releaser, proxy
+        TString cancelled;
+        auto onList = env.Runtime.AddObserver<TEvYdbProxy::TEvListExportToS3OperationsRequest>([&](auto& ev) {
+            list.emplace(ev->Sender, ev->GetRecipientRewrite());
+            ev.Reset();
+        });
+        auto onCancel = env.Runtime.AddObserver<TEvYdbProxy::TEvCancelOperationRequest>([&](auto& ev) {
+            cancelled = OperationId(*ev->Get());
+            cancel.emplace(ev->Sender, ev->GetRecipientRewrite());
+            ev.Reset();
+        });
+        auto onForget = env.Runtime.AddObserver<TEvYdbProxy::TEvForgetOperationRequest>([&](auto& ev) {
+            forget.emplace(ev->Sender, ev->GetRecipientRewrite());
+            ev.Reset();
+        });
+        auto replication = AutoImportReplication(true, TReplication::EState::Removing, EPhase::Exporting, 0, 0);
+        replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/source", "/Root/replica"));
+        replication->MutableBootstrap().Prefix = "seed/bootstrap-id/attempt-1";
+        env.Runtime.Register(new TReplicationHost(replication, env.Parent));
+
+        env.Runtime.WaitFor("the export listing", [&] { return list.has_value(); });
+        env.Runtime.Send(list->first, list->second, ExportsListed({{42, {{"/Root/source", Attempt + "/1"}}}}));
+        env.Runtime.WaitFor("the export cancel", [&] { return cancel.has_value(); });
+        UNIT_ASSERT_VALUES_EQUAL(cancelled, ExportOperationId(42));
+        env.Runtime.Send(cancel->first, cancel->second, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+        env.Runtime.WaitFor("the export forget", [&] { return forget.has_value(); });
+        env.Runtime.Send(forget->first, forget->second, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+        const auto released = env.ExpectReleased();
+        UNIT_ASSERT(!released->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(released->Get()->ExportId, 0);
+    }
+
+    // FORCE gives up on the source, so it must not wait for the source's secret either.
+    Y_UNIT_TEST(ForceReleasesWithoutSourceCredentials) {
+        TActorEnv env;
+        auto replication = AutoImportReplication(false, TReplication::EState::Removing, EPhase::Importing, 5, 7);
+        replication->SetDropSourceCleanupAbandon(true);
+        env.Runtime.Register(new TReplicationHost(replication, env.Parent));
+        ExpectLocalImportReleased(env);
+        UNIT_ASSERT(env.Grab<TEvPrivate::TEvDropReplication>(env.Parent, TDuration::Minutes(1)));
     }
 }
 

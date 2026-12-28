@@ -287,6 +287,8 @@ public:
             IgnoreFunc(TEvRefreshCache);
             hFunc(TEvRetryBoard, Handle);
             hFunc(TEvStateStorage::TEvBoardInfo, Handle);
+            // An update from the previous subscription can arrive after re-enabling the cache.
+            hFunc(TEvStateStorage::TEvBoardInfoUpdate, Handle);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
             hFunc(NHealthCheck::TEvSelfCheckResult, Handle);
             hFunc(NHealthCheck::TEvSelfCheckRequestProto, Handle);

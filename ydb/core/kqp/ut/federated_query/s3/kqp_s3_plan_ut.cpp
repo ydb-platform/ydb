@@ -122,8 +122,8 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
                 WHERE hour <= {last_hour} AND value = "trololo"
                 LIMIT 1;
             )sql", "last_hour"_a = lastHour);
-            return queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx(),
-                TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
+            return queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx(), TExecuteQuerySettings().ExecMode(EExecMode::Explain))
+                .GetValueSync();
         };
 
         // One selected partition contains two files, below the compile-time limit.

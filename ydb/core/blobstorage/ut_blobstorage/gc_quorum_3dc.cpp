@@ -1415,10 +1415,11 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 }
             }
             if (type == TEv::EvVStatusResult) {
-                const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
+                auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
                 const auto& id = status.GetVDiskID();
                 if (id.GetGroupGeneration() == active && id.GetRing() == returning) {
-                    return false; // prevent automatic promotion before the simulated failure
+                    // Hold promotion but let CollectGarbage confirm the VDisk incarnation via VStatus.
+                    status.SetDurabilityReplicated(false);
                 }
                 if (id.GetGroupGeneration() == active && id.GetRing() == survivor && status.GetStatus() == NKikimrProto::OK) {
                     if (status.GetReplicated() && status.GetDurabilityReplicated()) {

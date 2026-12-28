@@ -1003,19 +1003,28 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         ui32 barriers = 0;
         ui32 target = 0;
         ui32 scans = 0;
-        // The bridge test cluster has no Node Broker. Model its initial snapshot and ordered barrier reply.
+        // Route the broker lookup to a local stand-in. The real pipe client must stay alive
+        // to receive the subscription and the subsequent barrier requests.
+        TActorId brokerPipe;
+        bool connected = false;
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvTabletPipe::EvClientConnected) {
-                const auto* connected = ev->Get<TEvTabletPipe::TEvClientConnected>();
-                if (connected->TabletId == MakeNodeBrokerID() && connected->Status != NKikimrProto::OK) {
-                    NKikimrNodeBroker::TVersionInfo version;
-                    version.SetSupportDeltaProtocol(true);
-                    auto reply = new TEvTabletPipe::TEvClientConnected(MakeNodeBrokerID(), NKikimrProto::OK,
-                        connected->ClientId, edge, true, false, 1, version.SerializeAsString());
-                    env.Runtime->Send(IEventHandle::Create(ev->Recipient, ev->Sender, reply), nodeId);
-                    return false;
-                }
-            } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->Type == TBroker::EvSubscribeNodesRequest) {
+            if (ev->GetTypeRewrite() == TEvTabletResolver::EvForward && nodeId == controller &&
+                    ev->Get<TEvTabletResolver::TEvForward>()->TabletID == MakeNodeBrokerID()) {
+                brokerPipe = ev->Sender;
+                auto reply = new TEvTabletResolver::TEvForwardResult(MakeNodeBrokerID(), edge, edge, 1);
+                env.Runtime->Send(IEventHandle::Create(brokerPipe, edge, reply, 0, ev->Cookie), nodeId);
+                return false;
+            } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvConnect && ev->Recipient == edge &&
+                    ev->Sender == brokerPipe) {
+                NKikimrNodeBroker::TVersionInfo version;
+                version.SetSupportDeltaProtocol(true);
+                auto reply = new TEvTabletPipe::TEvConnectResult(NKikimrProto::OK, MakeNodeBrokerID(),
+                    brokerPipe, edge, true, 1, version.SerializeAsString());
+                env.Runtime->Send(IEventHandle::Create(brokerPipe, edge, reply, 0, ev->Cookie), nodeId);
+                connected = true;
+                return false;
+            } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->GetRecipientRewrite() == brokerPipe &&
+                    ev->Type == TBroker::EvSubscribeNodesRequest) {
                 ev->DropRewrite();
                 subscription = ev->Get<TBroker::TEvSubscribeNodesRequest>()->Record.GetSeqNo();
                 NKikimrNodeBroker::TUpdateNodes update;
@@ -1026,7 +1035,8 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                 }
                 env.Runtime->Send(IEventHandle::Create(ev->Sender, edge, new TBroker::TEvUpdateNodes(update)), nodeId);
                 return false;
-            } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->Type == TBroker::EvSyncNodesRequest) {
+            } else if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend && ev->GetRecipientRewrite() == brokerPipe &&
+                    ev->Type == TBroker::EvSyncNodesRequest) {
                 ev->DropRewrite();
                 UNIT_ASSERT_VALUES_EQUAL(ev->Get<TBroker::TEvSyncNodesRequest>()->Record.GetSeqNo(), subscription);
                 if (lease == EWriterLease::Reissued && !barriers) {
@@ -1048,6 +1058,8 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
             return true;
         };
         env.RestartNode(8); // a disconnect makes BSC start watching leases
+        WaitUntil(env, [&] { return bool(brokerPipe); }, "controller resolves Node Broker");
+        WaitUntil(env, [&] { return connected; }, "controller connects to Node Broker");
         WaitUntil(env, [&] { return subscription != 0; }, "controller subscribes to Node Broker");
         env.Sim(TDuration::Seconds(30));
         SwitchPileState(env, 1, NKikimrBridge::TClusterState::HOT_STANDBY);

@@ -370,6 +370,14 @@ TEST(TableTest, ChangefeedTopicPartitioningModeRoundTrip) {
         unspecified.SerializeTo(proto);
         EXPECT_EQ(proto.topic_partitioning_mode(), Ydb::Table::ChangefeedTopicPartitioningMode::MODE_UNSPECIFIED);
     }
+
+    Ydb::Table::Changefeed unknownProto;
+    unspecified.SerializeTo(unknownProto);
+    unknownProto.set_topic_partitioning_mode(static_cast<Ydb::Table::ChangefeedTopicPartitioningMode::Mode>(100));
+    const auto unknown = TProtoAccessor::FromProto(unknownProto);
+    EXPECT_EQ(unknown.GetTopicPartitioningMode(), EChangefeedTopicPartitioningMode::Unknown);
+    unknown.SerializeTo(unknownProto);
+    EXPECT_EQ(unknownProto.topic_partitioning_mode(), Ydb::Table::ChangefeedTopicPartitioningMode::MODE_UNSPECIFIED);
 }
 
 TEST(TableTest, ZstdColumnFamilyRequests) {

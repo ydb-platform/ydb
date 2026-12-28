@@ -2752,7 +2752,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             Server = MakeIntrusive<Tests::TServer>(settings);
         }
 
-        TAutoPtr<TResult> Authorize(const TString& ticket, std::vector<TEvAuthorizeTicket::TEntry> entries) {
+        TAutoPtr<TResult> Authorize(const TString& ticket, std::vector<TBatch::TEntry> entries) {
             auto* runtime = Server->GetRuntime();
             const auto sender = runtime->AllocateEdgeActor();
             auto request = MakeHolder<TBatch>(ticket, TEvAuthorizeTicket::TTraceContext{PEER_NAME, REQUEST_ID});
@@ -2764,7 +2764,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             return response->Release();
         }
 
-        static bool SameEntry(const TEvAuthorizeTicket::TEntry& lhs, const TEvAuthorizeTicket::TEntry& rhs) {
+        static bool SameEntry(const TBatch::TEntry& lhs, const TBatch::TEntry& rhs) {
             const auto samePermission = [](const auto& a, const auto& b) {
                 return a.Permission == b.Permission && a.Required == b.Required;
             };
@@ -2790,7 +2790,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             {{Read}, Folder2},
         });
         UNIT_ASSERT_C(!result->HasError(), result->Error);
-        const std::vector<TEvAuthorizeTicket::TEntry> expected = {
+        const std::vector<TBatch::TEntry> expected = {
             {{Read}, Folder2},
             {TPermissions{Read, View}, Folder2},
             {{RequiredRead}, Folder2},
@@ -2807,7 +2807,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
     Y_UNIT_TEST_F(BulkAuthorizeTicketAllPermissionsGranted, TSetup) {
         AccessService.BulkAuthorizeData["anonymous"].Response.mutable_subject()->mutable_anonymous_account();
 
-        const std::vector<TEvAuthorizeTicket::TEntry> entries = {{TPermissions{RequiredRead, View}, Folder2}};
+        const std::vector<TBatch::TEntry> entries = {{TPermissions{RequiredRead, View}, Folder2}};
         for (const auto* ticket : {"user1", "anonymous"}) {
             auto result = Authorize(ticket, entries);
             UNIT_ASSERT_C(!result->HasError(), result->Error);

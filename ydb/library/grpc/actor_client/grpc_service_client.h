@@ -6,6 +6,7 @@
 #include <library/cpp/digest/crc32c/crc32c.h>
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_client_low.h>
 #include <ydb/library/services/services.pb.h>
+#include <util/generic/singleton.h>
 #include <util/string/ascii.h>
 #include <memory>
 #include "grpc_service_settings.h"
@@ -85,8 +86,17 @@ public:
     void MakeCall(typename TCallType::TRequestEventType::TPtr ev, TMonotonic deadline = TMonotonic::Max()) {
         using TRequestType = decltype(typename TCallType::TRequestEventType().Request);
         using TResponseType = decltype(typename TCallType::TResponseEventType().Response);
-        const auto& requestId = ev->Get()->RequestId;
-        const auto& peerName = ev->Get()->PeerName;
+        // HTTP headers can contain tabs, but non-binary gRPC metadata must be printable ASCII.
+        const auto validMetadataOrEmpty = [](const TString& value) -> const TString& {
+            for (unsigned char c : value) {
+                if (c < 0x20 || c > 0x7e) {
+                    return Default<TString>();
+                }
+            }
+            return value;
+        };
+        const auto& requestId = validMetadataOrEmpty(ev->Get()->RequestId);
+        const auto& peerName = validMetadataOrEmpty(ev->Get()->PeerName);
         const TRequestType& request = ev->Get()->Request;
         NYdbGrpc::TCallMeta meta;
         if (auto token = ev->Get()->Token) {

@@ -80,6 +80,7 @@ class TJsonTenantInfo : public TViewerPipeClient {
     NKikimrViewer::TTenantInfo Result;
 
     static constexpr auto MetadataPermission = "ydb.schemas.getMetadata";
+    THashMap<TString, size_t> PendingChecksByDatabase;
 
     struct TStorageQuota {
         uint64 SoftQuota = 0;
@@ -135,7 +136,7 @@ public:
     }
 
 private:
-    bool FillAccessEntries(TEvTicketParser::TEvBulkAuthorizeTicket& request) const {
+    bool FillAccessEntries(TEvTicketParser::TEvBulkAuthorizeTicket& request) {
         const auto& databases = PostData["databases"].GetArray();
         if (databases.empty() || databases.size() > TEvTicketParser::TEvBulkAuthorizeTicket::MaxPermissions) {
             return false;
@@ -148,6 +149,7 @@ private:
             if (StripString(databaseId).empty() || StripString(folderId).empty()) {
                 return false;
             }
+            ++PendingChecksByDatabase[databaseId];
             request.Entries.push_back({
                 {TEvTicketParser::TEvAuthorizeTicket::Required(MetadataPermission)},
                 {{"database_id", databaseId}, {"folder_id", folderId}},
@@ -203,10 +205,10 @@ private:
         NJson::TJsonValue json;
         auto& allowed = json["allowed_database_ids"];
         allowed.SetType(NJson::JSON_ARRAY);
-        THashSet<TString> emitted;
+        // TicketParser returns one entry per granted input pair, including duplicates.
         for (const auto& entry : result.GrantedEntries) {
             for (const auto& [name, value] : entry.Attributes) {
-                if (name == "database_id" && emitted.insert(value).second) {
+                if (name == "database_id" && --PendingChecksByDatabase.at(value) == 0) {
                     allowed.AppendValue(value);
                 }
             }
@@ -1637,7 +1639,7 @@ public:
                                             folder_id: {type: string, minLength: 1}
             responses:
                 200:
-                    description: Databases accessible to the subject
+                    description: A database ID is returned only if access is granted in every folder specified for that database.
                     content:
                         application/json:
                             schema:

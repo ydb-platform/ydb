@@ -144,9 +144,14 @@ namespace NKikimr {
             static constexpr size_t MaxPermissions = 1000;
             static constexpr TDuration Timeout = TDuration::Seconds(10);
 
+            struct TEntry {
+                TStackVec<TEvAuthorizeTicket::TPermission, 1> Permissions;
+                TStackVec<std::pair<TString, TString>, 2> Attributes;
+            };
+
             TString Ticket;
             TEvAuthorizeTicket::TTraceContext TraceContext;
-            std::vector<TEvAuthorizeTicket::TEntry> Entries;
+            std::vector<TEntry> Entries;
 
             TEvBulkAuthorizeTicket(TString ticket, TEvAuthorizeTicket::TTraceContext traceContext)
                 : Ticket(std::move(ticket))
@@ -242,9 +247,9 @@ namespace NKikimr {
         {
             // Return only granted permissions. Entry and permission order is unspecified.
             // Omit entries with no grants or any denied required permission.
-            std::vector<TEvAuthorizeTicket::TEntry> GrantedEntries;
+            std::vector<TEvBulkAuthorizeTicket::TEntry> GrantedEntries;
 
-            TEvBulkAuthorizeTicketResult(const TString& ticket, std::vector<TEvAuthorizeTicket::TEntry> grantedEntries)
+            TEvBulkAuthorizeTicketResult(const TString& ticket, std::vector<TEvBulkAuthorizeTicket::TEntry> grantedEntries)
                 : TAuthorizeTicketResultBase(ticket)
                 , GrantedEntries(std::move(grantedEntries))
             {

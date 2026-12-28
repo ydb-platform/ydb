@@ -9661,7 +9661,7 @@ struct TSetup {
         AccessService.AllowedServicePermissions = {{"viewer-ydb.developerApi.get", "folder"}};
         AccessService.AllowedUserPermissions = {"database-ydb.developerApi.get", "monitoring-ydb.developerApi.get",
             "admin-ydb.developerApi.get", "subject-ydb.schemas.getMetadata"};
-        AccessService.AllowedResourceIds = {"gizmo", "db-2"};
+        AccessService.AllowedResourceIds = {"gizmo", "db-2", "allowed-folder"};
         // Exclude the monitoring service's authorization of the caller.
         AccessService.CaptureBulkAuthorizePermission = "ydb.schemas.getMetadata";
 
@@ -9765,6 +9765,24 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
         }
     }
 
+    Y_UNIT_TEST(InvalidTraceHeaders) {
+        TSetup setup;
+        TStringStream response;
+        const auto status = setup.Http.DoPost("/viewer/tenantinfo", Batch, &response, {
+            {"Content-Type", "application/json"},
+            {"Authorization", "viewer@builtin"},
+            {"X-YaCloud-SubjectToken", "subject"},
+            {"X-Request-Id", "request\tid"},
+            {"X-Forwarded-For", "127.0.\t0.1"},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(status, HTTP_OK);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
+            UNIT_ASSERT(setup.AccessService.CapturedRequestId.empty());
+            UNIT_ASSERT(setup.AccessService.CapturedXUserIP.empty());
+        }
+    }
+
     Y_UNIT_TEST(CallerAccessWithoutExtraSidsControl) {
         TSetup setup(/* enableExtraSidsControl */ false);
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
@@ -9822,13 +9840,15 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
         UNIT_ASSERT(setup.Result["allowed_database_ids"] == NJson::TJsonArray{});
 
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(R"({"databases":[
+            {"database_id":"db-1","folder_id":"denied-folder"},
+            {"database_id":"db-1","folder_id":"allowed-folder"},
             {"database_id":"db-2","folder_id":"folder-1"},
             {"database_id":"db-2","folder_id":"folder-1"},
             {"database_id":"db-2","folder_id":"folder-2"}
         ]})"), HTTP_OK);
         UNIT_ASSERT(setup.Result["allowed_database_ids"] == NJson::TJsonArray{"db-2"});
         with_lock (setup.AccessService.MetadataMutex) {
-            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.back().actions().items_size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.back().actions().items_size(), 4);
         }
     }
 

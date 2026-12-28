@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
@@ -338,6 +339,14 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnS
 
 std::shared_ptr<arrow::RecordBatch> MakeHappyPathBatch() {
     return MakeTestBatch<arrow::UInt64Type>({ "id" }, std::vector<uint64_t>{ 42 });
+}
+
+i64 ReadUploadRequests(TTestBasicRuntime& runtime) {
+    return GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")
+        ->GetSubgroup("subsystem", "columnshard")
+        ->GetSubgroup("module_id", "CSUpload")
+        ->GetCounter("Deriviative/Requests", true)
+        ->Val();
 }
 
 using TFakeShardWriteResultFactory = std::function<std::unique_ptr<NEvents::TDataEvents::TEvWriteResult>(ui64 shardTabletId)>;

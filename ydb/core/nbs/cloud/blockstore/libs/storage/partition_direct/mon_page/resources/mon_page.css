@@ -111,6 +111,21 @@
 .chaos-toggle-off {
     background-color: #d9534f;
 }
+.chaos-btn {
+    padding: 1px 6px;
+    margin-right: 4px;
+    border: 1px solid #888;
+    border-radius: 2px;
+    cursor: pointer;
+    font-size: 0.85em;
+    vertical-align: middle;
+}
+.chaos-btn-off {
+    background-color: #d9534f;
+}
+.chaos-btn-lost {
+    background-color: #f0ad4e;
+}
 
 .lat-controls {
     margin: 0.5em 0;

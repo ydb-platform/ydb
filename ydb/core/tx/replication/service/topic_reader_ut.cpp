@@ -1,4 +1,4 @@
-#include "topic_reader.h"
+#include "topic_reader_ut.h"
 #include "worker.h"
 
 #include <ydb/core/testlib/basics/appdata.h>

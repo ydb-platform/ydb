@@ -1,5 +1,7 @@
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/library/yql/dq/runtime/dq_async_output.h>
 #include <ydb/library/yql/dq/runtime/dq_columns_resolve.h>
+#include <ydb/library/yql/dq/runtime/dq_input_channel.h>
 #include <ydb/library/yql/dq/runtime/dq_output_channel.h>
 #include <ydb/library/yql/dq/runtime/dq_output_consumer.h>
 #include <ydb/library/yql/dq/runtime/dq_transport.h>
@@ -8,6 +10,9 @@
 #include <yql/essentials/public/udf/udf_value.h>
 #include <yql/essentials/minikql/computation/mkql_value_builder.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
+
+#include <arrow/array/util.h>
+#include <arrow/scalar.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -222,6 +227,7 @@ void ConsumeRow(const TTestContext& ctx, TUnboxedValueBatch&& row, const IDqOutp
 }
 
 void TestSingleRead(TTestContext& ctx) {
+    auto quota = std::make_shared<TGuaranteeQuotaManager>(1_MB, 1_MB);
     TDqChannelSettings settings = {
         .RowType = ctx.GetOutputType(),
         .HolderFactory = &ctx.HolderFactory,
@@ -230,6 +236,8 @@ void TestSingleRead(TTestContext& ctx) {
         .Level = TCollectStatsLevel::Profile,
         .TransportVersion = ctx.TransportVersion,
         .MaxStoredBytes = 1000,
+        .ChannelQuotaManager = quota,
+        .EnableArrowQuotedAllocator = true,
         .MaxChunkBytes = 200
     };
 
@@ -245,9 +253,12 @@ void TestSingleRead(TTestContext& ctx) {
     UNIT_ASSERT_VALUES_EQUAL(10, ch->GetPushStats().Rows);
     UNIT_ASSERT_VALUES_EQUAL(0, ch->GetPopStats().Chunks);
     UNIT_ASSERT_VALUES_EQUAL(0, ch->GetPopStats().Rows);
+    // Regular rows still reserve their full packed size with the quoted Arrow allocator.
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), ch->GetPopStats().MaxMemoryUsage);
 
     TDqSerializedBatch data;
     UNIT_ASSERT(ch->Pop(data));
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), 0);
 
     UNIT_ASSERT_VALUES_EQUAL(10, data.RowCount());
 
@@ -688,6 +699,99 @@ Y_UNIT_TEST(ChunkSizeLimit) {
 }
 
 Y_UNIT_TEST_SUITE(DqOutputWideChannelTests) {
+
+void TestBlockChannelQuota(bool quotedArrow, EChannelWidth width = WIDE_CHANNEL) {
+    TTestContext ctx(width, NDqProto::DATA_TRANSPORT_OOB_PICKLE_1_0);
+    TType* types[] = {
+        TBlockType::Create(TDataType::Create(NUdf::TDataType<i32>::Id, ctx.TypeEnv), TBlockType::EShape::Many, ctx.TypeEnv),
+        TBlockType::Create(TDataType::Create(NUdf::TDataType<ui64>::Id, ctx.TypeEnv), TBlockType::EShape::Scalar, ctx.TypeEnv)
+    };
+    TStructMember members[] = {{"_yql_block_length", types[1]}, {"x", types[0]}};
+    TType* rowType;
+    if (ctx.IsWide) {
+        rowType = TMultiType::Create(2, types, ctx.TypeEnv);
+    } else {
+        rowType = TStructType::Create(2, members, ctx.TypeEnv);
+    }
+    const ui64 limit = quotedArrow ? 2 * BlockMetadataSize : 1_MB;
+    auto quota = std::make_shared<TGuaranteeQuotaManager>(limit, limit);
+    TDqChannelSettings settings = {
+        .RowType = rowType,
+        .HolderFactory = &ctx.HolderFactory,
+        .Level = TCollectStatsLevel::Profile,
+        .TransportVersion = ctx.TransportVersion,
+        .MaxStoredBytes = 1_KB,
+        .ChannelQuotaManager = quota,
+        .EnableArrowQuotedAllocator = quotedArrow,
+        .MaxChunkBytes = 3_KB
+    };
+    auto output = CreateDqOutputChannel(settings);
+    auto input = CreateDqInputChannel(settings, ctx.TypeEnv);
+
+    // One block in the packer, then two blocks in one packed batch.
+    constexpr ui64 rows = 512;
+    auto array = arrow::MakeArrayFromScalar(arrow::Int32Scalar(1), rows);
+    UNIT_ASSERT(array.ok());
+    for (ui64 i = 1; i <= 2; ++i) {
+        NUdf::TUnboxedValue values[] = {
+            ctx.HolderFactory.CreateArrowBlock(arrow::Datum(*array)),
+            ctx.HolderFactory.CreateArrowBlock(arrow::Datum(std::make_shared<arrow::UInt64Scalar>(rows)))
+        };
+        if (ctx.IsWide) {
+            output->WidePush(values, 2);
+        } else {
+            NUdf::TUnboxedValue* items;
+            NUdf::TUnboxedValue value = ctx.Vb.NewArray(2, items);
+            items[0] = std::move(values[1]);
+            items[1] = std::move(values[0]);
+            output->Push(std::move(value));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(output->UpdateFillLevel(), HardLimit);
+        UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), quotedArrow ? i * BlockMetadataSize : output->GetPopStats().MaxMemoryUsage);
+    }
+
+    TDqSerializedBatch data;
+    UNIT_ASSERT(output->Pop(data));
+    UNIT_ASSERT_VALUES_EQUAL(data.ChunkCount(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(data.RowCount(), 2 * rows);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), 0);
+    const auto bytes = data.Size();
+    const auto expected = quotedArrow ? 2 * BlockMetadataSize : bytes;
+    UNIT_ASSERT_VALUES_EQUAL(output->GetPopStats().Bytes, bytes);
+    auto pending = data;
+    input->Push(std::move(data));
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), expected);
+    UNIT_ASSERT(input->GetFreeSpace() < 0);
+    input->PauseByCheckpoint(); // deserialize while holding both blocks
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), expected);
+    UNIT_ASSERT_VALUES_EQUAL(input->GetStoredBytes(), bytes);
+
+    TUnboxedValueBatch batch(settings.RowType);
+    TMaybe<TInstant> watermark;
+    UNIT_ASSERT(input->Pop(batch, watermark));
+    UNIT_ASSERT_VALUES_EQUAL(batch.RowCount(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(input->GetPopStats().Bytes, bytes);
+    UNIT_ASSERT_VALUES_EQUAL(input->GetPopStats().Rows, 2 * rows);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), 0);
+
+    input->ResumeByCheckpoint();
+    input->Push(std::move(pending));
+    input->PauseByCheckpoint();
+    input.Reset();
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetCurrentQuota(), 0);
+}
+
+Y_UNIT_TEST(BlockChannelQuota) {
+    TestBlockChannelQuota(true);
+}
+
+Y_UNIT_TEST(BlockChannelQuotaDisabled) {
+    TestBlockChannelQuota(false);
+}
+
+Y_UNIT_TEST(LegacyStructBlockChannelQuota) {
+    TestBlockChannelQuota(true, NARROW_CHANNEL);
+}
 
 Y_UNIT_TEST(SingleRead) {
     TTestContext ctx(WIDE_CHANNEL);

@@ -69,7 +69,7 @@ public:
 
     void Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
         if (EventsQueue.HandleUndelivered(ev) == NYql::NDq::TRetryEventsQueue::ESessionState::SessionClosed) {
-            Send(ClientEdgeActorId, new TEvPrivate::TEvDisconnect());
+            Send(ClientEdgeActorId, NActors::NewEvent<TEvPrivate::TEvDisconnect>());
         }
     }
 
@@ -641,7 +641,7 @@ Y_UNIT_TEST_SUITE(TRetryEventsQueueTest) {
     Y_UNIT_TEST(SendDisconnectAfterPoisonPill) {
         TRuntime runtime;
 
-        runtime.Runtime.Send(new IEventHandle(runtime.ClientActorId, runtime.ClientEdgeActorId, new TEvPrivate::TEvSend()));
+        runtime.Runtime.Send(IEventHandle::Create(runtime.ClientActorId, runtime.ClientEdgeActorId, NActors::NewEvent<TEvPrivate::TEvSend>()));
 
         TEvDqCompute::TEvInjectCheckpoint::TPtr event =
             runtime.Runtime.GrabEdgeEvent<TEvDqCompute::TEvInjectCheckpoint>(runtime.ServerEdgeActorId);

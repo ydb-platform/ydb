@@ -554,6 +554,8 @@ namespace NKikimr::NBsController {
             MakeStoragePoolGroupsBridged(id);
         } else {
             MakeStoragePoolGroupsOrdinary(id, cmd.GetRetainPileName());
+            // the pile may have been waiting only for the parts that don't need to be synced anymore
+            Callbacks.push_back([&self = Self] { self.CheckUnsyncedBridgePiles(); });
         }
         Callbacks.push_back([&self = Self] { self.CheckBridgeGroupModes(); });
     }

@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         client.Generation = 1;
         client.PartitionId = PartitionId0;
         client.Offset = 1000;
-        Runtime.Send(new IEventHandle(RowDispatcher, session, new TEvRowDispatcher::TEvSessionStatistic(stat)));
+        Runtime.Send(IEventHandle::Create(RowDispatcher, session, NActors::NewEvent<TEvRowDispatcher::TEvSessionStatistic>(stat)));
 
         auto event = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvStatistics>(ReadActorId1, TDuration::Seconds(5));
         UNIT_ASSERT(event);
@@ -383,7 +383,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
 
         client.Generation = 2;
         client.Offset = 10;
-        Runtime.Send(new IEventHandle(RowDispatcher, session, new TEvRowDispatcher::TEvSessionStatistic(stat)));
+        Runtime.Send(IEventHandle::Create(RowDispatcher, session, NActors::NewEvent<TEvRowDispatcher::TEvSessionStatistic>(stat)));
         Runtime.WaitFor("current generation statistics", [&] {
             auto current = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvStatistics>(ReadActorId1, TDuration::Seconds(5));
             if (!current || !current->Get()->Record.PartitionSize()) {
@@ -402,7 +402,8 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         ExpectStartSession(firstSession);
         ExpectStartSession(secondSession);
 
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 1)));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 1)));
         Runtime.GrabEdgeEvent<NActors::TEvents::TEvPing>(Coordinator1);
 
         TSet<TActorId> children;
@@ -438,7 +439,8 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         block->MutableProbeDesc()->SetProvider("FQ_ROW_DISPATCHER_PROVIDER");
         block->AddAction()->MutableLogAction();
         manager.New("first_coordinator", query);
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 0)));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 0)));
         Runtime.GrabEdgeEvent<NActors::TEvents::TEvPing>(Coordinator1);
     }
 
@@ -485,10 +487,13 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
     }
 
     Y_UNIT_TEST_F(CoordinatorSubscribe, TFixture) {
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 10)));
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(Coordinator2, 9)));   // ignore
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 10)));
+        Runtime.Send(IEventHandle::Create(
+            RowDispatcher, EdgeActor, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator2, 9)));   // ignore
 
-        Runtime.Send(new IEventHandle(RowDispatcher, ReadActorId1, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, ReadActorId1, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe>()));
 
         auto eventHolder = Runtime.GrabEdgeEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(ReadActorId1);
         UNIT_ASSERT(eventHolder.Get() != nullptr);
@@ -496,10 +501,13 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
     }
 
     Y_UNIT_TEST_F(CoordinatorSubscribeBeforeCoordinatorChanged, TFixture) {
-        Runtime.Send(new IEventHandle(RowDispatcher, ReadActorId1, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe));
-        Runtime.Send(new IEventHandle(RowDispatcher, ReadActorId2, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, ReadActorId1, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe>()));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, ReadActorId2, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe>()));
 
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 0)));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 0)));
 
         auto eventHolder = Runtime.GrabEdgeEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(ReadActorId1);
         UNIT_ASSERT(eventHolder.Get() != nullptr);

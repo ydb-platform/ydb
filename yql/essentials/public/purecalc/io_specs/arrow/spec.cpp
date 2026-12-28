@@ -3,7 +3,7 @@
 #include <yql/essentials/public/purecalc/interface/arrow.h>
 
 #include <yql/essentials/public/udf/arrow/udf_arrow_helpers.h>
-#include <yql/essentials/utils/yql_panic.h>
+#include <util/generic/yexception.h>
 
 #include <utility>
 #include <type_traits>
@@ -302,7 +302,7 @@ public:
         TUnboxedValue value;
 
         auto status = WorkerHolder_->Fetch(value);
-        YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
+        Y_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
 
         if (status == EFetchStatus::Finish) {
             Converter_.Finish();
@@ -398,8 +398,8 @@ public:
 template <typename TWorker>
 void PrepareWorkerImpl(const TArrowInputSpec& inputSpec, TWorker* worker,
                        TVector<THolder<TArrowIStreamImpl>>&& streams) {
-    YQL_ENSURE(worker->GetInputsCount() == streams.size(),
-               "number of input streams should match number of inputs provided by spec");
+    Y_ENSURE(worker->GetInputsCount() == streams.size(),
+             "number of input streams should match number of inputs provided by spec");
 
     auto allocatorGuard = worker->BindAllocator();
     for (ui32 i = 0; i < streams.size(); i++) {

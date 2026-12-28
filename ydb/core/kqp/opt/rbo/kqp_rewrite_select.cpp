@@ -1812,14 +1812,47 @@ bool OrdersByVectorMetric(const TExprNode& item) {
     return false;
 }
 
-void CheckSearchFunctions(const TExprNode::TPtr& item, const TExprNode::TPtr& from, bool hasLimit,
-                          const TKqpOptimizeContext& kqpCtx) {
+// SQL translates INSERT/UPSERT ... VALUES through a generated SELECT *.
+// Its identity projection must leave PG values to the write constraint checks.
+bool IsValuesWrapper(const TExprNode& item, const TExprNode::TPtr& from, const TExprContext& ctx) {
+    if (!from || from->Child(1)->ChildrenSize() != 1 || HasSetting(item.Tail(), "distinct_all")) {
+        return false;
+    }
+    const auto& source = from->Child(1)->Head().Head();
+    if (!source.IsCallable("YqlSelect")) {
+        return false;
+    }
+    const auto& items = GetSetting(source.Head(), "set_items")->Tail();
+    const auto result = GetSetting(item.Tail(), "result");
+    if (items.ChildrenSize() != 1 || !GetSetting(items.Head().Tail(), "values") || !result || result->Tail().ChildrenSize() != 1) {
+        return false;
+    }
+    const auto& projection = result->Tail().Head();
+    return projection.Head().IsList() && projection.Pos(ctx) == projection.Head().Pos(ctx);
+}
+
+void CheckSelectSupport(const TExprNode::TPtr& item, const TExprNode::TPtr& from, bool hasLimit,
+                        const TKqpOptimizeContext& kqpCtx, const TExprContext& ctx) {
+    // A PG value used as a DISTINCT key can otherwise fail in MiniKQL after compilation.
+    const auto isPg = [](const TTypeAnnotationNode* type) {
+        return type && RemoveOptionalType(type)->GetKind() == ETypeAnnotationKind::Pg;
+    };
+    constexpr TStringBuf pgError = "PG types in SELECT require the YQL optimizer";
+    // SELECT * can project the entire row without a Member expression for each column.
+    if (const auto type = item->GetTypeAnn()) {
+        const auto* row = type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+        if (std::ranges::any_of(row->GetItems(), isPg, &TItemExprType::GetItemType)) {
+            Y_ENSURE(IsValuesWrapper(*item, from, ctx), pgError);
+        }
+    }
+
     // Check each SELECT against its own FROM, including separate UNION arms.
     bool hasVectorMetric = false;
     VisitExpr(item, [&](const TExprNode::TPtr& expr) {
         if (IsNestedSelectNode(expr)) {
             return false;
         }
+        Y_ENSURE(!isPg(expr->GetTypeAnn()), pgError);
         Y_ENSURE(!expr->IsCallable("HybridRank"), "HybridRank requires the YQL optimizer");
         if (from && TCoJsonQueryBase::Match(expr.Get())) {
             Y_ENSURE(!JsonReadsRowTable(expr->Head(), *from, kqpCtx), "JSON functions on row tables require the YQL optimizer");
@@ -2301,7 +2334,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         auto correlatedCols = GetSetting(setItem->Tail(), "final_ext_types");
 
         auto from = GetSetting(setItem->Tail(), "from");
-        CheckSearchFunctions(setItem, from, bool(limit), kqpCtx);
+        CheckSelectSupport(setItem, from, bool(limit), kqpCtx, ctx);
         THashMap<TString, TExprNode::TPtr> aliasToInputMap;
         TVector<TExprNode::TPtr> inputsInOrder;
         TVector<TString> fromAliases;

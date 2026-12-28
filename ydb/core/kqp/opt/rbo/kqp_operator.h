@@ -1421,6 +1421,10 @@ public:
     // Lookup keys can be null: they are key columns of rows found in another table, e.g. the primary key
     // of rows found in an index, and the primary key can have nulls.
     bool AllowNullKeys = false;
+    // The join lookup emits its rows in the order of its input: a plan above it relies on that order.
+    bool KeepRowsOrder = false;
+    // Input rows per fetch, so a limit above the ordered stream can stop it after a few fetches.
+    std::optional<ui64> MaxRowsProcessing;
     // The input is a lookup in join mode too, and the rows it fetches are the lookup keys of this one:
     // e.g. this lookup fetches main table rows by the primary key found in an index. Both lookups share
     // the left rows, so a single lookup join consumes the result of the chain.

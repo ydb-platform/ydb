@@ -38,6 +38,22 @@ namespace NKikimr {
             str << "}";
         }
 
+        static bool IsValidIndexResult(const NKikimrBlobStorage::TQueryResult& result, const TLogoBlobID& id,
+                const TVDiskIdShort& vdisk, const TBlobStorageGroupInfo& info) {
+            if (!result.HasBlobID() || !result.HasStatus() || !id || !id.BlobSize() || id.PartId() ||
+                    !TErasureType::IsCrcModeValid(id.CrcMode()) || !info.GetTopology().BelongsToSubgroup(vdisk, id.Hash())) {
+                return false;
+            }
+            for (ui32 part : result.GetParts()) {
+                if (!part || part > info.Type.TotalPartCount()) {
+                    return false;
+                }
+            }
+            const auto status = result.GetStatus();
+            return status == NKikimrProto::OK || status == NKikimrProto::NODATA || status == NKikimrProto::NOT_YET ||
+                status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE;
+        }
+
         void UpdateFromResponseData(const NKikimrBlobStorage::TQueryResult& result, const TVDiskID& vdisk,
                 const TBlobStorageGroupInfo *info) {
             // ensure that we have blob id set in reply and that it matches stored one, which we are processing

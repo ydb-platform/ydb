@@ -590,6 +590,34 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         }
     }
 
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterNonAsciiKey) {
+        auto stats = BuildStats({ { R"("ключ"."a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, R"($."ключ".a[0])"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0]"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterNonAsciiKey) {
+        auto stats = BuildStats({ { R"("ключ")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, R"($."ключ".a)"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.a"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterLineBreak) {
+        auto stats = BuildStats({ { R"("ключ"."a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.\"ключ\"\n.a[0]"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0]"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterCrLf) {
+        auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.a\r\n.b"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.b"}));
+    }
+
     void CheckMostSpecificStoredPath(const std::initializer_list<std::pair<TStringBuf, TStringBuf>>& columns, const TStringBuf otherName,
         const TStringBuf otherValue, const TStringBuf path, const TStringBuf expected) {
         auto array = BuildArrayWithStoredPaths(columns, otherName, otherValue);

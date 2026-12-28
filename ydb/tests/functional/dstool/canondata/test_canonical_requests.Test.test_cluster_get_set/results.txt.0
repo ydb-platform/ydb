@@ -16,7 +16,8 @@ Exit Status: 0
     "DatabaseSpaceBlockColor": "YELLOW",
     "DatabaseSpaceUnblockColor": "LIGHT_YELLOW",
     "BridgeSyncTotalRateBytesPerSecond": 0,
-    "BridgeSyncMaxSyncers": 64
+    "BridgeSyncMaxSyncers": 64,
+    "BridgeSyncVerticalSlots": 0
   }
 ]
 ===== grpc_calls =====

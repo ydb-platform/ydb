@@ -55,7 +55,7 @@ Ydb::Topic::CreateTopicRequest BuildCreateTopicTx(
         consumerType->mutable_receive_message_delay()->set_nanos(params.DefaultDelayMessageTimeMs % 1000 * 1000000);
     }
     if (params.DefaultProcessingTimeoutSeconds) {
-        consumerType->mutable_default_processing_timeout()->set_seconds(params.DefaultProcessingTimeoutSeconds);
+        consumerType->mutable_default_processing_timeout()->set_seconds(*params.DefaultProcessingTimeoutSeconds);
     }
     if (params.DefaultReceiveMessageWaitTimeMs) {
         consumerType->mutable_receive_message_wait_time()->set_seconds(params.DefaultReceiveMessageWaitTimeMs / 1000);

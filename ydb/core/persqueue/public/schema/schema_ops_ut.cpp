@@ -1171,6 +1171,58 @@ Y_UNIT_TEST(AlterEnableAutopartitioningAndServiceConsumerGuards) {
     }
 }
 
+Y_UNIT_TEST(ConcurrentAltersRetryAndSucceed) {
+    auto setup = CreateSetup("CoreConcurrentAlters");
+    auto& runtime = setup->GetRuntime();
+    const TString path = "/Root/topic_concurrent_alters";
+
+    {
+        auto request = MakeCreateTopicRequest(path);
+        request.clear_consumers();
+        auto* consumer = request.add_consumers();
+        consumer->set_name("shared_c");
+        consumer->mutable_shared_consumer_type();
+        AssertStatus(DoCreate(runtime, request), Ydb::StatusIds::SUCCESS);
+    }
+
+    auto makeWaitTimeAlter = [&](ui32 seconds) {
+        Ydb::Topic::AlterTopicRequest request;
+        request.set_path(path);
+        auto* alter = request.add_alter_consumers();
+        alter->set_name("shared_c");
+        alter->mutable_alter_shared_consumer_type()->mutable_set_receive_message_wait_time()->set_seconds(seconds);
+        return request;
+    };
+
+    auto firstEdge = runtime.AllocateEdgeActor();
+    auto secondEdge = runtime.AllocateEdgeActor();
+    runtime.Register(CreateAlterTopicActor(firstEdge, {
+        .Database = "/Root",
+        .Request = makeWaitTimeAlter(1),
+        .UserToken = nullptr,
+        .Cookie = 0,
+    }));
+    runtime.Register(CreateAlterTopicActor(secondEdge, {
+        .Database = "/Root",
+        .Request = makeWaitTimeAlter(2),
+        .UserToken = nullptr,
+        .Cookie = 0,
+    }));
+
+    auto firstResult = runtime.GrabEdgeEvent<TEvSchemaResponse>(firstEdge, TDuration::Seconds(10));
+    auto secondResult = runtime.GrabEdgeEvent<TEvSchemaResponse>(secondEdge, TDuration::Seconds(10));
+    UNIT_ASSERT(firstResult);
+    UNIT_ASSERT(secondResult);
+    UNIT_ASSERT_VALUES_EQUAL_C(firstResult->Get()->Status, Ydb::StatusIds::SUCCESS, firstResult->Get()->ErrorMessage);
+    UNIT_ASSERT_VALUES_EQUAL_C(secondResult->Get()->Status, Ydb::StatusIds::SUCCESS, secondResult->Get()->ErrorMessage);
+
+    auto config = DescribeTabletConfig(runtime, path);
+    const auto* consumer = NPQ::GetConsumer(config, "shared_c");
+    UNIT_ASSERT(consumer);
+    UNIT_ASSERT(consumer->GetDefaultReceiveMessageWaitTimeMs() == 1000u
+        || consumer->GetDefaultReceiveMessageWaitTimeMs() == 2000u);
+}
+
 Y_UNIT_TEST(AlterIfExistsMissingIsSuccess) {
     auto setup = CreateSetup("CoreAlterIfExists");
     auto& runtime = setup->GetRuntime();

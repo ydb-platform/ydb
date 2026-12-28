@@ -78,6 +78,7 @@ struct TTopicQueueLeaderCounters {
     TShadowCounter MessagesCount;
     TShadowCounter InflyMessagesCount;
     TShadowCounter OldestMessageAgeSeconds;
+    TShadowCounter QueuesInFolder; // cloud only, a topic adds itself to the counter of its folder
 
     ::NMonitoring::THistogramPtr ReceiveMessageImmediate_Duration;
 

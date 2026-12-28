@@ -96,7 +96,7 @@ public:
             Edge = Runtime->AllocateEdgeActor();
         }
 
-        Runtime->Send(new IEventHandle(Wrapper, *Edge, ev));
+        Runtime->Send(IEventHandle::Create(Wrapper, *Edge, ev));
         return Runtime->GrabEdgeEvent<TEvResponse>(*Edge);
     }
 
@@ -114,7 +114,7 @@ class TS3WrapperTests: public TS3MockTest {
     auto PutObject(const TString& key, TString&& body) {
         auto request = PutObjectRequest().WithBucket("").WithKey(key);
         auto response = Send<NExternalStorage::TEvPutObjectResponse>(
-            new NExternalStorage::TEvPutObjectRequest(request, std::move(body)));
+            NActors::NewEvent<NExternalStorage::TEvPutObjectRequest>(request, std::move(body)));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -123,7 +123,7 @@ class TS3WrapperTests: public TS3MockTest {
     auto HeadObject(const TString& key) {
         auto request = HeadObjectRequest().WithBucket("").WithKey(key);
         auto response = Send<NExternalStorage::TEvHeadObjectResponse>(
-            new NExternalStorage::TEvHeadObjectRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvHeadObjectRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -135,7 +135,7 @@ class TS3WrapperTests: public TS3MockTest {
             .WithKey(key)
             .WithRange(Sprintf("bytes=0-%" PRIu64, bodySize - 1));
         auto response = Send<NExternalStorage::TEvGetObjectResponse>(
-            new NExternalStorage::TEvGetObjectRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvGetObjectRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return std::make_pair(response->Get()->Result, response->Get()->Body);
@@ -144,7 +144,7 @@ class TS3WrapperTests: public TS3MockTest {
     auto ListObjects(const TString& prefix) {
         auto request = ListObjectsRequest().WithBucket("").WithPrefix(prefix);
         auto response = Send<NExternalStorage::TEvListObjectsResponse>(
-            new NExternalStorage::TEvListObjectsRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvListObjectsRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -155,7 +155,7 @@ class TS3WrapperTests: public TS3MockTest {
             .AddObjects(ObjectIdentifier().WithKey(firstKey))
             .AddObjects(ObjectIdentifier().WithKey(secondKey)));
         auto response = Send<NExternalStorage::TEvDeleteObjectsResponse>(
-            new NExternalStorage::TEvDeleteObjectsRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvDeleteObjectsRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -198,7 +198,7 @@ class TS3WrapperTests: public TS3MockTest {
     auto CreateMultipartUpload(const TString& key) {
         auto request = CreateMultipartUploadRequest().WithBucket("").WithKey(key);
         auto response = Send<NExternalStorage::TEvCreateMultipartUploadResponse>(
-            new NExternalStorage::TEvCreateMultipartUploadRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvCreateMultipartUploadRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -211,7 +211,7 @@ class TS3WrapperTests: public TS3MockTest {
             .WithUploadId(uploadId)
             .WithMultipartUpload(CompletedMultipartUpload().WithParts(parts));
         auto response = Send<NExternalStorage::TEvCompleteMultipartUploadResponse>(
-            new NExternalStorage::TEvCompleteMultipartUploadRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvCompleteMultipartUploadRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -223,7 +223,7 @@ class TS3WrapperTests: public TS3MockTest {
             .WithKey(key)
             .WithUploadId(uploadId);
         auto response = Send<NExternalStorage::TEvAbortMultipartUploadResponse>(
-            new NExternalStorage::TEvAbortMultipartUploadRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvAbortMultipartUploadRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -236,7 +236,7 @@ class TS3WrapperTests: public TS3MockTest {
             .WithUploadId(uploadId)
             .WithPartNumber(partNumber);
         auto response = Send<NExternalStorage::TEvUploadPartResponse>(
-            new NExternalStorage::TEvUploadPartRequest(request, std::move(body)));
+            NActors::NewEvent<NExternalStorage::TEvUploadPartRequest>(request, std::move(body)));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
@@ -251,7 +251,7 @@ class TS3WrapperTests: public TS3MockTest {
             .WithUploadId(uploadId)
             .WithPartNumber(partNumber);
         auto response = Send<NExternalStorage::TEvUploadPartCopyResponse>(
-            new NExternalStorage::TEvUploadPartCopyRequest(request));
+            NActors::NewEvent<NExternalStorage::TEvUploadPartCopyRequest>(request));
 
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;

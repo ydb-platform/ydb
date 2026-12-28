@@ -22,9 +22,6 @@ extern const TString QUOTER_KESUS_NAME;
 extern const TString RPS_QUOTA_NAME;
 
 THolder<TEvTxUserProxy::TEvProposeTransaction>
-    MakeExecuteEvent(const TString& query);
-
-THolder<TEvTxUserProxy::TEvProposeTransaction>
     MakeCreateTableEvent(const TString& root,
                          const TTable& table,
                          size_t queueShardsCount = 0);
@@ -167,11 +164,11 @@ public:
 private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         }
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
 
 private:
     const TActorId Sender_;

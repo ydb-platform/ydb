@@ -7,7 +7,7 @@
 #include "events.h"
 #include "limits.h"
 #include "log.h"
-#include "proxy_actor.h"
+#include "queue_quoter.h"
 #include "serviceid.h"
 #include "topic_pqrb_metrics.h"
 #include "schema.h"
@@ -62,6 +62,11 @@ public:
         return false;
     }
 
+    // Attributes and tags are cached by every node, so a change made through another node is seen with a delay.
+    static constexpr bool BypassQueueAttributesCache() { // override it in TDerived if the delay is not acceptable
+        return false;
+    }
+
     // For queue requests
     static constexpr bool NeedExistingQueue() {
         return true;
@@ -83,8 +88,14 @@ public:
         if (TDerived::NeedQueueTags()) {
             configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueTags;
         }
-        if (TProxyActor::NeedCreateProxyActor(Action_)) {
-            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueLeader;
+        if (TDerived::BypassQueueAttributesCache()) {
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::BypassCache;
+        }
+        if (IsActionWithExistingQueue(Action_)) {
+            // Every action of a queue depends on both of them: the deadline of detailed counters is stored
+            // in the attributes, and the tags are returned in the response metadata (see SendReplyAndDie).
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueAttributes;
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueTags;
         }
         bool enableThrottling = (Action_ != EAction::CreateQueue);
         this->Send(MakeSqsServiceID(this->SelfId().NodeId()),
@@ -155,6 +166,12 @@ public:
 
                 return;
             }
+        }
+
+        if (IsActionWithExistingQueue(Action_) && (!UserName_ || !GetQueueName())) {
+            MakeError(MutableErrorDesc(), NErrors::INVALID_PARAMETER_VALUE, "Both account and queue name should be specified.");
+            SendReplyAndDie();
+            return;
         }
 
         DoBootstrap();
@@ -382,15 +399,7 @@ protected:
 
         const TDuration duration = GetRequestDuration();
         const TDuration workingDuration = GetRequestWorkingDuration();
-        if (QueueLeader_ && (IsActionForQueue(Action_) || IsActionForQueueYMQ(Action_))
-            && !ShouldReportTopicActionMetricsToPqrb()) {
-            auto counterChangedEvent = MakeHolder<TSqsEvents::TEvActionCounterChanged>();
-            counterChangedEvent->Record.set_action(Action_);
-            counterChangedEvent->Record.set_durationms(duration.MilliSeconds());
-            counterChangedEvent->Record.set_workingdurationms(workingDuration.MilliSeconds());
-            counterChangedEvent->Record.set_errorscount(errors);
-            this->Send(QueueLeader_, counterChangedEvent.Release());
-        } else if (UserCounters_ && UserCounters_->NeedToShowDetailedCounters()) {
+        if (UserCounters_ && UserCounters_->NeedToShowDetailedCounters()) {
             TCountersCouple<TActionCounters*> userCounters{nullptr, nullptr};
             if (IsActionForUser(Action_)) {
                 userCounters.SqsCounters = &UserCounters_->SqsActionCounters[Action_];
@@ -529,12 +538,12 @@ protected:
         AuditLogEntryImpl(requestId, error);
     }
 
+    void ClearQueueAttributesCache() {
+        RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
+        this->Send(MakeSqsServiceID(this->SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvClearQueueAttributesCache>(UserName_, GetQueueName()));
+    }
+
     void PassAway() {
-        if (TProxyActor::NeedCreateProxyActor(Action_)) {
-            if (TString queueName = GetQueueName()) {
-                this->Send(MakeSqsServiceID(this->SelfId().NodeId()), new TSqsEvents::TEvQueueLeaderDecRef());
-            }
-        }
         if (StartRequestWasCalled_ != FinishRequestWasCalled_) {
             RLOG_SQS_WARN("Start/Finish calls inconsistency. Start: " << StartRequestWasCalled_ << ", Finish: " << FinishRequestWasCalled_);
         }
@@ -764,12 +773,14 @@ private:
         Shards_   = ev->Get()->Shards;
         IsFifo_ = ev->Get()->Fifo;
         QueueAttributes_ = std::move(ev->Get()->QueueAttributes);
-        QueueTags_ = std::move(ev->Get()->QueueTags);
+        if (ev->Get()->QueueTags) {
+            QueueTags_ = *ev->Get()->QueueTags;
+        }
         SchemeCache_ = ev->Get()->SchemeCache;
+        QueueQuoter_ = ev->Get()->QueueQuoter;
         SqsCoreCounters_ = std::move(ev->Get()->SqsCoreCounters);
         QueueCounters_ = std::move(ev->Get()->QueueCounters);
         UserCounters_ = std::move(ev->Get()->UserCounters);
-        QueueLeader_ = ev->Get()->QueueLeader;
         QuoterResources_ = std::move(ev->Get()->QuoterResources);
         TopicCreated_ = ev->Get()->TopicCreated;
 
@@ -916,9 +927,24 @@ private:
             this->Become(&TActionActor::WaitQuotaState);
             RLOG_SQS_DEBUG("Requesting quota");
             QuotaRequestTs_ = TActivationContext::Now();
+            TDuration deadline = TDuration::Max(); // defaut deadline is infinity
+            if (Cfg().GetQuotingConfig().HasQuotaDeadlineMs()) {
+                deadline = TDuration::MilliSeconds(Cfg().GetQuotingConfig().GetQuotaDeadlineMs());
+            }
+
+            if (const auto queueQuota = QueueQuoter_ ? GetQueueQuota(Action_, IsFifoQueue(), Cfg()) : Nothing()) {
+                auto request = NActors::MakeEventUnique<TSqsEvents::TEvQueueQuotaRequest>();
+                request->Database = GetDatabaseName();
+                request->TopicPath = GetTopicName();
+                request->Resource = queueQuota->Resource;
+                request->Rate = queueQuota->Rate;
+                request->Timeout = deadline;
+                this->Send(QueueQuoter_, request.release());
+                return;
+            }
+
             ui64 quoterId = 0;
             ui64 resourceId = 0;
-            TDuration deadline = TDuration::Max(); // defaut deadline is infinity
             auto resourceForAction = QuoterResources_->ActionsResources.find(Action_);
             if (resourceForAction != QuoterResources_->ActionsResources.end()) {
                 quoterId = resourceForAction->second.QuoterId;
@@ -926,9 +952,6 @@ private:
             } else {
                 quoterId = QuoterResources_->OtherActions.QuoterId;
                 resourceId = QuoterResources_->OtherActions.ResourceId;
-            }
-            if (Cfg().GetQuotingConfig().HasQuotaDeadlineMs()) {
-                deadline = TDuration::MilliSeconds(Cfg().GetQuotingConfig().GetQuotaDeadlineMs());
             }
             this->Send(MakeQuoterServiceID(),
                 new TEvQuota::TEvRequest(
@@ -1046,7 +1069,7 @@ protected:
     TMaybe<NJson::TJsonMap> QueueTags_;
     NKikimrClient::TSqsResponse Response_;
     TActorId SchemeCache_;
-    TActorId QueueLeader_;
+    TActorId QueueQuoter_;
     bool StartRequestWasCalled_ = false;
     bool FinishRequestWasCalled_ = false;
     TInstant QuotaRequestTs_;

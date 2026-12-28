@@ -362,9 +362,9 @@ bool IsVectorSearchMetric(const TExprNode::TPtr& node) {
         "Knn.ManhattanDistance", "Knn.EuclideanDistance"});
 }
 
-bool CanEvaluateRowReadLimit(const TExpression& limit) {
+bool CanEvaluateRowReadLimit(const TExpression& limit, TUdfDeterminism& udfs) {
     // The source evaluates the count independently of the final limit, before any rows are available.
-    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody());
+    return limit.Node && limit.GetRawInputIUs().Empty() && IsRepeatable(limit.GetExpressionBody(), udfs);
 }
 
 std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen) {

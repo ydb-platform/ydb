@@ -9,6 +9,7 @@ PY_SRCS(
     partition_growth.py
     read_from.py
     streamlookup.py
+    text_change.py
 )
 
 PEERDIR(

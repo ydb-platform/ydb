@@ -45,10 +45,18 @@ function network(t){
 }
 function viewer(net){
  const nodes=new Map();
- const element=()=>({value:'',children:[],style:{},checked:false,
-  setAttribute(name,value){this[name]=value;},checkValidity:()=>true,
+ const element=()=>({value:'',children:[],style:{},dataset:{},checked:false,
+  setAttribute(name,value){this[name]=value;},removeAttribute(name){delete this[name];},checkValidity:()=>true,
   addEventListener(type,handler){this[type]=handler;},
-  append(...children){this.children.push(...children);},prepend(node){this.children.unshift(node);},replaceChildren(){this.children=[];},
+  append(...children){for(const node of children)node.parentElement=this;this.children.push(...children);},
+  prepend(node){node.parentElement=this;this.children.unshift(node);},replaceChildren(){this.children=[];},
+  after(...nodes){const parent=this.parentElement;for(const node of nodes)node.parentElement=parent;parent.children.splice(parent.children.indexOf(this)+1,0,...nodes);},
+  remove(){const siblings=this.parentElement.children;siblings.splice(siblings.indexOf(this),1);},
+  querySelectorAll(selector){
+   if(selector==='.imm-label-heading')return this.children.filter(node=>node.className==='imm-label-heading');
+   assert.equal(selector,'button[data-sort]');
+   return this.children.flatMap(node=>node.children).filter(node=>node.dataset.sort);
+  },
  });
  const $=id=>{if(!nodes.has(id))nodes.set(id,element());return nodes.get(id);};
  const settingsFor=()=>({legend:true,type:'line',format:'{label:pool}'});
@@ -56,6 +64,7 @@ function viewer(net){
   limited:false,lastToggle:null,hidden:new Set(),lineSettings:new Map(),editors:[],
   appliedQueries:[{id:1,metric,filters:[]}],settingsFor,AbortController,clearTimeout,formatMetricValue,formatSeriesName,seriesStats,
   document:{createElement:element},draw(){state.legend();}};
+ element().append($('series-heading'));
  $('period').value=300;
  runInNewContext(code,state);
  function row(p){return state.getVisible().find(s=>s.labelValues.some(l=>l.name==='pool'&&l.value===p));}

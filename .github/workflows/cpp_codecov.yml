@@ -161,11 +161,11 @@ jobs:
             });
 
             if (pr.state !== 'open' || pr.base.repo.full_name !== context.repo.owner + '/' + context.repo.repo || pr.base.ref !== 'main') {
-              core.setFailed('Coverage runs only for open pull requests targeting ydb-platform/ydb:main.');
+              core.info('Skipping coverage: the PR closed or no longer targets ydb-platform/ydb:main.');
               return;
             }
             if (pr.head.sha !== eventPr.head.sha) {
-              core.setFailed('The PR head changed after this workflow started. Please use the latest run.');
+              core.info('Skipping coverage: a newer commit has superseded this PR head.');
               return;
             }
             if (!pr.head.repo) {
@@ -177,6 +177,7 @@ jobs:
               ? pr.head.ref
               : pr.head.label;
             core.setOutput('repository', pr.head.repo.full_name);
+            core.setOutput('head_ref', pr.head.ref);
             core.setOutput('sha', pr.head.sha);
             core.setOutput('base_sha', eventPr.base.sha);
             core.setOutput('branch', branch);
@@ -184,7 +185,7 @@ jobs:
       - name: Checkout trusted detection helpers from workflow source
         if: >-
           github.event_name != 'pull_request_target' ||
-          steps.authorization.outputs.allowed == 'true'
+          steps.pr.outputs.sha != ''
         uses: actions/checkout@v5
         with:
           repository: ${{ github.repository }}
@@ -204,22 +205,24 @@ jobs:
         id: inputs
         if: >-
           github.event_name == 'pull_request_target' &&
-          steps.authorization.outputs.allowed == 'true'
+          steps.pr.outputs.sha != ''
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_REPOSITORY: ${{ steps.pr.outputs.repository }}
+          PR_HEAD_REF: ${{ steps.pr.outputs.head_ref }}
           PR_HEAD_SHA: ${{ steps.pr.outputs.sha }}
           PR_BASE_SHA: ${{ steps.pr.outputs.base_sha }}
         run: |
           set -euo pipefail
-          changed_file=$(mktemp)
-          local_head_ref="refs/remotes/origin/codecov-pr-${PR_NUMBER}-head"
-          git fetch --no-tags --no-recurse-submodules origin \
-            "+refs/pull/${PR_NUMBER}/head:${local_head_ref}"
-          fetched_head=$(git rev-parse --verify "${local_head_ref}^{commit}")
+          # GitHub's refs/pull/<number>/head can lag behind the source branch.
+          # Fetch without checking out PR code and reject a push since authorization.
+          git fetch --no-tags --no-recurse-submodules \
+            "${GITHUB_SERVER_URL}/${PR_REPOSITORY}.git" "refs/heads/${PR_HEAD_REF}"
+          fetched_head=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
           if [ "$fetched_head" != "$PR_HEAD_SHA" ]; then
-            echo "The PR head changed while collecting files. Please use the latest run." >&2
+            echo "::error::Expected PR head $PR_HEAD_SHA, but the source branch returned $fetched_head. Please use the latest run."
             exit 1
           fi
+          changed_file=$(mktemp)
           git -c core.quotePath=false diff --name-only --no-renames \
             "$PR_BASE_SHA...$PR_HEAD_SHA" -- \
             > "$changed_file"
@@ -238,7 +241,7 @@ jobs:
         id: decide
         if: >-
           github.event_name != 'pull_request_target' ||
-          steps.authorization.outputs.allowed == 'true'
+          steps.pr.outputs.sha != ''
         env:
           EVENT_NAME: ${{ github.event_name }}
           CHANGED_FILES_FILE: ${{ steps.inputs.outputs.changed_files_file }}
@@ -256,7 +259,7 @@ jobs:
         id: metadata
         if: >-
           github.event_name != 'pull_request_target' ||
-          steps.authorization.outputs.allowed == 'true'
+          steps.pr.outputs.sha != ''
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_SHA: ${{ github.sha }}
@@ -629,18 +632,17 @@ jobs:
               repo: context.repo.repo,
               pull_number: pullNumber,
             });
-            if (pr.state !== 'open' || pr.head.sha !== expectedSha) {
-              core.setFailed(
-                `Refusing to publish a stale coverage landing page: expected open PR head ` +
-                `${expectedSha}, current state=${pr.state}, head=${pr.head.sha}.`
-              );
+            if (pr.state !== 'open' || pr.base.ref !== 'main' || pr.head.sha !== expectedSha) {
+              core.info('Skipping the landing page: the PR closed, changed target or moved to another commit.');
+              return;
             }
+            core.setOutput('current', 'true');
 
       - name: Upload landing page
         if: >-
           steps.storage.outputs.enabled == 'true' &&
           (needs.detect.outputs.pr_number == '' ||
-           steps.landing_pr_head.outcome == 'success')
+           steps.landing_pr_head.outputs.current == 'true')
         continue-on-error: true
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.YDB_TECH_AWS_ACCESS_KEY_ID }}

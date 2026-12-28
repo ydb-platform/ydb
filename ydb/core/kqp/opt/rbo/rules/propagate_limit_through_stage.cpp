@@ -8,7 +8,7 @@ namespace {
 // As in the old optimizer, an unsorted datashard read takes the limit right over it. The read actor of each task stops
 // at the limit, and the read runs one shard at a time, so it stops reading shards once it has the rows.
 bool CanPushLimitToRowRead(const TOpLimit& limit, const TOpRead& read, TRBOContext& ctx) {
-    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || !CanEvaluateRowReadLimit(limit.GetLimitCond())) {
+    if (read.SortDir != ESortDir::None || read.Parents.size() != 1 || !CanEvaluateRowReadLimit(limit.GetLimitCond(), ctx.UdfDeterminism)) {
         return false;
     }
     const auto& kqpCtx = ctx.KqpCtx;
@@ -91,7 +91,7 @@ TIntrusivePtr<IOperator> TFuseFilteredRowReadLimitsRule::SimpleMatchAndApply(con
     const auto& inner = CastOperator<TOpLimit>(*outer.GetInput());
     const auto cap = outer.LimitCond.GetUnsignedLiteral();
     if (!ctx.KqpCtx.IsDataQuery() || !cap || outer.HasOffset() || inner.Parents.size() != 1 ||
-        !IsFilteredRowRead(inner.GetInput()) || !CanEvaluateRowReadLimit(inner.LimitCond)) {
+        !IsFilteredRowRead(inner.GetInput()) || !CanEvaluateRowReadLimit(inner.LimitCond, ctx.UdfDeterminism)) {
         return input;
     }
 
@@ -138,7 +138,7 @@ TIntrusivePtr<IOperator> TPropagateLimitThroughStageRule::SimpleMatchAndApply(co
         const auto newLimit = MakeIntrusive<TOpLimit>(CastOperator<IUnaryOperator>(limitInput)->GetInput(), limit->Pos, limitProps, limit->GetLimitCond(),
                                                       limit->GetLimitPhase());
         return MakeIntrusive<TOpMap>(newLimit, map->Pos, mapProps, map->GetMapElements());
-    } else if (TShareRowReadsStage::CanFuseWithInput(*limit, ctx, props)) {
+    } else if (TShareTableReadsStage::CanFuseWithInput(*limit, ctx, props)) {
         // Each task in the input stage can stop at the intermediate limit.
         auto limitProps = limit->Props;
         limitProps.StageId = limitInput->Props.StageId;

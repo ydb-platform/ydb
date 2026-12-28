@@ -953,7 +953,7 @@ public:
                     TIFStream input(srcFilePath + ".attr");
                     attrs = NYT::NodeFromYsonStream(&input);
                 }
-                if (dstIsDynamic && NFs::Exists(destFilePath + ".attr")) {
+                if ((dstIsDynamic || append) && NFs::Exists(destFilePath + ".attr")) {
                     TIFStream input(destFilePath + ".attr");
                     destAttrs = NYT::NodeFromYsonStream(&input);
                 }
@@ -977,7 +977,10 @@ public:
                     if (destAttrs.HasKey("_yql_dynamic_native_read")) {
                         attrs["_yql_dynamic_native_read"] = destAttrs["_yql_dynamic_native_read"];
                     }
-                } else if (!append || !attrs.HasKey("schema") || !columnGroupsSpec.IsUndefined() || dstRowSpec->IsSorted()) {
+                } else if (append && destAttrs.HasKey("schema") && columnGroupsSpec.IsUndefined() && !dstRowSpec->IsSorted()
+                    && !AnyOf(destAttrs["schema"].AsList(), [](const NYT::TNode& column) { return column.HasKey("sort_order"); })) {
+                    attrs["schema"] = destAttrs["schema"];
+                } else {
                     attrs["schema"] = RowSpecToYTSchema(spec[YqlRowSpecAttribute], nativeYtTypeCompatibility, columnGroupsSpec).ToNode();
                 }
 

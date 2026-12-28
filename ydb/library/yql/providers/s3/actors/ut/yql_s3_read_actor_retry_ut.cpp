@@ -274,8 +274,8 @@ struct TSimulatedCA {
                 *exception = std::current_exception();
             }
         };
-        Runtime.Send(new IEventHandle(
-            FakeActorId, Runtime.AllocateEdgeActor(), new TEvPrivate::TEvExecute(promise, std::move(ownedCallback), *exception)));
+        Runtime.Send(IEventHandle::Create(
+            FakeActorId, Runtime.AllocateEdgeActor(), NActors::NewEvent<TEvPrivate::TEvExecute>(promise, std::move(ownedCallback), *exception)));
         if (RealThreads) {
             promise.GetFuture().Wait(timeout);
         } else {

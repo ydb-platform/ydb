@@ -298,7 +298,7 @@ message TFeatureFlags {
     optional bool EnableNodeShutdownHints = 257 [default = true];
     optional bool EnableTopicPartitionSplitBasedOnMessages = 258 [default = false];
     reserved 259; // ForbidDiscoveryInnerDbPaths
-    optional bool EnableStreamingQueryDisposition = 260 [default = true];
+    optional bool EnableStreamingQueryDisposition = 260 [default = false];
     // Skip persisting partition rows that are not affected by a split/merge operation.
     optional bool EnableSplitMergePartialPersistence = 261 [default = true];
     optional bool EnableLocalMinMaxIndex = 262 [default = true];
@@ -344,7 +344,7 @@ message TFeatureFlags {
     optional bool EnableColumnshardInterval = 296 [default = true];
     optional bool EnableColumnshardUuid = 297 [default = true];
     optional bool EnableColumnshardDyNumber = 298 [default = true];
-    optional bool EnableDataShardDirectPartImport = 299 [default = false];
+    optional bool EnableDataShardDirectPartImport = 299 [default = true];
     // For test purposes only, may cause persistent system failure if enabled
     optional bool BsControllerRestartBeforeCompatibilityInfoUpdate = 300 [default = false];
     optional bool EnableIdmPermissionsManagement = 301 [default = false];
@@ -378,7 +378,7 @@ message TFeatureFlags {
     optional bool EnableImportInParquet = 320 [default = false];
     optional bool EnableS3Scheduling = 321 [default = false];
     optional bool EnableInsecureMirrorFactory = 322 [default = false];
-    optional bool EnableDataShardUncommittedWriteSeqNum = 323 [default = true];
+    optional bool EnableDataShardUncommittedWriteSeqNum = 323 [default = false];
     // VDisk: allocate huge blobs (and small SSTs) as variable-size stripes instead of
     // size-class slots. Reads of the stripe format work even when this flag is off.
     optional bool EnableVDiskHeapAllocator = 324 [default = false, (RequireRestart) = true];
@@ -402,7 +402,7 @@ message TFeatureFlags {
     // still overrides the cyan permille; floors stay on while this flag is on.
     optional bool EnableTightPDiskSpaceColors = 333 [default = false, (RequireRestart) = true];
     optional bool CollectHourMetric = 334 [default = true];
-    optional bool EnableStreamingQueryReadFrom = 335 [default = false];
+    optional bool EnableStreamingQueryReadFrom = 335 [default = true];
     optional bool EnableIamDelegationSecrets = 336 [default = false]; // YDBFEATURES-144
     optional bool EnableStreamingQueryStateRecompute = 337 [default = false];
     // Enables CDC schema records for newly created asynchronous replication streams.
@@ -585,7 +585,11 @@ message TFeatureFlags {
     // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
     optional bool EnableCdcReplication = 445 [default = false];
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
+    // Route reads of shared (MLP) consumers by the number of ready messages and waiting read requests
+    // in partitions instead of plain round-robin.
+    optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
 
-    // Enable only after all DataShards support retryable volatile commits.
-    optional bool EnableCommitRetry = 447 [default = false];
+    // Enable only after all DataShards support retryable immediate and volatile commits.
+    // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
+    optional bool EnableCommitRetry = 448 [default = false];
 }

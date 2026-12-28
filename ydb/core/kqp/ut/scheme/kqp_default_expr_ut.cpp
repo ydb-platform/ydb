@@ -6386,6 +6386,43 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         CheckRpcStatus(response.operation(), StatusIds::SUCCESS);
     }
 
+    Y_UNIT_TEST(TableRpcIgnoresExpressionPreparationFromOtherActors) {
+        TTableRpcFixture fixture;
+        auto& runtime = fixture.Runtime();
+        const TString name = "RpcForeignPreparation";
+        TTableProposals proposals;
+        auto observer = ObserveTableProposals(runtime, name, proposals);
+        using TPrepared = NGRpcService::TEvTableExpressionsPrepared;
+        const auto foreignSender = runtime.AllocateEdgeActor();
+        TBlockEvents<TPrepared> prepared(runtime, [foreignSender](const auto& ev) {
+            return ev->Sender != foreignSender;
+        });
+        Y_DEFER { prepared.Stop().Unblock(); };
+
+        auto request = MakeRpcCreateTable(name);
+        AddRpcDefaultColumn(request, "v", DefaultExpr);
+        auto future = StartTableRpc<TCreateTableRpc>(runtime, std::move(request));
+        const auto& genuine = WaitForRpcEvent(runtime, "successful expression preparation", prepared, future);
+        UNIT_ASSERT_VALUES_EQUAL(genuine->Get()->Status, StatusIds::SUCCESS);
+        const auto rpc = genuine->GetRecipientRewrite();
+
+        bool foreignReplySeen = false;
+        auto observeForeignReply = runtime.AddObserver<TPrepared>([&](const auto& ev) {
+            if (ev->Sender == foreignSender && ev->GetRecipientRewrite() == rpc) {
+                foreignReplySeen = true;
+            }
+        });
+        runtime.SendAsync(new IEventHandle(rpc, foreignSender, new TPrepared(nullptr, StatusIds::BAD_REQUEST, {})));
+        runtime.WaitFor("foreign expression preparation reply", [&] { return foreignReplySeen; }, TableRpcWait);
+        UNIT_ASSERT(!future.HasValue());
+        UNIT_ASSERT(proposals.empty());
+
+        prepared.Stop().Unblock();
+        CheckRpcStatus(runtime.WaitFuture(future, TableRpcWait).operation(), StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
+        AssertFromExpression(fixture.ColumnDesc("/Root/" + name, "v"), DefaultExpr);
+    }
+
     Y_UNIT_TEST(TableRpcDiscardsLateExpressionPreparation) {
         TTableRpcFixture fixture;
         auto& runtime = fixture.Runtime();

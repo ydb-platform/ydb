@@ -1048,6 +1048,65 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(!restarted.GetBuildIndexScanManager().GetScans().contains(terminal.GetId()));
     }
 
+    Y_UNIT_TEST(DropRequiresAllColumnsOfGeneratedBuild) {
+        TGeneratedColumnScanTest test;
+        const auto terminal = test.RunScanAndWaitForTerminalReport();
+        UNIT_ASSERT_VALUES_EQUAL_C(terminal.GetStatus(), NKikimrIndexBuilder::DONE, terminal.DebugString());
+        test.RestartShard();
+
+        const auto pathId = test.GetTableId().PathId;
+        auto& shard = test.FirstShard();
+        const auto original = shard.GetUserTables().at(pathId.LocalPathId);
+        const auto tags = NDataShard::GetAllTags(*original);
+        const auto valueId = tags.at("value");
+        const auto secondId = tags.at("b");
+        const auto buildId = terminal.GetId();
+        NKikimrSchemeOp::TTableDescription schema;
+        original->GetSchema(schema);
+        auto* second = FindIfPtr(*schema.MutableColumns(), [secondId](const auto& column) { return column.GetId() == secondId; });
+        UNIT_ASSERT(second);
+        second->SetIsBuildInProgress(true);
+        second->SetBuildIndexId(buildId);
+        second->MutableDefaultFromExpression()->SetStored(true);
+        shard.SetUserTable(pathId, MakeIntrusive<NDataShard::TUserTable>(*original, schema));
+        UNIT_ASSERT(shard.GetBuildIndexScanManager().GetScans().contains(buildId));
+
+        NKikimrTxDataShard::TFlatSchemeTransaction tx;
+        const auto seqNo = shard.GetLastSchemeOpSeqNo();
+        tx.MutableSeqNo()->SetGeneration(seqNo.Generation);
+        tx.MutableSeqNo()->SetRound(seqNo.Round + 1);
+        auto& alter = *tx.MutableAlterTable();
+        pathId.ToProto(alter.MutablePathId());
+        alter.SetName(original->Name);
+        alter.SetTableSchemaVersion(original->GetTableSchemaVersion() + 1);
+        auto& first = *alter.AddDropColumns();
+        first.SetId(valueId);
+        first.SetName("value");
+
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        const auto txId = buildId + 1;
+        test.ExpectSchemeChanged(txId, tx, sender);
+
+        auto retry = tx;
+        retry.MutableSeqNo()->SetRound(seqNo.Round + 2);
+        auto& secondDrop = *alter.AddDropColumns();
+        secondDrop.SetId(secondId);
+        secondDrop.SetName("b");
+        const auto prepared = test.ProposeSchemeTx(txId, tx, sender);
+        UNIT_ASSERT_C(prepared->Get()->IsPrepared(), prepared->Get()->Record.DebugString());
+        test.ExpectSchemeChanged(txId, retry, sender);
+
+        test.PlanSchemeTx(txId, prepared->Get()->Record, sender);
+        const auto completed = test.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
+        UNIT_ASSERT_C(completed->Get()->IsComplete(), completed->Get()->Record.DebugString());
+        test.RestartShard();
+        const auto& restarted = test.FirstShard();
+        const auto& columns = restarted.GetUserTables().at(pathId.LocalPathId)->Columns;
+        UNIT_ASSERT(!columns.contains(valueId));
+        UNIT_ASSERT(!columns.contains(secondId));
+        UNIT_ASSERT(!restarted.GetBuildIndexScanManager().GetScans().contains(buildId));
+    }
+
     Y_UNIT_TEST_TWIN(RawStoredValuesSurviveGeneratedBackfill, BeforeAcknowledgement) {
         TGeneratedColumnScanTest test;
         auto& runtime = test.Runtime;

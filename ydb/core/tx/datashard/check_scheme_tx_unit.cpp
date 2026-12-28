@@ -53,6 +53,7 @@ private:
     bool CheckPrepareIndexValidation(TActiveTransaction *activeTx);
     bool CheckFinalizeBuildIndex(TActiveTransaction *activeTx);
     bool CheckGeneratedBuildIdentity(TActiveTransaction *activeTx);
+    bool CheckGeneratedBuildDrops(TActiveTransaction *activeTx);
     bool CheckDropIndexNotice(TActiveTransaction *activeTx);
     bool CheckMoveTable(TActiveTransaction *activeTx);
     bool CheckMoveIndex(TActiveTransaction *activeTx);
@@ -209,6 +210,12 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
                 op->Abort(EExecutionUnitKind::FinishPropose);
                 return EExecutionStatus::Executed;
         }
+    }
+
+    // A prepared ALTER may replace its body on retry before planning.
+    if (!CheckGeneratedBuildDrops(activeTx)) {
+        op->Abort(EExecutionUnitKind::FinishPropose);
+        return EExecutionStatus::Executed;
     }
 
     // Preserve new seqno to correctly filter out tx duplicates.
@@ -724,6 +731,43 @@ bool TCheckSchemeTxUnit::CheckAlter(TActiveTransaction *activeTx)
     return true;
 }
 
+bool TCheckSchemeTxUnit::CheckGeneratedBuildDrops(TActiveTransaction *activeTx) {
+    const auto& alter = activeTx->GetSchemeTx().GetAlterTable();
+    if (!alter.DropColumnsSize()) {
+        return true;
+    }
+
+    const auto tableId = alter.HasPathId() ? alter.GetPathId().GetLocalId() : alter.GetId_Deprecated();
+    const auto* table = DataShard.GetUserTables().FindPtr(tableId);
+    if (!table) {
+        return true;
+    }
+
+    THashSet<ui32> droppedColumns;
+    THashSet<ui64> builds;
+    for (const auto& drop : alter.GetDropColumns()) {
+        droppedColumns.insert(drop.GetId());
+        const auto* column = (*table)->Columns.FindPtr(drop.GetId());
+        if (column && column->IsStoredGenerated && column->MatchesActiveBuild(column->BuildIndexId)) {
+            builds.insert(column->BuildIndexId);
+        }
+    }
+    if (builds.empty()) {
+        return true;
+    }
+
+    for (const auto& [id, column] : (*table)->Columns) {
+        if (column.IsStoredGenerated && column.IsBuildInProgress && builds.contains(column.BuildIndexId)
+            && !droppedColumns.contains(id))
+        {
+            BuildResult(activeTx)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
+                "Cannot drop part of an active generated column build");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TCheckSchemeTxUnit::CheckBackup(TActiveTransaction *activeTx)
 {
     const NKikimrTxDataShard::TFlatSchemeTransaction &tx = activeTx->GetSchemeTx();
@@ -858,28 +902,22 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     const auto pathId = TPathId::FromProto(starting ? initiate.GetPathId() : finalize.GetPathId());
     const auto table = pathId.OwnerId == DataShard.GetPathOwnerId() ? DataShard.FindUserTable(pathId) : nullptr;
     const auto& columnIds = starting ? initiate.GetBuildColumnIds() : finalize.GetBuildColumnIds();
-    const auto columnId = columnIds.empty() ? 0u : columnIds.Get(0);
     const auto buildId = starting ? initiate.GetBuildIndexId() : finalize.GetBuildIndexId();
     const auto version = starting ? initiate.GetTableSchemaVersion() : finalize.GetTableSchemaVersion();
-    const auto* column = table ? table->Columns.FindPtr(columnId) : nullptr;
-
     const bool validShape = starting
         ? !initiate.HasIndexDescription() && !initiate.HasSnapshotName()
         : !finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId()
             && !finalize.HasExtraSnapshotStep() && !finalize.HasExtraSnapshotTxId();
 
-    const bool validColumn = starting
-        ? table && table->CanInitiateGeneratedColumnBuild(columnId, buildId)
-        : column && column->IsStoredGenerated && column->MatchesActiveBuild(buildId);
-
-    if (validShape && table && columnId && buildId && validColumn
-            && version && version == table->GetTableSchemaVersion() + 1) {
+    if (validShape && table && version && version == table->GetTableSchemaVersion() + 1
+        && table->CheckGeneratedColumnBuild(columnIds, buildId, /*allowUnowned=*/starting))
+    {
         return true;
     }
 
     BuildResult(activeTx, NKikimrTxDataShard::TEvProposeTransactionResult::ERROR)
         ->AddError(NKikimrTxDataShard::TError::SCHEME_CHANGED, TStringBuilder()
-            << "Generated column build identity mismatch for column " << columnId << " and build " << buildId);
+            << "Generated column build identity mismatch for build " << buildId);
     return false;
 }
 

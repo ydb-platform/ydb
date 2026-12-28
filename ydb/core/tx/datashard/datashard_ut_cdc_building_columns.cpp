@@ -275,15 +275,18 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         unowned->MutableDefaultFromExpression()->SetStored(true);
 
         const auto table = MakeIntrusive<TUserTable>(1u, description, 0u);
-        UNIT_ASSERT(!table->PublishGeneratedColumn(6, 200));
-        UNIT_ASSERT(!table->PublishGeneratedColumn(10, 101));
+        UNIT_ASSERT(!table->CheckGeneratedColumnBuild({10, 16}, 100, /*allowUnowned=*/true));
+        UNIT_ASSERT(!table->CheckGeneratedColumnBuild({16, 10}, 100, /*allowUnowned=*/true));
+        UNIT_ASSERT(!table->PublishGeneratedColumns({10, 16}, 100));
+        UNIT_ASSERT(!table->PublishGeneratedColumns({6}, 200));
+        UNIT_ASSERT(!table->PublishGeneratedColumns({10}, 101));
         UNIT_ASSERT(table->FinishColumnBuilding());
         UNIT_ASSERT(!table->FinishColumnBuilding());
         UNIT_ASSERT(!table->Columns.at(6).IsBuildInProgress);
         UNIT_ASSERT_VALUES_EQUAL(table->Columns.at(6).BuildIndexId, 0u);
         UNIT_ASSERT(table->Columns.at(10).MatchesActiveBuild(100));
-        UNIT_ASSERT(table->PublishGeneratedColumn(10, 100));
-        UNIT_ASSERT(!table->PublishGeneratedColumn(10, 100));
+        UNIT_ASSERT(table->PublishGeneratedColumns({10}, 100));
+        UNIT_ASSERT(!table->PublishGeneratedColumns({10}, 100));
 
         table->GetSchema(description);
         for (const auto& column : description.GetColumns()) {
@@ -300,6 +303,50 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         columns["pending_flag"] = ParseJson(R"({"type":"Bool","family":"archive"})");
         columns["pending_score"] = ParseJson(R"({"type":"Double","family":"default"})");
         AssertJsonEqual(SerializeSchemaChange(restored), expected);
+    }
+
+    Y_UNIT_TEST(GeneratedBuildGroupOwnership) {
+        auto description = BuildingColumnsSchema();
+        auto* score = FindIfPtr(*description.MutableColumns(), [](const auto& column) { return column.GetId() == 10; });
+        UNIT_ASSERT(score);
+        score->MutableDefaultFromExpression()->SetStored(true);
+        auto* count = description.AddColumns();
+        count->SetId(16);
+        count->SetName("pending_count");
+        count->SetTypeId(NScheme::NTypeIds::Uint32);
+        count->SetIsBuildInProgress(true);
+        count->MutableDefaultFromExpression()->SetStored(true);
+
+        constexpr ui64 buildId = 100;
+        const auto table = MakeIntrusive<TUserTable>(1u, description, 0u);
+        UNIT_ASSERT(!table->CheckGeneratedColumnBuild({10, 10}, buildId, /*allowUnowned=*/true));
+        UNIT_ASSERT(!table->CheckGeneratedColumnBuild({6, 10}, buildId, /*allowUnowned=*/true));
+        table->InitiateGeneratedColumnBuild({10, 16}, buildId);
+
+        table->GetSchema(description);
+        const auto restored = MakeIntrusive<TUserTable>(1u, description, 0u);
+        UNIT_ASSERT(restored->CheckGeneratedColumnBuild({16, 10}, buildId, /*allowUnowned=*/true));
+        UNIT_ASSERT(!restored->CheckGeneratedColumnBuild({10}, buildId, /*allowUnowned=*/true));
+        UNIT_ASSERT(!restored->PublishGeneratedColumns({10}, buildId));
+        UNIT_ASSERT(!restored->PublishGeneratedColumns({16, 10}, buildId + 1));
+        AssertJsonEqual(SerializeSchemaChange(restored), ExpectedSchemaChange());
+
+        UNIT_ASSERT(restored->PublishGeneratedColumns({16, 10}, buildId));
+        auto expected = ExpectedSchemaChange();
+        auto& columns = expected["tableChanges"][0]["table"]["columns"];
+        columns["pending_score"] = ParseJson(R"({"type":"Double","family":"default"})");
+        columns["pending_count"] = ParseJson(R"({"type":"Uint32","family":"default"})");
+        AssertJsonEqual(SerializeSchemaChange(restored), expected);
+
+        restored->GetSchema(description);
+        for (const auto& column : description.GetColumns()) {
+            if (column.GetId() == 10 || column.GetId() == 16) {
+                UNIT_ASSERT(!column.GetIsBuildInProgress());
+                UNIT_ASSERT(!column.HasBuildIndexId());
+                UNIT_ASSERT_VALUES_EQUAL(restored->Columns.at(column.GetId()).BuildIndexId, 0u);
+            }
+        }
+        UNIT_ASSERT(restored->Columns.at(6).IsBuildInProgress);
     }
 
     Y_UNIT_TEST(SchemaChangeAfterBuildCancellation) {

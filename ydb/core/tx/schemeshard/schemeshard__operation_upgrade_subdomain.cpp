@@ -1107,6 +1107,11 @@ public:
             }
 
             auto pElem = context.SS->PathsById.at(pId);
+            if (context.SS->IsActiveIndexRebuildReplacement(*pElem)) {
+                result->SetError(NKikimrScheme::StatusMultipleModifications,
+                    "Cannot migrate a GLOBAL SYNC rebuild replacement before cleanup");
+                return result;
+            }
             if (allowedPathsToUpgrade.contains(pElem->PathType)) {
                 continue;
             }

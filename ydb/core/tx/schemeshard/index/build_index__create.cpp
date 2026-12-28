@@ -145,7 +145,7 @@ public:
                 }
 
                 buildInfo->IsRebuild = true;
-                buildInfo->RebuildIndexName = TStringBuilder() << "__ydb_rebuild_" << ui64(BuildId);
+                buildInfo->RebuildIndexName = TStringBuilder() << TIndexBuildInfo::RebuildIndexNamePrefix << ui64(BuildId);
                 existingIndex = Self->Indexes.at(indexPath.Base()->PathId).Get();
                 if (existingIndex->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
@@ -368,7 +368,8 @@ public:
             std::vector<std::shared_ptr<TIndexBuildInfo>> toErase;
             for (auto& [timestamp, id]: Self->IndexBuildsByTime) {
                 auto olderBuild = Self->IndexBuilds.at(id);
-                if (olderBuild->IsFinished()) {
+                if (olderBuild->IsFinished() && olderBuild->GetProgressState() == olderBuild->State
+                    && !olderBuild->HasRebuildCleanupResources(*Self)) {
                     toErase.push_back(olderBuild);
                     if (Self->IndexBuilds.size() - toErase.size() < Self->MaxStoredIndexBuilds) {
                         break;

@@ -4,6 +4,8 @@
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 
+#include <util/string/cast.h>
+
 namespace NKikimr {
 namespace NSchemeShard {
 
@@ -616,15 +618,43 @@ void TSchemeShard::Resume(const TDeque<TIndexBuildId>& indexIds, const TActorCon
     }
 }
 
-bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const {
-    const auto* buildId = TxIdToIndexBuilds.FindPtr(indexPath.CreateTxId);
-    if (!buildId) {
-        return false;
+const TIndexBuildInfo* TIndexBuildInfo::FindByRebuildReplacement(const TSchemeShard& ss, const TPathElement& indexPath) {
+    TStringBuf name = indexPath.Name;
+    ui64 buildId;
+    if (!name.SkipPrefix(TIndexBuildInfo::RebuildIndexNamePrefix) || !TryFromString(name, buildId)) {
+        return nullptr;
     }
 
-    const auto* build = IndexBuilds.FindPtr(*buildId);
-    return build && (*build)->IsGlobalSyncRebuild() && (*build)->InitiateTxId == indexPath.CreateTxId
-        && (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == indexPath.Name;
+    // The name locates the build record. Creation and parent identity prove ownership.
+    const auto* build = ss.IndexBuilds.FindPtr(TIndexBuildId(buildId));
+    if (build && (*build)->IsGlobalSyncRebuild() && indexPath.IsTableIndex() && !indexPath.Dropped()
+        && indexPath.CreateTxId && (*build)->InitiateTxId == indexPath.CreateTxId
+        && (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == indexPath.Name) {
+        return build->get();
+    }
+    return nullptr;
+}
+
+const TPathElement* TIndexBuildInfo::FindRebuildReplacementPath(const TSchemeShard& ss) const {
+    const auto* table = ss.PathsById.FindPtr(TablePathId);
+    const auto* indexId = table ? (*table)->FindChild(RebuildIndexName) : nullptr;
+    const auto* index = indexId ? ss.PathsById.FindPtr(*indexId) : nullptr;
+    return index && FindByRebuildReplacement(ss, **index) == this ? index->Get() : nullptr;
+}
+
+const TIndexBuildInfo* TIndexBuildInfo::FindByRebuildApplyTx(const TSchemeShard& ss, TTxId txId) {
+    const auto* id = ss.TxIdToIndexBuilds.FindPtr(txId);
+    const auto* build = id ? ss.IndexBuilds.FindPtr(*id) : nullptr;
+    return build && (*build)->IsGlobalSyncRebuild() && (*build)->ApplyTxId == txId ? build->get() : nullptr;
+}
+
+bool TIndexBuildInfo::HasRebuildCleanupResources(const TSchemeShard& ss) const {
+    return IsGlobalSyncRebuild()
+        && (ss.HasTableSnapshot(TablePathId, InitiateTxId) || FindRebuildReplacementPath(ss));
+}
+
+bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const {
+    return TIndexBuildInfo::FindByRebuildReplacement(*this, indexPath);
 }
 
 void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TActorContext &) {

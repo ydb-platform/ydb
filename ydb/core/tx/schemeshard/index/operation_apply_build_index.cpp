@@ -120,10 +120,21 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             "Replication index finalization requires an internal operation on a replica")};
     }
 
+    const auto index = table.Child(indexName);
     const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
-    const bool publishOnMove = tx.GetInternal() && build && (*build)->IsGlobalSyncRebuild()
-        && (*build)->TablePathId == table.Base()->PathId && (*build)->RebuildIndexName == indexName
-        && (*build)->ApplyTxId == nextId.GetTxId();
+    const auto* replacementBuild = index.IsResolved() ? TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *index.Base()) : nullptr;
+    const bool publishOnMove = build && (*build)->IsGlobalSyncRebuild();
+    if (publishOnMove || replacementBuild) {
+        if (!tx.GetInternal() || !publishOnMove || replacementBuild != build->get()
+            || (*build)->State != TIndexBuildInfo::EState::Applying
+            || (*build)->SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+            || (*build)->ApplyTxId != nextId.GetTxId()
+            || (*build)->InitiateTxId != TTxId(config.GetSnapshotTxId())
+            || (*build)->LockTxId != TTxId(tx.GetLockGuard().GetOwnerTxId())) {
+            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
+                "Apply does not match the GLOBAL SYNC rebuild")};
+        }
+    }
 
     TVector<ISubOperation::TPtr> result;
     {
@@ -153,7 +164,7 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             // For a GLOBAL SYNC rebuild, Apply releases the snapshot and leaves the replacement WriteOnly.
             // MoveIndex publishes the replacement as Ready together with the path remap.
             if (!publishOnMove) {
-                table.Child(indexName).Base()->PathId.ToProto(apply->MutableIndexPathId());
+                index.Base()->PathId.ToProto(apply->MutableIndexPathId());
             }
         }
 
@@ -161,7 +172,6 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
     }
 
     if (!indexName.empty()) {
-        TPath index = table.Child(indexName);
         auto tableIndexAltering = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTableIndex);
         *tableIndexAltering.MutableLockGuard() = tx.GetLockGuard();
         tableIndexAltering.SetInternal(tx.GetInternal());
@@ -187,7 +197,6 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
 
     // IsBuildIndex()
     if (!indexName.empty()) {
-        TPath index = table.Child(indexName);
         Y_ABORT_UNLESS(index.Base()->GetChildren().size() >= 1);
         for (auto& indexChildItems : index.Base()->GetChildren()) {
             const auto& indexImplTableName = indexChildItems.first;
@@ -249,6 +258,26 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
             "Replication index cancellation requires an internal operation on a replica")};
     }
 
+    const auto index = table.Child(indexName);
+    const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+    const auto* replacementBuild = index.IsResolved() ? TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *index.Base()) : nullptr;
+    const bool rebuild = buildInfoPtr && (*buildInfoPtr)->IsGlobalSyncRebuild();
+    if (rebuild || replacementBuild) {
+        if (!tx.GetInternal() || !rebuild
+            || (*buildInfoPtr)->TablePathId != table.Base()->PathId
+            || !(*buildInfoPtr)->IsCleaningRebuild()
+            || (*buildInfoPtr)->ApplyTxId != nextId.GetTxId()
+            || (*buildInfoPtr)->InitiateTxId != TTxId(config.GetSnapshotTxId())
+            || (!indexName.empty() && replacementBuild != buildInfoPtr->get())) {
+            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
+                "Cleanup does not match the GLOBAL SYNC rebuild")};
+        }
+        if (!context.SS->Tables.at(table.Base()->PathId)->GetSplitOpsInFlight().empty()) {
+            return {CreateReject(nextId, NKikimrScheme::StatusMultipleModifications,
+                "GLOBAL SYNC rebuild cannot clean up while a table split or merge is in flight")};
+        }
+    }
+
     TVector<ISubOperation::TPtr> result;
 
     {
@@ -261,7 +290,6 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
 
-        const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
         if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {
             // Drop the delta scan snapshot if the build already took it.
             const auto tablePathId = table.Base()->PathId;
@@ -277,7 +305,6 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
 
         // IsBuildIndex()
         if (!indexName.empty()) {
-            TPath index = table.Child(indexName);
             index.Base()->PathId.ToProto(op->MutableOutcome()->MutableCancel()->MutableIndexPathId());
         }
 
@@ -286,7 +313,6 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
 
     // IsBuildIndex()
     if (!indexName.empty()) {
-        TPath index = table.Child(indexName);
         auto tableIndexDropping = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropTableIndex);
         tableIndexDropping.SetInternal(tx.GetInternal());
         auto operation = tableIndexDropping.MutableDrop();

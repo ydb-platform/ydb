@@ -38,7 +38,7 @@ public:
                 TStringBuilder() << "Index build process with id <" << BuildId << "> not found"
             );
         }
-        const auto& indexBuildInfo = *indexBuildInfoPtr->get();
+        auto& indexBuildInfo = *indexBuildInfoPtr->get();
         if (indexBuildInfo.DomainPathId != domainPathId) {
             return Reply(
                 Ydb::StatusIds::NOT_FOUND,
@@ -53,7 +53,24 @@ public:
             );
         }
 
+        if (indexBuildInfo.GetProgressState() != indexBuildInfo.State) {
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "GLOBAL SYNC rebuild cleanup is in progress");
+        }
+
         NIceDb::TNiceDb db(txc.DB);
+        if (indexBuildInfo.HasRebuildCleanupResources(*Self)) {
+            const auto cleanupId = TTxId(record.GetTxId());
+            if (!indexBuildInfo.IsCancelled() || indexBuildInfo.IsBroken || !cleanupId
+                || Self->LockedPaths.contains(indexBuildInfo.TablePathId)) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "GLOBAL SYNC rebuild still has cleanup resources");
+            }
+
+            indexBuildInfo.ApplyTxId = cleanupId;
+            Self->PersistBuildIndexApplyTx(db, indexBuildInfo);
+            Progress(BuildId);
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "GLOBAL SYNC rebuild cleanup resumed, retry Forget after completion");
+        }
+
         if (!Self->PersistBuildIndexForget(db, indexBuildInfo)) {
             return false;
         }

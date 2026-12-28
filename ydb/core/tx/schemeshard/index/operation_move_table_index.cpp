@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -351,9 +352,16 @@ public:
             }
         }
 
-        const bool rebuildReplacement = Transaction.GetInternal() && context.SS->IsActiveIndexRebuildReplacement(*srcPath.Base());
         TPath dstPath = TPath::Resolve(dstPathStr, context.SS);
         TPath dstParentPath = dstPath.Parent();
+        const auto* rebuild = TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *srcPath.Base());
+        if (rebuild && (!Transaction.GetInternal() || !dstParentPath.IsResolved()
+            || dstParentPath.Base()->PathId != rebuild->TablePathId
+            || !rebuild->IsPublishingRebuild(OperationId.GetTxId(), dstPath.LeafName()))) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Cannot move a GLOBAL SYNC rebuild replacement outside publication");
+            return result;
+        }
 
         {
             TPath::TChecker checks = dstParentPath.Check();
@@ -414,7 +422,7 @@ public:
 
             if (checks) {
                 // An internal rebuild replaces an existing private index path.
-                if (!rebuildReplacement) {
+                if (!rebuild) {
                     checks.DepthLimit();
                 }
                 checks.IsValidLeafName(context.UserToken.Get());
@@ -474,7 +482,7 @@ public:
         auto newIndexData = TTableIndexInfo::NotExistedYet(srcIndexInfo->Type);
         context.SS->Indexes.Set(dstPath.Base()->PathId, newIndexData);
         newIndexData->AlterData = srcIndexInfo->GetNextVersion();
-        if (rebuildReplacement) {
+        if (rebuild) {
             newIndexData->AlterData->State = NKikimrSchemeOp::EIndexStateReady;
         }
 

@@ -179,6 +179,13 @@ public:
             return result;
         }
 
+        if (tableIndexAlter.GetState() != NKikimrSchemeOp::EIndexStateWriteOnly
+            && context.SS->IsActiveIndexRebuildReplacement(*dstPath.Base())) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "A GLOBAL SYNC rebuild replacement can only be published by MoveIndex");
+            return result;
+        }
+
         auto guard = context.DbGuard();
         auto indexPath = dstPath.Base();
         context.MemChanges.GrabPath(context.SS, indexPath->PathId);

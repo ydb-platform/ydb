@@ -237,8 +237,20 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
     // Empty for builds started before online rebuilds were supported.
     TString RebuildIndexName;
 
+    static constexpr TStringBuf RebuildIndexNamePrefix = "__ydb_rebuild_";
+
     bool IsGlobalSyncRebuild() const {
         return IsRebuild && !RebuildIndexName.empty() && IndexType == NKikimrSchemeOp::EIndexTypeGlobal;
+    }
+
+    static const TIndexBuildInfo* FindByRebuildReplacement(const TSchemeShard& ss, const TPathElement& indexPath);
+    static const TIndexBuildInfo* FindByRebuildApplyTx(const TSchemeShard& ss, TTxId txId);
+    const TPathElement* FindRebuildReplacementPath(const TSchemeShard& ss) const;
+    bool HasRebuildCleanupResources(const TSchemeShard& ss) const;
+
+    bool IsPublishingRebuild(TTxId txId, const TString& destination) const {
+        return State == EState::Applying && SubState == ESubState::RebuildReplacing
+            && ApplyTxId == txId && IndexName == destination;
     }
 
     const TString& GetBuildIndexName() const {
@@ -1026,6 +1038,24 @@ public:
 
     virtual bool IsFinished() const {
         return IsDone() || IsCancelled();
+    }
+
+    EState GetProgressState() const {
+        // Forget can start cleanup for a failed rebuild without reopening the build.
+        if (IsGlobalSyncRebuild() && ApplyTxId) {
+            if (State == EState::Cancelled) {
+                return EState::Cancellation_Applying;
+            }
+            if (State == EState::Rejected) {
+                return EState::Rejection_Applying;
+            }
+        }
+        return State;
+    }
+
+    bool IsCleaningRebuild() const {
+        const auto state = GetProgressState();
+        return state == EState::Cancellation_Applying || state == EState::Rejection_Applying;
     }
 
     bool IsValidatingUniqueIndex() const {

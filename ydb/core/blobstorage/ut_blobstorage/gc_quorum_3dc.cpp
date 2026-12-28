@@ -473,12 +473,12 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.SetPolicy({env.Survivor, env.Other});
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(rejectedKeep && !sawSoft && !sawHard);
-        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GetMirror3dcState().State, G::DC_FAILURE);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(env.CurrentGroup()->GetMirror3dcState().State), ui32(G::DC_FAILURE));
         allowKeep = true;
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(sawSoft && sawHard);
         const auto info = env.CurrentGroup();
-        UNIT_ASSERT_VALUES_EQUAL(info->GetMirror3dcState().State, G::DC_FAILURE_INV1);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(info->GetMirror3dcState().State), ui32(G::DC_FAILURE_INV1));
         env.Runtime->FilterFunction = {};
         // Discard all in-memory cutoffs in the included realms and read the rebuilt views.
         RestartRealm(env, *info, env.Survivor);

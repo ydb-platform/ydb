@@ -35,9 +35,9 @@ void RenderToggle(
     EChaosMode currentMode,
     IOutputStream& str)
 {
-    // A click disables an active node and enables a disabled one.
+    // A click disables an enabled node and clears any other mode.
     const TStringBuf action =
-        currentMode == EChaosMode::Disabled ? "enable" : "disable";
+        currentMode == EChaosMode::Enabled ? "disable" : "enable";
     TStringBuf stateClass = "chaos-toggle-on";
     if (currentMode == EChaosMode::Disabled) {
         stateClass = "chaos-toggle-off";
@@ -173,6 +173,11 @@ void RenderChaos(IOutputStream& str, const TMonPageData& data)
             for (const auto& connection: dbg.Connections) {
                 if (connection.DDiskId.NodeId != 0) {
                     nodeIds.insert(connection.DDiskId.NodeId);
+                }
+                // The lose-replies mode keys off the PBuffer node, which can
+                // differ from the DDisk node of the same host.
+                if (connection.PBufferId.NodeId != 0) {
+                    nodeIds.insert(connection.PBufferId.NodeId);
                 }
             }
         }

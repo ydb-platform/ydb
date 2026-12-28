@@ -14,6 +14,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/bitmap.h>
+#include <util/generic/hash.h>
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
@@ -53,30 +54,29 @@ class TChaosInjectorControlMock final: public NTransport::IChaosInjectorControl
 public:
     void DisableNode(ui32 nodeId) override
     {
-        NodesWithLostWriteReplies.erase(nodeId);
-        DisabledNodes.insert(nodeId);
+        Modes[nodeId] = EMode::Disabled;
     }
 
     void EnableNode(ui32 nodeId) override
     {
-        DisabledNodes.erase(nodeId);
-        NodesWithLostWriteReplies.erase(nodeId);
+        Modes.erase(nodeId);
     }
 
     [[nodiscard]] bool IsNodeDisabled(ui32 nodeId) const override
     {
-        return DisabledNodes.contains(nodeId);
+        const auto* mode = Modes.FindPtr(nodeId);
+        return mode && *mode == EMode::Disabled;
     }
 
     void LoseWriteRepliesFromNode(ui32 nodeId) override
     {
-        DisabledNodes.erase(nodeId);
-        NodesWithLostWriteReplies.insert(nodeId);
+        Modes[nodeId] = EMode::WriteRepliesLost;
     }
 
     [[nodiscard]] bool AreWriteRepliesLost(ui32 nodeId) const override
     {
-        return NodesWithLostWriteReplies.contains(nodeId);
+        const auto* mode = Modes.FindPtr(nodeId);
+        return mode && *mode == EMode::WriteRepliesLost;
     }
 
     void ArmFaultRule(NTransport::TFaultRule rule) override
@@ -95,8 +95,13 @@ public:
     }
 
 private:
-    TSet<ui32> DisabledNodes;
-    TSet<ui32> NodesWithLostWriteReplies;
+    enum class EMode
+    {
+        Disabled,
+        WriteRepliesLost,
+    };
+
+    THashMap<ui32, EMode> Modes;
     TVector<NTransport::TFaultRule> Rules;
 };
 

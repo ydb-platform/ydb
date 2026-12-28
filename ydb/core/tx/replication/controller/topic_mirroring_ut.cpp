@@ -1063,6 +1063,14 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
                 CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, INITIAL_SCAN = TRUE);)",
             test.Source.GetEndpoint().c_str()));
         test.WaitMirror(true);
+
+        NYdb::NReplication::TReplicationClient client(test.Destination.GetDriver());
+        const auto result = test.Destination.RunCall([&] {
+            return client.DescribeReplication("/Root/replication").ExtractValueSync();
+        });
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(result.GetReplicationDescription().GetAllowRowForTopicsInGlobal());
+
         test.WriteAndReadBack("first", 0);
         test.CommitAndWaitForConsumerOffset(1);
     }

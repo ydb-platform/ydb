@@ -969,7 +969,20 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         TEnvironmentSetup env(MakeSettings());
         const ui32 groupId = CreatePoolAndGetGroup(env);
         constexpr ui32 writerNodeId = 8;
-        env.StopNode(writerNodeId);
+        // Keep the static node participating in distributed configuration, but withhold its new BSC registration.
+        std::unique_ptr<IEventHandle> registration;
+        ui32 controllerNodeId = 0;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerRegisterNode &&
+                    ev->Get<TEvBlobStorage::TEvControllerRegisterNode>()->Record.GetNodeID() == writerNodeId) {
+                registration = std::move(ev);
+                controllerNodeId = nodeId;
+                return false;
+            }
+            return true;
+        };
+        env.RestartNode(writerNodeId);
+        WaitUntil(env, [&] { return bool(registration); }, "writer attempts to register after restart");
         env.Sim(TDuration::Seconds(30));
         SwitchPileState(env, 1, NKikimrBridge::TClusterState::HOT_STANDBY);
         env.Sim(TDuration::Seconds(30));
@@ -987,7 +1000,8 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         RejoinPile(env, 1);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, piles[1], 9, id, data), NKikimrProto::OK);
 
-        env.StartNode(writerNodeId);
+        env.Runtime->FilterFunction = {};
+        env.Runtime->Send(registration.release(), controllerNodeId);
         env.Sim(TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, piles[0], writerNodeId, id, data), NKikimrProto::OK);
     }

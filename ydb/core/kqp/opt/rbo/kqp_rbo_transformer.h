@@ -82,6 +82,7 @@ public:
 
 private:
     friend class TKqpRewriteSelectTransformer;
+    friend struct TPlanSnapshotBenchAccess;
 
     TStatus RequestStatisticsAndContinue(NYql::TExprNode::TPtr input, NYql::TExprNode::TPtr& output, NYql::TExprContext& ctx);
     TStatus RequestColumnStatistics(NYql::TExprContext& ctx);

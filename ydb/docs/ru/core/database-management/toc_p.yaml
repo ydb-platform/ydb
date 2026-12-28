@@ -43,6 +43,8 @@ items:
   items:
   - name: Обзор
     href: ../devops/backup-and-recovery/index.md
+  - name: Рецепты резервного копирования
+    href: backup-and-recovery/recipes.md
   - name: Коллекции резервных копий
     href: backup-and-recovery/backup-collections/index.md
     include:

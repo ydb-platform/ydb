@@ -5,6 +5,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/schemeshard_counters.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
@@ -15,6 +16,43 @@ using NKikimrSchemeOp::EIndexType;
 Y_UNIT_TEST_SUITE(TSchemeShardConsistentCopyTablesTest) {
     void SetupLogging(TTestActorRuntimeBase& runtime) {
         runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
+    }
+
+    Y_UNIT_TEST(CopyTableReadOnlyRepliesAndReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Source"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 8
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString propose = "SchemeShard/TxDataShardProposeResult/RoCompleted";
+        const TString changed = "SchemeShard/TxDataShardSchemaChanged/RoCompleted";
+        const auto proposeBefore = GetCumulativeCounter(runtime, propose);
+        const auto changedBefore = GetCumulativeCounter(runtime, changed);
+
+        TestConsistentCopyTables(runtime, ++txId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Source"
+                DstPath: "/MyRoot/Copy"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // Intermediate replies only update the in-memory set of pending shards.
+        UNIT_ASSERT_GT(GetCumulativeCounter(runtime, propose), proposeBefore);
+        UNIT_ASSERT_GT(GetCumulativeCounter(runtime, changed), changedBefore);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestCopyTable(runtime, ++txId, "/MyRoot", "AfterReboot", "/MyRoot/Copy");
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Copy"), {NLs::PathExist, NLs::IsTable});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/AfterReboot"), {NLs::PathExist, NLs::IsTable});
     }
 
     void ConsistentCopyTableWithIndex(

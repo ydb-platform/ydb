@@ -59,14 +59,6 @@ printf 'SELECT 42 AS value;\n' | isql -b -v -k \
 
 ## Пример на Haskell {#example}
 
-Приложение выбирает из [справочника сериалов](../../dev/example-app/index.md) эпизоды, вышедшие за первые 15 дней пятого сезона Silicon Valley.
-
-[Установите драйвер](#install) и [запустите локальную базу](#connect). Имена `series`, `seasons` и `episodes` должны быть свободны. После работы приложение удаляет созданные им таблицы.
-
-В пустом каталоге сохраните код в файле `Main.hs`. Приложение создаёт и заполняет таблицы в режиме автокоммита с помощью [CREATE TABLE](../../yql/reference/syntax/create_table/index.md) и [UPSERT](../../yql/reference/syntax/upsert_into.md). Даты хранятся в днях с 1 января 1970 года.
-
-Функция `getEpisodes` получает дату премьеры и выбирает эпизоды в одной [транзакции](../../concepts/transactions.md). `quickQuery'` связывает параметры с маркерами `?` по порядку. HDBC-odbc передаёт числа как текст, поэтому [CAST](../../yql/reference/syntax/expressions.md#cast) приводит их к `Int32`.
-
 ```haskell
 {- cabal:
 build-depends: base, HDBC, HDBC-odbc
@@ -135,33 +127,4 @@ withTables db action =
     table name columns = bracket_
         (runRaw db ("CREATE TABLE " ++ name ++ " (" ++ columns ++ ")"))
         (runRaw db ("DROP TABLE " ++ name))
-```
-
-В каталоге с `Main.hs` выполните команду для своей ОС. Cabal установит `HDBC` и `HDBC-odbc` и запустит пример.
-
-{% list tabs %}
-
-- Ubuntu 24.04 (amd64)
-
-  ```bash
-  sudo apt install unixodbc-dev && cabal update && cabal run Main.hs
-  ```
-
-- macOS 26 и новее (Apple Silicon)
-
-  Если Homebrew установлен не в `/opt/homebrew`, замените этот путь в `Main.hs` на результат `brew --prefix`.
-
-  ```bash
-  cabal update && cabal run Main.hs
-  ```
-
-{% endlist %}
-
-В выборку попадут три эпизода. Четвёртый вышел через 21 день после премьеры.
-
-```text
-Silicon Valley, Season 5
-1. Grow Fast or Die Slow
-2. Reorientation
-3. Chief Operating Officer
 ```

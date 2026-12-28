@@ -37,7 +37,7 @@ public:
         active.GetSchema(schema);
         auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
         if (columnInfo.IsStoredGenerated) {
-            UNIT_ASSERT(ready->PublishGeneratedColumns({ValueColumn}, BuildId));
+            UNIT_ASSERT(ready->PublishGeneratedColumn(ValueColumn, BuildId));
         } else {
             UNIT_ASSERT(ready->FinishColumnBuilding());
         }

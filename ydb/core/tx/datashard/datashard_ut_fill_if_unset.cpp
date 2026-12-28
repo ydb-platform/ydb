@@ -130,7 +130,9 @@ public:
         record.SetSchemaVersion(TableId.SchemaVersion);
         record.SetUpsertIfExists(true);
         record.SetDisableChangeCollection(true);
-        record.MutableFillIfUnset()->SetBuildIndexId(TargetId);
+        auto& target = *record.MutableFillIfUnset();
+        target.SetColumnId(ValueColumn);
+        target.SetBuildIndexId(TargetId);
         record.MutableRowScheme()->AddKeyColumnIds(KeyColumn);
         record.MutableRowScheme()->AddValueColumnIds(ValueColumn);
 

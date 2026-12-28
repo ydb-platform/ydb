@@ -178,8 +178,10 @@ public:
     };
 
 public:
-    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig config,
-        TString database, ui32 controllerGeneration = 0);
+    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config,
+        const TString& database, ui32 controllerGeneration = 0);
+    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+        TString&& database, ui32 controllerGeneration = 0);
     explicit TReplication(ui64 id, const TPathId& pathId, const TString& config,
         const TString& database, ui32 controllerGeneration = 0);
 

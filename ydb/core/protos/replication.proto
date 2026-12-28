@@ -372,6 +372,7 @@ message TEvDescribeReplicationResult {
     optional Ydb.Replication.DescribeReplicationResult.Transactions Transactions = 9;
     // 10 and 11 are claimed by the seeded-bootstrap and link plans.
     optional TSchemaSyncState SchemaSync = 12;
+    optional bool AllowRowForTopicsInGlobal = 13;
 }
 
 message TSchemaSyncState {

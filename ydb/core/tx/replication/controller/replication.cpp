@@ -353,7 +353,7 @@ class TReplication::TImpl: public TLagProvider {
 
 public:
     explicit TImpl(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
-        TString&& database, ui32 controllerGeneration)
+            TString&& database, ui32 controllerGeneration)
         : ReplicationId(id)
         , PathId(pathId)
         , Config(std::move(config))
@@ -749,8 +749,14 @@ private:
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig config,
-    TString database, ui32 controllerGeneration)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config,
+        const TString& database, ui32 controllerGeneration)
+    : TReplication(id, pathId, NKikimrReplication::TReplicationConfig(config), TString(database), controllerGeneration)
+{
+}
+
+TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+        TString&& database, ui32 controllerGeneration)
     : Impl(std::make_shared<TImpl>(id, pathId, std::move(config), std::move(database), controllerGeneration))
 {
 }
@@ -762,8 +768,8 @@ static auto ParseConfig(const TString& config) {
 }
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config,
-    const TString& database, ui32 controllerGeneration)
-    : TReplication(id, pathId, ParseConfig(config), database, controllerGeneration)
+        const TString& database, ui32 controllerGeneration)
+    : TReplication(id, pathId, ParseConfig(config), TString(database), controllerGeneration)
 {
 }
 

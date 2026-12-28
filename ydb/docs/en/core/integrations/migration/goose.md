@@ -171,7 +171,7 @@ There are alternative options to see the applied changes:
 
 - Using {{ ydb-short-name }} UI on `http://localhost:8765`
 
-  ![{{ ydb-short-name }} UI after the first migration](_assets/goose-ydb-ui-after-first-migration.png =450x)
+  ![{{ ydb-short-name }} UI after the first migration](_assets/goose-ydb-ui-after-first-migration.png){width=450}
 
 - Using {{ ydb-short-name }} CLI
 
@@ -265,7 +265,7 @@ Let's use the same methods to see the new changes:
 
 - Using {{ ydb-short-name }} UI on `http://localhost:8765`
 
-  ![YDB UI after apply second migration](_assets/goose-ydb-ui-after-second-migration.png =450x)
+  ![YDB UI after apply second migration](_assets/goose-ydb-ui-after-second-migration.png){width=450}
 
 - Using {{ ydb-short-name }} CLI
 
@@ -331,7 +331,7 @@ Let's check the changes again:
 
 - Using {{ ydb-short-name }} UI on `http://localhost:8765`
 
-  ![{{ ydb-short-name }} UI after apply first migration](_assets/goose-ydb-ui-after-first-migration.png =450x)
+  ![{{ ydb-short-name }} UI after apply first migration](_assets/goose-ydb-ui-after-first-migration.png){width=450}
 
 - Using YDB CLI
 

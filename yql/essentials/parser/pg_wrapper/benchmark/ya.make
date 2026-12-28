@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 G_BENCHMARK()
 
 TIMEOUT(600)
@@ -48,5 +46,7 @@ IF (OS_WINDOWS OR SANITIZER_TYPE OR BUILD_TYPE == "DEBUG")
         -DUSE_SLOW_PG_KERNELS
     )
 ENDIF()
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

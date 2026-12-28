@@ -27,8 +27,8 @@ Y_UNIT_TEST_SUITE(TWasmCompartmentManagerTest) {
 
         auto resolved = catalog.ResolveModules({ "ModA", "ModB" });
         UNIT_ASSERT_VALUES_EQUAL(resolved.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(resolved[0]->ModuleName, "ModA");
-        UNIT_ASSERT_VALUES_EQUAL(resolved[1]->ModuleName, "ModB");
+        UNIT_ASSERT_VALUES_EQUAL(resolved[0].Artifact->ModuleName, "ModA");
+        UNIT_ASSERT_VALUES_EQUAL(resolved[1].Artifact->ModuleName, "ModB");
 
         catalog.Unregister("ModA");
         UNIT_ASSERT(!catalog.FindByModuleName("ModA"));

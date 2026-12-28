@@ -7,6 +7,7 @@
 #include <util/generic/fwd.h>
 #include <util/generic/size_literals.h>
 
+#include <functional>
 #include <thread>
 
 namespace NYdb::NConsoleClient::NAi {
@@ -81,7 +82,7 @@ public:
 
     TResponse TestConnection();
 
-    TResponse Post(TString&& body);
+    TResponse Post(TString&& body, const std::function<void()>& onStartWaiting = {});
 
     TResponse Get();
 
@@ -92,7 +93,9 @@ private:
 
     static std::shared_ptr<TKeepAliveHttpClient> CreateHttpClient(const TContext& context, TDuration timeout);
 
-    TResponse ExecuteRequestAsync(std::function<TResponse(std::shared_ptr<TKeepAliveHttpClient>, NThreading::TCancellationToken)>);
+    TResponse ExecuteRequestAsync(
+        std::function<TResponse(std::shared_ptr<TKeepAliveHttpClient>, NThreading::TCancellationToken)> request,
+        const std::function<void()>& onStartWaiting = {});
 
     const std::shared_ptr<TContext> Context;
     const TDuration Timeout;

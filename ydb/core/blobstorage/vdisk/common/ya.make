@@ -35,6 +35,7 @@ SRCS(
     vdisk_context.h
     vdisk_costmodel.cpp
     vdisk_costmodel.h
+    vdisk_counter_groups.h
     vdisk_dbtype.h
     vdisk_defrag.h
     vdisk_events.cpp

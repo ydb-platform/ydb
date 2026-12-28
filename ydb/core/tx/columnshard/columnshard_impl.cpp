@@ -6,6 +6,7 @@
 #include "blobs_action/bs/storage.h"
 #include "blobs_reader/task.h"
 #include "common/tablet_id.h"
+#include "maintenance/move_data/coordinator.h"
 #include "resource_subscriber/task.h"
 
 #ifndef KIKIMR_DISABLE_S3_OPS
@@ -64,6 +65,7 @@
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 #include <util/generic/object_counter.h>
+#include <util/generic/size_literals.h>
 
 #include <mutex>
 
@@ -102,12 +104,13 @@ void RegisterProbes() {
 }   // namespace
 
 TColumnShard::TColumnShard(TTabletStorageInfo* info, const TActorId& tablet)
-    : TActor(&TThis::StateInit)
+    : TTabletActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     , TabletCountersHolder(new TProtobufTabletCounters<ESimpleCounters_descriptor, ECumulativeCounters_descriptor,
           EPercentileCounters_descriptor, ETxTypes_descriptor>())
     , Counters(*TabletCountersHolder)
     , StartupTimeline(TabletID(), Counters.GetCSCounters().Initialization)
+    , MediatorTime(info->TabletID)
     , ProgressTxController(std::make_unique<TTxController>(*this))
     , StoragesManager(std::make_shared<NOlap::TStoragesManager>(*this))
     , DataLocksManager(std::make_shared<NOlap::NDataLocks::TManager>())
@@ -122,11 +125,12 @@ TColumnShard::TColumnShard(TTabletStorageInfo* info, const TActorId& tablet)
     , CompactTaskSubscription(NOlap::TCompactColumnEngineChanges::StaticTypeName(), Counters.GetSubscribeCounters())
     , TTLTaskSubscription(NOlap::TTTLColumnEngineChanges::StaticTypeName(), Counters.GetSubscribeCounters())
     , ScanGate(Counters.GetTabletCounters(), TablesManager)
-    , DeferredPortionLoader(TablesManager)
+    , DeferredPortionLoader(TablesManager, *DataLocksManager)
     , BackgroundController(Counters.GetBackgroundControllerCounters())
     , NormalizerController(StoragesManager, Counters.GetSubscribeCounters())
     , SysLocks(this)
     , SpaceWatcher(std::unique_ptr<TSpaceWatcher>(new TSpaceWatcher(this), std::default_delete<TSpaceWatcher>()))
+    , MoveDataCoordinator(std::make_unique<TMoveDataCoordinator>(this))
 {
     YDB_LOG_VERIFY(TabletActivityImpl->Inc() == 1);
     RegisterProbes();
@@ -143,97 +147,10 @@ void TColumnShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActor
     Die(ctx);
 }
 
-void TColumnShard::TryRegisterMediatorTimeCast() {
-    if (MediatorTimeCastRegistered) {
-        return;   // already registered
-    }
-
-    if (!ProcessingParams) {
-        return;   // cannot register without processing params
-    }
-
-    Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvRegisterTablet(TabletID(), *ProcessingParams));
-    MediatorTimeCastRegistered = true;
-}
-
-void TColumnShard::UnregisterMediatorTimeCast() {
-    if (MediatorTimeCastRegistered) {
-        Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnregisterTablet(TabletID()));
-        MediatorTimeCastRegistered = false;
-        MediatorTimeCastEntry = nullptr;
-    }
-}
-
-bool TColumnShard::WaitPlanStep(ui64 step) {
-    if (step <= LastPlannedStep) {
-        return false;
-    }
-    if (MediatorTimeCastEntry) {
-        ui64 mediatorStep = MediatorTimeCastEntry->Get(TabletID());
-        if (step <= mediatorStep) {
-            return false;
-        }
-    }
-    if (MediatorTimeCastRegistered) {
-        if (MediatorTimeCastWaitingSteps.empty() || step < *MediatorTimeCastWaitingSteps.begin()) {
-            MediatorTimeCastWaitingSteps.insert(step);
-            SendWaitPlanStep(step);
-            YDB_LOG_DEBUG("Waiting for plan step from mediator time cast",
-                {"planStep", step});
-            return true;
-        }
-    }
-    return false;
-}
-
-void TColumnShard::SendWaitPlanStep(ui64 step) {
-    if (MediatorTimeCastRegistered) {
-        Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvWaitPlanStep(TabletID(), step));
-    }
-}
-
 void TColumnShard::RescheduleWaitingReads() {
-    if (const std::optional<ui64> step = ScanGate.ReleaseReadableSnapshot(GetMaxReadVersion())) {
-        WaitPlanStep(*step);
+    if (const std::optional<ui64> step = ScanGate.ReleaseReadableSnapshot(SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
+        WaitForScanPlanStep(*step);
     }
-}
-
-NOlap::TSnapshot TColumnShard::GetMaxReadVersion() const {
-    auto plannedTx = ProgressTxController->GetPlannedTx();
-    if (plannedTx) {
-        // We may only read just before the first transaction in the queue
-        auto firstPlannedSnapshot = NOlap::TSnapshot(plannedTx->Step, plannedTx->TxId);
-        return firstPlannedSnapshot.GetPreviousSnapshot();
-    } else {
-        // the same snapshot is used by bulk upsert and aborts
-        // aborts are fine, but be careful with bulk upsert,
-        // it must correctly break conflicting serializable txs
-        return GetOutdatedSnapshot();
-    }
-}
-
-NOlap::TSnapshot TColumnShard::GetMaxReadVersionForSchema(const ui64 schemaVersion) const {
-    const NOlap::TSnapshot maxReadVersion = GetMaxReadVersion();
-    const auto* index = GetIndexOptional();
-    if (!index) {
-        return maxReadVersion;
-    }
-    const auto nextSchemaChange = index->GetVersionedIndex().GetNextSchemaSnapshot(schemaVersion);
-    if (!nextSchemaChange) {
-        // The write's schema is the latest known one, so reading at the freshest snapshot is correct.
-        return maxReadVersion;
-    }
-    // A newer schema already exists. The scan must resolve exactly the schema the
-    // write was built against, so pin the read to the last snapshot where that schema is still active.
-    return std::min(maxReadVersion, nextSchemaChange->GetPreviousSnapshot());
-}
-
-ui64 TColumnShard::GetOutdatedStep() const {
-    ui64 step = LastPlannedStep;
-    if (MediatorTimeCastEntry) {
-        step = Max(step, MediatorTimeCastEntry->Get(TabletID()));
-    }
-    return step;
 }
 
 void TColumnShard::PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const {
@@ -241,26 +158,29 @@ void TColumnShard::PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard
     // If SnapshotRegistry is not ready yet, we wanna publish 0 instead of (now - 0) - too big value, breaks charts
     ui64 maxNewScanAgeSeconds = 0;
     if (minNewScanStep != 0) {
-        ui64 nowStep = GetOutdatedStep();
+        ui64 nowStep = SnapshotOrdering.GetMaxObservedStep();
         maxNewScanAgeSeconds = nowStep > minNewScanStep ? (nowStep - minNewScanStep) / 1000 : 0;
     }
     Counters.GetRequestsTracingCounters()->OnMaxNewScanAgeSeconds(maxNewScanAgeSeconds);
 }
 
 NOlap::TSnapshot TColumnShard::GetMinSnapshotForNewReads() const {
-    auto guard = CreateScanSnapshotGuard(GetOutdatedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
+    auto guard = CreateScanSnapshotGuard(
+        SnapshotOrdering.GetMaxObservedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
     PublishMinSnapshotForNewScans(*guard);
     return guard->GetMinSnapshotForNewReads();
 }
 
 bool TColumnShard::MayStartScanAt(const NOlap::TSnapshot& snapshot, const NColumnShard::TSchemeShardLocalPathId& schemeShardLocalPathId) const {
-    auto guard = CreateScanSnapshotGuard(GetOutdatedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
+    auto guard = CreateScanSnapshotGuard(
+        SnapshotOrdering.GetMaxObservedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
     PublishMinSnapshotForNewScans(*guard);
     return guard->MayStartScanAt(snapshot, schemeShardLocalPathId);
 }
 
 std::unique_ptr<NOlap::ISnapshotHolders> TColumnShard::GetSnapshotHolders() const {
-    auto guard = CreateScanSnapshotGuard(GetOutdatedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
+    auto guard = CreateScanSnapshotGuard(
+        SnapshotOrdering.GetMaxObservedStep(), CurrentSchemeShardId, LastCleanupSnapshot, InFlightReadsTracker, TablesManager);
     PublishMinSnapshotForNewScans(*guard);
     return guard->BuildSnapshotHolders();
 }
@@ -316,9 +236,10 @@ void TColumnShard::RunSchemaTx(
             return;
         }
         case NKikimrTxColumnShard::TSchemaTxBody::kTruncateTable: {
-            NIceDb::TNiceDb db(txc.DB);
             const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(body.GetTruncateTable());
-            TablesManager.TruncateTableProgress(db, version, schemeShardLocalPathId);
+            TablesManager.TruncateTableOnExecute(txc.DB, version, schemeShardLocalPathId);
+            OperationsManager->BreakReadLocksForTable(schemeShardLocalPathId);
+            PublishShardCounters();
             return;
         }
         case NKikimrTxColumnShard::TSchemaTxBody::TXBODY_NOT_SET: {
@@ -527,12 +448,11 @@ void TColumnShard::RunAlterStore(
     ApplyColumnShardConfig();
 }
 
-void TColumnShard::EnqueueBackgroundActivities(const bool periodic) {
+void TColumnShard::EnqueueBackgroundActivities() {
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD,
         {"tabletId", TabletID()});
-    YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump event, periodic",
-        {"event", "EnqueueBackgroundActivities"},
-        {"periodic", periodic});
+    YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",
+        {"event", "EnqueueBackgroundActivities"});
     StoragesManager->GetOperatorVerified(NOlap::IStoragesManager::DefaultStorageId);
     StoragesManager->GetSharedBlobsManager()->GetStorageManagerVerified(NOlap::IStoragesManager::DefaultStorageId);
     Counters.GetCSCounters().OnStartBackground();
@@ -547,6 +467,9 @@ void TColumnShard::EnqueueBackgroundActivities(const bool periodic) {
 
     // only for tests: the loading chains batch after batch by itself, this resumes it after the test brake
     ContinueDeferredPortionLoading(ActorContext());
+    if (!MediatorTime.Ready()) {
+        return;
+    }
     SetupCompaction({});
     SetupCleanupSchemas();
     auto snapshotHolders = GetSnapshotHolders();
@@ -582,6 +505,9 @@ void TColumnShard::SetupCompaction(const std::set<TInternalPathId>& pathIds) {
 }
 
 void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathIds) {
+    if (!MediatorTime.Ready()) {
+        return;
+    }
     if (!AppDataVerified().ColumnShardConfig.GetCompactionEnabled() ||
         !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::Compaction)) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
@@ -625,7 +551,6 @@ private:
     std::shared_ptr<const NOlap::TVersionedIndex> VersionedIndex;
     std::shared_ptr<NOlap::NResourceBroker::NSubscribe::TResourcesGuard> ResourcesGuard;
     const TIndexationCounters Counters;
-    const NOlap::TSnapshot SnapshotModification;
     const bool NeedBlobs = true;
     const std::shared_ptr<TAtomicCounter> TabletActivity;
 
@@ -677,9 +602,13 @@ private:
         auto ev = std::make_unique<TEvPrivate::TEvWriteIndex>(Changes, false);
         Changes->FetchingContext.emplace(std::move(context));
         {
-            NOlap::TConstructionContext context(*VersionedIndex, Counters, SnapshotModification);
+            NOlap::TConstructionContext context(*VersionedIndex, Counters);
             if (NeedBlobs) {
-                Changes->ConstructBlobs(context).Validate();
+                const auto status = Changes->ConstructBlobs(context);
+                if (status.IsFail()) {
+                    DoOnError(status.GetErrorMessage());
+                    return;
+                }
             }
             if (!Changes->GetWritePortionsCount()) {
                 ev->SetPutStatus(NKikimrProto::OK);
@@ -719,13 +648,12 @@ private:
 public:
     TCompactionExecutor(const ui64 tabletId, const NActors::TActorId parentActorId, const std::shared_ptr<NOlap::TColumnEngineChanges>& changes,
         const std::shared_ptr<const NOlap::TVersionedIndex>& versionedIndex, const TIndexationCounters& counters,
-        const NOlap::TSnapshot snapshotModification, const std::shared_ptr<TAtomicCounter>& tabletActivity, const bool needBlobs = true)
+        const std::shared_ptr<TAtomicCounter>& tabletActivity, const bool needBlobs = true)
         : TabletId(tabletId)
         , ParentActorId(parentActorId)
         , Changes(changes)
         , VersionedIndex(versionedIndex)
         , Counters(counters)
-        , SnapshotModification(snapshotModification)
         , NeedBlobs(needBlobs)
         , TabletActivity(tabletActivity)
     {
@@ -739,19 +667,29 @@ void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompacti
     indexChanges->SetActivityFlag(GetTabletActivity());
     indexChanges->SetQueueGuard(guard);
     indexChanges->Start(*this);
+    StartCompactionDataFetching(indexChanges);
+}
 
+void TColumnShard::StartCompactionDataFetching(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges) {
     const ui64 compactionStageMemoryLimit =
         HasAppData() ? AppDataVerified().ColumnShardConfig.GetCompactionStageMemoryLimit() : NOlap::TGlobalLimits::GeneralCompactionMemoryLimit;
     auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
     static std::shared_ptr<NOlap::NGroupedMemoryManager::TStageFeatures> stageFeatures =
         NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildStageFeatures("COMPACTION", compactionStageMemoryLimit);
     auto processGuard = NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildProcessGuard({ stageFeatures });
-    NOlap::NDataFetcher::TRequestInput rInput(indexChanges->GetSwitchedPortions(), actualIndexInfo,
+    NOlap::NDataFetcher::TRequestInput rInput(indexChanges->GetPortionsToAccess(), actualIndexInfo,
         NOlap::NBlobOperations::EConsumer::GENERAL_COMPACTION, indexChanges->GetTaskIdentifier(), processGuard, TabletID());
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
-    NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
-        std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-            GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+    const bool needBlobs = indexChanges->NeedConstruction();
+    std::shared_ptr<NOlap::NDataFetcher::IFetchCallback> executor = std::make_shared<TCompactionExecutor>(
+        TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(), TabletActivityImpl, needBlobs);
+    if (needBlobs) {
+        NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(
+            std::move(rInput), std::move(executor), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+    } else {
+        NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(
+            std::move(rInput), std::move(executor), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+    }
 }
 
 void TColumnShard::StartCompactionTasksUpToLimit() {
@@ -811,25 +749,11 @@ void TColumnShard::StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllo
         return;
     }
 
-    const ui64 compactionStageMemoryLimit =
-        HasAppData() ? AppDataVerified().ColumnShardConfig.GetCompactionStageMemoryLimit() : NOlap::TGlobalLimits::GeneralCompactionMemoryLimit;
     for (const auto& indexChanges : indexChangesList) {
         YDB_LOG_VERIFY(indexChanges);
-        auto& compaction = *VerifyDynamicCast<NOlap::NCompaction::TGeneralCompactColumnEngineChanges*>(indexChanges.get());
-        compaction.SetActivityFlag(GetTabletActivity());
-        compaction.SetQueueGuard(guard);
-        compaction.Start(*this);
-
-        auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
-        static std::shared_ptr<NOlap::NGroupedMemoryManager::TStageFeatures> stageFeatures =
-            NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildStageFeatures("COMPACTION", compactionStageMemoryLimit);
-        auto processGuard = NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::BuildProcessGuard({ stageFeatures });
-        NOlap::NDataFetcher::TRequestInput rInput(compaction.GetSwitchedPortions(), actualIndexInfo,
-            NOlap::NBlobOperations::EConsumer::GENERAL_COMPACTION, compaction.GetTaskIdentifier(), processGuard, TabletID());
-        auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
-        NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
-            std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-                GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+        auto compaction = std::dynamic_pointer_cast<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>(indexChanges);
+        YDB_LOG_VERIFY(compaction);
+        StartOneCompactionTask(compaction, guard);
     }
 }
 
@@ -932,8 +856,9 @@ void TColumnShard::SubmitMetadataRequest(const NOlap::TCSMetadataRequest& reques
 }
 
 bool TColumnShard::SetupTtl() {
-    if (!AppDataVerified().ColumnShardConfig.GetTTLEnabled() ||
-        !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::TTL)) {
+    const bool ttlEnabled = AppDataVerified().ColumnShardConfig.GetTTLEnabled() &&
+                            NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::TTL);
+    if (!ttlEnabled) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"event", "skip_ttl"},
             {"reason", "disabled"});
@@ -941,7 +866,7 @@ bool TColumnShard::SetupTtl() {
     }
     Counters.GetCSCounters().OnSetupTtl();
 
-    const ui64 memoryUsageLimit = HasAppData() ? AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit() : ((ui64)512 * 1024 * 1024);
+    const ui64 memoryUsageLimit = HasAppData() ? AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit() : 512_MB;
     std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>> indexChanges =
         TablesManager.MutablePrimaryIndex().StartTtl({}, DataLocksManager, memoryUsageLimit);
 
@@ -951,7 +876,11 @@ bool TColumnShard::SetupTtl() {
             {"skipReason", "no_changes"});
         return false;
     }
+    StartTtlChanges(std::move(indexChanges));
+    return true;
+}
 
+void TColumnShard::StartTtlChanges(std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>>&& indexChanges) {
     auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
     const ui64 tieringStageMemoryLimit = HasAppData() ? AppDataVerified().ColumnShardConfig.GetTieringStageMemoryLimit() : 1000000000;
     for (auto&& i : indexChanges) {
@@ -965,14 +894,13 @@ bool TColumnShard::SetupTtl() {
         if (i->NeedConstruction()) {
             NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
                 std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), i, actualIndexInfo, Counters.GetIndexationCounters(),
-                    GetLastCompletedTx(), TabletActivityImpl, true), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+                    TabletActivityImpl, true), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
         } else {
             NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(std::move(rInput),
                 std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), i, actualIndexInfo, Counters.GetIndexationCounters(),
-                    GetLastCompletedTx(), TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+                    TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
         }
     }
-    return true;
 }
 
 void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotHolders) {
@@ -993,7 +921,12 @@ void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotH
     }
 
     const auto& pathsToDrop = TablesManager.GetPathsToDrop();
-    auto changes = TablesManager.MutablePrimaryIndex().StartCleanupPortions(snapshotHolders, pathsToDrop, DataLocksManager);
+    auto changes = TablesManager.MutablePrimaryIndex().StartCleanupPortions(
+        snapshotHolders, SnapshotOrdering.GetLastCompletedTx(), pathsToDrop, DataLocksManager);
+    DispatchCleanup(changes);
+}
+
+void TColumnShard::DispatchCleanup(const std::shared_ptr<NOlap::TColumnEngineChanges>& changes) {
     if (!changes) {
         YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, skipReason",
             {"background", "cleanup"},
@@ -1001,6 +934,15 @@ void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotH
         return;
     }
     changes->Start(*this);
+    if (changes->GetPortionsToAccess().empty()) {
+        YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, changesInfo",
+            {"background", "cleanup"},
+            {"changesInfo", changes->DebugString()});
+        auto ev = std::make_unique<TEvPrivate::TEvWriteIndex>(changes, false);
+        ev->SetPutStatus(NKikimrProto::OK);
+        Send(SelfId(), ev.release());
+        return;
+    }
     const ui64 cleanupPortionsStageMemoryLimit =
         HasAppData() ? AppDataVerified().ColumnShardConfig.GetCleanupPortionsStageMemoryLimit() : 1000000000;
     auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
@@ -1012,7 +954,7 @@ void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotH
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
     NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(std::move(rInput),
         std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), changes, actualIndexInfo, Counters.GetIndexationCounters(),
-            GetLastCompletedTx(), TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+            TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
 }
 
 void TColumnShard::SetupCleanupTables(const NOlap::ISnapshotHolders& snapshotHolders) {
@@ -1043,23 +985,7 @@ void TColumnShard::SetupCleanupTables(const NOlap::ISnapshotHolders& snapshotHol
     }
 
     auto changes = TablesManager.MutablePrimaryIndex().StartCleanupTables(pathIdsToCleanup, DataLocksManager);
-    if (!changes) {
-        YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, skipReason",
-            {"background", "cleanup"},
-            {"skipReason", "no_changes"});
-        return;
-    }
-
-    YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "Dump background, changesInfo",
-        {"background", "cleanup"},
-        {"changesInfo", changes->DebugString()});
-    auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
-    auto ev = std::make_unique<TEvPrivate::TEvWriteIndex>(changes, false);
-    ev->SetPutStatus(NKikimrProto::OK);   // No new blobs to write
-
-    changes->Start(*this);
-
-    Send(SelfId(), ev.release());
+    DispatchCleanup(changes);
 }
 
 class TTxCleanupSchemasWithnoData: public TTransactionBase<TColumnShard> {
@@ -1207,6 +1133,11 @@ void TColumnShard::Handle(TEvPrivate::TEvStartCompaction::TPtr& ev, const TActor
     StartCompaction(ev->Get()->GetGuard());
 }
 
+static bool CanReportForcedCompactionComplete(const NOlap::TGranuleMeta& granule, const bool actualizeSchema) {
+    return granule.GetLoadedKeyRanges().CoversAll() && !granule.GetOptimizerPlanner().NeedCompaction() &&
+           (!actualizeSchema || granule.IsSchemeActualizationFinished());
+}
+
 void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
     const auto pathId = TPathId::FromProto(record.GetPathId());
@@ -1262,18 +1193,31 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
             engine.SetSchemeNeedActualization(false);
         }
         ForcedCompactionActualizeSchema = cascade;
+        ++ForcedCompactionOperation;
+        // Everything committed so far. On a ready shard that is the end of the last step it has observed: a write without
+        // a transaction may be committed past that step, but it is answered only when mediator time has reached it. A
+        // restarted shard whose mediator time is not ready has observed its last planned step only, and there the
+        // restored snapshot of the last such write is what covers the writes committed since.
+        ForcedCompactionSnapshot =
+            std::max(NOlap::TSnapshot::MaxForPlanStep(SnapshotOrdering.GetMaxObservedStep()), SnapshotOrdering.GetMaxCommittedNoTxSnapshot());
+    }
+    // a planner with a forced mode (tiling-s) starts it for a new operation and ignores a retry
+    if (ForcedCompactionSnapshot) {
+        granule->StartForcedCompaction(ForcedCompactionOperation, *ForcedCompactionSnapshot);
     }
 
     // the latest request supersedes the held one: a cancelled operation's waiter must not answer for the next
     ForcedCompactionWaiter.reset();
 
-    if (!granule->GetOptimizerPlanner().NeedCompaction() && (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
+    if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
         // nothing to do: NOT_NEEDED at once; OK is for a request that waited for some work
         YDB_LOG_DEBUG("Forced compaction not needed",
             {"tablet", TabletID()},
             {"pathId", pathId},
             {"requestedFrom", ev->Sender});
         FinishForcedCompactionActualization();
+        granule->FinishForcedCompaction();
+        ForcedCompactionSnapshot.reset();
         reply(NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
         return;
     }
@@ -1301,9 +1245,14 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
     if (!granule) {
         // The table has gone away (e.g. dropped): fail the pending request.
         status = NKikimrTxDataShard::TEvCompactTableResult::FAILED;
-    } else if (!granule->GetOptimizerPlanner().NeedCompaction() &&
-               (!ForcedCompactionActualizeSchema || granule->IsSchemeActualizationFinished())) {
-        status = NKikimrTxDataShard::TEvCompactTableResult::OK;
+    } else {
+        // a planner rebuilt since the request (a settings change) learns the operation here; the others ignore it
+        if (ForcedCompactionSnapshot) {
+            granule->StartForcedCompaction(ForcedCompactionOperation, *ForcedCompactionSnapshot);
+        }
+        if (CanReportForcedCompactionComplete(*granule, ForcedCompactionActualizeSchema)) {
+            status = NKikimrTxDataShard::TEvCompactTableResult::OK;
+        }
     }
     if (!status) {
         return;
@@ -1316,6 +1265,10 @@ void TColumnShard::RecheckForcedCompactions(const TActorContext& ctx) {
     auto response = MakeHolder<TEvDataShard::TEvCompactTableResult>(TabletID(), waiter.SchemePathId, *status);
     ctx.Send(waiter.Sender, response.Release(), 0, waiter.Cookie);
     FinishForcedCompactionActualization();   // the request is over whatever the answer
+    if (granule) {
+        granule->FinishForcedCompaction();
+    }
+    ForcedCompactionSnapshot.reset();
     ForcedCompactionWaiter.reset();
 }
 
@@ -1345,7 +1298,7 @@ void TColumnShard::Die(const TActorContext& ctx) {
     YDB_LOG_VERIFY(TabletActivityImpl->Dec() == 0);
     CleanupActors(ctx);
     NTabletPipe::CloseAndForgetClient(SelfId(), StatsReportPipe);
-    UnregisterMediatorTimeCast();
+    MediatorTime.Unregister(ctx);
     NYDBTest::TControllers::GetColumnShardController()->OnTabletStopped(*this);
     Send(SpaceWatcherId, new NActors::TEvents::TEvPoison);
     Send(NOverload::TOverloadManagerServiceOperator::MakeServiceId(),
@@ -1618,18 +1571,6 @@ public:
         YDB_LOG_VERIFY(PortionInfo);
     }
 
-    bool IsReady() const {
-        return HasRecords() && HasIndexes();
-    }
-
-    bool HasRecords() const {
-        return !!Records;
-    }
-
-    bool HasIndexes() const {
-        return !!Indexes;
-    }
-
     void SetRecords(NOlap::TColumnChunkLoadContextV2&& records) {
         YDB_LOG_VERIFY(!Records);
         Records = std::move(records);
@@ -1690,9 +1631,29 @@ private:
     using TBase = TTransactionBase<TColumnShard>;
     std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback> FetchCallback;
     THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> PortionsByPath;
-    std::vector<TPortionConstructorV2> FetchedAccessors;
-    THashMap<NOlap::TPortionAddress, TPortionConstructorV2> Constructors;
     TInstant StartTime;
+
+    bool Precharge(NIceDb::TNiceDb& db) const {
+        // Request pages for the whole batch before decoding any portion metadata.
+        bool ready = true;
+        for (auto&& i : PortionsByPath) {
+            const auto granule = Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranuleOptional(i.first);
+            if (!granule) {
+                continue;
+            }
+
+            for (auto&& c : i.second.GetConsumers()) {
+                for (auto&& portion : c.second.GetPortions(*granule)) {
+                    const ui64 p = portion->GetPortionId();
+                    ready &= db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(i.first.GetRawValue(), p).Precharge();
+                    if (portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
+                        ready &= db.Table<NColumnShard::Schema::IndexIndexes>().Prefix(i.first.GetRawValue(), p).Precharge();
+                    }
+                }
+            }
+        }
+        return ready;
+    }
 
 public:
     TTxAskPortionChunks(TColumnShard* self, const std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback>& fetchCallback,
@@ -1707,80 +1668,66 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& /*ctx*/) override {
         TInstant startTransactionTime = TInstant::Now();
         NIceDb::TNiceDb db(txc.DB);
+        if (!Precharge(db)) {
+            return false;
+        }
 
+        // Partial metadata must not survive retries: cleanup can remove a portion between attempts.
+        std::vector<TPortionConstructorV2> constructors;
         TBlobGroupSelector selector(Self->Info());
-        bool reask = false;
         YDB_LOG_CREATE_CONTEXT(
             {"event", "TTxAskPortionChunks::Execute"});
         for (auto&& i : PortionsByPath) {
-            const auto& granule = Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranuleVerified(i.first);
+            const auto granule = Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranuleOptional(i.first);
+            if (!granule) {
+                continue;
+            }
+
             for (auto&& c : i.second.GetConsumers()) {
                 YDB_LOG_CREATE_CONTEXT(
                     {"consumer", c.first},
                     {"pathId", i.first});
                 YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "Dump size",
                     {"size", c.second.GetPortionsCount()});
-                for (auto&& portion : c.second.GetPortions(granule)) {
+                for (auto&& portion : c.second.GetPortions(*granule)) {
                     const ui64 p = portion->GetPortionId();
-                    const NOlap::TPortionAddress pAddress = portion->GetAddress();
-                    auto itPortionConstructor = Constructors.find(pAddress);
-                    if (itPortionConstructor == Constructors.end()) {
-                        TPortionConstructorV2 constructor(portion);
-                        itPortionConstructor = Constructors.emplace(pAddress, std::move(constructor)).first;
-                    } else if (itPortionConstructor->second.IsReady()) {
-                        continue;
-                    }
-                    if (!itPortionConstructor->second.HasRecords()) {
+                    auto& constructor = constructors.emplace_back(portion);
+                    {
                         auto rowset = db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
-                            reask = true;
-                        } else {
-                            YDB_LOG_VERIFY(!rowset.EndOfSet(),
-                                {"pathId", i.first},
-                                {"portionId", p},
-                                {"debug", itPortionConstructor->second.GetPortionInfo()->DebugString(true)});
-                            NOlap::TColumnChunkLoadContextV2 info(rowset, selector);
-                            itPortionConstructor->second.SetRecords(std::move(info));
+                            return false;
                         }
+                        YDB_LOG_VERIFY(!rowset.EndOfSet(),
+                            {"pathId", i.first},
+                            {"portionId", p},
+                            {"debug", portion->DebugString(true)});
+                        NOlap::TColumnChunkLoadContextV2 info(rowset, selector);
+                        constructor.SetRecords(std::move(info));
                     }
-                    if (!itPortionConstructor->second.HasIndexes()) {
-                        if (!itPortionConstructor->second.GetPortionInfo()
-                                 ->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())
-                                 ->GetIndexesCount()) {
-                            itPortionConstructor->second.SetIndexes({});
-                        } else {
-                            auto rowset = db.Table<NColumnShard::Schema::IndexIndexes>().Prefix(i.first.GetRawValue(), p).Select();
-                            if (!rowset.IsReady()) {
-                                reask = true;
-                            } else {
-                                std::vector<NOlap::TIndexChunkLoadContext> indexes;
-                                bool localReask = false;
-                                while (!localReask && !rowset.EndOfSet()) {
-                                    indexes.emplace_back(NOlap::TIndexChunkLoadContext(rowset, &selector));
-                                    if (!rowset.Next()) {
-                                        reask = true;
-                                        localReask = true;
-                                    }
-                                }
-                                itPortionConstructor->second.SetIndexes(std::move(indexes));
+                    if (!portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
+                        constructor.SetIndexes({});
+                    } else {
+                        auto rowset = db.Table<NColumnShard::Schema::IndexIndexes>().Prefix(i.first.GetRawValue(), p).Select();
+                        if (!rowset.IsReady()) {
+                            return false;
+                        }
+                        std::vector<NOlap::TIndexChunkLoadContext> indexes;
+                        while (!rowset.EndOfSet()) {
+                            indexes.emplace_back(NOlap::TIndexChunkLoadContext(rowset, &selector));
+                            if (!rowset.Next()) {
+                                return false;
                             }
                         }
+                        constructor.SetIndexes(std::move(indexes));
                     }
                 }
             }
-        }
-        if (reask) {
-            return false;
-        }
-
-        for (auto&& i : Constructors) {
-            FetchedAccessors.emplace_back(std::move(i.second));
         }
 
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "Dump stage",
             {"stage", "finished"});
         NConveyorComposite::TScanServiceOperator::SendTaskToExecute(
-            std::make_shared<TAccessorsParsingTask>(FetchCallback, std::move(FetchedAccessors)), 0);
+            std::make_shared<TAccessorsParsingTask>(FetchCallback, std::move(constructors)), 0);
         TDuration transactionTime = TInstant::Now() - startTransactionTime;
         TDuration totalTime = TInstant::Now() - StartTime;
         LWPROBE(TxAskPortionChunks, Self->TabletID(), transactionTime, totalTime, PortionsByPath.size());
@@ -2010,6 +1957,7 @@ STFUNC(TColumnShard::StateWork) {
         {"selfId", SelfId()},
         {"ev", ev->GetTypeName()});
     TRACE_EVENT(NKikimrServices::TX_COLUMNSHARD);
+
     switch (ev->GetTypeRewrite()) {
         HFunc(TEvTxProcessing::TEvReadSet, Handle);
         HFunc(TEvTxProcessing::TEvReadSetAck, Handle);
@@ -2029,12 +1977,15 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(TEvPrivate::TEvUpdateChannelApproximateFreeSpace, Handle);
         HFunc(TEvPrivate::TEvStartCompaction, Handle);
         HFunc(TEvPrivate::TEvMetadataAccessorsInfo, Handle);
+        HFunc(TEvMoveData::TEvBatch, Handle);
+        HFunc(TEvMoveData::TEvCheckLocalDbVacuumCompletion, Handle);
         HFunc(TEvFindEmptyHistoryIntervals::TEvScanFinished, Handle);
         HFunc(NPrivateEvents::NWrite::TEvWritePortionResult, Handle);
         HFunc(NOlap::TEvPassWriteGate, Handle);
 
         HFunc(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
         HFunc(TEvMediatorTimecast::TEvNotifyPlanStep, Handle);
+        HFunc(TEvMediatorTimecast::TEvSubscribeReadStepResult, Handle);
         HFunc(TEvPrivate::TEvWriteIndex, Handle);
         HFunc(TEvPrivate::TEvScanStats, Handle);
         HFunc(TEvPrivate::TEvReadFinished, Handle);
@@ -2076,6 +2027,7 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(TEvDataShard::TEvCancelBackup, Handle);
         HFunc(TEvDataShard::TEvCancelRestore, Handle);
         HFunc(TEvDataShard::TEvCompactTable, Handle);
+        HFunc(TEvTablet::TEvMoveData, Handle);
 
         hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, Handle);
         hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, Handle);

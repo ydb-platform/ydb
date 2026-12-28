@@ -11,6 +11,11 @@ namespace NKikimr {
     struct TPDiskParams;
     class TBlobStorageGroupInfo;
 
+    // Echo the generation cookie after Skeleton has installed the persisted configuration.
+    struct TEvVGenerationChangeResult
+        : TEventLocal<TEvVGenerationChangeResult, TEvBlobStorage::EvVGenerationChangeResult>
+    {};
+
     ////////////////////////////////////////////////////////////////////////////
     // TEvFrontRecoveryStatus
     ////////////////////////////////////////////////////////////////////////////
@@ -26,6 +31,7 @@ namespace NKikimr {
         const TIntrusivePtr<TPDiskParams> Dsk;
         ui32 MinHugeBlobInBytes;
         const TVDiskIncarnationGuid VDiskIncarnationGuid;
+        bool LeaderElectionStarted = false;
 
         TEvFrontRecoveryStatus(EPhase phase,
                                NKikimrProto::EReplyStatus status,

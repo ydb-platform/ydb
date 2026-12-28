@@ -2387,6 +2387,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
                 .EnableAlterDatabase(true)
         );
         ui64 txId = 100;
+        NSchemeShard::TSchemeLimits defaultLimits;
+        defaultLimits.MaxTiers = 5;
+        SetSchemeshardSchemaLimits(runtime, defaultLimits);
 
         TestCreateExtSubDomain(runtime, ++txId,  "/MyRoot",
             R"(Name: "USER_0")"
@@ -2419,13 +2422,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
             NLs::PathsInsideDomain(0)
         });
 
-        NSchemeShard::TSchemeLimits defaultLimits;
         NSchemeShard::TSchemeLimits directlySetLimits;
+        directlySetLimits.MaxTiers = defaultLimits.MaxTiers;
         directlySetLimits.MaxShards = 10;
         directlySetLimits.MaxShardsInPath = 10;
         directlySetLimits.MaxPaths = 10;
         directlySetLimits.MaxChildrenInDir = 10;
         NSchemeShard::TSchemeLimits alteredLimits;
+        alteredLimits.MaxTiers = defaultLimits.MaxTiers;
         alteredLimits.MaxShards = 7;
         alteredLimits.MaxShardsInPath = 3;
         alteredLimits.MaxPaths = 5;
@@ -2454,6 +2458,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
             });
         }
 
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "USER_0" SchemeLimits { MaxTiers: 4 MaxPaths: 9 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "MaxTiers cannot be changed"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {
+            NLs::SchemeLimits(defaultLimits.AsProto()),
+        });
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"), {
+            NLs::SchemeLimits(directlySetLimits.AsProto()),
+        });
+
         TWaitForFirstEvent<TEvSchemeShard::TEvUpdateTenantSchemeShard> syncWaiter(runtime, [](const TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev) {
             return ev.Get()->Get()->Record.HasSchemeLimits();
         });
@@ -2463,12 +2477,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
             Sprintf(R"(
                 Name: "USER_0"
                 SchemeLimits {
+                    MaxTiers: %lu
                     MaxShards: %lu
                     MaxShardsInPath: %lu
                     MaxPaths: %lu
                     MaxChildrenInDir: %lu
                 }
-            )", alteredLimits.MaxShards, alteredLimits.MaxShardsInPath, alteredLimits.MaxPaths, alteredLimits.MaxChildrenInDir
+            )", alteredLimits.MaxTiers, alteredLimits.MaxShards, alteredLimits.MaxShardsInPath, alteredLimits.MaxPaths, alteredLimits.MaxChildrenInDir
         ));
         env.TestWaitNotification(runtime, txId);
 

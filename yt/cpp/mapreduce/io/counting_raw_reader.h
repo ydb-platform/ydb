@@ -19,6 +19,7 @@ public:
         const std::exception_ptr& error) override;
     void ResetRetries() override;
     bool HasRangeIndices() const override;
+    TMaybe<TTableReaderStatistics> GetStatistics() const override;
 
     size_t GetReadByteCount() const;
 

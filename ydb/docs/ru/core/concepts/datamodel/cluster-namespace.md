@@ -12,7 +12,7 @@
 - Внутри базы данных можно создавать вложенные [директории](dir.md), формируя произвольную иерархию.
 - [Схемные объекты](../glossary.md#scheme-object) (таблицы, представления, индексы и др.) могут размещаться как в корне базы данных, так и внутри директорий.
 
-![cluster scheme diagram](_assets/cluster-scheme.png =500x)
+![cluster scheme diagram](_assets/cluster-scheme.png){width=500}
 
 ## Правила именования схемных объектов {#object-naming-rules}
 

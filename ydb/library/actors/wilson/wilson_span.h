@@ -193,6 +193,9 @@ namespace NWilson {
         }
 
         void End();
+        // Export after collecting final attributes, keeping the logical end
+        // sampled with NowUnixNano(). ConstructTerminated keeps its own times.
+        void EndAt(ui64 endUnixNano);
 
         TTraceId GetTraceId() const {
             return Data ? TTraceId(Data->TraceId) : TTraceId();

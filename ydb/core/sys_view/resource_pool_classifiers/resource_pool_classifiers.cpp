@@ -62,9 +62,14 @@ public:
     }
 
 private:
+    void OnEmptyScan() override {
+        ProceedToScan();
+    }
+
     void StartScan() final {
         if (!NMetadata::NProvider::TServiceOperator::IsEnabled()) {
             ReplyEmptyAndDie();
+            return;
         }
         Register(NWorkloadManager::CreateDatabaseFetcherActor(SelfId(), TenantName, UserToken, NACLib::EAccessRights::GenericUse));
     }
@@ -73,6 +78,9 @@ private:
         auto& event = *ev->Get();
         if (event.Status != Ydb::StatusIds::SUCCESS) {
             ReplyErrorAndDie(event.Status, event.Issues.ToOneLineString());
+            return;
+        }
+        if (FinishIfEmpty()) {
             return;
         }
         DatabaseId = event.DatabaseId;

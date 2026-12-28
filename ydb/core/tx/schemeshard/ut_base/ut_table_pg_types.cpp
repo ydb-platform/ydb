@@ -102,6 +102,32 @@ Y_UNIT_TEST_SUITE(TSchemeShardPgTypesInTables) {
         UNIT_ASSERT_STRING_CONTAINS(pgData.GetIssues(0).message(), "PostgreSQL compatibility is disabled for index column 'legacy'");
     }
 
+    Y_UNIT_TEST(CreateTableRejectsPostgreSQLTypesForColumnExpressions) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(true).DisablePgCompatibility(false));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableGeneratedStored(true);
+        flags.SetEnableGeneratedVirtual(true);
+        flags.SetEnableDefaultFromExpression(true);
+
+        ui64 txId = 100;
+        for (const TStringBuf expression : {
+            R"(ExprText: "value" Stored: true DependencyColumnNames: ["value"])",
+            R"(ExprText: "value" Stored: false DependencyColumnNames: ["value"])",
+            R"pb(ExprText: "RandomNumber(1)" Stored: true Writable: true)pb",
+        }) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "pgint4" }
+                Columns { Name: "g" Type: "pgint4"
+                    DefaultFromExpression { )" << expression << R"( } }
+                KeyColumnNames: ["key"]
+            )", {{NKikimrScheme::StatusSchemeError, "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions"}});
+            env.TestWaitNotification(runtime, txId);
+        }
+    }
+
     Y_UNIT_TEST_FLAG(CreateTableWithPgTypeColumn, EnableTablePgTypes) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableTablePgTypes(EnableTablePgTypes).DisablePgCompatibility(false));

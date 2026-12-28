@@ -1,6 +1,5 @@
 #include "cluster_balancing.h"
-
-#include <ydb/core/blobstorage/base/pdisk_filter.h>
+#include "impl.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/mind/bscontroller/types.h>
@@ -17,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,6 +58,8 @@ namespace NKikimr::NBsController {
                 return std::tie(left.BoxId, left.StoragePoolId) < std::tie(right.BoxId, right.StoragePoolId);
             }
         };
+
+        std::set<std::tuple<ui64, ui64, TString>> InvalidFilters;
 
         struct TStorageInfo {
             std::unordered_set<TGroupId> MovableGroups;
@@ -108,68 +110,14 @@ namespace NKikimr::NBsController {
             }
         };
 
-        static bool MatchTriStateBool(NKikimrBlobStorage::ETriStateBool actual, bool expected) {
-            return expected
-                ? actual == NKikimrBlobStorage::ETriStateBool::kTrue
-                : actual == NKikimrBlobStorage::ETriStateBool::kFalse;
-        }
+        using TStoragePool = TBlobStorageController::TStoragePoolInfo;
 
-        static bool MatchPDiskFilter(
-            const NKikimrBlobStorage::TPDiskFilter& filter,
-            const NKikimrBlobStorage::TBaseConfig_TPDisk& pdisk,
-            const TNodeLocation* location
-        ) {
-            for (const auto& property : filter.GetProperty()) {
-                switch (property.GetPropertyCase()) {
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
-                        if (property.GetType() != pdisk.GetType()) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kSharedWithOs:
-                        if (!MatchTriStateBool(pdisk.GetSharedWithOs(), property.GetSharedWithOs())) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kReadCentric:
-                        if (!MatchTriStateBool(pdisk.GetReadCentric(), property.GetReadCentric())) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
-                        if (property.GetKind() != pdisk.GetKind()) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
-                        if (!location || !MatchPDiskLocation(*location, TNodeLocation(property.GetLocation()))) {
-                            return false;
-                        }
-                        break;
-                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET:
-                        return false;
-                }
+        static TMaybe<bool> GetOptionalBool(NKikimrBlobStorage::ETriStateBool value) {
+            switch (value) {
+                case NKikimrBlobStorage::kTrue: return true;
+                case NKikimrBlobStorage::kFalse: return false;
+                default: return Nothing();
             }
-
-            return true;
-        }
-
-        static bool MatchStoragePool(
-            const NKikimrBlobStorage::TDefineStoragePool& pool,
-            const NKikimrBlobStorage::TBaseConfig_TPDisk& pdisk,
-            const TNodeLocation* location
-        ) {
-            if (!pool.HasBoxId() || pool.GetBoxId() != pdisk.GetBoxId()) {
-                return false;
-            }
-
-            for (const auto& filter : pool.GetPDiskFilter()) {
-                if (MatchPDiskFilter(filter, pdisk, location)) {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         std::map<TPoolKey, TPDiskUsage> BuildImprovablePoolTargets(
@@ -183,14 +131,28 @@ namespace NKikimr::NBsController {
                 nodeLocations.emplace(node.GetNodeId(), TNodeLocation(node.GetLocation()));
             }
 
-            std::unordered_map<ui64, std::vector<const NKikimrBlobStorage::TDefineStoragePool*>> storagePoolsByBox;
+            std::unordered_map<ui64, std::vector<std::pair<ui64, TStoragePool::TPlacementFilters>>> storagePoolsByBox;
+            decltype(InvalidFilters) invalidFilters;
             for (const auto& pool : storagePoolsStatus.GetStoragePool()) {
                 if (!pool.HasBoxId()) {
                     continue;
                 }
-                storagePoolsByBox[pool.GetBoxId()].push_back(&pool);
+                const auto onError = [&](const NKikimrBlobStorage::TPDiskFilter& filter, const yexception& ex) {
+                    const auto key = std::make_tuple(pool.GetBoxId(), pool.GetStoragePoolId(), filter.SerializeAsString());
+                    if (invalidFilters.insert(key).second && !InvalidFilters.contains(key)) {
+                        YDB_LOG_WARN("Skipping invalid PDisk filter in cluster balancing",
+                            {"marker", "BSCB18"},
+                            {"BoxId", pool.GetBoxId()},
+                            {"StoragePoolId", pool.GetStoragePoolId()},
+                            {"error", ex.what()});
+                    }
+                };
+                storagePoolsByBox[pool.GetBoxId()].emplace_back(pool.GetStoragePoolId(), TStoragePool::GetPlacementFilters(pool, onError));
             }
 
+            InvalidFilters = std::move(invalidFilters);
+
+            const TNodeLocation emptyLocation;
             for (const auto& pdisk : config.GetPDisk()) {
                 const auto poolsIt = storagePoolsByBox.find(pdisk.GetBoxId());
                 if (poolsIt == storagePoolsByBox.end()) {
@@ -206,17 +168,15 @@ namespace NKikimr::NBsController {
                 const TPDiskUsage& usage = usageIt->second;
 
                 const auto nodeIt = nodeLocations.find(pdisk.GetNodeId());
-                const auto* location = nodeIt != nodeLocations.end() ? &nodeIt->second : nullptr;
-                for (const auto* pool : poolsIt->second) {
-                    if (!MatchStoragePool(*pool, pdisk, location)) {
+                const auto& location = nodeIt != nodeLocations.end() ? nodeIt->second : emptyLocation;
+                const TMaybe<bool> sharedWithOs = GetOptionalBool(pdisk.GetSharedWithOs());
+                const TMaybe<bool> readCentric = GetOptionalBool(pdisk.GetReadCentric());
+                for (const auto& [poolId, filters] : poolsIt->second) {
+                    if (!filters.Matches(pdisk.GetType(), pdisk.GetKind(), sharedWithOs, readCentric, location)) {
                         continue;
                     }
 
-                    const TPoolKey poolKey{
-                        .BoxId = pool->GetBoxId(),
-                        .StoragePoolId = pool->GetStoragePoolId(),
-                    };
-
+                    const TPoolKey poolKey{pdisk.GetBoxId(), poolId};
                     TPoolUsageSummary& summary = poolUsageSummaries[poolKey];
                     if (usage.NumVDisks && (!summary.HasMaxSourceUsage || IsUsageLess(summary.MaxSourceUsage, usage))) {
                         summary.MaxSourceUsage = usage;

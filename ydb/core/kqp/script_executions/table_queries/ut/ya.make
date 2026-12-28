@@ -15,10 +15,15 @@ SRCS(
 
 PEERDIR(
     library/cpp/protobuf/interop
+    library/cpp/protobuf/json
+    ydb/core/cms/console/events
+    ydb/core/fq/libs/checkpoint_storage/events
     ydb/core/kqp/script_executions/common
     ydb/core/kqp/script_executions/finalization
     ydb/core/kqp/script_executions/table_queries
     ydb/core/kqp/ut/common
+    ydb/library/testlib/common
+    ydb/library/yql/dq/actors/compute
     ydb/library/yql/providers/common/http_gateway/ut_helpers
     ydb/public/lib/ut_helpers
     ydb/public/sdk/cpp/src/client/driver

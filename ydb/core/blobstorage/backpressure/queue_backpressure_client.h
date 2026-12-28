@@ -3,6 +3,8 @@
 #include "defs.h"
 #include "queue_backpressure_common.h"
 
+#include <functional>
+
 namespace NKikimr {
 
     namespace NBackpressure {
@@ -19,15 +21,20 @@ namespace NKikimr {
         bool ExtraBlockChecksSupport;
         bool Checksumming;
         std::shared_ptr<const TCostModel> CostModel;
+        TMonotonic CostSettingsRequestedAt;
+        bool UsesPerPoolHugeBlobSize;
 
         TEvProxyQueueState(const TVDiskID &vDiskId, NKikimrBlobStorage::EVDiskQueueId queueId, bool isConnected,
-                bool extraBlockChecksSupport, bool checksumming, std::shared_ptr<const TCostModel> costModel)
+                bool extraBlockChecksSupport, bool checksumming, std::shared_ptr<const TCostModel> costModel,
+                TMonotonic costSettingsRequestedAt = {}, bool usesPerPoolHugeBlobSize = false)
             : VDiskId(vDiskId)
             , QueueId(queueId)
             , IsConnected(isConnected)
             , ExtraBlockChecksSupport(extraBlockChecksSupport)
             , Checksumming(checksumming)
             , CostModel(std::move(costModel))
+            , CostSettingsRequestedAt(costSettingsRequestedAt)
+            , UsesPerPoolHugeBlobSize(usesPerPoolHugeBlobSize)
         {}
 
         TString ToString() const {
@@ -58,6 +65,6 @@ namespace NKikimr {
         const TBSProxyContextPtr& bspctx, const NBackpressure::TQueueClientId& clientId, const TString& queueName,
         ui32 interconnectChannel, bool local, TDuration watchdogTimeout,
         TIntrusivePtr<NBackpressure::TFlowRecord> &flowRecord, NMonitoring::TCountableBase::EVisibility visibility,
-        bool useActorSystemTime = false);
+        bool useActorSystemTime = false, std::function<void(ui64)> onVGetResponse = {});
 
 } // NKikimr

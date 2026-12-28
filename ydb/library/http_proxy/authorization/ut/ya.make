@@ -6,6 +6,7 @@ PEERDIR(
 
 SRCS(
     auth_helpers_ut.cpp
+    java_sdk_signature_ut.cpp
     signature_ut.cpp
 )
 

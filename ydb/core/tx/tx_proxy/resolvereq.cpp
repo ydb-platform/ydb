@@ -183,6 +183,7 @@ namespace {
 
                 table.TableId = entry.TableId;
                 table.Kind = entry.Kind;
+                table.CdcStreams = std::move(entry.CdcStreams);
 
                 TVector<NScheme::TTypeInfo> keyColumnTypes(entry.Columns.size());
                 TVector<TKeyDesc::TColumnOp> columns(entry.Columns.size());

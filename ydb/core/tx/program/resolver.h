@@ -16,6 +16,7 @@ public:
 
     virtual TString GetColumnName(ui32 id, bool required = true) const override;
     virtual std::optional<ui32> GetColumnIdOptional(const TString& name) const override;
+    virtual bool IsColumnNotNull(ui32 id) const override;
     virtual TColumnInfo GetDefaultColumn() const override;
 };
 

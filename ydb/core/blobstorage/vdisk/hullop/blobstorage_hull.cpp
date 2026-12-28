@@ -357,7 +357,7 @@ namespace NKikimr {
         // 2. If setting the same => NKikimrProto::ALREADY
 
         TKeyBarrier newKey(tabletID, channel, recordGeneration, perGenCounter, hard);
-        auto snapshot = HullDs->Barriers->GetIndexSnapshot();
+        auto snapshot = HullDs->Barriers->GetSnapshotForLocalRead();
         TBarriersSnapshot::TIndexForwardIterator it(HullDs->HullCtx, &snapshot);
         it.Seek(newKey);
 
@@ -745,16 +745,20 @@ namespace NKikimr {
         return HullDs->GetIndexSnapshot();
     }
 
+    THullQuerySnap THull::GetQuerySnapshot() const {
+        return HullDs->GetQuerySnapshot(Fields->ActorSystem);
+    }
+
     void THull::PermitGarbageCollection(const TActorContext& ctx) {
         Fields->AllowGarbageCollection = true;
-        ctx.Send(HullDs->LogoBlobs->LIActor, new TEvPermitGarbageCollection);
-        ctx.Send(HullDs->Blocks->LIActor, new TEvPermitGarbageCollection);
-        ctx.Send(HullDs->Barriers->LIActor, new TEvPermitGarbageCollection);
+        ctx.Send(HullDs->LogoBlobs->LIActor, NActors::NewEvent<TEvPermitGarbageCollection>());
+        ctx.Send(HullDs->Blocks->LIActor, NActors::NewEvent<TEvPermitGarbageCollection>());
+        ctx.Send(HullDs->Barriers->LIActor, NActors::NewEvent<TEvPermitGarbageCollection>());
     }
 
     void THull::ApplyHugeBlobSize(ui32 minHugeBlobInBytes, const TActorContext& ctx) {
         Fields->MinHugeBlobInBytes = minHugeBlobInBytes;
-        ctx.Send(HullDs->LogoBlobs->LIActor, new TEvMinHugeBlobSizeUpdate(minHugeBlobInBytes));
+        ctx.Send(HullDs->LogoBlobs->LIActor, NActors::NewEvent<TEvMinHugeBlobSizeUpdate>(minHugeBlobInBytes));
     }
 
     template <typename TFunc>

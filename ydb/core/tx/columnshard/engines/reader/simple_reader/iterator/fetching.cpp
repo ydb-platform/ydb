@@ -2,6 +2,9 @@
 #include "plain_read_data.h"
 #include "source.h"
 
+#include <ydb/core/formats/arrow/program/deduplication.h>
+#include <ydb/core/formats/arrow/program/visitor.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/duplicates/events.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
@@ -15,6 +18,39 @@ namespace NKikimr::NOlap::NReader::NSimple {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
 
+namespace {
+
+[[nodiscard]] TConclusionStatus ApplyStepFilter(
+    NCommon::IDataSource& source, const IFetchingStep& step, const NArrow::TColumnFilter* filter, auto mutableDetails) {
+    auto& data = source.MutableStageData();
+    const auto& stepCounters = source.GetStepCounters();
+    const bool collect = step.GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters;
+    const auto inputRows = collect ? data.GetTable().GetRecordsCountActualOptional() : std::nullopt;
+    if (filter) {
+        if (const auto status = data.AddFilter(*filter); status.IsFail()) {
+            return status;
+        }
+    }
+    if (collect) {
+        NColumnShard::TStep description;
+        description.SetName(step.GetName());
+        auto* details = (description.*mutableDetails)();
+        if (inputRows) {
+            NKqp::SetSingleMeasurement(*details->MutableInputRows(), *inputRows);
+        }
+        if (const auto outputRows = data.GetTable().GetRecordsCountActualOptional()) {
+            NKqp::SetSingleMeasurement(*details->MutableOutputRows(), *outputRows);
+        }
+        if (!filter && description.HasDeletionFilter()) {
+            description.MutableDeletionFilter()->SetSkipped(1);
+        }
+        stepCounters->AddStepDetails(step.GetMetastepKind(), description);
+    }
+    return TConclusionStatus::Success();
+}
+
+}   // namespace
+
 void TPredicateFilter::ReportTracing(NCommon::IDataSource& source, const TFetchingScriptCursor& step, const ui32 filteredRows) const {
     const TDuration durationMs = source.GetAndResetWaitDuration();
     LWTRACK(PredicateFilter, source.GetDataSourceOrbit(), source.GetRawPathId(), source.GetTabletId(), source.GetTxId(), source.GetSourceId(),
@@ -22,12 +58,18 @@ void TPredicateFilter::ReportTracing(NCommon::IDataSource& source, const TFetchi
 }
 
 TConclusion<TExecutionResult> TPredicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
-    auto filter = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
+    auto filterConclusion = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
         source.GetStageData().GetTable().ToGeneralContainer(source.GetContext()->GetCommonContext()->GetResolver(),
             source.GetContext()->GetReadMetadata()->GetPKRangesFilter().GetColumnIds(
                 source.GetContext()->GetReadMetadata()->GetResultSchema()->GetIndexInfo()), true));
+    if (filterConclusion.IsFail()) {
+        return filterConclusion.GetError();
+    }
+    const auto& filter = *filterConclusion;
     const ui32 filteredRows = filter.GetFilteredCount().value_or(source.GetRecordsCount());
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = ApplyStepFilter(source, *this, &filter, &NColumnShard::TStep::MutablePKFilter); status.IsFail()) {
+        return status;
+    }
     source.GetContext()->GetCommonContext()->GetCounters().OnPredicateFilterInvocation();
     ReportTracing(source, step, filteredRows);
     return TExecutionResult::Done();
@@ -55,11 +97,17 @@ void TDeletionFilter::ReportTracing(NCommon::IDataSource& source, const TFetchin
 
 TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
     if (!source.GetStageData().GetTable().HasColumn((ui32)IIndexInfo::ESpecialColumn::DELETE_FLAG)) {
+        if (const auto status = ApplyStepFilter(source, *this, nullptr, &NColumnShard::TStep::MutableDeletionFilter); status.IsFail()) {
+            return status;
+        }
         ReportTracing(source, step);
         return TExecutionResult::Done();
     }
     auto filterTable = source.GetStageData().GetTable().ToTable(std::set<ui32>({ (ui32)IIndexInfo::ESpecialColumn::DELETE_FLAG }));
     if (!filterTable) {
+        if (const auto status = ApplyStepFilter(source, *this, nullptr, &NColumnShard::TStep::MutableDeletionFilter); status.IsFail()) {
+            return status;
+        }
         ReportTracing(source, step);
         return TExecutionResult::Done();
     }
@@ -71,7 +119,9 @@ TConclusion<TExecutionResult> TDeletionFilter::DoExecuteInplace(NCommon::IDataSo
             filter.Add(!filterFlags->GetView(i));
         }
     }
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = ApplyStepFilter(source, *this, &filter, &NColumnShard::TStep::MutableDeletionFilter); status.IsFail()) {
+        return status;
+    }
     ReportTracing(source, step);
     return TExecutionResult::Done();
 }
@@ -87,7 +137,9 @@ TConclusion<TExecutionResult> TShardingFilter::DoExecuteInplace(NCommon::IDataSo
     const auto& shardingInfo = source.GetContext()->GetReadMetadata()->GetRequestShardingInfo()->GetShardingInfo();
     const std::set<ui32> ids = source.GetContext()->GetCommonContext()->GetResolver()->GetColumnIdsSetVerified(shardingInfo->GetColumnNames());
     auto filter = shardingInfo->GetFilter(source.GetStageData().GetTable().ToTable(ids, source.GetContext()->GetCommonContext()->GetResolver()));
-    source.MutableStageData().AddFilter(filter);
+    if (const auto status = ApplyStepFilter(source, *this, filter.get(), &NColumnShard::TStep::MutableShardingFilter); status.IsFail()) {
+        return status;
+    }
     ReportTracing(source, step);
     return TExecutionResult::Done();
 }
@@ -99,7 +151,9 @@ void TFilterCutLimit::ReportTracing(NCommon::IDataSource& source, const TFetchin
 }
 
 TConclusion<TExecutionResult> TFilterCutLimit::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
-    source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse);
+    if (const auto status = source.MutableStageData().CutFilter(source.GetRecordsCount(), Limit, Reverse); status.IsFail()) {
+        return status;
+    }
     ReportTracing(source, step);
     return TExecutionResult::Done();
 }
@@ -145,7 +199,7 @@ private:
 public:
     class TStartJob: public NCommon::IAsyncJob {
     private:
-        const TFetchingScriptCursor Step;
+        TFetchingScriptCursor Step;
         const ui32 RecordsCount;
 
     public:
@@ -165,16 +219,17 @@ public:
             const ui64 rawBytes = source.GetAs<IDataSource>()->GetUsedRawBytes();
             const ui32 totalRows = source.GetRecordsCount();
             const ui64 reservedMemory = source.GetReservedMemory();
-            auto applyAction = std::make_shared<TApplySourceResult>(std::move(sourceLease), Step);
+            source.StartStepWait(Step.GetCurrentStep());
+            auto applyAction = std::make_shared<TApplySourceResult>(std::move(sourceLease), std::move(Step));
             NActors::TActivationContext::AsActorContext().Send(
                 scanActorId, new NColumnShard::TEvPrivate::TEvTaskProcessedResult(std::move(applyAction), std::move(guard), sourceId, blobBytes,
                                  rawBytes, RecordsCount, totalRows, reservedMemory));
         }
     };
 
-    TApplySourceResult(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step)
+    TApplySourceResult(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, TFetchingScriptCursor&& step)
         : SourceLease(std::move(sourceLease))
-        , Step(step)
+        , Step(std::move(step))
     {
     }
 
@@ -376,7 +431,7 @@ TConclusion<TExecutionResult> TPrepareResultStep::DoExecuteInplace(NCommon::IDat
         YDB_LOG_DEBUG("",
             {"event", "TPrepareResultStep_ResultStep"},
             {"sourceIdx", source.GetSourceIdx()});
-        acc.AddStep(std::make_shared<TBuildResultStep>(page.GetIndexStart(), page.GetRecordsCount()));
+        acc.AddStep(std::make_shared<TBuildResultStep>(page.GetIndexStart(), page.GetRecordsCount(), NColumnShard::BUILD_RESULT));
     }
     auto plan = std::move(acc).Build();
     ReportTracing(source, step, TMonotonic::Now() - startExecution);
@@ -392,7 +447,12 @@ TConclusion<TExecutionResult> TPrepareResultStep::DoExecuteInplace(NCommon::IDat
     source.MutableAs<IDataSource>()->InitFetchingPlan(plan);
     if (StartResultBuildingInplace) {
         TFetchingScriptCursor cursor(plan, 0);
-        return cursor.Execute(source);
+        auto result = cursor.Execute(source);
+        if (const auto& counters = source.GetStepCounters(); counters && GetMetastepKind() != NColumnShard::UNSPECIFIED) {
+            // The first BUILD_RESULT returns Pending, so only that page runs inside PREPARE_RESULT.
+            counters->ReduceActiveTime(plan->GetStep(0)->GetSumDuration());
+        }
+        return result;
     } else {
         return TExecutionResult::Done();
     }
@@ -420,11 +480,35 @@ void TDuplicateFilter::TFilterSubscriber::OnFilterReady(NArrow::TColumnFilter&& 
 
     ReportTracing(source);
 
-    if (const std::shared_ptr<NArrow::TColumnFilter> appliedFilter = source.GetStageData().GetAppliedFilter()) {
-        filter = filter.ApplyFilterFrom(*appliedFilter);
+    if (OutputResourceId) {
+        auto& resources = source.GetExecutionContext().GetExecutionVisitorVerified()->MutableContext().MutableResources();
+        const auto status = NArrow::NSSA::TDeduplicationProcessor::SetResult(resources, *OutputResourceId, std::move(filter));
+        if (status.IsFail()) {
+            OnFailure(status.GetErrorMessage());
+            return;
+        }
+        // Resume the same fetching-script step. TProgramStep advances the
+        // completed SSA node and evaluates the remaining AND/filter/projection.
+    } else {
+        if (const auto appliedFilter = source.GetStageData().GetAppliedFilter()) {
+            filter = filter.ApplyFilterFrom(*appliedFilter);
+        }
+        if (const auto status = source.MutableStageData().AddFilter(std::move(filter)); status.IsFail()) {
+            OnFailure(status.GetErrorMessage());
+            return;
+        }
+        const auto& stepCounters = source.GetStepCounters();
+        const auto& step = Step.GetCurrentStep();
+        if (step.GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
+            if (const auto rows = source.GetStageData().GetTable().GetRecordsCountActualOptional()) {
+                NColumnShard::TStep description;
+                description.SetName(step.GetName());
+                NKqp::SetSingleMeasurement(*description.MutableDuplicateFilter()->MutableOutputRows(), *rows);
+                stepCounters->AddStepDetails(step.GetMetastepKind(), description);
+            }
+        }
+        Step.Next();
     }
-    source.MutableStageData().AddFilter(std::move(filter));
-    Step.Next();
     const auto& commonContext = *source.GetContext()->GetCommonContext();
     const auto scanActorId = commonContext.GetScanActorId();
     auto task = std::make_shared<TStepAction>(std::move(SourceLease), std::move(Step), scanActorId, false);
@@ -435,27 +519,48 @@ void TDuplicateFilter::TFilterSubscriber::OnFailure(const TString& reason) {
     SourceLease->GetSource().GetContext()->GetCommonContext()->AbortWithError("cannot build duplicate filter: " + reason);
 }
 
-TDuplicateFilter::TFilterSubscriber::TFilterSubscriber(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step)
+TDuplicateFilter::TFilterSubscriber::TFilterSubscriber(
+    std::unique_ptr<NCommon::TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const std::optional<ui32> outputResourceId)
     : SourceLease(std::move(sourceLease))
-    , Step(step)
+    , Step(std::move(step))
+    , OutputResourceId(outputResourceId)
     , TaskGuard(SourceLease->GetSource().GetContext()->GetCommonContext()->GetCounters().GetFilterFetchingGuard())
 {
 }
 
 void TDuplicateFilter::TFilterSubscriber::TStartJob::Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) {
     const auto& portionSource = *sourceLease->GetSource().GetAs<TPortionDataSource>();
-    auto subscriber = std::make_shared<TFilterSubscriber>(std::move(sourceLease), Step);
+    sourceLease->GetSource().StartStepWait(Step.GetCurrentStep());
+    auto subscriber = std::make_shared<TFilterSubscriber>(std::move(sourceLease), std::move(Step), OutputResourceId);
     NActors::TActivationContext::AsActorContext().Send(DuplicatesManager, new NDuplicateFiltering::TEvRequestFilter(portionSource, subscriber));
 }
 
 TConclusion<TExecutionResult> TDuplicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
+    const auto& stepCounters = source.GetStepCounters();
+    if (GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
+        if (const auto rows = source.GetStageData().GetTable().GetRecordsCountActualOptional()) {
+            NColumnShard::TStep description;
+            description.SetName(GetName());
+            NKqp::SetSingleMeasurement(*description.MutableDuplicateFilter()->MutableInputRows(), *rows);
+            stepCounters->AddStepDetails(GetMetastepKind(), description);
+        }
+    }
+    return Start(source, step, std::nullopt);
+}
+
+TConclusion<TExecutionResult> TDuplicateFilter::StartInProgram(NCommon::IDataSource& source, const ui32 outputResourceId) {
+    return Start(source, source.GetExecutionContext().GetCursorStep(), outputResourceId);
+}
+
+TConclusion<TExecutionResult> TDuplicateFilter::Start(
+    NCommon::IDataSource& source, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId) {
     const auto context = std::static_pointer_cast<TSpecialReadContext>(source.GetContext());
     const auto duplicatesManager = context->GetDuplicatesManager();
     if (!duplicatesManager) {
         YDB_LOG_VERIFY(!context->IsActive());
         return TConclusionStatus::Fail("duplicates manager is unregistered by scan abort");
     }
-    return TExecutionResult::Pending(std::make_shared<TFilterSubscriber::TStartJob>(duplicatesManager, step));
+    return TExecutionResult::Pending(std::make_shared<TFilterSubscriber::TStartJob>(duplicatesManager, step, outputResourceId));
 }
 
 }   // namespace NKikimr::NOlap::NReader::NSimple

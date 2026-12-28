@@ -8,6 +8,9 @@
 
 #include <util/stream/buffer.h>
 #include <util/stream/zlib.h>
+#include <util/string/cast.h>
+
+#include <limits>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -34,6 +37,8 @@ public:
 }
 
 namespace {
+
+constexpr std::string_view MESSAGE_ATTRIBUTE_KEY = "__key";
 
 std::string DecompressGzipData(const std::string& data) {
     TMemoryInput input(data.data(), data.size());
@@ -128,15 +133,26 @@ TDecompressionResult TKafkaBatchCodec::DecompressData(const std::string& data) c
 
     for (size_t i = 0; i < kafkaBatch.Records.size(); ++i) {
         const auto& record = kafkaBatch.Records[i];
+        const auto ydbSeqNo = GetYdbRecordSeqNo(record);
         TDecompressedMessageMeta meta{
             .OffsetDelta = static_cast<i32>(record.OffsetDelta),
-            .SequenceDelta = static_cast<i64>(GetRecordSeqNo(kafkaBatch, i, record)),
+            .SequenceDelta = static_cast<i64>(ydbSeqNo.value_or(GetRecordSeqNo(kafkaBatch, i, record))),
             .TimestampDelta = record.TimestampDelta,
         };
         result.Messages.push_back(TDecompressedMessage{
             .Data = KafkaBytesToString(record.Value),
             .Meta = std::move(meta),
         });
+        auto& messageMeta = result.Messages.back().MessageMeta;
+        for (const auto& header : record.Headers) {
+            if (IsYdbSeqNoHeader(header)) {
+                continue;
+            }
+            messageMeta.emplace_back(KafkaBytesToString(header.Key), KafkaBytesToString(header.Value));
+        }
+        if (record.Key) {
+            messageMeta.emplace_back(MESSAGE_ATTRIBUTE_KEY, KafkaBytesToString(record.Key));
+        }
     }
 
     return result;
@@ -173,13 +189,16 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
 
     Y_ABORT_UNLESS(ctx.Payloads.size() == ctx.CreatedAt.size());
     Y_ABORT_UNLESS(ctx.Payloads.size() == ctx.MessageKeys.size());
+    Y_ABORT_UNLESS(ctx.MessageMetadata.empty() || ctx.Payloads.size() == ctx.MessageMetadata.size());
+    Y_ABORT_UNLESS(ctx.MessageSeqNos.empty() || ctx.Payloads.size() == ctx.MessageSeqNos.size());
     Y_ABORT_UNLESS(!ctx.Payloads.empty());
 
     TKafkaRecordBatch kafkaBatch;
     kafkaBatch.Magic = 2;
     kafkaBatch.ProducerId = 0;
     kafkaBatch.ProducerEpoch = 0;
-    kafkaBatch.BaseSequence = static_cast<TKafkaRecordBatch::BaseSequenceMeta::Type>(ctx.BaseSequence);
+    kafkaBatch.BaseSequence = static_cast<TKafkaRecordBatch::BaseSequenceMeta::Type>(
+        static_cast<ui64>(ctx.BaseSequence) % (static_cast<ui64>(std::numeric_limits<i32>::max()) + 1));
     kafkaBatch.Attributes = static_cast<TKafkaRecordBatch::AttributesMeta::Type>(
         ToKafkaBatchInnerCompression(ctx.BatchInnerCodec));
 
@@ -196,6 +215,15 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
         if (ctx.MessageKeys[i]) {
             record.SetKey(TString{ctx.MessageKeys[i]->data(), ctx.MessageKeys[i]->size()});
         }
+        if (!ctx.MessageMetadata.empty()) {
+            for (const auto& [key, value] : ctx.MessageMetadata[i]) {
+                if (key != MESSAGE_ATTRIBUTE_KEY && key != YDB_SEQ_NO_HEADER) {
+                    record.AddHeader(TString{key}, TString{value});
+                }
+            }
+        }
+        const ui64 seqNo = ctx.MessageSeqNos.empty() ? static_cast<ui64>(ctx.BaseSequence) + i : ctx.MessageSeqNos[i];
+        record.AddHeader(TString{YDB_SEQ_NO_HEADER}, ToString(seqNo));
         record.Value = TKafkaRawBytes(ctx.Payloads[i].data(), ctx.Payloads[i].size());
         record.Length = record.Size(2) - NKafka::NPrivate::SizeOfVarint<TKafkaRecord::LengthMeta::Type>(0);
         kafkaBatch.Records.push_back(std::move(record));
@@ -208,7 +236,7 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
     const TString serialized = WriteKafkaRecordBatch(kafkaBatch);
     ctx.Data = TBuffer(serialized.data(), serialized.size());
     ctx.Payloads.assign(1, std::string_view(ctx.Data.data(), ctx.Data.size()));
-    ctx.CodecID = static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+    ctx.CodecID = static_cast<ui32>(Ydb::Topic::CODEC_BATCH_KAFKA);
     ctx.Compressed = true;
 }
 

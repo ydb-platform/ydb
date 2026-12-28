@@ -7,11 +7,6 @@
 
 namespace NKikimr::NMiniKQL {
 
-TTerminateException::TTerminateException()
-    : TErrorException(NYql::EYqlIssueCode::TIssuesIds_EIssueCode_CORE_RUNTIME_ERROR)
-{
-}
-
 thread_local ITerminator* TBindTerminator::Terminator = nullptr;
 
 TBindTerminator::TBindTerminator(ITerminator* terminator)

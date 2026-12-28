@@ -1,6 +1,7 @@
 #include <ydb/apps/bridge_skipper/runtime/diagnostics.h>
 #include <ydb/apps/bridge_skipper/runtime/ydb_clients.h>
 #include <library/cpp/logger/record.h>
+#include <library/cpp/json/json_writer.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/cast.h>
@@ -70,6 +71,35 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(output->Reopens, 1);
     }
 
+    Y_UNIT_TEST(CaptureBackendRetainsWholeUtf8CharactersWithinByteLimit) {
+        auto store = std::make_shared<TDiagnosticStore>("capture");
+        auto* output = new TRecordingBackend;
+        const auto tokens = std::make_shared<TTokenSource>(Nothing(), TString());
+        const auto backend = CreateCaptureBackend(store, tokens, TAutoPtr<TLogBackend>(output));
+        constexpr size_t Limit = 4096;
+        const TStringBuf jsonPrefix = R"({"message":")";
+        const TStringBuf rune = "😀";
+
+        const TString splitPrefix = TString(jsonPrefix) + TString(Limit - jsonPrefix.size() - 1, 'x');
+        const TString splitRecord = splitPrefix + rune + R"("})";
+        backend->WriteData(TLogRecord(TLOG_INFO, splitRecord.data(), splitRecord.size()));
+        UNIT_ASSERT_VALUES_EQUAL(output->Text, splitRecord);
+        UNIT_ASSERT_VALUES_EQUAL(store->ReadLogs()["rows"][0]["message"].GetString(), splitPrefix);
+
+        const TString fittingPrefix = TString(jsonPrefix) + TString(Limit - jsonPrefix.size() - rune.size(), 'x') + rune;
+        const TString fittingRecord = fittingPrefix + R"("})";
+        backend->WriteData(TLogRecord(TLOG_INFO, fittingRecord.data(), fittingRecord.size()));
+        UNIT_ASSERT_VALUES_EQUAL(output->Text, fittingRecord);
+        UNIT_ASSERT_VALUES_EQUAL(store->ReadLogs()["rows"][1]["message"].GetString(), fittingPrefix);
+    }
+
+    Y_UNIT_TEST(MutationErrorSummaryIncludesStatusAndIssue) {
+        TDiagnosticStore store("boot");
+        store.Log("error", R"({"event":"mutation_outcome","message":"Mutation completed","status":"INTERNAL_ERROR","issues":"No quorum"})", TInstant::Seconds(1));
+        const auto logs = store.ReadLogs({}, "error");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["summary"].GetString(), "mutation_outcome · Mutation completed · INTERNAL_ERROR: No quorum");
+    }
+
     Y_UNIT_TEST(RetentionAndCursorsReportEvictionAndBootGaps) {
         TDiagnosticStore store("boot");
         for (ui64 n = 1; n <= 1005; ++n) {
@@ -108,14 +138,64 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
 
     Y_UNIT_TEST(FiltersKeepSeverityThresholdAndCaseInsensitiveSearchAndPile) {
         TDiagnosticStore store("boot", "debug");
-        store.Log("debug", "PileA preparing", TInstant::Seconds(1));
+        store.Log("debug", "PileA lost quorum", TInstant::Seconds(1));
         store.Log("warn", "PileA lost quorum", TInstant::Seconds(2));
         store.Log("error", "PileB lost quorum", TInstant::Seconds(3));
+        store.Log("info", "PileA preparing", TInstant::Seconds(4));
         const auto filtered = store.ReadLogs({}, "info", "LOST", "pilea");
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"].GetArray().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"][0]["level"].GetString(), "warn");
-        UNIT_ASSERT_VALUES_EQUAL(filtered["next_cursor"].GetString(), "boot:3");
+        UNIT_ASSERT_VALUES_EQUAL(filtered["next_cursor"].GetString(), "boot:4");
         UNIT_ASSERT(filtered["debug_available"].GetBoolean());
+    }
+
+    Y_UNIT_TEST(FiltersLogsByUnicodeSearchWithoutCase) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "ОШИБКА запуска", TInstant::Seconds(1));
+        store.Log("info", "сервис запущен", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, "ошибка");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "ОШИБКА запуска");
+    }
+
+    Y_UNIT_TEST(FiltersLogsByUnicodePileWithoutCase) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "узел СЕВЕР готов", TInstant::Seconds(1));
+        store.Log("info", "узел ЮГ готов", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, {}, "север");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "узел СЕВЕР готов");
+    }
+
+    Y_UNIT_TEST(FiltersLogsWithIncompleteUtf8) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "PILEA: \xD0", TInstant::Seconds(1));
+        store.Log("info", "PILEB: \xD0", TInstant::Seconds(2));
+        const auto logs = store.ReadLogs({}, {}, {}, "pilea");
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(logs["rows"][0]["message"].GetString(), "PILEA: \xD0");
+    }
+
+    Y_UNIT_TEST(MalformedUtf8UsesByteMatchingForBothOperands) {
+        TDiagnosticStore store("boot");
+        store.Log("info", "ОШИБКА \xD0", TInstant::Seconds(1));
+        store.Log("info", "ОШИБКА \xED\xA0\x80", TInstant::Seconds(2));
+        store.Log("info", "ОШИБКА", TInstant::Seconds(3));
+
+        for (const TStringBuf malformed : {"ОШИБКА \xD0", "ОШИБКА \xED\xA0\x80"}) {
+            UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, malformed)["rows"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, malformed)["rows"].GetArray().size(), 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "ОШИБКА")["rows"].GetArray().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, "ОШИБКА")["rows"].GetArray().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "ошибка")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, {}, "ошибка")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "BOOT:2")["rows"].GetArray().size(), 1);
+
+        TDiagnosticStore valid("boot");
+        valid.Log("info", "ОШИБКА Я", TInstant::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(valid.ReadLogs({}, {}, "ОШИБКА \xD0")["rows"].GetArray().size(), 1);
+        UNIT_ASSERT(valid.ReadLogs({}, {}, "ошибка \xD0")["rows"].GetArray().empty());
     }
 
     Y_UNIT_TEST(TailReadsPreserveMatchingOrderCursorsAndWholeStreamMetadata) {
@@ -224,6 +304,56 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
         UNIT_ASSERT_VALUES_EQUAL(logs["rows"][3]["summary"].GetString(), "123");
         UNIT_ASSERT_VALUES_EQUAL(logs["rows"][4]["summary"].GetString(), "[]");
         UNIT_ASSERT_VALUES_EQUAL(store.ReadLogs({}, {}, "SKIPPER · ready")["rows"].GetArray().size(), 2);
+    }
+
+    Y_UNIT_TEST(DatabaseImpactSurvivesCompletionAndEvictionOfAnotherAttempt) {
+        TDiagnosticStore store("boot");
+        NJson::TJsonValue details(NJson::JSON_MAP);
+        NJson::TJsonValue impact(NJson::JSON_MAP);
+        impact["warnings"].AppendValue("/Root/shared");
+        impact["coverage_issue"] = "first diagnostic";
+        store.Operation("first", details, true, &impact);
+        store.Operation("first", details, false);
+        store.Operation("first", details, false);
+        store.Operation("retry", details, true, &impact);
+        impact["coverage_issue"] = "second diagnostic";
+        store.Operation("different", details, true, &impact);
+        for (ui64 n = 0; n < 1000; ++n) {
+            store.Operation(::ToString(n), details, false);
+        }
+        UNIT_ASSERT(!store.ReadOperation("first"));
+        store.Operation("retry", details, false);
+        UNIT_ASSERT(!store.ReadOperation("retry", false)->Has("database_impact"));
+        UNIT_ASSERT_VALUES_EQUAL((*store.ReadOperation("retry"))["database_impact"]["coverage_issue"].GetString(), "first diagnostic");
+        UNIT_ASSERT_VALUES_EQUAL((*store.ReadOperation("different"))["database_impact"]["coverage_issue"].GetString(), "second diagnostic");
+    }
+
+    Y_UNIT_TEST(RetainedDatabaseReportsShareAByteBudget) {
+        NJson::TJsonValue impact(NJson::JSON_MAP);
+        impact["warnings"].AppendValue("/Root/a");
+        const auto limit = NJson::WriteJson(impact, false, true).size();
+        TDiagnosticStore store("boot", "info", limit);
+        NJson::TJsonValue summary(NJson::JSON_MAP);
+        summary["affected_databases"] = 1;
+        store.Operation("first", summary, false, &impact);
+        store.Operation("same", summary, false, &impact);
+        UNIT_ASSERT(store.ReadOperation("same")->Has("database_impact"));
+        impact["warnings"][0] = "/Root/b";
+        store.Operation("other", summary, true, &impact);
+        store.Operation("other", summary, false);
+        const auto other = store.ReadOperation("other");
+        UNIT_ASSERT_VALUES_EQUAL((*other)["affected_databases"].GetUInteger(), 1);
+        UNIT_ASSERT((*other)["database_impact_omitted"].GetBoolean());
+        UNIT_ASSERT(!other->Has("database_impact"));
+        for (ui64 n = 0; n < 1000; ++n) {
+            store.Operation(::ToString(n), summary, false);
+        }
+        auto oversized = impact;
+        oversized["warnings"].AppendValue("/Root/c");
+        store.Operation("oversized", summary, true, &oversized);
+        UNIT_ASSERT((*store.ReadOperation("oversized"))["database_impact_omitted"].GetBoolean());
+        store.Operation("fits-again", summary, true, &impact);
+        UNIT_ASSERT(store.ReadOperation("fits-again")->Has("database_impact"));
     }
 
     Y_UNIT_TEST(CompletedCapacityNeverEvictsAnInFlightOperation) {

@@ -321,7 +321,7 @@ namespace NDnsResolver {
 
             switch (reqCtx->Type) {
                 case ERequestType::GetHostByName: {
-                    auto result = MakeHolder<TEvDns::TEvGetHostByNameResult>();
+                    auto result = THolder(NActors::NewEvent<TEvDns::TEvGetHostByNameResult>());
                     if (status == ARES_SUCCESS) {
                         for (auto *node = ptr->nodes; node; node = node->ai_next) {
                             switch (node->ai_family) {
@@ -342,12 +342,12 @@ namespace NDnsResolver {
                     }
                     result->Status = status;
 
-                    reqCtx->ActorSystem->Send(new IEventHandle(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
+                    reqCtx->ActorSystem->Send(IEventHandle::Create(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
                     break;
                 }
 
                 case ERequestType::GetAddr: {
-                    auto result = MakeHolder<TEvDns::TEvGetAddrResult>();
+                    auto result = THolder(NActors::NewEvent<TEvDns::TEvGetAddrResult>());
                     if (status == ARES_SUCCESS && Y_UNLIKELY(ptr->nodes == nullptr)) {
                         status = ARES_ENODATA;
                     }
@@ -370,7 +370,7 @@ namespace NDnsResolver {
                     }
                     result->Status = status;
 
-                    reqCtx->ActorSystem->Send(new IEventHandle(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
+                    reqCtx->ActorSystem->Send(IEventHandle::Create(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
                     break;
                 }
             }
@@ -542,7 +542,7 @@ namespace NDnsResolver {
     private:
         std::unique_ptr<TEvDns::TEvGetHostByNameResult> GetHostByName(TString name, int family) {
             name = AddTrailingDot(std::move(name), Options.AddTrailingDot);
-            auto result = std::make_unique<TEvDns::TEvGetHostByNameResult>();
+            auto result = NActors::MakeEventUnique<TEvDns::TEvGetHostByNameResult>();
 
             struct addrinfo hints, *res;
             memset(&hints, 0, sizeof(hints));
@@ -575,7 +575,7 @@ namespace NDnsResolver {
         }
 
         std::unique_ptr<TEvDns::TEvGetAddrResult> GetAddr(TString name, int family) {
-            auto result = std::make_unique<TEvDns::TEvGetAddrResult>();
+            auto result = NActors::MakeEventUnique<TEvDns::TEvGetAddrResult>();
             auto res = GetHostByName(name, family);
 
             result->Status = res->Status;
@@ -600,7 +600,7 @@ namespace NDnsResolver {
             auto* msg = ev->Get();
             PushCallback([this, as = TActivationContext::ActorSystem(), name = std::move(msg->Name), family = msg->Family, sender = ev->Sender, cookie = ev->Cookie] () mutable {
                 auto result = GetHostByName(name, family);
-                as->Send(new IEventHandle(sender, SelfId(), result.release(), 0, cookie));
+                as->Send(IEventHandle::Create(sender, SelfId(), result.release(), 0, cookie));
             });
         }
 
@@ -608,7 +608,7 @@ namespace NDnsResolver {
             auto* msg = ev->Get();
             PushCallback([this, as = TActivationContext::ActorSystem(), name = std::move(msg->Name), family = msg->Family, sender = ev->Sender, cookie = ev->Cookie] () mutable {
                 auto result = GetAddr(name, family);
-                as->Send(new IEventHandle(sender, SelfId(), result.release(), 0, cookie));
+                as->Send(IEventHandle::Create(sender, SelfId(), result.release(), 0, cookie));
             });
         }
 

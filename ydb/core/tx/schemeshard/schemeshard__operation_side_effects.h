@@ -156,6 +156,7 @@ private:
 
     void DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext& ctx);
 
+    void DoBumpDatabaseSchemaVersion(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc);
     void DoPersistPublishPaths(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
     void DoPublishToSchemeBoard(TSchemeShard* ss, const TActorContext& ctx);
 

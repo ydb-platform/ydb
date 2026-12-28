@@ -19,7 +19,7 @@ TIssue IssueFromMessage(const TIssueMessage& issueMessage) {
         TIssue& issue = *queue.back().first;
         const auto& message = *queue.back().second;
         queue.pop_back();
-        TPosition position(message.position().column(), message.position().row(), message.position().file());
+        TPosition position(message.position().column(), message.position().row(), TCowString(message.position().file()));
         TPosition endPosition(message.end_position().column(), message.end_position().row());
         if (position.HasValue()) {
             if (endPosition.HasValue()) {

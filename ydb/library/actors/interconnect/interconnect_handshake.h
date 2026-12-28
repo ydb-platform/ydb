@@ -9,6 +9,8 @@
 #include "interconnect_impl.h"
 #include "events_local.h"
 
+#include <optional>
+
 namespace NActors {
     static constexpr TDuration DEFAULT_HANDSHAKE_TIMEOUT = TDuration::Seconds(5);
     static constexpr ui64 INTERCONNECT_PROTOCOL_VERSION = 2;
@@ -19,7 +21,7 @@ namespace NActors {
 
     IActor* CreateOutgoingHandshakeActor(TInterconnectProxyCommon::TPtr common, const TActorId& self,
                                          const TActorId& peer, ui32 nodeId, ui64 nextPacket, TString peerHostName,
-                                         TSessionParams params);
+                                         TSessionParams params, std::optional<TString> peerDataCenter);
 
     IActor* CreateIncomingHandshakeActor(TInterconnectProxyCommon::TPtr common, TSocketPtr socket);
 

@@ -20,7 +20,7 @@ class TPartitionSessionState final
 {
 public:
     // Builds the storage chain for validated partition metadata and a matching
-    // backend. Only SSD partitions are supported in MVP.
+    // backend. The frontend supports only Direct mirror3of5 disks.
     static TResultOrError<TIntrusivePtr<TPartitionSessionState>> Create(
         const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
         IStoragePtr storage,

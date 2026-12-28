@@ -223,7 +223,7 @@ Y_UNIT_TEST_SUITE(VDiskTest) {
 
         auto getCounters = [&env](ui8 level) {
             auto vdiskCounters = env->GetCounters()->GetSubgroup("subsystem", "vdisk");
-            auto vdiskSub = vdiskCounters->GetSubgroup("counters", "vdisks")
+            auto vdiskSub = vdiskCounters->GetSubgroup("counters", level == 0 ? "vdisks" : "vdisks_extended")
                 ->GetSubgroup("storagePool", "static")
                 ->GetSubgroup("group", "000000000")
                 ->GetSubgroup("orderNumber", "00")
@@ -385,8 +385,8 @@ Y_UNIT_TEST_SUITE(VDiskTest) {
             NPDisk::TLogPosition pos{0, 0};
             while (true) {
                 const TActorId& edge = env->GetRuntime()->AllocateEdgeActor(1);
-                env->GetRuntime()->Send(new IEventHandle(pdiskActorId, edge,
-                    new NPDisk::TEvReadLog(ownerId, *ownerRound, pos)), 1);
+                env->GetRuntime()->Send(IEventHandle::Create(pdiskActorId, edge,
+                    NActors::NewEvent<NPDisk::TEvReadLog>(ownerId, *ownerRound, pos)), 1);
                 auto ev = env->GetRuntime()->WaitForEdgeActorEvent({edge});
                 env->GetRuntime()->DestroyActor(edge);
                 auto *msg = ev->CastAsLocal<NPDisk::TEvReadLogResult>();

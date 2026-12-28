@@ -10,9 +10,9 @@ namespace NActors {
 
         TRope CreateRope(TString s, size_t sliceSize) {
             TRope res;
-            for (size_t i = 0; i < s.size(); ) {
+            for (size_t i = 0, sliceIndex = 0; i < s.size(); ++sliceIndex) {
                 size_t len = std::min(sliceSize, s.size() - i);
-                if (i % 2) {
+                if (sliceIndex % 2) {
                     auto str = s.substr(i, len);
                     res.Insert(res.End(), TRope(MakeIntrusive<TRopeSharedDataBackend>(
                         TSharedData::Copy(str.data(), str.size()))));
@@ -48,6 +48,13 @@ namespace NActors {
     Y_UNIT_TEST_SUITE(TRopeSharedDataBackend) {
 
         // Same tests as in TRope but with new CreateRope using TSharedData backend
+
+        Y_UNIT_TEST(MixedBackendsWithEvenSliceSize) {
+            TRope rope = CreateRope("0123456789abcdefghij!", 10);
+            UNIT_ASSERT(rope.Begin().GetChunk().ContainsNativeType<TString>());
+            UNIT_ASSERT(rope.Position(10).GetChunk().ContainsNativeType<IContiguousChunk::TPtr>());
+            UNIT_ASSERT(rope.Position(20).GetChunk().ContainsNativeType<TString>());
+        }
 
         Y_UNIT_TEST(Leak) {
             const size_t begin = 10, end = 20;

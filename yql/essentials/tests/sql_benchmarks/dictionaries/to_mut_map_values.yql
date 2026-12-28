@@ -1,0 +1,9 @@
+$run = ($input_dictionary) -> (
+    Block(($parent) -> (LinearDestroy(Void(), ToMutDict($input_dictionary, $parent))))
+);
+
+SELECT
+    $run(dictionary) AS value
+FROM
+    Input
+;

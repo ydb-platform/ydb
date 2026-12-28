@@ -56,7 +56,7 @@ void TPQReadService::Bootstrap(const TActorContext& ctx) {
         LOG_D("send TEvClusterTracker::TEvSubscribe");
 
         ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
-                 new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe);
+                 NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>());
     } else {
         TopicConverterFactory = std::make_shared<NPersQueue::TTopicNamesConverterFactory>(
                 AppData(ctx)->PQConfig, ""
@@ -65,7 +65,7 @@ void TPQReadService::Bootstrap(const TActorContext& ctx) {
                 TopicConverterFactory
         );
     }
-    ctx.Send(NNetClassifier::MakeNetClassifierID(), new NNetClassifier::TEvNetClassifier::TEvSubscribe);
+    ctx.Send(NNetClassifier::MakeNetClassifierID(), NActors::NewEvent<NNetClassifier::TEvNetClassifier::TEvSubscribe>());
     Become(&TThis::StateFunc);
 }
 
@@ -100,7 +100,7 @@ void TPQReadService::Handle(NGRpcService::TEvCommitOffsetRequest::TPtr& ev, cons
 void TPQReadService::Handle(NNetClassifier::TEvNetClassifier::TEvClassifierUpdate::TPtr& ev, const TActorContext& ctx) {
     if (!DatacenterClassifier) {
         for (auto it = Sessions.begin(); it != Sessions.end(); ++it) {
-            ctx.Send(it->second, new TEvPQProxy::TEvDieCommand("datacenter classifier initialized, restart session please", PersQueue::ErrorCode::INITIALIZING));
+            ctx.Send(it->second, NActors::NewEvent<TEvPQProxy::TEvDieCommand>("datacenter classifier initialized, restart session please", PersQueue::ErrorCode::INITIALIZING));
         }
     }
 

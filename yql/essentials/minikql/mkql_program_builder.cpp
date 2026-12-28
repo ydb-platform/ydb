@@ -366,10 +366,10 @@ TProgramBuilder::TProgramBuilder(const TTypeEnvironment& env, const IFunctionReg
                                  bool voidWithEffects, NYql::TLangVersion langver, NYql::TRuntimeSettings::TConstPtr runtimeSettings)
     : TTypeBuilder(env)
     , FunctionRegistry_(functionRegistry)
-    , VoidWithEffects_(voidWithEffects)
     , LangVer_(langver)
     , RuntimeSettings_(std::move(runtimeSettings))
 {
+    MKQL_ENSURE(Env_.GetVoidWithEffects() == voidWithEffects, "VoidWithEffects must match the type environment");
 }
 
 const TTypeEnvironment& TProgramBuilder::GetTypeEnvironment() const {
@@ -4190,7 +4190,7 @@ TRuntimeNode TProgramBuilder::NarrowSqueezeToDict(TRuntimeNode stream, bool mult
 }
 
 void TProgramBuilder::ThrowIfListOfVoid(TType* type) {
-    MKQL_ENSURE(!VoidWithEffects_ || !type->IsVoid(), "List of void is forbidden for current function");
+    MKQL_ENSURE(!Env_.GetVoidWithEffects() || !type->IsVoid(), "List of void is forbidden for current function");
 }
 
 TRuntimeNode TProgramBuilder::BuildFlatMap(const std::string_view& callableName, TRuntimeNode list, const TUnaryLambda& handler)

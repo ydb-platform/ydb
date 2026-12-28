@@ -69,6 +69,12 @@ namespace NTable {
         Reset   = 3,    /* Reset cell value to default  */
     };
 
+    enum class EBlobRelocation : ui8 {
+        None,
+        Repack,       // The scan would materialize this value under its ordinary blob policy.
+        KeepExternal, // Only the MoveData request requires this value to be materialized.
+    };
+
     enum class ELargeObj : ui8 {
         Inline  = 0,    /* Data stored within storage   */
         Extern  = 1,    /* Data placed in external blob */
@@ -78,6 +84,8 @@ namespace NTable {
 
     enum EHint : ui64 {
         NoByKey = 0x1,
+        FirstSliceOnly = 0x2, // Limit speculative precharge to one slice per level.
+        ExclusiveStart = 0x4, // Skip slices ending at the starting key in scan order.
     };
 
     struct TLargeObj {

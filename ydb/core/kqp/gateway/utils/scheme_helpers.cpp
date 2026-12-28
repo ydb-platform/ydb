@@ -58,6 +58,16 @@ bool ValidateColumnBuildAlter(const TModifyScheme& modifyScheme,
     return true;
 }
 
+void SetAlterTableVersionGuard(TModifyScheme& modifyScheme, const TPathId& pathId, ui64 schemaVersion) {
+    pathId.ToProto(modifyScheme.MutableAlterTable()->MutablePathId());
+
+    auto& applyIf = *modifyScheme.AddApplyIf();
+    applyIf.SetPathId(pathId.LocalPathId);
+    applyIf.SetPathOwnerId(pathId.OwnerId);
+    applyIf.SetPathVersion(schemaVersion);
+    applyIf.SetCheckEntityVersion(true);
+}
+
 TString CanonizePath(const TString& path) {
     if (path.empty()) {
         return "/";

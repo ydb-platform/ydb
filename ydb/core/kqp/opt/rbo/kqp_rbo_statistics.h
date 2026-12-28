@@ -4,6 +4,8 @@
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 
+#include <optional>
+
 namespace NKikimr {
 namespace NKqp {
 
@@ -35,11 +37,17 @@ public:
     // grouping keys whose ID and global value provenance remain unchanged.
     TMappedIUs<ui32> HintRelations;
     ui32 ColumnsCount = 0;
-    // This is a descriptive fact: "this node's rows are physically partitioned by these columns".
-    // The per-side *requirement* ("shuffle this input by these keys for the parent join") is
-    // NOT stored here — it lives on TJoinOptimizerNode. It is propagated through renames, projections,
-    // joins and such. When it reaches leafs of a CBO Tree it's used to set the initial orderings.
-    TOrderedIUs<> ShuffledByColumns;
+
+    // Output partitioning guaranteed by the current plan. Parents and CBO can
+    // rely on it even before stage assignment. ComputeMetadata treats explicit
+    // LeftShuffleBy and RightShuffleBy requests as enforced and derives compatible
+    // keys when the join leaves them unset. After stage assignment it uses the
+    // actual input connections.
+    //
+    // nullopt means unknown partitioning. A nonempty list gives the hash keys
+    // in order. An empty list means no partition keys, as after a gather,
+    // merge or broadcast.
+    std::optional<TOrderedIUs<>> ShuffledByColumns;
 
     TString ToString(ui32 printOptions, const TInfoUnitRegistry& registry);
 };

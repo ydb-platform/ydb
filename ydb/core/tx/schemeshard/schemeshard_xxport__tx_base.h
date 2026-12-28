@@ -7,13 +7,16 @@
 #include <util/generic/ptr.h>
 #include <util/generic/vector.h>
 
+#include <memory>
+#include <type_traits>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
 namespace NSchemeShard {
 
 class TSchemeShard::TXxport::TTxBase: public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
-    TVector<THolder<IEventHandle>> SendOnComplete;
+    TVector<std::unique_ptr<IEventHandle>> SendOnComplete;
 
 protected:
     explicit TTxBase(TSelf* self)
@@ -24,13 +27,15 @@ protected:
     virtual ~TTxBase() = default;
 
     void Send(const TActorId& recipient, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
-        SendOnComplete.emplace_back(new IEventHandle(recipient, Self->SelfId(), ev, flags, cookie));
+        SendOnComplete.push_back(IEventHandle::CreateUnique(recipient, Self->SelfId(), ev, flags, cookie));
     }
 
     template <typename TEvent>
     void Send(const TActorId& recipient, THolder<TEvent> ev, ui32 flags = 0, ui64 cookie = 0) {
         return Send(recipient, static_cast<IEventBase*>(ev.Release()), flags, cookie);
     }
+
+    void CancelExportItemPublication(NIceDb::TNiceDb& db, TExportInfo& exportInfo, ui32 itemIdx);
 
     TPathId DomainPathId(const TString& dbName) const {
         const TPath domainPath = TPath::Resolve(dbName, Self);

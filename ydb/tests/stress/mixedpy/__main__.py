@@ -32,12 +32,12 @@ if __name__ == '__main__':
     if args.phase == 'prepare':
         workload.prepare()
     elif args.phase == 'run':
-        workload.start()
-        workload.join()
+        workload.run()
     elif args.phase == 'clean':
         workload.clean()
     else:
         workload.prepare()
-        workload.start()
-        workload.join()
-        workload.clean()
+        try:
+            workload.run()
+        finally:
+            workload.clean()

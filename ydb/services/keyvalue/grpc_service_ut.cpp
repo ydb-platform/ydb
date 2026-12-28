@@ -529,10 +529,10 @@ Y_UNIT_TEST_SUITE(KeyValueGRPCService) {
             req->UserToken = new NACLib::TUserToken("root@builtin", {});
             UNIT_ASSERT(req->UserToken);
             TActorId edgeActor = server.GetRuntime()->AllocateEdgeActor();
-            auto ev = new TEvTxProxySchemeCache::TEvNavigateKeySet(req.Release());
+            auto ev = NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(req));
             UNIT_ASSERT(ev->Request->UserToken);
             auto schemeCache = MakeSchemeCacheID();
-            server.GetRuntime()->Send(new IEventHandle(schemeCache, edgeActor, ev));
+            server.GetRuntime()->Send(IEventHandle::Create(schemeCache, edgeActor, ev));
 
             TAutoPtr<IEventHandle> handle;
             auto *result = server.GetRuntime()->GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);

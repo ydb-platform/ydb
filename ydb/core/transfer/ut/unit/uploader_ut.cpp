@@ -100,10 +100,10 @@ struct TUploaderEnv {
     }
 
     void SendResponse(ui64 cookie, Ydb::StatusIds::StatusCode status, const TString& issue = {}) {
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             Uploader,
             Edge,
-            new TEvTxUserProxy::TEvUploadRowsResponse(status, MakeIssues(issue)),
+            NActors::NewEvent<TEvTxUserProxy::TEvUploadRowsResponse>(status, MakeIssues(issue)),
             0,
             cookie));
         Pump();
@@ -200,10 +200,10 @@ Y_UNIT_TEST(TransientErrorRetriesThenSucceeds) {
 Y_UNIT_TEST(UnexpectedRetryFails) {
     TUploaderEnv env;
     env.Start({{"/Root/Table", MakeRows()}});
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.Uploader,
         env.Edge,
-        new NTransferPrivate::TEvRetryTable("/Root/Unknown", false)));
+        NActors::NewEvent<NTransferPrivate::TEvRetryTable>("/Root/Unknown", false)));
     env.Pump();
     auto done = env.WaitCompleted();
     UNIT_ASSERT_VALUES_EQUAL(done->Status, Ydb::StatusIds::INTERNAL_ERROR);

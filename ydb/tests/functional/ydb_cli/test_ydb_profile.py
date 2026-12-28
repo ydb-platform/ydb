@@ -33,12 +33,22 @@ class ProfileTestBase:
     FTXUI_INPUT_DELAY = 0.3
 
     @pytest.fixture(autouse=True)
-    def setup_profile_file(self, tmp_path):
-        """Create isolated profile file for each test"""
+    def setup_profile_file(self, tmp_path, monkeypatch):
+        """Isolate profile selection and credentials for both CLI and PTY sessions."""
+        # Environment credentials take precedence over the active profile and
+        # config info can print them unmasked when stdout is redirected.
+        for name in (
+            "YDB_ENDPOINT", "YDB_DATABASE", "YDB_USER", "YDB_PASSWORD", "YDB_TOKEN",
+            "IAM_TOKEN", "YC_TOKEN", "USE_METADATA_CREDENTIALS", "SA_KEY_FILE", "YDB_OAUTH2_KEY_FILE",
+            "YDB_OIDC_CONFIG", "YDB_OIDC_ISSUER", "YDB_OIDC_FLOW", "YDB_OIDC_CLIENT_ID",
+            "YDB_OIDC_CLIENT_SECRET", "YDB_OIDC_ACCESS_TOKEN", "YDB_OIDC_SCOPE", "YDB_OIDC_CACHE_PATH",
+            "YDB_CA_FILE", "YDB_CLIENT_CERT_FILE", "YDB_CLIENT_CERT_KEY_FILE",
+            "YDB_CLIENT_CERT_KEY_PASSWORD", "YDB_CLIENT_CERT_KEY_PASSWORD_FILE",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
         self.tmp_path = tmp_path
         self.profile_file = str(tmp_path / f"profile_{uuid.uuid4().hex}.yaml")
-        yield
-        # Cleanup handled by tmp_path fixture
 
     def execute_ydb_cli(self, args, stdin=None, check_exit_code=True):
         """Execute YDB CLI command non-interactively"""
@@ -208,6 +218,19 @@ class TestProfileCreateNonInteractive(ProfileTestBase):
         assert config['profiles']['token_profile']['authentication']['method'] == 'token-file'
         assert config['profiles']['token_profile']['authentication']['data'] == token_file
 
+        get_token = ["--profile", "token_profile", "--no-discovery", "auth", "get-token"]
+        declined = self.run_ydb_cli(get_token, stdin="\n")
+        assert declined.returncode != 0
+        assert "Your auth token will be printed" in declined.stdout
+        assert "test_token" not in declined.stdout + declined.stderr
+
+        # Rotation must take effect without recreating the profile. Scripts need just the token.
+        with open(token_file, 'w') as f:
+            f.write("rotated_token\n")
+        forced = self.execute_ydb_cli(get_token + ["--force"])
+        assert forced['stdout'] == "rotated_token\n"
+        assert "rotated_token" not in forced['stderr']
+
     def test_create_profile_with_anonymous_auth(self):
         """Create profile with anonymous authentication"""
         result = self.execute_ydb_cli([
@@ -219,6 +242,10 @@ class TestProfileCreateNonInteractive(ProfileTestBase):
 
         config = self.read_profile_file()
         assert config['profiles']['anon_profile']['authentication']['method'] == 'anonymous-auth'
+
+        result = self.run_ydb_cli(["-p", "anon_profile", "-d", "/Root", "--no-discovery", "auth", "get-token", "--force"])
+        assert result.returncode != 0 and not result.stdout
+        assert "No authentication provided" in result.stderr
 
     def test_create_profile_with_static_credentials(self):
         """Create profile with static credentials (user + password file)"""
@@ -596,17 +623,20 @@ class TestProfileUpdateNonInteractive(ProfileTestBase):
         assert "No existing profile" in result['stderr']
 
     def test_update_mutually_exclusive_options_fail(self):
-        """Using --endpoint and --no-endpoint together should fail"""
-        self.create_test_profile("update_test", endpoint="grpc://localhost:2136")
-
-        result = self.execute_ydb_cli([
+        """Report all conflicting settings without partially updating the profile."""
+        self.create_test_profile("update_test", endpoint="grpc://localhost:2136", database="/Root")
+        before = self.read_profile_file()
+        result = self.run_ydb_cli([
             "config", "profile", "update", "update_test",
-            "--endpoint", "grpc://new:2136",
-            "--no-endpoint"
-        ], check_exit_code=False)
+            "--endpoint", "grpc://new:2136", "--no-endpoint",
+            "--database", "/NewDb", "--no-database",
+        ])
 
-        assert result['exit_code'] != 0
-        assert "mutually exclusive" in result['stderr']
+        assert result.returncode != 0
+        assert "mutually exclusive" in result.stderr
+        assert '"--endpoint" and "--no-endpoint"' in result.stderr
+        assert '"--database" and "--no-database"' in result.stderr
+        assert self.read_profile_file() == before
 
     def test_update_auth_and_no_auth_fail(self):
         """Using authentication option and --no-auth together should fail"""
@@ -967,6 +997,40 @@ class TestProfileInitInteractive(ProfileTestBase):
         config = self.read_profile_file()
         assert config['profiles']['current_values_test']['endpoint'] == 'grpc://original:2136'
         assert config['profiles']['current_values_test']['database'] == '/OriginalDb'
+
+    def test_init_switch_active_profile_to_static_credentials(self):
+        """Switch from a token to a local account without changing the connection target."""
+        self.create_test_profile(
+            "local", endpoint="grpc://localhost:2136", database="/Root",
+            auth={"method": "ydb-token", "data": "old-token-for-testing"}, active=True,
+        )
+        with self.spawn_ydb_cli(["init"]) as child:
+            child.expect("Please choose profile to configure")
+            child.send("\x1b[B\r")  # Edit the active profile.
+            for field in ("endpoint", "database"):
+                child.expect(f"Use current {field} value")
+                child.send("\x1b[B\x1b[B\r")
+            child.expect("Use static credentials")
+            child.send("\r")
+            for prompt, value in (("user name", "analyst"), ("password", "test-pass")):
+                child.expect(f"Please enter {prompt}")
+                time.sleep(self.FTXUI_INPUT_DELAY)
+                child.send(value + "\r")
+            child.expect("configured successfully")
+            child.expect(pexpect.EOF)
+
+        config = self.read_profile_file()
+        assert config["active_profile"] == "local"
+        assert config["profiles"]["local"]["authentication"] == {
+            "method": "static-credentials", "data": {"user": "analyst", "password": "test-pass"},
+        }
+        with self.spawn_ydb_cli(["-v", "config", "info"]) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "endpoint: localhost:2136" in info and "database: /Root" in info
+        assert "current auth method: static-credentials" in info
+        assert "user: analyst" in info and "password: *********" in info
+        assert "test-pass" not in info and "old-token" not in info
 
     def test_init_with_anonymous_auth(self):
         """Test init selecting anonymous authentication"""
@@ -1721,6 +1785,66 @@ class TestProfileEdgeCases(ProfileTestBase):
         config = self.read_profile_file()
         assert config['profiles']['profile_4']['endpoint'] == 'grpc://updated:2136'
 
+    def test_switch_profile_for_one_command(self):
+        """A deleted profile must not silently fall back to the active database."""
+        self.create_test_profile(
+            "production", endpoint="grpcs://prod:2135", database="/Sales",
+            auth={"method": "use-metadata-credentials"}, active=True,
+        )
+        self.create_test_profile(
+            "staging", endpoint="grpcs://stage:2135", database="/Sandbox",
+            auth={"method": "ydb-token", "data": "abcd12345678wxyz"},
+        )
+        # Ask the same completion provider that the generated zsh script uses.
+        completion = self.execute_ydb_cli([
+            "--profile", "", "---CUSTOM-COMPLETION---", "ProfileCompleter", "4", "", "",
+        ])
+        assert set(completion["stdout"].splitlines()) == {
+            "production:(active) Endpoint: grpcs://prod:2135, Database: /Sales, Auth: use-metadata-credentials",
+            "staging:Endpoint: grpcs://stage:2135, Database: /Sandbox, Auth: ydb-token",
+        }
+
+        with self.spawn_ydb_cli(["-v", "--profile", "staging", "-e", "grpc://localhost", "config", "info"]) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "endpoint: localhost:2135" in info and "database: /Sandbox" in info
+        assert "token: abcd********wxyz" in info and "12345678" not in info
+        assert 'profile "staging" from explicit --profile option' in info
+        assert "prod:2135" not in info and "/Sales" not in info
+
+        self.execute_ydb_cli(["config", "profile", "delete", "staging", "--force"])
+        missing = self.run_ydb_cli(["--profile", "staging", "config", "info"])
+        assert missing.returncode != 0
+        assert "Profile staging does not exist" in missing.stderr
+        active = self.execute_ydb_cli(["config", "info"])["stdout"].splitlines()
+        assert "endpoint: prod:2135" in active and "database: /Sales" in active
+        assert "use-metadata-credentials" in active
+
+    def test_repair_imported_profile(self):
+        """Repair a copied profile with an invalid endpoint and a missing password file."""
+        password_file = self.tmp_path / "password.txt"
+        self.create_test_profile(
+            "imported", endpoint="https://staging:2136", database="/Root",
+            user="analyst", password_file=str(password_file),
+        )
+        args = ["--profile", "imported", "config", "info"]
+        invalid = self.run_ydb_cli(args)
+        assert invalid.returncode != 0
+        assert 'Unknown protocol "https"' in invalid.stderr
+        assert f"Couldn't read password from file {password_file}" in invalid.stderr
+
+        self.execute_ydb_cli(["config", "profile", "update", "imported", "--endpoint", "grpcs://staging:2136"])
+        password_file.write_text("test-password\n")
+        with self.spawn_ydb_cli(args) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "endpoint: staging:2136" in info and "database: /Root" in info
+        assert "user: analyst" in info and "password: *************" in info
+        assert "test-password" not in info
+        assert self.read_profile_file()["profiles"]["imported"]["authentication"]["data"] == {
+            "user": "analyst", "password-file": str(password_file),
+        }
+
 
 class TestProfileStdinInput(ProfileTestBase):
     """Test profile creation from stdin (non-interactive piped input)"""
@@ -1800,21 +1924,13 @@ password-file: {password_file}
         assert auth['data']['user'] == 'admin'
 
     def test_create_profile_from_stdin_duplicate_option_fails(self):
-        """Duplicate options in stdin should fail"""
-        stdin_content = """endpoint: grpc://host1:2136
-endpoint: grpc://host2:2136
-"""
-        stdin_file = str(self.tmp_path / "stdin.txt")
-        with open(stdin_file, 'w') as f:
-            f.write(stdin_content)
-
-        with open(stdin_file, 'r') as f:
-            result = self.execute_ydb_cli([
-                "config", "profile", "create", "dup_profile"
-            ], stdin=f, check_exit_code=False)
-
-        assert result['exit_code'] != 0
-        assert "too many" in result['stderr'].lower()
+        """A database in the endpoint URL must not override an earlier database line."""
+        result = self.run_ydb_cli(
+            ["config", "profile", "create", "dup_profile"],
+            stdin="database: /First\nendpoint: grpc://host:2136?database=/Second\n",
+        )
+        assert result.returncode != 0
+        assert 'too many "database" options' in result.stderr
 
     def test_create_profile_with_sa_key_file(self):
         """Create profile with service account key file auth"""
@@ -2048,11 +2164,13 @@ class TestProfileMenuNavigation(ProfileTestBase):
         child.expect(pexpect.EOF, timeout=5)
 
     def test_use_current_value_option(self):
-        """Test 'Use current value' option when modifying existing profile"""
+        """Keep the original endpoint and database when replacing a token file."""
+        token_file = self.create_temp_file("old-token", "token.txt")
         self.create_test_profile(
             "existing",
             endpoint="grpc://original:2136",
-            database="/OriginalDb"
+            database="/OriginalDb",
+            token_file=token_file,
         )
 
         child = self.spawn_ydb_cli(["init"])
@@ -2076,11 +2194,16 @@ class TestProfileMenuNavigation(ProfileTestBase):
         child.send('\x1b[B')
         child.send('\r')
 
-        # Auth menu - select "Don't save authentication data" (index 8)
-        child.expect("authentication", timeout=5)
-        for _ in range(8):
+        # Replace the token-file method with an inline access token.
+        child.expect("Set new access token", timeout=5)
+        for _ in range(6):
             child.send('\x1b[B')
         child.send('\r')
+        child.expect("Please enter YDB token", timeout=5)
+        time.sleep(self.FTXUI_INPUT_DELAY)
+        child.send("replacement-token\r")
+        child.expect("Saved YDB token", timeout=5)
+        assert "replacement-token" not in child.before
 
         # Activate - No
         child.expect("Activate", timeout=5)
@@ -2094,6 +2217,9 @@ class TestProfileMenuNavigation(ProfileTestBase):
         config = self.read_profile_file()
         assert config['profiles']['existing']['endpoint'] == 'grpc://original:2136'
         assert config['profiles']['existing']['database'] == '/OriginalDb'
+        assert config['profiles']['existing']['authentication'] == {
+            'method': 'ydb-token', 'data': 'replacement-token',
+        }
 
 
 class TestProfileStdinInputAdditional(ProfileTestBase):
@@ -2148,7 +2274,7 @@ class TestProfileStdinInputAdditional(ProfileTestBase):
             stdin=stdin_data
         )
         assert result.returncode != 0
-        assert "too many" in result.stderr.lower()
+        assert 'too many "endpoint" options' in result.stderr
 
     def test_stdin_duplicate_database_fails(self):
         """Test that duplicate database in stdin fails"""
@@ -2597,6 +2723,12 @@ class TestProfilePrintContent(ProfileTestBase):
         result = self.run_ydb_cli(["config", "profile", "get", "yc_test"])
         assert result.returncode == 0
         assert "yc-token" in result.stdout
+
+        with self.spawn_ydb_cli(["-p", "yc_test", "-e", "grpcs://stage", "-d", "/Root", "config", "info"]) as child:
+            child.expect(pexpect.EOF)
+            info = child.before
+        assert "yc-token: yc-oa***********ecret" in info
+        assert "yc-oauth-token-secret" not in info
 
     def test_display_static_credentials_with_password(self):
         """Test display of static credentials with password"""

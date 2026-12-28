@@ -6,7 +6,6 @@ SRCS(
 
 PEERDIR(
     library/cpp/resource
-    contrib/libs/protobuf
     yql/essentials/public/issue
     yql/essentials/public/issue/protos
 )

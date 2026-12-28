@@ -2099,6 +2099,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto schemeShard = TTestTxConfig::SchemeShard;
+        const TString database = "/MyRoot/Tenant";
         ui64 txId = 100;
         TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(
             Name: "Tenant"
@@ -2108,7 +2109,15 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             TimeCastBucketsPerMediator: 2
         )");
         env.TestWaitNotification(runtime, txId);
-        CreateGlobalSyncRebuildTestTable(runtime, env, txId, {}, "/MyRoot/Tenant");
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId, {}, database);
+
+        const auto implPath = database + "/Table/Index/indexImplTable";
+        const auto oldIndexId = DescribePrivatePath(runtime, implPath).GetPathId();
+        StartGlobalSyncRebuild(runtime, ++txId, database);
+        env.TestWaitNotification(runtime, txId);
+        const auto completed = TestGetBuildIndex(runtime, schemeShard, database, txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(completed.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, completed.DebugString());
+        UNIT_ASSERT_UNEQUAL(DescribePrivatePath(runtime, implPath).GetPathId(), oldIndexId);
 
         const auto buildId = ++txId;
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scan(runtime);
@@ -2116,18 +2125,18 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             const auto& record = ev->Get()->Record;
             return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasCancelIndexBuild();
         });
-        StartGlobalSyncRebuild(runtime, buildId, "/MyRoot/Tenant");
+        StartGlobalSyncRebuild(runtime, buildId, database);
         runtime.WaitFor("rebuild scan request", [&] { return !scan.empty(); }, TDuration::Seconds(30));
-        TestCancelBuildIndex(runtime, ++txId, schemeShard, "/MyRoot/Tenant", buildId);
+        TestCancelBuildIndex(runtime, ++txId, schemeShard, database, buildId);
         runtime.WaitFor("rebuild cleanup", [&] { return !cleanup.empty(); }, TDuration::Seconds(30));
         auto* cancel = cleanup.front()->Get()->Record.MutableTransaction(0)->MutableCancelIndexBuild();
         const auto replacement = cancel->GetIndexName();
-        cancel->SetTablePath("/MyRoot/Tenant/Missing");
+        cancel->SetTablePath(database + "/Missing");
         cleanup.Stop().Unblock();
         env.TestWaitNotification(runtime, buildId);
-        const auto result = TestGetBuildIndex(runtime, schemeShard, "/MyRoot/Tenant", buildId);
+        const auto result = TestGetBuildIndex(runtime, schemeShard, database, buildId);
         UNIT_ASSERT_VALUES_EQUAL(result.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED);
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Tenant/Table/" + replacement), {NLs::PathExist});
+        TestDescribeResult(DescribePrivatePath(runtime, database + "/Table/" + replacement), {NLs::PathExist});
         TestUpgradeSubDomain(runtime, ++txId, "/MyRoot", "Tenant", {{NKikimrScheme::StatusMultipleModifications,
             "Cannot migrate a GLOBAL SYNC rebuild replacement before cleanup"}});
     }
@@ -2173,6 +2182,39 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         UNIT_ASSERT(test.Build().UnlockTxDone);
         UNIT_ASSERT_VALUES_EQUAL(test.SchemeShard->LockedPaths.at(test.Build().TablePathId), TTxId(laterLockId));
         UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(test.Runtime).GetPathId(), test.OriginalImplId);
+    }
+
+    Y_UNIT_TEST_FLAG(RebuildGlobalSyncRejectsDroppedTableDuringLocking, Proposed) {
+        TGlobalSyncRebuildTest test;
+        auto& runtime = test.Runtime;
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocated(runtime, [&](const auto& ev) {
+            return !Proposed && ev->Cookie == test.BuildId;
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposed(runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return Proposed && ev->Cookie == test.BuildId && record.TransactionSize() == 1
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateLock;
+        });
+        AsyncStartGlobalSyncRebuild(runtime, test.BuildId);
+        runtime.WaitFor("initial lock allocation or proposal", [&] { return !allocated.empty() || !proposed.empty(); }, TDuration::Seconds(30));
+        const auto lockTxId = TTxId(Proposed ? proposed.front()->Get()->Record.GetTxId() : allocated.front()->Get()->TxIds.front());
+        const auto oldPathId = test.Build().TablePathId;
+
+        TestDropTable(runtime, ++test.TxId, "/MyRoot", "Table");
+        test.Env.TestWaitNotification(runtime, test.TxId);
+        runtime.WaitFor("dropped table path cleanup", [&] { return !test.SchemeShard->PathsById.contains(oldPathId); }, TDuration::Seconds(30));
+        CreateGlobalSyncRebuildTestTable(runtime, test.Env, test.TxId);
+        const auto newPathId = TPath::Resolve("/MyRoot/Table", test.SchemeShard).Base()->PathId;
+        UNIT_ASSERT_UNEQUAL(newPathId, oldPathId);
+
+        allocated.Stop().Unblock();
+        proposed.Stop().Unblock();
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(handle, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED, response->Record.DebugString());
+        UNIT_ASSERT(!test.SchemeShard->LockedPaths.contains(newPathId));
+        UNIT_ASSERT(!test.SchemeShard->TxIdToIndexBuilds.contains(lockTxId));
+        UNIT_ASSERT(!test.SchemeShard->IndexBuilds.contains(TIndexBuildId(test.BuildId)));
     }
 
     Y_UNIT_TEST(GlobalSyncRebuildRecoversUnlockAfterTableDrop) {

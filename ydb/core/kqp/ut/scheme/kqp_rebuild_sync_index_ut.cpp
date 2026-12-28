@@ -107,12 +107,6 @@ public:
         return result.GetTableDescription().GetIndexDescriptions();
     }
 
-    void CheckSchemaWithoutRebuildIndex() {
-        const auto indexes = DescribeIndexes();
-        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(indexes.front().GetIndexName(), "idx");
-    }
-
     NKikimrScheme::TEvDescribeSchemeResult DescribeIndexTable() {
         auto result = DescribeTable(&Kikimr.GetTestServer(), Runtime().AllocateEdgeActor(), IndexTablePath);
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrScheme::StatusSuccess);
@@ -309,7 +303,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         auto rebuild = test.StartIndexBuild();
         WaitForIndexBuildEvent(runtime, "rebuild snapshot scan", backfill, rebuild);
         const auto buildId = backfill.front()->Get()->Record.GetId();
-        test.CheckSchemaWithoutRebuildIndex();
+        UNIT_ASSERT(test.DescribeIndexes() == originalIndexes);
 
         const auto snapshotRW = TTxControl::BeginTx(TTxSettings::SnapshotRW()).CommitTx();
         test.Execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)", snapshotRW);
@@ -436,6 +430,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         runtime.WaitFor("replayed rebuild apply", [&] { return !apply.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(
             apply.front()->Get()->Record.GetTransaction(0).GetApplyIndexBuild().GetBuildIndexId(), buildId);
+        test.Execute("INSERT INTO TestTable (Key, Tag) VALUES (2u, 30u);");
 
         apply.Stop().Unblock();
         runtime.WaitFor("rebuild publication after disabling admission", [&] { return !publish.empty(); }, TDuration::Seconds(30));
@@ -473,6 +468,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         checkAdmissionDisabled();
 
         test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;", "[[[1u]]]");
+        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 30u;", "[[[2u]]]");
         test.Execute("UPDATE TestTable SET Tag = 20u WHERE Key = 1u;");
         test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;", "[]");
         test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 20u;", "[[[1u]]]");

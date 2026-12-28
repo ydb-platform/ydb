@@ -2025,7 +2025,9 @@ private:
             };
         }
 
-        ev->Record.SetDatabaseName(CanonizePath(Self->RootPathElements));
+        ev->Record.SetDatabaseName(buildInfo.IsGlobalSyncRebuild()
+            ? TPath::Init(buildInfo.DomainPathId, Self).PathString()
+            : CanonizePath(Self->RootPathElements));
         ev->Record.SetTargetName(buildInfo.TargetName);
 
         auto shardId = FillScanRequestCommon(ev->Record, shardIdx, buildInfo);
@@ -3778,7 +3780,22 @@ public:
             if (buildInfo.LockTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
             } else if (buildInfo.LockTxStatus == NKikimrScheme::StatusSuccess) {
-                Send(Self->SelfId(), LockPropose(Self, buildInfo, buildInfo.LockTxId, TPath::Init(buildInfo.TablePathId, Self)), 0, ui64(BuildId));
+                const auto table = TPath::Init(buildInfo.TablePathId, Self);
+                const bool rebuild = buildInfo.IsGlobalSyncRebuild();
+                if (rebuild && (!table.IsResolved() || table.IsDeleted())) {
+                    Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                        NKikimrScheme::StatusPreconditionFailed, ui64(buildInfo.LockTxId), Self->TabletID(),
+                        "The table was dropped before the GLOBAL SYNC rebuild could lock it"), 0, ui64(BuildId));
+                    break;
+                }
+                auto propose = LockPropose(Self, buildInfo, buildInfo.LockTxId, table);
+                if (rebuild) {
+                    // The lock proposal is addressed by name and can run after that name is reused.
+                    auto* applyIf = propose->Record.MutableTransaction(0)->AddApplyIf();
+                    applyIf->SetPathOwnerId(buildInfo.TablePathId.OwnerId);
+                    applyIf->SetPathId(ui64(buildInfo.TablePathId.LocalPathId));
+                }
+                Send(Self->SelfId(), std::move(propose), 0, ui64(BuildId));
             } else if (!buildInfo.LockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.LockTxId)));
             } else {

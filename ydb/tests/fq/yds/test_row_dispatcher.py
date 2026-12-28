@@ -316,6 +316,27 @@ class TestPqRowDispatcher(TestYdsBase):
         io.stop(query_id)
         io.wait_actor_count('FQ_ROW_DISPATCHER_SESSION', 0)
 
+    @pytest.mark.parametrize('ydb_cluster', [{'enable_shared_reading_structured_json_parsing': True}], indirect=True)
+    @pytest.mark.parametrize('skip_errors', ['false', 'true'])
+    def test_unsupported_dict_key(self, ydb_topics, skip_errors):
+        io = ydb_topics("test_unsupported_dict_key", shared=True)
+        create_input_consumer(io)
+        sql = CONSUMER_PRAGMA + f'''
+            INSERT INTO {io.output}
+            SELECT CAST(DictLength(payload) AS String) FROM {io.input}
+            WITH (
+                FORMAT = json_each_row,
+                `skip.json.errors` = "{skip_errors}",
+                SCHEMA = (payload Dict<Int64, String> NOT NULL)
+            );
+        '''
+        # Schema validation fails before the first checkpoint or any input.
+        query_id = io.create_query(sql)
+        expected = "Dict key type: expected either String, or Utf8, but got Int64"
+        assert wait_for(
+            lambda: expected in query_state(io, query_id)['Issues'], timeout_seconds=120, step_seconds=0.5
+        ), query_state(io, query_id)
+
     def test_nested_types(self, ydb_topics):
         io = ydb_topics("test_nested_types", shared=True)
         create_input_consumer(io)

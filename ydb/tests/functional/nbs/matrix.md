@@ -70,7 +70,6 @@ Update this file when a case lands. Legend:
 | F2.17 | Torn write / power loss | P0 | — | — | blocked | precise-point kill; checksums unimplemented |
 | F2.18 | Interconnect partition | P0 | — | — | blocked | netem/iptables (not in sandbox) |
 | F2.19 | On-disk block corruption | P0 | — | disk_pdisks | blocked | corruption tool; checksums unimplemented |
-| F2.20 | Write replies lost on a quorum, then tablet restart | P0 | chaos `lose_write_replies` + `tablet_kill` | — | yes | `F2_fault_injection/F2_20_lost_write_replies_then_restart.py` |
 
 ---
 

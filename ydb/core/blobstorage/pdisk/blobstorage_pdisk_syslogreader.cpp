@@ -65,7 +65,7 @@ TSysLogReader::TSysLogReader(TPDisk *pDisk, TActorSystem *const actorSystem, con
     : PDisk(pDisk)
     , PCtx(pDisk->PCtx)
     , ReqId(reqId)
-    , Result(new TEvReadLogResult(NKikimrProto::ERROR, TLogPosition{0, 0}, TLogPosition::Invalid(),
+    , Result(NActors::NewEvent<TEvReadLogResult>(NKikimrProto::ERROR, TLogPosition{0, 0}, TLogPosition::Invalid(),
                 true, 0, "", 0))
     , SizeToRead(PDisk->Format.SysLogSectorCount * ReplicationFactor * PDisk->Format.SectorSize)
     , Data(SizeToRead)
@@ -391,7 +391,7 @@ void TSysLogReader::Reply() {
     if (!IsReplied) {
         YDB_LOG_P_LOG(PRI_DEBUG, Result->ToString(),
             {"marker", "BPD01"});
-        PCtx->ActorSystem->Send(PCtx->PDiskActor, Result.Release());
+        PCtx->ActorSystem->Send(PCtx->PDiskActor, Result.release());
         IsReplied = true;
     }
 }

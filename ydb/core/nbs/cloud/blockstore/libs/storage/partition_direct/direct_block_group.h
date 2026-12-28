@@ -88,8 +88,8 @@ struct TListPBufferResponse
 
 struct TAggregatedListPBufferResponse
 {
-    NProto::TError Error;
-    TMap<THostIndex, TListPBufferMetaVector> Meta;
+    TMap<THostIndex, TListPBufferMetaVector> ListOk;
+    THostMask ListFailed;
 };
 
 struct TDBGDumpResponse
@@ -271,6 +271,10 @@ public:
 
     // Requests balancing of DDisks in this DBG using the strategy.
     virtual void BalanceDDisks(EDDiskBalanceStrategy strategy) = 0;
+
+    // Requests the removal of the host from this DBG. The DBG validates the
+    // request on the executor thread.
+    virtual void RequestRemoveHost(THostIndex hostIndex) = 0;
 
     // Sums (and optionally lists) vchunk stats on the executor thread.
     virtual NThreading::TFuture<TVChunkStatsGatherResult> GatherVChunkStats(

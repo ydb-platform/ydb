@@ -344,9 +344,9 @@ TIntrusivePtr<IOperator> PlanConverter::ExprNodeToOperator(TExprNode::TPtr node)
     Y_DEFER { BindingContext = parentContext; };
     const TImportKey key{node.Get(), BindingContext};
     if (const auto it = Converted.find(key); it != Converted.end()) {
-        auto port = it->second.Hub->AddOutput();
+        auto replicateOutput = it->second.Hub->AddOutput();
         auto bindings = std::make_shared<TExpression::TBindings>(*it->second.Bindings);
-        const auto& rebindings = port->GetRebindings();
+        const auto& rebindings = replicateOutput->GetRebindings();
         for (auto& [name, id] : *bindings) {
             id = *rebindings.Find(id);
         }
@@ -354,7 +354,7 @@ TIntrusivePtr<IOperator> PlanConverter::ExprNodeToOperator(TExprNode::TPtr node)
             Projections[key] = RebindProjection(*it->second.Projection, rebindings);
         }
         OutputBindings[key] = std::move(bindings);
-        return port;
+        return replicateOutput;
     }
     Y_ENSURE(Imported.insert(key).second, "Repeated import without a shared source edge");
 
@@ -607,7 +607,7 @@ TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpJoin(TExprNode::TPtr node) 
     auto right = ExprNodeToOperator(source.RightInput().Ptr());
     const auto rightBindings = *GetBindings(source.RightInput().Ptr());
     Y_ENSURE(!left->GetOutputIUs().HasAny(right->GetOutputIUs()),
-        "Shared Join inputs must already use distinct Replicate ports");
+        "Shared Join inputs must already use distinct Replicate outputs");
 
     TPairedIUs keys;
     for (const auto& key : source.JoinKeys()) {
@@ -664,13 +664,10 @@ TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpSetOp(TExprNode::TPtr node)
     const auto rightFields = fields(rightNode);
     Y_ENSURE(outputFields.size() == leftFields.size() && outputFields.size() == rightFields.size());
     // Widen on this edge only; never mutate a memoized producer's source AST.
-    // Only a direct Map input is widened, as if its elements were forced
-    // optional; other producers keep their types.
-    const auto widen = [&](TIntrusivePtr<IOperator> child, const TExprNode::TPtr& sourceNode, const auto& fields,
+    // Nested unions and other producers need the same conversion as direct
+    // projections when this set operation introduces nullable output fields.
+    const auto widen = [&](TIntrusivePtr<IOperator> child, const auto& fields,
                            TExpression::TBindings& bindings) -> TIntrusivePtr<IOperator> {
-        if (!TKqpOpMap::Match(sourceNode.Get())) {
-            return child;
-        }
         TMapIUs definitions;
         for (size_t i = 0; i < fields.size(); ++i) {
             if (outputFields[i]->GetItemType()->IsOptionalOrNull() && !fields[i]->GetItemType()->IsOptionalOrNull()) {
@@ -685,8 +682,8 @@ TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpSetOp(TExprNode::TPtr node)
         }
         return MakeIntrusive<TOpMap>(std::move(child), node->Pos(), std::move(definitions));
     };
-    left = widen(std::move(left), leftNode, leftFields, leftBindings);
-    right = widen(std::move(right), rightNode, rightFields, rightBindings);
+    left = widen(std::move(left), leftFields, leftBindings);
+    right = widen(std::move(right), rightFields, rightBindings);
     const auto kind = source.SetOp().StringValue();
     auto output = std::make_shared<TExpression::TBindings>();
     TIntrusivePtr<IOperator> result;

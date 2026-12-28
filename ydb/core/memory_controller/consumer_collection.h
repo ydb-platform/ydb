@@ -6,7 +6,9 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 
-#include <atomic>
+#include <util/system/spinlock.h>
+
+#include <optional>
 
 namespace NKikimr::NMemory {
 
@@ -17,24 +19,66 @@ public:
     const bool DemandOnly;
     void SetReport(TConsumerReport report) override;
 
-    // Snapshot with the read-side clamp applied, so a torn triple cannot break the invariants.
+    // Read a coherent snapshot of the latest report
     TConsumerReport GetReport() const;
 
 private:
-    std::atomic<ui64> Used{0};
-    std::atomic<ui64> Demand{0};
-    std::atomic<ui64> Reclaimable{0};
+    mutable TAdaptiveLock Lock;
+    TConsumerReport Report;
 };
 
-// One registrant's slice of a distributed limit or of a release request.
+// One registrant's slice of a distributed limit
 struct TConsumerShare {
     TActorId Registrant;
     ui64 Bytes = 0;
 };
 
+struct TConsumerLimitPlan {
+    TVector<TConsumerShare> Shares;
+    ui64 LimitBytes = 0;
+    ui64 ReservationBytes = 0;
+};
+
 // Per-kind set of registrants owned by the memory controller; every method runs on its thread.
 class TConsumerCollection {
 public:
+    class TReport {
+    public:
+        const TConsumerReport& GetTotal() const {
+            return Total;
+        }
+
+        TConsumerLimitPlan PlanLimits(
+            ui64 kindLimit,
+            std::optional<ui64> proportionalLimit = std::nullopt,
+            ui64 limitReduction = 0) const;
+        ui64 GetCappedLimit(ui64 kindLimit) const;
+        ui64 GetGrowthReservation(ui64 limitBytes) const;
+        ui64 GetUsageAfterReclaim(ui64 limitBytes) const;
+
+    private:
+        friend class TConsumerCollection;
+
+        struct TEntry {
+            TActorId Registrant;
+            TConsumerReport Report;
+            bool DemandOnly;
+            bool Retiring;
+        };
+
+        class TLimitShares;
+
+        template <class TVisitor>
+        void ComputeLimitShares(
+            ui64 kindLimit,
+            std::optional<ui64> proportionalLimit,
+            const TVisitor& visit) const;
+
+        TVector<TEntry> Entries;
+        TConsumerReport Total;
+        size_t BootstrapConsumers = 0;
+    };
+
     // Returns the sender's own consumer; a re-register by the same actor replaces it with a fresh one.
     TIntrusivePtr<TRegistrantConsumer> Register(TActorId registrant, bool demandOnly = false);
 
@@ -46,18 +90,9 @@ public:
         return Registrants.empty();
     }
 
-    size_t GetRegistrantsCount() const {
-        return Registrants.size();
-    }
-
-    // Sum of the clamped reports over live entries.
-    TConsumerReport GetTotal() const;
-
-    // Limit share: an equal bootstrap slice, a demand-proportional cut of the rest and an equal split of what demand leaves over.
-    TVector<TConsumerShare> ComputeLimitShares(ui64 limitBytes) const;
-
-    // Release request: bytes each registrant is asked to free, proportional to and capped by its Reclaimable; zero requests are omitted.
-    TVector<TConsumerShare> ComputeReleaseRequests(ui64 limitBytes) const;
+    // Snapshot of the clamped reports, including usage still held by retiring registrants
+    // The total demand in the snapshot must be less than Max<ui64>()
+    TReport GetReport() const;
 
 private:
     TMap<TActorId, TIntrusivePtr<TRegistrantConsumer>> Registrants;

@@ -86,6 +86,7 @@ private:
         TCopyRangeRequestStatePtr copyRangeState,
         const TDBGWriteBlocksResponse& response);
     void ScheduleStartCopyRange(TDuration delay);
+    void CompleteWithError();
 
     NActors::TActorSystem* const ActorSystem = nullptr;
     ITraceService* const TraceService = nullptr;

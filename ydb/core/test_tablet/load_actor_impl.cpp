@@ -59,9 +59,9 @@ namespace NKikimr::NTestShard {
             {"marker", "TS31"},
             {"tabletId", TabletId});
         if (Settings.HasStorageServerHost()) {
-            Send(MakeStateServerInterfaceActorId(), new TEvStateServerConnect(Settings.GetStorageServerHost(),
+            Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerConnect>(Settings.GetStorageServerHost(),
                 Settings.GetStorageServerPort()));
-            Send(TabletActorId, new TTestShard::TEvSwitchMode(TTestShard::EMode::STATE_SERVER_CONNECT));
+            Send(TabletActorId, NActors::NewEvent<TTestShard::TEvSwitchMode>(TTestShard::EMode::STATE_SERVER_CONNECT));
             IssuedConnect = true;
         } else {
             RunValidation(true);
@@ -71,7 +71,7 @@ namespace NKikimr::NTestShard {
 
     void TLoadActor::PassAway() {
         if (IssuedConnect) {
-            Send(MakeStateServerInterfaceActorId(), new TEvStateServerDisconnect);
+            Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerDisconnect>());
         }
         if (ValidationActorId) {
             TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, ValidationActorId, SelfId(), nullptr, 0));

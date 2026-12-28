@@ -156,7 +156,7 @@ public:
 
     void OnComputeActorsStarted(TVector<TTaskInfo> tasks, bool checkpointsEnabled) override {
         auto makeEvent = [&tasks]() {
-            auto event = std::make_unique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
+            auto event = NActors::MakeEventUnique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
             event->Tasks.reserve(tasks.size());
             for (const auto& task : tasks) {
                 event->Tasks.push_back({
@@ -193,7 +193,7 @@ public:
         switch (ev->GetTypeRewrite()) {
             case NFq::TEvCheckpointCoordinator::TEvZeroCheckpointDone::EventType: {
                 YDB_LOG_DEBUG("Coordinator saved zero checkpoint", {"txId", Settings.TxId});
-                Send(Actors.CheckpointCoordinator, new NFq::TEvCheckpointCoordinator::TEvRunGraph());
+                Send(Actors.CheckpointCoordinator, NActors::NewEvent<NFq::TEvCheckpointCoordinator::TEvRunGraph>());
                 if (const auto& context = Settings.UserRequestContext) {
                     TActivationContext::Send(ev->Forward(context->RunScriptActorId));
                 }
@@ -238,7 +238,7 @@ private:
     }
 
     void Send(const NActors::TActorId& recipient, NActors::IEventBase* ev) const {
-        TActivationContext::Send(new NActors::IEventHandle(recipient, Settings.ExecuterId, ev));
+        TActivationContext::Send(NActors::IEventHandle::Create(recipient, Settings.ExecuterId, ev));
     }
 
     NFq::NProto::TGraphParams MakeGraphParams(const NKikimrKqp::TQueryPhysicalGraph& graph, const TKqpTasksGraph& tasksGraph) const {

@@ -95,7 +95,10 @@ public:
                     Self->UpdateCounterTabletsStarting(-1);
                     tablet->BootTime = {};
                 }
-                tablet->NotifyOnRestart("OK", SideEffects);
+                // Preserve the restart status even when a deleting or locked tablet must stop,
+                // but only confirm placement when Hive accepts it as running.
+                const bool acceptsPlacement = !tablet->GetLeader().IsDeleting() && !tablet->GetLeader().IsLockedToActor();
+                tablet->NotifyOnRestart("OK", SideEffects, acceptsPlacement ? Local.NodeId() : 0);
                 for (const TActorId& actor : Self->ActorsWaitingToMoveTablets) {
                     SideEffects.Send(actor, new TEvPrivate::TEvCanMoveTablets());
                 }
@@ -117,6 +120,10 @@ public:
                 tablet->Statistics.SetLastAliveTimestamp(now.MilliSeconds());
                 if (tablet->IsLeader()) {
                     TLeaderTabletInfo& leader(tablet->AsLeader());
+                    // ActorsToNotify also holds callers waiting for channel reassignment.
+                    if (leader.ChannelProfileNewGroup.none()) {
+                        leader.NotifyTabletCreated(txc, SideEffects);
+                    }
                     leader.KnownGeneration = Generation;
                     db.Table<Schema::Tablet>().Key(TabletId).Update(NIceDb::TUpdate<Schema::Tablet::LeaderNode>(tablet->NodeId),
                                                                     NIceDb::TUpdate<Schema::Tablet::KnownGeneration>(Generation),
@@ -136,11 +143,6 @@ public:
                                 NIceDb::TUpdate<Schema::TabletFollowerTablet::FollowerNode>(Local.NodeId()),
                                 NIceDb::TUpdate<Schema::TabletFollowerTablet::Statistics>(tablet->Statistics));
                 }
-                for (const TActorId& actor : tablet->ActorsToNotify) {
-                    SideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, TabletId));
-                }
-                tablet->ActorsToNotify.clear();
-                db.Table<Schema::Tablet>().Key(TabletId).UpdateToNull<Schema::Tablet::ActorsToNotify>();
                 tablet->FailedNodeId = 0;
             } else {
                 if (Local) {

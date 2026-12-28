@@ -1,20 +1,23 @@
 # DROP ASYNC REPLICATION
 
-Вызов `DROP ASYNC REPLICATION` удаляет экземпляр [асинхронной репликации](../../../concepts/async-replication.md). Вместе с экземпляром асинхронной репликации [удаляются](../../../concepts/async-replication.md#drop):
+Вызов `DROP ASYNC REPLICATION` удаляет экземпляр [асинхронной репликации](../../../concepts/async-replication.md). Вместе с экземпляром асинхронной репликации [могут быть удалены](../../../concepts/async-replication.md#drop):
 
-* автоматически созданные [потоки изменений](../../../concepts/glossary.md#changefeed);
+* автоматически созданные [потоки изменений](../../../concepts/glossary.md#changefeed) (по умолчанию);
 * [объекты-реплики](../../../concepts/glossary.md#replica-object) (опционально).
 
 ## Синтаксис {#syntax}
 
 ```yql
-DROP ASYNC REPLICATION <name> [CASCADE]
+DROP ASYNC REPLICATION <name> [CASCADE] [FORCE];
 ```
 
 где:
 
 * `name` — имя экземпляра асинхронной репликации.
 * `CASCADE` — каскадное удаление объектов-реплик, созданных в рамках данного экземпляра асинхронной репликации.
+* `FORCE` — пропускает удаление потоков изменений в источнике. Используйте `FORCE`, если источник недоступен. Когда доступ восстановится, вручную удалите оставшиеся потоки изменений, созданные для данного экземпляра репликации.
+
+Если обычный `DROP ASYNC REPLICATION` уже ожидает ответа от источника, повторите команду, добавив `FORCE`. Если в исходной команде был указан `CASCADE`, сохраните его перед `FORCE`.
 
 ## Примеры {#examples}
 
@@ -39,6 +42,18 @@ DROP ASYNC REPLICATION my_replication;
 
 ```yql
 DROP ASYNC REPLICATION my_replication CASCADE;
+```
+
+Удаление экземпляра асинхронной репликации при недоступном источнике, таблица `replica_table` остается:
+
+```yql
+DROP ASYNC REPLICATION my_replication FORCE;
+```
+
+Удаление экземпляра асинхронной репликации и таблицы `replica_table` при недоступном источнике:
+
+```yql
+DROP ASYNC REPLICATION my_replication CASCADE FORCE;
 ```
 
 ## См. также

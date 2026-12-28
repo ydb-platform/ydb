@@ -63,7 +63,7 @@ namespace NKikimr {
             }
 
             // reply with result
-            ctx.Send(RequestFrom, new TEvAnubisVGetResult(TargetVDiskIdShort, ev));
+            ctx.Send(RequestFrom, NActors::NewEvent<TEvAnubisVGetResult>(TargetVDiskIdShort, ev));
             RequestFrom = TActorId();
         }
 
@@ -98,7 +98,7 @@ namespace NKikimr {
             auto queueId = NKikimrBlobStorage::EVDiskQueueId::GetAsyncRead;
             auto clientId = TQueueClientId(NBackpressure::EQueueClientType::ReplJob,
                                            VCtx->Top->GetOrderNumber(VCtx->ShortSelfVDisk));
-            auto monGroup = VCtx->VDiskCounters->GetSubgroup("subsystem", "synceranubis");
+            auto monGroup = VCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "synceranubis");
             TIntrusivePtr<TFlowRecord> flowRecord(new TFlowRecord);
             Actor.reset(CreateVDiskBackpressureClient(ginfo,
                                                       TargetVDiskIdShort,

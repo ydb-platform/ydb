@@ -8,6 +8,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
 #include <functional>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -89,9 +90,9 @@ public:
         : TBase(columnIndexes)
         , Container(container) {
         if (Container) {
-            Y_ABORT_UNLESS((ui32)Container->num_columns() == columnIndexes.size());
+            YDB_ABORT_UNLESS_OR_THROW((ui32)Container->num_columns() == columnIndexes.size());
         } else {
-            Y_ABORT_UNLESS(!columnIndexes.size());
+            YDB_ABORT_UNLESS_OR_THROW(!columnIndexes.size());
         }
     }
 
@@ -180,9 +181,6 @@ public:
         const std::shared_ptr<arrow::RecordBatch>& incoming, const std::vector<std::shared_ptr<arrow::Field>>& columns);
     std::shared_ptr<arrow::RecordBatch> Extract(const std::shared_ptr<arrow::RecordBatch>& incoming, const std::vector<TString>& columnNames);
     std::shared_ptr<arrow::Table> Extract(const std::shared_ptr<arrow::Table>& incoming, const std::vector<TString>& columnNames);
-
-    TConclusion<TSchemaSubset> BuildSequentialSubset(
-        const std::shared_ptr<arrow::RecordBatch>& incoming, const NArrow::TSchemaLiteView& dstSchema);
 
     TConclusion<std::shared_ptr<arrow::RecordBatch>> Adapt(
         const std::shared_ptr<arrow::RecordBatch>& incoming, const std::shared_ptr<arrow::Schema>& dstSchema, TSchemaSubset* subset = nullptr);

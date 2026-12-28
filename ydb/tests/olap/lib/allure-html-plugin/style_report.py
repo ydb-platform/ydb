@@ -3,7 +3,7 @@
 
 Usage: python3 style_report.py /path/to/allure
 Run this after each report generation and before publishing the report.
-Only the report index and a separate CSS file are changed.
+Installs the same stylesheet and diagnostic disclosures as the Allure plugin.
 """
 
 import argparse
@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 STYLE_FILE = "ydb-description.css"
+SCRIPT_FILE = "ydb-diagnostics.js"
 START = "<!-- ydb-description-styles:start -->"
 END = "<!-- ydb-description-styles:end -->"
 
@@ -19,10 +20,11 @@ END = "<!-- ydb-description-styles:end -->"
 def style_report(report_dir: Path) -> None:
     index_path = report_dir / "index.html"
     html = index_path.read_text(encoding="utf-8")
-    css = (Path(__file__).resolve().parent / "static" / "styles.css").read_bytes()
+    static = Path(__file__).resolve().parent / "static"
     block = (
         START + "\n"
         + '<link rel="stylesheet" href="' + STYLE_FILE + '">\n'
+        + '<script defer src="' + SCRIPT_FILE + '"></script>\n'
         + END
     )
     if START in html or END in html:
@@ -38,9 +40,11 @@ def style_report(report_dir: Path) -> None:
             raise ValueError("Report index.html has no closing head tag")
         updated = html[:head_end.start()] + block + "\n" + html[head_end.start():]
 
-    css_path = report_dir / STYLE_FILE
-    if not css_path.is_file() or css_path.read_bytes() != css:
-        css_path.write_bytes(css)
+    for name, dest in [('styles.css', STYLE_FILE), ('diagnostics.js', SCRIPT_FILE)]:
+        data = (static / name).read_bytes()
+        path = report_dir / dest
+        if not path.is_file() or path.read_bytes() != data:
+            path.write_bytes(data)
     if updated != html:
         index_path.write_text(updated, encoding="utf-8")
 

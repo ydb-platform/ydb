@@ -4,6 +4,6 @@ namespace NYql {
 
 void SetCurrentOperationId(const char* operationId);
 
-long GetRunnigThreadsCount();
+long GetRunningThreadsCount();
 
 } // namespace NYql

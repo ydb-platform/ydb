@@ -3,12 +3,18 @@
 
 (import aggregate_module '/lib/yql/aggregate.yqls)
 
-(let checked_sum_traits_factory (lambda '(list_type extractor) (block '(
-  (let traits (Apply (bind aggregate_module 'checked_sum_traits_factory) list_type extractor))
-  (return (WindowTraits (ListItemType list_type)
+(let aggregation_traits_to_window_traits (lambda '(traits)
+  (WindowTraits (NthArg '0 traits)
     (NthArg '1 traits) (NthArg '2 traits) (lambda '(value state) (Void))
-    (NthArg '6 traits) (NthArg '7 traits)))
-))))
+    (NthArg '6 traits) (NthArg '7 traits))))
+
+(let checked_sum_traits_factory (lambda '(list_type extractor)
+  (Apply aggregation_traits_to_window_traits
+    (Apply (bind aggregate_module 'checked_sum_traits_factory) list_type extractor))))
+
+(let checked_sum_if_traits_factory (lambda '(list_type payload predicate)
+  (Apply aggregation_traits_to_window_traits
+    (Apply (bind aggregate_module 'checked_sum_if_traits_factory) list_type payload predicate))))
 
 (let empty_list (lambda '(list_type) (MatchType list_type 'Null (lambda '() (EmptyList)) (lambda '() (List list_type)))))
 
@@ -985,6 +991,7 @@
 (export sum_traits_factory)
 (export checked_sum_traits_factory)
 (export sum_if_traits_factory)
+(export checked_sum_if_traits_factory)
 (export count_traits_factory)
 (export count_all_traits_factory)
 (export count_if_traits_factory)

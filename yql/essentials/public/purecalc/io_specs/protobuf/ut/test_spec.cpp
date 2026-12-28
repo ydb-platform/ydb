@@ -1,6 +1,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/interface/interface.h>
 #include <yql/essentials/public/purecalc/io_specs/protobuf/spec.h>
 #include <yql/essentials/public/purecalc/ut/protos/test_structs.pb.h>
 #include <library/cpp/protobuf/util/pb_io.h>
@@ -590,6 +590,23 @@ Y_UNIT_TEST(TestUsedColumns) {
             ETranslationMode::SQL);
 
         UNIT_ASSERT_EQUAL(program->GetUsedColumns(), allFields);
+    }
+}
+
+Y_UNIT_TEST(TestChainingPartialConsumption) {
+    using namespace NYql::NPureCalc;
+    auto factory = MakeProgramFactory();
+    auto program = factory->MakePullListProgram(
+        TProtobufInputSpec<NPureCalcProto::TStringMessage>(),
+        TProtobufOutputSpec<NPureCalcProto::TStringMessage>(),
+        "SELECT * FROM Input", ETranslationMode::SQL);
+    for (const ui32 fetchCount : {0, 1, 2, 3}) {
+        auto output = program->Apply(program->Apply(MakeHolder<TStringMessageStreamImpl>()));
+        for (ui32 index = 0; index < fetchCount; ++index) {
+            const auto* message = output->Fetch();
+            UNIT_ASSERT(message);
+            UNIT_ASSERT_VALUES_EQUAL(message->GetX().size(), index);
+        }
     }
 }
 

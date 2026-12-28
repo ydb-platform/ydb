@@ -70,7 +70,7 @@ callbacks never access an actor object.
 
 1. **Inventory.** Configured single-node endpoints bootstrap discovery. Every
    five seconds one verified current endpoint supplies ConfigService/FetchConfig
-   (raw MainConfig and optional StorageConfig) and database-scoped Discovery/ListEndpoints.
+   (raw MainConfig) and database-scoped Discovery/ListEndpoints.
    Learned health addresses are limited to `health_endpoints_per_pile` per pile;
    one additional client may probe and retain a working Config/Discovery port.
    The complete advertisement cache and total endpoint count stay capped at
@@ -121,9 +121,9 @@ callbacks never access an actor object.
    Launch authorization expires at the earliest send-time-plus-TTL of the
    admitted view, health and connectivity observations. The actor checks this
    bound after persistence; the SDK adapter checks it again after token reload,
-   immediately before entering the SDK. Local expiry keeps the pending overlay
+   immediately before entering the SDK. Expiry of pile evidence keeps the pending overlay
    and publishes `EVIDENCE_EXPIRED` without an invocation, completion, occupied
-   update slot or `mutation_sent` log. Fresh evidence may authorize it again.
+   update slot or `mutation_sent` log. A database-only expiry before the first Manual handoff clears the newly prepared record. Fresh evidence may authorize another attempt.
 5. **Classification.** `ClassifySelfCheck` pins exact message texts and
    distinguishes BSC from fallback mode. In fallback mode a RED STORAGE_GROUP part
    is fallback RED only with complete, unambiguous VDISK reasons, at least one
@@ -173,9 +173,11 @@ callbacks never access an actor object.
    at or after that boundary can start or advance the replacement window;
    cached pre-change replies cannot reseed it. An unavailable or conflicting
    view clears clean spans and confirmations but retains the last roles and
-   their boundary, so recovery cannot be mistaken for initial startup. Fallback
-   and GREY never prove health. The warm-up can complete on cached clean
-   evidence that is still fresh; this is an acknowledged policy limitation.
+   their boundary. It also retains each endpoint's last SelfCheck mode and
+   send time so recovery detects fallback-to-BSC transitions without counting
+   a cached fallback twice. Fallback and GREY never prove health. The warm-up
+   can complete on cached clean evidence that is still fresh. This is an
+   acknowledged policy limitation.
 8. **Confirmation.** Down is Failed or Lost. It is confirmed at one
    generation when the supporting evidence was sent over at least
    `confirm_seconds`, so cached replies kept by failed attempts cannot complete
@@ -283,9 +285,13 @@ Fresh state starts Observe; persisted schema 3 stores mode and pending
 there is no migration. External clear-pending atomically stores Observe and
 preserves high-water.
 
-Commands execute in one controller turn. A review binds boot ID, mode revision,
+The actor serializes commands. Manual failover, switchover and take-offline
+resume after a storage recheck and validate the reviewed plan again before
+dispatch. A review binds boot ID, mode revision,
 action, target, exact generation/vector/endpoint and a 120-second single-use
 plan ID; execute freshly evaluates, consumes, persists pending and hands off.
+A concurrent execute refused during a storage recheck consumes neither its plan
+nor a receipt.
 The controller retains 256 plans and 1024 process-local receipts. Receipt
 eviction cannot revive a consumed token. Manual authorizes one handoff only;
 Auto owns guarded failover retries and never lifecycle. Rejected failover
@@ -295,7 +301,7 @@ failover supersets, preventing a later rejection from erasing potentially live
 work. Old replies only update their own diagnostic attempt.
 
 Diagnostic stores stay outside the per-tick snapshot: 1000 history rows, 5000
-log rows, 1000 completed attempts plus endpoint-bounded in-flight attempts.
+log rows, 1000 completed attempts plus endpoint-bounded in-flight attempts. Identical database impact reports share storage within a 32 MiB budget. Each operation retains its summary when the details do not fit.
 Cursors report restart/eviction gaps; capacity never blocks commands. JSON and
 server-rendered HTML share one presentation projection; last observed roles and
 unresolved incidents survive evidence expiry. No request overlay becomes an

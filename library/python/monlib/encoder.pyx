@@ -61,13 +61,21 @@ cdef class Encoder:
             self.__stream.Reset(<IOutputStream*>(new TStringStream()))
 
     @staticmethod
-    cdef Encoder create_spack(object stream, ETimePrecision precision, ECompression compression):
+    cdef Encoder create_spack(object stream, ETimePrecision precision, ECompression compression,
+                              object spack_version='1.1'):
         cdef Encoder wrapper = Encoder.__new__(Encoder)
         wrapper._make_stream(stream)
 
-        wrapper.__wrapped = EncoderSpackV1(wrapper.__stream.Get(),
-            precision,
-            compression)
+        if spack_version == '1.1':
+            wrapper.__wrapped = EncoderSpackV1(wrapper.__stream.Get(), precision, compression)
+        elif spack_version == '1.2':
+            wrapper.__wrapped = EncoderSpackV12(wrapper.__stream.Get(), precision, compression)
+        elif spack_version == '1.3':
+            wrapper.__wrapped = EncoderSpackV13(wrapper.__stream.Get(), precision, compression)
+        elif spack_version == '1.4':
+            wrapper.__wrapped = EncoderSpackV14(wrapper.__stream.Get(), precision, compression)
+        else:
+            raise ValueError("Unsupported SPACK version {!r}".format(spack_version))
 
         return wrapper
 
@@ -135,11 +143,13 @@ def dump(registry, fp, format='spack', **kwargs):
 
     :param registry: Metric registry object
     :param fp: File descriptor to serialize to
-    :param format: Format to serialize to (allowed values: spack, json, prometheus). Default: json
+    :param format: Format to serialize to (allowed values: spack, json, prometheus). Default: spack
 
     Keyword arguments:
     :param time_precision: Time precision (spack)
     :param compression: Compression codec (spack)
+    :param spack_version: Output SPACK version ('1.1' by default, '1.2', '1.3' or '1.4').
+        Version '1.2' requires a 'name' label on each metric.
     :param indent: Pretty-print indentation for object members and arrays (json)
     :param timestamp: Metric timestamp datetime
     :param metric_name_label: Name of the label used as the prometheus metric name
@@ -151,7 +161,7 @@ def dump(registry, fp, format='spack', **kwargs):
     if format == 'spack':
         time_precision = TimePrecision.to_native(kwargs.get('time_precision', TimePrecision.Seconds))
         compression = Compression.to_native(kwargs.get('compression', Compression.Identity))
-        encoder = Encoder.create_spack(fp, time_precision, compression)
+        encoder = Encoder.create_spack(fp, time_precision, compression, kwargs.get('spack_version', '1.1'))
     elif format == 'json':
         indent = int(kwargs.get('indent', 0))
         encoder = Encoder.create_json(fp, indent)
@@ -160,8 +170,10 @@ def dump(registry, fp, format='spack', **kwargs):
         encoder = Encoder.create_prometheus(fp, metric_name_label)
     timestamp = kwargs.get('timestamp', EPOCH_NAIVE)
 
-    registry.accept(timestamp, encoder)
-    encoder.close()
+    try:
+        registry.accept(timestamp, encoder)
+    finally:
+        encoder.close()
 
 
 def dumps(registry, format='spack', **kwargs):
@@ -170,11 +182,13 @@ def dumps(registry, format='spack', **kwargs):
     adjusted using kwargs, which may differ depending on the selected format.
 
     :param registry: Metric registry object
-    :param format: Format to serialize to (allowed values: spack, json, prometheus). Default: json
+    :param format: Format to serialize to (allowed values: spack, json, prometheus). Default: spack
 
     Keyword arguments:
     :param time_precision: Time precision (spack)
     :param compression: Compression codec (spack)
+    :param spack_version: Output SPACK version ('1.1' by default, '1.2', '1.3' or '1.4').
+        Version '1.2' requires a 'name' label on each metric.
     :param indent: Pretty-print indentation for object members and arrays (json)
     :param timestamp: Metric timestamp datetime
     :param metric_name_label: Name of the label used as the prometheus metric name
@@ -183,7 +197,7 @@ def dumps(registry, format='spack', **kwargs):
     if format == 'spack':
         time_precision = TimePrecision.to_native(kwargs.get('time_precision', TimePrecision.Seconds))
         compression = Compression.to_native(kwargs.get('compression', Compression.Identity))
-        encoder = Encoder.create_spack(None, time_precision, compression)
+        encoder = Encoder.create_spack(None, time_precision, compression, kwargs.get('spack_version', '1.1'))
     elif format == 'json':
         indent = int(kwargs.get('indent', 0))
         encoder = Encoder.create_json(None, indent)
@@ -192,8 +206,10 @@ def dumps(registry, format='spack', **kwargs):
         encoder = Encoder.create_prometheus(None, metric_name_label)
     timestamp = kwargs.get('timestamp', EPOCH_NAIVE)
 
-    registry.accept(timestamp, encoder)
-    encoder.close()
+    try:
+        registry.accept(timestamp, encoder)
+    finally:
+        encoder.close()
 
     s = encoder.dumps()
 
@@ -209,9 +225,12 @@ def load(fp, from_format='spack', to_format='json', **kwargs):
     :param to_format: Target format (allowed values: json, spack). Default: json
 
     Keyword arguments:
+    :param spack_version: Target SPACK version, as in loads().
     :param metric_name_label: Name of the label used as the prometheus metric name
     :returns: a string containing metrics in the specified format
     """
+    if to_format == 'spack':
+        return loads(fp.read(), from_format, to_format, **kwargs)
     if from_format == to_format:
         return fp.read()
 
@@ -223,8 +242,6 @@ def load(fp, from_format='spack', to_format='json', **kwargs):
 
     if to_format == 'json':
         encoder = Encoder.create_json(None, 0)
-    elif to_format == 'spack':
-        encoder = Encoder.create_spack(None, SECONDS, IDENTITY)
     elif to_format == 'prometheus':
         metric_name_label = kwargs.get('metric_name_label', 'sensor').encode()
         encoder = Encoder.create_prometheus(None, metric_name_label)
@@ -258,10 +275,12 @@ def loads(s, from_format='spack', to_format='json', compression=Compression.Iden
     :param to_format: Target format (allowed values: json, spack). Default: json
 
     Keyword arguments:
+    :param spack_version: Target SPACK version ('1.1' by default, '1.2', '1.3' or '1.4').
+        When both formats are SPACK, passing a version requests re-encoding.
     :param metric_name_label: Name of the label used as the prometheus metric name
     :returns: a string containing metrics in the specified format
     """
-    if from_format == to_format:
+    if from_format == to_format and (to_format != 'spack' or 'spack_version' not in kwargs):
         return s
 
     if sys.version_info[0] >= 3 and not isinstance(s, bytes):
@@ -272,25 +291,34 @@ def loads(s, from_format='spack', to_format='json', compression=Compression.Iden
     if to_format == 'json':
         encoder = Encoder.create_json(None, 0)
     elif to_format == 'spack':
+        spack_version = kwargs.get('spack_version', '1.1')
         comp = Compression.to_native(compression)
-        encoder = Encoder.create_spack(None, SECONDS, comp)
+        precision = MILLIS if from_format == 'spack' else SECONDS
+        encoder = Encoder.create_spack(None, precision, comp, spack_version)
+        if spack_version == '1.4':
+            encoder.native().OnCommonStartTimeSeconds(0)
     elif to_format == 'prometheus':
         metric_name_label = kwargs.get('metric_name_label', 'sensor').encode()
         encoder = Encoder.create_prometheus(None, metric_name_label)
     else:
         raise ValueError('Unsupported format ' + to_format)
 
-    if from_format == 'spack':
-        input.Reset(new TMemoryInput(s))
-        DecodeSpackV1(<IInputStream*>(input.Get()), <IMetricConsumer*?>encoder.native())
-    elif from_format == 'json':
-        DecodeJson(TStringBuf(s), <IMetricConsumer*?>encoder.native())
-    elif from_format == 'unistat':
-        DecodeUnistat(TStringBuf(s), <IMetricConsumer*?>encoder.native())
-    else:
-        raise ValueError('Unsupported format ' + from_format)
-
-    encoder.close()
+    cdef IMetricConsumer* consumer = <IMetricConsumer*?>encoder.native()
+    try:
+        if from_format == 'spack':
+            input.Reset(new TMemoryInput(s))
+            DecodeSpackV1(<IInputStream*>(input.Get()), consumer)
+        elif from_format == 'json':
+            DecodeJson(TStringBuf(s), consumer)
+        elif from_format == 'unistat':
+            if to_format == 'spack' and spack_version == '1.2':
+                DecodeUnistat(TStringBuf(s), consumer, TStringBuf(b'name'))
+            else:
+                DecodeUnistat(TStringBuf(s), consumer)
+        else:
+            raise ValueError('Unsupported format ' + from_format)
+    finally:
+        encoder.close()
     s = encoder.dumps()
 
     return s

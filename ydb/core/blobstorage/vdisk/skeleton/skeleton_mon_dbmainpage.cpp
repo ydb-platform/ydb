@@ -49,7 +49,7 @@ namespace NKikimr {
             response << "Location: " << Ev->Get()->Request.GetPath() << "?" << cgiParamsCopy.Print() << "\r\n";
             response << "\r\n";
 
-            Finish(ctx, new NMon::TEvHttpInfoRes(response.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(response.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
             // actor id dead at this moment
         }
 
@@ -78,16 +78,16 @@ namespace NKikimr {
                 // actor id dead at this moment
             } else {
                 // get info about compaction
-                ctx.Send(SkeletonId, new NMon::TEvHttpInfo(Ev->Get()->Request, ConvertToSubRequestId(DbName)));
+                ctx.Send(SkeletonId, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, ConvertToSubRequestId(DbName)));
                 // get info about defrag
                 if (DbName == "LogoBlobs") {
-                    ctx.Send(SkeletonId, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::Defrag));
+                    ctx.Send(SkeletonId, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::Defrag));
                 } else {
                     // not empty result
                     DefragAnswer = " ";
                 }
                 // set up timeout, after which we reply
-                ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
                 // switch state
                 Become(&TThis::StateFunc);
             }
@@ -132,11 +132,11 @@ namespace NKikimr {
                 }
             }
 
-            Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             Die(ctx);
         }

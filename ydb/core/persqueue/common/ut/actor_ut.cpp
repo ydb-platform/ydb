@@ -74,11 +74,11 @@ public:
         const TStructuredMessage& second = GetLogPrefix();
         Y_UNUSED(first);
         Y_UNUSED(second);
-        Send(Parent, new TEvText(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
+        Send(Parent, NActors::NewEvent<TEvText>(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
-        Send(Parent, new TEvText(EventStr("Handle", ev)));
+        Send(Parent, NActors::NewEvent<TEvText>(EventStr("Handle", ev)));
     }
 
     void HandlePoison() {
@@ -107,7 +107,7 @@ public:
         Become(&TThis::StateWork);
         std::runtime_error exc("boom");
         const bool handled = OnUnhandledException(exc);
-        Send(Parent, new TEvHandled(handled));
+        Send(Parent, NActors::NewEvent<TEvHandled>(handled));
     }
 
     void OnException(const std::exception&) override {
@@ -139,9 +139,9 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        Send(Parent, new TEvText(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
+        Send(Parent, NActors::NewEvent<TEvText>(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
         Tag = "second";
-        Send(Parent, new TEvText(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
+        Send(Parent, NActors::NewEvent<TEvText>(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
         PassAway();
     }
 
@@ -165,10 +165,10 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        Send(Parent, new TEvText(StructuredLogPrefixText(GetLogPrefix())));
+        Send(Parent, NActors::NewEvent<TEvText>(StructuredLogPrefixText(GetLogPrefix())));
         std::runtime_error exc("default-hooks");
         const bool handled = OnUnhandledException(exc);
-        Send(Parent, new TEvHandled(handled));
+        Send(Parent, NActors::NewEvent<TEvHandled>(handled));
     }
 
     STRICT_STFUNC(StateWork,
@@ -193,7 +193,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        Send(TabletActorId, new TEvText(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
+        Send(TabletActorId, NActors::NewEvent<TEvText>(StructuredLogPrefixText(NPQ_LOG_PREFIX)));
         std::runtime_error exc("tablet-boom");
         OnUnhandledException(exc);
     }
@@ -216,17 +216,17 @@ public:
     void Bootstrap() {
         Become(&TThis::StateWork);
         Pipes.Close();
-        Pipes.SendToTablet(900001, new TEvents::TEvWakeup(), 1);
-        Pipes.SendToTablet(900001, new TEvents::TEvWakeup(), 2);
-        Pipes.SendToTablet(900002, new TEvents::TEvWakeup(), 3);
-        Send(Parent, new TEvHandled(true));
+        Pipes.SendToTablet(900001, NActors::NewEvent<TEvents::TEvWakeup>(), 1);
+        Pipes.SendToTablet(900001, NActors::NewEvent<TEvents::TEvWakeup>(), 2);
+        Pipes.SendToTablet(900002, NActors::NewEvent<TEvents::TEvWakeup>(), 3);
+        Send(Parent, NActors::NewEvent<TEvHandled>(true));
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         const bool matched = Pipes.OnUndelivered(ev);
-        Send(Parent, new TEvHandled(matched));
+        Send(Parent, NActors::NewEvent<TEvHandled>(matched));
         if (matched) {
-            Pipes.SendToTablet(ev->Get()->TabletId, new TEvents::TEvWakeup(), 4);
+            Pipes.SendToTablet(ev->Get()->TabletId, NActors::NewEvent<TEvents::TEvWakeup>(), 4);
             Pipes.Close();
             Pipes.Close();
         }
@@ -264,7 +264,7 @@ Y_UNIT_TEST(LogPrefixEventStrAndMacros) {
     UNIT_ASSERT(prefix->Get()->Value.Contains("actorActivityType=OTHER"));
     UNIT_ASSERT(prefix->Get()->Value.Contains("selfId="));
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvents::TEvWakeup()), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, NActors::NewEvent<TEvents::TEvWakeup>()), 0, true);
     auto eventStr = runtime.GrabEdgeEvent<TEvText>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(eventStr);
     UNIT_ASSERT(eventStr->Get()->Value.Contains("Handle"));
@@ -370,17 +370,17 @@ Y_UNIT_TEST(PipeCacheClient) {
     UNIT_ASSERT(ready);
     UNIT_ASSERT(ready->Get()->Value);
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(900001, true), 0, 99), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(900001, true), 0, 99), 0, true);
     auto mismatch = runtime.GrabEdgeEvent<TEvHandled>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(mismatch);
     UNIT_ASSERT(!mismatch->Get()->Value);
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(999999, true), 0, 0), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(999999, true), 0, 0), 0, true);
     auto unknown = runtime.GrabEdgeEvent<TEvHandled>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(unknown);
     UNIT_ASSERT(!unknown->Get()->Value);
 
-    runtime.Send(new IEventHandle(actorId, edge, new TEvPipeCache::TEvDeliveryProblem(900001, true), 0, 1), 0, true);
+    runtime.Send(IEventHandle::Create(actorId, edge, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(900001, true), 0, 1), 0, true);
     auto match = runtime.GrabEdgeEvent<TEvHandled>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(match);
     UNIT_ASSERT(match->Get()->Value);

@@ -30,14 +30,14 @@ PEERDIR(
     ydb/public/api/grpc
     ydb/public/api/grpc/draft
     ydb/public/api/protos
-    # Monitoring settings used by core/persqueue/public/schema.
-    ydb/services/lib/actors
 )
 
 END()
 
 RECURSE_FOR_TESTS(
     backup_ut
+    discovery_ut
+    table_checksum_ut
     table_split_ut
     ut
 )

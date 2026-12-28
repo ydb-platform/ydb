@@ -793,6 +793,32 @@ Y_UNIT_TEST_SUITE(BlobDepotMoveData) {
         test.Env.Sim(TDuration::Seconds(6));
         UNIT_ASSERT_VALUES_EQUAL(continueEvents, before);
         UNIT_ASSERT(!status);
+
+        // The 6 MiB copy cannot fit in 4 MiB of headroom. Recycle that space under foreground
+        // load until one copy's worth of writes has passed, then let the copy accumulate capacity.
+        const auto writer = runtime.AllocateEdgeActor(1);
+        for (ui32 channel = 1; channel <= 3; ++channel) {
+            auto& small = test.AddBlob(channel + 1, 1, 1, channel, 3 << 20);
+            runtime.WrapInActorContext(writer, [&] {
+                SendToBSProxy(writer, test.VirtualGroup, NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+                    .BlobId = small.Id,
+                    .Buffer = TRope(small.Data),
+                    .Deadline = deadline,
+                    .FailOnSlowDown = true,
+                }));
+            });
+            auto put = test.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(writer, false, deadline);
+            UNIT_ASSERT(put);
+            if (channel <= 2) {
+                UNIT_ASSERT_VALUES_EQUAL_C(put->Get()->Status, NKikimrProto::OK, put->Get()->ErrorReason);
+                VerifyTEvPutResult(put, small, test.State);
+                test.Collect(small);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(put->Get()->Status, NKikimrProto::ERROR);
+                UNIT_ASSERT_VALUES_EQUAL(put->Get()->ErrorReason, "SlowDown");
+            }
+        }
+        UNIT_ASSERT(!status);
         runtime.Send(std::move(upload), uploadNode);
         runtime.Sim([&] { return !status && runtime.GetClock() < deadline; });
         UNIT_ASSERT(status);
@@ -964,7 +990,7 @@ Y_UNIT_TEST_SUITE(BlobDepotMoveData) {
         auto check = [&] {
             const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, test.VirtualGroup, new TEvBlobStorage::TEvCheckIntegrity(blob.Id, TInstant::Max(),
+                SendToBSProxy(edge, test.VirtualGroup, NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>(blob.Id, TInstant::Max(),
                     NKikimrBlobStorage::FastRead));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCheckIntegrityResult>(edge);

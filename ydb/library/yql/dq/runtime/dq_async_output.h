@@ -6,6 +6,8 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_node.h>
 
+#include <limits>
+
 namespace NYql::NDq {
 
 struct TDqAsyncOutputBufferStats : TDqOutputStats {
@@ -22,9 +24,10 @@ public:
     virtual ui64 GetOutputIndex() const = 0;
     virtual const TDqAsyncOutputBufferStats& GetPopStats() const = 0;
 
-    // Pop data to send. Return estimated size of returned data.
+    // Return the estimated size. The last whole row may exceed the byte
+    // budget, but the batch must never contain more than maxRows entries.
     [[nodiscard]]
-    virtual ui64 Pop(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, ui64 bytes) = 0;
+    virtual ui64 Pop(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, ui64 bytes, ui64 maxRows = std::numeric_limits<ui64>::max()) = 0;
     [[nodiscard]]
     virtual ui64 Pop(TDqSerializedBatch&, ui64 bytes) = 0;
     // Pop watermark

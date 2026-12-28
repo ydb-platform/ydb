@@ -4,6 +4,7 @@
 
 namespace NYdb::inline Dev::NTopic {
 
+//! Creates an executor that runs tasks inline on the submitting thread.
 IExecutor::TPtr CreateSyncExecutor();
 
 } // namespace NYdb::NTopic

@@ -128,7 +128,7 @@ namespace NKikimr::NBlobDepot {
                 RunLoadSuccessorTx(accounting, tx);
             }
             Self->Data->OnLoadComplete();
-        }));
+        }, NKikimrBlobDepot::TXTYPE_DATA_LOAD));
     }
 
     TData::ELoadTrashResult TData::LoadTrash(NTabletFlatExecutor::TTransactionContext& txc, TString& from, bool& progress) {
@@ -316,7 +316,7 @@ namespace NKikimr::NBlobDepot {
             const auto result = RunLoadTrashLoop(tx, accounting, TrashLoadFrom);
             FinishLoadTx(accounting, tx);
             OnLoadTrashBatchComplete(result);
-        }));
+        }, NKikimrBlobDepot::TXTYPE_DATA_LOAD));
         return true;
     }
 
@@ -341,11 +341,16 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepot::OnDataLoadComplete() {
+        ReplyToS3EmptyChecks();
+        ReplyToRecommissionChecks();
         BarrierServer->OnDataLoaded();
         BlocksManager->OnDataLoaded();
         S3Manager->OnDataLoaded();
         ScheduleHotWriteAdmission();
         StartGroupAssimilator();
+        if (!RecommissionSealed) {
+            StartRecommissioner();
+        }
         TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_MODE_LOADING_KEYS] = 0;
         TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_MODE_LOADED] = 1;
     }

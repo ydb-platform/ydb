@@ -5,6 +5,8 @@
 
 #include <ydb/core/kqp/common/simple/helpers.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/library/security/util.h>
 #include <ydb/library/wilson_ids/wilson.h>
@@ -77,13 +79,7 @@ bool TShardTraceEvents::Retain(const NWilson::TSpan& span, bool last) {
     if (!span || span.GetTraceId().GetVerbosity() < TComponentTracingLevels::TQueryProcessor::Diagnostic) {
         return false;
     }
-    if (Count_ >= NQueryTraceSettings::MAX_SHARD_EVENTS
-            || (Count_ >= NQueryTraceSettings::MAX_SHARD_EVENTS - 1 && !last)) {
-        ++Dropped_;
-        return false;
-    }
-    ++Count_;
-    return true;
+    return Quota_.TryTake(NQueryTraceSettings::MAX_SHARD_EVENTS, 1, last);
 }
 
 void TShardTraceEvents::Acknowledge(NWilson::TSpan& span, ui64 shardId, bool last) {
@@ -96,11 +92,10 @@ void TShardTraceEvents::Acknowledge(NWilson::TSpan& span, ui64 shardId, bool las
 }
 
 void TShardTraceEvents::Finish(NWilson::TSpan& span) {
-    if (span && Dropped_) {
-        span.Attribute("ydb.shard_events_dropped", static_cast<i64>(Dropped_));
+    if (span && Quota_.GetDropped()) {
+        span.Attribute("ydb.shard_events_dropped", static_cast<i64>(Quota_.GetDropped()));
     }
-    Count_ = 0;
-    Dropped_ = 0;
+    Quota_ = {};
 }
 
 bool TCommitTracePhase::StartSpan(const NWilson::TSpan& parent, const TQueryTraceSpanDescription& description) {
@@ -156,15 +151,13 @@ TQueryTraceDescription DescribePhysicalQuery(const NKqpProto::TKqpPhyQuery& quer
         }
     };
     auto noteTableSink = [&](const NKqpProto::TKqpInternalSink& sink) {
-        if (!sink.GetSettings().Is<NKikimrKqp::TKqpTableSinkSettings>()) {
+        if (!sink.HasTableSinkSettings()) {
             return;
         }
-        NKikimrKqp::TKqpTableSinkSettings settings;
-        if (sink.GetSettings().UnpackTo(&settings)) {
-            if (const char* verb = GetTableSinkModeVerb(settings.GetType())) {
-                noteWriteVerb(verb);
-                noteTable(writeTable, multiWrite, settings.GetTable().GetPath());
-            }
+        const auto& settings = sink.GetTableSinkSettings();
+        if (const char* verb = GetTableSinkModeVerb(settings.GetType())) {
+            noteWriteVerb(verb);
+            noteTable(writeTable, multiWrite, settings.GetTable().GetPath());
         }
     };
     for (const auto& tx : query.GetTransactions()) {

@@ -1,4 +1,6 @@
 #include "yql_job_user.h"
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+#include <yt/cpp/mapreduce/io/job_reader.h>
 #include <yt/cpp/mapreduce/io/yamr_table_reader.h>
 
 namespace NYql {

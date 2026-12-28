@@ -9,6 +9,17 @@ import tempfile
 import time
 
 STARTUP_OBJECTS = {'crtbegin.c.o', 'crtend.c.o', 'crtbegin.c.pic.o', 'crtend.c.pic.o'}
+HOST_EXCEPTION_RUNTIME = (
+    'contrib/libs/cxxsupp/libcxxabi',
+    'contrib/libs/cxxsupp/libcxxabi-parts',
+    'contrib/libs/cxxsupp/libcxxrt',
+    'contrib/libs/libunwind',
+)
+
+
+def uses_host_exception_runtime(source):
+    path = '/' + Path(source).as_posix()
+    return any('/' + module + '/' in path for module in HOST_EXCEPTION_RUNTIME)
 
 
 def report_stage(module_name, stage, started):
@@ -20,6 +31,9 @@ def report_stage(module_name, stage, started):
 def prepare_dependencies(tools, inputs, temporary):
     result = []
     for index, name in enumerate(inputs):
+        # Share exception TLS and the JIT frame registry with the final host.
+        if uses_host_exception_runtime(name):
+            continue
         source = Path(name)
         if source.suffix == '.o':
             if source.name not in STARTUP_OBJECTS:
@@ -113,7 +127,8 @@ def internalize(
         keep = temporary / 'exports.txt'
         keep.write_text('\n'.join(exports) + '\n')
         if dependency_inputs is not None:
-            inputs = ['--whole-archive', *(global_inputs or []), '--no-whole-archive']
+            globals_to_link = [name for name in (global_inputs or []) if not uses_host_exception_runtime(name)]
+            inputs = ['--whole-archive', *globals_to_link, '--no-whole-archive']
             inputs.extend(prepare_dependencies(tools, dependency_inputs, temporary))
         elif globals_archive:
             dependencies = temporary / 'dependencies.a'

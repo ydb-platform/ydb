@@ -285,7 +285,9 @@ def _GO_PROCESS_SRCS(unit: ymake.Unit):
 
     # We have cleaned up the list of files from _GO_SRCS_VALUE var and we have to update
     # the value since it is used in module command line
-    unit.set(['_GO_SRCS_VALUE', ' '.join(itertools.chain(go_files, asm_files, syso_files))])
+    # Preprocessed assembly is compiled by onsrc below, but vet also needs its
+    # original path: the resulting .S.o does not identify an assembly source.
+    unit.set(['_GO_SRCS_VALUE', ' '.join(itertools.chain(go_files, asm_files, syso_files, s_files))])
 
     # Add go vet check
     if unit.enabled('_GO_VET_ADD_CHECK') and need_lint(unit_path):

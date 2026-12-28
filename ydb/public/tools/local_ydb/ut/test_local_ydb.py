@@ -38,6 +38,7 @@ def _command_environment(**overrides):
         'YDB_ADDITIONAL_LOG_CONFIGS',
         'YDB_DEFAULT_LOG_LEVEL',
         'YDB_ENABLE_COLUMN_TABLES',
+        'YDB_ENABLE_STRICT_SERIALIZABLE_ISOLATION',
         'YDB_ENABLE_PQCD',
         'YDB_ENFORCE_USER_TOKEN_REQUIREMENT',
         'YDB_ERASURE',
@@ -441,6 +442,22 @@ def generated_tls_bundle(tmp_path_factory):
             assert (certificates / filename).is_file()
         instance.cleanup()
         yield certificates
+    finally:
+        instance.close()
+
+
+@pytest.mark.parametrize('flag_value', [None, 'true', 'false'])
+def test_deploy_strict_serializable_is_opt_in(tmp_path, flag_value):
+    environment = _command_environment(YDB_GRPC_ENABLE_TLS='false')
+    if flag_value is not None:
+        environment['YDB_ENABLE_STRICT_SERIALIZABLE_ISOLATION'] = flag_value
+    instance = LocalYdb(tmp_path / 'ydb', environment)
+    try:
+        instance.deploy()
+        config = instance.config_path.read_text()
+        table_service = config.split('\ntable_service_config:\n', 1)[1]
+        table_service = re.split(r'\n\S', table_service, maxsplit=1)[0]
+        assert ('  enable_strict_serializable_isolation: true' in table_service.splitlines()) == (flag_value == 'true')
     finally:
         instance.close()
 

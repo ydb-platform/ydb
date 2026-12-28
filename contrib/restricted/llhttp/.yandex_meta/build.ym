@@ -1,0 +1,12 @@
+{% extends '//builtin/nix.ym' %}
+
+{% block current_version %}9.4.3{% endblock %}
+
+{% block peerdir_policy %}
+# llhttp is a new version of http-parser
+PEERDIR_FROM_POLICY(
+    ALLOW
+    taxi/uservices
+    library/cpp/yaio
+)
+{% endblock %}

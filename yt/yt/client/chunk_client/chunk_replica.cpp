@@ -10,6 +10,8 @@
 
 #include <yt/yt/core/phoenix/type_def.h>
 
+#include <yt/yt/core/ytree/fluent.h>
+
 #include <yt/yt_proto/yt/client/chunk_client/proto/confirm_chunk_replica_info.pb.h>
 
 namespace NYT::NChunkClient {
@@ -42,6 +44,17 @@ void TChunkIdWithIndex::Load(TStreamLoadContext& context)
 
     Load(context, Id);
     Load(context, ReplicaIndex);
+}
+
+void Serialize(
+    const TChunkIdWithIndex& chunk,
+    NYson::IYsonConsumer* consumer)
+{
+    NYTree::BuildYsonFluently(consumer)
+        .BeginMap()
+            .Item("chunk_id").Value(chunk.Id)
+            .Item("replica_index").Value(chunk.ReplicaIndex)
+        .EndMap();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

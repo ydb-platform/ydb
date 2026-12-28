@@ -1,5 +1,6 @@
 #include "table_digest.h"
 
+#include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/library/table_digest/json_document.h>
 
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
@@ -19,7 +20,6 @@
 
 #include <algorithm>
 #include <array>
-#include <numeric>
 #include <type_traits>
 
 namespace NKikimr::NTableDigest {
@@ -84,7 +84,7 @@ NUdf::TUnboxedValue CellToValue(const NScheme::TTypeInfo &type,
 struct TAccumulator::TImpl {
   NMiniKQL::TScopedAlloc Alloc;
   NMiniKQL::TTypeEnvironment Env;
-  NMiniKQL::TMemoryUsageInfo MemInfo;
+  NMiniKQL::TMemoryUsageHolder MemInfo;
   NMiniKQL::THolderFactory HolderFactory;
   std::unique_ptr<NMiniKQL::TValuePacker> Packer;
   TVector<size_t> ColumnOrder;
@@ -93,18 +93,26 @@ struct TAccumulator::TImpl {
       : Alloc(__LOCATION__), Env(Alloc), MemInfo("TableDigest"),
         HolderFactory(Alloc.Ref(), MemInfo)
   {
-    ColumnOrder.resize(columns.size());
-    std::iota(ColumnOrder.begin(), ColumnOrder.end(), size_t(0));
+    ColumnOrder.reserve(columns.size());
+    for (size_t i = 0; i < columns.size(); ++i) {
+      if (!columns[i].Excluded) {
+        ColumnOrder.push_back(i);
+      }
+    }
     std::sort(ColumnOrder.begin(), ColumnOrder.end(), [&](size_t a, size_t b) {
       return columns[a].Name < columns[b].Name;
     });
     TVector<std::pair<TString, NMiniKQL::TType *>> members;
-    members.reserve(columns.size());
+    members.reserve(ColumnOrder.size());
     for (const size_t index : ColumnOrder) {
       const auto &column = columns[index];
-      Y_ENSURE(
-          NScheme::NTypeIds::IsYqlType(column.Type.GetTypeId()),
-          "Unsupported TableDigest cell type: " << column.Type.GetTypeId());
+      if (!NScheme::NTypeIds::IsYqlType(column.Type.GetTypeId())) {
+        const auto typeName = NScheme::TypeName(column.Type);
+        ythrow yexception()
+            << "Unsupported table checksum column '" << column.Name << "' of type '"
+            << (typeName.empty() ? ToString(column.Type.GetTypeId()) : typeName)
+            << "'";
+      }
       NMiniKQL::TType *type;
       if (column.Type.GetTypeId() == NScheme::NTypeIds::Decimal) {
         const auto &decimal = column.Type.GetDecimalType();
@@ -135,7 +143,7 @@ struct TAccumulator::TImpl {
     TGuard<NMiniKQL::TScopedAlloc> guard(Alloc);
     NUdf::TUnboxedValue *items = nullptr;
     NUdf::TUnboxedValue row =
-        HolderFactory.CreateDirectArrayHolder(columns.size(), items);
+        HolderFactory.CreateDirectArrayHolder(ColumnOrder.size(), items);
     for (size_t i = 0; i < ColumnOrder.size(); ++i) {
       const size_t index = ColumnOrder[i];
       const auto &column = columns[index];
@@ -188,6 +196,10 @@ void TAccumulator::AddRow(TConstArrayRef<TCell> cells) {
 
 void TAccumulator::Merge(const NYql::NDigest::TState &other) {
   State_.Merge(other);
+}
+
+void TAccumulator::Reset() {
+  State_ = NYql::NDigest::TState(State_.GetAlgorithm());
 }
 
 } // namespace NKikimr::NTableDigest

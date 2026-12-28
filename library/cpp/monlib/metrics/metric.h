@@ -5,6 +5,8 @@
 #include <util/datetime/base.h>
 #include <util/generic/ptr.h>
 
+#include <optional>
+
 namespace NMonitoring {
     ///////////////////////////////////////////////////////////////////////////////
     // IMetric
@@ -386,17 +388,17 @@ namespace NMonitoring {
     ///////////////////////////////////////////////////////////////////////////////
     class THistogram final: public IHistogram {
     public:
-        THistogram(IHistogramCollectorPtr collector, bool isRate)
+        THistogram(IHistogramCollectorPtr collector, bool isRate, std::optional<ui32> startTimeSeconds = std::nullopt)
             : IHistogram(isRate)
             , Collector_(std::move(collector))
-            , StartTimeSeconds_(isRate ? static_cast<ui32>(TInstant::Now().Seconds()) : 0)
         {
+            if (isRate) {
+                StartTimeSeconds_ = startTimeSeconds ? *startTimeSeconds : static_cast<ui32>(TInstant::Now().Seconds());
+            }
         }
 
         THistogram(std::function<IHistogramCollectorPtr()> makeHistogramCollector, bool isRate)
-            : IHistogram(isRate)
-            , Collector_(makeHistogramCollector())
-            , StartTimeSeconds_(isRate ? static_cast<ui32>(TInstant::Now().Seconds()) : 0)
+            : THistogram(makeHistogramCollector(), isRate)
         {
         }
 
@@ -429,6 +431,6 @@ namespace NMonitoring {
 
     private:
         IHistogramCollectorPtr Collector_;
-        ui32 StartTimeSeconds_;
+        ui32 StartTimeSeconds_ = 0;
     };
 }

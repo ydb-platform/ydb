@@ -4,6 +4,14 @@
 
 namespace NKikimr::NSchemeShard {
 
+inline bool CheckMaxTiers(const NKikimrSubDomains::TSchemeLimits& requested, const TSchemeLimits& current, TString& error) {
+    if (requested.HasMaxTiers() && requested.GetMaxTiers() != current.MaxTiers) {
+        error = TStringBuilder() << "MaxTiers cannot be changed from " << current.MaxTiers << " to " << requested.GetMaxTiers();
+        return false;
+    }
+    return true;
+}
+
 inline bool CheckStoragePoolsInQuotas(
     const Ydb::Cms::DatabaseQuotas& quotas,
     const TVector<TStoragePool>& pools,

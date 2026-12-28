@@ -1,16 +1,11 @@
-#!/usr/bin/env python3
 """Unit tests for the runner-capacity snapshot. No Cloud or YDB calls."""
 
 from __future__ import annotations
 
 import os
-import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
 
 from collector.schema import TTL_MINUTES
 from github_actions.export_runner_capacity import (
@@ -31,6 +26,7 @@ from github_actions.export_runner_capacity import (
     is_ghrun,
     is_github_hosted_job,
     job_footprint,
+    collect_open_jobs,
     list_workflow_runs,
     load_label_footprints,
     pull_info,
@@ -289,11 +285,13 @@ class SnapshotRowsTest(unittest.TestCase):
         pairs = [
             (
                 {"id": 1, "name": "PR-check", "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1"},
-                {"id": 11, "status": "queued", "name": "Build and test release-asan", "labels": ["build-preset-release-asan"], "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1/job/11"},
+                {"id": 11, "status": "queued", "name": "Build and test release-asan", "labels": ["build-preset-release-asan"],
+                 "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1/job/11"},
             ),
             (
                 {"id": 2, "name": "PR-check", "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2"},
-                {"id": 22, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"], "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2/job/22"},
+                {"id": 22, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"],
+                 "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2/job/22"},
             ),
         ]
         label_specs = {
@@ -475,6 +473,25 @@ class SnapshotRowsTest(unittest.TestCase):
         with self.assertRaises(IncompleteGitHubJobs):
             list_workflow_runs("ydb-platform", "ydb", "queued", per_page=1, max_pages=2, fetcher=fetcher)
 
+    def test_collect_open_jobs_keeps_newest_attempt(self):
+        older = {"id": 7, "run_attempt": 1, "event": "push", "name": "PR-check", "pull_requests": []}
+        newer = {"id": 7, "run_attempt": 2, "event": "push", "name": "PR-check", "pull_requests": []}
+        jobs = [{"id": 70, "status": "queued", "name": "build"}]
+        with mock.patch(
+            "github_actions.export_runner_capacity.list_workflow_runs",
+            side_effect=lambda _o, _r, status, **_k: [older] if status == "in_progress" else [newer],
+        ), mock.patch(
+            "github_actions.export_runner_capacity.list_run_jobs",
+            return_value=jobs,
+        ) as list_jobs, mock.patch(
+            "github_actions.export_runner_capacity.enrich_run_pull",
+            side_effect=lambda _o, _r, value: value,
+        ):
+            pairs = collect_open_jobs("ydb-platform", "ydb")
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0][0]["run_attempt"], 2)
+        list_jobs.assert_called_once_with("ydb-platform", "ydb", 7)
+
     def test_github_failure_marks_runners_unknown_and_skips_queue(self):
         instances = [vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "ghrun-a"})]
         rows = build_snapshot_rows(NOW, limits(), instances, None, {
@@ -554,7 +571,3 @@ class CloudApiTest(unittest.TestCase):
         }, True)
         runner = next(row for row in rows if row["kind"] == "runner")
         self.assertEqual(runner["created_at"], datetime(2026, 10, 2, 14, 23, 23, tzinfo=timezone.utc))
-
-
-if __name__ == "__main__":
-    unittest.main()

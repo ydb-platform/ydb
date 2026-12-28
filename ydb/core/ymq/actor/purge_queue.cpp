@@ -1,17 +1,11 @@
 #include "action.h"
 #include "common_batch_actor.h"
 #include "error.h"
-#include "executor.h"
 #include "log.h"
 #include "params.h"
 #include "serviceid.h"
 
 #include <ydb/core/persqueue/public/mlp/mlp.h>
-#include <ydb/core/ymq/queues/common/key_hashes.h>
-
-#include <util/string/join.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -41,34 +35,12 @@ private:
     void DoAction() override {
         Become(&TThis::StateFunc);
 
-        if (!FeatureFlags_.EnableSQSMigrationFinished_) {
-            TExecutorBuilder(SelfId(), RequestId_)
-                .User(UserName_)
-                .Queue(GetQueueName())
-                .QueueLeader(QueueLeader_)
-                .QueryId(SET_RETENTION_ID)
-                .Counters(QueueCounters_)
-                .RetryOnTimeout()
-                .Params()
-                .Uint64("QUEUE_ID_NUMBER", QueueVersion_.GetRef())
-                .Uint64("QUEUE_ID_NUMBER_HASH", GetKeysHash(QueueVersion_.GetRef()))
-                .Uint64("NOW", Now().MilliSeconds())
-                .Bool("PURGE", true)
-                .ParentBuilder().Start();
-            ++InflightRequests_;
-        }
-        if (FeatureFlags_.EnableSQSMigrationCompatibility_ && IsTopicCreated()) {
-            Register(NPQ::NMLP::CreatePurger(SelfId(), {
-                .DatabasePath = GetDatabaseName(),
-                .TopicName = GetTopicName(),
-                .Consumer = ConsumerName,
-            }));
-            ++InflightRequests_;
-        }
-
-        if (InflightRequests_ == 0) {
-            SendReplyAndDie();
-        }
+        Register(NPQ::NMLP::CreatePurger(SelfId(), {
+            .DatabasePath = GetDatabaseName(),
+            .TopicName = GetTopicName(),
+            .Consumer = ConsumerName,
+        }));
+        ++InflightRequests_;
     }
 
     TString DoGetQueueName() const override {
@@ -78,45 +50,7 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
             hFunc(NPQ::NMLP::TEvPurgeResponse, Handle);
-        }
-    }
-
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
-        const ui32 status = record.GetStatus();
-        auto* result = Response_.MutablePurgeQueue();
-
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            const TValue list(val["result"]);
-
-            for (size_t i = 0; i < list.Size(); ++i) {
-                auto req = MakeHolder<TSqsEvents::TEvPurgeQueue>();
-                req->QueuePath = GetQueuePath();
-                req->Boundary = TInstant::MilliSeconds(ui64(list[i]["RetentionBoundary"]));
-                if (TablesFormat() == 0) {
-                    req->Shard = ui64(list[i]["Shard"]);
-                } else {
-                    req->Shard = ui32(list[i]["Shard"]);
-                }
-
-                RLOG_SQS_INFO("Purging queue. Set retention boundary for queue [" << req->QueuePath << "/" << req->Shard << "] to " << req->Boundary.MilliSeconds() << " (" << req->Boundary << ")");
-
-                Send(QueueLeader_, std::move(req));
-            }
-        } else {
-            RLOG_SQS_ERROR("Failed to set retention boundary for queue [" << GetQueuePath() << "] while purging");
-            RLOG_SQS_ERROR("Request failed: " << record);
-
-            MakeError(result, NErrors::INTERNAL_FAILURE);
-            return SendReplyAndDie();
-        }
-
-        --InflightRequests_;
-        if (InflightRequests_ == 0) {
-            SendReplyAndDie();
         }
     }
 

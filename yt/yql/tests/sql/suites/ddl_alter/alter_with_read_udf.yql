@@ -1,0 +1,4 @@
+/* custom error: cannot be applied to tables with the _yql_read_udf attribute */
+USE plato;
+
+ALTER TABLE Input ADD COLUMN extra String;

@@ -39,7 +39,7 @@ TNetworkAddress GetLocalBusAddress(int port)
 
 bool IsLocalBusTransportEnabled()
 {
-#ifdef _linux_
+#if defined(_linux_) || defined(_darwin_)
     return true;
 #else
     return false;

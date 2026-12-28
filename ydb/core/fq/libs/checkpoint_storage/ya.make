@@ -22,6 +22,7 @@ PEERDIR(
     ydb/core/fq/libs/ydb
     ydb/library/actors/core
     ydb/library/security
+    ydb/library/table_creator
     ydb/library/yql/dq/actors/compute
     ydb/library/yql/dq/proto
     ydb/library/yverify_stream

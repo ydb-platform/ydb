@@ -529,6 +529,53 @@ Y_UNIT_TEST_SUITE(Charge) {
     using TArr = TModel::TArr;
     using TGroupId = NPage::TGroupId;
 
+    Y_UNIT_TEST(PrechargeBTreeMainBytes)
+    {
+        TLayoutCook layout;
+        layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
+        NPage::TConf conf;
+        conf.WriteBTreeIndexV1 = true;
+        conf.Group(0).PageRows = 1;
+        const TString value(8192, 'x');
+        auto part = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();
+        const auto& keys = *layout.RowScheme()->Keys;
+        TRun run(keys);
+        run.Insert(part, part->Slices->front());
+        TTestEnv env;
+        for (auto charge : {ChargeRange, ChargeRangeReverse}) {
+            // The first page is needed even if oversized. A second page must fit in full.
+            for (ui64 budget : {4096, 12288}) {
+                auto result = charge(&env, {}, {}, run, keys, {}, 100, budget, false, EHint::FirstSliceOnly);
+                UNIT_ASSERT_C(result.BytesPrecharged >= value.size() && result.BytesPrecharged < 2 * value.size(),
+                    result.BytesPrecharged);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PrechargeFirstSliceOnly)
+    {
+        TLayoutCook layout;
+        layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
+        NPage::TConf conf;
+        auto first = TPartCook(layout, conf).AddN(1_u32, "one").Finish().Lone();
+        auto last = TPartCook(layout, conf).AddN(2_u32, "two").Finish().Lone();
+        const auto& keys = *layout.RowScheme()->Keys;
+        TRun run(keys);
+        for (const auto& part : {first, last}) {
+            run.Insert(part, part->Slices->front());
+        }
+        for (auto charge : {ChargeRange, ChargeRangeReverse}) {
+            TTestEnv env;
+            const auto one = TCell::Make<ui32>(1);
+            const auto two = TCell::Make<ui32>(2);
+            const auto start = charge == ChargeRange ? two : one;
+            const ui64 flags = EHint::FirstSliceOnly;
+            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {}, {}, run, keys, {}, 100, 4096, false, flags).ItemsPrecharged, 1);
+            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {start}, {}, run, keys, {}, 100, 4096, false, flags | EHint::ExclusiveStart).ItemsPrecharged, 0);
+            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {}, {}, run, keys, {0, 1}, 100, 4096, false, 0).ItemsPrecharged, 1 + 1);
+        }
+    }
+
     Y_UNIT_TEST(Lookups)
     {
         TLayoutCook lay;

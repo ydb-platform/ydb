@@ -19,6 +19,9 @@ namespace NKqp {
         if (!kikimrSettings.FeatureFlags.HasDisableOldSecretCreation()) {
             kikimrSettings.FeatureFlags.SetDisableOldSecretCreation(false);
         }
+        if (!kikimrSettings.FeatureFlags.HasDisableOldSecrets()) {
+            kikimrSettings.FeatureFlags.SetDisableOldSecrets(false);
+        }
         if (!kikimrSettings.FeatureFlags.HasEnableTieringInColumnShard()) {
             kikimrSettings.SetEnableTieringInColumnShard(true);
         }
@@ -328,6 +331,14 @@ namespace NKqp {
 
     TString TTestHelper::TColumnTableStore::GetObjectType() const {
         return "TABLESTORE";
+    }
+
+    void CompactColumnTable(TKikimrRunner& kikimr, const TString& tablePath, const TDuration timeout) {
+        const auto result = kikimr.GetQueryClient()
+                                .ExecuteQuery("ALTER TABLE `" + tablePath + "` COMPACT;", NYdb::NQuery::TTxControl::NoTx(),
+                                    NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(timeout))
+                                .GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), tablePath << ": " << result.GetIssues().ToString());
     }
 
 }

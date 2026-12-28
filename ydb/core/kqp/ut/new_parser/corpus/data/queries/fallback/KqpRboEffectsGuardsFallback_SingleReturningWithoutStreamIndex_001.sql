@@ -1,0 +1,1 @@
+DELETE FROM A ON (k) VALUES (1ul) RETURNING k, v;

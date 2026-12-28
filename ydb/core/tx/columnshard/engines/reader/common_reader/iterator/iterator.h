@@ -83,6 +83,10 @@ public:
 
     virtual const TReadStats& GetStats() const override;
 
+    virtual std::optional<NColumnShard::TScanStats> ExtractPendingStats() override {
+        return Context->ExtractPendingStats();
+    }
+
     virtual TString DebugString(const bool verbose) const override;
 
     virtual void Apply(const std::shared_ptr<IApplyAction>& task) override;

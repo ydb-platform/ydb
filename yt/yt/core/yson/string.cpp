@@ -56,12 +56,20 @@ void TBinaryYsonStringSerializer::Load(TStreamLoadContext& context, TYsonString&
 
 void Serialize(const TYsonString& yson, IYsonConsumer* consumer)
 {
-    consumer->OnRaw(yson);
+    if (yson) {
+        consumer->OnRaw(yson);
+    } else {
+        consumer->OnEntity();
+    }
 }
 
 void Serialize(const TYsonStringBuf& yson, IYsonConsumer* consumer)
 {
-    consumer->OnRaw(yson);
+    if (yson) {
+        consumer->OnRaw(yson);
+    } else {
+        consumer->OnEntity();
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

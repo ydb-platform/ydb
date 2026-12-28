@@ -1,4 +1,5 @@
 #include "import.h"
+#include "csv_job.h"
 #include "parquet_progress.h"
 
 #include <util/stream/format.h>
@@ -1321,11 +1322,7 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
         batchBytes = 0;
         buffer.clear();
 
-        jobInflightManager->AcquireJob();
-
-        if (!ProcessingPool->AddFunc(workerFunc)) {
-            return MakeStatus(EStatus::INTERNAL_ERROR, "Couldn't add worker func");
-        }
+        NPrivate::SubmitCsvJob(*ProcessingPool, *jobInflightManager, std::move(workerFunc), Failed, ErrorStatus);
 
         if (Failed) {
             break;
@@ -1463,7 +1460,7 @@ TStatus TImportFileClient::TImpl::UpsertCsvByBlocks(const TString& filePath,
                     }
                     line.erase(line.size() - Settings.Delimiter_.size());
                 }
-                buffer.push_back(line);
+                buffer.push_back(std::move(line));
                 ++idx;
                 if (readBytes >= nextBorder && Settings.Verbose_) {
                     nextBorder += VerboseModeStepSize;
@@ -1676,7 +1673,6 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         if (!batch) {
             break;
         }
-
         // Only the reader thread updates buffered progress. In particular, the
         // callback's per-file lastReportedBytes is not accessed by batch workers.
         progress.OnRead(batch->num_rows());
@@ -1684,8 +1680,11 @@ TStatus TImportFileClient::TImpl::UpsertParquet([[maybe_unused]] const TString& 
         auto upsertParquetBatch = [&, batch = std::move(batch)]() {
             const TString strSchema = NYdb_cli::NArrow::SerializeSchema(*batch->schema());
             const size_t totalSize = NYdb_cli::NArrow::GetBatchDataSize(batch);
-            const size_t sliceCount =
+            const size_t estimatedSliceCount =
                 (totalSize / (size_t)Settings.BytesPerRequest_) + (totalSize % Settings.BytesPerRequest_ != 0 ? 1 : 0);
+            // Keep a nonzero divisor even for empty batches, and at least one row
+            // per slice for nonempty batches.
+            const size_t sliceCount = Max<size_t>(1, Min<size_t>(batch->num_rows(), estimatedSliceCount));
             const i64 rowsInSlice = batch->num_rows() / sliceCount;
 
             for (i64 currentRow = 0; currentRow < batch->num_rows(); currentRow += rowsInSlice) {

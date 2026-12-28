@@ -1,0 +1,5 @@
+SELECT
+    Coalesce(index % 2 == 0, FALSE) AS keep
+FROM
+    Input
+;

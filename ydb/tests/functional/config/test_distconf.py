@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
+import base64
+import json
 import logging
 from contextlib import ExitStack
+import grpc
 import yaml
 import tempfile
 import os
@@ -25,6 +28,9 @@ from ydb.tests.library.harness.util import LogLevels
 
 from test_config_with_metadata import check_replace_config_unknown_fields, fetch_config
 
+from ydb.public.api.grpc import ydb_config_v1_pb2_grpc as config_grpc
+from ydb.public.api.grpc.draft import ydb_bridge_v1_pb2_grpc as bridge_grpc
+from ydb.public.api.protos.draft import ydb_bridge_pb2 as bridge
 import ydb.public.api.protos.ydb_config_pb2 as config
 from ydb.tests.oss.ydb_sdk_import import ydb
 
@@ -645,7 +651,142 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
     def test_replace_config_unknown_fields(self, location):
         check_replace_config_unknown_fields(self.cluster, self.cluster.config_client, location)
 
-    def test_dry_run_valid_config_not_applied(self):
+    def test_voting_replace_with_half_the_hosts_offline(self):
+        client = self.cluster.config_client
+        current = yaml.safe_load(fetch_config(client))
+        config = current["config"]
+
+        def replace():
+            bump_config_version(current)
+            operation = client.replace_config(yaml.dump(current)).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert yaml.safe_load(fetch_config(client)) == current
+
+        config["self_management_config"]["enable_distconf_commit_barrier"] = True
+        replace()
+
+        for node_id, host in enumerate(list(config["hosts"]), start=max(self.cluster.nodes) + 1):
+            port = self.configurator.port_allocator.get_node_port_allocator(node_id).ic_port
+            config["hosts"].append({"host": "localhost", "port": port, "host_config_id": host["host_config_id"]})
+        replace()
+        config["self_management_config"]["automatic_state_storage_management"] = False
+        replace()
+
+    def test_voting_rollback_with_offline_node(self):
+        nodes = list(self.cluster.nodes.values())
+        binary = nodes[0].binary_path
+        previous = yatest.common.get_param("distconf_prior", binary)
+        current = yaml.safe_load(fetch_config(self.cluster.config_client))
+        policy = current["config"]["self_management_config"]
+
+        def state(node):
+            response = requests.get(f"http://{node.host}:{node.mon_port}/actors/nodewarden",
+                                    params={"page": "distconf", "json": ""}, timeout=3)
+            response.raise_for_status()
+            return response.json()
+
+        def converged(active, expected=None):
+            def ready():
+                try:
+                    statuses = {node.node_id: state(node) for node in active}
+                    roots = [node_id for node_id, status in statuses.items() if status["scepter"] is not None]
+                    assert len(roots) == 1, roots
+                    committed = statuses[roots[0]]["configs"]["committed"]
+                    assert committed, statuses[roots[0]]["configs"]
+                    if expected is not None:
+                        assert committed == expected, (roots[0], committed, expected)
+                    for node in active:
+                        status = statuses[node.node_id]
+                        assert status["configs"]["local_committed"] == committed, (node.node_id, status["configs"], committed)
+                        if node.binary_path == binary:
+                            assert not status["metadata_writes_pending"], f"node {node.node_id} still writing {committed}"
+                        version = node.get_config_version()
+                        assert version == current["metadata"]["version"], (node.node_id, version, current["metadata"]["version"])
+                    assert yaml.safe_load(fetch_config(self.cluster.config_client)) == current
+                    return committed
+                except (requests.RequestException, OSError, ValueError) as error:
+                    raise AssertionError(str(error)) from error
+
+            return retry_assertions(ready, timeout_seconds=90)
+
+        def verify_disk(node, expected):
+            path = paths[node.node_id]
+            result = yatest.common.execute([binary, "admin", "blobstorage", "disk", "metadata", "read", path, "--json"])
+            record = json.loads(result.std_out)
+            leftovers = {"AcceptedBallot", "PromisedBallot", "CommitPendingFingerprint", "ProposedStorageConfig"}.intersection(record)
+            assert not leftovers, (node.node_id, path, leftovers)
+            committed = record.get("CommittedStorageConfig", {})
+            actual = (int(committed.get("Generation", 0)), base64.b64decode(committed.get("Fingerprint", "")).hex())
+            assert actual == (expected["generation"], expected["fingerprint"].lower()), (node.node_id, path, actual, expected)
+
+        def replace():
+            bump_config_version(current)
+            op = self.cluster.config_client.replace_config(yaml.dump(current)).operation
+            assert op.status == StatusIds.SUCCESS, op
+
+        policy["enable_distconf_commit_barrier"] = True
+        replace()
+        policy["automatic_state_storage_management"] = False
+        replace()
+        converged(nodes)
+        late = next(n for n in reversed(nodes) if n.node_id not in (1, self.console_node) and not state(n)["scepter"])
+        online = [n for n in nodes if n is not late]
+        paths = {n.node_id: self.swagger_client.pdisk_info(n.node_id)["PDiskStateInfo"][0]["Path"] for n in nodes}
+        late.stop()
+        del policy["enable_distconf_commit_barrier"]
+        replace()
+        disabled = converged(online)
+        for node in online:
+            node.force_stop()
+        for node in online:
+            verify_disk(node, disabled)
+            node.binary_path = previous
+            node.start()
+        converged(online, disabled)
+        policy["automatic_state_storage_management"] = True
+        replace()
+        expected = converged(online)
+
+        late.start()
+        converged(nodes, expected)
+        late.stop()
+        verify_disk(late, expected)
+        late.binary_path = previous
+        late.start()
+        converged(nodes, expected)
+        policy["automatic_state_storage_management"] = False
+        replace()
+        converged(nodes)
+
+    def test_replace_switches_voting_off_and_on(self):
+        client = self.cluster.config_client
+        current = yaml.safe_load(fetch_config(client))
+        barrier = 'enable_distconf_commit_barrier'
+        policy = current['config']['self_management_config']
+        assert not policy.get(barrier, False)
+
+        def replace():
+            bump_config_version(current)
+            operation = client.replace_config(yaml.dump(current)).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert yaml.safe_load(fetch_config(client)) == current
+
+        policy[barrier] = True
+        replace()
+        policy['automatic_state_storage_management'] = False
+        replace()
+        operation = client.replace_config(yaml.dump(current)).operation
+        assert operation.status == StatusIds.SUCCESS, operation
+        assert yaml.safe_load(fetch_config(client)) == current
+
+        policy[barrier] = False
+        replace()
+        policy['automatic_state_storage_management'] = True
+        replace()
+        policy[barrier] = True
+        replace()
+
+    def test_dry_run_valid_config_not_applied(self, tmp_path):
         fetched_config = fetch_config(self.cluster.config_client)
         dumped_config = yaml.safe_load(fetched_config)
         original_version = dumped_config['metadata']['version']
@@ -657,10 +798,15 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
                     if 'expected_slot_count' in drive:
                         drive['expected_slot_count'] = drive['expected_slot_count'] + 1
 
-        replace_config_response = self.cluster.config_client.replace_config(
-            yaml.dump(dumped_config), dry_run=True)
-        logger.debug(f"dry_run replace_config_response: {replace_config_response}")
-        assert_that(replace_config_response.operation.status == StatusIds.SUCCESS)
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump(dumped_config))
+        node = self.cluster.nodes[1]
+        command = [self.configurator.get_ydb_cli_path(), '--endpoint', f'grpc://{node.host}:{node.grpc_port}',
+                   'admin', 'cluster', 'config', 'replace', '-f', str(config_path)]
+        with open(os.devnull, 'rb') as stdin:
+            yatest.common.execute(command + ['--dry-run'], stdin=stdin, timeout=30)
+            declined = yatest.common.execute(command, stdin=stdin, check_exit_code=False, timeout=30)
+        assert declined.exit_code == 1, declined.std_err
 
         fetched_after_dry_run = fetch_config(self.cluster.config_client)
         fetched_after_dry_run_parsed = yaml.safe_load(fetched_after_dry_run)
@@ -744,6 +890,12 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
             "Distconf should still be enabled after dry_run"
 
 
+class TestKiKiMRDistConfBlock82(DistConfKiKiMRTest):
+    erasure = Erasure.BLOCK_8_2
+    nodes_count = 12
+    test_cluster_is_operational_with_distconf = TestKiKiMRDistConfBasic.test_cluster_is_operational_with_distconf
+
+
 class TestDistConfBootstrapValidation:
 
     @pytest.mark.parametrize('invalid_selector', [False, True])
@@ -800,6 +952,65 @@ class TestDistConfBootstrapValidation:
                 assert stored['selector_config'][0]['config']['unknown_selector_field_for_test'] is True
         finally:
             cluster.stop()
+
+
+@pytest.mark.parametrize('admin', [True, False], ids=['admin', 'bootstrap-only'])
+def test_cluster_rpcs_with_certificate_without_schemeshard(admin):
+    cfg = KikimrConfigGenerator(
+        Erasure.NONE,
+        nodes=2,
+        separate_node_configs=True,
+        use_config_store=True,
+        simple_config=True,
+        use_self_management=True,
+        protected_mode=True,
+        extra_grpc_services=['config', 'bridge'],
+        bridge_config={'piles': [{'name': 'r1'}, {'name': 'r2'}]},
+        # Pin the root SchemeShard to an absent node so SchemeBoard stays empty.
+        system_tablets={'flat_schemeshard': [{'node': [3]}]},
+    )
+    if not admin:
+        cfg.yaml_config['security_config']['administration_allowed_sids'] = ['root@builtin']
+
+    cluster = KiKiMR(configurator=cfg)
+    try:
+        cluster.prepare()
+        cluster.start_node(1)
+        cluster.start_node(2)
+        node = cluster.nodes[1]
+        credentials = grpc.ssl_channel_credentials(cfg.grpc_tls_ca, cfg.grpc_tls_key, cfg.grpc_tls_cert)
+        with grpc.secure_channel(f'{node.host}:{node.grpc_ssl_port}', credentials) as channel:
+            config_stub = config_grpc.ConfigServiceStub(channel)
+            bridge_stub = bridge_grpc.BridgeServiceStub(channel)
+            bootstrap = config.BootstrapClusterRequest(self_assembly_uuid='test-cluster')
+
+            def bootstrap_cluster():
+                operation = config_stub.BootstrapCluster(bootstrap, timeout=10, wait_for_ready=True).operation
+                assert operation.status == StatusIds.SUCCESS, operation
+
+            retry_assertions(bootstrap_cluster, timeout_seconds=30)
+            expected = StatusIds.SUCCESS if admin else StatusIds.UNAUTHORIZED
+
+            fetch = config.FetchConfigRequest()
+            fetch.all.SetInParent()
+            operation = config_stub.FetchConfig(fetch, timeout=10).operation
+            assert operation.status == expected, operation
+
+            current = node.read_node_config()
+            bump_config_version(current)
+            replace = config.ReplaceConfigRequest(replace=yaml.safe_dump(current), dry_run=True)
+            operation = config_stub.ReplaceConfig(replace, timeout=10).operation
+            assert operation.status == expected, operation
+
+            operation = bridge_stub.GetClusterState(bridge.GetClusterStateRequest(), timeout=10).operation
+            assert operation.status == StatusIds.SUCCESS, operation
+            state = bridge.GetClusterStateResult()
+            assert operation.result.Unpack(state)
+            update = bridge.UpdateClusterStateRequest(updates=state.pile_states, expected_generation=state.generation)
+            operation = bridge_stub.UpdateClusterState(update, timeout=10).operation
+            assert operation.status == expected, operation
+    finally:
+        cluster.stop()
 
 
 class TestDistConfWithAuth(DistConfKiKiMRTest):

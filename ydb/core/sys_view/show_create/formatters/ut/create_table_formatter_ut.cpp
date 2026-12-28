@@ -442,6 +442,8 @@ Y_UNIT_TEST_SUITE(CreateTableFormatter) {
         feed->SetName("feed");
         feed->SetMode(ECdcStreamModeUpdate);
         feed->SetFormat(ECdcStreamFormatJson);
+        feed->SetCompression(ECdcStreamCompressionZstd);
+        feed->SetCompressionLevel(7);
         THashMap<TString, THolder<TPersQueueGroupDescription>> persQueues;
         persQueues["table/feed/streamImpl"] = MakeHolder<TPersQueueGroupDescription>();
 
@@ -464,7 +466,7 @@ Y_UNIT_TEST_SUITE(CreateTableFormatter) {
         AssertQueryEqual(formatter.Format("table", "/Root/table", table, false, persQueues, sequences), R"(
             CREATE TABLE `table` (`key` Serial8, `value` String, `cover` Uint32, PRIMARY KEY (`key`));
             ALTER TABLE `table` ADD INDEX `idx` GLOBAL SYNC ON (`value`);
-            ALTER TABLE `table` ADD CHANGEFEED `feed` WITH (MODE = 'UPDATES', FORMAT = 'JSON');
+            ALTER TABLE `table` ADD CHANGEFEED `feed` WITH (MODE = 'UPDATES', FORMAT = 'JSON', COMPRESSION = 'ZSTD', COMPRESSION_LEVEL = 7);
             ALTER SEQUENCE `/Root/table/_serial_column_key` RESTART WITH 7;
             ALTER TABLE `table` ALTER INDEX `idx` SET (AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = 10);
         )");
@@ -522,7 +524,7 @@ Y_UNIT_TEST_SUITE(CreateTableFormatter) {
             CREATE TEMPORARY TABLE `table with spaces` (
                 `key` Uint64, `value` String, `cover` Uint32, PRIMARY KEY (`key`)
             );
-            ALTER TABLE `table with spaces` ADD INDEX `index with spaces\\``\x01z` GLOBAL ASYNC ON (`value`);
+            ALTER TABLE `table with spaces` ADD INDEX `index with spaces\x5C``\x01z` GLOBAL ASYNC ON (`value`);
         )");
     }
 }

@@ -170,7 +170,7 @@ NUdf::TUnboxedValue GetValueOfBasicType(TType* type, ui64 value) {
 struct TTestContext {
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder Vb;
 

@@ -262,6 +262,7 @@ namespace NKikimr {
         ///////////////// GET SNAPSHOT //////////////////////////////////////////////
         THullDsSnap GetSnapshot() const;
         THullDsSnap GetIndexSnapshot() const;
+        THullQuerySnap GetQuerySnapshot() const;
 
         bool HasBlockRecordFor(ui64 tabletId) const {
             return BlocksCache.HasRecord(tabletId);

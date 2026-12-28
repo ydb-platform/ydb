@@ -1,5 +1,7 @@
 items:
 - name: LangChain
   href: langchain.md
+- name: LlamaIndex
+  href: llamaindex.md
 - name: Mem0
   href: mem0.md

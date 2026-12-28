@@ -1,6 +1,5 @@
 #pragma once
 
-#include <ydb/library/accessor/positive_integer.h>
 #include <ydb/library/actors/core/actor.h>
 
 #include <atomic>
@@ -16,16 +15,9 @@ enum class EResourcesStatus {
 
 class TOverloadManagerServiceOperator {
 private:
-    using TSelf = TOverloadManagerServiceOperator;
-
-    static TPositiveControlInteger WritesInFlight;
-    static TPositiveControlInteger WritesSizeInFlight;
-    static std::atomic<EResourcesStatus> ResourcesStatus;
     static std::atomic<bool> CompactionOverloaded;
-    static inline const double WritesInFlightSoftLimitCoefficient = 0.9;
-    static inline const double WritesInFlightSizeSoftLimitCoefficient = 0.9;
 
-    static bool AreWriteResourcesBelowSoftLimit();
+    static void ReleaseResourcesAndNotify(ui64 writesCount, ui64 writesSize, bool forceNotification);
 
 public:
     static NActors::TActorId MakeServiceId();
@@ -34,17 +26,9 @@ public:
     static ui64 GetShardWritesInFlyLimit();
     static ui64 GetShardWritesSizeInFlyLimit();
 
-    static ui64 GetShardWritesInFly() {
-        return WritesInFlight.Val();
-    };
-
-    static ui64 GetShardWritesSizeInFly() {
-        return WritesSizeInFlight.Val();
-    }
-
-    static bool IsWriteSideOverloaded() {
-        return ResourcesStatus.load() != EResourcesStatus::Ok;
-    }
+    static ui64 GetShardWritesInFly();
+    static ui64 GetShardWritesSizeInFly();
+    static bool IsWriteSideOverloaded();
 
     static bool IsCompactionOverloaded() {
         return CompactionOverloaded.load();
@@ -53,7 +37,7 @@ public:
     // Called from OM actor only when the set of compaction-overloaded tablets becomes empty/non-empty.
     static void SetCompactionOverloaded(bool overloaded);
 
-    static void NotifyIfResourcesAvailable(bool force);
+    static void NotifyIfResourcesAvailable();
 
     // Ask OM to publish OVERLOADED/READY from current write + compaction state (edge + refresh safe).
     static void SyncNodeOverloadPublication();

@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from libcpp cimport bool as cppbool
+from libcpp.atomic cimport atomic
+
 
 ctypedef queue[grpc_event] cpp_event_queue
 
@@ -39,7 +42,7 @@ cdef class _BoundEventLoop:
 
 
 cdef class PollerCompletionQueue(BaseCompletionQueue):
-    cdef bint _shutdown
+    cdef atomic[cppbool] _shutdown
     cdef cpp_event_queue _queue
     cdef mutex _queue_mutex
     cdef object _poller_thread  # threading.Thread

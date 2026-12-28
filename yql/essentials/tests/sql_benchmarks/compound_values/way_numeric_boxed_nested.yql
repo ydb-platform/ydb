@@ -1,0 +1,5 @@
+SELECT
+    Way(value) AS result
+FROM
+    Input
+;

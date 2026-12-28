@@ -610,7 +610,7 @@
 #define PACKAGE_NAME "PostgreSQL"
 
 /* Define to the full name and version of this package. */
-#define PACKAGE_STRING "PostgreSQL 16.14"
+#define PACKAGE_STRING "PostgreSQL 16.16"
 
 /* Define to the one symbol short name of this package. */
 #define PACKAGE_TARNAME "postgresql"
@@ -619,7 +619,7 @@
 #define PACKAGE_URL "https://www.postgresql.org/"
 
 /* Define to the version of this package. */
-#define PACKAGE_VERSION "16.14"
+#define PACKAGE_VERSION "16.16"
 
 /* Define to best C++ printf format archetype, usually gnu_printf if
    available. */
@@ -646,19 +646,19 @@
 #define PG_MAJORVERSION_NUM 16
 
 /* PostgreSQL minor version number */
-#define PG_MINORVERSION_NUM 14
+#define PG_MINORVERSION_NUM 16
 
 /* Define to 1 to use <stdbool.h> to define type bool. */
 #define PG_USE_STDBOOL 1
 
 /* PostgreSQL version as a string */
-#define PG_VERSION "16.14"
+#define PG_VERSION "16.16"
 
 /* PostgreSQL version as a number */
-#define PG_VERSION_NUM 160014
+#define PG_VERSION_NUM 160016
 
 /* A string containing the version number, platform, and C compiler */
-#define PG_VERSION_STR "PostgreSQL 16.14 on x86_64-pc-linux-gnu, compiled by clang version 20.1.8, 64-bit"
+#define PG_VERSION_STR "PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by clang version 20.1.8, 64-bit"
 
 /* Define to 1 to allow profiling output to be saved separately for each
    process. */

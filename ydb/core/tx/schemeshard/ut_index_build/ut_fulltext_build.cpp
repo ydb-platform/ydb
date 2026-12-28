@@ -768,10 +768,10 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             auto sender = runtime.AllocateEdgeActor();
             NYql::TIssueManager issueManager;
             issueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE, "Sequence shard is unavailable"));
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 dsId,
                 sender,
-                new NSequenceProxy::TEvSequenceProxy::TEvNextValResult(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
+                NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextValResult>(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
                 0,
                 cookie
             ));
@@ -859,10 +859,10 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             auto sender = runtime.AllocateEdgeActor();
             NYql::TIssueManager issueManager;
             issueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE, "Sequence shard is unavailable"));
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 dsId,
                 sender,
-                new NSequenceProxy::TEvSequenceProxy::TEvNextValResult(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
+                NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextValResult>(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
                 0,
                 cookie
             ));
@@ -1693,11 +1693,16 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             });
         };
 
-        // Special compact and unique implementation tables follow the same explicit split contract as
-        // ordinary index implementation tables. Every operation is fenced by its SchemeShard notification.
+        // The auto-provisioned unique index over __ydb_row_id starts with uniform partitions
+        // (max_shards_in_flight = 2 in this harness), so it is already split.
+        TestDescribeResult(DescribePath(runtime, rowIdImpl, true, true, true), {
+            NLs::PathExist,
+            NLs::PartitionCount(2),
+        });
+        // The compact implementation table still starts with one partition and follows the explicit
+        // split contract. Every operation is fenced by its SchemeShard notification.
         split("/MyRoot/texts", R"(Tuple { Optional { Text: "ptwo" } })");
         split(compactImpl, R"(Tuple { Optional { Bytes: "red" } })");
-        split(rowIdImpl, R"(Tuple { Optional { Uint64: 9223372036854775808 } })");
 
         RebootTableShardsAndAssertPartitions(runtime, "/MyRoot/texts", 2);
         RebootTableShardsAndAssertPartitions(runtime, compactImpl, 2);
@@ -2132,6 +2137,15 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             UNIT_ASSERT_VALUES_EQUAL(tablePartitions.size(), 4);
         }
 
+        // The auto-provisioned unique index over __ydb_row_id uses uniform partitioning: 4 partitions (same as max_shards_in_flight)
+        {
+            auto tableDesc = DescribePath(runtime,
+                TStringBuilder() << "/MyRoot/texts/" << NTableIndex::NFulltext::RowIdUniqueIndexName << "/indexImplTable",
+                /*returnPartitioning*/ true, /*returnBoundaries*/ true);
+            const auto& tablePartitions = tableDesc.GetPathDescription().GetTablePartitions();
+            UNIT_ASSERT_VALUES_EQUAL(tablePartitions.size(), 4);
+        }
+
         // Check indexImplTable partitioning - minParts = 2 (same as the main table) but actually 1 partition
         ui64 implTabletId = 0;
         {
@@ -2187,5 +2201,49 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             const auto& tablePartitions = tableDesc.GetPathDescription().GetTablePartitions();
             UNIT_ASSERT_VALUES_EQUAL(tablePartitions.size(), 2);
         }
+    }
+
+    Y_UNIT_TEST(AutoProvision_ColumnBuildUsesSmallerBatchDefaults) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .BuildColumnsMaxBatchRows(7)
+            .BuildColumnsMaxBatchBytes(89)
+            .BuildIndexMaxBatchRows(123)
+            .BuildIndexMaxBatchBytes(456));
+        EnableAutoProvisionFlags(runtime);
+        ui64 txId = 100;
+
+        DoCreateCustomPkTextTable(runtime, env, txId);
+        DoWriteRowsCustomPk(runtime);
+
+        bool sawColumnBuild = false;
+        ui32 maxBatchRows = 0;
+        ui64 maxBatchBytes = 0;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetColumnBuildSettings().columnSize() > 0) {
+                sawColumnBuild = true;
+                maxBatchRows = record.GetScanSettings().GetMaxBatchRows();
+                maxBatchBytes = record.GetScanSettings().GetMaxBatchBytes();
+            }
+        });
+
+        Ydb::Table::TableIndex index = FulltextIndexConfig(/*relevance*/ false);
+        const ui64 buildIndexTx = ++txId;
+        {
+            NKikimrIndexBuilder::TIndexBuildSettings settings;
+            settings.set_source_path("/MyRoot/texts");
+            settings.set_max_shards_in_flight(2);
+            *settings.mutable_index() = index;
+            auto sender = runtime.AllocateEdgeActor();
+            auto request = new TEvIndexBuilder::TEvCreateRequest(buildIndexTx, "/MyRoot", std::move(settings));
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request);
+            runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        }
+        env.TestWaitNotification(runtime, buildIndexTx);
+
+        UNIT_ASSERT(sawColumnBuild);
+        UNIT_ASSERT_VALUES_EQUAL(maxBatchRows, 7u);
+        UNIT_ASSERT_VALUES_EQUAL(maxBatchBytes, 89u);
     }
 }

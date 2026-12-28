@@ -1,0 +1,7 @@
+SELECT
+    item
+FROM
+    Input
+WHERE
+    keep
+;

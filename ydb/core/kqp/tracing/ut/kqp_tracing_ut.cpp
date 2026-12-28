@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/tracing/kqp_commit_wait.h>
 #include <ydb/core/kqp/tracing/kqp_execution_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
@@ -24,6 +25,43 @@ using namespace NKqp::NTest;
 
 Y_UNIT_TEST_SUITE(TKqpTrace) {
     TFakeWilsonUploader* RegisterUploader(NActors::TTestActorRuntimeBase& runtime);
+
+    Y_UNIT_TEST(CommitWaitCountsOnlyOutstandingResultsAfterPlanning) {
+        using TWait = NKqp::TCommitResultWait;
+        using ERole = TWait::ERole;
+        for (const bool indexLast : {true, false}) {
+            TWait wait;
+            wait.Add(1, ERole::Primary);
+            wait.Add(2, ERole::SyncIndex);
+            wait.Planned(100);
+            wait.Result(indexLast ? 1 : 2, 140);
+            UNIT_ASSERT(!wait.Complete());
+            wait.Result(indexLast ? 2 : 1, 165);
+            UNIT_ASSERT(wait.Complete());
+            UNIT_ASSERT_VALUES_EQUAL(wait.SharedUs, 40);
+            UNIT_ASSERT_VALUES_EQUAL(wait.IndexOnlyUs, indexLast ? 25 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(wait.PrimaryOnlyUs, indexLast ? 0 : 25);
+            UNIT_ASSERT_VALUES_EQUAL(TString(wait.LastRole()), indexLast ? "sync_index" : "primary");
+        }
+        TWait early;
+        early.Add(1, ERole::Primary);
+        early.Add(2, ERole::SyncIndex);
+        early.Result(2, 10);
+        early.Planned(20);
+        early.Result(1, 30);
+        UNIT_ASSERT(early.Complete());
+        UNIT_ASSERT_VALUES_EQUAL(early.PrimaryOnlyUs, 10);
+        UNIT_ASSERT_VALUES_EQUAL(early.SharedUs, 0);
+
+        TWait unknown;
+        unknown.Add(1, ERole::Unknown);
+        unknown.Planned(50);
+        unknown.Result(1, 65);
+        UNIT_ASSERT_VALUES_EQUAL(unknown.UnknownUs, 15);
+        UNIT_ASSERT_VALUES_EQUAL(TString(unknown.LastRole()), "unknown");
+        unknown.Result(1, 66);
+        UNIT_ASSERT(!unknown.Complete());
+    }
 
     Y_UNIT_TEST(RegionsPreserveParentsAcrossRestarts) {
         NActors::TTestActorRuntimeBase runtime;
@@ -547,6 +585,8 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
             UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_input_us"), inputUs);
             UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_output_us"), outputUs);
             UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_us"), inputUs + outputUs);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_input_us")->value().int_value(), inputUs);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_output_us")->value().int_value(), outputUs);
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_us")->value().int_value(), inputUs + outputUs);
             NKqpProto::TKqpExecutionExtraStats extra;
             UNIT_ASSERT(stats.GetExtra().UnpackTo(&extra));
@@ -585,6 +625,10 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
         UNIT_ASSERT_VALUES_EQUAL(std::ranges::distance(StageSpans(*uploader)), 1);
         const auto& event = *StageSpans(*uploader).begin();
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.reported_tasks")->value().int_value(), 10);
+        // All ten tasks contribute even though the ranked list retains only five.
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_input_us")->value().int_value(), 55);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_output_us")->value().int_value(), 110);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_us")->value().int_value(), 165);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.failed_tasks")->value().int_value(), 1);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.task_duration_min_us")->value().int_value(), 100);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.task_duration_avg_us")->value().int_value(), 550);

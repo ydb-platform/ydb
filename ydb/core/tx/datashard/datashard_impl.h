@@ -1769,6 +1769,7 @@ class TDataShard
     void PersistSys(NIceDb::TNiceDb& db, ui64 key, bool value) const;
     void PersistSys(NIceDb::TNiceDb& db, ui64 key, const TActorId& value) const;
     void PersistUserTable(NIceDb::TNiceDb& db, ui64 tableId, const TUserTable& tableInfo);
+    void CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc, bool generated);
     void PersistUserTableFullCompactionTs(NIceDb::TNiceDb& db, ui64 tableId, ui64 ts);
     void PersistMoveUserTable(NIceDb::TNiceDb& db, ui64 prevTableId, ui64 tableId, const TUserTable& tableInfo);
 
@@ -2585,12 +2586,6 @@ public:
 
     TBuildIndexScanManager& GetBuildIndexScanManager() { return BuildIndexScanManager; }
     const TBuildIndexScanManager& GetBuildIndexScanManager() const { return BuildIndexScanManager; }
-
-    void ClearPendingBuildIndexFinalResponse(ui64 buildId) {
-        PendingBuildIndexFinalResponses.erase(buildId);
-    }
-
-    void CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc);
 
     TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() { return CdcStreamHeartbeatManager; }
     const TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() const { return CdcStreamHeartbeatManager; }

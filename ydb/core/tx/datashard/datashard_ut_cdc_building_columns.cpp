@@ -275,7 +275,7 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         unowned->MutableDefaultFromExpression()->SetStored(true);
 
         const auto table = MakeIntrusive<TUserTable>(1u, description, 0u);
-        UNIT_ASSERT(!table->CheckGeneratedColumnBuild(16, 100, /*allowUnowned=*/true));
+        UNIT_ASSERT(!table->CheckGeneratedColumnBuild(16, 100, TUserTable::EColumnBuildPhase::Initiate));
         UNIT_ASSERT(!table->PublishGeneratedColumn(6, 200));
         UNIT_ASSERT(!table->PublishGeneratedColumn(10, 101));
         UNIT_ASSERT(table->FinishColumnBuilding());

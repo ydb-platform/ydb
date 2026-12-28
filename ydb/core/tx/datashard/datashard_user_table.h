@@ -348,6 +348,10 @@ struct TUserTable : public TThrRefBase {
             return buildIndexId && IsBuildInProgress && BuildIndexId == buildIndexId;
         }
 
+        bool IsBuildingStoredColumn() const {
+            return IsStoredGenerated && IsBuildInProgress;
+        }
+
         TUserColumn(NScheme::TTypeInfo type, TString typeMod, TString name, bool isKey = false)
             : Type(type)
             , TypeMod(typeMod)
@@ -644,7 +648,8 @@ struct TUserTable : public TThrRefBase {
     ui64 GetTableSchemaVersion() const { return TableSchemaVersion; }
     void SetTableSchemaVersion(ui64 schemaVersion);
     bool ResetTableSchemaVersion();
-    bool CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, bool allowUnowned) const;
+    enum class EColumnBuildPhase { Initiate, Finalize };
+    bool CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, EColumnBuildPhase phase) const;
     void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
 
     // Returns whether a column became visible.
@@ -683,6 +688,7 @@ private:
     ui64 TableSchemaVersion = 0;
 
     void CheckSpecialColumns();
+    bool FinishColumnBuilding(std::optional<ui32> generatedColumnId);
     void AlterSchema(const NKikimrSchemeOp::TTableDescription* delta = nullptr);
     void ParseProto(const NKikimrSchemeOp::TTableDescription& descr);
 };

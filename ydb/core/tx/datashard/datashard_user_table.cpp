@@ -113,10 +113,10 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
-bool TUserTable::CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, bool allowUnowned) const {
+bool TUserTable::CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, EColumnBuildPhase phase) const {
     const auto* column = Columns.FindPtr(columnId);
-    if (!buildIndexId || !columnId || !column || column->IsKey || !column->IsStoredGenerated || !column->IsBuildInProgress
-        || (column->BuildIndexId != buildIndexId && !(allowUnowned && !column->BuildIndexId)))
+    if (!buildIndexId || !columnId || !column || column->IsKey || !column->IsBuildingStoredColumn()
+        || column->BuildIndexId != (phase == EColumnBuildPhase::Initiate ? 0 : buildIndexId))
     {
         return false;
     }
@@ -127,64 +127,54 @@ bool TUserTable::CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, boo
 }
 
 void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
-    Y_ENSURE(CheckGeneratedColumnBuild(columnId, buildIndexId, /*allowUnowned=*/true));
+    Y_ENSURE(CheckGeneratedColumnBuild(columnId, buildIndexId, EColumnBuildPhase::Initiate),
+        "Cannot initiate build " << buildIndexId << " on column " << columnId);
 
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
-    for (auto& description : *schema.MutableColumns()) {
-        if (description.GetId() == columnId) {
-            Columns.at(columnId).BuildIndexId = buildIndexId;
-            description.SetBuildIndexId(buildIndexId);
-            break;
-        }
-    }
+    auto* description = FindIfPtr(*schema.MutableColumns(), [columnId](const auto& col) {
+        return col.GetId() == columnId;
+    });
+    Y_ENSURE(description, "Missing column " << columnId << " in schema of " << Path);
+    Columns.at(columnId).BuildIndexId = buildIndexId;
+    description->SetBuildIndexId(buildIndexId);
     SetSchema(schema);
 }
 
 bool TUserTable::FinishColumnBuilding() {
+    return FinishColumnBuilding(std::nullopt);
+}
+
+bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
+    return CheckGeneratedColumnBuild(columnId, buildIndexId, EColumnBuildPhase::Finalize)
+        && FinishColumnBuilding(columnId);
+}
+
+bool TUserTable::FinishColumnBuilding(std::optional<ui32> generatedColumnId) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
     bool changed = false;
     for (auto& column : *schema.MutableColumns()) {
-        if (column.GetIsBuildInProgress()) {
-            auto& userColumn = Columns.at(column.GetId());
-            if (userColumn.IsStoredGenerated) {
-                continue;
-            }
-            userColumn.IsBuildInProgress = false;
-            userColumn.BuildIndexId = 0;
-            column.SetIsBuildInProgress(false);
-            column.ClearBuildIndexId();
-            changed = true;
+        if (!column.GetIsBuildInProgress()) {
+            continue;
         }
+        auto& userColumn = Columns.at(column.GetId());
+        // DEFAULT publishes its pending columns together. STORED publishes only the owned target.
+        if (generatedColumnId ? column.GetId() != *generatedColumnId : userColumn.IsStoredGenerated) {
+            continue;
+        }
+        userColumn.IsBuildInProgress = false;
+        userColumn.BuildIndexId = 0;
+        column.SetIsBuildInProgress(false);
+        column.ClearBuildIndexId();
+        changed = true;
     }
 
     if (changed) {
         SetSchema(schema);
     }
     return changed;
-}
-
-bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
-    if (!CheckGeneratedColumnBuild(columnId, buildIndexId, /*allowUnowned=*/false)) {
-        return false;
-    }
-
-    NKikimrSchemeOp::TTableDescription schema;
-    GetSchema(schema);
-    for (auto& description : *schema.MutableColumns()) {
-        if (description.GetId() == columnId) {
-            auto& column = Columns.at(columnId);
-            column.IsBuildInProgress = false;
-            column.BuildIndexId = 0;
-            description.SetIsBuildInProgress(false);
-            description.ClearBuildIndexId();
-            break;
-        }
-    }
-    SetSchema(schema);
-    return true;
 }
 
 void TUserTable::UpdateLocalHnswIndex(const NKikimrSchemeOp::TTableDescription& description) {

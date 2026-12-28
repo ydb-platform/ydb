@@ -53,6 +53,39 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         }
     }
 
+    Y_UNIT_TEST(TableRowUsesNativeInputColumns) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(true);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TCapturedLog logs(true);
+        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto check = [&](const TString& sql, const TString& expected) {
+            const auto start = logs.Snapshot().size();
+            const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), expected);
+            const auto evidence = logs.Snapshot().substr(start);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+        };
+        check("SELECT TableRow() FROM (SELECT 1 AS x) AS a JOIN (SELECT 2 AS y) AS b ON a.x < b.y;", "[[[1;2]]]");
+        check("SELECT TableRow().x FROM (SELECT 3 AS x) AS a;", "[[3]]");
+        check("SELECT TableRow() FROM (SELECT 1 AS k) AS a JOIN (SELECT 1 AS k) AS b ON a.k = b.k;", "[[[1]]]");
+
+        for (const auto* sql : {"SELECT TableRow();", "SELECT TableRow(x) FROM (SELECT 1 AS x) AS a;"}) {
+            const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), sql);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "TableRow requires");
+        }
+    }
+
     Y_UNIT_TEST_TWIN(KeylessJoins, BlockHashJoin) {
         NKikimrConfig::TAppConfig app;
         auto* yqlLog = app.MutableLogConfig()->AddEntry();

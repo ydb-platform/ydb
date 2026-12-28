@@ -1,6 +1,7 @@
 #include "dsproxy.h"
 #include "dsproxy_mon.h"
 #include "dsproxy_quorum_tracker.h"
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
@@ -243,6 +244,7 @@ public:
 
 private:
     const TIntrusivePtr<TBlobStorageGroupInfo> Info;
+    const bool ForgottenCopiesRestored; // see EnableMirror3DCNormalOsirisLayout111Or22
     TVector<TDiscoverVDiskWorker> VDiskWorkers;
     ui32 NumReadyWorkers = 0;
     TQueue<TDiscoveryState> StateQ;
@@ -251,6 +253,8 @@ public:
     TDiscoverWorker(TIntrusivePtr<TBlobStorageGroupInfo> info, ui64 tabletId, ui32 minGeneration,
             ui32 forceBlockedGeneration)
         : Info(std::move(info))
+        , ForgottenCopiesRestored(Info->GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::NORMAL &&
+            AppData()->FeatureFlags.GetEnableMirror3DCNormalOsirisLayout111Or22())
     {
         Y_ABORT_UNLESS(Info->GetTopology().GetTotalFailRealmsNum() == 3);
         const ui32 numDisks = Info->GetTotalVDisksNum();
@@ -378,10 +382,13 @@ private:
 
             // Any write quorum has at least two copies. A VDisk that has lost its data doesn't answer until the VDisks it hasn't
             // synced with, including itself, can't hold all the copies of a confirmed blob (TSyncerRecoverLostDataActor), so it
-            // knows about another copy of any such blob. If the only copy ever known belongs to this VDisk, the blob wasn't
-            // confirmed. Ingress is compared as a whole, because the layout doesn't show deleted handoff copies.
+            // knows about another copy of any such blob. That copy may have been lost too, before anybody learned about it, and
+            // stays known only if its VDisk always adds it again on recovery (Osiris). Then, if the only copy ever known belongs
+            // to the VDisk without the data, the blob wasn't confirmed. Ingress is compared as a whole, because the layout
+            // doesn't show deleted handoff copies.
             const ui64 knownCopies = mergedIngress.CopyWithoutLocal(Info->Type).Raw();
-            const bool onlyCopyLost = AnyOf(lostCopies, [&](const TIngress& copy) { return copy.Raw() == knownCopies; });
+            const bool onlyCopyLost = ForgottenCopiesRestored &&
+                AnyOf(lostCopies, [&](const TIngress& copy) { return copy.Raw() == knownCopies; });
 
             if (mustExist || (!onlyCopyLost && quorum->CheckEnsuredLayout(layout, failedSubgroupDisks))) {
                 StateQ.push(TDiscoveryState{maxId, mustExist});

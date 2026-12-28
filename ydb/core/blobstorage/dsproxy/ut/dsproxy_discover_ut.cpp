@@ -650,6 +650,7 @@ struct TMirror3dcLostCopy {
     std::vector<ui32> OtherCopies = {}; // other copies known to the first disk
     std::vector<ui32> DeletedCopies = {}; // deleted handoff copies known to the first disk
     bool Unreadable = false; // the first disk has the data, but fails to read it
+    bool OsirisFlag = true; // do VDisks add the copies they have forgotten again?
     bool Skipped = false; // the blob wasn't confirmed for sure
 };
 
@@ -659,6 +660,7 @@ void CheckMirror3dcLostCopy(const TMirror3dcLostCopy& params) {
     UNIT_ASSERT(roles);
     TTestBasicRuntime runtime;
     SetupRuntime(runtime);
+    runtime.GetAppData().FeatureFlags.SetEnableMirror3DCNormalOsirisLayout111Or22(params.OsirisFlag);
     TDSProxyEnv env;
     env.Configure(runtime, type, 0, 0, TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false,
         TVector<EMirror3dcFailRealmState>(roles->begin(), roles->end()), params.State);
@@ -737,37 +739,27 @@ void CheckMirror3dcLostCopy(const TMirror3dcLostCopy& params) {
 }
 
 Y_UNIT_TEST(Mirror3dcSkipsBlobWithTheOnlyCopyLost) {
-    using TState = NKikimrBlobStorage::TGroupState;
-    CheckMirror3dcLostCopy({.State = TState::NORMAL, .FailedIdxs = {1, 4, 7, 2}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::NORMAL, .FailedIdxs = {1, 4, 7, 3}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE, .FailedIdxs = {1, 2}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE_INV1, .FailedIdxs = {1}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE_INV2_PENDING, .FailedIdxs = {1}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_RECOVERY_INV1, .FailedIdxs = {1}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_SOLO_INV2, .FailedIdxs = {3}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_SOLO_RECOVERY_INV2_PENDING, .FailedIdxs = {3}, .Skipped = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_SOLO_RECOVERY_INV2, .FailedIdxs = {3}, .Skipped = true});
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .Skipped = true});
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 3}, .Skipped = true});
 }
 
 Y_UNIT_TEST(Mirror3dcErrorWhenOtherCopyWasKnown) {
-    using TState = NKikimrBlobStorage::TGroupState;
-    CheckMirror3dcLostCopy({.State = TState::NORMAL, .FailedIdxs = {1, 4, 7, 2}, .OtherCopies = {2}});
-    CheckMirror3dcLostCopy({.State = TState::NORMAL, .FailedIdxs = {1, 4, 7, 2}, .DeletedCopies = {3}});
-    // the other copy is in an excluded data center
-    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE_INV1, .FailedIdxs = {1}, .OtherCopies = {2}});
-    CheckMirror3dcLostCopy({.State = TState::DC_SOLO_INV2, .FailedIdxs = {3}, .OtherCopies = {1}});
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .OtherCopies = {2}});
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .DeletedCopies = {3}});
 }
 
 Y_UNIT_TEST(Mirror3dcErrorWhenTheOnlyCopyIsUnreadable) {
-    using TState = NKikimrBlobStorage::TGroupState;
-    CheckMirror3dcLostCopy({.State = TState::NORMAL, .FailedIdxs = {1, 4, 7, 2}, .Unreadable = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE_INV1, .FailedIdxs = {1}, .Unreadable = true});
-    CheckMirror3dcLostCopy({.State = TState::DC_SOLO_INV2, .FailedIdxs = {3}, .Unreadable = true});
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .Unreadable = true});
 }
 
-// One copy is all that is guaranteed for a confirmed blob here, so the blob can't be skipped even if this copy is lost.
-Y_UNIT_TEST(Mirror3dcErrorWhenSingleCopyIsEnough) {
-    CheckMirror3dcLostCopy({.State = NKikimrBlobStorage::TGroupState::DC_SOLO_INV1});
+// The blob may have been confirmed with another copy, which was lost before anybody learned about it.
+Y_UNIT_TEST(Mirror3dcErrorWhenOtherCopyMayBeForgotten) {
+    using TState = NKikimrBlobStorage::TGroupState;
+    CheckMirror3dcLostCopy({.FailedIdxs = {2, 4}, .OsirisFlag = false});
+    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE, .FailedIdxs = {1, 2}});
+    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE_INV1, .FailedIdxs = {1}});
+    CheckMirror3dcLostCopy({.State = TState::DC_RECOVERY_INV1, .FailedIdxs = {1}});
+    CheckMirror3dcLostCopy({.State = TState::DC_SOLO_INV2, .FailedIdxs = {3}});
 }
 
 Y_UNIT_TEST(Mirror3dcErrorWhenBlobIsLostAfterDiscover) {

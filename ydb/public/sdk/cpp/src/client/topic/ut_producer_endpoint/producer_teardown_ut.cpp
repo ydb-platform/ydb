@@ -170,6 +170,21 @@ namespace NYdb::inline Dev::NTopic {
     } // namespace
 
     Y_UNIT_TEST_SUITE(TopicProducerTeardown) {
+        Y_UNIT_TEST(CloseTimeoutFailsPendingFlush) {
+            for (bool async : {false, true}) {
+                TAckServer server;
+                TDriver driver(server.Config());
+                TTopicClient client(driver);
+                auto producer = client.CreateProducer(ProducerSettings("flush-timeout").AsyncExecutionMode(async));
+                UNIT_ASSERT(producer->Write(TWriteMessage("payload")).IsQueued());
+                auto flush = producer->Flush();
+                UNIT_ASSERT(server.Service.WriteReceived.GetFuture().Wait(Timeout));
+                UNIT_ASSERT(!flush.HasValue());
+                UNIT_ASSERT(producer->Close(TDuration::MilliSeconds(100)).IsTimeout());
+                UNIT_ASSERT(flush.GetValue(TDuration::Seconds(1)).IsClosed());
+            }
+        }
+
         Y_UNIT_TEST(ReleasesLastProducerOwnerOnAck) {
             TAckServer server;
             TDriver driver(server.Config());

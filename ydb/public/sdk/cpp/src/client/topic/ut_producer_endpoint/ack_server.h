@@ -45,6 +45,7 @@ namespace NYdb::inline Dev::NTopic::NAckTest {
                 if (request.has_init_request()) {
                     response.mutable_init_response()->set_session_id("ack-test");
                 } else if (request.has_write_request()) {
+                    WriteReceived.TrySetValue();
                     if (!AllowAck.GetFuture().Wait(Timeout)) {
                         return {grpc::StatusCode::DEADLINE_EXCEEDED, "Test did not release the ACK"};
                     }
@@ -65,6 +66,7 @@ namespace NYdb::inline Dev::NTopic::NAckTest {
             return grpc::Status::OK;
         }
 
+        NThreading::TPromise<void> WriteReceived = NThreading::NewPromise();
         NThreading::TPromise<void> AllowAck = NThreading::NewPromise();
         std::atomic<int> AcksPerResponse = 1;
     };

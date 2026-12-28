@@ -585,12 +585,17 @@ void TCommandImportFileBase::Config(TConfig& config) {
     config.Opts->AddLongOption("batch-bytes",
             "Target input size per batch in bytes. Parsed values and pending requests can use more memory.")
         .DefaultValue(HumanReadableSize(defaults.BytesPerRequest_, SF_BYTES)).StoreResult(&BytesPerRequest);
-    const bool delimited = InputFormat == EDataFormat::Csv || InputFormat == EDataFormat::Tsv;
-    // Keep fewer protobuf batches in memory when parsing outpaces the server.
-    constexpr ui64 defaultCsvRequests = 50;
-    config.Opts->AddLongOption("max-in-flight",
-        "Maximum number of concurrent requests. Lower this to reduce memory usage.")
-        .DefaultValue(delimited ? defaultCsvRequests : defaults.MaxInFlightRequests_).StoreResult(&MaxInFlightRequests);
+    auto& maxInFlight = config.Opts->AddLongOption("max-in-flight",
+            "Maximum number of concurrent requests. Lower this to reduce memory usage.")
+        .StoreResult(&MaxInFlightRequests);
+    if (InputFormat == EDataFormat::Csv || InputFormat == EDataFormat::Tsv) {
+        // Keep fewer protobuf batches in memory when parsing outpaces the server.
+        MaxInFlightRequests = 50;
+        maxInFlight.ManualDefaultValueDescription(TStringBuilder()
+            << MaxInFlightRequests << " for tvalue, " << defaults.MaxInFlightRequests_ << " for Apache Arrow");
+    } else {
+        maxInFlight.DefaultValue(defaults.MaxInFlightRequests_);
+    }
     config.Opts->AddLongOption("threads",
         "Maximum number of threads; number of available processors if not specified")
         .DefaultValue(defaults.Threads_).StoreResult(&Threads);

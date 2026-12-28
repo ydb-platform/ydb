@@ -29,7 +29,7 @@ namespace NKikimr {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TObtainVDiskGuidProxy: SUCCESS; vdisk# %s guid# %" PRIu64, fromVDisk.ToString().data(), guid));
 
             const google::protobuf::RepeatedField<ui64>& guids = record.GetFinalGuids();
-            ctx.Send(NotifyId, new TEvVDiskGuidObtained(fromVDisk, guid, state, {guids.begin(), guids.end()}));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvVDiskGuidObtained>(fromVDisk, guid, state, TVector<ui64>{guids.begin(), guids.end()}));
 
         }
 

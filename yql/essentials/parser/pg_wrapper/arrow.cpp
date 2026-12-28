@@ -24,6 +24,7 @@ extern "C" {
 
 namespace NYql {
 
+#ifndef YQL_PG_CODEC_ONLY
 extern "C" {
 Y_PRAGMA_DIAGNOSTIC_PUSH
 Y_PRAGMA("GCC diagnostic ignored \"-Wreturn-type-c-linkage\"")
@@ -393,6 +394,8 @@ TColumnConverter BuildPgColumnConverter(const std::shared_ptr<arrow::DataType>& 
     return {};
 }
 
+#endif
+
 class IYsonBlockReaderForPg : public IYsonComplexTypeReader {
 public:
     virtual NUdf::TBlockItem GetNotNull(TYsonBuffer&) = 0;
@@ -521,7 +524,9 @@ public:
         } else {
             Y_ENSURE(buf.Current() == NYson::NDetail::DoubleMarker);
             buf.Next();
-            val = FixedToDatum<T>(buf.NextDouble());
+            double value;
+            buf.ReadMany(&value, sizeof(value));
+            val = FixedToDatum<T>(value);
         }
         return NUdf::TBlockItem(val);
     }

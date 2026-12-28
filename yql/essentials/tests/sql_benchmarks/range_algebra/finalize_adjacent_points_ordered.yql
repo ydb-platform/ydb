@@ -1,0 +1,5 @@
+SELECT
+    YQL::RangeFinalize(left_ranges) AS value
+FROM
+    Input
+;

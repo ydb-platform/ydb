@@ -136,7 +136,7 @@ namespace NKikimr {
                 Barriers = std::move(brs);
                 Planner->Prepare(Hmp, Barriers, LevelSnapIt.Get());
                 TThis::Become(&TThis::PlanFunc);
-                ctx.Send(ctx.SelfID, new TEvPlanQuantum);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPlanQuantum>());
             } else {
                 StartWork(ctx, std::move(brs));
             }
@@ -152,7 +152,7 @@ namespace NKikimr {
         ///////////////////////// PLAN: BEGIN ///////////////////////////////////////////////
         void Plan(const TActorContext& ctx) {
             if (!Planner->PlanQuantum(PlanQuantumItems)) {
-                ctx.Send(ctx.SelfID, new TEvPlanQuantum); // let the mailbox breathe
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPlanQuantum>()); // let the mailbox breathe
                 return;
             }
             PlannedChunks = Planner->GetPlannedChunks();
@@ -166,7 +166,7 @@ namespace NKikimr {
                 {"plannedChunks", PlannedChunks});
 
             if (PlannedChunks) {
-                ctx.Send(PDiskCtx->PDiskId, new NPDisk::TEvChunkReserve(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
+                ctx.Send(PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkReserve>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
                     PlannedChunks, /*forHousekeeping=*/true));
             } else {
                 StartWork(ctx, std::move(Barriers)); // it writes nothing
@@ -213,7 +213,7 @@ namespace NKikimr {
                     // Seal the sectors here, in the compaction actor, rather than in the PDisk thread.
                     PrepareChunkWriteSectors(*static_cast<NPDisk::TEvChunkWrite*>(msg.get()), *PDiskCtx);
                 }
-                TEventsQuoter::QuoteMessage(Throttler, std::make_unique<IEventHandle>(
+                TEventsQuoter::QuoteMessage(Throttler, IEventHandle::CreateUnique(
                             PDiskCtx->PDiskId, ctx.SelfID, msg.release()), bytes, HullCtx->VCfg->HullCompThrottlerBytesRate);
                 ++PendingResponses;
             }
@@ -221,7 +221,7 @@ namespace NKikimr {
             MsgsForYard.clear();
             // send slots to allocate to huge keeper, if any
             if (slotsToAllocate) {
-                ctx.Send(HugeKeeperId, new TEvHugeAllocateSlots(std::move(*slotsToAllocate)));
+                ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHugeAllocateSlots>(std::move(*slotsToAllocate)));
                 ++PendingResponses;
             }
             if (Worker.IsPlanExceeded() && !IsAborting) {
@@ -333,7 +333,7 @@ namespace NKikimr {
                 Y_VERIFY_S(ev->Get()->Status == NKikimrProto::OUT_OF_SPACE, HullCtx->VCtx->VDiskLogPrefix);
                 IsAborting = true;
             } else if (IsAborting) {
-                ctx.Send(HugeKeeperId, new TEvHugeDropAllocatedSlots(std::move(ev->Get()->Locations)));
+                ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHugeDropAllocatedSlots>(std::move(ev->Get()->Locations)));
             }
             if (FinalizeIfAborting(ctx)) {
                 return;
@@ -391,7 +391,7 @@ namespace NKikimr {
                 std::vector<TDiskPart> drop = Worker.GetAllocatedHugeBlobs().Vec;
                 drop.insert(drop.end(), Worker.GetAllocatedStripeBlobs().Vec.begin(),
                     Worker.GetAllocatedStripeBlobs().Vec.end());
-                ctx.Send(HugeKeeperId, new TEvHugeDropAllocatedSlots(std::move(drop)));
+                ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHugeDropAllocatedSlots>(std::move(drop)));
             }
 
             // chunks to commit

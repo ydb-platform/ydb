@@ -107,6 +107,8 @@ namespace NKikimr {
                 Ctx->SyncerCtx->VCtx->VDiskLogPrefix << Sublog.Get());
             Phase = EStart;
             Type = EFullRecover;
+            Current.ReportedGeneration.reset();
+            Current.SnapshotGeneration.reset();
             Current.LastSyncStatus = TSyncStatusVal::FullRecover;
             Current.SyncState = syncState;
             // we send initial request with unordered data protocol
@@ -145,6 +147,10 @@ namespace NKikimr {
             Current.LastTry = now;
             if (NSyncer::TPeerSyncState::Good(status)) {
                 Current.LastGood = now;
+                if (IsFullRecoveryTask()) {
+                    Current.SnapshotGeneration = VDiskId.GroupGeneration;
+                    Current.SnapshotGuid = Current.SyncState.Guid;
+                }
             } else if (IsFullRecoveryTask() && status != TSyncStatusVal::FullRecover) {
                 Current.SyncState = OldSyncState;
             }
@@ -231,7 +237,7 @@ namespace NKikimr {
 
         TSjOutcome TSyncerJobTask::WriteLocalData(const TVDiskID& vdisk, TString data, const TSyncState& previous,
                 const TSyncState& next, const TActorId& parentId, ui32 maxChunksInFlight) {
-            auto msg = std::make_unique<TEvLocalSyncData>(vdisk, next, std::move(data));
+            auto msg = NActors::MakeEventUnique<TEvLocalSyncData>(vdisk, next, std::move(data));
             auto& sc = *Ctx->SyncerCtx;
             if (sc.Config->EnableLocalSyncLogDataCutting) {
                 return TSjOutcome::Actor(std::unique_ptr<IActor>(CreateLocalSyncDataCutter(sc.Config, sc.VCtx,
@@ -245,7 +251,29 @@ namespace NKikimr {
 #endif
         }
 
+        bool TSyncerJobTask::MarkGenerationSynced(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied) {
+            if (Current.ReportedGeneration == VDiskId.GroupGeneration
+                    || Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
+                    || (reply.GetStatus() != NKikimrProto::OK && reply.GetStatus() != NKikimrProto::ALREADY)
+                    || VDiskIDFromVDiskID(reply.GetVDiskID()) != VDiskId
+                    || SyncStateFromSyncState(reply.GetNewSyncState()).Guid != applied.Guid) {
+                return false;
+            }
+
+            // Legacy peers cannot prove a generation boundary during a rolling upgrade.
+            // Accept their first matching success, even with data in flight. Under
+            // continuous writes there may never be an empty terminal reply.
+            const bool legacyPeer = !reply.HasGenerationStartLsn();
+            if (!legacyPeer && applied.SyncedLsn < reply.GetGenerationStartLsn()) {
+                return false;
+            }
+            Current.ReportedGeneration = VDiskId.GroupGeneration;
+            return true;
+        }
+
         void TSyncerJobTask::ConfirmTailCheckpoint(const TSyncState& checkpoint) {
+            Current.SnapshotGeneration = VDiskId.GroupGeneration;
+            Current.SnapshotGuid = checkpoint.Guid;
             TailCheckpoint = checkpoint;
             SetSyncState(checkpoint);
         }
@@ -256,19 +284,10 @@ namespace NKikimr {
             return outcome;
         }
 
-        template <typename TRecord>
-        void TSyncerJobTask::HandleStatusFlags(const TRecord &record) {
-            Y_VERIFY_DEBUG_S(record.GetStatus() == NKikimrProto::OK ||
-                record.GetStatus() == NKikimrProto::ALREADY ||
-                record.GetStatus() == NKikimrProto::NODATA ||
-                record.GetStatus() == NKikimrProto::RESTART,
-                Ctx->SyncerCtx->VCtx->VDiskLogPrefix);
-            if (record.HasStatusFlags()) {
-                auto flags = static_cast<NPDisk::TStatusFlags>(record.GetStatusFlags());
-                TVDiskID fromVDisk = VDiskIDFromVDiskID(record.GetVDiskID());
-                auto vdiskOrderNum = Ctx->SyncerCtx->VCtx->Top->GetOrderNumber(fromVDisk);
-                Ctx->SyncerCtx->VCtx->GetOutOfSpaceState().Update(vdiskOrderNum, flags);
-            }
+        void TSyncerJobTask::UpdatePeerStatusFlags(const TVDiskID& peer, ui32 flags) {
+            const auto& vctx = Ctx->SyncerCtx->VCtx;
+            vctx->GetOutOfSpaceState().UpdatePeer(vctx->Top->GetOrderNumber(peer), peer.GroupGeneration,
+                static_cast<NPDisk::TStatusFlags>(flags));
         }
 
         TSjOutcome TSyncerJobTask::Handle(TEvBlobStorage::TEvVSyncResult::TPtr &ev, const TActorId &parentId) {

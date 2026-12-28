@@ -7,10 +7,12 @@
 
 #include "blob_depot_test_functions.h"
 
-void DecommitGroup(TBlobDepotTestEnvironment& tenv, ui32 groupId) {
+void DecommitGroup(TBlobDepotTestEnvironment& tenv, ui32 groupId, bool createPool) {
     const TString& blobDepotPool = DecommitBlobDepotPool;
     ui32 blobDepotPoolId = 42;
-    tenv.Env->CreatePoolInBox(1, blobDepotPoolId, blobDepotPool);
+    if (createPool) {
+        tenv.Env->CreatePoolInBox(1, blobDepotPoolId, blobDepotPool);
+    }
     NKikimrBlobStorage::TConfigRequest request;
 
     auto *cmd = request.AddCommand()->MutableDecommitGroups();

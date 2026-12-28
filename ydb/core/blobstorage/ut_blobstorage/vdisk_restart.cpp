@@ -123,12 +123,12 @@ Y_UNIT_TEST_SUITE(VDiskRestart) {
         httpRequest.CgiParameters.InsertUnescaped("type", "restart");
         httpRequest.Path = Sprintf("/actors/vdisks/vdisk%09" PRIu32 "_%09" PRIu32, somePDisk.GetPDiskId(), someVSlot.GetVSlotId().GetVSlotId());
         NMonitoring::TMonService2HttpRequest monService2HttpRequest(nullptr, &httpRequest, nullptr, nullptr, "", nullptr);
-        auto ev = std::make_unique<NMon::TEvHttpInfo>(monService2HttpRequest);
+        auto ev = NActors::MakeEventUnique<NMon::TEvHttpInfo>(monService2HttpRequest);
 
         auto sendPDiskEvent = [&](EPDiskMockEvents ev) {
             for (const auto& pDisk: env.PDiskActors) {
                 env.Runtime->WrapInActorContext(sender, [&] () {
-                    env.Runtime->Send(new IEventHandle(ev, 0, pDisk, sender, nullptr, 0));
+                    env.Runtime->Send(IEventHandle::Create(ev, 0, pDisk, sender, nullptr, 0));
                 });
             }
         };
@@ -136,7 +136,7 @@ Y_UNIT_TEST_SUITE(VDiskRestart) {
         env.Sim(TDuration::Seconds(1));
 
         env.Runtime->WrapInActorContext(sender, [&] () {
-            env.Runtime->Send(new IEventHandle(vDiskActorId, sender, ev.release()));
+            env.Runtime->Send(IEventHandle::Create(vDiskActorId, sender, ev.release()));
         });
         auto res = env.WaitForEdgeActorEvent<NMon::TEvHttpInfoRes>(sender, false);
         UNIT_ASSERT_VALUES_UNEQUAL(res->Get()->Answer.find("VDisk restart request has been sent"), std::string::npos);
@@ -211,7 +211,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
 
         // Keep a publication received in read-only mode visible only through ReadInfo.
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId);
-        env.Runtime->Send(new IEventHandle(info->GetActorId(diskSlot), edge,
+        env.Runtime->Send(IEventHandle::Create(info->GetActorId(diskSlot), edge,
             new TEvBlobStorage::TEvVSyncGuid(peer, disk, original.GetGuid(), NKikimrBlobStorage::TSyncGuidInfo::Final)), nodeId);
         env.Sim(TDuration::Seconds(1));
         const NKikimrBlobStorage::TEvVSyncGuidResult volatileReply = readPeerGuid(diskSlot);

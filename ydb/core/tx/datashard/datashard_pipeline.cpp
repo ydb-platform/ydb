@@ -1247,13 +1247,6 @@ ui64 TPipeline::OutdatedCleanupStep() const
     return LastPlannedTx.Step;
 }
 
-ui64 TPipeline::AllowedSchemaStep() const {
-    // Database freeze may advance the write edge beyond the mediator step for
-    // its final resolved record. Every planned write after thaw must respect
-    // the same floor as immediate writes, including after a reboot.
-    return Max(LastPlannedTx.Step + 1, Self->SnapshotManager.GetImmediateWriteEdge().Step + 1);
-}
-
 ui64 TPipeline::AllowedDataStep() const
 {
     ui64 latestStep = 0;
@@ -1263,7 +1256,7 @@ ui64 TPipeline::AllowedDataStep() const
     }
 
     return Max(
-        AllowedSchemaStep(),
+        LastPlannedTx.Step + 1,
         latestStep ? latestStep + 1 : TAppData::TimeProvider->Now().MilliSeconds());
 }
 
@@ -1480,8 +1473,8 @@ void TPipeline::ProcessDisconnected(ui32 nodeId)
 {
     for (auto &pr : ActiveOps) {
         if (pr.second->HasProcessDisconnectsFlag()) {
-            auto *ev = new TDataShard::TEvPrivate::TEvNodeDisconnected(nodeId);
-            pr.second->AddInputEvent(new IEventHandle(Self->SelfId(), Self->SelfId(), ev));
+            auto *ev = NActors::NewEvent<TDataShard::TEvPrivate::TEvNodeDisconnected>(nodeId);
+            pr.second->AddInputEvent(IEventHandle::Create(Self->SelfId(), Self->SelfId(), ev));
             AddCandidateOp(pr.second);
         }
     }

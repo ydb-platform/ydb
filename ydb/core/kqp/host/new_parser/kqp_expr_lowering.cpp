@@ -1,5 +1,6 @@
 #include "kqp_expr_lowering.h"
 #include "kqp_new_parser.h"
+#include "kqp_string_literal.h"
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/core/sql_types/normalize_name.h>
@@ -402,6 +403,9 @@ private:
     }
 
     TString Decode(const TString& text, const TSourceRange& range) {
+        if (auto content = TryDecodeMultilineString(text)) {
+            return std::move(*content);
+        }
         if (text.size() < 2 || text.front() != text.back()) {
             Error(range, "Invalid quoted value");
         }
@@ -501,14 +505,7 @@ private:
                 else if (lower.EndsWith('s')) { type = "String"; text.pop_back(); }
                 else if (lower.EndsWith('j')) { type = "Json"; text.pop_back(); }
                 else if (lower.EndsWith('y')) { type = "Yson"; text.pop_back(); }
-                TString content;
-                if (text.size() >= 4 && text.StartsWith("@@") && text.EndsWith("@@")) {
-                    content = text.substr(2, text.size() - 4);
-                    SubstGlobal(content, "@@@@", "@@");
-                } else {
-                    content = Decode(text, range);
-                }
-                return Call(pos, type, {Atom(pos, content)});
+                return Call(pos, type, {Atom(pos, Decode(text, range))});
             }
             case ELiteralKind::Blob: Unsupported(range, "blob literals");
         }

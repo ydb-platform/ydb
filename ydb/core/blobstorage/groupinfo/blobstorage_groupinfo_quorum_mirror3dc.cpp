@@ -199,9 +199,11 @@ bool TBlobStorageGroupInfo::TBlobQuorum::CheckEnsuredLayout(const TSubgroupPartL
     return CheckEnsuredLayout(possible);
 }
 
-ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
+        bool allowNormalOsiris22) const {
     Y_ABORT_UNLESS(idxInSubgroup < 9);
-    EMirror3dcLayout durability = Layouts.Durability;
+    const bool use111Or22 = allowNormalOsiris22 && State == NKikimrBlobStorage::TGroupState::NORMAL;
+    const EMirror3dcLayout durability = use111Or22 ? EMirror3dcLayout::LAYOUT_111_22 : Layouts.Durability;
     std::array<ui32, 3> copies = CountParts(parts);
     ui32 localRealm = idxInSubgroup % 3;
     // Single-copy recovery states explicitly target R even when I already has a copy.
@@ -209,6 +211,13 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPart
     bool localPartAlreadyPresent = (parts.GetDisksWithPart(localRealm) & (1u << idxInSubgroup)) != 0;
     if (!IsMirror3dcReplicationTarget(State, Realms[localRealm]) || durabilitySatisfied || localPartAlreadyPresent) {
         return 0;
+    }
+
+    const ui32 present = parts.GetDisksWithPart(0) | parts.GetDisksWithPart(1) | parts.GetDisksWithPart(2);
+    if (use111Or22) {
+        // In NORMAL all realms are readable. Until either layout is complete,
+        // any missing disk (including a handoff) can supply a first or second copy.
+        return present && copies[localRealm] < 2 ? 1u << localRealm : 0;
     }
 
     const auto [requirement, alternative] = GetLayoutRequirements(durability);
@@ -230,7 +239,6 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPart
     bool layoutRequiresMultipleRealms = requiredRealms > 1;
     bool skipRecoveringRealm = IsRecovering(Realms[localRealm])
         && layoutRequiresMultipleRealms && includedRealmsCoverLayout;
-    ui32 present = parts.GetDisksWithPart(0) | parts.GetDisksWithPart(1) | parts.GetDisksWithPart(2);
     bool hasActiveSource = (present & activeDisks) != 0;
     if (!hasActiveSource || skipRecoveringRealm) {
         return 0;
@@ -364,6 +372,23 @@ bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuor
     return CheckFailureModelForGroup(~disks, quorum);
 }
 
+bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disks, ui32 sourceRealms) const {
+    if (!Topology->IsMirror3dc3x3() || disks.GetTopology() != Topology.get()) {
+        return false;
+    }
+    // Incremental sync restricts sources to surviving Included realms.
+    // Complete snapshots may use all current Included realms.
+    sourceRealms &= Mirror3dcIncludedRealms(GetMirror3dcState().FailRealmStates);
+    TGroupVDisks sources(Topology.get());
+    for (const auto& disk : GetVDisks()) {
+        const auto id = Topology->GetVDiskId(disk.OrderNumber);
+        if (disks[disk.OrderNumber] && (sourceRealms & (1u << id.FailRealm))) {
+            sources |= TGroupVDisks(Topology.get(), id);
+        }
+    }
+    return CheckQuorumForGroup(sources, EQuorum::Read);
+}
+
 bool TBlobStorageGroupInfo::CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const {
     return (Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Mirror3dcQuorum) && CheckQuorumForGroup(disks);
 }
@@ -456,6 +481,17 @@ TStackVec<std::array<ui32, 3>, 7> TBlobStorageGroupInfo::TBlobQuorum::GetWriteQu
         }
     }
     return result;
+}
+
+bool TBlobStorageGroupInfo::HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,
+        const TGroupVDisks& unconfirmed) {
+    // Consider the least available three domains in each realm of any subgroup.
+    auto available = CountFailedDomainsByRealm(unconfirmed);
+    for (ui32& count : available) {
+        count = 3 - Min<ui32>(3, count);
+    }
+    const TBlobQuorum quorum(config.Realms, config.State, *GetMirror3dcGroupLayouts(config.State));
+    return quorum.CheckEnsuredLayout(available);
 }
 
 bool TBlobStorageGroupInfo::CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config,

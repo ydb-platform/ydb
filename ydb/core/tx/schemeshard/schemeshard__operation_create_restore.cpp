@@ -120,7 +120,7 @@ struct TRestore {
         const auto& [info, itemIdx] = *importItem;
         const auto& item = info->Items.at(itemIdx);
         const auto& checksum = item.Metadata.GetTableChecksum();
-        if (item.ParentIdx == Max<ui32>() && !checksum->Error) {
+        if (!checksum->Error) {
             return TStringBuf(checksum->Algorithm);
         }
         return Nothing();

@@ -2,6 +2,7 @@
 #include <ydb/public/api/protos/persqueue_error_codes_v1.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/executor.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/producer.h>
+#include <ydb/public/sdk/cpp/src/client/topic/ut/ut_utils/producer_retry_policy_test_helper.h>
 #include <ydb/public/sdk/cpp/src/client/topic/ut/ut_utils/topic_sdk_test_setup.h>
 
 #include <library/cpp/logger/log.h>
@@ -18,26 +19,6 @@
 #include <chrono>
 
 namespace NYdb::inline Dev::NTopic {
-
-struct TProducerRetryPolicyTestHelper {
-    static void ReportOverload(IProducer& writer) {
-        auto& producer = static_cast<TProducer&>(writer);
-        TProducer::WrappedWriteSessionPtr session;
-        {
-            std::lock_guard guard(producer.GlobalLock);
-            session = producer.SessionsWorker->GetWriteSession(0);
-        }
-        UNIT_ASSERT(session);
-
-        auto impl = static_cast<TWriteSession&>(*session->Session).TryGetImpl();
-        TWriteSessionImpl::THandleResult result;
-        {
-            std::lock_guard guard(impl->Lock);
-            result = impl->OnErrorImpl({EStatus::OVERLOADED, "temporary overload"});
-        }
-        impl->ProcessHandleResult(result);
-    }
-};
 
 namespace {
 

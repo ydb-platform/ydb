@@ -8,6 +8,8 @@
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
+#include <ydb/library/yql/dq/opt/dq_opt_join.h>
+
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_join.h>
@@ -993,6 +995,10 @@ TExprBase KqpJoinToIndexLookup(const TExprBase& node, TExprContext& ctx, const T
     }
 
     auto join = node.Cast<TDqJoin>();
+    if (DqJoinHasAny(join)) {
+        // An index lookup does not implement the per-key ANY selection.
+        return node;
+    }
     auto algo = FromString<EJoinAlgoType>(join.JoinAlgo().StringValue());
 
     if (algo == EJoinAlgoType::Undefined) {

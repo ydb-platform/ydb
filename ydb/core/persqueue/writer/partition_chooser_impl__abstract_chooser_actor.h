@@ -35,6 +35,7 @@ public:
                                    NPersQueue::TTopicConverterPtr& fullConverter,
                                    const TString& sourceId,
                                    std::optional<ui32> preferedPartition,
+                                   bool isServerless,
                                    NWilson::TTraceId traceId,
                                    const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr,
                                    const TString& database = {})
@@ -47,6 +48,7 @@ public:
         , TableHelper(fullConverter, topicId)
         , PartitionHelper(Span.GetTraceId())
         , LocalDatabase(database)
+        , IsServerless(isServerless)
     {
     }
 
@@ -67,8 +69,8 @@ public:
     }
 
     [[nodiscard]] bool Initialize(const NActors::TActorContext& ctx) {
-        if (TableHelper.Initialize(ctx, SourceId)) {
-            MigrationEnabled = SourceId && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+        if (TableHelper.Initialize(ctx, SourceId, IsServerless)) {
+            MigrationEnabled = IsServerless && NeedTable(ctx)
                 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById()
                 && AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase1();
             if (MigrationEnabled) {
@@ -139,21 +141,21 @@ protected:
         request->SetKeepSession(false);
         request->SetDatabase(LocalDatabase);
         ev->Record.SetUserToken(NACLib::TSystemUsers::Metadata().SerializeAsString());
-        request->SetQuery(GetCreateLocalSourceIdMetaQuery());
+        request->SetQuery(GetCreateLocalPartitionMappingTableQuery());
         ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
     }
 
     void HandleLocalTableCreated(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         if (ev->Get()->Record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
             return ReplyError(ErrorCode::INITIALIZING,
-                TStringBuilder() << "Cannot initialize local SourceIdMeta2: " << ev->Get()->Record.DebugString(), ctx);
+                TStringBuilder() << "Cannot initialize local TopicPartitionsMapping: " << ev->Get()->Record.DebugString(), ctx);
         }
         SetLocalTablePermissions(ctx);
     }
 
     void SetLocalTablePermissions(const TActorContext& ctx) {
         TThis::Become(&TThis::StateSetLocalTablePermissions);
-        SetLocalSourceIdMetaPermissions(LocalDatabase, ctx);
+        SetLocalPartitionMappingTablePermissions(LocalDatabase, ctx);
     }
 
     void HandleLocalTablePermissionsSet(TEvPartitionChooser::TEvLocalTablePermissionsSet::TPtr& ev, const TActorContext& ctx) {
@@ -162,7 +164,7 @@ protected:
         }
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             return ReplyError(ErrorCode::INITIALIZING,
-                TStringBuilder() << "Cannot set local SourceIdMeta2 permissions: " << ev->Get()->Error, ctx);
+                TStringBuilder() << "Cannot set local TopicPartitionsMapping permissions: " << ev->Get()->Error, ctx);
         }
         StartKqpSession(ctx);
     }
@@ -238,7 +240,7 @@ protected:
             return ReplyError(ErrorCode::INITIALIZING, TStringBuilder() << "kqp error Marker# PQ50 : " <<  ev->Get()->Record.DebugString(), ctx);
         }
 
-        if (TableHelper.NeedLegacyKeySelect()) { // LegacyKeySelect=false for /.metadata/SourceIdMeta2
+        if (TableHelper.NeedLegacyKeySelect()) {
             // No row for the id key: within the transition window look up the legacy
             // name-based key, continuing the same transaction. Stay in StateSelect.
             LOG_D(
@@ -636,6 +638,7 @@ protected:
     TPartitionHelper<TPipeCreator> PartitionHelper;
 
     const TString LocalDatabase;
+    const bool IsServerless;
     bool MigrationEnabled = false;
     bool LocalTableCreationAttempted = false;
     std::unique_ptr<TTableHelper> SharedTableHelper;

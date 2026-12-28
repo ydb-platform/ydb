@@ -66,7 +66,7 @@ public:
     static constexpr char ActorName[] = "YQ_RESPONSE_PROCESSOR";
 
     void Bootstrap() {
-        Schedule(ResolvingTtl, new NActors::TEvents::TEvWakeup(WU_DIE_ON_TTL));
+        Schedule(ResolvingTtl, NActors::NewEvent<NActors::TEvents::TEvWakeup>(WU_DIE_ON_TTL));
         Become(&TResponseProcessor::StateFunc);
     }
 
@@ -111,8 +111,8 @@ private:
     }
 
     void SendResolvedEndpointsAndDie() {
-        Send(Sender,
-            new TEvents::TEvEndpointResponse(NYql::TDatabaseResolverResponse(std::move(DatabaseId2Description), Issues.Empty(), Issues)));
+        Send(Sender, NActors::NewEvent<TEvents::TEvEndpointResponse>(
+                         NYql::TDatabaseResolverResponse(std::move(DatabaseId2Description), Issues.Empty(), Issues)));
         PassAway();
         YDB_LOG_DEBUG("ResponseProcessor::SendResolvedEndpointsAndDie: passed away",
             {"traceId", TraceId});
@@ -500,7 +500,7 @@ private:
         if (errorMessage) {
             issues.AddIssue(errorMessage);
         }
-        Send(recipient, new TEvents::TEvEndpointResponse(NYql::TDatabaseResolverResponse{ std::move(ready), success, issues }));
+        Send(recipient, NActors::NewEvent<TEvents::TEvEndpointResponse>(NYql::TDatabaseResolverResponse{ std::move(ready), success, issues }));
     }
 
     void Handle(TEvents::TEvEndpointRequest::TPtr ev)
@@ -607,7 +607,8 @@ private:
                 Register(new TResponseProcessor(ev->Sender, Cache, ready, requests, TraceId, ev->Get()->MdbEndpointGenerator, Parsers));
 
             for (const auto& [request, _] : requests) {
-                TActivationContext::Send(new IEventHandle(HttpProxy, helper, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(request)));
+                TActivationContext::Send(
+                    IEventHandle::Create(HttpProxy, helper, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(request)));
             }
         } else {
             SendResponse(ev->Sender, std::move(ready));

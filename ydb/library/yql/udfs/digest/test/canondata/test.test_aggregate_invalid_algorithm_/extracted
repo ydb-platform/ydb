@@ -1,0 +1,8 @@
+<tmp_path>/program.sql:<main>: Error: Execution
+
+    <tmp_path>/program.sql:<main>:8:1: Error: Execution of node: Result
+    	SELECT AGGREGATE_BY(TableRow(), $DigestFactory("Unknown"))
+	^
+        <tmp_path>/program.sql:/home/aggregate.sql:21:42: Error: ydb/library/table_digest/aggregate.cpp:72: Unsupported Digest algorithm: Unknown
+        	
+	                                         ^

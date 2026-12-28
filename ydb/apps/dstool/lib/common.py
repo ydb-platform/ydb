@@ -927,7 +927,12 @@ def invoke_wipe_request(request):
 
 
 def invoke_nbs_request(request_type, request):
-    return invoke_grpc(request_type, request, stub_factory=nbs_grpc_server.NbsServiceStub)
+    return invoke_grpc(
+        request_type,
+        request,
+        stub_factory=nbs_grpc_server.NbsServiceStub,
+        metadata=_auth_metadata(),
+    )
 
 
 def get_status(response):

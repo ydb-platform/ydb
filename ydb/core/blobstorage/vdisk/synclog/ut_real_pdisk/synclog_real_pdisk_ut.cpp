@@ -162,7 +162,7 @@ bool IsSentTo(TTestActorRuntime& runtime, const TAutoPtr<IEventHandle>& ev, cons
 bool WaitVDiskReady(TTestActorRuntime& runtime, const TActorId& vdiskActorId, const TVDiskID& vdiskId,
         const TActorId& edge) {
     return PumpUntil(runtime, [&] {
-        runtime.Send(new IEventHandle(vdiskActorId, edge,
+        runtime.Send(IEventHandle::Create(vdiskActorId, edge,
             new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery), NodeIndex);
         auto res = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVStatusResult>(edge, TDuration::Seconds(1));
         return res && res->Get()->Record.GetStatus() == NKikimrProto::OK;
@@ -531,8 +531,8 @@ public:
     void SendInterruptedLocalSyncData() {
         RestartRequested = false;
         DropNextLocalSyncDataLogResult = true;
-        Runtime.Send(new IEventHandle(SkeletonId, Edge,
-            new TEvLocalSyncData(VDiskId, TSyncState(), LocalSyncData)), NodeIndex);
+        Runtime.Send(IEventHandle::Create(SkeletonId, Edge,
+            NActors::NewEvent<TEvLocalSyncData>(VDiskId, TSyncState(), LocalSyncData)), NodeIndex);
 
         UNIT_ASSERT_C(PumpUntil([&] { return RestartRequested || ObservedOutOfSpace(); },
                 600, TDuration::MilliSeconds(10)),
@@ -543,7 +543,7 @@ public:
     }
 
     void RestartVDisk() {
-        Runtime.Send(new IEventHandle(Storage.VDiskActors[0], Edge, new TEvents::TEvPoisonPill), NodeIndex);
+        Runtime.Send(IEventHandle::Create(Storage.VDiskActors[0], Edge, new TEvents::TEvPoisonPill), NodeIndex);
         DispatchFor(TDuration::MilliSeconds(100));
 
         const NPDisk::TOwnerRound nextOwnerRound = 200 + RestartNo++;
@@ -585,8 +585,8 @@ public:
         auto lastColor = TColor::BLACK;
         NPDisk::TStatusFlags lastFlags = {};
         auto sendCheckSpace = [&] {
-            Runtime.Send(new IEventHandle(Storage.PDiskServiceId, Edge,
-                new NPDisk::TEvCheckSpace(CutOwner, CutOwnerRound)), NodeIndex);
+            Runtime.Send(IEventHandle::Create(Storage.PDiskServiceId, Edge,
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(CutOwner, CutOwnerRound)), NodeIndex);
         };
 
         CaptureCheckSpaceResult = true;
@@ -895,7 +895,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                     multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
                 }
 
-                runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+                runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
                 auto putResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVMultiPutResult>(edge,
                     TDuration::Seconds(120));
                 UNIT_ASSERT_C(putResult, "no put result; firstRecord# " << firstRecord
@@ -917,8 +917,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         };
 
         auto requestFootprint = [&] {
-            runtime.Send(new IEventHandle(syncLogKeeperId, edge,
-                new NSyncLog::TEvSyncLogSnapshot()), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogKeeperId, edge,
+                NActors::NewEvent<NSyncLog::TEvSyncLogSnapshot>()), NodeIndex);
             auto res = runtime.GrabEdgeEvent<NSyncLog::TEvSyncLogSnapshotResult>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(res);
             return GetSyncLogFootprint(res->Get()->SnapshotPtr);
@@ -947,7 +947,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                 auto collect = std::make_unique<TEvBlobStorage::TEvVCollectGarbage>(tabletId, 1,
                     nextCollectCounter++, 0, false, 0, 0, false, nullptr, &doNotKeep, vdiskId,
                     TInstant::Max());
-                runtime.Send(new IEventHandle(putQueue, edge, collect.release()), NodeIndex);
+                runtime.Send(IEventHandle::Create(putQueue, edge, collect.release()), NodeIndex);
                 auto collectResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge,
                     TDuration::Seconds(120));
                 UNIT_ASSERT_C(collectResult, "no collect result; firstRecord# " << firstRecord
@@ -972,8 +972,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         };
 
         auto requestSyncLogCut = [&] {
-            runtime.Send(new IEventHandle(syncLogId, edge,
-                new NPDisk::TEvCutLog(owner, ownerRound, maxObservedDataLsn + 1, 0, 0, 0, 0)), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogId, edge,
+                NActors::NewEvent<NPDisk::TEvCutLog>(owner, ownerRound, maxObservedDataLsn + 1, 0, 0, 0, 0)), NodeIndex);
             DispatchFor(runtime, TDuration::MilliSeconds(1));
         };
 
@@ -1113,7 +1113,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             for (ui32 i = 0; i < count; ++i) {
                 ids.emplace_back(42, 1, ++step, 0, 1, 0);
             }
-            runtime.Send(new IEventHandle(storage.PutQueue, edge, new TEvBlobStorage::TEvVCollectGarbage(
+            runtime.Send(IEventHandle::Create(storage.PutQueue, edge, new TEvBlobStorage::TEvVCollectGarbage(
                 42, 1, ++collectCounter, 0, false, 0, 0, false, &ids, nullptr, target, TInstant::Max())), NodeIndex);
             auto result = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge, TDuration::Seconds(120));
             UNIT_ASSERT(result);
@@ -1123,11 +1123,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         collect(1);
         UNIT_ASSERT(PumpUntil(runtime, [&] { return syncLog && keeper; }, 200, TDuration::MilliSeconds(10)));
         // RunSyncer is disabled so the test can control each neighbor's requests.
-        runtime.Send(new IEventHandle(syncLog, edge, new NSyncLog::TEvSyncLogDbBirthLsn(0)), NodeIndex);
+        runtime.Send(IEventHandle::Create(syncLog, edge, NActors::NewEvent<NSyncLog::TEvSyncLogDbBirthLsn>(0)), NodeIndex);
 
         TVector<TSyncState> peers(storage.Info->GetTotalVDisksNum());
         auto read = [&](ui32 peer) {
-            runtime.Send(new IEventHandle(targetActor, edge, new TEvBlobStorage::TEvVSync(
+            runtime.Send(IEventHandle::Create(targetActor, edge, new TEvBlobStorage::TEvVSync(
                 peers[peer], storage.Info->GetVDiskId(peer), target)), NodeIndex);
             auto result = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVSyncResult>(edge, TDuration::Seconds(120));
             UNIT_ASSERT(result);
@@ -1164,7 +1164,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             acknowledge();
         };
         auto snapshot = [&] {
-            runtime.Send(new IEventHandle(keeper, edge, new NSyncLog::TEvSyncLogSnapshot()), NodeIndex);
+            runtime.Send(IEventHandle::Create(keeper, edge, NActors::NewEvent<NSyncLog::TEvSyncLogSnapshot>()), NodeIndex);
             auto result = runtime.GrabEdgeEvent<NSyncLog::TEvSyncLogSnapshotResult>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(result);
             return result->Get()->SnapshotPtr;
@@ -1172,8 +1172,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         auto cut = [&] {
             UNIT_ASSERT(owner && ownerRound);
             const ui64 freeUpTo = peers[2].SyncedLsn + 1;
-            runtime.Send(new IEventHandle(syncLog, edge,
-                new NPDisk::TEvCutLog(owner, ownerRound, freeUpTo, 0, 0, 0, 0)), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLog, edge,
+                NActors::NewEvent<NPDisk::TEvCutLog>(owner, ownerRound, freeUpTo, 0, 0, 0, 0)), NodeIndex);
             UNIT_ASSERT_C(PumpUntil(runtime, [&] { return reportedFirstLsn >= freeUpTo; },
                 1000, TDuration::MilliSeconds(10)), "cut# " << freeUpTo << " reported# " << reportedFirstLsn);
         };
@@ -1244,8 +1244,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             }
         });
         // Fail only the fresh allocation. The disposal commit and owner recovery run against PDisk.
-        runtime.Send(new IEventHandle(allocation->Sender, storage.PDiskServiceId,
-            new NPDisk::TEvChunkWriteResult(NKikimrProto::OUT_OF_SPACE, 0, allocation->Get()->Cookie,
+        runtime.Send(IEventHandle::Create(allocation->Sender, storage.PDiskServiceId,
+            NActors::NewEvent<NPDisk::TEvChunkWriteResult>(NKikimrProto::OUT_OF_SPACE, 0, allocation->Get()->Cookie,
                 0, "test allocation failure")), NodeIndex);
         UNIT_ASSERT(PumpUntil(runtime, [&] { return committed; }, 200, TDuration::MilliSeconds(10)));
 
@@ -1261,7 +1261,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         if (deleted) {
             UNIT_ASSERT(PumpUntil(runtime, [&] { return forgotten; }, 200, TDuration::MilliSeconds(10)));
         }
-        runtime.Send(new IEventHandle(storage.VDiskActors[0], edge, new TEvents::TEvPoisonPill), NodeIndex);
+        runtime.Send(IEventHandle::Create(storage.VDiskActors[0], edge, new TEvents::TEvPoisonPill), NodeIndex);
         UNIT_ASSERT(PumpUntil(runtime, [&] { return !runtime.FindActor(keeper); }, 300, TDuration::MilliSeconds(10)));
         bool checkedOwner = false;
         auto init = runtime.AddObserver<NPDisk::TEvYardInitResult>([&](NPDisk::TEvYardInitResult::TPtr& ev) {
@@ -1450,7 +1450,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                 multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
             }
 
-            runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
             auto putResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVMultiPutResult>(edge,
                 TDuration::Seconds(120));
             UNIT_ASSERT_C(putResult, "no put result; lastPDiskError# " << lastPDiskErrorReason);
@@ -1470,7 +1470,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             auto collect = std::make_unique<TEvBlobStorage::TEvVCollectGarbage>(43, 1,
                 nextCollectCounter++, 0, false, 0, 0, false, nullptr, &doNotKeep, vdiskId,
                 TInstant::Max());
-            runtime.Send(new IEventHandle(putQueue, edge, collect.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(putQueue, edge, collect.release()), NodeIndex);
             auto collectResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge,
                 TDuration::Seconds(120));
             UNIT_ASSERT_C(collectResult,
@@ -1482,8 +1482,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         };
 
         auto requestFootprint = [&] {
-            runtime.Send(new IEventHandle(syncLogKeeperId, edge,
-                new NSyncLog::TEvSyncLogSnapshot()), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogKeeperId, edge,
+                NActors::NewEvent<NSyncLog::TEvSyncLogSnapshot>()), NodeIndex);
             auto res = runtime.GrabEdgeEvent<NSyncLog::TEvSyncLogSnapshotResult>(edge,
                 TDuration::Seconds(5));
             UNIT_ASSERT(res);
@@ -1560,8 +1560,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             const ui32 previousCommitDoneEvents = syncLogCommitDoneEvents;
             const ui32 previousCommittedAppends = committedAppendPages.size();
             lastRequestedFreeUpToLsn = previousBatchLastLsn + 1;
-            runtime.Send(new IEventHandle(syncLogId, edge,
-                new NPDisk::TEvCutLog(owner, ownerRound, lastRequestedFreeUpToLsn, 0, 0, 0, 0)), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogId, edge,
+                NActors::NewEvent<NPDisk::TEvCutLog>(owner, ownerRound, lastRequestedFreeUpToLsn, 0, 0, 0, 0)), NodeIndex);
 
             // One CutLog may require multiple entry-point commits. Do not write the next portion
             // until the keeper reports that the requested recovery-log position is safe to cut.
@@ -1861,7 +1861,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             const TLogoBlobID blobId(TLogoBlobID(42, 1, nextStep, 0, data.size(), nextStep), 1);
             ++nextStep;
             multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
-            runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
             auto res = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVMultiPutResult>(edge, TDuration::Seconds(120));
             UNIT_ASSERT(res);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -1881,7 +1881,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             const TLogoBlobID blobId(TLogoBlobID(42, 1, nextStep, 0, data.size(), nextStep), 1);
             ++nextStep;
             multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
-            runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
         }
         const ui64 lsnBeforePut = maxObservedLsn;
         UNIT_ASSERT_C(PumpUntil(runtime, [&] { return maxObservedLsn > lsnBeforePut; }, 300, TDuration::MilliSeconds(10)),
@@ -1890,7 +1890,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
 
         // A user asks for compaction: the log writer requests a cut at CurSentLsn + 1 through Skeleton. The
         // keeper starts a commit; its writes queue up at PDisk behind the record.
-        runtime.Send(new IEventHandle(vdiskActorId, edge,
+        runtime.Send(IEventHandle::Create(vdiskActorId, edge,
             new TEvBlobStorage::TEvVCompact(vdiskId, NKikimrBlobStorage::TEvVCompact::ASYNC)), NodeIndex);
         keeperCommitStarted = false;
         UNIT_ASSERT_C(PumpUntil(runtime, [&] { return keeperCutFreeUpToLsn == sentLsn + 1 && keeperCommitStarted; },
@@ -2091,7 +2091,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             const TLogoBlobID blobId(TLogoBlobID(42, 1, nextStep, 0, data.size(), nextStep), 1);
             ++nextStep;
             multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
-            runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
             auto res = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVMultiPutResult>(edge, TDuration::Seconds(120));
             UNIT_ASSERT(res);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -2112,7 +2112,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             heldBlobId = TLogoBlobID(TLogoBlobID(42, 1, nextStep, 0, data.size(), nextStep), 1);
             ++nextStep;
             multiPut->AddVPut(heldBlobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
-            runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
         }
         const ui64 lsnBeforePut = maxObservedLsn;
         UNIT_ASSERT_C(PumpUntil(runtime, [&] { return maxObservedLsn > lsnBeforePut; }, 300, TDuration::MilliSeconds(10)),
@@ -2121,7 +2121,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
 
         // A user asks for compaction: the log writer requests a cut at CurSentLsn + 1 through Skeleton. The
         // keeper starts a commit; its writes queue up at PDisk behind the record.
-        runtime.Send(new IEventHandle(vdiskActorId, edge,
+        runtime.Send(IEventHandle::Create(vdiskActorId, edge,
             new TEvBlobStorage::TEvVCompact(vdiskId, NKikimrBlobStorage::TEvVCompact::ASYNC)), NodeIndex);
         keeperCommitStarted = false;
         UNIT_ASSERT_C(PumpUntil(runtime, [&] { return keeperCutFreeUpToLsn == sentLsn + 1 && keeperCommitStarted; },
@@ -2149,7 +2149,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         // More compaction requests: every component moves on, the SyncLog copy waits behind the put, and
         // LogCutter writes a cut that SyncLog has allowed.
         for (ui32 round = 0; round < 20 && cutDoneFirstLsnToKeep <= heldLsn; ++round) {
-            runtime.Send(new IEventHandle(vdiskActorId, edge,
+            runtime.Send(IEventHandle::Create(vdiskActorId, edge,
                 new TEvBlobStorage::TEvVCompact(vdiskId, NKikimrBlobStorage::TEvVCompact::ASYNC)), NodeIndex);
             PumpUntil(runtime, [&] { return cutDoneFirstLsnToKeep > heldLsn; }, 50, TDuration::MilliSeconds(10));
         }
@@ -2162,7 +2162,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         // waits until the old SyncLog and keeper are actually gone before a new OwnerRound starts.
         const TActorId oldSyncLogId = syncLogId;
         const TActorId oldKeeperId = syncLogKeeperId;
-        runtime.Send(new IEventHandle(storage.VDiskActors[0], edge, new TEvents::TEvPoisonPill), NodeIndex);
+        runtime.Send(IEventHandle::Create(storage.VDiskActors[0], edge, new TEvents::TEvPoisonPill), NodeIndex);
         UNIT_ASSERT_C(PumpUntil(runtime, [&] {
             return !runtime.FindActor(oldSyncLogId) && !runtime.FindActor(oldKeeperId);
         }, 300, TDuration::MilliSeconds(10)), "old SyncLog actors did not stop");
@@ -2183,7 +2183,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             const TLogoBlobID blobId(TLogoBlobID(42, 1, nextStep, 0, data.size(), nextStep), 1);
             ++nextStep;
             multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
-            runtime.Send(new IEventHandle(vdiskActorId, edge, multiPut.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(vdiskActorId, edge, multiPut.release()), NodeIndex);
             auto r = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVMultiPutResult>(edge, TDuration::Seconds(120));
             UNIT_ASSERT(r);
             const auto status = r->Get()->Record.GetStatus();
@@ -2202,7 +2202,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             auto get = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::AsyncRead, TEvBlobStorage::TEvVGet::EFlags::None, 0,
                 {{heldBlobId, 0, 0}});
-            runtime.Send(new IEventHandle(vdiskActorId, edge, get.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(vdiskActorId, edge, get.release()), NodeIndex);
             auto r = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVGetResult>(edge, TDuration::Seconds(10));
             UNIT_ASSERT(r);
             UNIT_ASSERT_VALUES_EQUAL(r->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -2214,7 +2214,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         }
 
         // Look for the record in SyncLog.
-        runtime.Send(new IEventHandle(syncLogKeeperId, edge, new NSyncLog::TEvSyncLogSnapshot()), NodeIndex);
+        runtime.Send(IEventHandle::Create(syncLogKeeperId, edge, NActors::NewEvent<NSyncLog::TEvSyncLogSnapshot>()), NodeIndex);
         auto snap = runtime.GrabEdgeEvent<NSyncLog::TEvSyncLogSnapshotResult>(edge, TDuration::Seconds(5));
         UNIT_ASSERT(snap);
         const auto& snapshot = snap->Get()->SnapshotPtr;
@@ -2370,7 +2370,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                 auto collect = std::make_unique<TEvBlobStorage::TEvVCollectGarbage>(123, 1,
                     nextCollectCounter, 0, false, 0, 0, false, nullptr, &doNotKeep,
                     targetVDisk, TInstant::Max());
-                runtime.Send(new IEventHandle(recipient, edge, collect.release()), NodeIndex);
+                runtime.Send(IEventHandle::Create(recipient, edge, collect.release()), NodeIndex);
                 auto result = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge,
                     TDuration::Seconds(120));
                 UNIT_ASSERT_C(result,
@@ -2393,8 +2393,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         };
 
         auto requestFootprint = [&] {
-            runtime.Send(new IEventHandle(syncLogKeeperId, edge,
-                new NSyncLog::TEvSyncLogSnapshot()), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogKeeperId, edge,
+                NActors::NewEvent<NSyncLog::TEvSyncLogSnapshot>()), NodeIndex);
             auto result = runtime.GrabEdgeEvent<NSyncLog::TEvSyncLogSnapshotResult>(edge,
                 TDuration::Seconds(5));
             UNIT_ASSERT(result);
@@ -2421,8 +2421,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             const ui32 commitsBeforeCut = entryPointCommits;
             const ui32 commitDoneBeforeCut = syncLogCommitDoneEvents;
             const ui64 freeUpToLsn = lastObservedGcLsn + 1;
-            runtime.Send(new IEventHandle(syncLogId, edge,
-                new NPDisk::TEvCutLog(owner, ownerRound, freeUpToLsn, 0, 0, 0, 0)), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogId, edge,
+                NActors::NewEvent<NPDisk::TEvCutLog>(owner, ownerRound, freeUpToLsn, 0, 0, 0, 0)), NodeIndex);
             UNIT_ASSERT_C(PumpUntil(runtime, [&] {
                 return lastReportedSyncLogFirstLsnToKeep >= freeUpToLsn;
             }, 1000, TDuration::MilliSeconds(10)),
@@ -2453,7 +2453,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             "last mutable page version is missing from the committed entry point"
             << " footprint# " << beforeRestart.ToString());
 
-        runtime.Send(new IEventHandle(storage.VDiskActors[0], edge,
+        runtime.Send(IEventHandle::Create(storage.VDiskActors[0], edge,
             new TEvents::TEvPoisonPill), NodeIndex);
         DispatchFor(runtime, TDuration::MilliSeconds(100));
         syncLogId = {};
@@ -2478,8 +2478,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         expectedLsns.push_back(lastObservedGcLsn);
         UNIT_ASSERT_C(syncLogId && syncLogKeeperId,
             "failed to discover restarted SyncLog actors");
-        runtime.Send(new IEventHandle(syncLogId, edge,
-            new NSyncLog::TEvSyncLogDbBirthLsn(0)), NodeIndex);
+        runtime.Send(IEventHandle::Create(syncLogId, edge,
+            NActors::NewEvent<NSyncLog::TEvSyncLogDbBirthLsn>(0)), NodeIndex);
         DispatchFor(runtime, TDuration::MilliSeconds(10));
 
         TVector<ui64> actualLsns;
@@ -2487,7 +2487,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         ui32 diskReads = 0;
         bool finished = false;
         for (ui32 request = 0; request < 100 && !finished; ++request) {
-            runtime.Send(new IEventHandle(targetVDiskId, edge,
+            runtime.Send(IEventHandle::Create(targetVDiskId, edge,
                 new TEvBlobStorage::TEvVSync(syncState, sourceVDisk, targetVDisk)), NodeIndex);
             auto result = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVSyncResult>(edge,
                 TDuration::Seconds(120));
@@ -2532,7 +2532,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         // Force the volatile Phantom Flag Storage to build from the SyncLog snapshot. BaldLog
         // removes the disk chunk from the live index, while the builder retains and reads the old
         // snapshot with the latest version of the mutable page.
-        runtime.Send(new IEventHandle(targetVDiskId, edge,
+        runtime.Send(IEventHandle::Create(targetVDiskId, edge,
             new TEvBlobStorage::TEvVBaldSyncLog(targetVDisk, true)), NodeIndex);
         auto baldResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge,
             TDuration::Seconds(120));
@@ -2543,8 +2543,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         }, 1000, TDuration::MilliSeconds(10)),
             "Phantom Flag Storage builder did not finish reading the SyncLog snapshot");
 
-        runtime.Send(new IEventHandle(syncLogKeeperId, edge,
-            new NSyncLog::TEvPhantomFlagStorageGetSnapshot()), NodeIndex);
+        runtime.Send(IEventHandle::Create(syncLogKeeperId, edge,
+            NActors::NewEvent<NSyncLog::TEvPhantomFlagStorageGetSnapshot>()), NodeIndex);
         auto phantomSnapshot = runtime.GrabEdgeEvent<NSyncLog::TEvPhantomFlagStorageGetSnapshotResult>(edge,
             TDuration::Seconds(120));
         UNIT_ASSERT_C(phantomSnapshot, "no Phantom Flag Storage snapshot result");
@@ -2700,7 +2700,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                     multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
                 }
 
-                runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+                runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
                 auto putResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVMultiPutResult>(edge,
                     TDuration::Seconds(120));
                 UNIT_ASSERT_C(putResult, "no put result; firstRecord# " << firstRecord
@@ -2724,7 +2724,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
             auto collect = std::make_unique<TEvBlobStorage::TEvVCollectGarbage>(tabletId, 1,
                 nextCollectCounter++, 0, false, 0, 0, false, nullptr, &doNotKeep, vdiskId,
                 TInstant::Max());
-            runtime.Send(new IEventHandle(putQueue, edge, collect.release()), NodeIndex);
+            runtime.Send(IEventHandle::Create(putQueue, edge, collect.release()), NodeIndex);
             auto collectResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge,
                 TDuration::Seconds(120));
             UNIT_ASSERT_C(collectResult, "no collect result; lastPDiskError# " << lastPDiskErrorReason);
@@ -2735,8 +2735,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         };
 
         auto requestFootprint = [&] {
-            runtime.Send(new IEventHandle(syncLogKeeperId, edge,
-                new NSyncLog::TEvSyncLogSnapshot()), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogKeeperId, edge,
+                NActors::NewEvent<NSyncLog::TEvSyncLogSnapshot>()), NodeIndex);
             auto res = runtime.GrabEdgeEvent<NSyncLog::TEvSyncLogSnapshotResult>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(res);
             return GetSyncLogFootprint(res->Get()->SnapshotPtr);
@@ -3094,7 +3094,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                     multiPut->AddVPut(blobId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
                 }
 
-                runtime.Send(new IEventHandle(putQueue, edge, multiPut.release()), NodeIndex);
+                runtime.Send(IEventHandle::Create(putQueue, edge, multiPut.release()), NodeIndex);
                 TEvBlobStorage::TEvVMultiPutResult::TPtr putResult;
                 try {
                     putResult = runtime.GrabEdgeEvent<TEvBlobStorage::TEvVMultiPutResult>(edge,
@@ -3132,8 +3132,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         };
 
         auto requestSyncLogCut = [&] {
-            runtime.Send(new IEventHandle(syncLogId, edge,
-                new NPDisk::TEvCutLog(owner, ownerRound, maxObservedDataLsn + 1, 0, 0, 0, 0)), NodeIndex);
+            runtime.Send(IEventHandle::Create(syncLogId, edge,
+                NActors::NewEvent<NPDisk::TEvCutLog>(owner, ownerRound, maxObservedDataLsn + 1, 0, 0, 0, 0)), NodeIndex);
             DispatchFor(runtime, TDuration::MilliSeconds(1));
         };
 
@@ -3325,8 +3325,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                 observedInsufficientCut = true;
                 firstCutFirstLsnToKeep = insufficientFirstLsnToKeep;
                 env.LastCutFirstLsnToKeep = insufficientFirstLsnToKeep;
-                ev.Reset(new IEventHandle(ev->Recipient, ev->Sender,
-                    new TEvRecoveryLogCutDone(insufficientFirstLsnToKeep),
+                ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
+                    NActors::NewEvent<TEvRecoveryLogCutDone>(insufficientFirstLsnToKeep),
                     ev->Flags, ev->Cookie));
             }
             return false;

@@ -12,14 +12,14 @@ namespace NActors {
         TBrokerLeaseHolder(TActorId waiterId, TActorId brokerId)
             : WaiterId(waiterId)
             , BrokerId(brokerId) {
-            if (TActivationContext::Send(new IEventHandle(BrokerId, WaiterId, new TEvHandshakeBrokerTake()))) {
+            if (TActivationContext::Send(IEventHandle::Create(BrokerId, WaiterId, NActors::NewEvent<TEvHandshakeBrokerTake>()))) {
                 LeaseRequested = true;
             }
         }
 
         ~TBrokerLeaseHolder() {
             if (LeaseRequested) {
-                TActivationContext::Send(new IEventHandle(BrokerId, WaiterId, new TEvHandshakeBrokerFree()));
+                TActivationContext::Send(IEventHandle::Create(BrokerId, WaiterId, NActors::NewEvent<TEvHandshakeBrokerFree>()));
             }
         }
 
@@ -79,7 +79,7 @@ namespace NActors {
                 const size_t n = WaiterLookup.erase(waiter);
                 Y_ABORT_UNLESS(n == 1);
 
-                Send(waiter, new TEvHandshakeBrokerPermit());
+                Send(waiter, NActors::NewEvent<TEvHandshakeBrokerPermit>());
                 PermittedLeases.insert(waiter);
             } else {
                 Capacity += 1;
@@ -101,7 +101,7 @@ namespace NActors {
             if (Capacity > 0) {
                 Capacity -= 1;
                 PermittedLeases.insert(sender);
-                Send(sender, new TEvHandshakeBrokerPermit());
+                Send(sender, NActors::NewEvent<TEvHandshakeBrokerPermit>());
             } else {
                 const auto [it, inserted] = WaiterLookup.try_emplace(sender,
                         Waiters.insert(Waiters.end(), sender));

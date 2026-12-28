@@ -173,19 +173,19 @@ static TConclusion<TString> ComputeIndexItemSuffix(
 }
 
 template <typename TSettings>
-TConclusion<TString> ComputeIndexItemPath(
+TConclusion<TString> ExportItemDestinationPrefix(
     TSchemeShard* ss,
-    const TExportInfo::TItem& item,
-    ui32 itemIdx, const TExportInfo& exportInfo,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
     const TSettings& exportSettings)
 {
-    TString itemPath;
-    if (item.ParentIdx == Max<ui32>()) {
-        Y_ABORT_UNLESS(itemIdx < (ui32)exportSettings.items().size());
-        itemPath = NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(itemIdx));
-    } else {
-        Y_ABORT_UNLESS(item.ParentIdx < (ui32)exportSettings.items().size());
-        itemPath = NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(item.ParentIdx));
+    const auto& item = exportInfo.Items.at(itemIdx);
+    const bool isIndex = item.ParentIdx != Max<ui32>();
+    const ui32 settingsItemIdx = isIndex ? item.ParentIdx : itemIdx;
+    Y_ABORT_UNLESS(settingsItemIdx < (ui32)exportSettings.items().size());
+    TString itemPath =
+        NBackup::NFieldsWrappers::GetItemDestination(exportSettings.items(settingsItemIdx));
+    if (isIndex) {
         if (!itemPath.empty() && itemPath.back() != '/') {
             itemPath += '/';
         }
@@ -199,11 +199,17 @@ TConclusion<TString> ComputeIndexItemPath(
     return itemPath;
 }
 
-TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
-    Ydb::Export::ExportToS3Settings settings;
-    Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
-    return ComputeIndexItemPath(ss, exportInfo.Items.at(itemIdx), itemIdx, exportInfo, settings);
-}
+template TConclusion<TString> ExportItemDestinationPrefix<Ydb::Export::ExportToS3Settings>(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    const Ydb::Export::ExportToS3Settings& exportSettings);
+
+template TConclusion<TString> ExportItemDestinationPrefix<Ydb::Export::ExportToFsSettings>(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    const Ydb::Export::ExportToFsSettings& exportSettings);
 
 TTableInfo* FindExportBackupPublication(
     TSchemeShard* ss,
@@ -228,7 +234,7 @@ NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& expor
     return NBackup::TEncryptionIV::Combine(exportIV, NBackup::EBackupFileType::Metadata, itemIdx + 1, 0);
 }
 
-static TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
+TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx) {
     const auto& item = exportInfo.Items.at(itemIdx);
     const ui32 mappingIdx = item.ParentIdx == Max<ui32>() ? itemIdx : item.ParentIdx;
     if (mappingIdx >= ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
@@ -469,7 +475,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             backupSettings.SetStorageClass(exportSettings.storage_class());
             backupSettings.SetUseVirtualAddressing(!exportSettings.disable_virtual_addressing());
 
-            auto prefix = ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings);
+            auto prefix = ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings);
             if (!prefix) {
                 error = prefix.GetErrorMessage();
                 return nullptr;
@@ -527,7 +533,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
             task.SetNumberOfRetries(exportSettings.number_of_retries());
             auto& backupSettings = *task.MutableFSSettings();
             backupSettings.SetBasePath(exportSettings.base_path());
-            auto prefix = ComputeIndexItemPath(ss, item, itemIdx, exportInfo, exportSettings);
+            auto prefix = ExportItemDestinationPrefix(ss, exportInfo, itemIdx, exportSettings);
             if (!prefix) {
                 error = prefix.GetErrorMessage();
                 return nullptr;

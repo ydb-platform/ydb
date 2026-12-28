@@ -303,7 +303,8 @@ public:
         bool& setErrorAndPostpone, bool& setRaceToError);
     bool ProcessEvent(TAutoPtr<IEventHandle>& ev, bool suppressCommonErrors = false);
 
-    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false);
+    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false,
+        const TReplicationQueues* replicationQueues = nullptr);
 
     void ProcessReplyFromQueue(IEventBase *ev);
 
@@ -342,6 +343,8 @@ public:
 
 private:
     void CheckPostponedQueue();
+    void SampleRecoveryEpochs(NKikimrBlobStorage::EVDiskQueueId queueId);
+    void CompareRecoveryEpoch(const IEventBase& ev);
 
 protected:
     const TIntrusivePtr<TBlobStorageGroupInfo> Info;
@@ -367,6 +370,9 @@ protected:
     std::shared_ptr<const TCostModel> CostModel;
     const TMonotonic RequestStartTime;
     THashMap<ui32, TActorId> NodeSubscriptions;
+    bool TrackRecoveryEpochs = false; // set by the requests that combine replies of several VDisks to confirm durability
+    // The replies received before the last mismatch can be relied on only if their VDisks have still had the data after it.
+    ui32 NumRecoveryEpochMismatches = 0;
 
 private:
     const TActorId Source;
@@ -374,6 +380,8 @@ private:
     TMessageRelevanceOwner RelevanceOwner;
     std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
     ui32 RequestsInFlight = 0;
+    // Per order number, as known before sending the first request, or as received with the last mismatching reply.
+    TStackVec<ui64, TypicalDisksInSubring> RecoveryEpochs;
     std::unique_ptr<IEventBase> Response;
     TGroupLatencyReport Latency;
     THPTimer Timer;

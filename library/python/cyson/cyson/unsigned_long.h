@@ -21,7 +21,7 @@ namespace NCYson {
     }
 #else
     inline PyObject* ConstructPyNumberFromUint(uint64_t n) {
-        return PyLong_FromUnsignedLong(n);
+        return PyLong_FromUnsignedLongLong(n);
     }
 #endif
 }

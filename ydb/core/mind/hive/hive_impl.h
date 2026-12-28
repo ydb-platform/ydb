@@ -235,6 +235,7 @@ protected:
     friend class TTxMonEvent_Events;
     friend class TTxMonEvent_NodeInfo;
     friend class TTxMonEvent_ShrinkPool;
+    friend class TTxMonEvent_UpdateResources;
     friend class TTxKillNode;
     friend class TTxLoadEverything;
     friend class TTxRestartTablet;
@@ -282,7 +283,6 @@ protected:
 
     friend struct TStoragePoolInfo;
 
-    bool IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx);
     bool IsItPossibleToStartBalancer(EBalancerType balancerType);
     // balancerType is empty when the suppression is not about a specific type
     void LogBalancerNotStarted(const TString& balancerType, EBalancerSuppressReason reason);
@@ -570,6 +570,7 @@ protected:
     TVector<ISubActor*> SubActors;
     TResourceProfilesPtr ResourceProfiles;
     NKikimrLocal::TLocalConfig LocalConfig;
+    bool WaitingForStartupConfig = true;
     bool ReadyForConnections = false; // is Hive ready for incoming connections?
     ui64 NextTabletUnlockSeqNo = 1; // sequence number for unlock events
     bool SpreadNeighbours = true; // spread tablets of the same object across cluster
@@ -683,6 +684,7 @@ protected:
     void BuildLocalConfig();
     void BuildCurrentConfig();
     void Cleanup();
+    void StartLoading();
     void MaybeLoadEverything();
 
     void Handle(TEvHive::TEvCreateTablet::TPtr&);
@@ -758,6 +760,7 @@ protected:
     void Handle(TEvPrivate::TEvProcessPendingOperations::TPtr&);
     void Handle(TEvPrivate::TEvBalancerOut::TPtr&);
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
+    void Handle(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse::TPtr& ev);
     void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
     void Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr& ev);
     void Handle(NSysView::TEvSysView::TEvGetTabletIdsRequest::TPtr& ev);
@@ -882,10 +885,10 @@ public:
     void UpdateCounterTabletsDeleting();
     void UpdateCounterTabletsReassigning(i64 tabletsReassigningDiff);
     void UpdateCounterShrinkRemainingHistory();
-    void OnShrinkMoveDataSent(i64 inFlight, i64 queued);
-    void OnShrinkMoveDataAnswered(i64 inFlight, i64 queued);
+    void UpdateShrinkMoveDataCounters(i64 inFlightDiff, i64 queuedDiff);
+    void OnShrinkMoveDataSent();
+    void OnShrinkMoveDataAnswered();
     void OnShrinkMoveDataRetried();
-    void OnShrinkMoveDataFinished();
     // details are appended to the "from=X to=Y" of the Moved event
     void RecordTabletMove(TInstant timestamp, const TTabletInfo& tablet, const TNodeInfo& from, const TNodeInfo& to, EHiveEventReason reason, TString details = {});
     // details is the variable part of the description, reason covers the constant part

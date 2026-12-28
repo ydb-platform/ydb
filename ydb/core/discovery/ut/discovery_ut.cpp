@@ -149,7 +149,7 @@ Y_UNIT_TEST_SUITE(DiscoveryCache) {
         runtime.EnableScheduleForActor(cache);
         runtime.GrabEdgeEvent<TEvInterconnect::TEvGetNode>(edge);
 
-        auto node = MakeHolder<TEvInterconnect::TEvNodeInfo>(runtime.GetNodeId(0));
+        auto node = THolder(NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(runtime.GetNodeId(0)));
         using TBoard = TEvStateStorage::TEvBoardInfo;
         auto board = MakeHolder<TBoard>(TBoard::EStatus::Ok, MakeEndpointsBoardPath("/Root"));
         NKikimrStateStorage::TEndpointBoardEntry endpoint;

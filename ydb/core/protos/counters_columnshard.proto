@@ -55,6 +55,10 @@ enum ESimpleCounters {
     COUNTER_SCANS_WAITING_SNAPSHOT = 45                     [(CounterOpts) = {Name: "ScansWaitingSnapshot"}];
     COUNTER_SCANS_WAITING_LOADED_PORTIONS = 46              [(CounterOpts) = {Name: "ScansWaitingLoadedPortions"}];
     COUNTER_WRITES_WAITING_LOADED_PORTIONS = 47             [(CounterOpts) = {Name: "WritesWaitingLoadedPortions"}];
+    COUNTER_NO_TX_WAITING_COMMIT_BATCHES = 48               [(CounterOpts) = {Name: "NoTx/WaitingCommit/Batches"}];
+    COUNTER_NO_TX_WAITING_REPLY_REQUESTS = 49               [(CounterOpts) = {Name: "NoTx/WaitingReply/Requests"}];
+    COUNTER_NO_TX_OLDEST_COMMIT_WAIT_MS = 50                [(CounterOpts) = {Name: "NoTx/WaitingCommit/OldestAgeMs"}];
+    COUNTER_NO_TX_OLDEST_REPLY_WAIT_MS = 51                 [(CounterOpts) = {Name: "NoTx/WaitingReply/OldestAgeMs"}];
 }
 
 enum ECumulativeCounters {
@@ -147,6 +151,10 @@ enum ECumulativeCounters {
     COUNTER_OPERATIONS_BULK_ROWS_WRITTEN = 86               [(CounterOpts) = {Name: "OperationsBulkRowsWritten"}];
     COUNTER_OPERATIONS_BULK_BYTES_WRITTEN = 87              [(CounterOpts) = {Name: "OperationsBulkBytesWritten"}];
     COUNTER_OPERATIONS_ROWS_DELETED = 88                    [(CounterOpts) = {Name: "OperationsRowsDeleted"}];
+    COUNTER_NO_TX_COMMITTED_IMMEDIATELY_BATCHES = 89        [(CounterOpts) = {Name: "NoTx/CommittedImmediately/Batches"}];
+    COUNTER_NO_TX_COMMITTED_REQUESTS = 90                   [(CounterOpts) = {Name: "NoTx/Committed/Requests"}];
+    COUNTER_NO_TX_COMMITTED_FROM_QUEUE_BATCHES = 91         [(CounterOpts) = {Name: "NoTx/CommittedFromQueue/Batches"}];
+    COUNTER_NO_TX_ABORTED_FROM_QUEUE_BATCHES = 92           [(CounterOpts) = {Name: "NoTx/AbortedFromQueue/Batches"}];
 }
 
 enum EPercentileCounters {
@@ -169,6 +177,50 @@ enum EPercentileCounters {
     };
 
     COUNTER_SCAN_LATENCY = 0                                [(CounterOpts) = {Name: "ScanLatency"}];
+    COUNTER_NO_TX_ENQUEUE_TO_COMPLETION = 1 [(CounterOpts) = {
+        Name: "NoTx/EnqueueToCompletionMs"
+        Ranges { Value: 100        Name: "0.1" }
+        Ranges { Value: 250        Name: "0.25" }
+        Ranges { Value: 500        Name: "0.5" }
+        Ranges { Value: 1000       Name: "1" }
+        Ranges { Value: 2000       Name: "2" }
+        Ranges { Value: 5000       Name: "5" }
+        Ranges { Value: 10000      Name: "10" }
+        Ranges { Value: 20000      Name: "20" }
+        Ranges { Value: 50000      Name: "50" }
+        Ranges { Value: 100000     Name: "100" }
+        Ranges { Value: 200000     Name: "200" }
+        Ranges { Value: 500000     Name: "500" }
+        Ranges { Value: 1000000    Name: "1000" }
+        Ranges { Value: 2000000    Name: "2000" }
+        Ranges { Value: 5000000    Name: "5000" }
+        Ranges { Value: 10000000   Name: "10000" }
+        Ranges { Value: 30000000   Name: "30000" }
+        Ranges { Value: 60000000   Name: "60000" }
+        Ranges { Value: 300000000  Name: "300000" }
+    }];
+    COUNTER_NO_TX_REPLY_DELAY = 2 [(CounterOpts) = {
+        Name: "NoTx/ReplyDelayMs"
+        Ranges { Value: 100        Name: "0.1" }
+        Ranges { Value: 250        Name: "0.25" }
+        Ranges { Value: 500        Name: "0.5" }
+        Ranges { Value: 1000       Name: "1" }
+        Ranges { Value: 2000       Name: "2" }
+        Ranges { Value: 5000       Name: "5" }
+        Ranges { Value: 10000      Name: "10" }
+        Ranges { Value: 20000      Name: "20" }
+        Ranges { Value: 50000      Name: "50" }
+        Ranges { Value: 100000     Name: "100" }
+        Ranges { Value: 200000     Name: "200" }
+        Ranges { Value: 500000     Name: "500" }
+        Ranges { Value: 1000000    Name: "1000" }
+        Ranges { Value: 2000000    Name: "2000" }
+        Ranges { Value: 5000000    Name: "5000" }
+        Ranges { Value: 10000000   Name: "10000" }
+        Ranges { Value: 30000000   Name: "30000" }
+        Ranges { Value: 60000000   Name: "60000" }
+        Ranges { Value: 300000000  Name: "300000" }
+    }];
 }
 
 enum ETxTypes {

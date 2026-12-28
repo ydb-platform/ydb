@@ -216,7 +216,7 @@ struct TTestEnv {
         status->SetSuccess(false);
         status->SetFailReason(NKikimrBlobStorage::TConfigResponse::TStatus::kReassignNotViable);
 
-        Env.Runtime->Send(new IEventHandle(request.Sender, request.Recipient, response.release()), request.Sender.NodeId());
+        Env.Runtime->Send(IEventHandle::Create(request.Sender, request.Recipient, response.release()), request.Sender.NodeId());
     }
 
     std::unordered_map<ui32, ui64> BuildGroupStoragePoolMap(const NKikimrBlobStorage::TBaseConfig& config) {

@@ -56,6 +56,7 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
             "timing: {state_poll_interval_seconds: 1, read_timeout_seconds: 5, round_interval_seconds: 10, "
             "selfcheck_operation_timeout_seconds: 12, evidence_ttl_seconds: 30, confirm_seconds: 20}\n"));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.ReadTimeout, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(config.Timing.RoundInterval, TDuration::Seconds(10));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.SelfCheckClientTimeout, TDuration::Seconds(14));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.EvidenceTtl, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.Confirm, TDuration::Seconds(20));
@@ -65,6 +66,17 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
         const auto config = ParseConfig(Minimal("timing: {selfcheck_operation_timeout_seconds: 7, evidence_ttl_seconds: 12, mutation_operation_timeout_seconds: 10}\n"));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.SelfCheckClientTimeout, TDuration::Seconds(9));
         UNIT_ASSERT_VALUES_EQUAL(config.Timing.MutationClientTimeout, TDuration::Seconds(12));
+    }
+
+    Y_UNIT_TEST(MutationTimeoutLeavesRoomForClientDeadline) {
+        const auto maxSeconds = TDuration::Max().Seconds();
+        const auto yaml = [](ui64 seconds) {
+            return Minimal(TStringBuilder() << "timing: {mutation_operation_timeout_seconds: " << seconds << "}\n");
+        };
+        const auto config = ParseConfig(yaml(maxSeconds - 2));
+        UNIT_ASSERT_VALUES_EQUAL(config.Timing.MutationClientTimeout, TDuration::Seconds(maxSeconds));
+        Reject(yaml(maxSeconds - 1), "mutation_operation_timeout_seconds is too large");
+        Reject(yaml(maxSeconds), "mutation_operation_timeout_seconds is too large");
     }
 
     Y_UNIT_TEST(PileEndpointsAndNestedOverrides) {
@@ -240,6 +252,8 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
             UNIT_ASSERT_VALUES_EQUAL(config.Http.Listen, listen);
             UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities.size(), 3);
             UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[0], "proxy.example");
+            UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[1], "proxy.example:8443");
+            UNIT_ASSERT_VALUES_EQUAL(config.Http.TrustedAuthorities[2], "[2001:db8::1]:443");
         }
         UNIT_ASSERT(ParseConfig(Minimal("http: {trusted_authorities: []}\n")).Http.TrustedAuthorities.empty());
     }
@@ -269,12 +283,14 @@ Y_UNIT_TEST_SUITE(TSkipperConfiguration) {
         UNIT_ASSERT(ParseEntrypointArguments({"--help"}).Action == EEntrypointAction::Help);
         UNIT_ASSERT(ParseEntrypointArguments({"--version"}).Action == EEntrypointAction::Version);
         UNIT_ASSERT(ParseEntrypointArguments({"--config=c", "--state-dir=s", "--clear-pending-mutation"}).ClearPendingMutation);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseEntrypointArguments({"--config=c", "--state-dir=s", "--clear-pending-mutation=true"}),
+            yexception, "--clear-pending-mutation does not take a value");
         UNIT_ASSERT(EntrypointHelp().Contains("--clear-pending-mutation"));
         for (const TVector<TString>& bad : {
                 TVector<TString>{}, {"--check-config"}, {"--config", "c"},
                 {"--config=c", "--state-dir=s", "--member-id=m"}, {"--token", "secret"},
                 {"--config", "--state-dir", "s"}, {"--config="}, {"--help=true"},
-                {"--help", "--version"}, {"--help", "--help"}, {"--clear-pending-mutation=true"},
+                {"--help", "--version"}, {"--help", "--help"},
                 {"--config=c", "--state-dir=s", "--clear-pending-mutation", "--clear-pending-mutation"}}) {
             UNIT_ASSERT_EXCEPTION(ParseEntrypointArguments(bad), yexception);
         }

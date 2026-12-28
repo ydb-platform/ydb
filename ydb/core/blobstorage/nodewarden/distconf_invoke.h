@@ -97,6 +97,7 @@ namespace NKikimr::NStorage {
         void ExecuteQuery();
         bool NeedsConfigPrepare() const;
         void PrepareConfigBallot(bool retryHigher = true);
+        void RecoverVotingExit(std::function<void()> retry = {});
         void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
         void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
@@ -109,6 +110,8 @@ namespace NKikimr::NStorage {
         void UpdateConfig(TQuery::TUpdateConfig *request);
         void CheckStaticGroupStateUpdate(const NKikimrBlobStorage::TStorageConfig& proposed) const;
         void DescendCommittedStorageConfig(const TQuery::TDescendCommittedStorageConfig& request);
+        void ValidatePublishedBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
+        void PropagateDisconnectedPileConfig(TStorageConfigPtr config);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Reassign group disk logic
@@ -169,10 +172,8 @@ namespace NKikimr::NStorage {
 
         NKikimrBlobStorage::TStorageConfig ProposedStorageConfig;
 
-        std::optional<TString> NewYaml;
-        std::optional<TString> NewStorageYaml;
-        std::optional<ui64> MainYamlVersion;
-        std::optional<ui64> StorageYamlVersion;
+        TString NewYaml;
+        ui64 MainYamlVersion = 0;
         bool IsDryRun = false;
 
         static constexpr TDuration CommitConfirmationTimeout = TDuration::Seconds(30);
@@ -206,15 +207,14 @@ namespace NKikimr::NStorage {
         void Handle(TEvNodeWardenStorageConfig::TPtr ev);
         void HandleWakeup();
         void HandleWakeup(STFUNC_SIG);
-        void ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml,
-            const std::optional<TString>& storageConfigYaml, bool transient);
+        void ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml, bool transient);
         void ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request);
-        void ValidateReplaceStorageConfig(const std::optional<TString>& storageConfigYaml, ui64 expectedMainYamlVersion,
-                ui64 expectedStorageYamlVersion);
-        void ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml, ui64 expectedMainYamlVersion,
-                ui64 expectedStorageYamlVersion, bool enablingDistconf);
+        void ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion);
+        void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf);
         void ReplaceStorageConfigExecute();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
+        static std::vector<TSuccessfulDisk> GetCommittedDisks(const TEvGather::TCollectConfigs& collected,
+            const TStorageConfigMeta& expected, bool includeOlder = false);
         void RetrySelfHealConfirmationOrFinish(TResult::EStatus status, TStringBuf reason);
         void FinishConfigChange(const NKikimrBlobStorage::TStorageConfig& committed);
         void CollectCommittedConfig();
@@ -272,9 +272,29 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Configuration proposition
 
-        void AdvanceGeneration();
+        void AdvanceGeneration(const TQuery::TAdvanceGeneration& request);
         bool CanPrioritizeDataCenterChange(const TQuery::TChangeDataCenterState& command) const;
         void ChangeDataCenterState(const TQuery::TChangeDataCenterState& command);
+        struct TDataCenterCheck {
+            struct TGroup {
+                TIntrusivePtr<TBlobStorageGroupInfo> Current;
+                TIntrusivePtr<TBlobStorageGroupInfo> Target;
+                TBlobStorageGroupInfo::TGroupVDisks Confirmed;
+                bool Ready = false;
+            };
+            THashMap<ui32, TGroup> Groups;
+            size_t Remaining = 0;
+            THashMap<ui64, TVDiskID> Queries;
+            ui64 Cookie = 0;
+            TMonotonic Deadline;
+            std::function<void()> OnReady;
+        };
+        std::optional<TDataCenterCheck> DataCenterCheck;
+        static constexpr ui64 DataCenterPollCookie = 3;
+        void CheckDataCenterGroups(const NKikimrBlobStorage::TStorageConfig& base,
+            const NKikimrBlobStorage::TStorageConfig& next, std::function<void()> onReady);
+        void PollDataCenterGroups();
+        void HandleDataCenterStatus(TEvBlobStorage::TEvVStatusResult::TPtr ev);
         void CheckDataCenterCapabilities(const TEvGather::TCollectConfigs& collected, const TQuery::TChangeDataCenterState& command,
             const NKikimrBlobStorage::TStorageConfig& next, const THashSet<TString>& activeDataCenters) const;
         void PromoteStaticGroup(const TPromoteStaticGroup& op);

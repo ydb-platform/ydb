@@ -2,6 +2,8 @@
 
 #include "yql_job_user_base.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/reader_impl_base.h>
+
 namespace NYql {
 
 class TYqlUserJob: public TYqlUserJobBase, public NYT::IRawJob {

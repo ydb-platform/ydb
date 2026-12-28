@@ -68,12 +68,12 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
     void SendToTarget(std::unique_ptr<IEventBase> event, const TActorContext& ctx) {
         const ui32 flags = IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SMALL_MSG,
             IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
-        auto handle = std::make_unique<IEventHandle>(TargetActorId, SelfId(), event.release(), flags,
+        auto handle = IEventHandle::CreateUnique(TargetActorId, SelfId(), event.release(), flags,
             ConnectionEpoch);
         if (SessionId) {
             handle->Rewrite(TEvInterconnect::EvForward, SessionId);
         }
-        ctx.Send(handle.release());
+        ctx.Send(std::move(handle));
     }
 
     void RequestReadiness(const TActorContext& ctx) {
@@ -91,12 +91,12 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
     }
 
     void ScheduleRetry(const TActorContext& ctx) {
-        ctx.Schedule(RetryTimeout, new TEvVDiskLeaderPeerRetry(ConnectionEpoch, State));
+        ctx.Schedule(RetryTimeout, NActors::NewEvent<TEvVDiskLeaderPeerRetry>(ConnectionEpoch, State));
     }
 
     void ResetConnection(const TActorContext& ctx) {
         if (State == EState::Connected) {
-            ctx.Send(Parent, new TEvVDiskLeaderVDiskDisconnected(TargetVDiskId, RemoteRunGuid, ConnectionEpoch));
+            ctx.Send(Parent, NActors::NewEvent<TEvVDiskLeaderVDiskDisconnected>(TargetVDiskId, RemoteRunGuid, ConnectionEpoch));
         }
         State = EState::Initial;
         RemoteRunGuid = 0;
@@ -157,7 +157,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
         }
         RemoteRunGuid = record.GetRunGuid();
         State = EState::Connected;
-        ctx.Send(Parent, new TEvVDiskLeaderVDiskConnected(TargetVDiskId, RemoteRunGuid, ConnectionEpoch,
+        ctx.Send(Parent, NActors::NewEvent<TEvVDiskLeaderVDiskConnected>(TargetVDiskId, RemoteRunGuid, ConnectionEpoch,
             record.GetStateSeq(), record.GetState(), ConnectionCookie));
     }
 
@@ -208,7 +208,7 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
             return;
         }
         const ui32 oldNodeId = TargetActorId.NodeId();
-        ctx.Send(ctx.ActorSystem()->InterconnectProxy(oldNodeId), new TEvents::TEvUnsubscribe);
+        ctx.Send(ctx.ActorSystem()->InterconnectProxy(oldNodeId), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         SessionId = {};
         ResetConnection(ctx);
         Info = newInfo;
@@ -250,12 +250,12 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
             return;
         }
         auto event = std::unique_ptr<IEventBase>(ev->ReleaseBase().Release());
-        ctx.Send(Parent, new TEvVDiskLeaderPeerMessage(TargetVDiskId, RemoteRunGuid, ConnectionEpoch,
+        ctx.Send(Parent, NActors::NewEvent<TEvVDiskLeaderPeerMessage>(TargetVDiskId, RemoteRunGuid, ConnectionEpoch,
             ConnectionCookie, std::move(event)));
     }
 
     void Die(const TActorContext& ctx) override {
-        ctx.Send(ctx.ActorSystem()->InterconnectProxy(TargetActorId.NodeId()), new TEvents::TEvUnsubscribe);
+        ctx.Send(ctx.ActorSystem()->InterconnectProxy(TargetActorId.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         TActor::Die(ctx);
     }
 

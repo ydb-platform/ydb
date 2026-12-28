@@ -15,6 +15,8 @@
 
 namespace NKikimr::NMiniKQL {
 
+class THolderFactory;
+
 class TDqHashCombineTupleLayout {
 public:
     enum class EStorage : ui8 {
@@ -23,6 +25,7 @@ public:
         Native64,
         Native32,
         Native16,
+        Avg,
     };
 
     struct TItem {
@@ -33,9 +36,16 @@ public:
         std::optional<NUdf::EDataSlot> DataSlot;
         EStorage Storage;
         bool Optional = false;
+
+        size_t AvgCountOffset() const {
+            return Offset + (DataSlot == NUdf::EDataSlot::Decimal ? sizeof(NUdf::TUnboxedValuePod) : sizeof(double));
+        }
+
+        NUdf::TUnboxedValuePod ReadAvgSum(const void* storage) const;
     };
 
-    explicit TDqHashCombineTupleLayout(TArrayRef<TType* const> types, const std::vector<bool>& nativeStrings = {});
+    explicit TDqHashCombineTupleLayout(TArrayRef<TType* const> types,
+        const std::vector<bool>& nativeStrings = {}, TArrayRef<const ui32> avgStates = {}, const THolderFactory* holderFactory = nullptr);
 
     size_t GetSize() const noexcept { return Size; }
     size_t GetUnboxedCount() const noexcept { return UnboxedCount; }
@@ -63,6 +73,9 @@ public:
     Y_FORCE_INLINE void UnpackMove(void* storage, TArrayRef<NUdf::TUnboxedValue> values) const;
     template <typename TSetValue>
     Y_FORCE_INLINE void UnpackMoveTo(void* storage, TSetValue&& setValue, bool unpackStrings = true) const;
+    const TItem& GetLogicalItem(ui32 index) const { return LogicalItems[index]; }
+    Y_FORCE_INLINE NUdf::TUnboxedValue CopyItem(const void* storage, const TItem& item) const;
+    Y_FORCE_INLINE void ReplaceItem(void* storage, const TItem& item, NUdf::TUnboxedValue value) const;
     void Clear(void* storage) const noexcept;
     void Destroy(void* storage) const noexcept;
 
@@ -88,6 +101,8 @@ private:
     Y_FORCE_INLINE void PackNativeItem(const TItem& item, const NUdf::TUnboxedValuePod& value, void* storage) const;
     template <typename T>
     Y_FORCE_INLINE NUdf::TUnboxedValuePod UnpackNativeItem(const TItem& item, const void* storage) const;
+    void PackAvg(const TItem& item, const NUdf::TUnboxedValuePod& value, void* storage) const;
+    NUdf::TUnboxedValue UnpackAvg(const TItem& item, const void* storage) const;
 
     std::vector<TItem> Items;
     std::vector<TItem> LogicalItems;
@@ -98,8 +113,10 @@ private:
     size_t Native64Count = 0;
     size_t Native32Count = 0;
     size_t Native16Count = 0;
+    size_t AvgCount = 0;
     size_t ValidityWordCount = 0;
     size_t ValidityOffset = 0;
+    const THolderFactory* HolderFactory = nullptr;
 };
 
 template <size_t Alignment>
@@ -108,9 +125,9 @@ public:
     static_assert(Alignment == 8 || Alignment == 16);
 
     TDqHashCombineRecordLayout(TArrayRef<TType* const> keyTypes, TArrayRef<TType* const> stateTypes,
-        const std::vector<bool>& nativeStringKeys = {})
+        const std::vector<bool>& nativeStringKeys = {}, TArrayRef<const ui32> avgStates = {}, const THolderFactory* holderFactory = nullptr)
         : KeyLayout(keyTypes, nativeStringKeys)
-        , StateLayout(stateTypes)
+        , StateLayout(stateTypes, {}, avgStates, holderFactory)
         , StateOffset(AlignUp(KeyLayout.GetSize()))
         , RecordSize(std::max(Alignment, AlignUp(StateOffset + StateLayout.GetSize())))
     {
@@ -181,6 +198,8 @@ private:
 #endif
 
 using TDqHashCombineLayout = TDqHashCombineRecordLayout<YDB_DQ_HASH_COMBINE_RECORD_ALIGNMENT>;
+
+size_t GetDqHashCombineArenaPageSize(size_t recordSize, size_t spillRowSize);
 
 struct TDqHashCombinePackedEqual {
     explicit TDqHashCombinePackedEqual(const TDqHashCombineTupleLayout* layout)

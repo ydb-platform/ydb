@@ -113,9 +113,9 @@ Y_UNIT_TEST_SUITE(VDiskDbStat) {
         };
         const auto tabletEdge = env.Runtime->AllocateEdgeActor(service.NodeId());
         const auto hugeEdge = env.Runtime->AllocateEdgeActor(service.NodeId());
-        env.Runtime->Send(new IEventHandle(service, tabletEdge,
+        env.Runtime->Send(IEventHandle::Create(service, tabletEdge,
             new TEvBlobStorage::TEvVDbStat(disk, tablet, true)), service.NodeId());
-        env.Runtime->Send(new IEventHandle(service, hugeEdge, new TEvBlobStorage::TEvVDbStat(disk,
+        env.Runtime->Send(IEventHandle::Create(service, hugeEdge, new TEvBlobStorage::TEvVDbStat(disk,
             NKikimrBlobStorage::StatHugeAction, NKikimrBlobStorage::StatHugeType, true)), service.NodeId());
         const auto deadline = env.Now() + TDuration::Minutes(1);
         env.Runtime->Sim([&] { return bootstraps.size() < 2 && env.Now() < deadline; });

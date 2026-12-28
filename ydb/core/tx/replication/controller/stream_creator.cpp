@@ -11,6 +11,7 @@
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <library/cpp/json/json_writer.h>
 
@@ -23,6 +24,12 @@ namespace NKikimr::NReplication::NController {
 
 class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     static constexpr TDuration RetryDelay = TDuration::Seconds(10);
+    static constexpr ui32 MaxStalePathVersionRetries = 3;
+
+    static bool IsStalePathVersion(const NYdb::TStatus& status) {
+        return status.GetStatus() == NYdb::EStatus::PRECONDITION_FAILED
+            && status.GetIssues().ToOneLineString().contains("ApplyIf section");
+    }
 
     static NYdb::NTable::TChangefeedDescription MakeChangefeed(
             const TString& name,
@@ -101,6 +108,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 ++RequestCookie);
             break;
         case TReplication::ETargetKind::Transfer:
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             return CreateConsumer();
         }
@@ -161,7 +169,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         switch (operation) {
         case ETopicOperation::CreateConsumer: {
             auto& consumer = settings.BeginAddConsumer(SrcConsumerName);
-            if (Kind == TReplication::ETargetKind::Topic) {
+            if (IsTopicTarget(Kind)) {
                 consumer.Important(true);
                 settings.BeginAlterAttributes().Add("_ydb_replication_consumer", SrcConsumerName);
             }
@@ -223,6 +231,13 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 return Retry();
             }
 
+            if (IsStalePathVersion(result) && StalePathVersionRetries++ < MaxStalePathVersionRetries) {
+                // Another alter (e.g. of a creator stopped by an alter) committed after the source described the topic.
+                YDB_LOG_INFO("Retry AlterTopic on a stale path version",
+                    {"issues", result.GetIssues().ToOneLineString()});
+                return AlterTopic(TopicOperation);
+            }
+
             YDB_LOG_ERROR("Error",
                 {"status", result.GetStatus()},
                 {"issues", result.GetIssues().ToOneLineString()});
@@ -281,8 +296,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
 
         const auto& consumers = result.GetTopicDescription().GetConsumers();
+        const auto consumerName = NPersQueue::ConvertNewConsumerName(SrcConsumerName);
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
-            return consumer.GetConsumerName() == SrcConsumerName;
+            return NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == consumerName;
         });
 
         if (consumer != consumers.end() && VerifyConsumerSettings) {
@@ -292,6 +308,13 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 return Reply(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
             }
             return AlterTopic(ETopicOperation::SetRetention);
+        }
+
+        if (consumer == consumers.end() && VerifyConsumerSettings) {
+            // A describe right after the add can be stale: add the consumer again.
+            TopicOperation = ETopicOperation::CreateConsumer;
+            Become(&TThis::StateAlterTopic);
+            return Retry();
         }
 
         if (consumer != consumers.end()) {
@@ -491,6 +514,7 @@ private:
     const bool ConsumerImportant;
     ETopicOperation TopicOperation = ETopicOperation::CreateConsumer;
     bool VerifyConsumerSettings = false;
+    ui32 StalePathVersionRetries = 0;
     bool Permitted = false;
     bool Released = false; // gave the slot back for a retry
     TReceiveFunc ResumeState = nullptr; // the operation to replay once permitted again

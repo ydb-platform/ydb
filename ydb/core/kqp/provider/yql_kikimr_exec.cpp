@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/local_indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
@@ -1012,6 +1013,28 @@ namespace {
         return true;
     }
 
+    bool IsIamSetting(TStringBuf name) {
+        return name == "service_account_id"
+            || name == "initial_token"
+            || name == "initial_token_secret_name"
+            || name == "initial_token_secret_path"
+            || name == "resource_id";
+    }
+
+    // The gateway omits empty strings. Reject explicit empty replacements
+    // while we can still distinguish them from omitted IAM settings.
+    bool ValidateAlterIamSettings(const TCoNameValueTupleList& settings, TExprContext& ctx) {
+        for (auto setting : settings) {
+            const auto name = setting.Name().Value();
+            if (IsIamSetting(name) && setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value().empty()) {
+                ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                    TStringBuilder() << to_upper(TString(name)) << " must not be empty"));
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool ParseAsyncReplicationSettingsBase(
         TReplicationSettingsBase& dstSettings, const TCoNameValueTupleList& srcSettings, TExprContext& ctx, TPositionHandle pos,
         bool disableOldSecretCreation, const TString& objectName = "replication"
@@ -1197,6 +1220,16 @@ namespace {
             } else if (name == "initial_scan") {
                 YQL_ENSURE(setting.Value().Maybe<TCoBool>());
                 dstSettings.InitialScan = FromString<bool>(setting.Value().Cast<TCoBool>().Literal().Value());
+            } else if (name == "consumer") {
+                if (!setting.Value().Maybe<TCoString>() && !setting.Value().Maybe<TCoUtf8>()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER must be a string literal"));
+                    return false;
+                }
+                dstSettings.ConsumerName = setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().StringValue();
+                if (dstSettings.ConsumerName->empty()) {
+                    ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()), "CONSUMER must not be empty"));
+                    return false;
+                }
             } else if (name == "bootstrap") {
                 auto value = ToString(setting.Value().Cast<TCoDataCtor>().Literal().Cast<TCoAtom>().Value());
                 const auto mode = to_lower(value);
@@ -3868,6 +3901,10 @@ public:
                 return SyncError();
             }
 
+            if (!ValidateAlterIamSettings(alterReplication.ReplicationSettings(), ctx)) {
+                return SyncError();
+            }
+
             auto cluster = TString(alterReplication.DataSink().Cluster());
             auto future = Gateway->AlterReplication(cluster, settings);
 
@@ -3990,6 +4027,10 @@ public:
             if (!ParseTransferSettings(settings.Settings, alterTransfer.TransferSettings(), ctx, alterTransfer.Pos(),
                 SessionCtx->Config().FeatureFlags.GetDisableOldSecretCreation())
             ) {
+                return SyncError();
+            }
+
+            if (!ValidateAlterIamSettings(alterTransfer.TransferSettings(), ctx)) {
                 return SyncError();
             }
 

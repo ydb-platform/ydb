@@ -1,5 +1,7 @@
 # Change database owner
 
+{% include [alter-database-experimental-warning](../../../../_includes/alter-database-experimental-warning.md) %}
+
 Changes the database owner. Only a database administrator can perform this operation.
 
 ## Syntax

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "read_balancer__ymq_quotas.h"
 #include "partition_scale_manager.h"
 
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -199,6 +200,8 @@ class TPersQueueReadBalancer : public NKikimr::NTabletFlatExecutor::TTabletActor
     void Handle(TEvPQ::TEvMLPGetRuntimeAttributesRequest::TPtr&);
     void Handle(TEvPQ::TEvMLPConsumerStatus::TPtr&, const TActorContext&);
     void Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr&, const TActorContext&);
+    void Handle(TEvPQ::TEvYmqQuotaRequest::TPtr&, const TActorContext&);
+    void SendYmqQuotaResponses(const std::vector<TYmqQuotas::TResponse>& responses, const TActorContext& ctx);
 
     ui64 PartitionReserveSize() {
         return TopicPartitionReserveSize(TabletConfig);
@@ -313,6 +316,11 @@ private:
     std::deque<TPartitionsLocationRequest> PartitionsLocationQueue;
     bool PartitionsLocationWakeupScheduled = false;
 
+    static constexpr ui64 YMQ_QUOTAS_WAKEUP_TAG = 12;
+    TYmqQuotas YmqQuotas;
+    std::optional<TInstant> YmqQuotasWakeupAt; // the earliest of the scheduled wakeups
+    size_t YmqQuotasWakeupsScheduled = 0;
+
     using TMLPRequests = std::variant<
         TEvPQ::TEvMLPGetRuntimeAttributesRequest::TPtr
     >;
@@ -327,7 +335,7 @@ private:
     std::optional<TPathId> WatchingSubDomainPathId;
 
     friend struct TTxWriteSubDomainPathId;
-    bool SubDomainOutOfSpace = false;
+    NKikimrPQ::TEvSubDomainStatus SubDomainStatus;
 
     TPartitionGraph PartitionGraph;
     std::vector<ui32> ActivePartitions;

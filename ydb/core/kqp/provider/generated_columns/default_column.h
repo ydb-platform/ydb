@@ -8,10 +8,10 @@ namespace NYql {
 
 struct TTypeAnnotationContext;
 
-// Wraps a raw DEFAULT expression body in a FROM-less SELECT envelope.
+// Wraps a raw DEFAULT expression body in a SELECT over one local empty row.
 TString AssembleDefaultQuery(const TString& exprBody);
 
-// Wraps raw DEFAULT expression bodies in one FROM-less SELECT, using a tuple for batches.
+// Wraps raw DEFAULT expression bodies in one SELECT over a local empty row, using a tuple for batches.
 TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies);
 
 // Checks whether a closed DEFAULT expression can be evaluated as a schema literal.
@@ -21,7 +21,7 @@ bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTr
     TPositionHandle pos, TExprContext& ctx);
 
 // Compiles the raw body of a new DEFAULT into `(lambda '(row) <expr>)`.
-// The lambda argument is an unused empty struct: a DEFAULT expression cannot reference columns.
+// The row argument is available only as a dependency of non-deterministic functions.
 TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     const TColumnExpressionSql& sql);
 
@@ -29,7 +29,7 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
     const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
     TTypeAnnotationContext& types, bool disablePgCompatibility);
 
-// Compiles previously accepted DEFAULT expressions in columnNames order, without checking DDL rules.
+// Compiles stored DEFAULT expressions and checks row usage before binding the write input.
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames, TExprContext& ctx,
     const TColumnExpressionSql& sql);
 

@@ -96,6 +96,9 @@ class TTypedCommandBase
 {
 protected:
     TOptions Options;
+
+    template <class TCommand>
+    static auto MakeOptionsRegistrar(NYTree::TYsonStructRegistrar<TCommand> registrar);
 };
 
 template <class TOptions, class = void>

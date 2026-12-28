@@ -247,9 +247,9 @@ namespace NKikimr::NConveyorComposite {
                 UNIT_ASSERT_VALUES_EQUAL(request->Get()->DatabaseId, "database");
                 UNIT_ASSERT_VALUES_EQUAL(request->Get()->PoolId, "pool");
                 UNIT_ASSERT_VALUES_EQUAL(request->Cookie, request->Get()->QueryId);
-                auto response = std::make_unique<NKqp::NScheduler::TEvQueryResponse>();
+                auto response = NActors::MakeEventUnique<NKqp::NScheduler::TEvQueryResponse>();
                 response->Query = query;
-                Runtime.Send(new NActors::IEventHandle(request->Sender, Scheduler, response.release(), 0, request->Cookie));
+                Runtime.Send(NActors::IEventHandle::Create(request->Sender, Scheduler, response.release(), 0, request->Cookie));
             }
 
             void UnregisterProcess(ui64 processId, ESpecialTaskCategory category = ESpecialTaskCategory::Scan) {

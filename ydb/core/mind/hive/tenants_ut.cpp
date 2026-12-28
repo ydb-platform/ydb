@@ -25,8 +25,8 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         auto& entry = request->ResultSet.emplace_back();
         entry.Path = SplitPath(path);
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-        runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender,
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())), 0);
+        runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.release()))), 0);
 
         TAutoPtr<IEventHandle> handle;
         auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);

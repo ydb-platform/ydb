@@ -1,24 +1,12 @@
-#!/usr/bin/env python3
 """Tests for the cold-start / incremental-resume logic in ``flaky_tests_history.py``.
 
-Run from ``.github/scripts/tests/mute``: ``python3 -m unittest discover -s tests``
-(running from the repo root shadows the installed ``ydb`` package).
+Run from the repository root: ./ya make -t .github/scripts/tests/mute/tests
 """
 import datetime
-import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
-_HERE = Path(__file__).resolve().parent
-_MUTE_DIR = _HERE.parent
-_TESTS_DIR = _MUTE_DIR.parent
-_SCRIPTS_DIR = _TESTS_DIR.parent
-for _p in (str(_TESTS_DIR), str(_SCRIPTS_DIR), str(_SCRIPTS_DIR / 'analytics')):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-import flaky_tests_history as fth  # noqa: E402
+import flaky_tests_history as fth
 
 
 class DetermineStartDateTest(unittest.TestCase):
@@ -41,6 +29,14 @@ class DetermineStartDateTest(unittest.TestCase):
         override = datetime.date(2026, 6, 1)
         start, end = self._call(start_date_override=override, end_date_override=self.end_date)
         self.assertEqual(start, override)
+        self.assertEqual(end, self.end_date)
+
+    def test_today_already_stored_also_reprocesses_yesterday(self):
+        # A run that finishes after midnight is uploaded with yesterday's timestamp.
+        # Once today is stored, resume must still reopen yesterday.
+        with mock.patch.object(fth, 'get_max_date_from_history', return_value=self.end_date):
+            start, end = self._call(end_date_override=self.end_date)
+        self.assertEqual(start, self.end_date - datetime.timedelta(days=1))
         self.assertEqual(end, self.end_date)
 
     def test_recent_history_resumes_without_gap(self):
@@ -83,7 +79,3 @@ class DetermineStartDateTest(unittest.TestCase):
              mock.patch.object(fth, 'get_min_date_from_test_runs', return_value=None):
             start, end = self._call(end_date_override=self.end_date)
         self.assertEqual(start, self.end_date - datetime.timedelta(days=fth.DEFAULT_DAYS_BACK))
-
-
-if __name__ == '__main__':
-    unittest.main()

@@ -1,0 +1,8 @@
+$label = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+$variant_type = EvaluateType(ParseTypeHandle('Variant<' || $label || ':Variant<Int64, Int64>,b:Variant<Int64, Int64>>'));
+
+SELECT
+    DynamicVariant(payload, selector, $variant_type) AS result
+FROM
+    Input
+;

@@ -24,6 +24,9 @@
 #include <yql/essentials/utils/yql_panic.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_vector.h>
 
+#include <optional>
+#include <unordered_map>
+
 namespace NKikimrTxDataShard {
     class TKqpTransaction_TScanTaskMeta;
 }

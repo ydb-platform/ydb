@@ -62,9 +62,9 @@ public:
         const TActorId front = Info->GetActorId(orderNumber);
         for (ui32 attempt = 0; attempt != 100; ++attempt) {
             const TActorId edge = Env.Runtime->AllocateEdgeActor(front.NodeId(), __FILE__, __LINE__);
-            auto event = std::make_unique<IEventHandle>(front, edge, new TEvGetSkeletonState);
+            auto event = IEventHandle::CreateUnique(front, edge, NActors::NewEvent<TEvGetSkeletonState>());
             event->Rewrite(TEvBlobStorage::EvForwardToSkeleton, front);
-            Env.Runtime->Send(event.release(), front.NodeId());
+            Env.Runtime->Send(std::move(event), front.NodeId());
             auto result = Env.WaitForEdgeActorEvent<TEvGetSkeletonStateResult>(edge, false,
                 Env.Runtime->GetClock() + TDuration::Seconds(1));
             Env.Runtime->DestroyActor(edge);
@@ -157,8 +157,8 @@ public:
     void RestartVDisk(ui32 orderNumber) {
         ui32 nodeId, pdiskId;
         std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(Info->GetActorId(orderNumber));
-        Env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {},
-            new TEvBlobStorage::TEvAskRestartVDisk(pdiskId, Info->GetVDiskId(orderNumber))), nodeId);
+        Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {},
+            NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(pdiskId, Info->GetVDiskId(orderNumber))), nodeId);
     }
 
     ui32 CheckReadiness(ui32 orderNumber) {
@@ -166,7 +166,7 @@ public:
         const TActorId edge = Env.Runtime->AllocateEdgeActor(front.NodeId(), __FILE__, __LINE__);
         auto request = std::make_unique<TEvBlobStorage::TEvVCheckReadiness>();
         VDiskIDFromVDiskID(Info->GetVDiskId(orderNumber), request->Record.MutableVDiskID());
-        Env.Runtime->Send(new IEventHandle(front, edge, request.release()), front.NodeId());
+        Env.Runtime->Send(IEventHandle::Create(front, edge, request.release()), front.NodeId());
         auto result = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVCheckReadinessResult>(edge, false,
             Env.Runtime->GetClock() + TDuration::Seconds(5));
         Env.Runtime->DestroyActor(edge);
@@ -242,7 +242,7 @@ public:
     void SendGeneration(const TIntrusivePtr<TBlobStorageGroupInfo>& info) {
         for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
             const TActorId front = info->GetActorId(i);
-            Env.Runtime->Send(new IEventHandle(front, {}, new TEvVGenerationChange(info->GetVDiskId(i), info)),
+            Env.Runtime->Send(IEventHandle::Create(front, {}, NActors::NewEvent<TEvVGenerationChange>(info->GetVDiskId(i), info)),
                 front.NodeId());
         }
         Info = info;
@@ -322,7 +322,7 @@ Y_UNIT_TEST(PDiskErrorClearsLeaderCountersWhileTheNodeIsRunning) {
     UNIT_ASSERT_VALUES_EQUAL(test.GetLeaderCounters(order).IsLeader, 1u);
     ui32 nodeId, pdiskId;
     std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(test.Info->GetActorId(order));
-    test.Env.Runtime->Send(new IEventHandle(EvBecomeError, 0, MakeBlobStoragePDiskID(nodeId, pdiskId),
+    test.Env.Runtime->Send(IEventHandle::Create(EvBecomeError, 0, MakeBlobStoragePDiskID(nodeId, pdiskId),
         {}, nullptr, 0), nodeId);
 
     test.WaitUntil([&] { return !test.CheckReadiness(order); }, "The failed VDisk must leave ready state");
@@ -625,7 +625,7 @@ Y_UNIT_TEST(PersistedVoteRejectsConflictingSameTermRequestAfterRestart) {
         record.SetCookie(12345);
         record.SetTerm(1000);
         const TActorId edge = test.Env.Runtime->AllocateEdgeActor(targetNode, __FILE__, __LINE__);
-        test.Env.Runtime->Send(new IEventHandle(test.Info->GetActorId(targetOrder), edge, request.release()),
+        test.Env.Runtime->Send(IEventHandle::Create(test.Info->GetActorId(targetOrder), edge, request.release()),
             targetNode);
     }
     test.WaitUntil([&] { return crashObserved; }, "A remote vote must be persisted before the simulated crash");
@@ -640,7 +640,7 @@ Y_UNIT_TEST(PersistedVoteRejectsConflictingSameTermRequestAfterRestart) {
     request->Record.CopyFrom(*savedRequest);
     request->Record.SetRunGuid(savedRequest->GetRunGuid() + 1);
     const TActorId edge = test.Env.Runtime->AllocateEdgeActor(targetNode, __FILE__, __LINE__);
-    test.Env.Runtime->Send(new IEventHandle(test.Info->GetActorId(targetOrder), edge, request.release(), 0, 900),
+    test.Env.Runtime->Send(IEventHandle::Create(test.Info->GetActorId(targetOrder), edge, request.release(), 0, 900),
         targetNode);
     auto result = test.Env.WaitForEdgeActorEvent<TRequestVoteResult>(edge, false,
         test.Env.Runtime->GetClock() + TDuration::Seconds(5));

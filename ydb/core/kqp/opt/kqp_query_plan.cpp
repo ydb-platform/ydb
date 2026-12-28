@@ -14,6 +14,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/query_plan/table_label.h>
 #include <ydb/library/formats/arrow/protos/ssa.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <ydb/library/yql/dq/opt/dq_opt.h>
@@ -139,10 +140,17 @@ struct TSerializerCtx {
         , OptimizeCtx(optCtx)
     {}
 
+    NJson::TJsonValue TableLabel(const TKikimrTableDescription& table, const TString& path) const {
+        if (TablesData->IsBoundPath(path)) {
+            return DeferredTableLabel(path, Database);
+        }
+        return table.RelativePath ? *table.RelativePath : path;
+    }
+
     TMap<TString, TTableInfo> Tables;
     TMap<TString, TExprNode::TPtr> BindNameToStage;
     TMap<TString, ui32> StageGuidToId;
-    THashMap<ui32, TVector<std::pair<ui32, ui32>>> ParamBindings;
+    THashMap<std::pair<ui32, TStringBuf>, std::pair<ui32, ui32>> ParamBindings;
     THashSet<ui32> PrecomputePhases;
     TMap<TString, const TExprNode*> OptimizedStages;
     ui32 PlanNodeId = 0;
@@ -257,6 +265,11 @@ public:
         for (ui32 resId = 0; resId < Tx.Results().Size(); ++resId) {
             auto res = Tx.Results().Item(resId);
             auto& planNode = AddPlanNode(phaseNode);
+            if (TxProto.HasVectorExecution()) {
+                // Runtime isolation/resource checks can still select the
+                // ordinary stages retained in this cached plan.
+                planNode.NodeInfo["VectorExecutionCandidate"] = true;
+            }
 
             TStringBuilder typeName;
             if (SerializerCtx.PrecomputePhases.find(TxId) != SerializerCtx.PrecomputePhases.end()) {
@@ -652,7 +665,7 @@ private:
             readInfo.Type = EPlanTableReadType::Lookup;
             TString tablePath(tableLookup.Table().Path().Value());
             auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-            planNode.NodeInfo["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+            planNode.NodeInfo["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
             planNode.NodeInfo["Path"] = tablePath;
 
             readInfo.Columns.reserve(tableLookup.Columns().Size());
@@ -739,6 +752,10 @@ private:
             TVector<TString> readColumns;
             readColumns.reserve(vectorSearch.Columns().Size());
             for (const auto& column : vectorSearch.Columns()) {
+                if (vectorSearch.ScoreColumn().IsValid() && column.Value() == vectorSearch.ScoreColumn().Cast().Value()) {
+                    planNode.NodeInfo["VectorScores"] = true;
+                    continue;
+                }
                 columns.AppendValue(column.Value());
                 readColumns.push_back(TString(column.Value()));
                 if (postingMeta && !postingMeta->Columns.contains(readColumns.back())) {
@@ -747,7 +764,7 @@ private:
             }
 
             if (!covered) {
-                planNode.NodeInfo["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+                planNode.NodeInfo["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
                 planNode.NodeInfo["Path"] = tablePath;
 
                 TTableRead readInfo;
@@ -788,10 +805,21 @@ private:
         Y_ENSURE(false, TStringBuilder() << "unexpected NKikimrMiniKQL::ETypeKind: " << ETypeKind_Name(value.GetType().GetKind()));
     }
 
+    TMaybe<std::pair<ui32, ui32>> FindRangeBinding(const TExprBase& ranges) {
+        // New RBO parameter names do not encode the producing transaction or its result index.
+        if (auto param = ranges.Maybe<TCoParameter>()) {
+            const auto key = std::pair{TxId, param.Cast().Name().Value()};
+            if (auto it = SerializerCtx.ParamBindings.find(key); it != SerializerCtx.ParamBindings.end()) {
+                return it->second;
+            }
+        }
+        return ContainResultBinding(NPlanUtils::PrettyExprStr(ranges));
+    }
+
     struct TReadRangesParams {
         TString TablePath;
         TKqpReadTableExplainPrompt ExplainPrompt;
-        TString RangesDesc;
+        TExprBase Ranges;
 
         bool IncludePointPrefixLen = false;
         THashMap<TString, TString> IndexSelectionInfo;
@@ -800,7 +828,7 @@ private:
     template<typename TColumnsIterator>
     void ProcessReadRangesCommon(const TReadRangesParams& params, TTableRead& readInfo, TOperator& op, TQueryPlanNode& planNode, TColumnsIterator columnsIter) {
         auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, params.TablePath);
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : params.TablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, params.TablePath);
         op.Properties["Path"] = params.TablePath;
         planNode.NodeInfo["Tables"].AppendValue(op.Properties["Table"]);
 
@@ -808,7 +836,7 @@ private:
         auto& columns = op.Properties["ReadColumns"];
         THashSet<TString> addedColumns;
 
-        if (params.RangesDesc == "Void" || params.ExplainPrompt.UsedKeyColumns.empty()) {
+        if (params.Ranges.Maybe<TCoVoid>() || params.ExplainPrompt.UsedKeyColumns.empty()) {
             readInfo.Type = EPlanTableReadType::FullScan;
 
             for (const auto& col : tableData.Metadata->KeyColumnNames) {
@@ -818,7 +846,7 @@ private:
                 columns.AppendValue(rangeDesc);
                 addedColumns.insert(col);
             }
-        } else if (auto maybeResultBinding = ContainResultBinding(params.RangesDesc)) {
+        } else if (auto maybeResultBinding = FindRangeBinding(params.Ranges)) {
             readInfo.Type = EPlanTableReadType::Scan;
 
             auto [txId, resId] = *maybeResultBinding;
@@ -848,10 +876,10 @@ private:
                     }
                 }
             } else {
-                columns.AppendValue(params.RangesDesc);
+                columns.AppendValue(NPlanUtils::PrettyExprStr(params.Ranges));
             }
         } else {
-            Y_ENSURE(false, params.RangesDesc);
+            Y_ENSURE(false, NPlanUtils::PrettyExprStr(params.Ranges));
         }
 
         if (!params.ExplainPrompt.UsedKeyColumns.empty()) {
@@ -1073,7 +1101,6 @@ private:
 
         const auto tablePath = TString(sourceSettings.Table().Path());
         const auto explainPrompt = TKqpReadTableExplainPrompt::Parse(sourceSettings.ExplainPrompt().Cast());
-        const auto rangesDesc = NPlanUtils::PrettyExprStr(sourceSettings.RangesExpr());
 
         TTableRead readInfo;
         TOperator op;
@@ -1081,7 +1108,7 @@ private:
         TReadRangesParams params {
             .TablePath = tablePath,
             .ExplainPrompt = explainPrompt,
-            .RangesDesc = rangesDesc,
+            .Ranges = sourceSettings.RangesExpr(),
             .IncludePointPrefixLen = true,
             .IndexSelectionInfo = TKqpReadTableSettings::Parse(sourceSettings.Settings()).IndexSelectionInfo
         };
@@ -1267,7 +1294,7 @@ private:
             if (settings.Mode().StringValue() != "fill_table") {
                 tablePath = settings.Table().Path().StringValue();
                 const auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-                op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+                op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
                 op.Properties["Path"] = tablePath;
             } else {
                 const auto originalPathNode = GetSetting(settings.Settings().Ref(), "OriginalPath");
@@ -2282,7 +2309,7 @@ private:
 
         TOperator op;
         op.Properties["Name"] = readName;
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
         op.Properties["Path"] = tablePath;
         auto& columns = op.Properties["ReadColumns"];
         for (auto const& col : lookup.Columns()) {
@@ -2300,7 +2327,6 @@ private:
     ui32 Visit(const TKqlReadTableRangesBase& read, TQueryPlanNode& planNode) {
         const auto tablePath = TString(read.Table().Path());
         const auto explainPrompt = TKqpReadTableExplainPrompt::Parse(read);
-        const auto rangesDesc = NPlanUtils::PrettyExprStr(read.Ranges());
 
         TTableRead readInfo;
         TOperator op;
@@ -2308,7 +2334,7 @@ private:
         TReadRangesParams params {
             .TablePath = tablePath,
             .ExplainPrompt = explainPrompt,
-            .RangesDesc = rangesDesc,
+            .Ranges = read.Ranges(),
             .IncludePointPrefixLen = false,
             .IndexSelectionInfo = TKqpReadTableSettings::Parse(read.Settings()).IndexSelectionInfo,
         };
@@ -2376,7 +2402,7 @@ private:
             std::string ColumnName{};
         };
         auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
         op.Properties["Path"] = tablePath;
         planNode.NodeInfo["Tables"].AppendValue(op.Properties["Table"]);
         TVector<TKeyPartRange> scanRangeDescr(tableData.Metadata->KeyColumnNames.size());
@@ -2648,7 +2674,7 @@ void VisitPhysicalTxPlans(TSerializerCtx& serializerCtx, const NKqpProto::TKqpPh
                     auto stage = maybeConnection.Cast().Output().Stage();
                     serializerCtx.BindNameToStage[param.Name().StringValue()] = stage.Ptr();
                     serializerCtx.PrecomputePhases.insert(txId);
-                    serializerCtx.ParamBindings[id].push_back({txId, resultId});
+                    serializerCtx.ParamBindings[{id, param.Name().Value()}] = {txId, resultId};
                 }
             }
         }

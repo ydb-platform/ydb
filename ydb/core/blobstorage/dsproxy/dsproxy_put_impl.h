@@ -138,6 +138,7 @@ public:
         , AccelerationParams(accelerationParams)
         , History(Info)
     {
+        WrittenBeyondBarrier[0] = ev->WrittenBeyondBarrier;
         BlobMap.emplace(ev->Id, Blobs.size());
         Blobs.emplace_back(std::move(*ev), recipient, cookie, std::move(traceId), /*single=*/ true);
 
@@ -170,6 +171,7 @@ public:
             Y_ABORT_UNLESS(msg.HandleClass == putHandleClass);
             Y_ABORT_UNLESS(msg.Tactic == tactic);
             BlobMap.emplace(msg.Id, Blobs.size());
+            WrittenBeyondBarrier[Blobs.size()] = msg.WrittenBeyondBarrier;
             Blobs.emplace_back(std::move(msg), ev->Sender, ev->Cookie, std::move(ev->TraceId), /*single=*/ false);
 
             auto& blob = Blobs.back();
@@ -315,18 +317,84 @@ public:
         return events;
     }
 
-    void ProcessResponse(TEvBlobStorage::TEvVPutResult& msg) {
+    static bool IsValidPutStatus(NKikimrProto::EReplyStatus status) {
+        return status == NKikimrProto::OK || status == NKikimrProto::ALREADY || status == NKikimrProto::ERROR ||
+            status == NKikimrProto::VDISK_ERROR_STATE || status == NKikimrProto::OUT_OF_SPACE;
+    }
+
+    // Returns the request answered by this reply, or nullptr if there is no such request.
+    template<class TRecord>
+    const THistory::TVPutEntry* ValidateResponse(TRecord& record, std::optional<ui64> cookie) {
+        const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
+        const auto* request = History.TakeRequest<THistory::TVPutEntry>(disk, cookie);
+        if (!request) {
+            return nullptr;
+        }
+        const auto& queries = request->Subrequests;
+        auto validate = [&](auto& item, ui32 idx, bool canSucceed) {
+            const auto& id = queries[idx].BlobId;
+            const auto status = item.GetStatus();
+            if (!item.HasStatus() || !item.HasBlobID() || LogoBlobIDFromLogoBlobID(item.GetBlobID()) != id ||
+                    (!canSucceed && (status == NKikimrProto::OK || status == NKikimrProto::ALREADY)) ||
+                    (!IsValidPutStatus(status) && (!cookie || (status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE)))) {
+                if (cookie) {
+                    YDB_LOG_ERROR_COMP(NKikimrServices::BS_PROXY_PUT, "Invalid VDisk put reply",
+                        {"vdisk", disk}, {"item", idx}, {"expected", id});
+                }
+                item.SetStatus(NKikimrProto::ERROR);
+                item.SetErrorReason("Invalid VDisk put reply");
+                LogoBlobIDFromLogoBlobID(id, item.MutableBlobID());
+            }
+        };
+        if constexpr (std::is_same_v<TRecord, NKikimrBlobStorage::TEvVPutResult>) {
+            if (queries.size() != 1) {
+                return nullptr;
+            }
+            validate(record, 0, true);
+        } else {
+            if (queries.size() < 2) {
+                return nullptr;
+            }
+            if (!record.HasStatus() || record.ItemsSize() != queries.size() ||
+                    (!IsValidPutStatus(record.GetStatus()) && record.GetStatus() != NKikimrProto::BLOCKED &&
+                    record.GetStatus() != NKikimrProto::DEADLINE)) {
+                record.SetStatus(NKikimrProto::ERROR);
+                record.ClearItems();
+                for (size_t i = 0; i < queries.size(); ++i) {
+                    record.AddItems();
+                }
+            }
+            // An error of the whole batch applies to every item; mixed results come with OK.
+            const bool canSucceed = record.GetStatus() == NKikimrProto::OK;
+            for (ui32 i = 0; i < queries.size(); ++i) {
+                validate(*record.MutableItems(i), i, canSucceed);
+            }
+        }
+        return request;
+    }
+
+    template<class T>
+    void ProcessResponse(T& msg) {
+        if (ValidateResponse(msg.Record, std::nullopt)) {
+            ProcessValidatedResponse(msg);
+        }
+    }
+
+private:
+    void ProcessValidatedResponse(TEvBlobStorage::TEvVPutResult& msg) {
         ++VPutResponses;
-        ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
+        const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
+        ui32 orderNumber = GetOrderNumber(disk);
+        ProcessResponseCommonPart(msg.Record, disk);
         ProcessResponseBlob(orderNumber, msg.Record);
         History.AddVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
     }
 
-    void ProcessResponse(TEvBlobStorage::TEvVMultiPutResult& msg) {
+    void ProcessValidatedResponse(TEvBlobStorage::TEvVMultiPutResult& msg) {
         ++VMultiPutResponses;
-        ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
+        const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
+        ui32 orderNumber = GetOrderNumber(disk);
+        ProcessResponseCommonPart(msg.Record, disk);
         auto vputResult = History.CreateVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
         for (const auto& item : msg.Record.GetItems()) {
             ProcessResponseBlob(orderNumber, item);
@@ -394,14 +462,15 @@ protected:
     }
 
     template<typename TProtobuf>
-    void ProcessResponseCommonPart(TProtobuf& record) {
+    void ProcessResponseCommonPart(const TProtobuf& record, const TVDiskID& disk) {
         Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
         Y_ABORT_UNLESS(status != NKikimrProto::RACE);
-        if (record.HasStatusFlags()) {
+        const bool normal = Info->IsInNormalState();
+        if (record.HasStatusFlags() && (normal || Info->IsFailRealmIncluded(disk.FailRealm))) {
             StatusFlags.Merge(record.GetStatusFlags());
         }
-        if (record.HasApproximateFreeSpaceShare()) {
+        if (record.HasApproximateFreeSpaceShare() && (normal || Info->IsWriteTargetRealm(disk.FailRealm))) {
             float share = record.GetApproximateFreeSpaceShare();
             if (ApproximateFreeSpaceShare == 0.f || share < ApproximateFreeSpaceShare) {
                 ApproximateFreeSpaceShare = share;

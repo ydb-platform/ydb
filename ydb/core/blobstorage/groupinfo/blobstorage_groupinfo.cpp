@@ -360,10 +360,8 @@ bool TBlobStorageGroupInfo::DecommitBlocksWrites() const {
 
         case NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS:
         case NKikimrBlobStorage::TGroupDecommitStatus::DONE:
-            return true;
-
         case NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING:
-            return true; // TODO(alexvru): accept writes only from BlobDepot agent-processed requests
+            return true;
 
         case NKikimrBlobStorage::TGroupDecommitStatus_E_TGroupDecommitStatus_E_INT_MIN_SENTINEL_DO_NOT_USE_:
         case NKikimrBlobStorage::TGroupDecommitStatus_E_TGroupDecommitStatus_E_INT_MAX_SENTINEL_DO_NOT_USE_:
@@ -701,12 +699,13 @@ TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetGeometryBlobStateWit
     }
 }
 
-ui32 TBlobStorageGroupInfo::GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+ui32 TBlobStorageGroupInfo::GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
+        bool allowNormalOsiris22) const {
     switch (Type.GetErasure()) {
         case TBlobStorageGroupType::ErasureMirror3dc: {
             const auto quorum = TryPrepareBlobQuorum(blobHash);
             Y_ABORT_UNLESS(quorum, "Unsupported mirror-3-dc realm states");
-            return quorum->GetPartsToResurrect(parts, idxInSubgroup);
+            return quorum->GetPartsToResurrect(parts, idxInSubgroup, allowNormalOsiris22);
         }
         case TBlobStorageGroupType::ErasureMirror3of4:
             return NQuorum::GetMirror3of4PartsToResurrect(parts, idxInSubgroup);

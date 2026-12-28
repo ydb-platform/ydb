@@ -29,9 +29,6 @@ private:
     virtual bool DoDeserializeFromProto(const NKikimrArrowAccessorProto::TConstructor& proto) override {
         return Base.DeserializeFromProto(proto);
     }
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& /*item*/) const override {
-        return true;
-    }
 
 public:
     TBinaryDenseConstructor()
@@ -64,9 +61,6 @@ private:
     }
     virtual bool DoDeserializeFromProto(const NKikimrArrowAccessorProto::TConstructor& proto) override {
         return Base.DeserializeFromProto(proto);
-    }
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& /*item*/) const override {
-        return true;
     }
 
 public:

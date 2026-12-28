@@ -343,10 +343,6 @@ void TCommandConfigFetch::Config(TConfig& config) {
         .RequiredArgument("[directory]").StoreResult(&OutDir);
     config.Opts->AddLongOption("strip-metadata", "Strip metadata from config")
         .StoreTrue(&StripMetadata);
-    config.Opts->AddLongOption("dedicated-storage-section", "Fetch dedicated storage section")
-        .StoreTrue(&DedicatedStorageSection);
-    config.Opts->AddLongOption("dedicated-cluster-section", "Fetch dedicated cluster section")
-        .StoreTrue(&DedicatedClusterSection);
     config.Opts->AddLongOption("v2-internal-state", "Fetch all managed internal sections in v1 format (in order to downgrade)")
         .StoreTrue(&FetchInternalState);
     config.Opts->AddLongOption("v2-explicit-sections", "Add explicit sections to control managed entities manually")
@@ -430,26 +426,15 @@ int TCommandConfigFetch::Run(TConfig& config) {
     // if the new Config API is supported, continue with the new API
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
     TString clusterConfig;
-    TString storageConfig;
     TString databaseConfig;
 
     for (const auto& entry : result.GetConfigs()) {
-        std::visit([&](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, NYdb::NConfig::TMainConfigIdentity>) {
-                if (DedicatedClusterSection || !DedicatedStorageSection) {
-                    clusterConfig = entry.Config;
-                }
-            } else if constexpr (std::is_same_v<T, NYdb::NConfig::TStorageConfigIdentity>) {
-                if (DedicatedStorageSection || !DedicatedClusterSection) {
-                    storageConfig = entry.Config;
-                }
-            } else if constexpr (std::is_same_v<T, NYdb::NConfig::TDatabaseConfigIdentity>) {
-                databaseConfig = entry.Config;
-            }
-        }, entry.Identity);
+        if (std::holds_alternative<NYdb::NConfig::TMainConfigIdentity>(entry.Identity)) {
+            clusterConfig = entry.Config;
+        } else if (std::holds_alternative<NYdb::NConfig::TDatabaseConfigIdentity>(entry.Identity)) {
+            databaseConfig = entry.Config;
+        }
     }
-
 
     // TODO: rewrite it in proper way, without stdout and stderr confusion
     if (!clusterConfig.empty()) {
@@ -462,30 +447,10 @@ int TCommandConfigFetch::Run(TConfig& config) {
             // and will get attention that something went horribly wrong
             Cerr << "Unable to bump main config version, returning as-is" << Endl;
         }
-        if (!storageConfig.empty() || !databaseConfig.empty() ||
-            DedicatedStorageSection)
-        {
+        if (!databaseConfig.empty()) {
             Cerr << "cluster config: " << Endl;
         }
         Cout << clusterConfig << Endl;
-    }
-
-    if (!storageConfig.empty()) {
-        try {
-            storageConfig = NYamlConfig::UpgradeStorageConfigVersion(storageConfig);
-        } catch(...) {
-            // it is better to return at least something
-            // because for user it is the only way to get config
-            // user will be unable to reupload this config without manual interaction
-            // and will get attention that something went horribly wrong
-            Cerr << "Unable to bump storage config version, returning as-is" << Endl;
-        }
-        if (!clusterConfig.empty() || !databaseConfig.empty() ||
-            DedicatedClusterSection)
-        {
-            Cerr << "storage config:" << Endl;
-        }
-        Cout << storageConfig << Endl;
     }
 
     if (!databaseConfig.empty()) {
@@ -497,19 +462,16 @@ int TCommandConfigFetch::Run(TConfig& config) {
         // body as-is. Bumping metadata.version here would break the next
         // fetch | edit | replace round-trip — the user would have to manually fix
         // the version before re-submitting. Once a native new-API path lands,
-        // this branch can mirror the cluster/storage branches and call
+        // this branch can mirror the cluster branch and call
         // UpgradeDatabaseConfigVersion.
 
-        if (!clusterConfig.empty() || !storageConfig.empty() ||
-            DedicatedStorageSection || DedicatedClusterSection)
-        {
+        if (!clusterConfig.empty()) {
             Cerr << "database config:" << Endl;
         }
         Cout << databaseConfig << Endl;
     }
 
-    if (clusterConfig.empty() && storageConfig.empty() && databaseConfig.empty())
-    {
+    if (clusterConfig.empty() && databaseConfig.empty()) {
         Cerr << "No config returned." << Endl;
         return EXIT_FAILURE;
     }

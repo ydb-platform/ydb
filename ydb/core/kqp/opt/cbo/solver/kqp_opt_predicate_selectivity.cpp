@@ -501,7 +501,7 @@ double TPredicateSelectivityComputer::ComputeInequalitySelectivity(
     const TExprBase& right,
     EInequalityPredicateType predicate
 ) {
-    if (IsAttribute(right) && IsConstantExprWithParams(left.Ptr())) {
+    if (IsAttribute(right) && Builder.IsConstantWithParams(left)) {
         return ComputeInequalitySelectivity(right, left, GetOppositePredicateType(predicate));
     }
 
@@ -512,9 +512,9 @@ double TPredicateSelectivityComputer::ComputeInequalitySelectivity(
         }
 
         // In case the right side is a constant that can be extracted, compute the selectivity using statistics
-        else if (IsConstantExprWithParams(right.Ptr())) {
+        else if (Builder.IsConstantWithParams(right)) {
             TString attributeName = attribute.GetRef();
-            if (!IsConstantExpr(right.Ptr())) {
+            if (!Builder.IsConstant(right)) {
                 return DefaultInequalitySelectivity(Stats, attributeName);
             }
 
@@ -541,7 +541,7 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
     const TExprBase& left,
     const TExprBase& right
 ) {
-    if (IsAttribute(right) && IsConstantExprWithParams(left.Ptr())) {
+    if (IsAttribute(right) && Builder.IsConstantWithParams(left)) {
         return ComputeEqualitySelectivity(right, left);
     }
 
@@ -552,7 +552,7 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
         }
 
         // In case the right side is a constant that can be extracted, compute the selectivity using statistics
-        else if (IsConstantExprWithParams(right.Ptr())) {
+        else if (Builder.IsConstantWithParams(right)) {
             TString attributeName = attribute.GetRef();
             if (!Stats || !Stats->ColumnStatistics) {
                 return DefaultEqualitySelectivity(Stats, attributeName);
@@ -563,7 +563,7 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
             const bool distinctPreserved = PreservesDistinctValues(left);
             // A Decimal sketch holds the column's own values, which only an exact widening cast keeps
             const bool sketchApplies = distinctPreserved || !columnStats.Type.StartsWith("Decimal");
-            if (IsConstantExpr(right.Ptr())) {
+            if (Builder.IsConstant(right)) {
                 if (columnStats.CountMinSketch && Stats->Nrows && sketchApplies) {
                     TMaybe<ui32> estimation = EstimateEqualityPredicateBySketch(right, columnStats.Type, columnStats.CountMinSketch);
                     if (estimation.Defined()) {
@@ -597,8 +597,8 @@ double TPredicateSelectivityComputer::ComputeComparisonSelectivity(
         }
         // In case the right side is a constant that can be extracted, compute the selectivity using statistics
         // Currently, we just return 0.5 for LIKE str% and 0.1 for LIKE %str% string predicates
-        else if (IsConstantExprWithParams(right.Ptr())) {
-            if (containString && IsConstantExpr(right.Ptr())) { 
+        else if (Builder.IsConstantWithParams(right)) {
+            if (containString && Builder.IsConstant(right)) {
                 return 0.1;
             }
             return 0.5;

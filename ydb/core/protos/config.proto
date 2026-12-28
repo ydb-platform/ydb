@@ -151,6 +151,19 @@ message TActorSystemConfig {
     // Maximum idle coroutine allocation bytes per actor-system worker. Zero disables caching.
     optional uint64 AsyncFrameCacheSizeBytes = 26 [default = 4194304];
 
+    message TInMemoryMetricPool {
+        optional string Name = 1;
+        repeated string Prefix = 2;
+        optional uint64 MemoryBytes = 3;
+        optional uint32 ChunkSizeBytes = 4 [default = 4096];
+        optional uint32 MaxLines = 5;
+        // A private tmpfs file prefix. The node appends its ID to the path.
+        // Leave empty for a volatile heap-backed pool.
+        optional string SharedMemoryPath = 6;
+    }
+    repeated TInMemoryMetricPool InMemoryMetricPool = 27;
+    optional uint64 DefaultMetricPoolBytes = 28 [default = 8388608];
+
     optional bool MonitorStuckActors = 15;
     optional EActorSystemProfile ActorSystemProfile = 16;
 
@@ -607,6 +620,7 @@ message TInterconnectConfig {
     // Prefer the first address of this network interface that has a matching RDMA context.
     // RdmaAddress has priority. Falls back to the local TCP interconnect address when no match is found.
     optional string RdmaInterface = 74;
+    optional uint32 RdmaTrafficClass = 75 [default = 0];
 
     message TV2Config {
         // Enables negotiation of the v2 session during the handshake. This is the ONLY field of TV2Config
@@ -1142,9 +1156,8 @@ message TSqsConfig {
 
     optional THttpServerConfig HttpServerConfig = 4;
 
-    // Turn on queue leaders option
-    optional bool EnableQueueMaster = 6 [default = true]; // TODO: remove
-    optional bool EnableQueueLeader = 68 [default = true];
+    optional bool EnableQueueMaster = 6 [default = true]; // not used, TODO: remove from config
+    optional bool EnableQueueLeader = 68 [default = true]; // not used, TODO: remove from config
 
     // Time to live for queue attributes cache
     optional uint64 QueueAttributesCacheTimeMs = 8 [default = 60000];
@@ -1174,12 +1187,11 @@ message TSqsConfig {
     repeated string MeteringCloudNetCidr = 53;
     repeated string MeteringYandexNetCidr = 54;
 
-    // TODO: remove both
-    optional uint32 MastersDescriberUpdateTimeMs = 17 [default = 10000];
-    optional uint32 MasterConnectTimeoutMs = 18 [default = 10000];
+    optional uint32 MastersDescriberUpdateTimeMs = 17 [default = 10000]; // TODO: remove
+    optional uint32 MasterConnectTimeoutMs = 18 [default = 10000]; // not used, TODO: remove from config
 
     optional uint32 LeadersDescriberUpdateTimeMs = 69 [default = 10000];
-    optional uint32 LeaderConnectTimeoutMs = 70 [default = 10000];
+    optional uint32 LeaderConnectTimeoutMs = 70 [default = 10000]; // not used, TODO: remove from config
 
     optional uint64 MinMessageRetentionPeriodMs = 19 [default = 60000];
 
@@ -1329,7 +1341,7 @@ message TSqsConfig {
 
     optional TYcSearchEventsConfig YcSearchEventsConfig = 66;
     optional TYdbAuthConfig AuthConfig = 67;
-    optional uint64 StartLocalLeaderInflightMax = 71 [default = 500];
+    optional uint64 StartLocalLeaderInflightMax = 71 [default = 500]; // not used, TODO: remove from config
     optional TCloudEventsConfig CloudEventsConfig = 73;
 }
 
@@ -1648,6 +1660,17 @@ message TImmediateControlsConfig {
           MinValue: 0,
           MaxValue: 31536000, // 365 * 86400
           DefaultValue: 60 }];
+
+        optional uint64 ChangesQueueItemsLimit = 26 [(ControlOptions) = {
+            Description: "Override for the change queue items limit",
+            MinValue: 0,
+            MaxValue: 10000000,
+            DefaultValue: 0 }];
+        optional uint64 ChangesQueueBytesLimit = 27 [(ControlOptions) = {
+            Description: "Override for the change queue bytes limit",
+            MinValue: 0,
+            MaxValue: 17179869184,
+            DefaultValue: 0 }];
     }
 
     message TTxLimitControls {
@@ -1817,6 +1840,16 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 1,
             DefaultValue: 1 }];
+        optional uint64 MaxShardsToMerge = 22 [(ControlOptions) = {
+            Description: "Bounds the auto-merge walk: at most this many shards are merged into one operation (the byte caps cannot bound a stretch of empty shards)",
+            MinValue: 2,
+            MaxValue: 100000,
+            DefaultValue: 64 }];
+        optional uint64 SplitMergeInFlightLimit = 23 [(ControlOptions) = {
+            Description: "Default in-flight limit for split/merge operations when not explicitly configured via InFlightCounterConfig",
+            MinValue: 1,
+            MaxValue: 100000,
+            DefaultValue: 500 }];
     }
 
     message TTCMallocControls {
@@ -2663,13 +2696,13 @@ message TImmediateControlsConfig {
                 Description: "Enable Kesus export",
                 MinValue: 0,
                 MaxValue: 1,
-                DefaultValue: 0 }];
+                DefaultValue: 1 }];
 
             optional uint64 EnableKesusImport = 12 [(ControlOptions) = {
                 Description: "Enable Kesus import",
                 MinValue: 0,
                 MaxValue: 1,
-                DefaultValue: 0 }];
+                DefaultValue: 1 }];
 
             optional uint64 EnableSecretsExport = 13 [(ControlOptions) = {
                 Description: "Enable secret export",
@@ -2766,6 +2799,15 @@ message TImmediateControlsConfig {
             DefaultValue: 16 }];
     }
     optional TViewerControls ViewerControls = 24;
+
+    message TReplicationControls {
+        optional uint64 DoneCommitTimeoutSeconds = 1 [(ControlOptions) = {
+            Description: "Time a GLOBAL replication waits on DONE to commit the changes its workers received",
+            MinValue: 0,
+            MaxValue: 86400,
+            DefaultValue: 30 }];
+    }
+    optional TReplicationControls ReplicationControls = 25;
 };
 
 message TMeteringConfig {
@@ -3064,6 +3106,7 @@ message THiveConfig {
     optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
     optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
     optional uint64 NodeRestartPenaltyCooldownSeconds = 104 [default = 600, (ParamDescription) = "Time after the most recent node restart during which the restart count can reduce placement priority, in seconds. Zero disables this penalty."];
+    optional uint32 ReassignRecoveryInflight = 105 [default = 100, (ParamDescription) = "Maximum number of tablets whose pending storage group assignments or storage blocks Hive resumes concurrently after restart. Zero is treated as one."];
 }
 
 message THealthCheckConfig {
@@ -3262,6 +3305,9 @@ message TColumnShardConfig {
 
     optional TDeferredPortionLoadingSettings DeferredPortionLoadingSettings = 80;
     optional uint32 SubColumnsHeaderPrefetchBytes = 81 [default = 4096];
+    // A write is rejected if a row it produces takes more uncompressed bytes than this, 0 means no limit.
+    // The default is under the 8 MiB blob limit: a serialized value takes more bytes than the value itself.
+    optional uint64 MaxRowSizeBytes = 82 [default = 8192000];
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from
@@ -3824,6 +3870,10 @@ message TUdfStoreConfig {
     // When a node that stopped registering is forgotten, together with the
     // platform it was the last representative of.
     optional uint32 WasmCompileWorkerRetentionSeconds = 16 [default = 86400];
+
+    // Allow WASM modules to import functions from trusted NATIVE_UNSAFE libraries.
+    // Requires both EnableWasmUdf and EnableUnsafeNativeUdf.
+    optional bool EnableWasmNativeHostImports = 17 [default = false];
 }
 
 // Local path-prefix aliases. Rules are ordered and take effect on node restart.

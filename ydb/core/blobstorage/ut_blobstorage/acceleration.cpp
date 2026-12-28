@@ -66,7 +66,7 @@ Y_UNIT_TEST_SUITE(Acceleration) {
             }
 
             Env->Runtime->WrapInActorContext(Edge, [&] {
-                SendToBSProxy(Edge, GroupId, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+                SendToBSProxy(Edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
             });
             auto res = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(Edge, false, TInstant::Max());
 
@@ -76,7 +76,7 @@ Y_UNIT_TEST_SUITE(Acceleration) {
                     TQueueId::GetAsyncRead }) {
                 Ctest << "Send TEvGetQueuesInfo " << queueId << Endl;
                 Env->Runtime->WrapInActorContext(Edge, [&] {
-                    SendToBSProxy(Edge, GroupId, new TEvGetQueuesInfo(queueId));
+                    SendToBSProxy(Edge, GroupId, NActors::NewEvent<TEvGetQueuesInfo>(queueId));
                 });
                 auto res = Env->WaitForEdgeActorEvent<TEvQueuesInfo>(Edge, false, TInstant::Max());
                 Ctest << "Get TEvQueuesInfo " << res->Get()->ToString() << Endl;
@@ -137,7 +137,7 @@ Y_UNIT_TEST_SUITE(Acceleration) {
             TString data = MakeData(1024);
             auto put = [&](TLogoBlobID blobId, bool timeout) {
                 ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                    TEvBlobStorage::TEvPut* ev = new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max());
+                    TEvBlobStorage::TEvPut* ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
                     if (verboseHandlers) {
                         Ctest << TAppData::TimeProvider->Now() << " Send TEvPut# " << ev->ToString() << Endl;
                     }
@@ -233,13 +233,13 @@ Y_UNIT_TEST_SUITE(Acceleration) {
             TString data = MakeData(1024);
             auto putAndGet = [&](TLogoBlobID blobId, bool timeout) {
                 ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                    SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()));
+                    SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max()));
                 });
                 auto putRes = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
                 UNIT_ASSERT_VALUES_EQUAL(putRes->Get()->Status, NKikimrProto::OK);
 
                 ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                    SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvGet(blobId, 0, data.size(), TInstant::Max(), handleClass));
+                    SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blobId, 0, data.size(), TInstant::Max(), handleClass));
                 });
                 auto getRes = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(ctx.Edge, false,
                         timeout ? (TAppData::TimeProvider->Now() + waitTime) : TInstant::Max());
@@ -288,7 +288,7 @@ Y_UNIT_TEST_SUITE(Acceleration) {
 
             Ctest << " ------------------- Send TEvPut# " << i << " ------------------- " << Endl;
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()));
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max()));
             });
             auto res = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -303,7 +303,7 @@ Y_UNIT_TEST_SUITE(Acceleration) {
         for (ui32 i = 0; i < requests; ++i) {
             TLogoBlobID blobId = TLogoBlobID(1, 1, 1, 1, data.size(), ++cookie);
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()));
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max()));
             });
 
             blobs.push_back(blobId);
@@ -313,7 +313,7 @@ Y_UNIT_TEST_SUITE(Acceleration) {
 
         for (const auto& blobId : blobs) {
             ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
-                SendToBSProxy(ctx.Edge, ctx.GroupId, new TEvBlobStorage::TEvGet(blobId, 0, data.size(), TInstant::Max(),
+                SendToBSProxy(ctx.Edge, ctx.GroupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blobId, 0, data.size(), TInstant::Max(),
                         NKikimrBlobStorage::AsyncRead));
             });
             auto res = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(ctx.Edge, false, TInstant::Max());

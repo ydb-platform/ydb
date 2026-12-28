@@ -8,7 +8,6 @@
 
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common_tx.h>
-#include <ydb/core/tx/datashard/ut_common/database_freeze.h>
 
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
@@ -842,48 +841,6 @@ Y_UNIT_TEST_SUITE(AsyncIndexChangeExchange) {
         ExecSQL(server, sender, "UPSERT INTO `/Root/Table` (pkey, ikey) VALUES (2, 20);");
         WaitForContent(server, "/Root/Table/by_ikey/indexImplTable",
             "ikey = 10, pkey = 1\nikey = 20, pkey = 2");
-    }
-
-    Y_UNIT_TEST(DatabaseFreezeDrainsAsyncIndexBeforeClosingItsInput) {
-        using namespace NDataShard::NTest;
-        using TStage = NKikimrTxDataShard::TDatabaseFreezeState;
-        TPortManager pm;
-        TServer::TPtr server = new TServer(TServerSettings(pm.GetPort(2134))
-            .SetDomainName("Root").SetUseRealThreads(false).SetEnableDataColumnForIndexTable(true));
-        auto& runtime = *server->GetRuntime();
-        const auto sender = runtime.AllocateEdgeActor();
-        InitRoot(server, sender);
-        const auto [baseShards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", TableWithIndex(SimpleAsyncIndex()));
-        const auto indexShards = GetTableShards(server, sender, "/Root/Table/by_ikey/indexImplTable");
-        const TPathId domain(tableId.PathId.OwnerId, 1);
-        TBlockEvents<TEvChangeExchange::TEvApplyRecords> apply(runtime);
-        ExecSQL(server, sender, "UPSERT INTO `/Root/Table` (pkey, ikey) VALUES (1, 10);");
-        runtime.WaitFor("pending async index record", [&] { return !apply.empty(); });
-        auto lateApply = MakeHolder<TEvChangeExchange::TEvApplyRecords>();
-        lateApply->Record.CopyFrom(apply.front()->Get()->Record);
-
-        for (const auto shard : {baseShards.at(0), indexShards.at(0)}) {
-            WaitDatabaseFreezeStage(runtime, shard, tableId.PathId.OwnerId, domain, 1, TStage::FENCE_WRITES);
-        }
-        const auto pending = SendDatabaseFreeze(runtime, baseShards.at(0), tableId.PathId.OwnerId,
-            domain, 1, TStage::DRAIN_INDEXES);
-        UNIT_ASSERT(!pending.GetReady());
-        apply.Stop().Unblock();
-        for (const auto stage : {TStage::DRAIN_INDEXES, TStage::DRAIN_CDC}) {
-            for (const auto shard : {baseShards.at(0), indexShards.at(0)}) {
-                WaitDatabaseFreezeStage(runtime, shard, tableId.PathId.OwnerId, domain, 1, stage);
-            }
-        }
-        WaitForContent(server, "/Root/Table/by_ikey/indexImplTable", "ikey = 10, pkey = 1");
-        runtime.SendToPipe(indexShards.at(0), sender, lateApply.Release(), 0, GetPipeConfigWithRetries());
-        const auto rejected = runtime.GrabEdgeEventRethrow<TEvChangeExchange::TEvStatus>(sender);
-        UNIT_ASSERT_VALUES_EQUAL(ui32(rejected->Get()->Record.GetStatus()), ui32(NKikimrChangeExchange::TEvStatus::STATUS_REJECT));
-        UNIT_ASSERT_VALUES_EQUAL(ui32(rejected->Get()->Record.GetReason()), ui32(NKikimrChangeExchange::TEvStatus::REASON_WRONG_STATE));
-        for (const auto shard : {baseShards.at(0), indexShards.at(0)}) {
-            WaitDatabaseFreezeStage(runtime, shard, tableId.PathId.OwnerId, domain, 2, TStage::OPEN);
-        }
-        ExecSQL(server, sender, "UPSERT INTO `/Root/Table` (pkey, ikey) VALUES (2, 20);");
-        WaitForContent(server, "/Root/Table/by_ikey/indexImplTable", "ikey = 10, pkey = 1\nikey = 20, pkey = 2");
     }
 
     Y_UNIT_TEST(ShouldNotReorderChangesOnRace) {
@@ -3066,14 +3023,14 @@ Y_UNIT_TEST_SUITE(Cdc) {
         });
         if (removeWaitingRecord) {
             keepRecords.Stop().Unblock();
-            runtime.Send(new IEventHandle(shardActor, cdcSender,
-                new NChangeExchange::TEvChangeExchange::TEvRemoveRecords(TVector<ui64>{*waitingOrder})), 0, true);
+            runtime.Send(IEventHandle::Create(shardActor, cdcSender,
+                NActors::NewEvent<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>(TVector<ui64>{*waitingOrder})), 0, true);
             runtime.WaitFor("forget removed body without waiting for visibility", [&] {
                 return forgotten;
             }, TDuration::Seconds(5));
         } else {
-            runtime.Send(new IEventHandle(shardActor, cdcSender,
-                new NChangeExchange::TEvChangeExchange::TEvRequestRecords(
+            runtime.Send(IEventHandle::Create(shardActor, cdcSender,
+                NActors::NewEvent<NChangeExchange::TEvChangeExchange::TEvRequestRecords>(
                     TVector<NChangeExchange::TEvChangeExchange::TEvRequestRecords::TRecordInfo>{*firstRecord})),
                 0, true);
             runtime.WaitFor("earlier body while later CDC is waiting", [&] {
@@ -4749,8 +4706,8 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 // fail the first page load of the scan (e.g. NODATA from a degraded group)
                 if (scanStarted && !failedLoads && runtime.FindActorName(ev->GetRecipientRewrite()) == "TABLET_OPS_HOST_A") {
                     auto* msg = ev->Get<NSharedCache::TEvResult>();
-                    ev = new IEventHandle(ev->Recipient, ev->Sender,
-                        new NSharedCache::TEvResult(msg->PageCollection, NKikimrProto::NODATA, msg->Cookie),
+                    ev = IEventHandle::Create(ev->Recipient, ev->Sender,
+                        NActors::NewEvent<NSharedCache::TEvResult>(msg->PageCollection, NKikimrProto::NODATA, msg->Cookie),
                         0, ev->Cookie);
                     ++failedLoads;
                 }
@@ -4975,7 +4932,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
 
         TQuery PrepareQuery(const TString& sql) {
-            auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
             auto& query = *request->Record.MutableRequest();
             query.SetSessionId(Session);
             query.SetDatabase("/Root");
@@ -6208,8 +6165,8 @@ Y_UNIT_TEST_SUITE(Cdc) {
         void DisconnectStalledPartition() {
             UNIT_ASSERT(Stalled);
             using TWriter = NPQ::TEvPartitionWriter;
-            Runtime.Send(new IEventHandle(Stalled, Edge,
-                new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+            Runtime.Send(IEventHandle::Create(Stalled, Edge,
+                NActors::NewEvent<TWriter::TEvDisconnected>(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
         }
 
         TTestActorRuntime& Runtime;
@@ -6247,7 +6204,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         heartbeat.mutable_unknown_fields()->AddLengthDelimited(1, TString(80_KB, 'x'));
         const auto body = heartbeat.SerializeAsString();
         auto enqueue = [&](ui64 order) {
-            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords({ { order, streamId, body.size() } })), 0, true);
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvEnqueueRecords>(TVector<TExchange::TEvEnqueueRecords::TRecordInfo>{ { order, streamId, body.size() } })), 0, true);
         };
         auto supplyBody = [&](ui64 order) {
             auto request = runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(5));
@@ -6255,7 +6212,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.front().Order, order);
             auto record = TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat).WithOrder(order).WithStep(order).WithBody(body).Build();
-            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords({ record })), 0, true);
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvRecords>(TVector<NKikimr::NChangeExchange::IChangeRecord::TPtr>{ record })), 0, true);
         };
 
         enqueue(1);
@@ -6306,7 +6263,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         for (ui64 order = 1; order <= heartbeatCount; ++order) {
             enqueued.emplace_back(order, streamId, 0);
         }
-        runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords(std::move(enqueued))), 0, true);
+        runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvEnqueueRecords>(std::move(enqueued))), 0, true);
 
         ui64 supplied = 0;
         auto supplyBodies = [&] {
@@ -6321,7 +6278,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 records.push_back(TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat)
                     .WithOrder(info.Order).WithStep(info.Order).Build());
             }
-            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords(std::move(records))), 0, true);
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvRecords>(std::move(records))), 0, true);
         };
 
         supplyBodies();
@@ -6831,8 +6788,8 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 // Disconnect two consecutive writers before they can send the same record.
                 failures.push_back(runtime.GetCurrentMonotonicTime());
                 using TWriter = NPQ::TEvPartitionWriter;
-                runtime.Send(new IEventHandle(ev->Recipient, edge,
-                    new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+                runtime.Send(IEventHandle::Create(ev->Recipient, edge,
+                    NActors::NewEvent<TWriter::TEvDisconnected>(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
                 ev.Reset();
             }
         });
@@ -7193,6 +7150,58 @@ Y_UNIT_TEST_SUITE(Cdc) {
 
     Y_UNIT_TEST(MustNotLoseSchemaSnapshotWithVolatileTx) {
         MustNotLoseSchemaSnapshot(true);
+    }
+
+    void RunInternalAlterTable(TServer::TPtr server,
+            const std::function<void(NKikimrSchemeOp::TTableDescription&)>& fillAlter)
+    {
+        auto& runtime = *server->GetRuntime();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        auto& desc = *tx.MutableAlterTable();
+        desc.SetName("Table");
+        fillAlter(desc);
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        const auto proposed = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(proposed->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+        WaitTxNotification(server, sender, proposed->Get()->Record.GetTxId());
+    }
+
+    Y_UNIT_TEST(ShouldNotSendReplicatedChangesToChangefeedWhenTableHasAsyncIndex) {
+        // given
+        TPortManager portManager;
+        TServerSettings settings(portManager.GetPort(2134), {}, DefaultPQConfig());
+        settings.SetUseRealThreads(false).SetDomainName("Root");
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", SimpleTable()
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}}));
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+        RunInternalAlterTable(server, [](NKikimrSchemeOp::TTableDescription& desc) {
+            auto& config = *desc.MutableReplicationConfig();
+            config.SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+            config.SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
+        });
+        const auto shard = GetTableShards(server, edgeActor, "/Root/Table").at(0);
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> enqueues(runtime);
+
+        // when
+        ApplyChanges(server, shard, ResolveTableId(server, edgeActor, "/Root/Table"), "source", {
+            TChange{.Offset = 0, .WriteTxId = 0, .Key = 1, .Value = 10},
+        });
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(enqueues.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(enqueues.front()->Get()->Records.size(), 1u);
     }
 
     template <typename TPrepareFunc, typename TTestFunc>
@@ -7681,7 +7690,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
     {
         UNIT_ASSERT(!columns.column().empty());
         auto& runtime = *server->GetRuntime();
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, new TEvTxUserProxy::TEvAllocateTxId()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()));
         const auto buildId = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(sender)->Get()->TxId;
         const auto& first = columns.column(0);
         auto request = CreateBuildColumnRequest(buildId, "/Root", "/Root/Table",
@@ -7893,6 +7902,30 @@ Y_UNIT_TEST_SUITE(Cdc) {
         TTableId TableId;
         ui64 Shard;
     };
+
+    Y_UNIT_TEST(BuildSequenceAndPgLiteral) {
+        TColumnBuildCdcFixture fixture;
+        auto& flags = fixture.Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableTablePgTypes(true);
+        flags.SetDisablePgCompatibility(false);
+        fixture.Write("UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+
+        const TString text(80, 'x');
+        Ydb::TypedValue literal;
+        literal.mutable_type()->mutable_pg_type()->set_type_name("pgtext");
+        literal.mutable_value()->set_bytes_value(text);
+
+        NKikimrIndexBuilder::TColumnBuildSettings columns;
+        AddColumnToBuild(columns, "label", literal);
+        auto* sequence = columns.add_column();
+        sequence->SetColumnName("id");
+        sequence->set_default_from_sequence("seq");
+        sequence->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+        const auto buildId = fixture.BuildColumns(columns);
+        WaitTxNotification(fixture.Server, fixture.Sender, buildId);
+        fixture.CheckRows(TStringBuilder() << "key = 1, value = 10, label = " << text.Quote() << ", id = 1\n");
+    }
 
     struct TColumnBuildStreamExpectation {
         TCdcStream Stream;

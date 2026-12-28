@@ -10,6 +10,17 @@ from ydb.apps.bridge_skipper.ydbd_mock.lib.topology import Policies, Timings, To
 
 
 class DefaultsTest(unittest.TestCase):
+    def test_per_pile_rejects_unknown_names(self):
+        with self.assertRaisesRegex(TopologyError, "wset"):
+            Topology(["east", "west"], {"east": 5, "wset": 7})
+        with self.assertRaisesRegex(TopologyError, "wset"):
+            Topology.from_yaml("piles: [east, west]\nper_pile: {east: 5, wset: 7}")
+
+    def test_per_pile_preserves_defaults_for_omitted_piles(self):
+        t = Topology.from_yaml("piles: [east, west]\nper_pile: {east: 5}")
+        self.assertEqual(t.nodes_per_pile, {"east": 5, "west": 3})
+        self.assertEqual(t.static_quorum, {"east": 3, "west": 2})
+
     def test_static_quorum_defaults_to_majority_and_can_be_overridden(self):
         t = Topology(["a", "b"], {"a": 4, "b": 3}, static_quorum={"b": 3})
         self.assertEqual(t.static_quorum, {"a": 3, "b": 3})
@@ -87,6 +98,21 @@ class FreePortsTest(unittest.TestCase):
 
 
 class ValidationTest(unittest.TestCase):
+    def test_duplicate_node_labels_across_piles(self):
+        with self.assertRaisesRegex(TopologyError, "duplicate node label 'node-1'"):
+            Topology(pile_names=["a", "b"], nodes_per_pile=1, label_format="node-{n}")
+
+    def test_duplicate_node_labels_within_pile(self):
+        with self.assertRaisesRegex(TopologyError, "duplicate node label 'a'"):
+            Topology(pile_names=["a"], nodes_per_pile=2, label_format="{pile}")
+
+    def test_unique_node_labels_without_pile_name(self):
+        t = Topology(pile_names=["a"], nodes_per_pile=2, label_format="node-{n}")
+        self.assertEqual(set(t.endpoint_map()), {"node-1", "node-2"})
+        for node in t.all_nodes():
+            self.assertEqual(t.node_by_label(node.label), node)
+            self.assertEqual(t.endpoint_map()[node.label], node.endpoint)
+
     def test_rejects_bad_input(self):
         bad = [
             dict(pile_names=[]),
@@ -175,6 +201,7 @@ class SerializationTest(unittest.TestCase):
         self.assertEqual(again.endpoint_map(), t.endpoint_map())
         self.assertEqual(again.timings.promote_delay, 0.1)
         self.assertEqual(again.policies.admin_token, "t")
+        self.assertIs(again.policies.auto_blame_dead_piles, False)
 
     def test_save_and_load(self):
         with tempfile.TemporaryDirectory() as d:

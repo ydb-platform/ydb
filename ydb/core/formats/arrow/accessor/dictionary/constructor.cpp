@@ -12,6 +12,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/cast.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/table.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NDictionary {
 
@@ -54,8 +55,8 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
             << " reason: " << resultDictionary.status().ToString()
             << " original data: " << Base64Encode(TString(blobDictionary.data(), blobDictionary.size())));
     }
-    auto rbDictionary = TStatusValidator::GetValid(resultDictionary);
-    YDB_LOG_VERIFY(rbDictionary->num_columns() == 1);
+    auto rbDictionary = TStatusValidator::GetValidOrThrow(resultDictionary);
+    YDB_LOG_VERIFY_OR_THROW(rbDictionary->num_columns() == 1);
 
     const std::shared_ptr<arrow::DataType> type = GetTypeByVariantsCount(rbDictionary->num_rows());
     auto schemaPositions = std::make_shared<arrow::Schema>(arrow::FieldVector({ std::make_shared<arrow::Field>("val", type) }));
@@ -69,8 +70,8 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
             << " reason: " << resultPositions.status().ToString()
             << " original data: " << Base64Encode(TString(blobPositions.data(), blobPositions.size())));
     }
-    auto rbPositions = TStatusValidator::GetValid(resultPositions);
-    YDB_LOG_VERIFY(rbPositions->num_columns() == 1);
+    auto rbPositions = TStatusValidator::GetValidOrThrow(resultPositions);
+    YDB_LOG_VERIFY_OR_THROW(rbPositions->num_columns() == 1);
 
     return std::make_shared<NArrow::NAccessor::TDictionaryArray>(rbDictionary->column(0), rbPositions->column(0));
 }
@@ -102,7 +103,7 @@ TBlobWithAdditionalAccessorData TConstructor::DoSerializeToBlobAndMeta(
     const std::shared_ptr<arrow::DataType> requiredPositionsType = GetTypeByVariantsCount(arrDictionary->length());
     if (!arrPositions->type()->Equals(*requiredPositionsType)) {
         auto castResult = arrow::compute::Cast(*arrPositions, requiredPositionsType);
-        YDB_LOG_VERIFY(castResult.ok(),
+        YDB_LOG_VERIFY_OR_THROW(castResult.ok(),
             {"error", castResult.status()});
         arrPositions = std::move(*castResult);
     }
@@ -129,12 +130,12 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstruct(
     }
     auto schema = std::make_shared<arrow::Schema>(arrow::FieldVector({ std::make_shared<arrow::Field>("val", externalInfo.GetColumnType()) }));
     auto chunked = originalArray->GetChunkedArray();
-    YDB_LOG_VERIFY(chunked->type()->id() == originalArray->GetDataType()->id());
+    YDB_LOG_VERIFY_OR_THROW(chunked->type()->id() == originalArray->GetDataType()->id());
     std::unique_ptr<arrow::ArrayBuilder> builderRecords;
     std::unique_ptr<arrow::ArrayBuilder> builderVariants = NArrow::MakeBuilder(originalArray->GetDataType());
     std::vector<i32> records;
     std::vector<i32> remap;
-    YDB_LOG_VERIFY(SwitchType(chunked->type()->id(), [&](const auto type) {
+    YDB_LOG_VERIFY_OR_THROW(SwitchType(chunked->type()->id(), [&](const auto type) {
         if constexpr (type.IsAppropriate) {
             bool hasNulls = false;
             std::map<typename decltype(type)::ValueType, ui32> indexByValue;
@@ -158,10 +159,10 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstruct(
             {
                 auto* builder = type.CastBuilder(builderVariants.get());
                 for (auto&& i : indexByValue) {
-                    TStatusValidator::Validate(builder->Append(i.first));
+                    TStatusValidator::ValidateOrThrow(builder->Append(i.first));
                 }
                 if (hasNulls) {
-                    TStatusValidator::Validate(builder->AppendNull());
+                    TStatusValidator::ValidateOrThrow(builder->AppendNull());
                 }
             }
             const ui32 variantsCount = indexByValue.size() + (hasNulls ? 1 : 0);
@@ -174,22 +175,22 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstruct(
             }
             return true;
         }
-        YDB_LOG_VERIFY(false,
+        YDB_LOG_VERIFY_OR_THROW(false,
             {"type", originalArray->GetDataType()->ToString()});
         return false;
     }));
-    YDB_LOG_VERIFY(records.size() == originalArray->GetRecordsCount());
-    YDB_LOG_VERIFY(SwitchType(builderRecords->type()->id(), [&](const auto type) {
+    YDB_LOG_VERIFY_OR_THROW(records.size() == originalArray->GetRecordsCount());
+    YDB_LOG_VERIFY_OR_THROW(SwitchType(builderRecords->type()->id(), [&](const auto type) {
         auto* builder = type.CastBuilder(builderRecords.get());
         if constexpr (type.IsIndexType()) {
             using CType = typename decltype(type)::ValueType;
             for (auto&& r : records) {
                 if (r < 0) {
-                    TStatusValidator::Validate(builder->AppendNull());
+                    TStatusValidator::ValidateOrThrow(builder->AppendNull());
                 } else {
-                    YDB_LOG_VERIFY((ui32)r < remap.size());
-                    YDB_LOG_VERIFY(remap[r] >= 0);
-                    TStatusValidator::Validate(builder->Append((CType)remap[r]));
+                    YDB_LOG_VERIFY_OR_THROW((ui32)r < remap.size());
+                    YDB_LOG_VERIFY_OR_THROW(remap[r] >= 0);
+                    TStatusValidator::ValidateOrThrow(builder->Append((CType)remap[r]));
                 }
             }
             return true;
@@ -224,8 +225,8 @@ TConclusion<std::shared_ptr<arrow::Array>> TConstructor::BuildDictionaryOnlyRead
         return TConclusionStatus::Fail(TStringBuilder{}
             << "dictionary-only deserialization failed: " << result.status().ToString());
     }
-    auto rb = TStatusValidator::GetValid(result);
-    YDB_LOG_VERIFY(rb->num_columns() == 1);
+    auto rb = TStatusValidator::GetValidOrThrow(result);
+    YDB_LOG_VERIFY_OR_THROW(rb->num_columns() == 1);
     return rb->column(0);
 }
 
@@ -239,7 +240,7 @@ std::shared_ptr<arrow::FixedWidthType> TConstructor::GetTypeByVariantsCount(cons
     if (count <= Max<ui32>()) {
         return std::static_pointer_cast<arrow::FixedWidthType>(arrow::uint32());
     }
-    YDB_LOG_VERIFY(false);
+    YDB_LOG_VERIFY_OR_THROW(false);
     return nullptr;
 }
 

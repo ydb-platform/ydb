@@ -295,6 +295,8 @@ TConfig ParseConfig(TStringBuf yaml) {
             }
         }
         result.Timing.SelfCheckClientTimeout = result.Timing.SelfCheckOperationTimeout + ClientDeadlineMargin;
+        Require(result.Timing.MutationOperationTimeout <= TDuration::Max() - ClientDeadlineMargin,
+            "mutation_operation_timeout_seconds is too large for the client deadline");
         result.Timing.MutationClientTimeout = result.Timing.MutationOperationTimeout + ClientDeadlineMargin;
         if (const auto node = root["health_endpoints_per_pile"]) {
             result.HealthEndpointsPerPile = UInt32(node, "health_endpoints_per_pile");

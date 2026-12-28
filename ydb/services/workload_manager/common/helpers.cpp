@@ -3,6 +3,8 @@
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/path.h>
 
+#include <ydb/services/workload_manager/events.h>
+
 namespace NKikimr::NWorkloadManager {
 
 TString DatabaseIdToDatabase(TStringBuf databaseId) {
@@ -38,6 +40,17 @@ NYql::TIssues GroupIssues(const NYql::TIssues& issues, const TString& message) {
             rootIssue.SetCode(issue.GetCode(), issue.GetSeverity());
         }
         rootIssue.AddSubIssue(MakeIntrusive<NYql::TIssue>(issue));
+    }
+
+    // Admission may tolerate a space error only when all failing operations ran out of space.
+    // Check the original issues, since a tablet can attach other codes as details.
+    if (TEvContinueRequest::IsDiskFullIssue(rootIssue)) {
+        for (const auto& issue : issues) {
+            if (issue.GetSeverity() <= NYql::TSeverityIds::S_ERROR && !TEvContinueRequest::IsDiskFullIssue(issue)) {
+                rootIssue.SetCode(issue.GetCode(), rootIssue.GetSeverity());
+                break;
+            }
+        }
     }
 
     return { rootIssue };

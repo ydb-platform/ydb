@@ -75,8 +75,8 @@ void TStrategyBase::EvaluateCurrentLayout(TLogContext &logCtx, TBlobState &state
                 altruisticLayout.AddItem(diskIdx, partIdx, info.Type);
             }
         } else if (diskEvaluation == EDE_LOST) {
-            // The disk is not replicated yet, consider it totally broken as there cant be more than
-            // 'handoff' unreplicated disks at any given moment and it's safe to ignore these disks.
+            // The disk is not replicated yet, consider it totally broken: normally there are no more than 'handoff'
+            // unreplicated disks at any given moment, and it's safe to ignore these disks; see below for the other case.
             // If there are some error disks at the same moment, the group should be actually disintegrated.
         } else {
             for (ui32 partIdx = beginPartIdx; partIdx < endPartIdx; ++partIdx) {
@@ -124,6 +124,15 @@ void TStrategyBase::EvaluateCurrentLayout(TLogContext &logCtx, TBlobState &state
     *optimisticState = info.BlobState(optimisticReplicas, errorDisks + lostDisks);
     *altruisticState = info.BlobState(altruisticReplicas, lostDisks);
 
+    const ui32 maxFailedDisks = Min(info.Type.ParityParts(), info.Type.Handoff());
+    if (lostDisks > maxFailedDisks && altruisticReplicas >= info.Type.MinimalRestorablePartCount()) {
+        // There are more lost disks than the group may have, but the other ones may still have enough parts to restore the
+        // blob, so it's up to these parts, and not to the number of failed disks, whether it can be read.
+        *pessimisticState = info.BlobState(pessimisticReplicas, maxFailedDisks);
+        *optimisticState = info.BlobState(optimisticReplicas, maxFailedDisks);
+        *altruisticState = info.BlobState(altruisticReplicas, maxFailedDisks);
+    }
+
     DSP_LOG_DEBUG_SX(logCtx, "BPG44", "Id# " << state.Id.ToString()
         << " considerSlowAsError# " << considerSlowAsError
         << " Parts# {" << parts << '}'
@@ -152,9 +161,10 @@ bool TStrategyBase::IsUnrecoverableAltruistic(TBlobStorageGroupInfo::EBlobState 
 std::optional<EStrategyOutcome> TStrategyBase::SetAbsentForUnrecoverableAltruistic(
         TBlobStorageGroupInfo::EBlobState recoveryState, TBlobState &state, const TBlobStorageGroupInfo &info) {
     if (IsUnrecoverableAltruistic(recoveryState)) {
-        // with more disks not replicated yet than the group may have, the state is disintegrated, as the error domains
-        // are counted, even when the parts read are enough to restore the blob, so it is not absent then; otherwise it
-        // is taken for the absent one, as disks being replicated rely on such answers to get rid of phantom blobs
+        // with more disks not replicated yet than the group may have, the state is disintegrated when the other disks are
+        // too few to have enough parts, but the parts read may still restore the blob, as a disk may have several of them,
+        // so it is not absent then; otherwise it is taken for the absent one, as disks being replicated rely on such
+        // answers to get rid of phantom blobs
         if (recoveryState == TBlobStorageGroupInfo::EBS_DISINTEGRATED && state.Restore(info)) {
             state.WholeSituation = TBlobState::ESituation::Present;
         } else {

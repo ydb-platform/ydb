@@ -122,6 +122,7 @@ def wrap_describe_table_response(rpc_state, response_pb, sesssion_state, scheme_
         message.key_bloom_filter,
         message.read_replicas_settings if message.HasField("read_replicas_settings") else None,
         message.storage_settings if message.HasField("storage_settings") else None,
+        store_type=message.store_type,
     )
 
 
@@ -395,10 +396,14 @@ def read_table_request_factory(
     return session_state.attach_request(request)
 
 
-def bulk_upsert_request_factory(table, rows, column_types):
+def bulk_upsert_request_factory(table, rows, column_types, *, model_context=None):
     request = _apis.ydb_table.BulkUpsertRequest()
     request.table = table
-    request.rows.MergeFrom(convert.to_typed_value_from_native(types.ListType(column_types).proto, rows))
+    request.rows.MergeFrom(
+        convert.to_typed_value_from_native(
+            types.ListType(column_types).proto, rows, name="rows", model_context=model_context
+        )
+    )
     return request
 
 
@@ -411,19 +416,23 @@ def read_rows_request_factory(table_path, keys, key_types, columns=None):
     return request
 
 
-def wrap_read_rows_response(rpc_state, response_pb, table_client_settings=None):
+def wrap_read_rows_response(rpc_state, response_pb, table_client_settings=None, type_mapping=None):
     issues._process_response(response_pb)
-    return convert.ResultSet.from_message(response_pb.result_set, table_client_settings)
+    return convert.ResultSet.from_message(response_pb.result_set, table_client_settings, type_mapping=type_mapping)
 
 
-def wrap_read_table_response(response):
+def wrap_read_table_response(response, type_mapping=None):
     issues._process_response(response)
     snapshot = response.snapshot if response.HasField("snapshot") else None
-    return convert.ResultSet.from_message(response.result.result_set, snapshot=snapshot)
+    return convert.ResultSet.from_message(
+        response.result.result_set,
+        snapshot=snapshot,
+        type_mapping=type_mapping,
+    )
 
 
 class SessionState(object):
-    def __init__(self, table_client_settings):
+    def __init__(self, table_client_settings, type_mapping=None):
         self._session_id = None
         self._query_cache = _utilities.LRUCache(1000)
         self._default = (None, None)
@@ -432,6 +441,7 @@ class SessionState(object):
         self._closing = False
         self._client_cache_enabled = table_client_settings._client_query_cache_enabled
         self.table_client_settings = table_client_settings
+        self.type_mapping = type_mapping
 
     def __contains__(self, query):
         return self.lookup(query) != self._default

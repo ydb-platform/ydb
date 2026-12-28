@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListFromRange(first, after_last)) AS value
+FROM
+    Input
+;

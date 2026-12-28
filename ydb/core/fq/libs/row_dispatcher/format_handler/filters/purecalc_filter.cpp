@@ -340,18 +340,17 @@ public:
             {"logPrefix", LogPrefix},
             {"cookie", Cookie_});
 
-        auto compileRequest = std::make_unique<TEvRowDispatcher::TEvPurecalcCompileRequest>(
-            std::exchange(ProgramHolder_, nullptr), Consumer_->GetPurecalcSettings());
-        NActors::TActivationContext::ActorSystem()->Send(
-            new NActors::IEventHandle(CompileServiceId_, Owner_, compileRequest.release(), 0, Cookie_));
+        NActors::TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(
+            CompileServiceId_, Owner_, NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileRequest>(std::exchange(ProgramHolder_, nullptr),
+                                           Consumer_->GetPurecalcSettings()), 0, Cookie_));
     }
 
     void AbortCompilation() override {
         YDB_LOG_TRACE("Send abort compile request",
             {"logPrefix", LogPrefix},
             {"cookie", Cookie_});
-        NActors::TActivationContext::ActorSystem()->Send(
-            new NActors::IEventHandle(CompileServiceId_, Owner_, new TEvRowDispatcher::TEvPurecalcCompileAbort(), 0, Cookie_));
+        NActors::TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(
+            CompileServiceId_, Owner_, NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileAbort>(), 0, Cookie_));
     }
 
     void OnCompileResponse(TEvRowDispatcher::TEvPurecalcCompileResponse::TPtr& ev) override {

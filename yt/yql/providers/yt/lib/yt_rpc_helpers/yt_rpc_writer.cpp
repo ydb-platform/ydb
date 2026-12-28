@@ -3,7 +3,11 @@
 #include "yt_convert_helpers.h"
 #include "yt_rpc_writer_test_support.h"
 
+#include <yt/yql/providers/yt/common/yql_configuration.h>
+
 #include <yt/cpp/mapreduce/interface/config.h>
+#include <yt/cpp/mapreduce/interface/format.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 
 #include <yt/yt/client/api/rpc_proxy/client_impl.h>
 #include <yt/yt/client/api/rpc_proxy/config.h>
@@ -25,6 +29,7 @@
 #include <util/generic/guid.h>
 #include <util/generic/yexception.h>
 
+#include <algorithm>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -43,6 +48,26 @@ NYT::NApi::TClientOptions NDetail::MakeRpcWriterClientOptions(
         options.Token = token;
     }
     return options;
+}
+
+NYT::NApi::NRpcProxy::TApiServiceProxy::TReqWriteTablePtr NDetail::CreateRpcWriteTableRequest(
+    NYT::NApi::NRpcProxy::TClient& client,
+    const NYT::TNode& dqWriterOptions)
+{
+    auto proxy = client.CreateApiServiceProxy();
+    auto request = proxy.WriteTable();
+    const auto* timeoutMs = dqWriterOptions.AsMap().FindPtr("writer_timeout_ms");
+    const auto timeout = timeoutMs ? TDuration::MilliSeconds(timeoutMs->AsUint64()) : DEFAULT_RPC_WRITER_TIMEOUT;
+    // The full result actor cannot process cancellation while opening the stream or writing a block.
+    const auto* fullResult = dqWriterOptions.AsMap().FindPtr("full_result");
+    const auto clientTimeout = fullResult && fullResult->AsBool() ? std::min(timeout, DEFAULT_RPC_WRITER_TIMEOUT) : timeout;
+
+    request->SetTimeout(DQ_RPC_TOTAL_TIMEOUT);
+    request->ClientAttachmentsStreamingParameters().ReadTimeout = clientTimeout;
+    request->ClientAttachmentsStreamingParameters().WriteTimeout = clientTimeout;
+    request->ServerAttachmentsStreamingParameters().ReadTimeout = timeout;
+    request->ServerAttachmentsStreamingParameters().WriteTimeout = DQ_RPC_SERVER_STALL_TIMEOUT;
+    return request;
 }
 
 namespace {
@@ -66,9 +91,12 @@ public:
         const NYT::TRichYPath& richPath,
         const NYT::TFormat& format,
         const NYT::TNode& writerOptions,
-        NTesting::TRpcWriterStreamFactory streamFactory = {})
+        const NYT::TNode& dqWriterOptions,
+        NTesting::TRpcWriterStreamFactory streamFactory = {},
+        TDuration closeTimeout = DQ_RPC_WRITER_CLOSE_TIMEOUT)
         : ClusterUrl_(clusterUrl)
         , Path_(richPath.Path_)
+        , CloseTimeout_(closeTimeout)
     {
         try {
             Descriptor_.set_wire_format_version(NYT::NApi::NRpcProxy::CurrentWireFormatVersion);
@@ -99,9 +127,7 @@ public:
                 Connection_->CreateClient(clientOptions));
             Y_ENSURE(Client_);
 
-            auto proxy = Client_->CreateApiServiceProxy();
-            auto request = proxy.WriteTable();
-            Client_->InitStreamingRequest(*request);
+            auto request = NDetail::CreateRpcWriteTableRequest(*Client_, dqWriterOptions);
 
             auto path = richPath;
             ConfigureTransaction(request, path);
@@ -230,7 +256,11 @@ private:
             Y_ENSURE(CompleteBytes_ == Buffer_.size(),
                 "RPC table writer has an incomplete row at finish");
             FlushCompleteRows();
-            NYT::NConcurrency::WaitFor(Stream_->Close())
+            // The attachment timeout stops at EOS acknowledgment, before the final RPC response.
+            // TODO(godgiven): Make finalization asynchronous and cancelable in the writer retries PR.
+            NYT::NConcurrency::WaitFor(Stream_->Close().WithTimeout(CloseTimeout_, {
+                .Error = NYT::TError(NYT::EErrorCode::Timeout, "RPC table writer close timed out"),
+            }))
                 .ThrowOnError();
             Finished_ = true;
             TString().swap(Buffer_);
@@ -261,6 +291,7 @@ private:
 
     const TString ClusterUrl_;
     const TString Path_;
+    const TDuration CloseTimeout_;
     TString SocketPath_;
 
     NYT::NApi::IConnectionPtr Connection_;
@@ -283,12 +314,13 @@ bool IsRpcWriterAvailable() {
 }
 
 NYT::TRawTableWriterPtr NTesting::CreateRpcTableWriterWithStreamFactory(
-    TRpcWriterStreamFactory streamFactory)
+    TRpcWriterStreamFactory streamFactory,
+    TDuration closeTimeout)
 {
     Y_ENSURE(streamFactory, "RPC table writer test requires a stream factory");
     return ::MakeIntrusive<TRpcTableWriter>(
-        TString(), TString(), NYT::TRichYPath(), NYT::TFormat(), NYT::TNode(),
-        std::move(streamFactory)).Get();
+        TString(), TString(), NYT::TRichYPath(), NYT::TFormat(), NYT::TNode(), NYT::TNode::CreateMap(),
+        std::move(streamFactory), closeTimeout).Get();
 }
 
 NYT::TRawTableWriterPtr CreateRpcTableWriter(
@@ -296,10 +328,11 @@ NYT::TRawTableWriterPtr CreateRpcTableWriter(
     const TString& token,
     const NYT::TRichYPath& path,
     const NYT::TFormat& format,
-    const NYT::TNode& writerOptions)
+    const NYT::TNode& writerOptions,
+    const NYT::TNode& dqWriterOptions)
 {
     return ::MakeIntrusive<TRpcTableWriter>(
-        clusterUrl, token, path, format, writerOptions).Get();
+        clusterUrl, token, path, format, writerOptions, dqWriterOptions).Get();
 }
 
 } // namespace NYql::NDqs

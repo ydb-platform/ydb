@@ -1,0 +1,5 @@
+SELECT
+    Just(index) AS value
+FROM
+    Input
+;

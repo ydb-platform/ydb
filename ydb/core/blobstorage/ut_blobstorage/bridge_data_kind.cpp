@@ -32,7 +32,7 @@ namespace {
         const TString data = "warm up";
         const TActorId sender = env->Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         env->Runtime->WrapInActorContext(sender, [&] {
-            SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvPut(TLogoBlobID(100500, 1, 1, 0, data.size(), 0), data,
+            SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(100500, 1, 1, 0, data.size(), 0), data,
                 TInstant::Max()));
         });
         UNIT_ASSERT_VALUES_EQUAL(env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(sender, false)->Get()->Status,
@@ -121,7 +121,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
         };
         auto put = [&](ui64 cookie, TInstant deadline) {
             env->Runtime->WrapInActorContext(edge, [&] {
-                auto request = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+                auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                     .BlobId = TLogoBlobID(100500, 1, 10 + cookie, 0, data.size(), 0),
                     .Buffer = TRope(data),
                     .Deadline = deadline,
@@ -211,7 +211,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
             interpile = false;
             const TActorId sender = env->Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env->Runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+                SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
             });
             NBridgeTest::WaitUntil(*env, [&] { return result && localResult; }, "answers of piles",
                 TDuration::MilliSeconds(100), 300);
@@ -235,10 +235,10 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
         // the barrier comes into effect in pile 1, and the blob is written behind it
         const TLogoBlobID probe(100600, 1, 1, 0, data.size(), 0);
         const auto probePut = NBridgeTest::QueryPileGroup<TEvBlobStorage::TEvPutResult>(*env, pileGroups[1], 9,
-            new TEvBlobStorage::TEvPut(probe, data, TInstant::Max()));
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(probe, data, TInstant::Max()));
         UNIT_ASSERT_VALUES_EQUAL(probePut->Status, NKikimrProto::OK);
         const auto gc = NBridgeTest::QueryPileGroup<TEvBlobStorage::TEvCollectGarbageResult>(*env, pileGroups[1], 9,
-            new TEvBlobStorage::TEvCollectGarbage(probe.TabletID(), 1, 0, 0, true, 1, 10, nullptr, nullptr,
+            NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(probe.TabletID(), 1, 0, 0, true, 1, 10, nullptr, nullptr,
                 TInstant::Max(), false));
         UNIT_ASSERT_VALUES_EQUAL(gc->Status, NKikimrProto::OK);
         NBridgeTest::WaitUntil(*env, [&] {
@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
         env->Runtime->FilterFunction = MakeRebuiltPutCatcher(*env, rebuilt);
         const TActorId sender = env->Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         env->Runtime->WrapInActorContext(sender, [&] {
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                 .BlobId = id,
                 .Buffer = TRope(data),
                 .Deadline = TInstant::Max(),
@@ -302,7 +302,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
         const auto pileGroups = NBridgeTest::GetPileGroups(*env, groupId);
 
         const auto block = NBridgeTest::QueryPileGroup<TEvBlobStorage::TEvBlockResult>(*env, pileGroups[1], 9,
-            new TEvBlobStorage::TEvBlock(100600, 5, TInstant::Max()));
+            NActors::NewEvent<TEvBlobStorage::TEvBlock>(100600, 5, TInstant::Max()));
         UNIT_ASSERT_VALUES_EQUAL_C(block->Status, NKikimrProto::OK, block->ToString());
 
         const TString data = "hello";
@@ -310,7 +310,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
         env->Runtime->FilterFunction = MakeRebuiltPutCatcher(*env, rebuilt);
         const TActorId sender = env->Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         env->Runtime->WrapInActorContext(sender, [&] {
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TLogoBlobID(100500, 1, 2, 0, data.size(), 0), data,
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TLogoBlobID(100500, 1, 2, 0, data.size(), 0), data,
                 TInstant::Max());
             ev->ExtraBlockChecks = {{100600, 5}};
             SendToBSProxy(sender, groupId, ev.release());
@@ -336,7 +336,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
 
         auto block = [&](ui32 generation, ui32 version) {
             env.Runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvBlock(100500, generation,
+                SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvBlock>(100500, generation,
                     TInstant::Max(), 1, TWriteSource::Unknown, version));
             });
             return env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(sender, false);
@@ -380,7 +380,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
             const TLogoBlobID id(100500, 1, step++, 0, data.size(), 0);
             const TActorId sender = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+                SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(sender, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -407,7 +407,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
 
         const TActorId sender = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(sender, [&] {
-            SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+            SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(sender, false);
@@ -444,7 +444,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
             const TLogoBlobID id(100500, 1, step++, 0, data.size(), 0);
             const TActorId sender = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
+                SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                     .BlobId = id,
                     .Buffer = TRope(data),
                     .Deadline = TInstant::Max(),
@@ -509,7 +509,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
             // the blob.
             const TLogoBlobID id(100500, 1, step++, 0, data.size(), 0);
             env.Runtime->WrapInActorContext(sender, [&] {
-                auto put = std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+                auto put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
                 put->ForceGroupGeneration = 1;
                 SendToBSProxy(sender, groupId + 1, put.release());
             });
@@ -528,7 +528,7 @@ Y_UNIT_TEST_SUITE(BridgeDataKind) {
             };
 
             env.Runtime->WrapInActorContext(sender, [&] {
-                auto get = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::FastRead, true /*mustRestoreFirst*/);
                 get->DataKind = dataKind;
                 SendToBSProxy(sender, info->GroupID, get.release());

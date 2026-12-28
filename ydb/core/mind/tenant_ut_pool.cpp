@@ -326,7 +326,7 @@ Y_UNIT_TEST_SUITE(TTenantPoolTests) {
         runtime.CreateTenantPool(0);
 
         // Subscribe on root pool and wait until domain pool started
-        runtime.Send(new IEventHandle(tenantPoolRoot, sender, new TEvents::TEvSubscribe()));
+        runtime.Send(IEventHandle::Create(tenantPoolRoot, sender, NActors::NewEvent<TEvents::TEvSubscribe>()));
         checker(runtime.GrabEdgeEvent<TEvStatus>(sender), EState::TENANT_ASSIGNED);
 
         // Get status from domain pool

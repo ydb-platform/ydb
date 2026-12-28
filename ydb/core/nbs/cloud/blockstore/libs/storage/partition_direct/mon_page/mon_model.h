@@ -45,13 +45,14 @@ enum class EVChunkStatsDetail
     PerVChunk,
 };
 
-// Controls whether a DBG monitoring snapshot includes its VChunk state.
+// Controls how much a DBG monitoring snapshot includes.
 enum class EDbgMonSnapshotDetail
 {
     // Common DBG state only, used by pages that gather every DBG.
     Summary,
-    // Includes every VChunk config, used by one DBG's detail page.
-    PerVChunk,
+    // Adds every VChunk config and the remove-host verdicts, used by one
+    // DBG's detail page.
+    Full,
 };
 
 enum class ELatencyPercentile

@@ -62,7 +62,10 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableInlineJoinFiltersAfterCBO(false);
         config->SetUseBlockHashJoin(BlockHashJoin);
         config->SetCompileQueryCacheSize(0);
         TCapturedLog logs(true);
@@ -84,8 +87,17 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
 
-        // FIXME: Exercise both runtimes while keyless joins use synthetic equality keys.
         TVector<std::pair<TString, TString>> queries = {
+            // COUNT(*) prunes all input columns. A constant ON predicate must still preserve unmatched rows.
+            {"SELECT COUNT(*) AS cnt FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON TRUE;", "[[8u]]"},
+            {"SELECT COUNT(*) AS cnt FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON FALSE;", "[[6u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON FALSE AND b.v > 10;", "[[6u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/empty` AS b ON TRUE;", "[[2u]]"},
+            {"SELECT COUNT(*) FROM `/Root/empty` AS a FULL JOIN `/Root/b` AS b ON TRUE;", "[[4u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON 1 = 1;", "[[8u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON 1 = 0;", "[[6u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a INNER JOIN `/Root/b` AS b ON TRUE;", "[[8u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a INNER JOIN `/Root/b` AS b ON FALSE;", "[[0u]]"},
             {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON TRUE ORDER BY a.id, b.id;",
                 "[[1;[1];[5]];[1;[2];[20]];[1;[3];[20]];[1;[4];#];"
                 "[2;[1];[5]];[2;[2];[20]];[2;[3];[20]];[2;[4];#]]"},
@@ -138,6 +150,8 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
         const TString ast{*explain.GetStats()->GetAst()};
         UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("BlockHashJoinCore"), BlockHashJoin, ast);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "left_join_key");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "right_join_key");
         if (!BlockHashJoin) {
             // CBO can choose a map join for these small inputs.
             UNIT_ASSERT_C(ast.Contains("GraceJoinCore") || ast.Contains("MapJoinCore"), ast);

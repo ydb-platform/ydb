@@ -52,7 +52,7 @@ public:
             EncodeGFTables_.data());
     }
 
-    std::vector<TBlobType> Encode(const std::vector<TBlobType>& blocks) const override {
+    std::vector<TBlobType> Encode(TConstArrayRef<TBlobType> blocks) const override {
         return ISAErasureEncode<DataPartCount, ParityPartCount, TCodecTraits, TBlobType, TMutableBlobType>(EncodeGFTables_, blocks);
     }
 

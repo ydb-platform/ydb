@@ -3,8 +3,7 @@
 #include "yql_codec_buf.h"
 
 #include <yql/essentials/minikql/mkql_node.h>
-#include <yql/essentials/minikql/mkql_function_registry.h>
-#include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/parser/pg_wrapper/interface/codec.h>
 #include <yql/essentials/ast/yql_expr.h>
@@ -45,13 +44,12 @@ TExprNode::TPtr NodeToExprLiteral(TPositionHandle pos, const TTypeAnnotationNode
 
 struct TCodecContext {
     const NKikimr::NMiniKQL::TTypeEnvironment& Env;
-    NKikimr::NMiniKQL::TProgramBuilder Builder;
+    NKikimr::NMiniKQL::TTypeBuilder Builder;
     const NKikimr::NMiniKQL::THolderFactory* HolderFactory; // lazy initialized
     std::list<std::vector<size_t>> StructReorders;
 
-    TCodecContext(
+    explicit TCodecContext(
         const NKikimr::NMiniKQL::TTypeEnvironment& env,
-        const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
         const NKikimr::NMiniKQL::THolderFactory* holderFactory = nullptr);
 };
 

@@ -554,6 +554,9 @@ public:
     TAsyncStatus RemoveDatabase(const std::string& path, const TRemoveDatabaseSettings& settings) {
         auto request = MakeOperationRequest<Ydb::Cms::RemoveDatabaseRequest>(settings);
         request.set_path(path);
+        // Polling GetOperation through the database being removed can fail after
+        // a successful removal. Ask the server to return the final status instead.
+        request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::SYNC);
         return RunSimple<Ydb::Cms::V1::CmsService, Ydb::Cms::RemoveDatabaseRequest, Ydb::Cms::RemoveDatabaseResponse>(
             std::move(request),
             &Ydb::Cms::V1::CmsService::Stub::AsyncRemoveDatabase,

@@ -96,6 +96,31 @@ bool HasExternalArgs(const TExprBase& expr, const TPushdownOptions& options) {
     return !!FindNode(expr.Ptr(), [&options](const TExprNode::TPtr& node) { return options.IsExternalArg(*node); });
 }
 
+// Whether the expression reads the row: the lambda argument itself or an external argument computed from it.
+bool IsRowDependent(const TExprBase& expr, const TExprNode* lambdaArg, const TPushdownOptions& options) {
+    return !!FindNode(expr.Ptr(), [lambdaArg, &options](const TExprNode::TPtr& node) {
+        return node.Get() == lambdaArg || options.IsExternalArg(*node);
+    });
+}
+
+// A row-independent predicate that survives constant folding (e.g. a comparison of parameters)
+// is a single value for the whole scan. The column shard evaluates it to a scalar; a scalar as the filter itself
+// (YDBBUGS-1424) or as an operand of `And`/`Or` (the short-circuit processors of the column shard materialize their
+// result in the row space of the scalar, i.e. a single row; YDBBUGS-1427 and the nested CASE over a parameter) breaks
+// the row space of the filter program. Such a predicate must not be pushed as a separate filter or native operand.
+// It can still be evaluated inside a row-dependent `KqpOlapApply` lambda, which produces one result per input row.
+// Operands of the ordinary kernels (e.g. the condition of `If`, `Not`) are fine: the kernel broadcasts the scalar.
+void RejectRowIndependentPredicate(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg,
+                                   const TPushdownOptions& options) {
+    if ((predicateTree.CanBePushed || predicateTree.CanBePushedApply) && !IsRowDependent(predicate, lambdaArg, options)) {
+        predicateTree.CanBePushed = false;
+        predicateTree.CanBePushedApply = false;
+    }
+}
+
+void CollectPredicatesImpl(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg,
+                           const TTypeAnnotationNode* inputType, const TPushdownOptions& options);
+
 bool IsGoodTypeForUnaryArithmeticPushdown(const TTypeAnnotationNode& type, bool allowOlapApply) {
     const auto features = NUdf::GetDataTypeInfo(RemoveOptionality(type).Cast<TDataExprType>()->GetSlot()).Features;
     return ((NUdf::EDataTypeFeatures::NumericType) & features)
@@ -442,6 +467,7 @@ void CollectChildrenPredicates(const TExprNode& opNode, TOLAPPredicateNode& pred
     predicateTree.CanBePushed = true;
     predicateTree.CanBePushedApply = true;
 
+    const bool isShortCircuitOp = opNode.IsCallable({"And", "Or"});
     for (const auto& childNodePtr : opNode.Children()) {
         TOLAPPredicateNode child;
         child.ExprNode = childNodePtr;
@@ -449,11 +475,16 @@ void CollectChildrenPredicates(const TExprNode& opNode, TOLAPPredicateNode& pred
             child.CanBePushed = IsSupportedDataType(maybeCtor.Cast(), false);
             child.CanBePushedApply = IsSupportedDataType(maybeCtor.Cast(), true);
         } else {
-            CollectPredicates(TExprBase(child.ExprNode), child, lambdaArg, inputType, options);
+            CollectPredicatesImpl(TExprBase(child.ExprNode), child, lambdaArg, inputType, options);
+        }
+        // Check support for the whole lambda before rejecting scalar children as standalone filters.
+        // Scalar operands are safe inside `KqpOlapApply`, but not in the native short-circuit processors.
+        predicateTree.CanBePushedApply &= child.CanBePushedApply;
+        if (isShortCircuitOp && !TCoDataCtor::Match(child.ExprNode.Get())) {
+            RejectRowIndependentPredicate(TExprBase(child.ExprNode), child, lambdaArg, options);
         }
         predicateTree.Children.emplace_back(child);
         predicateTree.CanBePushed &= child.CanBePushed;
-        predicateTree.CanBePushedApply &= child.CanBePushedApply;
     }
 }
 
@@ -495,8 +526,10 @@ bool CanBePushedAsOlapJsonExists(const TCoJsonExists& jsonExists, const TExprNod
     return JsonExistsCanBePushed(jsonExists, lambdaArg);
 }
 
-void CollectPredicates(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg, const TTypeAnnotationNode* inputType,
-                       const TPushdownOptions& options) {
+namespace {
+
+void CollectPredicatesImpl(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg,
+                           const TTypeAnnotationNode* inputType, const TPushdownOptions& options) {
     if (predicate.Maybe<TCoNot>() || predicate.Maybe<TCoAnd>() || predicate.Maybe<TCoOr>() || predicate.Maybe<TCoXor>()) {
         CollectChildrenPredicates(predicate.Ref(), predicateTree, lambdaArg, inputType, options);
     } else if (const auto maybeCoalesce = predicate.Maybe<TCoCoalesce>()) {
@@ -521,5 +554,13 @@ void CollectPredicates(const TExprBase& predicate, TOLAPPredicateNode& predicate
             predicateTree.CanBePushedApply = AbstractTreeCanBePushed(predicate, options);
         }
     }
+}
+
+} // namespace
+
+void CollectPredicates(const TExprBase& predicate, TOLAPPredicateNode& predicateTree, const TExprNode* lambdaArg, const TTypeAnnotationNode* inputType,
+                       const TPushdownOptions& options) {
+    CollectPredicatesImpl(predicate, predicateTree, lambdaArg, inputType, options);
+    RejectRowIndependentPredicate(predicate, predicateTree, lambdaArg, options);
 }
 } //namespace NKikimr::NKqp::NOpt

@@ -57,7 +57,7 @@ namespace NKikimr {
             runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
                 NKikimrServices::EServiceKikimr_Name);
             const auto actor = runtime.Register(new TRunner(std::move(callback)));
-            runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvWakeup));
+            runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
         }
 
         template<class TKey, class TMemRec>

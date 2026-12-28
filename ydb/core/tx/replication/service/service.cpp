@@ -750,18 +750,42 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         session.Handle(this, ev);
     }
 
+    void ScheduleProxyCleanup() {
+        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup());
+    }
+
+    void CleanupYdbProxies() {
+        for (auto it = YdbProxies.begin(); it != YdbProxies.end();) {
+            // A pending reader can outlive its worker. Retire a remote proxy
+            // only once the cache holds the last reference.
+            if (std::holds_alternative<TConnectionParams>(it->first) && it->second.use_count() == 1) {
+                Send(*it->second, new TEvents::TEvPoison());
+                YdbProxies.erase(it++);
+                --RemoteProxyCount;
+            } else {
+                ++it;
+            }
+        }
+        if (RemoteProxyCount) {
+            ScheduleProxyCleanup();
+        }
+    }
+
     template <typename... Args>
-    const TActorId& GetOrCreateYdbProxy(const TString& database, TConnectionParams&& params, Args&&... args) {
+    std::shared_ptr<const TActorId> GetOrCreateYdbProxy(const TString& database, TConnectionParams&& params, Args&&... args) {
         auto key = params.Endpoint().empty() ? TYdbProxyKey{database} : TYdbProxyKey{params};
         auto it = YdbProxies.find(key);
         if (it == YdbProxies.end()) {
             auto* actor = params.Endpoint().empty()
                 ? CreateLocalYdbProxy(database)
                 : CreateYdbProxy(params.Endpoint(), params.Database(), params.EnableSsl(), params.CaCert(), std::forward<Args>(args)...);
-            auto ydbProxy = Register(actor);
+            auto ydbProxy = std::make_shared<const TActorId>(Register(actor));
             auto res = YdbProxies.emplace(std::move(key), std::move(ydbProxy));
             Y_ABORT_UNLESS(res.second);
             it = res.first;
+            if (!params.Endpoint().empty() && ++RemoteProxyCount == 1) {
+                ScheduleProxyCleanup();
+            }
         }
 
         return it->second;
@@ -770,7 +794,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     std::function<IActor*(void)> ReaderFn(const TString& database, const NKikimrReplication::TRemoteTopicReaderSettings& settings,
         bool autoCommit, bool reportStats, bool failOnDataLoss
     ) {
-        TActorId ydbProxy;
+        std::shared_ptr<const TActorId> ydbProxy;
         const auto& params = settings.GetConnectionParams();
         switch (params.GetCredentialsCase()) {
         case NKikimrReplication::TConnectionParams::kStaticCredentials:
@@ -1213,7 +1237,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         }
 
         for (const auto& [_, actorId] : YdbProxies) {
-            Send(actorId, new TEvents::TEvPoison());
+            Send(*actorId, new TEvents::TEvPoison());
         }
 
         if (CompilationService) {
@@ -1253,6 +1277,7 @@ public:
             hFunc(TEvWorker::TEvStatsWakeup, Handle)
             hFunc(TEvWorker::TEvGone, Handle);
             hFunc(TEvWorker::TEvStatus, Handle);
+            sFunc(TEvents::TEvWakeup, CleanupYdbProxies);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -1276,7 +1301,8 @@ private:
         }
     };
 
-    THashMap<TYdbProxyKey, TActorId, TYdbProxyKeyHash> YdbProxies;
+    THashMap<TYdbProxyKey, std::shared_ptr<const TActorId>, TYdbProxyKeyHash> YdbProxies;
+    size_t RemoteProxyCount = 0;
     THashMap<TActorId, ui64> WorkerActorIdToSession;
 
     mutable TMaybe<TActorId> CompilationService;

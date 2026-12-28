@@ -1,7 +1,6 @@
 #include "actor.h"
 #include "action.h"
 #include "ping.h"
-#include "proxy_actor.h"
 
 #include <util/system/defaults.h>
 
@@ -78,14 +77,6 @@ IActor* CreateActionActor(const NKikimrClient::TSqsRequest& req, THolder<IReplyC
     }
 
     Y_ABORT();
-}
-
-IActor* CreateProxyActionActor(const NKikimrClient::TSqsRequest& req, THolder<IReplyCallback> cb, bool enableQueueLeader) {
-    if (enableQueueLeader && TProxyActor::NeedCreateProxyActor(req)) {
-        return new TProxyActor(req, std::move(cb));
-    } else {
-        return CreateActionActor(req, std::move(cb));
-    }
 }
 
 IActor* CreatePingActor(THolder<IPingReplyCallback> cb, const TString& requestId) {

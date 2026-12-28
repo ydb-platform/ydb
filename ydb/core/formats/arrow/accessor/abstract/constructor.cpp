@@ -2,10 +2,29 @@
 #include <ydb/core/formats/arrow/accessor/plain/constructor.h>
 #include <ydb/library/conclusion/verify/verify.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 namespace NKikimr::NArrow::NAccessor {
 
 TConstructorContainer TConstructorContainer::GetDefaultConstructor() {
     static std::shared_ptr<IConstructor> result = std::make_shared<NPlain::TConstructor>();
+    return result;
+}
+
+bool IConstructor::IsEqualWithSameTypeTo(const IConstructor& item) const {
+    return google::protobuf::util::MessageDifferencer::Equivalent(SerializeToProto(), item.SerializeToProto());
+}
+
+TConclusion<std::shared_ptr<IChunkedArray>> IConstructor::Reconstruct(
+    const std::shared_ptr<IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const {
+    YDB_LOG_VERIFY_OR_THROW(originalArray);
+    auto result = DoConstruct(originalArray, externalInfo);
+    if (result.IsFail()) {
+        return result;
+    }
+    YDB_LOG_VERIFY_OR_THROW(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount(),
+        {"result", result.GetResult()->GetRecordsCount()},
+        {"original", originalArray->GetRecordsCount()});
     return result;
 }
 

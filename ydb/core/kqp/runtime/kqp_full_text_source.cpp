@@ -3328,8 +3328,8 @@ private:
     }
 
     void ResolveTablePartitioning(std::unique_ptr<NSchemeCache::TSchemeCacheRequest>&& request) {
-        auto resolveRequest = std::make_unique<TEvTxProxySchemeCache::TEvResolveKeySet>(request.release());
-        this->Send(MakeSchemeCacheID(), resolveRequest.release(), 0, 0, ReadSpan.GetTraceId());
+        this->Send(MakeSchemeCacheID(),
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(TAutoPtr(request.release())), 0, 0, ReadSpan.GetTraceId());
     }
 
     void CancelRead(ui64 readId, ui64 shardId) {
@@ -3503,7 +3503,7 @@ public:
         for (const auto& [id, state] : ReadsState.GetReads()) {
             CancelRead(id, state.ShardId);
         }
-        this->Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        this->Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         if (ReadSpan) {
             ReadSpan.Attribute("ydb.output_rows", static_cast<i64>(ProducedItemsCount));
             if (IsFinished()) {
@@ -3527,7 +3527,7 @@ public:
         }
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
-        this->Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), statusCode));
+        this->Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), statusCode));
     }
 
     bool IsFinished() {
@@ -3545,7 +3545,7 @@ public:
     // GetAsyncInputData().  Coalesced: only one notification in flight at a time.
     void NotifyCA() {
         if (!PendingNotify && (HasReadyRow() || IsFinished())) {
-            this->Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            this->Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
             PendingNotify = true;
         }
     }
@@ -3686,7 +3686,7 @@ public:
         auto delay = ReadsState.GetDelay(shardId, allowInstantRetry);
         if (delay > TDuration::Zero()) {
             shardIt->IsScheduledRetry = true;
-            TlsActivationContext->Schedule(delay, new IEventHandle(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetryRead(shardId)));
+            TlsActivationContext->Schedule(delay, IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvRetryRead>(shardId)));
         } else {
             DoRetryRead(shardId);
         }
@@ -4054,7 +4054,7 @@ public:
         }
 
         if (delay > TDuration::Zero()) {
-            TlsActivationContext->Schedule(delay, new IEventHandle(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetrySingleRead(readId)));
+            TlsActivationContext->Schedule(delay, IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvRetrySingleRead>(readId)));
         } else {
             DoRetrySingleRead(readId);
         }

@@ -140,7 +140,7 @@ struct TWriterSettings {
         std::optional<TString> MessageGroupId;
         std::optional<TString> MessageDeduplicationId;
         std::unordered_multimap<TString, TString> Attributes;
-        TDuration Delay;
+        std::optional<TDuration> Delay; // The default delay of the consumer is used if it is not set.
     };
     std::vector<TMessage> Messages;
 

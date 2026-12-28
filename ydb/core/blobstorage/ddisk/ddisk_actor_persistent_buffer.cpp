@@ -12,6 +12,7 @@
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
 
+#include <limits>
 #include <algorithm>
 
 namespace NKikimr::NDDisk {
@@ -95,7 +96,8 @@ namespace NKikimr::NDDisk {
         if (auto deallocateChunkIdx = PersistentBufferSpaceAllocator.LockedChunkIdx; PersistentBufferSpaceAllocator.DeallocateChunk()) {
             *Counters.PersistentBuffer.AllocatedChunks = PersistentBufferSpaceAllocator.OwnedChunks.size();
             auto ddiskActorId = MakeBlobStorageDDiskId(SelfId().NodeId(), BaseInfo.PDiskId, BaseInfo.VDiskSlotId);
-            Send(ddiskActorId, NActors::NewEvent<TEvPrivate::TEvDeallocatePersistentBufferChunk>(deallocateChunkIdx));
+            Send(ddiskActorId, NActors::NewEvent<TEvPrivate::TEvDeallocatePersistentBufferChunk>(
+                deallocateChunkIdx, PersistentBufferWriteSequence));
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::ProcessDeallocatePersistentBufferChunk deallocate chunk",
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
@@ -176,6 +178,8 @@ namespace NKikimr::NDDisk {
         }
         if (ev->Get()->Status == NKikimrProto::EReplyStatus::OK) {
             NormalizedOccupancy = ev->Get()->NormalizedOccupancy;
+            LastPDiskSpace = TDDiskSpaceMonInfo{TActivationContext::Now(),
+                ev->Get()->TotalChunks, ev->Get()->UsedChunks, ev->Get()->FreeChunks};
         }
         // A failed check must not replace a still-fresh successful sample.
         if (ev->Get()->Status == NKikimrProto::OK
@@ -257,6 +261,7 @@ namespace NKikimr::NDDisk {
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer ready",
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()});
+            RestorePersistentBufferMonIndex();
             PersistentBufferReady = true;
             PublishHealth();
             UpdateFreeSpaceInfo();
@@ -310,6 +315,22 @@ namespace NKikimr::NDDisk {
         return parts;
     }
 
+    void TDDiskActor::InitPersistentBufferDataHeader(TPersistentBufferHeader* header, ui32 batchSize) {
+        memset(header, 0, SectorSize);
+        memcpy(
+            header->Signature,
+            TPersistentBufferHeader::PersistentBufferHeaderSignature,
+            sizeof(TPersistentBufferHeader::PersistentBufferHeaderSignature));
+        header->PersistentBufferUniqueId = PersistentBufferUniqueId;
+        header->NodeId = BaseInfo.PDiskActorID.NodeId();
+        header->PDiskId = BaseInfo.PDiskId;
+        header->SlotId = BaseInfo.VDiskSlotId;
+        header->RecordLsn = ++PersistentBufferWriteSequence;
+        header->RecordIdx = 0;
+        header->Flags = TPersistentBufferHeader::NONE;
+        header->BatchSize = batchSize;
+    }
+
     std::vector<std::tuple<ui32, ui32, TRope>> TDDiskActor::SlicePersistentBuffer(
         ui64 tabletId, ui32 generation, ui64 vchunkIndex, ui64 lsn, ui32 offsetInBytes, ui32 sizeInBytes,
         TRcBuf&& payloadWithHeader, std::vector<TPersistentBufferSectorInfo>& sectors,
@@ -338,19 +359,7 @@ namespace NKikimr::NDDisk {
         // Phase 2: the header sector occupies reserved headroom that is not part of any payload view, so writing
         // it through UnsafeContiguousDataMut() does not affect the payload retained for the in-memory cache.
         auto* header = reinterpret_cast<TPersistentBufferHeader*>(fullData.Begin().UnsafeContiguousDataMut());
-        memset(header, 0, SectorSize);
-        memcpy(
-            header->Signature,
-            TPersistentBufferHeader::PersistentBufferHeaderSignature,
-            sizeof(TPersistentBufferHeader::PersistentBufferHeaderSignature));
-        header->PersistentBufferUniqueId = PersistentBufferUniqueId;
-        header->NodeId = BaseInfo.PDiskActorID.NodeId();
-        header->PDiskId = BaseInfo.PDiskId;
-        header->SlotId = BaseInfo.VDiskSlotId;
-        header->RecordLsn = 0;
-        header->RecordIdx = 0;
-        header->Flags = TPersistentBufferHeader::NONE;
-        header->BatchSize = 1;
+        InitPersistentBufferDataHeader(header, 1);
 
         auto* lsnRecordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(fullData.Begin().UnsafeContiguousDataMut() + sizeof(TPersistentBufferHeader));
 
@@ -472,8 +481,7 @@ namespace NKikimr::NDDisk {
         }
 
         auto barrierRecord = PersistentBufferBarriersManager.GetBarrier(creds.TabletId, static_cast<ui8>(creds.DirectBlockGroupIndex));
-        if (barrierRecord.Generation > creds.Generation
-            || (barrierRecord.Generation == creds.Generation && lsn <= barrierRecord.Lsn)) {
+        if (barrierRecord.Covers(creds.Generation, lsn)) {
             YDB_LOG_DEBUG_COMP(BS_DDISK, "TDDiskActor::PreprocessPersistentBufferWrite write before barrier",
                 {"marker", "BSDD15"},
                 {"tabletId", creds.TabletId},
@@ -639,6 +647,7 @@ namespace NKikimr::NDDisk {
         ui32 chunkIdx = ev->Get()->PartCookie;
         auto& data = ev->Get()->Data;
         Y_ABORT_UNLESS(data.size() == ChunkSize);
+        auto& restoreChunk = PersistentBufferRestoreChunks.at(chunkIdx);
         for (ui32 sectorIdx = 0; sectorIdx < SectorInChunk; sectorIdx++) {
             auto dataPos = data.Position(sectorIdx * SectorSize);
             auto headerData = TRcBuf::UninitializedPageAligned(SectorSize);
@@ -684,20 +693,26 @@ namespace NKikimr::NDDisk {
                     PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
                     continue;
                 }
+                // Skip a header left by the previous use of the chunk as a whole: even an invalid candidate
+                // would rule out older records with its keys or sectors. The counter is already past it.
+                // This also skips headers without a write sequence.
+                if (header->RecordLsn <= restoreChunk.IgnoreHeadersThroughSequence) {
+                    continue;
+                }
+                // New data headers must order after every data header on disk, including the ones
+                // that restore drops.
+                PersistentBufferWriteSequence = Max(PersistentBufferWriteSequence, header->RecordLsn);
                 auto* pos = headerRope.Begin().ContiguousDataMut() + sizeof(TPersistentBufferHeader);
                 for (ui32 batchIdx = 0; batchIdx < header->BatchSize; ++batchIdx) {
                     TPersistentBufferLsnRecordHeader* recordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(pos);
-                    auto& buffer = PersistentBuffers[{recordHeader->TabletId, recordHeader->Generation, recordHeader->DirectBlockGroupIndex}];
-                    auto [it, inserted] = buffer.Records.try_emplace(recordHeader->Lsn);
-                    if (!inserted) {
-                        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer duplicated lsn for tablet in persistent buffer",
-                            {"marker", "BSPB"},
-                            {"PBufferId", SelfId()},
-                            {"tabletId", recordHeader->TabletId},
-                            {"VChunkIndex", recordHeader->VChunkIndex},
-                            {"lsn", recordHeader->Lsn});
-                    }
-                    TPersistentBuffer::TRecord& pr = it->second;
+                    // Records are kept aside until all chunks are read: a stale header can carry the
+                    // key or the sectors of a live record, so the choice waits for every header.
+                    auto& candidate = PersistentBufferRestoreRecords.emplace_back(TPersistentBufferRestoreCandidate{
+                        .Id = {recordHeader->TabletId, recordHeader->Generation, recordHeader->Lsn,
+                            recordHeader->DirectBlockGroupIndex},
+                        .Sequence = header->RecordLsn,
+                    });
+                    TPersistentBuffer::TRecord& pr = candidate.Record;
                     pr = {
                         .OffsetInBytes = recordHeader->OffsetInBytes,
                         .Size = recordHeader->Size,
@@ -725,41 +740,76 @@ namespace NKikimr::NDDisk {
                     }
                 }
             } else {
-                PersistentBufferDataSectorChecksums[chunkIdx][sectorIdx] = CalculateChecksum(dataPos);
+                restoreChunk.DataSectorChecksums[sectorIdx] = CalculateChecksum(dataPos);
             }
         }
 
         StartRestorePersistentBuffer();
         if (PersistentBufferRestoreChunksInflight == 0) {
-            for (auto& [_, pb] : PersistentBuffers) {
-                std::erase_if(pb.Records, [this](const auto& pair) {
-                    // Sectors[0] is the header sector itself (see the push_back at chunk restore
-                    // time above), not a payload data sector - it is never populated in
-                    // PersistentBufferDataSectorChecksums (that map is only filled for sectors that do
-                    // NOT match the header signature). Validation below only applies to the actual
-                    // payload sectors, i.e. indices [1, Sectors.size()).
-                    for (size_t i = 1; i < pair.second.Sectors.size(); ++i) {
-                        const auto& sector = pair.second.Sectors[i];
-                        if (PersistentBufferDataSectorChecksums[sector.ChunkIdx][sector.SectorIdx] != sector.Checksum) {
-                            return true;
-                        }
+            auto isRestoredRecordValid = [this](const TPersistentBuffer::TRecord& record) {
+                // Sectors[0] is the header sector itself (see the push_back at chunk restore
+                // time above), not a payload data sector - it is never populated in
+                // DataSectorChecksums (that vector is only filled for sectors that do NOT match
+                // the header signature). Validation below only applies to the actual payload
+                // sectors, i.e. indices [1, Sectors.size()).
+                // A stale header may point outside the restored chunks; such a record is invalid.
+                for (size_t i = 1; i < record.Sectors.size(); ++i) {
+                    const auto& sector = record.Sectors[i];
+                    const auto chunk = PersistentBufferRestoreChunks.find(sector.ChunkIdx);
+                    if (chunk == PersistentBufferRestoreChunks.end()) {
+                        return false;
                     }
-                    return false;
-                });
-                for (auto [_, r] : pb.Records) {
-                    pb.Size += r.Size;
+                    const auto& checksums = chunk->second.DataSectorChecksums;
+                    if (sector.SectorIdx >= checksums.size() || checksums[sector.SectorIdx] != sector.Checksum) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            PersistentBufferBarriersManager.RestoreBarriers(PersistentBufferSpaceAllocator);
+            PersistentBufferBarriersManager.RestoreErases(PersistentBufferSpaceAllocator);
+            UpdateRegisteredTabletsCounter();
+            for (auto& candidate : PersistentBufferRestoreRecords) {
+                const auto& id = candidate.Id;
+                // Without an ownership marker, remnants of a retired registration are not live data.
+                candidate.Valid = PersistentBufferBarriersManager.HasBarrier(id.TabletId, id.DirectBlockGroupIndex)
+                    && !PersistentBufferBarriersManager.IsErased(id)
+                    && isRestoredRecordValid(candidate.Record);
+                if (!candidate.Valid) {
+                    // Records to keep have no sectors in released chunks, so the selection need not track them.
+                    std::erase_if(candidate.Record.Sectors, [this](const auto& sector) {
+                        return !PersistentBufferRestoreChunks.contains(sector.ChunkIdx);
+                    });
                 }
             }
-            std::erase_if(PersistentBuffers, [](const auto& pb) { return pb.second.Records.empty(); });
-            PersistentBufferDataSectorChecksums.clear();
+            PersistentBufferRestoreChunks.clear();
+            const auto live = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
+            for (bool keep : live) {
+                // Free the candidates on the way: with millions of records they take gigabytes.
+                auto candidate = std::move(PersistentBufferRestoreRecords.front());
+                PersistentBufferRestoreRecords.pop_front();
+                const auto& id = candidate.Id;
+                auto& record = candidate.Record;
+                if (!keep) {
+                    if (candidate.Valid) {
+                        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer dropped an intact record",
+                            {"marker", "BSPB"},
+                            {"PBufferId", SelfId()},
+                            {"tabletId", id.TabletId},
+                            {"generation", id.Generation},
+                            {"directBlockGroupIndex", id.DirectBlockGroupIndex},
+                            {"VChunkIndex", record.VChunkIndex},
+                            {"lsn", id.Lsn},
+                            {"sequence", candidate.Sequence});
+                    }
+                    continue;
+                }
+                auto& pb = PersistentBuffers[{id.TabletId, id.Generation, id.DirectBlockGroupIndex}];
+                pb.Size += record.Size;
+                const bool inserted = pb.Records.emplace(id.Lsn, std::move(record)).second;
+                Y_ABORT_UNLESS(inserted);
+            }
 
-            PersistentBufferBarriersManager.RestoreBarriers(PersistentBuffers, PersistentBufferSpaceAllocator);
-            UpdateRegisteredTabletsCounter();
-            // Without an ownership marker, remnants of a retired registration are not live data.
-            std::erase_if(PersistentBuffers, [this](const auto& item) {
-                return !PersistentBufferBarriersManager.HasBarrier(item.first.TabletId, item.first.DirectBlockGroupIndex);
-            });
-            PersistentBufferBarriersManager.RestoreErases(PersistentBuffers, PersistentBufferSpaceAllocator);
             for (const auto& [key, location] : PersistentBufferBarriersManager.PersistentBufferBarriersLocation) {
                 const auto barrier = PersistentBufferBarriersManager.GetBarrier(key.TabletId, key.DirectBlockGroupIndex);
                 if (barrier.Generation == Max<ui32>() && barrier.Lsn == Max<ui64>()) {
@@ -796,6 +846,7 @@ namespace NKikimr::NDDisk {
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer ready",
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()});
+            RestorePersistentBufferMonIndex();
             PersistentBufferReady = true;
             PublishHealth();
             UpdateFreeSpaceInfo();
@@ -935,6 +986,7 @@ namespace NKikimr::NDDisk {
                 pbh.insert({record.TabletId, record.Generation, record.Lsn, record.DirectBlockGroupIndex});
 
                 buffer.Size += pr.Size;
+                UpdatePersistentBufferMonData({record.TabletId, record.DirectBlockGroupIndex}, 1, pr.Size);
                 pr.Data = std::move(record.DataParts.begin()->second);
                 PersistentBufferInMemoryCacheSize += pr.Size;
                 *Counters.PersistentBuffer.InMemoryCacheSize = PersistentBufferInMemoryCacheSize;
@@ -1045,6 +1097,7 @@ namespace NKikimr::NDDisk {
                 replyEv = std::make_unique<TEvErasePersistentBufferResult>(
                     inflight.Status, inflight.ErrorMessage, GetPersistentBufferFreeSpace(), NormalizedOccupancy);
             }
+            UpdatePersistentBufferMonRegistration(key);
             if (replyEv) {
                 SendReply(inflightRecord.Sender, inflightRecord.Cookie, inflightRecord.Session, std::move(replyEv));
             }
@@ -1378,20 +1431,7 @@ namespace NKikimr::NDDisk {
         inflight.OccupiedSectors.resize(sectorsCnt);
 
         auto* header = reinterpret_cast<TPersistentBufferHeader*>(inflight.DataToWrite.Begin().UnsafeContiguousDataMut());
-
-        memset(header, 0, SectorSize);
-        memcpy(
-            header->Signature,
-            TPersistentBufferHeader::PersistentBufferHeaderSignature,
-            sizeof(TPersistentBufferHeader::PersistentBufferHeaderSignature));
-        header->PersistentBufferUniqueId = PersistentBufferUniqueId;
-        header->NodeId = BaseInfo.PDiskActorID.NodeId();
-        header->PDiskId = BaseInfo.PDiskId;
-        header->SlotId = BaseInfo.VDiskSlotId;
-        header->RecordLsn = 0;
-        header->RecordIdx = 0;
-        header->Flags = TPersistentBufferHeader::NONE;
-        header->BatchSize = inflight.Records.size();
+        InitPersistentBufferDataHeader(header, inflight.Records.size());
 
         bool anyPayloadChecksums = false;
         auto* pos = inflight.DataToWrite.Begin().UnsafeContiguousDataMut() + sizeof(TPersistentBufferHeader);
@@ -1558,6 +1598,15 @@ namespace NKikimr::NDDisk {
         ProcessPersistentBufferWrite(ev);
     }
 
+    static constexpr bool IsReadRangeWithinRecord(ui32 offset, ui32 size, ui32 readOffset, ui32 readSize) {
+        return readOffset >= offset
+            && static_cast<ui64>(readOffset) + readSize <= static_cast<ui64>(offset) + size;
+    }
+
+    // A read ending at the ui32 limit fits even when the record ends beyond it.
+    static_assert(IsReadRangeWithinRecord(std::numeric_limits<ui32>::max() - 1, 2,
+        std::numeric_limits<ui32>::max() - 1, 1));
+
     void TDDiskActor::Handle(TEvReadPersistentBuffer::TPtr ev) {
         const auto& record = ev->Get()->Record;
         TQueryCredentials creds(record.GetCredentials());
@@ -1637,8 +1686,7 @@ namespace NKikimr::NDDisk {
             selector.Size = pr.Size;
         }
 
-        if (pr.OffsetInBytes > selector.OffsetInBytes ||
-            pr.OffsetInBytes + pr.Size < selector.Size + selector.OffsetInBytes) {
+        if (!IsReadRangeWithinRecord(pr.OffsetInBytes, pr.Size, selector.OffsetInBytes, selector.Size)) {
             Counters.Interface.ReadPersistentBuffer.Request(0);
             Counters.Interface.ReadPersistentBuffer.Reply(false);
             span.End();
@@ -1703,9 +1751,8 @@ namespace NKikimr::NDDisk {
     }
 
     TRope TrimData(TRope data, ui32 offset, ui32 size, ui32 selectorOffset, ui32 selectorSize) {
-        Y_ABORT_UNLESS(selectorOffset >= offset && offset + size >= selectorOffset + selectorSize);
+        Y_ABORT_UNLESS(IsReadRangeWithinRecord(offset, size, selectorOffset, selectorSize));
         Y_ABORT_UNLESS(data.size() == size);
-        Y_ABORT_UNLESS(data.size() >= selectorOffset - offset + selectorSize);
         auto start = data.Begin() + (selectorOffset - offset);
         return data.Extract(start, start + selectorSize);
     }
@@ -1976,6 +2023,7 @@ namespace NKikimr::NDDisk {
             return;
         }
         PersistentBufferRegistrations.insert(key);
+        UpdatePersistentBufferMonRegistration(key);
         auto barrierCreds = creds;
         barrierCreds.Generation = 0;
         BarrierErasePersistentBuffer(*ev, barrierCreds, {}, 0, TPersistentBufferDiskOperationInFlight::EBarrierOperation::Register);
@@ -2039,6 +2087,7 @@ namespace NKikimr::NDDisk {
                     NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason()));
             }
             PersistentBufferRemovals.erase(it);
+            UpdatePersistentBufferMonRegistration(key);
             return;
         }
         if (removal.Stage == EStage::Close || removal.Stage == EStage::Remove) {
@@ -2115,6 +2164,7 @@ namespace NKikimr::NDDisk {
             : PersistentBufferBarriersManager.MoveBarrier(creds.TabletId, creds.Generation, lsn, sectors[0], static_cast<ui8>(creds.DirectBlockGroupIndex));
 
         UpdateRegisteredTabletsCounter();
+        UpdatePersistentBufferMonRegistration({creds.TabletId, static_cast<ui8>(creds.DirectBlockGroupIndex)});
 
         if (oldChunkIdx != Max<ui32>()) {
             inflightRecord->second.Records[0].Sectors.push_back({.ChunkIdx = oldChunkIdx, .SectorIdx = oldSectorIdx});
@@ -2323,6 +2373,7 @@ namespace NKikimr::NDDisk {
             ProcessDeallocatePersistentBufferChunk();
 
             buffer.Size -= pr.Size;
+            UpdatePersistentBufferMonData({inflightRecord.TabletId, inflightRecord.DirectBlockGroupIndex}, -1, -i64(pr.Size));
             for (auto readCookie : pr.ReadInflight) {
                 auto it = PersistentBufferDiskOperationInflight.find(readCookie);
                 if (it != PersistentBufferDiskOperationInflight.end()) {
@@ -2491,6 +2542,75 @@ namespace NKikimr::NDDisk {
         BarrierErasePersistentBuffer(*ev, creds, erases, lsn);
     }
 
+    void TDDiskActor::UpdatePersistentBufferMonRegistration(TPersistentBufferTabletKey key) {
+        bool registered = PersistentBufferBarriersManager.HasBarrier(key.TabletId, key.DirectBlockGroupIndex)
+            || PersistentBufferRegistrations.contains(key) || PersistentBufferRemovals.contains(key);
+        auto tablet = PersistentBufferMonTablets.find(key.TabletId);
+        if (tablet == PersistentBufferMonTablets.end()) {
+            if (!registered) {
+                return;
+            }
+            tablet = PersistentBufferMonTablets.try_emplace(key.TabletId).first;
+            tablet->second.Info.TabletId = key.TabletId;
+        }
+        auto& row = tablet->second;
+        if (registered) {
+            if (row.Namespaces.try_emplace(key.DirectBlockGroupIndex).second) {
+                ++row.Info.Registrations;
+                ++PersistentBufferMonRegistrations;
+            }
+        } else {
+            auto ns = row.Namespaces.find(key.DirectBlockGroupIndex);
+            if (ns != row.Namespaces.end() && !ns->second.Records) {
+                row.Namespaces.erase(ns);
+                --row.Info.Registrations;
+                --PersistentBufferMonRegistrations;
+            }
+            if (row.Namespaces.empty()) {
+                PersistentBufferMonTablets.erase(tablet);
+            }
+        }
+    }
+
+    void TDDiskActor::UpdatePersistentBufferMonData(TPersistentBufferTabletKey key, i64 records, i64 bytes) {
+        auto& tablet = PersistentBufferMonTablets[key.TabletId];
+        tablet.Info.TabletId = key.TabletId;
+        auto [it, inserted] = tablet.Namespaces.try_emplace(key.DirectBlockGroupIndex);
+        if (inserted) {
+            ++tablet.Info.Registrations;
+            ++PersistentBufferMonRegistrations;
+        }
+        auto& ns = it->second;
+        Y_ABORT_UNLESS(records >= 0 || ns.Records >= ui64(-records));
+        Y_ABORT_UNLESS(bytes >= 0 || ns.LiveBytes >= ui64(-bytes));
+        ns.Records += records;
+        ns.LiveBytes += bytes;
+        tablet.Info.Records += records;
+        tablet.Info.LiveBytes += bytes;
+        PersistentBufferMonLiveBytes += bytes;
+        if (!ns.Records) {
+            UpdatePersistentBufferMonRegistration(key);
+        }
+    }
+
+    void TDDiskActor::RestorePersistentBufferMonIndex() {
+        PersistentBufferMonTablets.clear();
+        PersistentBufferMonLiveBytes = 0;
+        PersistentBufferMonRegistrations = 0;
+        for (auto& [key, buffer] : PersistentBuffers) {
+            UpdatePersistentBufferMonData({key.TabletId, key.DirectBlockGroupIndex}, buffer.Records.size(), buffer.Size);
+        }
+        for (auto& key : PersistentBufferRegistrations) {
+            UpdatePersistentBufferMonRegistration(key);
+        }
+        for (auto& [key, _] : PersistentBufferRemovals) {
+            UpdatePersistentBufferMonRegistration(key);
+        }
+        for (auto& [key, _] : PersistentBufferBarriersManager.PersistentBufferBarriersLocation) {
+            UpdatePersistentBufferMonRegistration(key);
+        }
+    }
+
     void TDDiskActor::Handle(TEvGetPersistentBufferInfo::TPtr ev) {
         YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::Handle(TEvGetPersistentBufferInfo)",
             {"marker", "BSPB"},
@@ -2509,6 +2629,94 @@ namespace NKikimr::NDDisk {
         reply->DiskOperationsInflight = PersistentBufferDiskOperationInflight.size();
         reply->PendingEvents = PendingPersistentBufferEvents.size();
         reply->PerTabletStorageLimit = PersistentBufferFormat.PerTabletStorageLimit;
+
+        if (auto& query = ev->Get()->MonQuery) {
+            auto& mon = reply->MonInfo.emplace();
+            mon.CollectedAt = TActivationContext::Now();
+            mon.StartedAt = StartedAt;
+            mon.State = IsBroken() ? "Broken" : Stopping ? "Stopping" : !PersistentBufferReady ? "Recovering" : "Ready";
+            if (IsBroken()) {
+                mon.BrokenReason = GetBrokenReason();
+            }
+            mon.AllocatedChunks = reply->AllocatedChunks;
+            mon.ChunkSize = DiskFormat->ChunkSize;
+            mon.MaxChunks = PersistentBufferFormat.MaxChunks;
+            mon.FreeSectors = PersistentBufferSpaceAllocator.GetFreeSpace();
+            mon.SectorSize = SectorSize;
+            mon.LiveBytes = PersistentBufferMonLiveBytes;
+            mon.RegistrationCount = PersistentBufferMonRegistrations;
+            if (!MemoryMetric) {
+                mon.Memory.Error = "Memory history is unavailable";
+            }
+            mon.Memory.LineId = MemoryMetric.GetLineId();
+            mon.Memory.Limit = PersistentBufferFormat.MaxInMemoryCache;
+            mon.CacheBytes = PersistentBufferInMemoryCacheSize;
+            mon.CacheLimit = PersistentBufferFormat.MaxInMemoryCache;
+            mon.PendingEvents = PendingPersistentBufferEvents.size();
+            mon.DiskOperations = PersistentBufferDiskOperationInflight.size();
+            mon.RouterInFlight = GetDirectIoInflight();
+            mon.RestoringChunks = PersistentBufferRestoringChunks.size();
+            mon.RestoreReadsInFlight = PersistentBufferRestoreChunksInflight;
+            mon.IoStalled = IoStalled;
+            mon.OwnDrainComplete = OwnDrainComplete;
+            if (LastPDiskSpace && mon.CollectedAt >= LastPDiskSpace->CollectedAt
+                    && mon.CollectedAt - LastPDiskSpace->CollectedAt
+                        <= TDuration::MilliSeconds(ui64(PersistentBufferFormat.UpdateFreeSpaceInfoMilliseconds) * 3)) {
+                mon.PDiskSpace = LastPDiskSpace;
+                if (NormalizedOccupancy >= 0) {
+                    mon.NormalizedOccupancy = NormalizedOccupancy;
+                }
+            }
+
+            if (query->SummaryOnly && !query->TabletId && !ev->Get()->DescribeTablets && !ev->Get()->DescribeFreeSpace) {
+                Send(ev->Sender, reply.release(), 0, ev->Cookie);
+                return;
+            }
+
+            if (query->TabletId) {
+                auto tablet = PersistentBufferMonTablets.find(*query->TabletId);
+                if (tablet != PersistentBufferMonTablets.end()) {
+                    mon.Tablets.push_back(tablet->second.Info);
+                    const auto now = TActivationContext::Monotonic();
+                    for (auto& [index, ns] : tablet->second.Namespaces) {
+                        TPersistentBufferMonInfo::TRegistration item;
+                        item.DirectBlockGroupIndex = index;
+                        item.Records = ns.Records;
+                        item.LiveBytes = ns.LiveBytes;
+                        item.Registered = PersistentBufferBarriersManager.HasBarrier(*query->TabletId, index);
+                        if (item.Registered) {
+                            auto barrier = PersistentBufferBarriersManager.GetBarrier(*query->TabletId, index);
+                            item.BarrierGeneration = barrier.Generation;
+                            item.BarrierLsn = barrier.Lsn;
+                        }
+                        TPersistentBufferTabletKey key{*query->TabletId, index};
+                        if (PersistentBufferRegistrations.contains(key)) {
+                            item.RemovalStage = "Registering";
+                        }
+                        if (auto removal = PersistentBufferRemovals.find(key); removal != PersistentBufferRemovals.end()) {
+                            using EStage = TPersistentBufferRemoval::EStage;
+                            switch (removal->second.Stage) {
+                                case EStage::Drain: item.RemovalStage = "Drain"; break;
+                                case EStage::Close: item.RemovalStage = "Close"; break;
+                                case EStage::Wait:
+                                    item.RemovalStage = "Wait";
+                                    item.RemovalTimeLeft = removal->second.Deadline - now;
+                                    break;
+                                case EStage::Remove: item.RemovalStage = "Remove"; break;
+                            }
+                        }
+                        mon.Registrations.push_back(std::move(item));
+                    }
+                }
+            } else if (!query->SummaryOnly) {
+                auto it = query->AfterTabletId ? PersistentBufferMonTablets.upper_bound(*query->AfterTabletId)
+                    : PersistentBufferMonTablets.begin();
+                for (; it != PersistentBufferMonTablets.end() && mon.Tablets.size() < TPersistentBufferSnapshotQuery::MaxRows; ++it) {
+                    mon.Tablets.push_back(it->second.Info);
+                }
+                mon.MoreTablets = it != PersistentBufferMonTablets.end();
+            }
+        }
 
         auto fillOpStats = [&](const TString& name, const auto& opCounters) {
             TEvPersistentBufferInfo::TOpStats stats;

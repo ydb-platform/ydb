@@ -129,10 +129,10 @@ namespace {
             for (auto& pr : ShardEraseRetryStates) {
                 if (pr.second.SentOverloadSeqNo) {
                     auto* msg = new TEvDataShard::TEvOverloadUnsubscribe(pr.second.SentOverloadSeqNo);
-                    ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(msg, pr.first, false));
+                    ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(msg, pr.first, false));
                 }
             }
-            ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+            ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             if (TimeoutTimerActorId) {
                 ctx.Send(TimeoutTimerActorId, new TEvents::TEvPoisonPill());
             }
@@ -160,10 +160,10 @@ namespace {
             entry.ShowPrivatePath = AllowWriteToPrivateTable;
             request->ResultSet.emplace_back(entry);
 
-            ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request));
+            ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request));
 
             TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(TimeoutWakeupTag)));
+                IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>(TimeoutWakeupTag)));
 
             Become(&TThis::StateWaitResolveTable);
         }
@@ -261,7 +261,7 @@ namespace {
             request->DatabaseName = Database;
             request->ResultSet.emplace_back(std::move(keyRange));
 
-            ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+            ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
 
             Become(&TThis::StateWaitResolveShards);
         }
@@ -404,11 +404,11 @@ namespace {
                     return ReplyWithError(YdbStatusForEraseStatus(status), shardResponse.GetErrorDescription(), ctx);
                 }
 
-                ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()));
+                ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(GetKeyRange()->TableId, TActorId()));
             }
 
             // Notify the cache that we are done with the pipe
-            ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(shardId));
+            ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(shardId));
 
             ShardRepliesLeft.erase(shardId);
 
@@ -433,7 +433,7 @@ namespace {
         }
 
         void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev, const TActorContext& ctx) {
-            ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()));
+            ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(GetKeyRange()->TableId, TActorId()));
 
             if (!Backoff.HasMore()) {
                 return ReplyWithError(Ydb::StatusIds::UNAVAILABLE,
@@ -446,7 +446,7 @@ namespace {
         }
 
         void DoRetry(const TActorContext& ctx) {
-            ctx.Schedule(Backoff.Next(), new TEvents::TEvWakeup(RetryWakeupTag));
+            ctx.Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>(RetryWakeupTag));
             Become(&TThis::StateDoRetry);
         }
 
@@ -495,7 +495,7 @@ namespace {
         }
 
         void ReplyWithResult(Ydb::StatusIds::StatusCode code, const TActorContext& ctx) {
-            ctx.Send(Sender, new TEvTxUserProxy::TEvEraseRowsResponse(code, Issues), 0, Cookie);
+            ctx.Send(Sender, NActors::NewEvent<TEvTxUserProxy::TEvEraseRowsResponse>(code, Issues), 0, Cookie);
             Die(ctx);
         }
 

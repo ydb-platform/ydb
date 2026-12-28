@@ -6,6 +6,7 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/array_ref.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
 
@@ -22,6 +23,7 @@ namespace NKikimrReplication {
 
 namespace NKikimr::NReplication::NController {
 
+class TTargetCdcTopic;
 struct TSchemaSyncState;
 
 class TReplication: public TSimpleRefCount<TReplication> {
@@ -41,6 +43,7 @@ public:
         IndexTable,
         Transfer,
         Topic,
+        CdcTopic,
     };
 
     enum class EDstState: ui8 {
@@ -52,6 +55,7 @@ public:
         Paused,
         Attaching, // Deprecated.
         WaitingImport,
+        PreparingCdc,
         Error = Max<ui8>()
     };
 
@@ -100,6 +104,7 @@ public:
         virtual EDstState GetDstState() const = 0;
         virtual void SetDstState(const EDstState value) = 0;
 
+        virtual bool HasDstCreator() const = 0;
         virtual bool IsExpectedDstCreator(const TActorId& actorId) const = 0;
         virtual bool IsExpectedDstAlterer(const TActorId& actorId) const = 0;
         virtual bool IsExpectedWorkerRegistar(const TActorId& actorId) const = 0;
@@ -184,6 +189,7 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
+    TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
     bool HasIndexTableTargets() const;
     TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
     TVector<TString> GetTargetTablePaths() const;
@@ -240,6 +246,12 @@ public:
     // Schema sync rounds: one poller at a time, started by Progress when due.
     bool IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const;
     void FinishSchemaRound(TMonotonic now, bool success);
+    // A round succeeded on the current source connection: source streams may be created through it.
+    void SetSourceVerified();
+    void RevokeSourceVerified(); // another source answered: no source stream is created until a round passes again
+    bool IsSourceVerified() const;
+    void SetSourceCheckFailed(); // a round failed on the current source connection: DONE cancels the creates
+    bool IsSourceCheckFailed() const;
     // A deferred alter can bump the revision without ResetCredentials: forget its poller and rerun the round.
     bool DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId);
     void RequestSchemaRound();
@@ -277,6 +289,8 @@ private:
     std::optional<TDropOp> DropOp;
 
 }; // TReplication
+
+bool IsTopicTarget(TReplication::ETargetKind kind);
 
 // Whether the replication takes over its destination tables as they are: they already exist and
 // already hold the data, so the controller demotes them in place instead of creating anything.

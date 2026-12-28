@@ -12,6 +12,7 @@
 
 #include <limits>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -305,6 +306,33 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
         UNIT_ASSERT(env.Quota.GetOperatorQuota() == nullptr);
     }
 
+    Y_UNIT_TEST(ArrowQuotaWithoutOperatorQuota) {
+        TScopedAlloc alloc(__LOCATION__);
+        auto limits = MakeLimits(std::make_shared<TStubQuotaManager>(), 0, /* enableOperatorQuota = */ false);
+        limits.ArrowQuotaManager = std::make_shared<TStubQuotaManager>();
+        ::NMonitoring::TDynamicCounters::TCounterPtr counter;
+        TDqMemoryQuota quota(counter, 40_MB, limits, TTxId{ui64(1)}, 1, false, nullptr);
+        quota.BindScopedAlloc(&alloc);
+
+        UNIT_ASSERT(!GetDqArrowMemoryQuota());
+        {
+            TDqMemoryQuota::TExecutionScope scope(&quota);
+            UNIT_ASSERT(!GetDqOperatorMemoryQuota());
+            UNIT_ASSERT(GetDqArrowMemoryQuota() == limits.ArrowQuotaManager);
+            bool unbound = false;
+            std::thread worker([&] { unbound = !GetDqArrowMemoryQuota(); });
+            worker.join();
+            UNIT_ASSERT(unbound);
+            UNIT_ASSERT(GetDqArrowMemoryQuota() == limits.ArrowQuotaManager);
+        }
+        UNIT_ASSERT(!GetDqArrowMemoryQuota());
+        {
+            TDqMemoryQuota::TExecutionScope scope(&quota);
+            quota.UnbindExecutionQuotas();
+            UNIT_ASSERT(!GetDqArrowMemoryQuota());
+        }
+    }
+
     Y_UNIT_TEST(ShrinkReturnsMallocBackedBlocks) {
         TQuotaEnv env;
         env.Bind();
@@ -420,10 +448,12 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
     // execution): the binding must never outlive the quota, and another quota's teardown must leave it alone
     Y_UNIT_TEST(TeardownUnbindsOperatorQuota) {
         TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), /* supportsSizedAllocators = */ true);
-        auto manager = std::make_shared<TStubQuotaManager>();
+        auto arrowManager = std::make_shared<TStubQuotaManager>();
         ::NMonitoring::TDynamicCounters::TCounterPtr counter;
         auto makeQuota = [&](ui64 taskId) {
-            auto quota = MakeHolder<TDqMemoryQuota>(counter, 40_MB, MakeLimits(manager), TTxId{ui64(1)}, taskId, /* profileStats = */ false, /* actorSystem = */ nullptr);
+            auto limits = MakeLimits(std::make_shared<TStubQuotaManager>());
+            limits.ArrowQuotaManager = arrowManager;
+            auto quota = MakeHolder<TDqMemoryQuota>(counter, 40_MB, limits, TTxId{ui64(1)}, taskId, /* profileStats = */ false, /* actorSystem = */ nullptr);
             quota->BindScopedAlloc(&alloc);
             return quota;
         };
@@ -431,19 +461,24 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
         auto other = makeQuota(2);
         UNIT_ASSERT(GetDqOperatorMemoryQuota() == nullptr);
         {
-            TDqOperatorMemoryQuotaScope scope(quota->GetOperatorQuota());
+            TDqMemoryQuota::TExecutionScope scope(quota.Get());
             UNIT_ASSERT(GetDqOperatorMemoryQuota() == quota.Get());
-            other->UnbindOperatorQuota(); // not the bound one
+            UNIT_ASSERT(GetDqArrowMemoryQuota() == arrowManager);
+            other->UnbindExecutionQuotas(); // same Arrow manager, different task
             UNIT_ASSERT(GetDqOperatorMemoryQuota() == quota.Get());
-            quota->UnbindOperatorQuota(); // explicit, before the graph is torn down
+            UNIT_ASSERT(GetDqArrowMemoryQuota() == arrowManager);
+            quota->UnbindExecutionQuotas(); // explicit, before the graph is torn down
             UNIT_ASSERT(GetDqOperatorMemoryQuota() == nullptr);
+            UNIT_ASSERT(!GetDqArrowMemoryQuota());
         }
         UNIT_ASSERT(GetDqOperatorMemoryQuota() == nullptr);
         {
-            TDqOperatorMemoryQuotaScope scope(quota->GetOperatorQuota());
+            TDqMemoryQuota::TExecutionScope scope(quota.Get());
             UNIT_ASSERT(GetDqOperatorMemoryQuota() == quota.Get());
+            UNIT_ASSERT(GetDqArrowMemoryQuota() == arrowManager);
             quota.Destroy(); // the destructor does it on its own
             UNIT_ASSERT(GetDqOperatorMemoryQuota() == nullptr);
+            UNIT_ASSERT(!GetDqArrowMemoryQuota());
         }
         UNIT_ASSERT(GetDqOperatorMemoryQuota() == nullptr); // the scope cleared the binding on exit
     }

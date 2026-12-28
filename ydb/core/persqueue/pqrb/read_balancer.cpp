@@ -10,6 +10,7 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/subdomain.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_exception.h>
@@ -201,6 +202,14 @@ void TPersQueueReadBalancer::HandleWakeup(TEvents::TEvWakeup::TPtr& ev, const TA
         case PARTITIONS_LOCATION_WAKEUP_TAG: {
             PartitionsLocationWakeupScheduled = false;
             ProcessPartitionsLocationQueue(ctx);
+            break;
+        }
+        case YMQ_QUOTAS_WAKEUP_TAG: {
+            --YmqQuotasWakeupsScheduled;
+            if (!YmqQuotasWakeupsScheduled || (YmqQuotasWakeupAt && ctx.Now() >= *YmqQuotasWakeupAt)) {
+                YmqQuotasWakeupAt.reset();
+            }
+            SendYmqQuotaResponses(YmqQuotas.Process(ctx.Now()), ctx);
             break;
         }
         default: {
@@ -533,7 +542,11 @@ void TPersQueueReadBalancer::RequestTabletIfNeeded(const ui64 tabletId, const TA
     TActorId pipeClient = GetPipeClient(tabletId, ctx);
 
     if (SchemeShardId != tabletId) {
-        NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace));
+        // This message also establishes the read balancer's actor ID on the tablet.
+        auto status = SubDomainStatus.HasSubDomainDiskQuotaExceeded()
+            ? MakeHolder<TEvPQ::TEvSubDomainStatus>(SubDomainStatus)
+            : MakeHolder<TEvPQ::TEvSubDomainStatus>(false, false, /*spaceStatusKnown=*/false);
+        NTabletPipe::SendData(ctx, pipeClient, status.Release());
     }
 
     auto it = StatsRequestTracker.Cookies.find(tabletId);
@@ -666,7 +679,10 @@ TEvPersQueue::TEvPeriodicTopicStats* TPersQueueReadBalancer::GetStatsEvent() {
     rec.SetRound(++StatsReportRound);
     rec.SetDataSize(metrics.TotalDataSize);
     rec.SetUsedReserveSize(metrics.TotalUsedReserveSize);
-    rec.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
+    rec.SetSubDomainDiskQuotaExceeded(SubDomainStatus.GetSubDomainDiskQuotaExceeded());
+    if (SubDomainStatus.HasSubDomainStorageSpaceExhausted()) {
+        rec.SetSubDomainStorageSpaceExhausted(SubDomainStatus.GetSubDomainStorageSpaceExhausted());
+    }
 
     return ev;
 }
@@ -797,20 +813,22 @@ void TPersQueueReadBalancer::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated
     TryApplyReplicationConfig(ctx);
 
     if (SubDomainPathId && msg->PathId == *SubDomainPathId) {
-        const bool outOfSpace = msg->Result->GetPathDescription()
-            .GetDomainDescription()
-            .GetDomainState()
-            .GetDiskQuotaExceeded();
+        const auto& state = msg->Result->GetPathDescription().GetDomainDescription().GetDomainState();
+        const auto [diskQuotaExceeded, storageSpaceExhausted] = GetDatabaseSpaceErrors(state);
+        SubDomainStatus.SetSubDomainDiskQuotaExceeded(diskQuotaExceeded);
+        if (state.GetStorageSpaceExhausted() && !state.GetSeparateStorageSpaceErrors()) {
+            SubDomainStatus.ClearSubDomainStorageSpaceExhausted();
+        } else {
+            SubDomainStatus.SetSubDomainStorageSpaceExhausted(storageSpaceExhausted);
+        }
 
         LOG_D("Discovered subdomain state, at RB", {"pathId", msg->PathId},
-            {"outOfSpace", outOfSpace});
-
-        SubDomainOutOfSpace = outOfSpace;
+            {"status", SubDomainStatus.ShortDebugString()});
 
         for (auto& p : PartitionsInfo) {
             const ui64& tabletId = p.second.TabletId;
             TActorId pipeClient = GetPipeClient(tabletId, ctx);
-            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(outOfSpace));
+            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainStatus));
         }
     }
 }
@@ -1031,6 +1049,7 @@ void TPersQueueReadBalancer::ProcessMLPGetPartitionRequests(const TActorContext&
         const auto prepared = MLPBalancer->PrepareGetPartitionResponse(
             ev->Get()->GetConsumer(),
             ev->Get()->GetReceiveAttemptId(),
+            ev->Get()->GetMaxNumberOfMessages(),
             now
         );
         if (prepared.IsError || !prepared.Node) {
@@ -1117,6 +1136,30 @@ void TPersQueueReadBalancer::ProcessPendingMLPRequests(const TActorContext& ctx)
 void TPersQueueReadBalancer::Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr& ev, const TActorContext& ctx) {
     Y_UNUSED(ctx);
     TopicMetricsHandler->AddSqsActionMetrics(ev->Get()->Record);
+}
+
+void TPersQueueReadBalancer::Handle(TEvPQ::TEvYmqQuotaRequest::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
+    SendYmqQuotaResponses(YmqQuotas.Request({
+        .Sender = ev->Sender,
+        .Cookie = ev->Cookie,
+        .Resource = record.GetResource(),
+        .Rate = record.GetRate(),
+        .Amount = record.GetAmount(),
+    }, ctx.Now()), ctx);
+}
+
+void TPersQueueReadBalancer::SendYmqQuotaResponses(const std::vector<TYmqQuotas::TResponse>& responses, const TActorContext& ctx) {
+    for (const auto& response : responses) {
+        Send(response.Recipient, new TEvPQ::TEvYmqQuotaResponse(response.Resource, response.Amount), 0, response.Cookie);
+    }
+
+    const auto nextProcessTime = YmqQuotas.GetNextProcessTime();
+    if (nextProcessTime && (!YmqQuotasWakeupAt || *nextProcessTime < *YmqQuotasWakeupAt)) {
+        YmqQuotasWakeupAt = nextProcessTime;
+        ++YmqQuotasWakeupsScheduled;
+        ctx.Schedule(Max(*nextProcessTime - ctx.Now(), TDuration::MilliSeconds(1)), new TEvents::TEvWakeup(YMQ_QUOTAS_WAKEUP_TAG));
+    }
 }
 
 //
@@ -1375,6 +1418,7 @@ STFUNC(TPersQueueReadBalancer::StateInit) {
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
+        HFunc(TEvPQ::TEvYmqQuotaRequest, Handle);
         // From kafka
         HFunc(TEvPersQueue::TEvBalancingSubscribe, Handle);
         HFunc(TEvPersQueue::TEvBalancingUnsubscribe, Handle);
@@ -1425,6 +1469,7 @@ STFUNC(TPersQueueReadBalancer::StateWork) {
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
+        HFunc(TEvPQ::TEvYmqQuotaRequest, Handle);
         default:
             HandleDefaultEvents(ev, SelfId());
             break;

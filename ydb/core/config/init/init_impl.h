@@ -1337,9 +1337,14 @@ public:
 
         FillData(CommonAppOptions);
 
-        std::vector<TString> errors;
-        if (csk && csk->ValidateConfig(AppConfig, errors) == NYamlConfig::EValidationResult::Error) {
-            throw TInitializationException("YDBE-10013") << errors.front();
+        if (csk) {
+            std::vector<TString> messages;
+            if (csk->ValidateStartupConfig(AppConfig, messages) == NYamlConfig::EValidationResult::Error) {
+                throw TInitializationException("YDBE-10013") << messages.front();
+            }
+            for (const auto& warning : messages) {
+                Logger.Err() << "Configuration warning: " << warning << Endl;
+            }
         }
 
         if (const auto it = Labels.find("empty_domain_during_node_registration"); it != Labels.end()) {

@@ -4,11 +4,13 @@
 
 #include "ddisk.h"
 #include "tablet_stats_actor.h"
+#include "monitoring_snapshot.h"
 #include "space_metrics.h"
 #include "chunk_manager.h"
 #include "integrity_manager.h"
 #include "persistent_buffer.h"
 #include "persistent_buffer_header.h"
+#include "persistent_buffer_restore.h"
 #include "persistent_buffer_barriers_manager.h"
 #include "persistent_buffer_space_allocator.h"
 #include "span_utils.h"
@@ -331,9 +333,12 @@ namespace NKikimr::NDDisk {
 
             struct TEvDeallocatePersistentBufferChunk : TEventLocal<TEvDeallocatePersistentBufferChunk, EvDeallocatePersistentBufferChunk> {
                 ui32 ChunkIdx;
+                // Every data header in the released chunk has a lower or equal write sequence.
+                ui64 WriteSequence;
 
-                TEvDeallocatePersistentBufferChunk(ui32 chunkIdx)
+                TEvDeallocatePersistentBufferChunk(ui32 chunkIdx, ui64 writeSequence)
                     : ChunkIdx(chunkIdx)
+                    , WriteSequence(writeSequence)
                 {}
             };
 
@@ -405,7 +410,8 @@ namespace NKikimr::NDDisk {
             WakeupCollectPbStats = 3,
             WakeupProcessPersistentBufferBatchWrite = 4,
             WakeupProcessDeallocatePersistentBufferChunk = 5,
-            WakeupCollectMemoryMetrics = 6,
+            WakeupCollectMonRates = 6,
+            WakeupCollectMemoryMetrics = 7,
         };
 
         struct TPbOpSnapshot {
@@ -421,11 +427,17 @@ namespace NKikimr::NDDisk {
         static constexpr TDuration PbStatsSnapshotPeriod = TDuration::Seconds(1);
 
         void CollectPbStatsSnapshot();
-
+        static constexpr TDuration MonRatePeriod = TDuration::Seconds(1);
+        TMonotonic MonRateSampledAt;
+        TDuration MonRateWindow;
+        std::array<std::array<ui64, 2>, 5> MonRateCounters = {};
+        std::array<std::optional<TDDiskMonRate>, 5> MonRates;
+        TLine<TOperationMetricsFrontend> OperationMetric;
+        std::array<const TOpCountersBase*, 5> GetOperationCounters() const;
+        void CollectMonRates();
+        void RecordOperationMetrics(TMonotonic sampledAt);
         TLine<TMemoryMetricsFrontend> MemoryMetric;
         TLine<TSpaceMetricsFrontend> SpaceMetric;
-        TLine<TOperationMetricsFrontend> OperationMetric;
-        void RecordOperationMetrics(TMonotonic sampledAt);
         void InitMemoryMetrics();
         void CollectMemoryMetrics();
 
@@ -480,14 +492,23 @@ namespace NKikimr::NDDisk {
         void FailDirectIoOp(std::unique_ptr<TDirectIoOpBase> op, TString reason = {});
 
     public:
+        // A chunk owned by the persistent buffer.
+        struct TPersistentBufferChunk {
+            ui32 ChunkIdx = 0;
+            // Restore ignores data headers of the chunk up to this write sequence: they were left there
+            // before the chunk was released and acquired again. Fixed while the chunk is owned.
+            ui64 IgnoreHeadersThroughSequence = 0;
+        };
+
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
             TIntrusivePtr<NMonitoring::TDynamicCounters> counters, bool isPersistentBufferActor = false);
 
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
-            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<ui32>& initPersistentBufferChunks,
-            ui64 persistentBufferUniqueId, TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
+            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<TPersistentBufferChunk>& initPersistentBufferChunks,
+            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequence,
+            TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> uringRouter
 #endif
@@ -1390,6 +1411,21 @@ namespace NKikimr::NDDisk {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
         std::map<TPersistentBufferId, TPersistentBuffer> PersistentBuffers;
+        struct TPersistentBufferMonTablet {
+            TPersistentBufferMonInfo::TTablet Info;
+            struct TNamespace {
+                ui64 Records = 0;
+                ui64 LiveBytes = 0;
+            };
+            std::map<ui8, TNamespace> Namespaces;
+        };
+        std::map<ui64, TPersistentBufferMonTablet> PersistentBufferMonTablets;
+        ui64 PersistentBufferMonLiveBytes = 0;
+        ui64 PersistentBufferMonRegistrations = 0;
+        void UpdatePersistentBufferMonRegistration(TPersistentBufferTabletKey key);
+        void UpdatePersistentBufferMonData(TPersistentBufferTabletKey key, i64 records, i64 bytes);
+        void RestorePersistentBufferMonIndex();
+
         std::map<TInstant, absl::flat_hash_set<TPersistentBufferRecordId>> PersistentBuffersInMemoryCacheUptime;
         ui64 PersistentBufferInMemoryCacheSize = 0;
         TInstant StartedAt;
@@ -1405,6 +1441,7 @@ namespace NKikimr::NDDisk {
         TPersistentBufferFormat PersistentBufferFormat;
 
         double NormalizedOccupancy = -1;
+        std::optional<TDDiskSpaceMonInfo> LastPDiskSpace;
 
         bool IssuePersistentBufferChunkAllocationInflight = false;
 
@@ -1471,8 +1508,11 @@ namespace NKikimr::NDDisk {
         absl::flat_hash_map<TPersistentBufferRecordId, TPersistentBufferEraseInflight> PersistentBufferEraseInflightsByRecord;
 
         ui32 PersistentBufferRestoreChunksInflight = 0;
-        std::vector<ui32> PersistentBufferChunks;
+        std::vector<TPersistentBufferChunk> PersistentBufferChunks;
         ui64 PersistentBufferUniqueId = 0;
+        // The PB actor increments its copy for each new data header. On chunk release,
+        // the parent DDisk actor saves the sequence reported by PB in the chunk map.
+        ui64 PersistentBufferWriteSequence = 0;
 
         TPersistentBufferSpaceAllocator PersistentBufferSpaceAllocator;
         TPersistentBufferBarriersManager PersistentBufferBarriersManager;
@@ -1516,7 +1556,13 @@ namespace NKikimr::NDDisk {
         std::queue<TPendingEvent> PendingPersistentBufferEvents;
         bool PersistentBufferReady = false;
 
-        absl::flat_hash_map<ui64, std::vector<ui64>> PersistentBufferDataSectorChecksums;
+        struct TPersistentBufferRestoreChunk {
+            ui64 IgnoreHeadersThroughSequence = 0;
+            std::vector<ui64> DataSectorChecksums;
+        };
+        absl::flat_hash_map<ui32, TPersistentBufferRestoreChunk> PersistentBufferRestoreChunks;
+        // Records parsed during restore, in scan order, before data validation.
+        TPersistentBufferRestoreCandidates PersistentBufferRestoreRecords;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 
@@ -1534,6 +1580,9 @@ namespace NKikimr::NDDisk {
         void IssuePersistentBufferChunkAllocation();
         void ProcessDeallocatePersistentBufferChunk(bool forceToNextChunk = false);
         void ProcessPersistentBufferQueue();
+        // Clears the header sector and fills everything but Version, HeaderDataSize and Checksum.
+        // Takes the next write sequence.
+        void InitPersistentBufferDataHeader(TPersistentBufferHeader* header, ui32 batchSize);
         std::vector<std::tuple<ui32, ui32, TRope>> SlicePersistentBuffer(ui64 tabletId, ui32 generation, ui64 vchunkIndex, ui64 lsn, ui32 offsetInBytes, ui32 size, TRcBuf&& payloadWithHeader, std::vector<TPersistentBufferSectorInfo>& sectors, const std::vector<ui64>& payloadChecksums, ui8 directBlockGroupIndex = 0);
         std::vector<std::tuple<ui32, ui32, TRope>> SlicePersistentBufferData(TRope& data, std::vector<TPersistentBufferSectorInfo>& sectors);
         void StartRestorePersistentBuffer();

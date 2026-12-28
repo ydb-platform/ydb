@@ -17,14 +17,72 @@ CRYPTO_C_SRCS = [
 ]
 
 
-def post_install(self):
-    def d(s):
-        return self.dstdir + "/" + s
+ARM64_ASM_SRCS = [
+    "crypto/aes/aesv8-armx.S",
+    "crypto/aes/bsaes-armv8.S",
+    "crypto/aes/vpaes-armv8.S",
+    "crypto/arm64cpuid.S",
+    "crypto/bn/armv8-mont.S",
+    "crypto/chacha/chacha-armv8-sve.S",
+    "crypto/chacha/chacha-armv8.S",
+    "crypto/ec/ecp_nistz256-armv8.S",
+    "crypto/ec/ecp_sm2p256-armv8.S",
+    "crypto/md5/md5-aarch64.S",
+    "crypto/modes/aes-gcm-armv8-unroll8_64.S",
+    "crypto/modes/aes-gcm-armv8_64.S",
+    "crypto/modes/ghashv8-armx.S",
+    "crypto/poly1305/poly1305-armv8.S",
+    "crypto/sha/keccak1600-armv8.S",
+    "crypto/sha/sha1-armv8.S",
+    "crypto/sm3/sm3-armv8.S",
+    "crypto/sm4/sm4-armv8.S",
+    "crypto/sm4/vpsm4-armv8.S",
+    "crypto/sm4/vpsm4_ex-armv8.S",
+]
 
-    # Move asm sources to asm/linux.
-    subcopy(self.dstdir, d("asm/linux"), ["**/*.s"], move=True)
+DARWIN_ARM64_SM2_SRCS = [
+    "crypto/ec/ecp_sm2p256.c",
+    "crypto/ec/ecp_sm2p256_table.c",
+]
+
+DARWIN_ARM64_CFLAGS = [
+    "-DOPENSSL_NO_AFALGENG",
+    "-DOPENSSL_NO_KTLS",
+    "-DOPENSSL_SYS_MACOSX=1",
+]
+
+DARWIN_ARM64_ASM_CFLAGS = [
+    "-DBSAES_ASM",
+    "-DECP_NISTZ256_ASM",
+    "-DECP_SM2P256_ASM",
+    "-DKECCAK1600_ASM",
+    "-DMD5_ASM",
+    "-DOPENSSL_BN_ASM_MONT",
+    "-DOPENSSL_CPUID_OBJ",
+    "-DOPENSSL_SM3_ASM",
+    "-DPOLY1305_ASM",
+    "-DSHA1_ASM",
+    "-DSHA256_ASM",
+    "-DSHA512_ASM",
+    "-DSM4_ASM",
+    "-DVPAES_ASM",
+    "-DVPSM4_ASM",
+]
+
+
+def is_platform_cflag(flag):
+    define = flag.partition("=")[0]
+    return (
+        define.endswith("_ASM")
+        or define.startswith("-DOPENSSL_BN_ASM_")
+        or define in {"-DOPENSSL_CPUID_OBJ", "-DOPENSSL_IA32_SSE2", "-DOPENSSL_USE_NODELETE"}
+    )
+
+
+def post_install(self):
+    subcopy(self.dstdir, P.join(self.dstdir, "asm/linux"), ["**/*.s"], move=True)
     with self.yamakes["crypto"] as m:
-        cflags = [
+        x86_asm_cflags = [
             "-DAES_ASM",
             "-DGHASH_ASM",
             "-DOPENSSL_BN_ASM_GF2m",
@@ -34,65 +92,72 @@ def post_install(self):
             "-DSHA256_ASM",
             "-DSHA512_ASM",
         ]
-        m.CFLAGS = [flag for flag in m.CFLAGS if flag not in cflags]
+        m.CFLAGS = [flag for flag in m.CFLAGS if flag not in x86_asm_cflags]
 
-        asm = {s for s in m.SRCS if s.endswith(".s")}
-        m.SRCS -= asm
+        x86_asm = {src for src in m.SRCS if src.endswith(".s")}
+        m.SRCS -= x86_asm
+        arm64_c_sources = {P.relpath(src, "crypto") for src in CRYPTO_C_SRCS}
+        darwin_arm64_asm = ARM64_ASM_SRCS + [
+            "crypto/sha/sha256-armv8.S",
+            "crypto/sha/sha512-armv8.S",
+        ]
         m.after(
             "SRCS",
             Switch(
-                dict(
-                    {
-                        "OS_LINUX AND ARCH_X86_64": Linkable(
-                            SRCS={"../asm/linux/" + s for s in asm} | {"bn/asm/x86_64-gcc.c"},
-                            CFLAGS=cflags,
+                [
+                    (
+                        "OS_LINUX AND ARCH_AARCH64",
+                        Linkable(SRCS={"../asm-kept/aarch64/" + src for src in ARM64_ASM_SRCS} | arm64_c_sources),
+                    ),
+                    (
+                        "OS_LINUX AND ARCH_X86_64",
+                        Linkable(
+                            SRCS={"../asm/linux/" + src for src in x86_asm} | {"bn/asm/x86_64-gcc.c"},
+                            CFLAGS=x86_asm_cflags,
                         ),
-                        "OS_LINUX AND ARCH_AARCH64": Linkable(
-                            # fmt: off
-                            SRCS=[
-                                "../asm/aarch64/crypto/aes/aesv8-armx.S",
-                                "../asm/aarch64/crypto/aes/vpaes-armv8.S",
-                                "../asm/aarch64/crypto/aes/bsaes-armv8.S",
-                                "../asm/aarch64/crypto/ec/ecp_nistz256-armv8.S",
-                                "../asm/aarch64/crypto/ec/ecp_sm2p256-armv8.S",
-                                "../asm/aarch64/crypto/sm3/sm3-armv8.S",
-                                "../asm/aarch64/crypto/chacha/chacha-armv8.S",
-                                "../asm/aarch64/crypto/chacha/chacha-armv8-sve.S",
-                                "../asm/aarch64/crypto/sha/sha1-armv8.S",
-                                "../asm/aarch64/crypto/sha/keccak1600-armv8.S",
-                                "../asm/aarch64/crypto/poly1305/poly1305-armv8.S",
-                                "../asm/aarch64/crypto/sm4/sm4-armv8.S",
-                                "../asm/aarch64/crypto/sm4/vpsm4-armv8.S",
-                                "../asm/aarch64/crypto/sm4/vpsm4_ex-armv8.S",
-                                "../asm/aarch64/crypto/arm64cpuid.S",
-                                "../asm/aarch64/crypto/bn/armv8-mont.S",
-                                "../asm/aarch64/crypto/md5/md5-aarch64.S",
-                                "../asm/aarch64/crypto/modes/aes-gcm-armv8_64.S",
-                                "../asm/aarch64/crypto/modes/ghashv8-armx.S",
-                                "../asm/aarch64/crypto/modes/aes-gcm-armv8-unroll8_64.S",
-                            ] + [
-                                src.removeprefix("crypto/")
-                                for src in CRYPTO_C_SRCS
-                            ]
-                            # fmt: on
+                    ),
+                    (
+                        "OS_DARWIN AND ARCH_AARCH64",
+                        Linkable(
+                            SRCS={"../asm-kept/darwin-arm64/" + src for src in darwin_arm64_asm}
+                            | arm64_c_sources
+                            | {P.relpath(src, "crypto") for src in DARWIN_ARM64_SM2_SRCS},
+                            CFLAGS=DARWIN_ARM64_ASM_CFLAGS,
                         ),
-                    }
-                )
+                    ),
+                ]
             ),
         )
         # Shorten paths.
         m.SRCDIR = []
-        m.SRCS = {P.relpath(s, "crypto") for s in m.SRCS}
+        m.SRCS = {P.relpath(src, "crypto") for src in m.SRCS}
         m.SRCS.add("../providers/implementations/rands/seeding/rand_cpu_arm64.c")
-        m.SRCS -= {"dso/dso_dlfcn.c", "rand/rand_vms.c", "bn/asm/x86_64-gcc.c"}
+        m.SRCS -= {"dso/dso_dlfcn.c", "rand/rand_vms.c", "bn/asm/x86_64-gcc.c", "../engines/e_afalg.c"}
 
-    # Add suppression for ubsan, see also https://github.com/openssl/openssl/issues/22896
-    with self.yamakes["crypto"] as m:
+        # Add suppression for ubsan, see also https://github.com/openssl/openssl/issues/22896
         m.after("NO_RUNTIME", "SUPPRESSIONS(ubsan.supp)")
         m.PEERDIR.add("library/cpp/sanitizer/include")
         m.CFLAGS.extend(["-DDSO_NONE", "-DAESNI_ASM"])
 
     self.yamakes["apps"].PEERDIR.add("library/cpp/sanitizer/include")
+    self.yamakes["."].SRCS.discard("ssl/record/methods/ktls_meth.c")
+    for module, platform_sources in (
+        (".", ["ssl/record/methods/ktls_meth.c"]),
+        ("crypto", ["../engines/e_afalg.c"]),
+        ("apps", []),
+    ):
+        with self.yamakes[module] as m:
+            platform_flags = sorted(flag for flag in m.CFLAGS if is_platform_cflag(flag))
+            m.CFLAGS = [flag for flag in m.CFLAGS if flag not in platform_flags]
+            m.after(
+                "CFLAGS",
+                Switch(
+                    {
+                        "OS_DARWIN AND ARCH_AARCH64": Linkable(CFLAGS=DARWIN_ARM64_CFLAGS),
+                        "default": Linkable(CFLAGS=platform_flags, SRCS=platform_sources),
+                    }
+                ),
+            )
 
 
 openssl = NixProject(
@@ -201,7 +266,7 @@ openssl = NixProject(
         "providers/implementations/ciphers/cipher_aes_hw_armv8.inc",
         "providers/implementations/ciphers/cipher_aes_gcm_hw_armv8.inc",
         "providers/implementations/rands/seeding/rand_cpu_arm64.c",
-    ] + CRYPTO_C_SRCS,
+    ] + CRYPTO_C_SRCS + DARWIN_ARM64_SM2_SRCS,
     # fmt: on
     platform_dispatchers=[
         "crypto/buildinf.h",
@@ -210,13 +275,7 @@ openssl = NixProject(
         "include/openssl/opensslconf.h",
     ],
     keep_paths=[
-        "asm/aarch64",
-        "asm/android/",
-        "asm/darwin/",
-        "asm/darwin-arm64/",
-        "asm/ios/",
-        "asm/ppc64le/",
-        "asm/windows/",
+        "asm-kept",
         "openssl.package.json",
         "sanitizers.h",
         "crypto/ubsan.supp",

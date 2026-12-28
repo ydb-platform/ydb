@@ -227,7 +227,8 @@ void TBlobState::GetWorstPredictedDelaysNs(const TBlobStorageGroupInfo &info, TG
     std::partial_sort(outNWorst->begin(), outNWorst->begin() + sortedPrefixSize, outNWorst->end());
 }
 
-bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlobStorageGroupInfo::TGroupVDisks& expired) const {
+bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlobStorageGroupInfo::TGroupVDisks& expired,
+        TBlobStorageGroupInfo::EQuorum quorum) const {
     TSubgroupPartLayout layout;
     for (ui32 diskIdx = 0, numDisks = Disks.size(); diskIdx < numDisks; ++diskIdx) {
         const TDisk& disk = Disks[diskIdx];
@@ -238,7 +239,7 @@ bool TBlobState::HasWrittenQuorum(const TBlobStorageGroupInfo& info, const TBlob
             }
         }
     }
-    return info.CheckQuorumForLayout(Id.Hash(), layout);
+    return info.CheckQuorumForLayout(Id.Hash(), layout, quorum);
 }
 
 TString TBlobState::ToString() const {
@@ -467,7 +468,7 @@ void TBlackboard::AddErrorResponse(const TLogoBlobID &id, ui32 orderNumber, cons
 
 EStrategyOutcome TBlackboard::RunStrategies(TLogContext &logCtx, const TStackVec<IStrategy*, 1>& s,
         const TAccelerationParams& accelerationParams, TBatchedVec<TFinishedBlob> *finished,
-        const TBlobStorageGroupInfo::TGroupVDisks *expired) {
+        const TBlobStorageGroupInfo::TGroupVDisks *expired, TBlobStorageGroupInfo::EQuorum quorum) {
     for (auto it = BlobStates.begin(); it != BlobStates.end(); ) {
         auto& blob = it->second;
         if (!std::exchange(blob.IsChanged, false)) {
@@ -499,7 +500,10 @@ EStrategyOutcome TBlackboard::RunStrategies(TLogContext &logCtx, const TStackVec
                 break;
             }
         }
-        if (status == NKikimrProto::OK && expired && !blob.HasWrittenQuorum(*Info, *expired)) {
+        // a blob found to be absent or unreadable is not reported as the written one, so there is nothing to confirm
+        const bool confirm = expired && blob.WholeSituation != TBlobState::ESituation::Absent
+            && blob.WholeSituation != TBlobState::ESituation::Error;
+        if (status == NKikimrProto::OK && confirm && !blob.HasWrittenQuorum(*Info, *expired, quorum)) {
             status = NKikimrProto::UNKNOWN;
         }
         if (status != NKikimrProto::UNKNOWN) {
@@ -522,8 +526,8 @@ EStrategyOutcome TBlackboard::RunStrategies(TLogContext &logCtx, const TStackVec
 
 EStrategyOutcome TBlackboard::RunStrategy(TLogContext &logCtx, const IStrategy& s,
         const TAccelerationParams& accelerationParams, TBatchedVec<TFinishedBlob> *finished,
-        const TBlobStorageGroupInfo::TGroupVDisks *expired) {
-    return RunStrategies(logCtx, {const_cast<IStrategy*>(&s)}, accelerationParams, finished, expired);
+        const TBlobStorageGroupInfo::TGroupVDisks *expired, TBlobStorageGroupInfo::EQuorum quorum) {
+    return RunStrategies(logCtx, {const_cast<IStrategy*>(&s)}, accelerationParams, finished, expired, quorum);
 }
 
 TBlobState& TBlackboard::GetState(const TLogoBlobID &id, ui32 orderNumber, const char* origin) {
@@ -629,13 +633,13 @@ TString TBlackboard::ToString() const {
     return str.Str();
 }
 
-void TBlackboard::InvalidatePartStates(ui32 orderNumber) {
+void TBlackboard::InvalidatePartStates(ui32 orderNumber, TBlobState::ESituation situation) {
     const TVDiskID vdiskId = Info->GetVDiskId(orderNumber);
     for (auto& [id, state] : BlobStates) {
         if (const ui32 diskIdx = Info->GetIdxInSubgroup(vdiskId, id.Hash()); diskIdx != Info->Type.BlobSubgroupSize()) {
             for (TBlobState::TDiskPart& part : state.Disks[diskIdx].DiskParts) {
                 if (part.Situation == TBlobState::ESituation::Present) {
-                    part.Situation = TBlobState::ESituation::Unknown;
+                    part.Situation = situation;
                     if (state.WholeSituation == TBlobState::ESituation::Present) {
                         state.WholeSituation = TBlobState::ESituation::Unknown;
                     }

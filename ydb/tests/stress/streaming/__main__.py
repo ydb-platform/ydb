@@ -1,7 +1,12 @@
 # -*- coding: utf-8 -*-
 import argparse
-from ydb.tests.stress.streaming.workload import Workload
 import logging
+import os
+
+from ydb.tests.stress.streaming.workload import Workload
+from ydb.tests.stress.streaming.workload.exactly_once import run_exactly_once
+from ydb.tests.stress.streaming.workload.read_from import run_read_from
+from ydb.tests.stress.streaming.workload.text_change import run_text_change
 
 logger = logging.getLogger("logger")
 
@@ -28,13 +33,23 @@ if __name__ == '__main__':
         default=[],
         help='Node monitoring URL (repeat for all execution nodes)',
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    for mode, run, help_text in (
+        ('--exactly-once', run_exactly_once, 'Exercise exactly-once topic writes'),
+        ('--read-from', run_read_from, 'Exercise streaming query replay positions'),
+        ('--text-change', run_text_change, 'Change streaming query text under load'),
+    ):
+        modes.add_argument(mode, dest='run', action='store_const', const=run, help=help_text)
+    modes.add_argument(
         '--streamlookup',
         action='store_true',
         help='Enable local SLJ probes (requires SLJ feature flags and monitoring URLs for all execution nodes)',
     )
     parser.add_argument('--seed', default=0, type=int, help='SLJ probe random seed')
     args = parser.parse_args()
+
+    if args.run and not args.mon_endpoints:
+        parser.error("--exactly-once, --read-from and --text-change require --mon-endpoint for each execution node")
 
     with Workload(
         args.endpoint,
@@ -45,5 +60,14 @@ if __name__ == '__main__':
         monitoring_endpoints=args.mon_endpoints,
         seed=args.seed,
         streamlookup=args.streamlookup,
+        auth_token=os.getenv("YDB_ACCESS_TOKEN_CREDENTIALS") if args.run is run_exactly_once else None,
     ) as workload:
-        workload.loop()
+        if args.run:
+            # Bound the ID history and replay size for long-running workloads.
+            remaining = args.duration
+            while remaining > 0:
+                duration = min(remaining, 300)
+                args.run(workload, duration)
+                remaining -= duration
+        else:
+            workload.loop()

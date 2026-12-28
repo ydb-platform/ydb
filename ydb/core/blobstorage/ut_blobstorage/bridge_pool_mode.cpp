@@ -25,7 +25,8 @@ namespace {
     }
 
     // piles of 9 nodes, each pile being a datacenter of its own; non-uniform storage is enabled
-    TEnvironmentSetup::TSettings MakePileSettings(ui32 numPiles, bool enableDeepScrubbing = false) {
+    TEnvironmentSetup::TSettings MakePileSettings(ui32 numPiles, bool enableDeepScrubbing = false,
+            const TFeatureFlags& flags = {}) {
         return {
             .NodeCount = 9 * numPiles,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -41,6 +42,7 @@ namespace {
                 location.SetUnit(TStringBuilder() << "unit_" << nodeId);
                 return TNodeLocation(location);
             },
+            .FeatureFlags = flags,
             .SelfManagementConfig = true,
             .EnableDeepScrubbing = enableDeepScrubbing,
             .NumPiles = numPiles,
@@ -1103,7 +1105,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
 
     // the pool is being made bridged in synchronized pile 1, and its syncers wait for the only slot; when pile 2 gets back,
     // the slot goes to it
-    Y_UNIT_TEST(RejoiningPileGoesAheadOfWaitingSyncers) {
+    Y_UNIT_TEST_TWIN(RejoiningPileGoesAheadOfWaitingSyncers, vertical) {
         TSyncerTracker tracker;
         TEnvironmentSetup env(MakePileSettings(3));
         env.CreatePool();
@@ -1113,6 +1115,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         WaitForPileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         SetBridgeSyncMaxSyncers(env, 1);
+        SetBridgeSyncVerticalSlots(env, vertical);
 
         tracker.Hold = true;
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
@@ -1366,6 +1369,65 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         }
     }
 
+    // the original part shares its id with the bridged group; while it is being synced, PATCH has to take the blob it
+    // lacks from the other part
+    Y_UNIT_TEST(PatchWhileOriginalPartIsBeingSynced) {
+        TFeatureFlags flags;
+        flags.SetEnableVPatch(false); // DS proxy of every part reads the blob itself, as it does for encrypted groups
+        TEnvironmentSetup env(MakePileSettings(2, false, flags));
+        env.CreatePool();
+        CreateOrdinaryPool(env, 2, 1, 1);
+        const auto groups = GetLogicalPoolGroups(env, 2);
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+        const ui32 groupId = groups.front();
+        MakeLocatedPoolBridged(env, 2, groups);
+        WaitUntil(env, [&] { return IsFullyBridged(GetGroupInfo(env, groupId)); }, "group fully bridged");
+        const auto pileGroups = GetPileGroups(env, groupId);
+        UNIT_ASSERT_VALUES_EQUAL(pileGroups.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(pileGroups[1], groupId);
+
+        // the blob is written while the pile of the original part is out
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForLocalPileState(env, 1, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        TDataChecker checker(env);
+        checker.Write(groupId);
+        const auto [_, originalId, data] = checker.GetWritten().front();
+
+        // the pile gets back, and the original part gets every write, but the syncer doesn't copy the blob there yet
+        TFilterChain chain(env);
+        auto& copies = chain.AddHold([id = originalId](IEventHandle& ev) {
+            if (ev.GetTypeRewrite() != TEvBlobStorage::EvPut) {
+                return false;
+            }
+            const auto& put = *ev.Get<TEvBlobStorage::TEvPut>();
+            return put.WriteSource == TWriteSource::SyncerMergePut && put.Id == id;
+        });
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        copies.WaitForHeld();
+        const auto info = GetGroupInfo(env, groupId);
+        UNIT_ASSERT_EQUAL_C(info.GetBridgeGroupState().GetPile(1).GetStage(),
+            NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA, info.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, groupId, FirstNodeOfPile[1], originalId, data),
+            NKikimrProto::NODATA);
+
+        const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+        CheckCrossGroupPatch(env, edge, groupId, groupId, originalId);
+
+        // both parts have got the patched blob
+        const TLogoBlobID patchedId(originalId.TabletID(), 2, 1, 0, originalId.BlobSize(), 0);
+        const TString patched = "X" + data.substr(1);
+        for (ui32 pileIndex : {0, 1}) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, pileGroups[pileIndex], FirstNodeOfPile[pileIndex], patchedId,
+                patched), NKikimrProto::OK);
+        }
+
+        copies.Release();
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
+        for (ui32 pileIndex : {0, 1}) {
+            CheckPileData(env, checker, pileIndex, FirstNodeOfPile[pileIndex]);
+        }
+    }
+
     // bridged groups keep their ids and their parts in the primary pile, other parts are deleted while the groups are
     // written to; new groups are ordinary ones; then the pool is made bridged again
     Y_UNIT_TEST(MakeOrdinaryAndBack) {
@@ -1441,6 +1503,42 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         for (ui32 pileIndex : {0, 1}) {
             CheckPileData(env, checker, pileIndex, FirstNodeOfPile[pileIndex]);
         }
+    }
+
+    // the parts of the pile getting back don't need to be synced when their pool is made ordinary, so the pile doesn't wait
+    // for them to be deleted
+    Y_UNIT_TEST(MakeOrdinaryWhilePileIsBeingSynced) {
+        TSyncerTracker tracker;
+        TEnvironmentSetup env(MakeTwoPileSettings());
+        env.CreatePool();
+        env.Sim(TDuration::Seconds(30));
+        const ui32 groupId = GetLogicalPoolGroups(env, 1).front();
+        const ui32 partId = GetPileGroups(env, groupId).at(1);
+        TDataChecker checker(env);
+        checker.Write(groupId);
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            return tracker.OnEvent(nodeId, ev);
+        };
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        tracker.Hold = true;
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+        WaitUntil(env, [&] { return !tracker.Held.empty(); }, "syncer finished");
+        env.Sim(TDuration::Seconds(30)); // the static group is synced by now
+        UNIT_ASSERT_EQUAL(GetPileState(env, 1), NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+
+        const auto response = ChangeStoragePoolBridgeMode(env, 1, false);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        WaitUntil(env, [&] { return GetPileState(env, 1) == NKikimrBridge::TClusterState::SYNCHRONIZED; },
+            "pile synchronized", TDuration::Seconds(1), 15);
+        UNIT_ASSERT_C(HasGroup(env.FetchBaseConfig(), partId), "part deleted before the delay passed");
+
+        checker.Write(groupId);
+        WaitUntil(env, [&] { return HasOnlyPart(env, GetGroupInfo(env, groupId), 0); }, "group with the only part");
+        checker.Write(groupId);
+        checker.CheckAll();
+        env.Runtime->FilterFunction = {};
     }
 
     // the part dropped by the pool made ordinary stops getting requests for the whole delay before it is deleted, even

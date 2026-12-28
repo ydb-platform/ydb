@@ -13,6 +13,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboFilters) {
             config.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
             config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             config.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+            config.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
             config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
             config.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
             TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
@@ -61,6 +62,23 @@ Y_UNIT_TEST_SUITE(KqpRboCboFilters) {
                 UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), equalNulls
                     ? "[[1;[1]];[1;[1]];[2;[2]];[3;[3]]]" : "[[1;[1]];[1;[1]];[2;#];[3;#]]");
             }
+            if (!newRbo) {
+                // Both x values for a=1 match two C rows. Both matches must use the same B row.
+                execute("UPSERT INTO `/Root/C` (k, a, x) VALUES (103, 1, 5), (104, 1, 6), (105, 1, 6);");
+                for (const auto joinKind : {"LEFT", "INNER"}) {
+                    auto result = execute(TStringBuilder() << R"(
+                        PRAGMA YqlSelect = 'disable';
+                        PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                        PRAGMA ydb.OptimizerHints = 'JoinOrder((a c) b)';
+                        SELECT a.k, COUNT(*), COUNT(DISTINCT b.k)
+                        FROM `/Root/A` AS a
+                        )" << joinKind << R"( JOIN ANY `/Root/B` AS b ON a.k = b.a
+                        JOIN `/Root/C` AS c ON a.k = c.a AND b.x = c.x
+                        GROUP BY a.k;
+                    )");
+                    UNIT_ASSERT_VALUES_EQUAL_C(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1;2u;1u]]", joinKind);
+                }
+            }
         }
     }
 
@@ -99,8 +117,8 @@ Y_UNIT_TEST_SUITE(KqpRboCboFilters) {
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinKeys.Items().size(), 1);
                 UNIT_ASSERT(join->JoinFilters.empty());
                 UNIT_ASSERT(join->Props.JoinAlgo == EJoinAlgoType::GraceJoin);
-                UNIT_ASSERT(join->Props.LeftShuffleBy == TOrderedIUs<>{a});
-                UNIT_ASSERT(join->Props.RightShuffleBy == TOrderedIUs<>{b});
+                UNIT_ASSERT(join->LeftShuffleBy == TOrderedIUs<>{a});
+                UNIT_ASSERT(join->RightShuffleBy == TOrderedIUs<>{b});
                 const auto predicate = filter->GetFilterExpression();
                 UNIT_ASSERT(predicate.GetInputIUs() == (multiple ? TUnorderedIUs({b, bx, c, cx}) : TUnorderedIUs({bx, cx})));
                 const auto conjuncts = predicate.SplitConjunct();

@@ -4,7 +4,6 @@
 
 #include <util/charset/utf8.h>
 #include <util/generic/scope.h>
-#include <util/thread/singleton.h>
 
 #include <fcntl.h>
 #include <stdint.h>
@@ -309,7 +308,8 @@ extern "C" void setup_pg_thread_cleanup() {
         }
     };
 
-    FastTlsSingleton<TThreadCleanup>();
+    // Run cleanup while the native PostgreSQL thread-local state is still available.
+    thread_local TThreadCleanup cleanup;
     Log_error_verbosity = PGERROR_DEFAULT;
     SetDatabaseEncoding(PG_UTF8);
     SetClientEncoding(PG_UTF8);

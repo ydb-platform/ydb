@@ -151,9 +151,6 @@ std::shared_ptr<TOptimizerStatistics> BuildAccessPathStatistics(TOpRead& read, d
             return nullptr;
         }
         read.ComputeMetadata(rboCtx, props);
-        if (!read.Props.Metadata) {
-            return nullptr;
-        }
     }
 
     auto stats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics(read, props.ColumnLineage, false, rboCtx.TypeCtx));
@@ -174,7 +171,7 @@ bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, 
         return false;
     }
 
-    TPredicateSelectivityComputer computer(stats);
+    TPredicateSelectivityComputer computer(MakeRboUdfFoldingCheck(rboCtx.UdfDeterminism), stats);
     const double selTotal = computer.ComputeSelectivity(predicate);
 
     for (auto& candidate : candidates) {
@@ -211,7 +208,7 @@ TVector<TMaybe<double>> EstimatePredicateSelectivities(const TVector<std::shared
         return result;
     }
 
-    TPredicateSelectivityComputer computer(stats);
+    TPredicateSelectivityComputer computer(MakeRboUdfFoldingCheck(rboCtx.UdfDeterminism), stats);
     for (size_t i = 0; i < predicates.size(); ++i) {
         if (predicates[i]) {
             result[i] = std::min(1.0, computer.ComputeSelectivity(predicates[i]));

@@ -369,7 +369,7 @@ namespace NKikimr::NBlobDepot {
                 }
             }
             if (PendingAgents) {
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(DrainAttempt));
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(DrainAttempt));
             } else if (admission != NKikimrBlobDepot::RECOMMISSION_OPEN) {
                 OnAgentsDrained();
             }
@@ -525,7 +525,7 @@ namespace NKikimr::NBlobDepot {
                 Barriers.erase(Barriers.begin(), Barriers.begin() + NumBarriers);
                 Self->RecommissionBytesCopied += CopiedBytes;
                 Retry.Reset();
-                Send(SelfId(), new TEvents::TEvWakeup);
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 if (std::exchange(Self->RecommissionClosing, false)) {
                     Self->RecommissionCatchUpPasses = 0;
@@ -533,7 +533,7 @@ namespace NKikimr::NBlobDepot {
                     NotifyAgents(NKikimrBlobDepot::RECOMMISSION_OPEN);
                 }
                 Blobs.clear();
-                Schedule(Retry.Next(), new TEvents::TEvWakeup);
+                Schedule(Retry.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
             Self->RecommissionBytesInFlight = 0;
             Self->JsonHandler.Invalidate();

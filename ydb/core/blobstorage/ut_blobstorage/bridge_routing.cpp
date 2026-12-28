@@ -713,6 +713,94 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         UNIT_ASSERT_VALUES_EQUAL(GetBridgeCompletedRequests(put, "ERROR")->Val(), 1);
     }
 
+    // the proxy behind the BlobDepot agent restarts the request racing with the virtual part itself, after a backoff; the
+    // request is answered even if the proxy stops before the backoff expires
+    Y_UNIT_TEST(DelayedRestartBehindAgent) {
+        TQueuedRoutingTest test;
+        auto& runtime = *test.Env.Runtime;
+
+        const auto virtualGroupId = TGroupId::FromValue(TGroupID(EGroupConfigurationType::Virtual, 1, 1).GetRaw());
+        const TActorId part = runtime.AllocateEdgeActor(1, __FILE__, __LINE__);
+        runtime.RegisterService(MakeBlobStorageProxyID(virtualGroupId), part);
+        ui32 numRaces = 0; // the part hasn't got the generation of the group state yet for this number of requests
+        runtime.FilterFunction = [&, next = runtime.FilterFunction](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() != part || ev->GetTypeRewrite() != TEvBlobStorage::EvGet) {
+                return next(nodeId, ev);
+            }
+            auto& get = *ev->Get<TEvBlobStorage::TEvGet>();
+            auto result = get.MakeErrorResponse(numRaces ? NKikimrProto::RACE : NKikimrProto::OK, {}, virtualGroupId);
+            if (numRaces) {
+                --numRaces;
+                result->RacingGeneration = *get.ForceGroupGeneration - 1;
+            } else {
+                result->Responses[0].Status = NKikimrProto::NODATA;
+            }
+            runtime.Send(IEventHandle::Create(ev->Sender, part, result.release(), 0, ev->Cookie), nodeId);
+            return false;
+        };
+
+        test.Group.MutableBridgeGroupState()->MutablePile(1)->SetGroupId(virtualGroupId.GetRawId());
+        test.Group.SetBlobDepotId(1);
+        test.Group.SetDecommitStatus(NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS);
+        test.MakeRoutingAvailable();
+
+        auto sendGet = [&](ui64 cookie) {
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(TLogoBlobID(100500, 1, 1, 0, 10, 0), 0, 0,
+                TInstant::Max(), NKikimrBlobStorage::FastRead);
+            request->RestartCounter = 17; // the backoff is about 126 ms then
+            runtime.Send(IEventHandle::Create(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
+        };
+
+        numRaces = 1;
+        const TInstant start = runtime.GetClock();
+        sendGet(1);
+        test.CheckSuccess(1);
+        UNIT_ASSERT_VALUES_EQUAL(numRaces, 0);
+        const TDuration duration = test.ResultAt.at(1) - start;
+        UNIT_ASSERT_C(duration >= TDuration::MilliSeconds(100), "restarted without backoff: " << duration);
+
+        numRaces = 1;
+        sendGet(2);
+        test.Env.Sim(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(numRaces, 0);
+        UNIT_ASSERT(!test.Results.contains(2));
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, test.Proxy, {}, nullptr, 0), 1);
+        WaitUntil(test.Env, [&] { return test.Results.contains(2); }, "response from stopped proxy",
+            TDuration::MilliSeconds(10), 100);
+        UNIT_ASSERT_VALUES_EQUAL(test.Results.at(2)->Status, NKikimrProto::ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(test.Results.at(2)->ErrorReason, "stopped");
+        test.Env.Sim(TDuration::Seconds(1)); // there is no other response
+    }
+
+    // the request which has waited for the first storage config is answered when the proxy stops right after it gets one
+    Y_UNIT_TEST(RequestQueuedForConfigAnsweredWhenProxyStops) {
+        TQueuedRoutingTest test;
+        auto& runtime = *test.Env.Runtime;
+        bool hold = true;
+        std::unique_ptr<IEventHandle> config;
+        runtime.FilterFunction = [&, next = runtime.FilterFunction](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (hold && ev->GetRecipientRewrite() == test.Proxy &&
+                    ev->GetTypeRewrite() == TEvNodeWardenStorageConfig::EventType) {
+                config = std::move(ev);
+                return false;
+            }
+            return next(nodeId, ev);
+        };
+        test.Proxy = runtime.Register(CreateBridgeProxyActor(TBlobStorageGroupInfo::Parse(test.Group, nullptr, nullptr)), 1);
+        WaitUntil(test.Env, [&] { return bool(config); }, "proxy storage config", TDuration::MilliSeconds(10), 100);
+        test.SendGet(1);
+        test.Env.Sim(TDuration::MilliSeconds(10));
+        UNIT_ASSERT(!test.Results.contains(1));
+
+        hold = false;
+        runtime.Send(config.release(), 1);
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, test.Proxy, {}, nullptr, 0), 1);
+        WaitUntil(test.Env, [&] { return test.Results.contains(1); }, "response from stopped proxy",
+            TDuration::MilliSeconds(10), 100);
+        UNIT_ASSERT_VALUES_EQUAL(test.Results.at(1)->Status, NKikimrProto::ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(test.Results.at(1)->ErrorReason, "stopped");
+    }
+
     // the request restarted as it waits for the pile disconnected keeps the routing wait it has left
     Y_UNIT_TEST(RestartKeepsRoutingBudget) {
         TQueuedRoutingTest test;

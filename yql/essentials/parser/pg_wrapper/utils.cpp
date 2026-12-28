@@ -114,7 +114,6 @@ TExtensionsRegistry::TExtensionsRegistry()
 }
 
 TExtensionsRegistry& TExtensionsRegistry::Instance() {
-    // Extension cleanup runs during destruction of the TLS singleton (priority 1).
     return *SingletonWithPriority<TExtensionsRegistry, 0>();
 }
 

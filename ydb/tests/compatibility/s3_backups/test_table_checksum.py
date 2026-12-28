@@ -203,16 +203,14 @@ class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedCluste
 
     @pytest.fixture
     def current_backup(self, s3_bucket):
-        source_build = current_binary_version[0] == float("inf")
-        extra_flags = ["enable_checksums_export"]
-        if source_build:
-            extra_flags.extend(CHECKSUM_FLAGS)
-        flags, disabled = prepare_feature_flags(extra_flags, [])
+        if current_binary_version[0] != float("inf"):
+            pytest.skip("Checksum export requires a source-built target (YDB_COMPAT_TARGET_REF=current)")
+        flags, disabled = prepare_feature_flags(["enable_checksums_export", *CHECKSUM_FLAGS], [])
         config = KikimrConfigGenerator(
             binary_paths=[current_binary_path],
             nodes=1,
             erasure=Erasure.NONE,
-            use_in_memory_pdisks=source_build,
+            use_in_memory_pdisks=True,
             output_path=os.path.join(yatest.common.test_output_path(), "checksum_exporter"),
             extra_feature_flags=flags,
             disabled_feature_flags=disabled,
@@ -220,15 +218,6 @@ class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedCluste
         cluster = KiKiMR(config, cluster_name="checksum_exporter")
         cluster.start()
         try:
-            if not source_build:
-                supported = self._supported_checksum_flags(cluster.nodes[1])
-                missing = CHECKSUM_FLAGS.keys() - supported.keys()
-                if missing:
-                    pytest.skip(
-                        f"Configured target {current_binary_version} lacks flags for table checksum export: {sorted(missing)}"
-                    )
-                config.yaml_config["feature_flags"].update(supported)
-                cluster.update_configurator_and_restart(config)
             with ydb.Driver(endpoint=cluster.nodes[1].endpoint, database="/Root") as driver:
                 driver.wait(timeout=60, fail_fast=True)
                 self._create_table(driver, "/Root/ChecksumSource")
@@ -237,10 +226,6 @@ class CurrentBackupCompatibilityBase(TableChecksumCompatibilityBase, MixedCluste
             cluster.stop()
         self.current_metadata = self._metadata("current")
         self.current_checksum = self._checksum("current")
-        if not source_build and self.current_checksum is None:
-            pytest.skip(
-                f"Configured target {current_binary_version} did not publish table_checksum.json with checksum flags enabled"
-            )
         assert "table_checksum" not in json.loads(self.current_metadata)
         assert self.current_checksum is not None, "The target backup must publish a table checksum"
         assert self.current_checksum["version"] == 1

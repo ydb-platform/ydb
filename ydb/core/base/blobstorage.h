@@ -452,6 +452,7 @@ struct TEvBlobStorage {
         EvSyncerTailRead,
         EvSyncerTailFragment,
         EvSyncerTailSpoolError,
+        EvPeerSyncedForGeneration,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -536,6 +537,7 @@ struct TEvBlobStorage {
         EvDrainFullSyncTail,
         EvCancelFullSyncJob,
         EvAdoptFullSyncTail,
+        EvSyncerFullSyncQuorumReady,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -865,6 +867,7 @@ struct TEvBlobStorage {
         const bool IsZeroEntry = false;
         const bool FailOnSlowDown = false; // when set, fail the request with ERROR/"SlowDown" instead of retrying
         mutable NLWTrace::TOrbit Orbit;
+        bool WrittenBeyondBarrier = false; // preserve a warning from an earlier attempt when restarting
         std::vector<std::pair<ui64, ui32>> ExtraBlockChecks; // (TabletId, Generation) pairs
         std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
 
@@ -902,6 +905,7 @@ struct TEvBlobStorage {
             , ReduceInterpileTraffic(reduceInterpileTraffic.value_or(origin.ReduceInterpileTraffic))
             , IsZeroEntry(origin.IsZeroEntry)
             , FailOnSlowDown(origin.FailOnSlowDown)
+            , WrittenBeyondBarrier(origin.WrittenBeyondBarrier)
             , ExtraBlockChecks(origin.ExtraBlockChecks)
             , ExternalRelevanceWatcher(origin.ExternalRelevanceWatcher)
         {}
@@ -1120,6 +1124,9 @@ struct TEvBlobStorage {
         bool CollectDebugInfo = false; // collect query debug info and return in response
         bool ReportDetailedPartMap = false;
         bool PhantomCheck = false;
+        // Valid only with PhantomCheck. A VDisk from this set (a bit for each order number) can still apply a delayed write, so
+        // the absence of a part on it proves nothing.
+        ui64 PhantomCheckUnfencedDisks = 0;
         // Replication requests complete physical parts (explicit part IDs, zero shift and size).
         // Exclude this group order number in ForceGroupGeneration. Unavailable parts return ERROR.
         std::optional<ui32> ReplicationTarget;
@@ -1157,9 +1164,11 @@ struct TEvBlobStorage {
             , CollectDebugInfo(origin.CollectDebugInfo)
             , ReportDetailedPartMap(origin.ReportDetailedPartMap)
             , PhantomCheck(origin.PhantomCheck)
+            , PhantomCheckUnfencedDisks(origin.PhantomCheckUnfencedDisks)
             , ReplicationTarget(origin.ReplicationTarget)
             , ReplicationQueues(origin.ReplicationQueues)
             , Decommission(origin.Decommission)
+            , DoNotReportIndexRestoreGetMissingBlobs(origin.DoNotReportIndexRestoreGetMissingBlobs)
             , ReaderTabletData(origin.ReaderTabletData)
             , ForceBlockTabletData(origin.ForceBlockTabletData)
         {

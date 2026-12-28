@@ -62,6 +62,6 @@ python3 .github/scripts/utils/analytics/github_actions/provision_tables.py
 ## Тесты
 
 ```bash
-python3 -m unittest discover -s .github/scripts/utils/tests/analytics/collector -p 'test_*.py'
-python3 -m unittest discover -s .github/scripts/utils/tests/analytics/ci -p 'test_*.py'
+./ya make -t .github/scripts/utils/tests/analytics/collector
+./ya make -t .github/scripts/utils/tests/analytics/ci
 ```

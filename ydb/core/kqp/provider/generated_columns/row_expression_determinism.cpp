@@ -23,22 +23,11 @@ TStringBuf NonRepeatableOperation(const TExprNode& node) {
         return "World";
     }
 
-    if (node.IsCallable("WithSideEffectsMode") && node.ChildrenSize() == 2 && node.Tail().IsAtom({"General", "SemilatticeRT"})) {
-        return "WithSideEffectsMode";
-    }
-
     if (const auto dependency = GetExternalRowDependency(node); !dependency.empty()) {
         return dependency;
     }
 
-    if (NNodes::TCoNonDeterministicBase::Match(&node)
-        || node.IsCallable({"ListSample", "ListSampleN", "ListShuffle", "CurrentActorId",
-            "HostRuntimeSetting", "UdfRuntimeSetting", "KqlSequencer", "WithContext", "NewMTRand", "NextMTRand"}))
-    {
-        return node.Content();
-    }
-
-    return {};
+    return IsNonRepeatableBuiltin(node) ? node.Content() : TStringBuf();
 }
 
 bool IsRegisteredDataConstructor(const TExprNode& node) {

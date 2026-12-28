@@ -69,6 +69,8 @@ struct TSchemaSyncState {
     TInstant LastWalkTime;
     bool InitialRoundDone = false;
     TString RoundIssue;
+    TString SourceDatabaseIdentity; // the source database the objects were seen in; empty: unknown
+    TMap<TString, TString> SourceRootIdentities; // the scope roots with a plan step
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TNotReplicatedObject> NotReplicatedObjects; // the last walk's; kept as topic rows at DONE
@@ -106,6 +108,7 @@ bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<
 bool SetNotReplicatedObjects(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked); // sorted; false: unchanged
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);
+TMap<TString, TString> ParseRootIdentities(const TString& value);
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the SchemaSync row only
 void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicatedObject>& entries);
 TVector<TNotReplicatedObject> ParseNotReplicatedObjects(const TString& data);

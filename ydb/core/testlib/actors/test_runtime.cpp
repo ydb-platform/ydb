@@ -351,7 +351,7 @@ namespace NActors {
 
     void TTestActorRuntime::SendToPipe(TActorId clientId, const TActorId& sender, IEventBase* payload,
                                        ui32 nodeIndex, ui64 cookie, NWilson::TTraceId traceId) {
-        auto pipeEv = new IEventHandle(clientId, sender, payload, 0, cookie, nullptr, std::move(traceId));
+        auto pipeEv = IEventHandle::Create(clientId, sender, payload, 0, cookie, nullptr, std::move(traceId));
         pipeEv->Rewrite(NKikimr::TEvTabletPipe::EvSend, clientId);
         Send(pipeEv, nodeIndex, true);
     }
@@ -365,14 +365,14 @@ namespace NActors {
     }
 
     void TTestActorRuntime::ClosePipe(TActorId clientId, const TActorId& sender, ui32 nodeIndex) {
-        Send(new IEventHandle(clientId, sender, new NKikimr::TEvTabletPipe::TEvShutdown()), nodeIndex, true);
+        Send(IEventHandle::Create(clientId, sender, NActors::NewEvent<NKikimr::TEvTabletPipe::TEvShutdown>()), nodeIndex, true);
     }
 
     void TTestActorRuntime::DisconnectNodes(ui32 fromNodeIndex, ui32 toNodeIndex, bool async) {
-        Send(new IEventHandle(
+        Send(IEventHandle::Create(
             GetInterconnectProxy(fromNodeIndex, toNodeIndex),
             TActorId(),
-            new TEvInterconnect::TEvDisconnect()),
+            NActors::NewEvent<TEvInterconnect::TEvDisconnect>()),
             fromNodeIndex, async);
     }
 

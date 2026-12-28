@@ -919,6 +919,75 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         f.WaitRead('b');
     }
 
+    Y_UNIT_TEST(PbWriteDeliveryFailurePreservesFreeSpace) {
+        TIoFixture f;
+        f.Configure(2, 100);
+        using TResult = NDDisk::TEvWritePersistentBuffersResult;
+        f.Observe = [](IEventHandle& event) {
+            if (event.GetTypeRewrite() == TResult::EventType) {
+                auto& record = event.Get<TResult>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 3);
+                for (ui32 i = 0; i < 3; ++i) {
+                    record.MutableResult(i)->MutableResult()->SetFreeSpace(0.5);
+                }
+            }
+        };
+        f.Write(0, 'a');
+        f.Observe = {};
+        UNIT_ASSERT_VALUES_EQUAL(f.Workers.size(), 1);
+        auto counters = f.Env.Runtime->GetNode(f.Workers.begin()->NodeId())->AppData->Counters;
+        auto dbg = GetServiceCounters(counters, "load_actor")->GetSubgroup("load", "tablet")->FindSubgroup("dbg");
+        UNIT_ASSERT(dbg);
+        auto lsns = dbg->GetSubgroup("subsystem", "lsns");
+        auto peers = dbg->GetSubgroup("subsystem", "peers");
+        auto checkHalfFree = [&] {
+            for (ui32 i = 0; i < 3; ++i) {
+                auto peer = peers->GetSubgroup("peer", TStringBuilder() << "PB" << i);
+                UNIT_ASSERT_VALUES_EQUAL(peer->GetCounter("FreeSpacePct", false)->Val(), 50);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(lsns->GetCounter("AvgPbUsedPct", false)->Val(), 50);
+            UNIT_ASSERT_VALUES_EQUAL(lsns->GetCounter("AvgPbFreeSpacePct", false)->Val(), 50);
+        };
+        checkHalfFree();
+
+        f.Hold = [](IEventHandle& event) { return event.GetTypeRewrite() == TResult::EventType; };
+        f.SendWrite(4096, 'b', 2);
+        f.Env.Sim(TDuration::MilliSeconds(50));
+        UNIT_ASSERT_VALUES_EQUAL(f.Held.size(), 1);
+        f.Hold = {};
+        const auto& held = f.Held.front();
+        auto& original = held->Get<TResult>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(original.ResultSize(), 3);
+        auto partial = std::make_unique<TResult>();
+        auto* part = partial->Record.AddResult();
+        *part = original.GetResult(0);
+        part->MutableResult()->SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+        part->MutableResult()->SetErrorReason("write was not delivered");
+        part->MutableResult()->SetFreeSpace(-1);
+        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), held->Sender,
+            partial.release(), 0, held->Cookie), held->Sender.NodeId());
+        auto reply = f.Env.WaitForEdgeActorEvent<TEvLoad::TEvNbsWriteResult>(
+            f.Edge, false, f.Deadline(TDuration::Seconds(30)));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_C(reply->Get()->Record.GetStatus() == NBSIO_QUORUM_LOST,
+            reply->Get()->Record.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(reply->Get()->Record.GetReason(), "write was not delivered");
+        checkHalfFree();
+
+        // A late measurement can still replace the ambiguous result, including at both bounds.
+        for (ui32 i = 0; i < 3; ++i) {
+            original.MutableResult(i)->MutableResult()->SetFreeSpace(i == 0 ? 1.0 : 0.0);
+        }
+        // Keep cleanup from replacing the write samples with erase samples.
+        f.Hold = [](IEventHandle& event) {
+            return event.GetTypeRewrite() == NDDisk::TEvBatchErasePersistentBuffer::EventType;
+        };
+        f.ReleaseHeld();
+        f.Env.Sim(TDuration::MilliSeconds(50));
+        UNIT_ASSERT_VALUES_EQUAL(lsns->GetCounter("AvgPbUsedPct", false)->Val(), 66);
+        UNIT_ASSERT_VALUES_EQUAL(lsns->GetCounter("AvgPbFreeSpacePct", false)->Val(), 34);
+    }
+
     Y_UNIT_TEST(PartialDuplicateAndLatePBRepliesCleanFailedWriteOnce) {
         TIoFixture f;
         ui32 erases = 0;

@@ -659,7 +659,7 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ProcessStringPredicate(
     Y_UNUSED(collectMembers);
 
     // keep the column on the left
-    if (IsAttribute(right) && IsConstantExprWithParams(left.Ptr())) {
+    if (IsAttribute(right) && IsConstantWithParams(left)) {
         return ProcessStringPredicate(right, left, underNot, collectMembers, containString);
     }
 
@@ -723,16 +723,16 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertInequalityToRange(
         return CreateLeafNode(EPredicateKind::NonAttribute, &left, &right, inequalitySign, underNot);
     }
 
-    auto leftConstParam = IsConstantExprWithParams(left.Ptr());
-    auto rightConstParam = IsConstantExprWithParams(right.Ptr());
+    auto leftConstParam = IsConstantWithParams(left);
+    auto rightConstParam = IsConstantWithParams(right);
 
     // the value side is not a constant expression
     if ((leftConstParam && rightConstParam) || (!leftConstParam && !rightConstParam)) {
         return CreateLeafNode(EPredicateKind::NonConstant, &left, &right, inequalitySign, underNot);
     }
 
-    auto leftConst = IsConstantExpr(left.Ptr());
-    auto rightConst = IsConstantExpr(right.Ptr());
+    auto leftConst = IsConstant(left);
+    auto rightConst = IsConstant(right);
 
     // the value side depends on parameters
     if ((leftConst && rightConst) || (!leftConst && !rightConst)) {
@@ -798,16 +798,16 @@ std::shared_ptr<TTreeNode> TPredicateTreeBuilder::ConvertEqualityToRange(
         return CreateLeafNode(EPredicateKind::NonAttribute, &left, &right, EInequalityPredicateType::Equal, underNot);
     }
 
-    auto leftConstParam = IsConstantExprWithParams(left.Ptr());
-    auto rightConstParam = IsConstantExprWithParams(right.Ptr());
+    auto leftConstParam = IsConstantWithParams(left);
+    auto rightConstParam = IsConstantWithParams(right);
 
     // the value side is not a constant expression
     if ((leftConstParam && rightConstParam) || (!leftConstParam && !rightConstParam)) {
         return CreateLeafNode(EPredicateKind::NonConstant, &left, &right, EInequalityPredicateType::Equal, underNot);
     }
 
-    auto leftConst = IsConstantExpr(left.Ptr());
-    auto rightConst = IsConstantExpr(right.Ptr());
+    auto leftConst = IsConstant(left);
+    auto rightConst = IsConstant(right);
 
     // the value side depends on parameters
     if ((leftConst && rightConst) || (!leftConst && !rightConst)) {

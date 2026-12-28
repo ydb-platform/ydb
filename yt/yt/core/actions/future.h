@@ -753,6 +753,15 @@ struct TFutureCombinerOptions
     //! when the combined future gets set. E.g. when #AnySucceeded
     //! notices some of its inputs being set, it cancels the others.
     bool CancelInputOnShortcut = true;
+
+    //! The timeout is enforced asynchronously on a best-effort basis.
+    //! A single timer avoids the per-input timers and promises created by WithTimeout.
+    //! Pending inputs get EErrorCode::Timeout. CancelInputOnShortcut controls input cancelation.
+    std::optional<TDuration> Timeout = std::nullopt;
+
+    //! Runs the timeout callback. If null, the delayed executor uses its own invoker.
+    //! Use a custom invoker for large batches to avoid delaying unrelated timers.
+    IInvokerPtr TimeoutInvoker = nullptr;
 };
 
 //! Result type returned by #AnySetMatching.
@@ -825,16 +834,6 @@ template <class T>
 TFuture<std::vector<TErrorOr<T>>> AllSet(
     std::vector<TFuture<T>> futures,
     TFutureCombinerOptions options = {});
-
-//! Same as above, but with an additional timeout parameter: a timeout error is returned for futures
-//! that don't complete within the given duration.
-//! The timeout event is handled in #invoker (DelayedExecutor is null).
-template <class T>
-TFuture<std::vector<TErrorOr<T>>> AllSetWithTimeout(
-    std::vector<TFuture<T>> futures,
-    TDuration timeout,
-    TFutureCombinerOptions options = {},
-    IInvokerPtr invoker = nullptr);
 
 //! Returns the future that gets set when #n of #futures are set.
 //! The values of #futures are collected and returned in the

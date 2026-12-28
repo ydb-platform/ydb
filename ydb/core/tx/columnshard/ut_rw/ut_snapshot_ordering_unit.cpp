@@ -48,12 +48,11 @@ struct TTestPlannedTxs: IPlannedTxs {
         QueuedPlans.erase(QueuedPlans.begin());
     }
 
-    std::optional<TSnapshot> GetFirstPendingSnapshot() const override {
-        const auto planned = GetFirstPlannedSnapshot();
-        if (!QueuedNoTxWrites.empty() && (!planned || QueuedNoTxWrites.front() < *planned)) {
-            return QueuedNoTxWrites.front();
+    std::optional<TSnapshot> GetFirstPendingNoTxSnapshot() const override {
+        if (QueuedNoTxWrites.empty()) {
+            return std::nullopt;
         }
-        return planned;
+        return QueuedNoTxWrites.front();
     }
 
     std::optional<TSnapshot> GetLastPendingNoTxSnapshot() const override {
@@ -640,7 +639,7 @@ Y_UNIT_TEST_SUITE(TWriteReadSnapshot) {
         addSchema(2, { 10, 20 });
     }
 
-    Y_UNIT_TEST(ReadIncludesLastNoTxWriteBehindPlannedTx) {
+    Y_UNIT_TEST(SnapshotlessReadTargetsCommittedNoTxBeforeQueuedWrite) {
         NOlap::TVersionedIndex schemas;
         AddSchemaVersions(schemas);
         TTestMediatorTime mediator(10);
@@ -648,9 +647,10 @@ Y_UNIT_TEST_SUITE(TWriteReadSnapshot) {
         TTestPlannedTxs plans;
         ordering.SetLastPlannedSnapshot({ 10, 50 });
         plans.QueuedPlans = { { 10, 50 } };
-        plans.QueuedNoTxWrites = { { 10, 51 }, { 10, 52 } };
+        ordering.AdvanceNoTxCommitSnapshot({ 10, 51 });
+        plans.QueuedNoTxWrites = { { 10, 52 } };
 
-        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*schemas.GetLastSchema(), schemas, plans), TSnapshot(10, 52));
+        UNIT_ASSERT_VALUES_EQUAL(ordering.GetReadSnapshotForSnapshotlessWrite(*schemas.GetLastSchema(), schemas, plans), TSnapshot(10, 51));
     }
 
     Y_UNIT_TEST(SnapshotlessReadAfterRestartIncludesPreviousNoTxCommits) {

@@ -279,7 +279,7 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
             {"marker", "BPD48"});
         return false;
     }
-    TSysLogRecord *sysLogRecord = (TSysLogRecord*)(lastSysLogRecord.data());
+    const auto* sysLogRecord = reinterpret_cast<const TSysLogRecord*>(lastSysLogRecord.data());
 
     if (sysLogRecord->Version < PDISK_SYS_LOG_RECORD_INCOMPATIBLE_VERSION_1000) {
         YDB_LOG_P_LOG(PRI_DEBUG, "Reading sys log",
@@ -300,11 +300,13 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
     SysLogLsn = lastLsn + 1;
 
     // Parse VDiskOwners
+    SysLogRecord = *sysLogRecord;
+    SysLogRecord.Version = PDISK_SYS_LOG_RECORD_VERSION_8;
     ui32 ownerCount = sizeof(sysLogRecord->OwnerVDisks) / sizeof(TVDiskID);
     Y_VERIFY_S(ownerCount <= 256, PCtx->PDiskLogPrefix);
     for (ui32 i = 0; i < ownerCount; ++i) {
-        TVDiskID &id = sysLogRecord->OwnerVDisks[i];
-        id.GroupGeneration = -1;  // Clear GroupGeneration in sys log record (for compatibility)
+        TVDiskID &id = SysLogRecord.OwnerVDisks[i];
+        id.GroupGeneration = -1;
         OwnerData[i].VDiskId = id;
         OwnerData[i].Status = TOwnerData::VDISK_STATUS_HASNT_COME;
         ADD_RECORD_WITH_TIMESTAMP_TO_OPERATION_LOG(OwnerData[i].OperationLog, "Processing Chunk0, OwnerId# " << i);
@@ -313,8 +315,6 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
             AtomicIncrement(TotalOwners);
         }
     }
-    SysLogRecord = *sysLogRecord;
-    SysLogRecord.Version = PDISK_SYS_LOG_RECORD_VERSION_8;
 
     // Set initial chunk owners
     // Use actual format info to set busy chunks mask
@@ -336,7 +336,7 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
     DriveModel.SetTotalChunksCount(Format.DiskSizeChunks());
 
     // Parse chunk owners
-    TChunkInfo* chunkOwners = (TChunkInfo*)(sysLogRecord + 1);
+    const auto* chunkOwners = reinterpret_cast<const TChunkInfo*>(sysLogRecord + 1);
 
     // Make sure it is not out of bounds
     remainingSize -= sizeof(TSysLogRecord);
@@ -452,63 +452,56 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
     ChunkState[SysLogRecord.LogHeadChunkIdx].PreviousNonce = SysLogRecord.LogHeadChunkPreviousNonce;
     LoggedNonces = SysLogRecord.Nonces;
 
-    // Parse first nonce to keep
-    TSysLogFirstNoncesToKeep *firstNoncesToKeep = nullptr;
-    if (sysLogRecord->Version == PDISK_SYS_LOG_RECORD_VERSION_2) {
+    TStringBuf tail(reinterpret_cast<const char*>(chunkOwners) + expectedSize, remainingSize - expectedSize);
+    auto checkSize = [&](ui64 size, TStringBuf section) {
+        if (size > tail.size()) {
+            errorReason = TStringBuilder() << "Truncated SysLogRecord " << section << " expected# " << size
+                << " remaining# " << tail.size();
+            return false;
+        }
+        return true;
+    };
+
+    if (sysLogRecord->Version == PDISK_SYS_LOG_RECORD_VERSION_2 || tail.empty()) {
         SysLogFirstNoncesToKeep.Clear();
     } else {
-        firstNoncesToKeep = (TSysLogFirstNoncesToKeep*)(chunkOwners + chunkCount);
-        // Make sure it is not out of bounds
-        ui64 noneSize = (ui64)((char*)firstNoncesToKeep - (char*)sysLogRecord);
-        if (lastSysLogRecord.size() == noneSize) {
-            YDB_LOG_P_LOG(PRI_WARN, "SysLogRecord size=noneSize",
-                {"marker", "BPD53"},
-                {"sysLogRecordSize", lastSysLogRecord.size()},
-                {"noneSize", noneSize});
-            SysLogFirstNoncesToKeep.Clear();
-        } else {
-            ui64 minSize = noneSize + sizeof(TSysLogFirstNoncesToKeep);
-            Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-                    << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-            memcpy(&SysLogFirstNoncesToKeep, (const ui8*)firstNoncesToKeep, sizeof(TSysLogFirstNoncesToKeep));
+        if (!checkSize(sizeof(SysLogFirstNoncesToKeep), "FirstNoncesToKeep")) {
+            return false;
         }
+        const auto nonces = tail.NextTokAt(sizeof(SysLogFirstNoncesToKeep));
+        memcpy(&SysLogFirstNoncesToKeep, nonces.data(), nonces.size());
     }
 
-    TChunkTrimInfo *trimStateEnd = nullptr;
     if (sysLogRecord->Version >= PDISK_SYS_LOG_RECORD_VERSION_4) {
-        Y_VERIFY_S(firstNoncesToKeep, PCtx->PDiskLogPrefix);
-        ui64 *trimInfoBytesPtr = (ui64*)(firstNoncesToKeep + 1);
-        ui64 minSize = (ui64)((char*)(trimInfoBytesPtr + 1) - (char*)sysLogRecord);
-        Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-                << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-        ui64 trimInfoBytes = ReadUnaligned<ui64>(trimInfoBytesPtr);
-        TChunkTrimInfo *trimState = (TChunkTrimInfo*)(trimInfoBytesPtr + 1);
-        trimStateEnd = trimState + trimInfoBytes / sizeof(TChunkTrimInfo);
-        minSize = (ui64)((char*)trimStateEnd - (char*)sysLogRecord);
-        Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-                << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-        Y_VERIFY_S(trimInfoBytes == 0 || trimInfoBytes == TChunkTrimInfo::SizeForChunkCount(chunkCount),
-                PCtx->PDiskLogPrefix << "SysLogRecord's ChunkTrimInfo has size# " << trimInfoBytes
-                << " different from expeceted #" << TChunkTrimInfo::SizeForChunkCount(chunkCount));
-        for (ui32 i = 0; i < chunkCount; i++) {
-            if (trimState[i / 8].IsChunkTrimmed(i % 8) && ChunkState[i].OwnerId == OwnerUnallocated) {
-                ChunkState[i].OwnerId = OwnerUnallocatedTrimmed;
+        if (!checkSize(sizeof(ui64), "ChunkTrimInfo size")) {
+            return false;
+        }
+        const ui64 trimInfoBytes = ReadUnaligned<ui64>(tail.NextTokAt(sizeof(ui64)).data());
+        if (trimInfoBytes) {
+            if (trimInfoBytes != TChunkTrimInfo::SizeForChunkCount(chunkCount)) {
+                errorReason = TStringBuilder() << "Invalid SysLogRecord ChunkTrimInfo size# " << trimInfoBytes
+                    << " chunkCount# " << chunkCount;
+                return false;
+            }
+            if (!checkSize(trimInfoBytes, "ChunkTrimInfo")) {
+                return false;
+            }
+            const auto* trimState = reinterpret_cast<const TChunkTrimInfo*>(tail.NextTokAt(trimInfoBytes).data());
+            for (ui32 i = 0; i < chunkCount; ++i) {
+                if (trimState[i / 8].IsChunkTrimmed(i % 8) && ChunkState[i].OwnerId == OwnerUnallocated) {
+                    ChunkState[i].OwnerId = OwnerUnallocatedTrimmed;
+                }
             }
         }
     }
 
-    // Fill with default value to parse log form the start on old versions
+    // Parse the log from the start on old versions.
     FirstLogChunkToParseCommits = SysLogRecord.LogHeadChunkIdx;
-
-    ui32 *firstChunkEnd = nullptr;
     if (sysLogRecord->Version >= PDISK_SYS_LOG_RECORD_VERSION_6) {
-        Y_VERIFY_S(trimStateEnd, PCtx->PDiskLogPrefix);
-        ui32 *firstChunk = reinterpret_cast<ui32*>(trimStateEnd);
-        firstChunkEnd = firstChunk + 1;
-        ui64 minSize = (ui64)((char*)firstChunkEnd - (char*)sysLogRecord);
-        Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-                << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-        FirstLogChunkToParseCommits = ReadUnaligned<ui32>(firstChunk);
+        if (!checkSize(sizeof(ui32), "FirstLogChunkToParseCommits")) {
+            return false;
+        }
+        FirstLogChunkToParseCommits = ReadUnaligned<ui32>(tail.NextTokAt(sizeof(ui32)).data());
         if (FirstLogChunkToParseCommits < Format.SystemChunkCount || FirstLogChunkToParseCommits >= chunkCount) {
             errorReason = TStringBuilder() << "Invalid FirstLogChunkToParseCommits# " << FirstLogChunkToParseCommits
                 << " SystemChunkCount# " << Format.SystemChunkCount << " chunkCount# " << chunkCount;
@@ -520,31 +513,33 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
 
     bool suppressCompatibilityCheck = Cfg->FeatureFlags.GetSuppressCompatibilityCheck();
 
-    char *compatibilityInfoEnd = nullptr;
+    auto readSection = [&](TStringBuf name, TStringBuf& section) {
+        if (!checkSize(sizeof(ui32), name)) {
+            return false;
+        }
+        const ui32 size = ReadUnaligned<ui32>(tail.NextTokAt(sizeof(ui32)).data());
+        if (!checkSize(size, name)) {
+            return false;
+        }
+        section = tail.NextTokAt(size);
+        return true;
+    };
+
     if (sysLogRecord->Version >= PDISK_SYS_LOG_RECORD_VERSION_7) {
-        Y_VERIFY_S(firstChunkEnd, PCtx->PDiskLogPrefix);
-        ui32 *protoSizePtr = reinterpret_cast<ui32*>(firstChunkEnd);
-        ui32 *protoSizePtrEnd = protoSizePtr + 1;
-
-        ui64 minSize = (ui64)((char*)protoSizePtrEnd - (char*)sysLogRecord);
-        Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-                << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-
-        ui32 protoSize = ReadUnaligned<ui32>(protoSizePtr);
-        Y_VERIFY_S(protoSize > 0, PCtx->PDiskLogPrefix);
-
-        char *compatibilityInfo = reinterpret_cast<char*>(protoSizePtrEnd);
-        compatibilityInfoEnd = compatibilityInfo + protoSize;
-
-        minSize += protoSize;
-        Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-                << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-
+        TStringBuf info;
+        if (!readSection("CompatibilityInfo", info)) {
+            return false;
+        }
+        if (info.empty() || info.size() > Max<int>()) {
+            errorReason = TStringBuilder() << "Invalid SysLogRecord CompatibilityInfo size# " << info.size();
+            return false;
+        }
         if (!suppressCompatibilityCheck) {
-            auto storedCompatibilityInfo = NKikimrConfig::TStoredCompatibilityInfo();
-
-            bool success = storedCompatibilityInfo.ParseFromArray(compatibilityInfo, protoSize);
-            Y_VERIFY_S(success, PCtx->PDiskLogPrefix);
+            NKikimrConfig::TStoredCompatibilityInfo storedCompatibilityInfo;
+            if (!storedCompatibilityInfo.ParseFromArray(info.data(), info.size())) {
+                errorReason = "Invalid SysLogRecord CompatibilityInfo protobuf";
+                return false;
+            }
 
             bool isCompatible = CompatibilityInfo.CheckCompatibility(&storedCompatibilityInfo,
                     NKikimrConfig::TCompatibilityRule::PDisk, errorReason);
@@ -570,36 +565,21 @@ bool TPDisk::ProcessChunk0(const NPDisk::TEvReadLogResult &readLogResult, TStrin
         }
     }
 
-    char *ownersSizeInUnitsInfoEnd = nullptr;
     if (sysLogRecord->Version >= PDISK_SYS_LOG_RECORD_VERSION_8) {
-        Y_VERIFY_S(compatibilityInfoEnd, PCtx->PDiskLogPrefix);
-        ui32 *protoSizePtr = reinterpret_cast<ui32*>(compatibilityInfoEnd);
-        ui32 *protoSizePtrEnd = protoSizePtr + 1;
+        TStringBuf pairs;
+        if (!readSection("GroupSizeInUnits", pairs)) {
+            return false;
+        }
+        if (pairs.size() % 2) {
+            errorReason = TStringBuilder() << "Invalid SysLogRecord GroupSizeInUnits size# " << pairs.size();
+            return false;
+        }
 
-        ui64 minSize = (ui64)((char*)protoSizePtrEnd - (char*)sysLogRecord);
-        Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-                << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-
-        ui32 protoSize = ReadUnaligned<ui32>(protoSizePtr);
-
-        char *ownersSizeInUnitsInfo = reinterpret_cast<char*>(protoSizePtrEnd);
-        ownersSizeInUnitsInfoEnd = ownersSizeInUnitsInfo + protoSize;
-
-        minSize += protoSize;
-        Y_VERIFY_S(lastSysLogRecord.size() >= minSize, PCtx->PDiskLogPrefix
-            << "SysLogRecord is too small, minSize# " << minSize << " size# " << lastSysLogRecord.size());
-
-        for (ui32 i = 0; i < protoSize/2; ++i) {
-            TOwner owner = ownersSizeInUnitsInfo[i*2 + 0];
-            ui8 groupSizeInUnits = ownersSizeInUnitsInfo[i*2 + 1];
-            static_assert(sizeof(TOwner) == 1);
-            static_assert(sizeof(ui8) == 1);
-            OwnerData[owner].GroupSizeInUnits = ui32(groupSizeInUnits);
+        for (size_t i = 0; i < pairs.size(); i += 2) {
+            const TOwner owner = pairs[i];
+            OwnerData[owner].GroupSizeInUnits = sysLogRecord->GetGroupSizeInUnits(owner, pairs[i + 1]);
         }
     }
-
-    // needed for further parsing
-    Y_UNUSED(ownersSizeInUnitsInfoEnd);
 
     PrintChunksDebugInfo();
     return true;
@@ -766,8 +746,12 @@ void TPDisk::ProcessLogReadQueue() {
         case ERequestType::RequestLogSectorRestore:
         {
             TLogSectorRestore *restore = static_cast<TLogSectorRestore*>(req);
-            BlockDevice->PwriteAsync(restore->Data, restore->Size, restore->Offset, restore->CompletionAction,
-                    restore->ReqId, {});
+            if (Cfg->ReadOnly) {
+                restore->CompletionAction->Release(PCtx->ActorSystem);
+            } else {
+                BlockDevice->PwriteAsync(restore->Data, restore->Size, restore->Offset, restore->CompletionAction,
+                        restore->ReqId, {});
+            }
             break;
         }
         case ERequestType::RequestLogReadResultProcess:
@@ -849,11 +833,16 @@ void TPDisk::WriteSysLogRestorePoint(TCompletionAction *action, TReqId reqId, NW
         Y_VERIFY_S(success, PCtx->PDiskLogPrefix);
     }
     ui32 compatibilityInfoSize = SerializedCompatibilityInfo->size();
-    std::vector<std::pair<TOwner, ui8>> ownersSizeInUnitsInfo(AtomicGet(TotalOwners));
+    std::vector<std::pair<TOwner, ui8>> ownersSizeInUnitsInfo;
+    ownersSizeInUnitsInfo.reserve(AtomicGet(TotalOwners));
+    bool wide = false;
 
     for (ui32 owner = 0; owner < OwnerData.size(); ++owner) {
         if (OwnerData[owner].VDiskId != TVDiskID::InvalidId) {
-            ownersSizeInUnitsInfo.push_back(std::make_pair(owner, OwnerData[owner].GroupSizeInUnits));
+            const ui32 size = OwnerData[owner].GroupSizeInUnits;
+            wide |= size > Max<ui8>();
+            // Older readers ignore GroupGeneration and use the capped v8 size.
+            ownersSizeInUnitsInfo.emplace_back(owner, Min<ui32>(size, Max<ui8>()));
         }
     }
 
@@ -868,7 +857,16 @@ void TPDisk::WriteSysLogRestorePoint(TCompletionAction *action, TReqId reqId, NW
     *Mon.BandwidthPSysLogRecordHeader += sizeof(TFirstLogPageHeader);
 
     SysLogger->LogHeader(0, 0, SysLogLsn, recordSize, reqId, traceId);
-    SysLogger->LogDataPart(&SysLogRecord, sizeof(TSysLogRecord), reqId, traceId);
+    if (wide) {
+        auto record = SysLogRecord;
+        record.Version = PDISK_SYS_LOG_RECORD_VERSION_9;
+        for (const auto& [owner, _] : ownersSizeInUnitsInfo) {
+            record.OwnerVDisks[owner].GroupGeneration = OwnerData[owner].GroupSizeInUnits;
+        }
+        SysLogger->LogDataPart(&record, sizeof(record), reqId, traceId);
+    } else {
+        SysLogger->LogDataPart(&SysLogRecord, sizeof(TSysLogRecord), reqId, traceId);
+    }
     SysLogger->LogDataPart(&chunkOwners[0], chunkOwnersSize, reqId, traceId);
     SysLogger->LogDataPart(&SysLogFirstNoncesToKeep, sizeof(TSysLogFirstNoncesToKeep), reqId, traceId);
     SysLogger->LogDataPart(&chunkIsTrimmedSize, sizeof(chunkIsTrimmedSize), reqId, traceId);

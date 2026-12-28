@@ -22,6 +22,10 @@ namespace NYT::NDetail {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TTableReaderStatistics::TTiming FromApiTableReaderTiming(const NApi::TTableReaderTimingStatistics& snapshot);
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TRpcRawClient
     : public IRawClient
 {
@@ -434,6 +438,8 @@ public:
     IRawClientPtr Clone() override;
 
     IRawClientPtr Clone(const TClientContext& context) override;
+
+    bool SupportsIOStatistics(EIOStatistics statistics) const override;
 
 private:
     NTracing::TCurrentTraceContextGuard CreateTraceContext(const std::string& spanName);

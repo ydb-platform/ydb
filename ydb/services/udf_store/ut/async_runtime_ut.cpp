@@ -155,6 +155,28 @@ Y_UNIT_TEST_SUITE(TWasmAsyncRuntimeTest) {
         compartment->FreeBytes(offset);
     }
 
+    Y_UNIT_TEST(SerialArgumentBufferKeepsLinearMemoryBounded) {
+        TLimits limits;
+        limits.ArgumentBufferBytes = 32768;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TEnv{ limits }, yexception, "Invalid async argument buffer limits");
+        limits.MaxCalls = 1;
+        TEnv env(limits);
+        const auto first = env.Start(0, 7);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(env.Start(0), yexception, "call quota");
+        UNIT_ASSERT_VALUES_EQUAL(Decode(env.Runtime->Poll(first).Data), 7);
+        env.Runtime->Drop(first);
+        const auto size = env.Query->Compartment->GetLinearMemorySize();
+        for (ui64 i = 0; i < 8192; ++i) {
+            const auto call = env.Start(0, i);
+            UNIT_ASSERT_VALUES_EQUAL(Decode(env.Runtime->Poll(call).Data), i);
+            env.Runtime->Drop(call);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Query->Compartment->GetLinearMemorySize(), size);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            env.Runtime->Start(TString(limits.ArgumentBufferBytes + 1, 'x'), TInstant::Max()), yexception, "argument buffer exhausted");
+        env.AssertClean();
+    }
+
     Y_UNIT_TEST(ImmediateGuestResultAndTerminalPoll) {
         TEnv env;
         const auto call = env.Start(0, 42);

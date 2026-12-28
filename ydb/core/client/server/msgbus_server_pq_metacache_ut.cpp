@@ -54,7 +54,7 @@ private:
             }
         }
         Requests->push_back(std::move(paths));
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
     }
 
     TVector<TVector<TString>>* Requests;
@@ -83,10 +83,10 @@ Y_UNIT_TEST(SkipsEntriesWithoutAccountWhenSchedulingFallback) {
 
     TVector<NPersQueue::TDiscoveryConverterPtr> topics{noAccount, resolved, missing};
     const auto edge = runtime.AllocateEdgeActor();
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         metaCacheId,
         edge,
-        new TEvPqNewMetaCache::TEvDescribeTopicsRequest(topics, false)), 0, true);
+        NActors::NewEvent<TEvPqNewMetaCache::TEvDescribeTopicsRequest>(topics, false)), 0, true);
 
     auto response = runtime.GrabEdgeEvent<TEvPqNewMetaCache::TEvDescribeTopicsResponse>(edge);
     UNIT_ASSERT(response);

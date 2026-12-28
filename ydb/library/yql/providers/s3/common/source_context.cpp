@@ -88,7 +88,7 @@ void TSourceContext::Notify() {
         if (!Producers.empty()) {
             size = Producers.size();
             for (auto producer : Producers) {
-                ActorSystem->Send(new NActors::IEventHandle(producer, NActors::TActorId{}, new TEvS3Provider::TEvContinue()));
+                ActorSystem->Send(NActors::IEventHandle::Create(producer, NActors::TActorId{}, NActors::NewEvent<TEvS3Provider::TEvContinue>()));
             }
             Producers.clear();
         }

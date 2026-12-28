@@ -289,13 +289,17 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             // NodeWarden restarts a returning VDisk, so its new scheduler starts directly in R.
-            if (GInfo->IsFailRealmRecovering(SyncerContext->VCtx->ShortSelfVDisk.FailRealm)) {
+            if (SyncerData->RequireMetadataSnapshot
+                    || GInfo->IsFailRealmRecovering(SyncerContext->VCtx->ShortSelfVDisk.FailRealm)) {
                 RequestFullSyncWithAvailablePeers();
             }
             // fill in SchedulerQueue
             const TMonotonic monotonicNow = ctx.Monotonic();
             for (auto &x : *SyncerData->Neighbors) {
                 if (!x.Myself) {
+                    if (x.Get().PeerSyncState.SyncState != TSyncState()) {
+                        SyncerContext->VCtx->SetPeerFenced(x.OrderNumber); // may have been committed by the lost data recovery
+                    }
                     x.Get().PeerSyncState.SchTimeMonotonic = monotonicNow;
                     Y_DEBUG_ABORT_UNLESS(x.Get().PeerSyncState.LastSyncStatus != TSyncStatusVal::Running);
                     if (auto it = RecoveredPeers.find(x.OrderNumber); it != RecoveredPeers.end()) {
@@ -353,6 +357,9 @@ namespace NKikimr {
             const bool good = NSyncer::TPeerSyncState::Good(peerSyncState.LastSyncStatus);
             if (fullRecovery && !good) {
                 FullSyncRequested.insert(peerOrderNumber);
+            }
+            if (good && peerSyncState.SyncState != TSyncState()) {
+                SyncerContext->VCtx->SetPeerFenced(peerOrderNumber);
             }
             TDuration interval;
             if (fullRecovery && good) {
@@ -552,7 +559,7 @@ namespace NKikimr {
                 ctx.Send(proxy, NActors::NewEvent<TEvCancelFullSyncJob>());
             }
             GInfo = msg->NewInfo;
-            if (localRealmReturned) {
+            if (localRealmReturned || msg->RequireMetadataSnapshot) {
                 RequestFullSyncWithAvailablePeers();
             }
             JobCtx = TSjCtx::Create(SyncerContext, GInfo);

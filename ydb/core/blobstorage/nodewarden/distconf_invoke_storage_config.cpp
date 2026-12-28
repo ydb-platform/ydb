@@ -265,6 +265,9 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleWakeup(STFUNC_SIG) {
+        if (ev->Cookie == DataCenterPollCookie) {
+            return PollDataCenterGroups();
+        }
         if (ev->Cookie == VStatusTimeoutCookie) {
             if (!PendingVDiskIds.empty()) {
                 if (DropAllDonorsBase) {
@@ -302,7 +305,7 @@ namespace NKikimr::NStorage {
                     && Self->StorageConfig == ConfigAwaitingCommit && Self->CommittedStorageConfig
                     && TStorageConfigMeta(*Self->CommittedStorageConfig) == TStorageConfigMeta(*ConfigAwaitingCommit)) {
                 NextDisableRetryOffset *= 2;
-                InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->CommittedStorageConfig.get(), true);
+                InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->CommittedStorageConfig.get(), true, std::nullopt);
             }
             if (ScatterTasks.empty()) {
                 CollectCommittedConfig();

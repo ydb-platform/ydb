@@ -1,6 +1,7 @@
 #include "skeleton_vpatch_actor.h"
 #include "skeleton_vmovedpatch_actor.h"
 
+#include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 
 #include <ydb/core/testlib/basics/runtime.h>
@@ -185,11 +186,14 @@ namespace NKikimr {
         }
 
         template <typename DecoratorType = void>
-        TActorId CreateTVPatchActor(TEvBlobStorage::TEvVPatchStart::TPtr &&ev, ui32 nodeId = 0) {
-            TIntrusivePtr<TVPatchCtx> patchCtx = MakeIntrusive<TVPatchCtx>();
-            for (ui32 idx = 0; idx < VDiskIds.size(); ++idx) {
-                TVDiskIdShort id(VDiskIds[idx]);
-                patchCtx->AsyncBlobQueues.emplace(id, EdgeActors[idx]);
+        TActorId CreateTVPatchActor(TEvBlobStorage::TEvVPatchStart::TPtr &&ev, ui32 nodeId = 0,
+                TIntrusivePtr<TVPatchCtx> patchCtx = {}) {
+            if (!patchCtx) {
+                patchCtx = MakeIntrusive<TVPatchCtx>();
+                for (ui32 idx = 0; idx < VDiskIds.size(); ++idx) {
+                    TVDiskIdShort id(VDiskIds[idx]);
+                    patchCtx->AsyncBlobQueues.emplace(id, EdgeActors[idx]);
+                }
             }
 
             THolder<IActor> actor{CreateSkeletonVPatchActor(EdgeActors[nodeId], GType,
@@ -247,6 +251,7 @@ namespace NKikimr {
                     std::make_unique<TEvBlobStorage::TEvVMovedPatch>(group, group, testData.OriginalBlobId,
                         testData.PatchedBlobId, disk, false, 1, TInstant::Max()));
             request->Get()->AddDiff(0, TString("b"));
+            request->Get()->AddDiff(2, TString("\0c", 2));
             TActorId actor = runtime.Register(CreateSkeletonVMovedPatchActor(edge,
                     {NKikimrBlobStorage::StatusIsValid, 0.5f}, request, nullptr, nullptr, 1, vctx));
 
@@ -258,7 +263,7 @@ namespace NKikimr {
             runtime.Send(IEventHandle::Create(actor, edge, reply.release(), 0, get->Cookie));
             TEvBlobStorage::TEvPut::TPtr put = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPut>(edge);
             UNIT_ASSERT(put);
-            UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), "baaa");
+            UNIT_ASSERT_VALUES_EQUAL(put->Get()->Buffer.ConvertToString(), TString("ba\0c", 4));
             runtime.Send(IEventHandle::Create(actor, edge,
                     NActors::NewEvent<TEvBlobStorage::TEvPutResult>(putStatus, testData.PatchedBlobId, flags, group, share), 0, put->Cookie));
             TEvBlobStorage::TEvVMovedPatchResult::TPtr result =
@@ -363,6 +368,93 @@ namespace NKikimr {
             } else {
                 return true;
             }
+        }
+
+        Y_UNIT_TEST(PeerQueuesFollowVPatchGenerationLifetime) {
+            TVPatchTestGeneralData testData(TBlobStorageGroupType(TErasureType::Erasure4Plus2Block), 10);
+            TTestBasicRuntime& runtime = testData.Runtime;
+            TActorId edge = testData.EdgeActors.front();
+            TActorId peer = runtime.AllocateEdgeActor();
+            TDuration timeout = TDuration::Seconds(1);
+            ui32 disks = testData.GType.BlobSubgroupSize();
+            TVDiskContextPtr vCtx = MakeIntrusive<TVDiskContext>(edge,
+                    std::make_shared<TBlobStorageGroupInfo::TTopology>(testData.GType, 1, disks, 1, true),
+                    MakeIntrusive<::NMonitoring::TDynamicCounters>(), testData.VDiskIds.front(), nullptr, NPDisk::DEVICE_TYPE_SSD);
+            TIntrusivePtr<TVPatchCtx> current;
+
+            auto nextGeneration = [&](ui32 generation) {
+                TBlobStorageGroupInfo::TDynamicInfo dynamic(testData.VDiskIds.front().GroupID, generation);
+                dynamic.PushBackActorId(edge);
+                for (ui32 i = 1; i < disks; ++i) {
+                    dynamic.PushBackActorId(peer);
+                }
+                TIntrusivePtr<TBlobStorageGroupInfo> info = MakeIntrusive<TBlobStorageGroupInfo>(vCtx->Top,
+                        std::move(dynamic), TString(), TMaybe<TKikimrScopeId>(), NPDisk::DEVICE_TYPE_SSD);
+                info->Group.emplace().SetGroupGeneration(generation);
+                size_t queueCount = runtime.RunCall([&] {
+                    // Drop the skeleton's reference, then allocate queues for the next patch.
+                    current = nullptr;
+                    current = MakeIntrusive<TOwnedVPatchCtx>(edge, info, vCtx, false);
+                    return current->AsyncBlobQueues.size();
+                });
+                UNIT_ASSERT_VALUES_EQUAL(queueCount, disks - 1);
+                for (ui32 i = 1; i < disks; ++i) {
+                    TEvBlobStorage::TEvVCheckReadiness::TPtr request =
+                            runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVCheckReadiness>(peer, timeout);
+                    UNIT_ASSERT(request);
+                    runtime.Send(new IEventHandle(request->Sender, peer,
+                            new TEvBlobStorage::TEvVCheckReadinessResult(NKikimrProto::OK, false), 0, request->Cookie));
+                    TEvProxyQueueState::TPtr state = runtime.GrabEdgeEventRethrow<TEvProxyQueueState>(edge, timeout);
+                    UNIT_ASSERT(state && state->Sender == request->Sender && state->Get()->IsConnected);
+                }
+                return current->AsyncBlobQueues; // Only copy IDs, not ownership.
+            };
+            auto checkLive = [&](const TQueueActorMap& queues, ui32 generation) {
+                for (const auto& [disk, id] : queues) {
+                    UNIT_ASSERT(runtime.FindActor(id));
+                    runtime.SendAsync(new IEventHandle(id, edge, new TEvRequestProxyQueueState));
+                    TEvProxyQueueState::TPtr state = runtime.GrabEdgeEventRethrow<TEvProxyQueueState>(edge, timeout);
+                    UNIT_ASSERT(state && state->Sender == id && state->Get()->IsConnected);
+                    UNIT_ASSERT(state->Get()->VDiskId == TVDiskID(0, generation, disk));
+                    UNIT_ASSERT(state->Get()->QueueId == NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob);
+                }
+            };
+            auto checkStopped = [&](const TQueueActorMap& queues) {
+                for (const auto& [disk, id] : queues) {
+                    // Go through the mailbox so the request follows any pending poison.
+                    runtime.SendAsync(new IEventHandle(id, edge, new TEvRequestProxyQueueState, IEventHandle::FlagTrackDelivery));
+                    TEvents::TEvUndelivered::TPtr reply = runtime.GrabEdgeEventRethrow<TEvents::TEvUndelivered>(edge, timeout);
+                    UNIT_ASSERT(reply && reply->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown);
+                    UNIT_ASSERT(reply->Get()->SourceType == TEvRequestProxyQueueState::EventType);
+                    UNIT_ASSERT(!runtime.FindActor(id));
+                }
+            };
+
+            TQueueActorMap first = nextGeneration(1);
+            checkLive(first, 1);
+            TEvBlobStorage::TEvVPatchStart::TPtr start = CreateEventHandle(edge, edge, testData.CreateVPatchStart(0));
+            TActorId patch = testData.CreateTVPatchActor<TVPatchDecorator>(std::move(start), 0, current);
+            TQueueActorMap second = nextGeneration(2);
+            checkLive(first, 1); // The patch is still waiting for its index query.
+            checkLive(second, 2);
+
+            TQueueActorMap third = nextGeneration(3);
+            checkStopped(second);
+            checkLive(first, 1);
+            checkLive(third, 3);
+
+            UNIT_ASSERT(PassFindingParts(testData, NKikimrProto::OK, {}));
+            runtime.GrabEdgeEventRethrow<TEvVPatchDyingRequest>(edge);
+            runtime.Send(new IEventHandle(patch, edge, new TEvVPatchDyingConfirm));
+            testData.WaitEndTest();
+            checkStopped(first);
+            checkLive(third, 3);
+            bool released = runtime.RunCall([&] {
+                current = nullptr;
+                return !current;
+            });
+            UNIT_ASSERT(released);
+            checkStopped(third);
         }
 
         void MakeVPatchFindingPartsTest(NKikimrProto::EReplyStatus vGetStatus, const TVector<ui8> &foundParts,
@@ -537,6 +629,63 @@ namespace NKikimr {
             UNIT_ASSERT_VALUES_EQUAL(record.GetMsgQoS().GetDeadlineSeconds(), testData.Deadline.Seconds());
 
             testData.ForceEndTest();
+        }
+
+        void CheckWakeupDuringTeardown(bool wakeupFirst) {
+            TBlobStorageGroupType type(TErasureType::Erasure4Plus2Block);
+            TVPatchTestGeneralData testData(type, 10);
+            TTestActorRuntimeBase& runtime = testData.Runtime;
+            TActorId edge = testData.EdgeActors[0];
+
+            testData.IsCheckingEventsByDecorator = true;
+            testData.SequenceOfReceivingEvents = {
+                TEvents::TSystem::Bootstrap,
+                TEvBlobStorage::EvVGetResult,
+                TEvBlobStorage::EvVPatchDiff,
+            };
+            if (wakeupFirst) {
+                testData.SequenceOfReceivingEvents.push_back(TKikimrEvents::TSystem::Wakeup);
+            }
+            testData.SequenceOfReceivingEvents.push_back(TEvBlobStorage::EvVPatchDyingConfirm);
+            testData.SequenceOfSendingEvents = {
+                TEvBlobStorage::EvVGet,
+                TEvBlobStorage::EvVPatchFoundParts,
+                TEvBlobStorage::EvVPatchResult,
+                TEvBlobStorage::EvVPatchDyingRequest,
+            };
+
+            TEvBlobStorage::TEvVPatchStart::TPtr start = CreateEventHandle(edge, edge, testData.CreateVPatchStart(0));
+            TActorId actor = testData.CreateTVPatchActor<TVPatchDecorator>(std::move(start));
+            UNIT_ASSERT(!PassFindingParts(testData, NKikimrProto::OK, {1}));
+            runtime.Send(new IEventHandle(actor, edge, testData.CreateForceEndVPatchDiff(1, 0).release()));
+            TEvBlobStorage::TEvVPatchResult::TPtr result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPatchResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
+            TEvVPatchDyingRequest::TPtr dying = runtime.GrabEdgeEventRethrow<TEvVPatchDyingRequest>(edge);
+            UNIT_ASSERT(dying->Get()->PatchedBlobId == testData.PatchedBlobId);
+            UNIT_ASSERT(runtime.FindActor(actor));
+
+            if (wakeupFirst) {
+                runtime.Send(new IEventHandle(actor, edge, new TKikimrEvents::TEvWakeup));
+            }
+            runtime.Send(new IEventHandle(actor, edge, new TEvVPatchDyingConfirm));
+            testData.WaitEndTest();
+            UNIT_ASSERT(!runtime.FindActor(actor));
+
+            if (!wakeupFirst) {
+                // A wakeup arriving after confirmation must find no registered patch actor.
+                runtime.Send(new IEventHandle(actor, edge, new TKikimrEvents::TEvWakeup, IEventHandle::FlagTrackDelivery));
+                TEvents::TEvUndelivered::TPtr undelivered = runtime.GrabEdgeEventRethrow<TEvents::TEvUndelivered>(edge);
+                UNIT_ASSERT(undelivered->Get()->SourceType == TKikimrEvents::TSystem::Wakeup);
+                UNIT_ASSERT(undelivered->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown);
+            }
+        }
+
+        Y_UNIT_TEST(LateWakeupBeforeDyingConfirm) {
+            CheckWakeupDuringTeardown(true);
+        }
+
+        Y_UNIT_TEST(LateWakeupAfterDyingConfirm) {
+            CheckWakeupDuringTeardown(false);
         }
 
         bool PassPullingPart(TVPatchTestGeneralData &testData, NKikimrProto::EReplyStatus vGetStatus,

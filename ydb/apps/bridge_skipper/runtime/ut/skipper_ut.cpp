@@ -345,7 +345,7 @@ struct THarness {
     }
 
     TCommandResult Command(TControllerCommand command) {
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(std::move(command)), 0, 917));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvCommand>(std::move(command)), 0, 917));
         auto reply = Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(Edge);
         UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 917);
         return reply->Get()->Result;
@@ -387,7 +387,7 @@ struct THarness {
         execute.PlanId = plan;
         execute.AcknowledgeDatabaseRisk = acknowledge;
         Clients->HoldRecheck = true;
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(execute), 0, DeferredExecuteCookie));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvCommand>(execute), 0, DeferredExecuteCookie));
         Tick();
         UNIT_ASSERT(Clients->RecheckReply);
     }
@@ -400,7 +400,7 @@ struct THarness {
     }
 
     void Tick() {
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvTick()));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvTick>()));
         Runtime.GrabEdgeEvent<TEvSkipper::TEvTickComplete>(Edge);
     }
 
@@ -3356,6 +3356,65 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates[0].Plan.Endpoint, A);
     }
 
+    Y_UNIT_TEST(NoViewPreservesFallbackToBscTransition) {
+        THarness fixture(EMode::Manual, {}, 1, FastRoundsWith30SecondWarmup);
+        fixture.Failed.clear();
+        fixture.FallbackEndpoints.insert(B);
+        fixture.ReplyReads();
+        fixture.Tick();
+        for (const auto& endpoint : {A, B}) {
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::PlainState});
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::ConnectivityState});
+        }
+        fixture.Run(31);
+        UNIT_ASSERT(fixture.Store->Read()->Decision.Blocker == EBlockerReason::NoView);
+
+        // A recovers first. B switches to BSC while its view is still stale.
+        fixture.FallbackEndpoints.clear();
+        fixture.FailedMethods.erase({A, EYdbMethod::PlainState});
+        fixture.Run(2);
+        UNIT_ASSERT(fixture.Store->Read()->Selection.View);
+        fixture.FailedMethods.clear();
+        fixture.Step();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Endpoint(B).SelfCheck->SentAt, TMonotonic::Seconds(134));
+        fixture.Run(28);
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Unknown);
+        fixture.Run(2);
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(NoViewDoesNotCountCachedHostFallbackTwice) {
+        THarness fixture(EMode::Manual, {}, 1, FastRoundsWith30SecondWarmup);
+        fixture.Failed.clear();
+        fixture.FallbackEndpoints.insert(A);
+        fixture.ReplyReads();
+        fixture.Tick();
+        for (const auto& endpoint : {A, B}) {
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::PlainState});
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::ConnectivityState});
+        }
+        fixture.Run(28);
+        fixture.FailedMethods.insert({A, EYdbMethod::SelfCheck});
+        fixture.Run(3);
+        UNIT_ASSERT(fixture.Store->Read()->Decision.Blocker == EBlockerReason::NoView);
+
+        // Both views recover with cached replies. The fallback from 128
+        // must not invalidate the clean send at 131 again at 132.
+        fixture.FailedMethods = {{A, EYdbMethod::SelfCheck}, {B, EYdbMethod::SelfCheck}};
+        fixture.Step();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Endpoint(A).SelfCheck->SentAt, TMonotonic::Seconds(128));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Endpoint(B).SelfCheck->SentAt, TMonotonic::Seconds(131));
+        ++fixture.Generation;
+        fixture.FailedMethods.insert({A, EYdbMethod::PlainState});
+        fixture.FailedMethods.insert({A, EYdbMethod::ConnectivityState});
+        fixture.Step();
+        fixture.FailedMethods.erase({B, EYdbMethod::SelfCheck});
+        fixture.Run(27);
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Unknown);
+        fixture.Step();
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Healthy);
+    }
+
     Y_UNIT_TEST(NoViewBreaksWarmupAndDownContinuity) {
         THarness fixture(EMode::Manual);
         fixture.Run(22);
@@ -3539,7 +3598,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
     Y_UNIT_TEST(StopAcknowledgesBeforeLateCompletionsAndPreventsNewCalls) {
         THarness fixture;
         const auto count = fixture.Clients->States.size() + fixture.Clients->Health.size();
-        fixture.Runtime.SendAsync(new NActors::IEventHandle(fixture.Actor, fixture.Edge, new TEvSkipper::TEvStop()));
+        fixture.Runtime.SendAsync(NActors::IEventHandle::Create(fixture.Actor, fixture.Edge, NActors::NewEvent<TEvSkipper::TEvStop>()));
         fixture.Runtime.GrabEdgeEvent<TEvSkipper::TEvStopped>(fixture.Edge);
         fixture.ReplyReads();
         fixture.Run(5);

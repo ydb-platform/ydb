@@ -2,6 +2,8 @@
 
 #include "escape.h"
 
+#include <yt/yt/client/formats/format_encoder.h>
+
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/schema.h>
 
@@ -10,7 +12,6 @@
 #include <yt/yt/core/yson/format.h>
 
 #include <yt/yt/core/concurrency/async_stream.h>
-#include <yt/yt/core/concurrency/async_stream_helpers.h>
 
 #include <limits>
 
@@ -22,7 +23,6 @@ using namespace NTableClient;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// This class contains methods common for TSchemafulWriterForSchemafulDsv and TSchemalessWriterForSchemafulDsv.
 class TSchemafulDsvWriterBase
 {
 protected:
@@ -172,94 +172,76 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TSchemafulWriterForSchemafulDsv
-    : public IUnversionedRowsetWriter
+class TSchemafulDsvEncoder
+    : public IFormatEncoder<TUnversionedRow>
     , public TSchemafulDsvWriterBase
 {
 public:
-    TSchemafulWriterForSchemafulDsv(
-        IAsyncOutputStreamPtr stream,
+    TSchemafulDsvEncoder(
+        TBlobOutput* output,
         TSchemafulDsvFormatConfigPtr config,
-        std::vector<int> IdToIndexInRow)
-        : TSchemafulDsvWriterBase(
-            config,
-            IdToIndexInRow)
-        // XXX(babenko): this leads to unexpected context switches and must be
-        // completely reworked.
-        , Output_(CreateBufferedSyncAdapter(stream))
+        std::vector<int> idToIndexInRow)
+        : TSchemafulDsvWriterBase(std::move(config), std::move(idToIndexInRow))
+        , Output_(output)
     {
-        WriteColumnNamesHeader([this] (TStringBuf buf, char c) {
-            Output_->Write(buf);
-            Output_->Write(c);
+        WriteColumnNamesHeader([&] (TStringBuf name, char separator) {
+            Output_->Write(name);
+            Output_->Write(separator);
         });
     }
 
-    TFuture<void> Close() override
+    ssize_t Write(TRange<TUnversionedRow> rows, ssize_t startIndex, i64 byteLimit) override
     {
-        Output_->Finish();
-        return OKFuture;
+        return EncodeRows(rows, startIndex, byteLimit, *Output_, [&] (TUnversionedRow row) {
+            ConsumeRow(row);
+        });
     }
 
-    bool Write(TRange<TUnversionedRow> rows) override
-    {
-        for (const auto& row : rows) {
-            if (!row) {
-                THROW_ERROR_EXCEPTION("Empty rows are not supported by schemaful dsv writer");
-            }
-
-            CurrentRowValues_.assign(CurrentRowValues_.size(), nullptr);
-            for (auto item = row.Begin(); item != row.End(); ++item) {
-                YT_ASSERT(item->Id >= 0 && item->Id < IdToIndexInRow_.size());
-                if (IdToIndexInRow_[item->Id] != -1) {
-                    CurrentRowValues_[IdToIndexInRow_[item->Id]] = item;
-                }
-            }
-
-            int missingValueIndex = FindMissingValueIndex();
-            if (missingValueIndex != -1) {
-                if (Config_->MissingValueMode == EMissingSchemafulDsvValueMode::SkipRow) {
-                    continue;
-                } else if (Config_->MissingValueMode == EMissingSchemafulDsvValueMode::Fail) {
-                    THROW_ERROR_EXCEPTION("Column %Qv is in schema but missing", (*Config_->Columns)[missingValueIndex]);
-                }
-            }
-
-            bool firstValue = true;
-            for (const auto* item : CurrentRowValues_) {
-                if (!firstValue) {
-                    Output_->Write(Config_->FieldSeparator);
-                } else {
-                    firstValue = false;
-                }
-                if (!item || item->Type == EValueType::Null) {
-                    // If we got here, MissingValueMode is PrintSentinel.
-                    Output_->Write(Config_->MissingValueSentinel);
-                } else {
-                    WriteUnversionedValue(*item, Output_.get(), EscapeTable_);
-                }
-            }
-            Output_->Write(Config_->RecordSeparator);
-        }
-        Output_->Flush();
-
-        return true;
-    }
-
-    TFuture<void> GetReadyEvent() override
-    {
-        return Result_;
-    }
-
-    std::optional<TRowsDigest> GetDigest() const override
-    {
-        return std::nullopt;
-    }
+    void Finish() override
+    { }
 
 private:
-    const std::unique_ptr<IOutputStream> Output_;
+    TBlobOutput* const Output_;
 
-    // XXX(babenko): is not actually used
-    TFuture<void> Result_;
+    void ConsumeRow(TUnversionedRow row)
+    {
+        if (!row) {
+            THROW_ERROR_EXCEPTION("The schemaful DSV writer does not support empty rows");
+        }
+
+        CurrentRowValues_.assign(CurrentRowValues_.size(), nullptr);
+        for (auto item = row.Begin(); item != row.End(); ++item) {
+            YT_ASSERT(item->Id >= 0 && item->Id < IdToIndexInRow_.size());
+            if (IdToIndexInRow_[item->Id] != -1) {
+                CurrentRowValues_[IdToIndexInRow_[item->Id]] = item;
+            }
+        }
+
+        int missingValueIndex = FindMissingValueIndex();
+        if (missingValueIndex != -1) {
+            if (Config_->MissingValueMode == EMissingSchemafulDsvValueMode::SkipRow) {
+                return;
+            } else if (Config_->MissingValueMode == EMissingSchemafulDsvValueMode::Fail) {
+                THROW_ERROR_EXCEPTION("Column %Qv is in schema but missing", (*Config_->Columns)[missingValueIndex]);
+            }
+        }
+
+        bool firstValue = true;
+        for (const auto* item : CurrentRowValues_) {
+            if (!firstValue) {
+                Output_->Write(Config_->FieldSeparator);
+            } else {
+                firstValue = false;
+            }
+            if (!item || item->Type == EValueType::Null) {
+                // If we got here, MissingValueMode is PrintSentinel.
+                Output_->Write(Config_->MissingValueSentinel);
+            } else {
+                WriteUnversionedValue(*item, Output_, EscapeTable_);
+            }
+        }
+        Output_->Write(Config_->RecordSeparator);
+    }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -361,7 +343,7 @@ ISchemalessFormatWriterPtr CreateSchemalessWriterForSchemafulDsv(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-IUnversionedRowsetWriterPtr CreateSchemafulWriterForSchemafulDsv(
+ISchemafulFormatWriterPtr CreateSchemafulWriterForSchemafulDsv(
     TSchemafulDsvFormatConfigPtr config,
     TTableSchemaPtr schema,
     IAsyncOutputStreamPtr stream)
@@ -376,13 +358,12 @@ IUnversionedRowsetWriterPtr CreateSchemafulWriterForSchemafulDsv(
         std::iota(idToIndexInRow.begin(), idToIndexInRow.end(), 0);
     }
 
-    return New<TSchemafulWriterForSchemafulDsv>(
-        std::move(stream),
-        std::move(config),
-        idToIndexInRow);
+    return CreateAsyncFormatWriter<TUnversionedRow>(std::move(stream), [&] (TBlobOutput* output) {
+        return std::make_unique<TSchemafulDsvEncoder>(output, std::move(config), std::move(idToIndexInRow));
+    });
 }
 
-IUnversionedRowsetWriterPtr CreateSchemafulWriterForSchemafulDsv(
+ISchemafulFormatWriterPtr CreateSchemafulWriterForSchemafulDsv(
     const IAttributeDictionary& attributes,
     TTableSchemaPtr schema,
     IAsyncOutputStreamPtr stream)

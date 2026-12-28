@@ -153,6 +153,35 @@ bool HasOwnerMark(TSchemaSyncEnv& env, const TString& path) {
     return env.Destination.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId();
 }
 
+// Answers each describe of one path with another path's, as an endpoint switched to another database would.
+class TRedirectDescribe: public TActor<TRedirectDescribe> {
+public:
+    TRedirectDescribe(const TActorId& proxy, const TString& from, const TString& to, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , From(from)
+        , To(to)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()) {
+            auto& describe = *ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.MutableDescribePath();
+            if (describe.GetPath() == From) {
+                describe.SetPath(To);
+            }
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    const TString From;
+    const TString To;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
+
 // Lists each topic consumer by its public name with no _ydb_replication_consumer marker, as a federated source may.
 class TUnmarkTopicConsumers: public TDecorator {
 public:
@@ -202,9 +231,9 @@ void DecorateController(TSchemaSyncEnv& env) {
         DoActorInit(TActivationContext::ActorSystem(), decorator.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), decorator.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TDecoratorInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
 }
 
@@ -244,7 +273,7 @@ public:
                 for (auto& entry : request->ResultSet) {
                     entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
                 }
-                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
                 return;
             }
             if (matches && Closed->load()) {
@@ -273,8 +302,8 @@ struct TGate {
 
     void Open(TSchemaSyncEnv& env) {
         Closed->store(false);
-        env.Destination.GetRuntime().Send(new IEventHandle(Id, env.Destination.GetSender(),
-            new TEvents::TEvWakeup(TSchemeCacheGate::ReleaseTag)));
+        env.Destination.GetRuntime().Send(IEventHandle::Create(Id, env.Destination.GetSender(),
+            NActors::NewEvent<TEvents::TEvWakeup>(TSchemeCacheGate::ReleaseTag)));
     }
 };
 
@@ -310,7 +339,7 @@ public:
                 ++*Failed;
                 request->ResultSet[0].Status = NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown;
                 request->ErrorCount = 1;
-                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
                 return;
             }
         }
@@ -366,6 +395,117 @@ void StartCatalog(TSchemaSyncEnv& env, bool followTopics = false) {
     env.WaitRound();
     env.WaitRound();
 }
+TString TargetsByPath(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+    TMap<TString, ui64> ids;
+    for (const auto& target : desc.GetTargets()) {
+        ids[target.GetDstPath()] = target.GetId();
+    }
+    TStringBuilder out;
+    for (const auto& [path, id] : ids) {
+        out << path << '=' << id << ' ';
+    }
+    return out;
+}
+
+TString Escaped(const TString& value) {
+    TStringBuilder escaped;
+    for (const unsigned char c : value) {
+        escaped << Sprintf("\\x%02x", c);
+    }
+    return escaped;
+}
+
+// Points the controller's stored config at another endpoint, as a DNS flip would; takes effect after a reboot.
+void SetStoredEndpoint(TSchemaSyncEnv& env, const TString& endpoint) {
+    const auto rid = env.GetReplicationId();
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+    ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+    NKikimrReplication::TReplicationConfig config;
+    UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+    config.MutableSrcConnectionParams()->SetEndpoint(endpoint);
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('Id (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+    ))", rid, Escaped(config.SerializeAsString()).c_str()));
+}
+
+TString StoredDatabaseIdentity(TSchemaSyncEnv& env) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SchemaSync key '('SourceDatabaseIdentity)))))
+    ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional();
+    return TString(row.GetStruct(0).GetOptional().GetText());
+}
+
+TString StoredRootIdentities(TSchemaSyncEnv& env) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SchemaSync key '('SourceRootIdentities)))))
+    ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional().GetOptional();
+    return TString(row.GetStruct(0).GetOptional().GetText());
+}
+
+void SetStoredDatabaseIdentity(TSchemaSyncEnv& env, const TString& identity) {
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'SchemaSync key '('('SourceDatabaseIdentity (Utf8 '"%s"))))))
+    ))", env.GetReplicationId(), identity.c_str()));
+}
+
+void ClearStoredRootIdentities(TSchemaSyncEnv& env) {
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'SchemaSync key '('('SourceRootIdentities (Utf8 '""))))))
+    ))", env.GetReplicationId()));
+}
+
+// Rounds before the reboot persist the identity they hold: reboot until the controller loads none.
+void RebootWithoutDatabaseIdentity(TSchemaSyncEnv& env, TStringBuf issue, bool roots = false) {
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        SetStoredDatabaseIdentity(env, "");
+        if (roots) {
+            ClearStoredRootIdentities(env); // as a catalog from before identities were stored
+        }
+        env.RebootController();
+        bool loaded = false;
+        env.WaitFor([&] {
+            loaded = !StoredDatabaseIdentity(env).empty() || (roots && !StoredRootIdentities(env).empty());
+            return loaded || env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue);
+        }, issue);
+        if (!loaded) {
+            return;
+        }
+    }
+    UNIT_FAIL("the controller kept loading a database identity");
+}
+
+const TString OwnRow = "INSERT INTO `/Root/src/t1` (key, value) VALUES (1, 'own');";
+const TString OwnRowYson = R"([[[1u];["own"]]])";
+
+// Failed rounds keep every object, target and destination table; the round issue says why.
+void AssertReplicaKept(TSchemaSyncEnv& env, const TString& ids, TStringBuf issue) {
+    env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+    for (int i = 0; i < 5; ++i) {
+        Sleep(TDuration::Seconds(1)); // failed rounds repeat every second
+        const auto desc = env.Describe();
+        UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 2, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
+        UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+    }
+    UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
+}
+
+void AssertRecovered(TSchemaSyncEnv& env, const TString& ids) {
+    env.RebootController();
+    env.WaitFor([&] { return !env.WaitRound().GetSchemaSync().HasRoundIssue(); }, "a clean round");
+    const auto desc = env.Describe();
+    UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+    UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
+}
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
@@ -551,6 +691,312 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT(!env.Describe().HasSchemaSync());
     }
 
+    // YDBBUGS-1535: the endpoint reaches another cluster whose database holds the same paths.
+    Y_UNIT_TEST(ForeignSourceDatabaseKeepsReplica) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto identity = StoredDatabaseIdentity(env);
+        UNIT_ASSERT_C(identity, "source database identity not stored");
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // The destination cluster plays the foreign database: same paths, other rows.
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        env.ExecData(env.Destination, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'foreign');");
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        AssertReplicaKept(env, ids, "Source database identity changed");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), identity);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+    }
+
+    // A tenant database has no identity of its own: the scope root tells the foreign one apart.
+    Y_UNIT_TEST(ForeignSourceRootKeepsReplicaWithoutDatabaseIdentity) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto roots = StoredRootIdentities(env);
+        UNIT_ASSERT_STRING_CONTAINS(roots, "/Root/src=");
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        env.Exec(env.Destination, CreateT1);
+        env.Exec(env.Destination, CreateDir);
+        env.ExecData(env.Destination, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'foreign');");
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        RebootWithoutDatabaseIdentity(env, "Source root identity changed: /Root/src");
+        AssertReplicaKept(env, ids, "Source root identity changed: /Root/src");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), roots);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+    }
+
+    // A stream create resumed after a restart waits for a round that checked the source.
+    Y_UNIT_TEST(ResumedStreamCreateWaitsForSourceCheck) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+        const auto ids = TargetsByPath(env.Describe());
+
+        env.Exec(env.Destination, CreateT1);
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source database identity changed"); },
+            "identity mismatch");
+        Sleep(TDuration::Seconds(3));
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        env.RebootController();
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
+        UNIT_ASSERT_VALUES_EQUAL(TargetsByPath(env.Describe()), ids);
+    }
+
+    // A queued create must not run once a round shows another object tree at the scope root.
+    Y_UNIT_TEST(SourceMismatchStopsQueuedStreamCreate) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitFor([&] { return StoredRootIdentities(env).Contains("/Root/src="); }, "root identity stored");
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source root identity changed: /Root/src"); },
+            "root mismatch");
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(3));
+        env.PokeCreateStreamQueue();
+        Sleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+    }
+
+    // A scope root re-created on the same source fails every round; a connection ALTER (only allowed while PAUSED) accepts it.
+    Y_UNIT_TEST(ConnectionAlterAcceptsRecreatedRoot) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && StoredRootIdentities(env).Contains("/Root/src="); },
+            "root identity stored");
+        const auto database = StoredDatabaseIdentity(env);
+        const auto roots = StoredRootIdentities(env);
+        UNIT_ASSERT(database);
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        const TString issue = "Source root identity changed: /Root/src";
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+
+        // PAUSE and RESUME alone keep the fence.
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1)); // failed rounds repeat every second
+            UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), issue);
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), roots);
+        }
+
+        // The same credentials, specified again while paused: the operator accepts the source as it is now.
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        NKikimrSchemeOp::TReplicationDescription connection;
+        connection.MutableConfig()->MutableSrcConnectionParams()->MutableOAuthToken()->SetToken("root@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(connection), NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] {
+            const auto stored = StoredRootIdentities(env);
+            return stored.Contains("/Root/src=") && stored != roots && !env.Describe().GetSchemaSync().HasRoundIssue();
+        }, "new root identity stored");
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), database);
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "row replicated",
+            TDuration::Seconds(120));
+    }
+
+    // A catalog with no stored identity (made before identities were stored) takes it from its walk, as a new one does.
+    Y_UNIT_TEST(CatalogWithoutIdentityStoresItFromItsWalk) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto identity = StoredDatabaseIdentity(env);
+        const auto roots = StoredRootIdentities(env);
+        UNIT_ASSERT(identity && roots);
+        const auto ids = TargetsByPath(env.Describe());
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        env.RebootController();
+
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) == identity && StoredRootIdentities(env) == roots; },
+            "identity stored from the walk");
+        const auto desc = env.WaitRound();
+        UNIT_ASSERT_C(!desc.GetSchemaSync().HasRoundIssue(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+    }
+
+    // PAUSED runs no walks; a create waiting for a source check gets a check-only round.
+    Y_UNIT_TEST(PauseWithPendingStreamCreateCompletes) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitRound();
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.SetCreateStreamLimit(1);
+        env.PokeCreateStreamQueue();
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return env.Describe().GetState().HasPaused();
+        }, "paused");
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize() == 1;
+        }, "stream created at the source");
+    }
+
+    // A check-only round under PAUSE verifies the stored scope root too, not only the database.
+    Y_UNIT_TEST(PauseAfterRootMismatchKeepsCreateBlocked) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitFor([&] { return StoredRootIdentities(env).Contains("/Root/src="); }, "root identity stored");
+        UNIT_ASSERT(StoredDatabaseIdentity(env));
+
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Source.RunCall([&] {
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.RmDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.Source.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
+        });
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Source root identity changed: /Root/src"); },
+            "root mismatch");
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.SetCreateStreamLimit(1);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "Source root identity changed: /Root/src");
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+    }
+
+    // A paused catalog without identities has nothing to verify: the waiting create needs a walk that checks the source.
+    Y_UNIT_TEST(PausedCatalogWithoutIdentityWaitsForAWalk) {
+        TSchemaSyncEnv env;
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Source, CreateT1);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetTargets(0).GetSrcStreamName();
+        }, "stream name assigned");
+        env.WaitRound();
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        RebootWithoutDatabaseIdentity(env, "No stored source identity to verify", true);
+
+        env.SetCreateStreamLimit(1);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "No stored source identity to verify");
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 0);
+
+        // RESUME walks: the identity is stored from the walk and the create goes on.
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity stored");
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson;
+        }, "row replicated");
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 1);
+    }
+
+    // YDBBUGS-1536: rounds that cannot describe the root keep the targets.
+    Y_UNIT_TEST(UndescribableRootKeepsTargets) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        // A database without /Root/src, and no identity to tell it apart.
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        RebootWithoutDatabaseIdentity(env, "Cannot describe root /Root/src");
+        AssertReplicaKept(env, ids, "Cannot describe root /Root/src");
+
+        SetStoredEndpoint(env, env.Source.GetEndpoint());
+        AssertRecovered(env, ids);
+    }
+
     // The stored config of a controller that fell back but did not tell SchemeShard.
     Y_UNIT_TEST(FallbackReportedAfterRestart) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/t1");
@@ -606,6 +1052,14 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             }
         }
         UNIT_ASSERT(heldTid);
+        // Pause after setup: a pause during stream creation is covered by SchemaSyncStates.
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            return AllOf(desc.GetTargets(), [&](const auto& target) {
+                return env.StreamState(target.GetId()) == ui32(TReplication::EStreamState::Ready);
+            });
+        }, "legacy streams ready");
 
         // Paused: no worker runs on the dropped sources.
         NKikimrSchemeOp::TReplicationDescription paused;
@@ -801,11 +1255,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         // A task holding the whole build queue keeps the source index build from filling.
         auto& source = env.Source.GetRuntime();
         const auto edge = source.AllocateEdgeActor();
-        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+        source.Send(IEventHandle::Create(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
         const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(edge)->Get()->QueueConfig;
         UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvSubmitTask(
-            "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+        source.Send(IEventHandle::Create(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+            "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
         const auto hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(edge)->Get()->TaskId;
         NYdb::NTable::TTableClient client(env.Source.GetDriver());
         auto session = client.CreateSession().GetValueSync().GetSession();
@@ -838,7 +1292,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             }
         }
 
-        source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvFinishTask(hold)));
+        source.Send(IEventHandle::Create(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvFinishTask>(hold)));
         const auto built = build.GetValueSync();
         UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
     }
@@ -1191,6 +1645,34 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
         UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
+    }
+
+    // A new table described by another database (an endpoint switch mid-walk): its indexes are never joined under it.
+    Y_UNIT_TEST(ForeignTableDescribeDoesNotJoinItsIndexes) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.Exec(env.Source, "CREATE TABLE `/Root/other/t` (key Uint32, value Utf8, PRIMARY KEY (key),"
+            " INDEX extra GLOBAL SYNC ON (value));");
+        auto& source = env.Source.GetRuntime();
+        auto armed = std::make_shared<std::atomic<bool>>(true);
+        source.RegisterService(MakeTxProxyID(), source.Register(
+            new TRedirectDescribe(source.GetLocalServiceId(MakeTxProxyID()), "/Root/src/t", "/Root/other/t", armed)));
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));");
+
+        const auto foreignIndex = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            return AnyOf(TargetDstPaths(desc), [](const TString& path) { return path.Contains("/extra"); });
+        };
+        for (int i = 0; i < 3; ++i) {
+            const auto desc = env.WaitRound();
+            UNIT_ASSERT_C(!foreignIndex(desc), desc.ShortDebugString());
+            UNIT_ASSERT_C(!TargetDstPaths(desc).contains("/Root/dst/t"), desc.ShortDebugString());
+        }
+
+        armed->store(false);
+        env.WaitFor([&] { return TargetDstPaths(env.Describe()).contains("/Root/dst/t"); }, "table joined");
+        const auto desc = env.WaitRound();
+        UNIT_ASSERT_C(!foreignIndex(desc), desc.ShortDebugString());
+        UNIT_ASSERT(!DstExists(env, "/Root/dst/t/extra"));
     }
 
     // A first walk that leaves a table undescribed is not the discovery: rounds go on while paused and it joins.

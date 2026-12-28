@@ -110,14 +110,15 @@ class BaseCanonicalTest(object):
         set_canondata_root('ydb/tests/functional/canonical/canondata')
 
         cls.database = '/local'
-        cls.cluster = KiKiMR(
-            KikimrConfigGenerator(
-                udfs_path=yatest.common.build_path("yql/udfs"),
-                domain_name='local',
-                use_in_memory_pdisks=True,
-                extra_feature_flags=["enable_resource_pools", "enable_fulltext_index"]
-            )
+        config = KikimrConfigGenerator(
+            udfs_path=yatest.common.build_path("yql/udfs"),
+            domain_name='local',
+            use_in_memory_pdisks=True,
+            extra_feature_flags=["enable_resource_pools", "enable_fulltext_index"]
         )
+        # The canonical suite uses the legacy optimizer as its reference.
+        config.yaml_config.setdefault("table_service_config", {})["enable_new_rbo"] = False
+        cls.cluster = KiKiMR(config)
         cls.cluster.start()
         cls.driver = ydb.Driver(
             ydb.DriverConfig("%s:%s" % (cls.cluster.nodes[1].host, cls.cluster.nodes[1].port), cls.database))

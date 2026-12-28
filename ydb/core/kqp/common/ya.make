@@ -14,6 +14,8 @@ SRCS(
     kqp_resolve.h
     kqp_row_builder.cpp
     kqp_shard_meta.cpp
+    kqp_table_signature.cpp
+    kqp_table_signature.h
     kqp_timeouts.cpp
     kqp_timeouts.h
     kqp_tx.cpp
@@ -72,6 +74,7 @@ RECURSE(
     result_set_format
     simple
     stats
+    udf_determinism
     ut
     warmup
 )

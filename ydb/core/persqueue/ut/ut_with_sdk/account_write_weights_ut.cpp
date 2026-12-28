@@ -46,8 +46,8 @@ public:
             "name Utf8, readClusters Utf8, writeClusters Utf8, writeWeights Utf8, version Int64, PRIMARY KEY (name));");
         auto& runtime = *Server.CleverServer->GetRuntime();
         Edge = runtime.AllocateEdgeActor();
-        runtime.Send(new NActors::IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), Edge,
-            new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        runtime.Send(NActors::IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), Edge,
+            NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>()));
     }
 
     ~TAccountWeightsEnv() {

@@ -156,9 +156,9 @@ TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLi
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), gate.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
 }
@@ -173,9 +173,9 @@ void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::share
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), creator, {});
         mailbox.AttachActor(creator.LocalId(), gate.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(creator, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
 }
 
@@ -334,7 +334,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto rid = env.GetReplicationId();
         auto requestRound = [&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+                NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true));
         };
         env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
         env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
@@ -476,6 +476,26 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 1);
     }
 
+    // Points the stored config at another endpoint, as a DNS flip would; takes effect after a reboot.
+    void SetSourceEndpoint(TSchemaSyncEnv& env, const TString& endpoint) {
+        const auto rid = env.GetReplicationId();
+        const auto row = env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'Replications key '('Config)))))
+        ))", rid)).GetValue().GetStruct(0).GetOptional().GetOptional();
+        NKikimrReplication::TReplicationConfig config;
+        UNIT_ASSERT(config.ParseFromString(row.GetStruct(0).GetOptional().GetBytes()));
+        config.MutableSrcConnectionParams()->SetEndpoint(endpoint);
+        TStringBuilder escaped;
+        for (const unsigned char c : config.SerializeAsString()) {
+            escaped << Sprintf("\\x%02x", c);
+        }
+        env.LocalQuery(Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('Config (String '"%s"))))))
+        ))", rid, escaped.c_str()));
+    }
+
     // ALTER cannot change credentials together with the state, so the stored config is edited.
     void SetSourceTokenSecretName(TSchemaSyncEnv& env, const TString& name) {
         const auto rid = env.GetReplicationId();
@@ -601,9 +621,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         FreePathAndRejoin(env, false);
     }
 
-    // A parked table defers DONE until its index target leaves; that target's stream create result arrives after DONE.
-    void DoneWaitsForIndexStreamCreate(bool reboot) {
-        TSchemaSyncEnv env;
+    void ParkIndexTargetWithStreamCreate(TSchemaSyncEnv& env) {
         BlockJoin(env);
         InjectTargets(env, {
             {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
@@ -617,8 +635,14 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
             << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+    }
+
+    // A parked table defers DONE until its index target leaves; that target's stream create result arrives after DONE.
+    void DoneWaitsForIndexStreamCreate(bool reboot) {
+        TSchemaSyncEnv env;
+        ParkIndexTargetWithStreamCreate(env);
         if (reboot) {
-            env.RebootController();
+            env.RebootController(); // DONE checks the source before the create goes on
         }
         Sleep(TDuration::Seconds(3));
         auto desc = env.Describe();
@@ -643,6 +667,102 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     Y_UNIT_TEST(DoneWaitsForIndexStreamCreateOfParkedTableAcrossReboot) {
         DoneWaitsForIndexStreamCreate(true);
+    }
+
+    TString CreatingStreamName(TSchemaSyncEnv& env) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SrcStreams range '('Name 'State) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            const auto& row = rows.GetList(i);
+            if (row.GetStruct(1).GetOptional().GetUint32() == static_cast<ui8>(TReplication::EStreamState::Creating)) {
+                return row.GetStruct(0).GetOptional().GetText();
+            }
+        }
+        UNIT_FAIL("no creating stream");
+        return {};
+    }
+
+    // After a restart DONE checks the source: another database fails the check and the pending create is cancelled.
+    Y_UNIT_TEST(DoneAfterRebootOnAnotherSourceCancelsIndexStreamCreate) {
+        TSchemaSyncEnv env;
+        ParkIndexTargetWithStreamCreate(env);
+        // The endpoint now reaches another database with the same paths and a same-named changefeed.
+        env.Exec(env.Destination, CreateLateIndexed);
+        const auto name = CreatingStreamName(env);
+        UNIT_ASSERT(!name.empty());
+        {
+            NYdb::NTable::TTableClient client(env.Destination.GetDriver());
+            const auto result = env.Destination.RunCall([&] {
+                return client.RetryOperationSync([&](NYdb::NTable::TSession session) -> NYdb::TStatus {
+                    return session.AlterTable("/Root/src/late/by_value", NYdb::NTable::TAlterTableSettings()
+                        .AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(name,
+                            NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json))).GetValueSync();
+                });
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        SetSourceEndpoint(env, env.Destination.GetEndpoint());
+        env.SetDropStreamLimit(0); // a changefeed created on the foreign table would stay there
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        for (int i = 0; i < 5; ++i) {
+            env.PokeCreateStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        const auto foreignStreams = [&] {
+            return env.Destination.GetDescription("/Root/src/late/by_value/indexImplTable")
+                .GetPathDescription().GetTable().CdcStreamsSize();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 1);
+
+        env.SetDropStreamLimit(1);
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            env.PokeDropStreamQueue();
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        CheckBlockedListedAtDone(desc);
+        // The cleanup never reached the database that failed the check.
+        UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
+    }
+
+    size_t CreatingStreams(TSchemaSyncEnv& env) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SrcStreams range '('State) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        size_t creating = 0;
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            creating += rows.GetList(i).GetStruct(0).GetOptional().GetUint32()
+                == static_cast<ui8>(TReplication::EStreamState::Creating);
+        }
+        return creating;
+    }
+
+    // A source that does not answer fails DONE's check: the create is cancelled and its drop left behind, neither sent.
+    Y_UNIT_TEST(DoneWithUnreachableSourceCancelsIndexStreamCreate) {
+        TSchemaSyncEnv env;
+        ParkIndexTargetWithStreamCreate(env);
+        UNIT_ASSERT_VALUES_EQUAL(CreatingStreams(env), 1);
+        SetSourceEndpoint(env, TSchemaSyncEnv::UnreachableEndpoint);
+        env.RebootController();
+        env.SetCreateStreamLimit(1);
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            env.PokeDropStreamQueue();
+            desc = env.Describe();
+            return desc.GetState().HasDone();
+        }, "done", TDuration::Seconds(120));
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
     // After a restart the secret-named source credentials leave DONE without a source connection for that create.
@@ -816,6 +936,33 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         CheckBlockedListedAtDone(desc);
     }
 
+    // Refuses every changefeed drop proposed to the source while armed.
+    class TDropStreamRefusal: public TActor<TDropStreamRefusal> {
+    public:
+        TDropStreamRefusal(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> armed)
+            : TActor(&TThis::StateWork)
+            , Proxy(proxy)
+            , Armed(std::move(armed))
+        {
+        }
+
+        STATEFN(StateWork) {
+            if (ev->GetTypeRewrite() == TEvTxUserProxy::EvProposeTransaction && Armed->load()
+                && ev->Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().GetModifyScheme()
+                    .GetOperationType() == NKikimrSchemeOp::ESchemeOpDropCdcStream)
+            {
+                Send(ev->Sender, new TEvTxUserProxy::TEvProposeTransactionStatus(
+                    TEvTxUserProxy::TResultStatus::AccessDenied), 0, ev->Cookie);
+                return;
+            }
+            TActivationContext::Forward(ev, Proxy);
+        }
+
+    private:
+        const TActorId Proxy;
+        std::shared_ptr<std::atomic<bool>> Armed;
+    };
+
     // The real remover fails and exits: the retry of a later round must start a new one for the same stream.
     Y_UNIT_TEST(FailedStreamDropOfBlockedJoinIsRetriedByNewRemover) {
         TSchemaSyncEnv env;
@@ -837,25 +984,102 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             UNIT_ASSERT_C(row.HasOptional(), "stream row removed");
             return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
         };
-        const auto alter = [&](const TString& settings) {
-            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
-                << "` SET (" << settings << ");");
-        };
-
-        alter("STATE = 'PAUSED'");
-        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
-        alter("TOKEN = 'nobody@builtin'");
+        auto& source = env.Source.GetRuntime();
+        auto refuse = std::make_shared<std::atomic<bool>>(true);
+        source.RegisterService(MakeTxProxyID(), source.Register(
+            new TDropStreamRefusal(source.GetLocalServiceId(MakeTxProxyID()), refuse)));
         env.SetDropStreamLimit(1);
         env.PokeDropStreamQueue();
         env.WaitFor([&] { return streamState() == ui32(TReplication::EStreamState::Error); }, "stream drop failed");
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 1);
 
-        alter("TOKEN = 'root@builtin'");
-        alter("STATE = 'STANDBY'");
+        refuse->store(false);
         env.WaitFor([&] {
             return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
         }, "stream dropped by a new remover");
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+    }
+
+    // Counts changefeed drops proposed to the source and holds the first one; refuses navigates while blind.
+    class TDropStreamHold: public TActor<TDropStreamHold> {
+    public:
+        TDropStreamHold(const TActorId& proxy, std::shared_ptr<std::atomic<ui32>> drops,
+                std::shared_ptr<std::atomic<bool>> blind)
+            : TActor(&TThis::StateWork)
+            , Proxy(proxy)
+            , Drops(std::move(drops))
+            , Blind(std::move(blind))
+        {
+        }
+
+        STATEFN(StateWork) {
+            if (ev->GetTypeRewrite() == TEvTxUserProxy::EvProposeTransaction
+                && ev->Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().GetModifyScheme()
+                    .GetOperationType() == NKikimrSchemeOp::ESchemeOpDropCdcStream
+                && Drops->fetch_add(1) == 0)
+            {
+                Held = ev;
+                return;
+            }
+            if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Blind->load()) {
+                auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+                result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+                Send(ev->Sender, result.Release());
+                return;
+            }
+            TActivationContext::Forward(ev, Proxy);
+        }
+
+    private:
+        const TActorId Proxy;
+        std::shared_ptr<std::atomic<ui32>> Drops;
+        std::shared_ptr<std::atomic<bool>> Blind;
+        TAutoPtr<IEventHandle> Held;
+    };
+
+    // A credentials ALTER replaces the proxy while a drop is in flight: the remover must not resend it unchecked.
+    Y_UNIT_TEST(ProxyChangeDuringStreamDropWaitsForSourceCheck) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        auto& source = env.Source.GetRuntime();
+        auto drops = std::make_shared<std::atomic<ui32>>(0);
+        auto blind = std::make_shared<std::atomic<bool>>(false);
+        source.RegisterService(MakeTxProxyID(), source.Register(
+            new TDropStreamHold(source.GetLocalServiceId(MakeTxProxyID()), drops, blind)));
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return drops->load() == 1; }, "drop held");
+
+        // No round can check the new connection while blind.
+        blind->store(true);
+        const auto alter = [&](const TString& settings) {
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (" << settings << ");");
+        };
+        alter("STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        alter("TOKEN = 'root@builtin'");
+        for (int i = 0; i < 5; ++i) {
+            env.PokeDropStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(drops->load(), 1);
+
+        // The ALTER cleared the stored identity: only a walk after resume checks the new connection.
+        blind->store(false);
+        alter("STATE = 'STANDBY'");
+        env.WaitFor([&] {
+            env.PokeDropStreamQueue();
+            return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
+        }, "stream dropped after the check");
+        UNIT_ASSERT_GE(drops->load(), 2u);
     }
 
     // A failed cleanup of a blocked join backs off on its own: the join keeps its 30 s delay.
@@ -888,7 +1112,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         env.WaitFor([&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             const auto row = env.LocalQuery(Sprintf(R"((
                 (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
                 (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
@@ -956,7 +1180,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto tid = env.Describe().GetTargets(0).GetId();
         env.WaitFor([&] {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             return LateStreamState(env, tid) == ui32(TReplication::EStreamState::Error);
         }, "stream drop failed");
         UNIT_ASSERT_VALUES_EQUAL(LateObjectColumn(env, "RemovalRetryDelay"), TDuration::Seconds(5).MicroSeconds());
@@ -1114,11 +1338,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             // A task holding the whole build queue keeps the source index build from filling.
             auto& source = Env.Source.GetRuntime();
             Edge = source.AllocateEdgeActor();
-            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvConfigRequest("queue_build_index")));
+            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
             const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            source.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvSubmitTask(
-                "hold", {{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
+            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+                "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
             Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
 
             Build = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/src/late` ADD INDEX by_v GLOBAL SYNC ON (v);");
@@ -1127,8 +1351,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             }, "source index under build");
 
             Alter("STATE = 'STANDBY'");
-            Env.WaitRound();
-            Env.WaitRound();
+            ForceRound();
+            ForceRound();
             const auto desc = Env.Describe();
             UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
             UNIT_ASSERT_C(HasObject(Env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING), desc.ShortDebugString());
@@ -1143,9 +1367,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
                 << "` SET (" << settings << ");");
         }
 
+        // Requested: the poll interval may be too long to wait for. Sent once: a request during a round queues another.
+        void ForceRound() {
+            const auto since = TInstant::Now();
+            ForwardToTablet(Env.Destination.GetRuntime(), Env.ControllerId, Env.Destination.GetSender(),
+                new TEvPrivate::TEvRunSchemaSyncRound(Env.GetReplicationId(), true));
+            Env.WaitRound(since);
+        }
+
         void Release() {
-            Env.Source.GetRuntime().Send(new IEventHandle(NResourceBroker::MakeResourceBrokerID(), Edge,
-                new NResourceBroker::TEvResourceBroker::TEvFinishTask(Hold)));
+            Env.Source.GetRuntime().Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), Edge,
+                NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvFinishTask>(Hold)));
             const auto built = Build.GetValueSync();
             UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
         }
@@ -1170,12 +1402,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     // The round never takes a table's deferred-join issue for a topic that cannot be followed.
     Y_UNIT_TEST(BuildingIndexIssueNeverFailsTableTarget) {
-        TSchemaSyncEnv env;
+        // Only requested rounds run.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", {}, {}, "root@builtin", 0, 600);
         TDeferredJoin join(env);
 
         // A table row that holds a target but is not Active is still described by every round.
-        auto& appData = env.Destination.GetRuntime().GetAppData();
-        appData.ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
         InjectTargets(env, {
             {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
                 TReplication::EDstState::Paused, TReplication::EStreamState::Error},
@@ -1185,7 +1416,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         for (int i = 0; i < 2; ++i) {
             const auto since = TInstant::Now();
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvRunSchemaSyncRound(rid, true));
+                NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true));
             env.WaitFor([&] {
                 const auto desc = env.Describe();
                 const auto last = desc.GetSchemaSync().GetLastRoundTime();
@@ -1196,6 +1427,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
         const auto desc = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjects(0).GetTargetId(), desc.GetTargets(0).GetId(),
+            desc.ShortDebugString());
         UNIT_ASSERT_C(!TString(desc.ShortDebugString()).Contains("cannot be followed"), desc.ShortDebugString());
         join.Release();
     }
@@ -1258,8 +1492,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto log = std::make_shared<TStreamLimiterLog>();
         TActorId controller;
         const auto release = [&] {
-            env.Destination.GetRuntime().Send(new IEventHandle(controller, env.Destination.GetSender(),
-                new TEvents::TEvWakeup(TStreamLimiterGate::ReleaseTag)));
+            env.Destination.GetRuntime().Send(IEventHandle::Create(controller, env.Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TStreamLimiterGate::ReleaseTag)));
         };
         // Both creates reach the limiter in this order, back to back; the first takes the only slot.
         const auto sameBatch = [&](auto first, auto second) {

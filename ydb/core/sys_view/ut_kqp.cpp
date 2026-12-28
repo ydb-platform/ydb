@@ -1,5 +1,6 @@
 #include "ut_common.h"
 
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
@@ -68,7 +69,7 @@ void CreateRootColumnTable(TTestEnv& env, ui64 partitionCount = 1, bool fillTabl
 }
 
 THolder<NKqp::TEvKqp::TEvQueryRequest> MakeStreamQueryRequest(const NActors::TActorId& sender, const TString& query) {
-    auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+    auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
     request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
     request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
     request->Record.MutableRequest()->SetQuery(query);
@@ -79,7 +80,7 @@ THolder<NKqp::TEvKqp::TEvQueryRequest> MakeStreamQueryRequest(const NActors::TAc
 void SendKqpQueryRequest(TTestActorRuntime& runtime, const NActors::TActorId& sender,
     THolder<NKqp::TEvKqp::TEvQueryRequest> request)
 {
-    runtime.Send(new NActors::IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()),
+    runtime.Send(NActors::IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()),
         0, true);
 }
 
@@ -467,7 +468,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(EmptyScanRanges, UseSource) {
+    Y_UNIT_TEST_QUAD(EmptyScanRanges, UseSource, NewRbo) {
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;
         constexpr auto nodes = "/Root/.sys/nodes";
         constexpr auto authGroups = "/Root/.sys/auth_groups";
@@ -476,7 +477,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         constexpr auto resourcePools = "/Root/.sys/resource_pools";
         constexpr auto resourcePoolCatalog = "/Root/.metadata/workload_manager/pools";
 
-        NKqp::TKikimrSettings settings;
+        NKqp::TKikimrSettings settings(NKqp::RowTablePlanConfig(NewRbo));
         settings.SetUseRealThreads(false).SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpSysViewSourceRead(UseSource);
         NKqp::TKikimrRunner kikimr(settings);
@@ -497,7 +498,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         EStatus expectedStatus = EStatus::SUCCESS;
         const auto tasks = runtime.AddObserver<NKqp::TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
             for (const auto& task : ev->Get()->Record.GetTasks()) {
-                if constexpr (UseSource) {
+                if constexpr (NewRbo || UseSource) {
                     for (const auto& input : task.GetInputs()) {
                         NKikimrKqp::TKqpSysViewSourceSettings source;
                         if (input.HasSource() && input.GetSource().GetSettings().UnpackTo(&source)
@@ -645,7 +646,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         ui32 staticNode = 0;
 
         auto makeQueryEvent = [&runtime] (ui32 nodeIdx, ui64 endTimeUs, const TString& queryText, ui64 readBytes) {
-            auto stats = MakeHolder<NSysView::TEvSysView::TEvCollectQueryStats>();
+            auto stats = NActors::MakeEventUnique<NSysView::TEvSysView::TEvCollectQueryStats>();
             stats->QueryStats.MutableStats()->SetReadBytes(readBytes);
             stats->QueryStats.SetQueryText(queryText);
             stats->QueryStats.SetQueryTextHash(MurmurHash<ui64>(queryText.data(), queryText.size()));
@@ -653,7 +654,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
             stats->QueryStats.SetEndTimeMs(endTimeUs / 1000);
 
             auto serviceId = MakeSysViewServiceID(runtime->GetNodeId(nodeIdx));
-            runtime->Send(new IEventHandle(serviceId, TActorId(), stats.Release()), nodeIdx);
+            runtime->Send(IEventHandle::Create(serviceId, TActorId(), stats.release()), nodeIdx);
         };
 
         makeQueryEvent(tenant1Node0, buckets[0], "a", 100);
@@ -1173,7 +1174,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
             const auto queryText = TStringBuilder() << "SELECT * FROM `/Root/Tenant1/Table0` /* " << i << " = " << payload << " */";
             amountSize += queryText.size();
 
-            auto collectEv = std::make_unique<NSysView::TEvSysView::TEvCollectQueryStats>();
+            auto collectEv = NActors::MakeEventUnique<NSysView::TEvSysView::TEvCollectQueryStats>();
             collectEv->Database = "/Root/Tenant1";
             collectEv->QueryStats.SetQueryTextHash(i);
             collectEv->QueryStats.SetQueryText(queryText);

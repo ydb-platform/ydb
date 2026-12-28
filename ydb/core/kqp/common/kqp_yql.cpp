@@ -888,6 +888,19 @@ NNodes::TCoNameValueTupleList TKqpStreamLookupSettings::BuildNode(TExprContext& 
             .Done());
     }
 
+    if (KeepRowsOrder) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build(KeepRowsOrderSettingName)
+            .Done());
+    }
+
+    if (MaxRowsProcessing) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build(MaxRowsProcessingSettingName)
+            .Value<TCoAtom>().Build(ToString(*MaxRowsProcessing))
+            .Done());
+    }
+
     if (AllowNullKeysPrefixSize) {
         settings.emplace_back(
             Build<TCoNameValueTuple>(ctx, pos)
@@ -985,6 +998,11 @@ TKqpStreamLookupSettings TKqpStreamLookupSettings::Parse(const NNodes::TCoNameVa
             settings.Strategy = getLookupStrategyType(tuple.Value().Cast<TCoAtom>().Value());
         } else if (name == "LookupJoinUniqueKeys") {
             settings.LookupJoinUniqueKeys = FromString<bool>(tuple.Value().Cast<TCoAtom>().Value());
+        } else if (name == KeepRowsOrderSettingName) {
+            settings.KeepRowsOrder = true;
+        } else if (name == MaxRowsProcessingSettingName) {
+            YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
+            settings.MaxRowsProcessing = FromString<ui64>(tuple.Value().Cast<TCoAtom>().Value());
         } else if (name == AllowNullKeysSettingName) {
             YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
             settings.AllowNullKeysPrefixSize = FromString<ui32>(tuple.Value().Cast<TCoAtom>().Value());

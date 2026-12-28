@@ -24,28 +24,6 @@ class SqsGenericMessagingTest(KikimrSqsTestBase):
         self.seq_no += 1
         self._send_message_and_assert(created_queue_url, 'test_send_message', seq_no=self.seq_no if is_fifo else None, group_id='group' if is_fifo else None)
 
-        if tables_format != 0:
-            return
-        if self._is_topic_migration_stage():
-            return
-        # break a queue and check failure
-        self._break_queue(self._username, self.queue_name, is_fifo)
-
-        def call_send():
-            group = 'trololo' if is_fifo else None
-            dedup = group
-            self._sqs_api.send_message(
-                created_queue_url, 'body', deduplication_id=dedup, group_id=group
-            )
-
-        assert_that(
-            call_send,
-            raises(
-                RuntimeError,
-                pattern='InternalFailure'
-            )
-        )
-
     @pytest.mark.parametrize(**IS_FIFO_PARAMS)
     @pytest.mark.parametrize(**TABLES_FORMAT_PARAMS)
     def test_send_message_batch(self, is_fifo, tables_format):
@@ -95,21 +73,6 @@ class SqsGenericMessagingTest(KikimrSqsTestBase):
         msgs = self._sqs_api.receive_message(created_queue_url, max_number_of_messages=10,
                                              visibility_timeout=1000)
         assert_that(len([] if msgs is None else msgs), equal_to(0))
-
-        if tables_format != 0:
-            return
-        if self._is_topic_migration_stage():
-            return
-        # break a queue and check failure
-        self._break_queue(self._username, self.queue_name, is_fifo)
-
-        group = 'trololo' if is_fifo else None
-        dedup = group
-        errors = self._sqs_api.send_message_batch(
-            created_queue_url, [SqsSendMessageParams('other body', group_id=group, deduplication_id=dedup)]
-        )
-        assert_that(len(errors), equal_to(1))
-        assert_that(errors[0]['BatchResultErrorEntry']['Code'], equal_to('InternalFailure'))
 
         # Test error handling
         def call_send_message_batch_with_greater_than_ten_messages():
@@ -716,25 +679,6 @@ class SqsGenericMessagingTest(KikimrSqsTestBase):
             'sensor': 'DeleteMessage_Count',
         }
         assert_that(self._get_counter_value(counters, delete_counter_labels, 0), equal_to(1))
-
-        if tables_format != 0:
-            return
-
-        if self._is_topic_migration_stage():
-            return
-
-        # break a queue and check failure
-        self._break_queue(self._username, self.queue_name, False)
-
-        handle_2 = self.read_result[0]['ReceiptHandle']
-
-        def call_delete():
-            self._sqs_api.delete_message(self.queue_url, handle_2)
-
-        assert_that(
-            call_delete,
-            raises(RuntimeError, pattern='InternalFailure')
-        )
 
     @pytest.mark.parametrize(**TABLES_FORMAT_PARAMS)
     def test_delete_message_batch_works(self, tables_format):

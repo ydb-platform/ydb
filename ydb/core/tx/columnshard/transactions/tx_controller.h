@@ -196,8 +196,12 @@ public:
 
     virtual ~IPlannedTxs() = default;
 
-    // Includes transactions that have executed and are waiting for Complete().
-    virtual std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const = 0;
+    bool HasPendingTx() const {
+        return GetFirstPlannedSnapshot() || GetFirstPendingNoTxSnapshot();
+    }
+
+    // Both queues include transactions that have executed and are waiting for Complete().
+    virtual std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const = 0;
     virtual std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const = 0;
     virtual std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const = 0;
     virtual const std::set<NOlap::TSnapshot>& GetQueuedPlannedTxs() const = 0;
@@ -507,7 +511,6 @@ private:
     THashMap<ui64, ITransactionOperator::TPtr> CompletingOperators;
 
 private:
-    std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const;
     void PingTimeouts(TMonotonic now);
     void UpdateNoTxWaitTimes(TMonotonic now) const;
     void QueuePlannedTx(const NOlap::TSnapshot& snapshot);
@@ -580,7 +583,7 @@ public:
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     THashSet<ui64> GetTxs() const;
 
-    std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const override;
+    std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const override;
     std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const override;
     std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const override;
 

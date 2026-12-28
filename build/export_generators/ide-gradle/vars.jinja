@@ -26,11 +26,11 @@
 {%- endif -%}
 
 {#- ErrorProne -#}
-{%- if disable_errorprone -%}
-{%-     set with_errorprone = false -%}
+{%- set with_errorprone = false if disable_errorprone else target.use_errorprone -%}
+{%- set test_errorprone_disabled = disable_errorprone or disable_test_errorprone -%}
+{%- if test_errorprone_disabled -%}
 {%-     set with_test_errorprones = [] -%}
 {%- else -%}
-{%-     set with_errorprone = target.use_errorprone -%}
 {%-     set with_test_errorprones = extra_targets|selectattr('use_errorprone')|map(attribute='use_errorprone') -%}
 {%-     if with_test_errorprones|length -%}
 {%-         set with_test_errorprones = with_test_errorprones|unique -%}

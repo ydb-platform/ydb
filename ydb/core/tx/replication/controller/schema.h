@@ -106,6 +106,8 @@ struct TControllerSchema: NIceDb::Schema {
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        // CDC phase, path IDs and saved creation request for recovery.
+        struct CdcState: Column<23, NScheme::NTypeIds::String> {};
         // A schema-sync round saw the source changefeed finish its initial scan.
         struct InitialSyncDone: Column<25, NScheme::NTypeIds::Bool> {};
         struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
@@ -135,6 +137,7 @@ struct TControllerSchema: NIceDb::Schema {
             IndexBuild,
             SrcIsImpl,
             HeldError,
+            CdcState,
             InitialSyncDone,
             NotReplicatedIndexes,
             DstAlterBuildIndex
@@ -267,12 +270,14 @@ struct TControllerSchema: NIceDb::Schema {
         struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
         struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct SourceDatabaseIdentity: Column<8, NScheme::NTypeIds::Utf8> {}; // absent = not seen yet
+        struct SourceRootIdentities: Column<9, NScheme::NTypeIds::Utf8> {}; // "<root>=<identity>" lines; absent = none
         struct NotReplicated: Column<10, NScheme::NTypeIds::String> {}; // the last walk's, a serialized TSchemaSyncState
         struct NotReplicatedCount: Column<11, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // size of NotReplicated, kept for rollback
 
         using TKey = TableKey<ReplicationId>;
         using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId,
-            NotReplicated, NotReplicatedCount>;
+            SourceDatabaseIdentity, SourceRootIdentities, NotReplicated, NotReplicatedCount>;
     };
 
     struct ChecksumResults: Table<14> {

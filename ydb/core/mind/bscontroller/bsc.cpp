@@ -1514,6 +1514,8 @@ ui32 TBlobStorageController::GetEventPriority(IEventHandle *ev) {
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kReadSettings:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kQueryBaseConfig:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::kReadIntent:
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kDefinePDiskKind:
+                    case NKikimrBlobStorage::TConfigRequest::TCommand::kDeletePDiskKind:
                     case NKikimrBlobStorage::TConfigRequest::TCommand::COMMAND_NOT_SET:
                         // handle explicitly these commands to prevent forgetting priority handling when adding a new one
                         break;

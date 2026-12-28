@@ -987,6 +987,11 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
             env.Runtime->GetClock() + TDuration::Seconds(10));
         UNIT_ASSERT(connection);
         UNIT_ASSERT_VALUES_EQUAL(connection->Get()->Status, NKikimrProto::OK);
+        // SendToPipe shuts down its one-shot client after sending GetGroup.
+        const auto closed = env.WaitForEdgeActorEvent<TEvTabletPipe::TEvClientDestroyed>(edge, false,
+            env.Runtime->GetClock() + TDuration::Seconds(10));
+        UNIT_ASSERT(closed);
+        UNIT_ASSERT_VALUES_EQUAL(closed->Get()->ClientId, connection->Get()->ClientId);
         env.Sim(TDuration::Seconds(5));
 
         auto& dyn = env.Runtime->GetNode(controller)->AppData->DynamicNameserviceConfig;

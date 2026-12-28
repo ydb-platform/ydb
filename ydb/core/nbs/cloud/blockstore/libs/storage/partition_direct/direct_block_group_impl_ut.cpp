@@ -879,7 +879,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         auto snapshot = WaitFuture(
             executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::PerVChunk),
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
             WaitTimeout);
         UNIT_ASSERT_VALUES_EQUAL(1, snapshot.VChunks.size());
         UNIT_ASSERT_VALUES_EQUAL(
@@ -900,7 +900,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         snapshot = WaitFuture(
             executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::PerVChunk),
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
             WaitTimeout);
         UNIT_ASSERT_VALUES_EQUAL(1, snapshot.FreshDDisks.size());
         UNIT_ASSERT(snapshot.FreshDDisks.at(0).Get(0));
@@ -925,7 +925,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         snapshot = WaitFuture(
             executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::PerVChunk),
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
             WaitTimeout);
         UNIT_ASSERT(snapshot.FreshDDisks.at(0).Get(0));
     }
@@ -3617,7 +3617,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         // The snapshot is built on the executor after both requests.
         auto snapshot = WaitFuture(
             executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::PerVChunk),
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
             WaitTimeout);
 
         UNIT_ASSERT_VALUES_EQUAL(1u, Service->RemoveHostRequests.size());

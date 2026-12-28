@@ -39,7 +39,7 @@ struct THostSnapshot
     TDirtyMapHostStats DirtyMapStats;
     TLatencyByOperation LatencyByOperation;
     // Whether the DBG accepts the removal of the host and, if not, why.
-    // Evaluated for the DBG detail page only.
+    // Evaluated for the Full snapshot only.
     bool CanBeRemoved = false;
     TString RemoveRejectReason;
 };

@@ -2598,8 +2598,8 @@ TDbgSnapshot TDirectBlockGroup::DoBuildMonSnapshot(
     }
 
     auto hostsStat = Oracle.BuildHostStats(TInstant::Now());
-    // Only the detail page renders the remove-host buttons.
-    if (detail == EDbgMonSnapshotDetail::PerVChunk) {
+    // Only the DBG detail page has the remove buttons.
+    if (detail == EDbgMonSnapshotDetail::Full) {
         for (auto& host: hostsStat) {
             host.RemoveRejectReason = ValidateRemoveHost(host.Index);
             host.CanBeRemoved = host.RemoveRejectReason.empty();
@@ -2609,7 +2609,7 @@ TDbgSnapshot TDirectBlockGroup::DoBuildMonSnapshot(
     TCountAndSize pBuffersUsage;
     THashMap<ui32, THostMask> freshDDisks;
     TVector<TDbgVChunkSnapshot> vChunks;
-    const bool collectVChunkStats = detail == EDbgMonSnapshotDetail::PerVChunk;
+    const bool collectVChunkStats = detail == EDbgMonSnapshotDetail::Full;
     if (collectVChunkStats) {
         vChunks.reserve(VChunks.size());
     }

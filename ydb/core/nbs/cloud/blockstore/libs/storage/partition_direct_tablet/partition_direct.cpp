@@ -1,4 +1,4 @@
-#include "partition_direct_actor.h"
+#include "partition_stub_actor.h"
 
 #include <ydb/core/base/appdata_fwd.h>
 
@@ -12,7 +12,7 @@ using namespace NKikimr;
 
 IActor* CreatePartitionTablet(const TActorId& tablet, TTabletStorageInfo* info)
 {
-    return new TPartitionActor(tablet, info);
+    return new TPartitionStubActor(tablet, info);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

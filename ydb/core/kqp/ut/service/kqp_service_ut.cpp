@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/shutdown/controller.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/kqp/session_actor/kqp_query_state.h>
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/core/base/counters.h>
@@ -683,7 +684,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         // A pattern that has lost its compiled code is not queued for compilation over and over again, so waiting for
         // more compilations than there are unique programs would never finish.
         auto async_compilation_condition = [&]() {
-            if (useCache) {
+            if (useCache && SupportsAsyncPatternCompilation) {
                 if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::On) {
                     return *counters.CompiledComputationPatterns != AsyncPatternCompilationUniqueRequestsSize;
                 } else if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::OnWithLimit) {
@@ -755,6 +756,18 @@ Y_UNIT_TEST_SUITE(KqpService) {
             // Only the same few programs are executed over and over, and 10 MB is plenty of room for their patterns,
             // so all of them settle in the cache: none is ever pushed out and built again from scratch.
             UNIT_ASSERT_VALUES_EQUAL(static_cast<i64>(*patternEvictions), 0);
+
+            if (!SupportsAsyncPatternCompilation) {
+                auto& runtime = *kikimr.GetTestServer().GetRuntime();
+                const auto nodeId = runtime.GetNodeId();
+                UNIT_ASSERT(!runtime.GetActorSystem(0)->LookupLocalService(MakeKqpCompileComputationPatternServiceID(nodeId)));
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<i64>(*counters.CompiledComputationPatterns), 0);
+                auto cache = GetKqpResourceManager(nodeId)->GetPatternCache();
+                UNIT_ASSERT(cache);
+                UNIT_ASSERT_GT(cache->GetCacheHits(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(cache->GetPatternsToCompileSize(), 0);
+                return;
+            }
 
             if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::On) {
                 // Nothing takes the compiled code away, so every pattern is compiled exactly once.

@@ -184,6 +184,7 @@ public:
     TOnRemoveHostFailedHandler OnRemoveHostFailedHandler;
     TTakeCopyRangeBudgetHandler TakeCopyRangeBudgetHandler;
     std::function<void(EDDiskBalanceStrategy)> BalanceDDisksHandler;
+    std::function<void(THostIndex)> RequestRemoveHostHandler;
 
     TVector<TVChunkWeakPtr> VChunks;
     THashMap<ui32, THostIndex> PendingDDiskAllocations;
@@ -302,6 +303,8 @@ public:
         EDbgMonSnapshotDetail detail) const override;
 
     void BalanceDDisks(EDDiskBalanceStrategy strategy) override;
+
+    void RequestRemoveHost(THostIndex hostIndex) override;
 
     NThreading::TFuture<TVChunkStatsGatherResult> GatherVChunkStats(
         EVChunkStatsDetail detail) const override;

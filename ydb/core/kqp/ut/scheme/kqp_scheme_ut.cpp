@@ -12230,6 +12230,55 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT_VALUES_EQUAL(desc.GetReplicationDescription().GetGlobalConsistency().GetCommitInterval(), TDuration::Seconds(1));
     }
 
+    Y_UNIT_TEST_TWIN(AlterAsyncReplicationOAuthToIam, EnableTls) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        const auto execute = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        execute(R"(
+            CREATE ASYNC REPLICATION `replication` FOR `/Root/table` AS `/Root/replica`
+            WITH (ENDPOINT = 'localhost:2135', DATABASE = '/Root', TOKEN_SECRET_PATH = '/Root/old-token');
+        )");
+        execute("ALTER ASYNC REPLICATION `replication` SET (STATE = 'PAUSED');");
+
+        // The public DescribeReplication result does not expose IAM credentials.
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NKikimrReplication::TConnectionParams params;
+        auto observer = runtime.AddObserver<NKikimr::NReplication::TEvController::TEvAlterReplication>([&](const auto& ev) {
+            params = ev->Get()->Record.GetConfig().GetSrcConnectionParams();
+        });
+        const auto check = [&] {
+            UNIT_ASSERT(params.HasIamCredentials());
+            UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetServiceAccountId(), "service-account-id");
+            UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/Root/initial-token-secret");
+            UNIT_ASSERT_VALUES_EQUAL(params.GetEnableSsl(), EnableTls);
+            UNIT_ASSERT_VALUES_EQUAL(params.GetCaCert(), EnableTls ? "new-ca" : "");
+            params.Clear();
+        };
+        execute(Sprintf(R"(
+            ALTER ASYNC REPLICATION `replication` SET (
+                %s
+                SERVICE_ACCOUNT_ID = 'service-account-id',
+                INITIAL_TOKEN_SECRET_PATH = '/Root/initial-token-secret'
+            );
+        )", EnableTls ? "CONNECTION_STRING = 'grpcs://localhost:2135/?database=/Root', CA_CERT = 'new-ca'," : ""));
+        check();
+        for (const auto* setting : {"SERVICE_ACCOUNT_ID", "INITIAL_TOKEN", "INITIAL_TOKEN_SECRET_NAME", "RESOURCE_ID"}) {
+            const auto query = Sprintf("ALTER ASYNC REPLICATION `replication` SET (%s = '');", setting);
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT(!result.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder() << setting << " must not be empty");
+            UNIT_ASSERT(!params.HasIamCredentials());
+        }
+        execute("ALTER ASYNC REPLICATION `replication` SET (STATE = 'STANDBY');");
+        check();
+    }
+
     Y_UNIT_TEST(AlterAsyncReplication) {
         using namespace NReplication;
 
@@ -13497,6 +13546,53 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
+    }
+
+    Y_UNIT_TEST(AlterTransferRejectsPartialIamRotation) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        const auto execute = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        execute("CREATE TABLE `/Root/table` (id Uint64, PRIMARY KEY (id));");
+        execute(R"(
+            CREATE TRANSFER `/Root/transfer`
+                FROM `/Root/topic` TO `/Root/table` USING ($x) -> { RETURN <| id:$x._offset |> }
+            WITH (ENDPOINT = 'localhost:2135', DATABASE = '/Root',
+                  SERVICE_ACCOUNT_ID = 'original-account', INITIAL_TOKEN_SECRET_PATH = '/Root/initial');
+        )");
+
+        // A state change forwards the full stored configuration to the controller.
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NKikimrReplication::TConnectionParams params;
+        auto observer = runtime.AddObserver<NKikimr::NReplication::TEvController::TEvAlterReplication>([&](const auto& ev) {
+            params = ev->Get()->Record.GetConfig().GetSrcConnectionParams();
+        });
+        const auto checkOriginalCredentials = [&] {
+            const auto& iam = params.GetIamCredentials();
+            UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceAccountId(), "original-account");
+            UNIT_ASSERT_VALUES_EQUAL(iam.GetInitialToken().GetTokenSecretName(), "/Root/initial");
+            UNIT_ASSERT(!iam.GetInitialToken().HasToken());
+            params.Clear();
+        };
+        execute("ALTER TRANSFER `/Root/transfer` SET (STATE = 'PAUSED');");
+        checkOriginalCredentials();
+
+        const auto result = kikimr.RunCall([&] {
+            return session.ExecuteSchemeQuery(R"(
+                ALTER TRANSFER `/Root/transfer` SET (SERVICE_ACCOUNT_ID = 'new-account', INITIAL_TOKEN = '');
+            )").GetValueSync();
+        });
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "INITIAL_TOKEN must not be empty");
+        UNIT_ASSERT(!params.HasIamCredentials());
+
+        execute("ALTER TRANSFER `/Root/transfer` SET (STATE = 'STANDBY');");
+        checkOriginalCredentials();
     }
 
     Y_UNIT_TEST(AlterTransfer) {

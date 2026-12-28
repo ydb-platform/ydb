@@ -237,8 +237,7 @@ struct TConsumerEnv {
                 0,
                 Now() + wait,
                 processingTimeout,
-                1,
-                {})));
+                1)));
     }
 
     void SendCommit(ui64 offset) {

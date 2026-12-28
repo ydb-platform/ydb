@@ -1537,6 +1537,62 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
         }
     }
 
+    Y_UNIT_TEST_F(StructuredValueErrors, TJsonParserFixture) {
+        struct TCase {
+            const char* Type;
+            const char* Invalid;
+            const char* Valid;
+            const char* Issue;
+        };
+        constexpr const char* structure = "[StructType; [[id; [DataType; String]]]]";
+        constexpr const char* list = "[ListType; [DataType; String]]";
+        constexpr const char* tuple = "[TupleType; [[DataType; String]]]";
+        constexpr const char* dict = "[DictType; [DataType; String]; [DataType; String]]";
+        constexpr const char* wrongType = "Number value is not expected for data type String";
+        constexpr const char* required = "expected non optional type String";
+        const TCase cases[] = {
+            { structure, "[]", R"({"id":"ok"})", "(Struct), expected object" },
+            { structure, "{}", R"({"id":"ok"})", "expected non-optional field id" },
+            { structure, R"({"id":null})", R"({"id":"ok"})", required },
+            { structure, R"({"id":42})", R"({"id":"ok"})", wrongType },
+            { list, "{}", "[]", "(List), expected array" },
+            { list, R"(["ok",42])", "[]", wrongType },
+            { list, "[null]", "[]", required },
+            { tuple, "{}", R"(["ok"])", "(Tuple), expected array" },
+            { tuple, "[]", R"(["ok"])", "short json array at index 0" },
+            { tuple, "[42]", R"(["ok"])", wrongType },
+            { tuple, "[null]", R"(["ok"])", required },
+            { dict, "[]", "{}", "(Dict), expected object" },
+            { dict, R"({"k":42})", "{}", wrongType },
+            { dict, R"({"k":null})", "{}", required },
+        };
+
+        for (const auto& test : cases) {
+            const TVector<TSchemaColumn> columns = { { "payload", test.Type }, { "tag", "[DataType; String]" } };
+            auto row = [](const char* tag, const char* payload) -> TString {
+                return TStringBuilder() << R"({"tag":")" << tag << R"(","payload":)" << payload << "}";
+            };
+            const auto bad = row("bad", test.Invalid);
+            Config.SkipErrors = false;
+            ExpectedBatches = 0;
+            CheckSuccess(MakeParser(columns));
+            CheckColumnError(bad, 0, EStatusId::PRECONDITION_FAILED, test.Issue);
+            UNIT_ASSERT_VALUES_EQUAL(ParserHandler->NumberBatches, 1);
+
+            Config.SkipErrors = true;
+            CheckSuccess(MakeParser(columns, [&](ui64 rows, auto result) {
+                UNIT_ASSERT_VALUES_EQUAL_C(rows, 2, bad);
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), "before");
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][1].AsStringRef()), "after");
+                UNIT_ASSERT_VALUES_EQUAL(Parser->GetOffsets()[0], FIRST_OFFSET);
+                UNIT_ASSERT_VALUES_EQUAL(Parser->GetOffsets()[1], FIRST_OFFSET + 2);
+            }, false));
+            Parser->ParseRecords({ GetRecord(FIRST_OFFSET, row("before", test.Valid)), GetRecord(FIRST_OFFSET + 1, bad),
+                GetRecord(FIRST_OFFSET + 2, row("after", test.Valid)) });
+            UNIT_ASSERT_VALUES_EQUAL_C(ParserHandler->NumberBatches, 1, bad);
+        }
+    }
+
     Y_UNIT_TEST_F(TypeKindsValidation, TJsonParserFixture) {
         CheckError(MakeParser({ { "a1", "[[BAD TYPE]]" } }), EStatusId::INTERNAL_ERROR,
             "Failed to parse column 'a1' type [[BAD TYPE]] subissue: { <main>: Error: Failed to parse type from yson: Failed to parse scheme "

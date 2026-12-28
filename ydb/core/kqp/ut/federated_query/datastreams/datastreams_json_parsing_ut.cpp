@@ -106,6 +106,16 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreamsJsonParsing) {
         });
     }
 
+    Y_UNIT_TEST_F(StructuredValueTypeMismatch, TJsonParsingFixture) {
+        Init();
+        CheckStructuredError(R"({"payload":{"id":42}})", "got parsing error for column 'payload'");
+    }
+
+    Y_UNIT_TEST_F(StructuredValueTruncated, TJsonParsingFixture) {
+        Init();
+        CheckStructuredError(R"({"payload":{"id":"unfinished")", "Failed to parse json message for offset 0");
+    }
+
     Y_UNIT_TEST_F(NewlineSeparatedObjectsInEachMessage, TJsonParsingFixture) {
         CheckMessages({
                           "{\"value\":\"first\"}\n{\"value\":\"second\"}", "{\"value\":\"third\"}\n{\"value\":\"fourth\"}",

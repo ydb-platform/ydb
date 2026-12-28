@@ -271,12 +271,15 @@ def format_as_table(data):
 
 @six.add_metaclass(abc.ABCMeta)
 class BaseSuiteRunner(object):
+    table_service_config = None
+
     @classmethod
     def setup_class(cls):
         cls.cluster = KiKiMR(
             KikimrConfigGenerator(
                 udfs_path=yatest.common.build_path("yql/udfs"),
                 use_in_memory_pdisks=True,
+                table_service_config=cls.table_service_config,
                 extra_feature_flags=["enable_resource_pools"],
                 column_shard_config={
                     'allow_nullable_columns_in_pk': True,

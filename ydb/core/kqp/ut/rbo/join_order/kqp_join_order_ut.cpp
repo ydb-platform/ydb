@@ -86,6 +86,7 @@ void RunJoinOrderBenchmark(const TBenchmark& benchmark, const std::set<ui32>& di
     config->SetEnableBlockHashJoinEqualNulls(true);
     config->SetEnableBlockHashJoinMark(true);
     config->SetEnableLookupJoinPointPrefixes(true);
+    config->SetEnableWindowFunctionsV2(true);
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetEnableFallbackOnMultipleStatements(false);

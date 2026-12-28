@@ -169,6 +169,7 @@ void Test(
     if (newRbo.has_value()) {
         settings.SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(*newRbo);
     }
     TKikimrRunner kikimr(settings);
     auto db = kikimr.GetTableClient();

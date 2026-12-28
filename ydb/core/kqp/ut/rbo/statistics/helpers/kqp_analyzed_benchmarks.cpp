@@ -52,6 +52,7 @@ void ConfigureBenchmark(Tests::TServerSettings& settings, const NJson::TJsonValu
     config->SetEnableBlockHashJoinEqualNulls(true);
     config->SetEnableBlockHashJoinMark(true);
     config->SetEnableLookupJoinPointPrefixes(true);
+    config->SetEnableWindowFunctionsV2(true);
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackOnRowTables(false);
     config->SetEnableFallbackOnDML(false);

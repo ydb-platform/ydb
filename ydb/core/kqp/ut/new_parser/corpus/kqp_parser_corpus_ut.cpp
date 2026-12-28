@@ -24,6 +24,7 @@ TKikimrSettings CorpusSettings(bool native = false) {
     auto* tableService = config.MutableTableServiceConfig();
     tableService->SetEnableNewRBO(true);
     tableService->SetEnableNewYqlParser(native);
+    tableService->SetEnableWindowFunctionsV2(true);
     tableService->SetEnableNewRboPreCboSnapshot(true);
     tableService->SetCompileQueryCacheSize(0);
     tableService->SetEnableFallbackOnRowTables(false);

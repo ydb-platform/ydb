@@ -121,6 +121,7 @@ struct TPullUpFixture : NTests::TIdTestContext {
     explicit TPullUpFixture(bool nullable = false)
         : Nullable(nullable)
     {
+        Config->SetUseBlockHashJoin(true);
         SetTypes(*Left);
     }
 
@@ -877,6 +878,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         NTests::TIdTestContext f;
         f.Config->SetUseBlockHashJoin(true);
         f.Config->SetEnableBlockHashJoinMark(true);
+        f.Config->SetEnableBlockHashJoinEqualNulls(true);
         const auto lookup = f.Id(), value = f.Id(), call = f.Id();
         auto left = f.Read({lookup});
         f.SetType(*left, {lookup});

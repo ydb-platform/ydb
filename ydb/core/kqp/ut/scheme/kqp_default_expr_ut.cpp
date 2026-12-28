@@ -5838,6 +5838,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto create = MakeRpcCreateTable("RpcDescribe");
         create.mutable_columns(0)->mutable_from_sequence()->set_name("seq");
         AddRpcDefaultColumn(create, "v", DefaultExpr);
+        SetOptionalUint64Column(*create.add_columns(), "plain");
         SetRpcGenerated(*create.add_columns(), "s", "v + 1ul", Ydb::Table::GeneratedExpression::MODE_STORED);
         auto& generated = *create.add_columns();
         SetOptionalUint64Column(generated, "g");
@@ -5860,6 +5861,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto& value = column("v");
         UNIT_ASSERT(value.has_default_from_expression());
         UNIT_ASSERT_VALUES_EQUAL(value.default_from_expression().expression(), DefaultExpr);
+        UNIT_ASSERT(column("plain").default_value_case() == Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET);
 
         const auto& stored = column("s");
         UNIT_ASSERT(stored.has_generated_from_expression());

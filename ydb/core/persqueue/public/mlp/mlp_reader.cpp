@@ -141,7 +141,6 @@ void TReaderActor::DoRead() {
         Settings.WaitTime ? Settings.WaitTime->ToDeadLine() : TDuration::MilliSeconds(ConsumerConfig->GetDefaultReceiveMessageWaitTimeMs()).ToDeadLine(),
         Settings.ProcessingTimeout ? Settings.ProcessingTimeout.value() : TDuration::Seconds(ConsumerConfig->GetDefaultProcessingTimeoutSeconds()),
         Settings.MaxNumberOfMessage,
-        Settings.SkipMessageGroups,
         Settings.ReceiveAttemptId
     );
     SendToTablet(PQTabletId, request);

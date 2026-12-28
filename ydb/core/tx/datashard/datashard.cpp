@@ -179,6 +179,7 @@ TDataShard::TDataShard(const TActorId &tablet, TTabletStorageInfo *info)
     , ReadIteratorKeysExtBlobsPrecharge(0, 0, 1)
     , ChangesQueueItemsLimit(0, 0, 10000000)
     , ChangesQueueBytesLimit(0, 0, 17179869184)
+    , ChangeRecordsReadBytes(524288, 1, 16777216)
     , DataShardSysTables(InitDataShardSysTables(this))
     , ChangeSenderActivator(info->TabletID)
     , ChangeExchangeSplitter(this)
@@ -390,6 +391,7 @@ void TDataShard::InitControls() {
 
         TControlBoard::RegisterSharedControl(ChangesQueueItemsLimit, icb.DataShardControls.ChangesQueueItemsLimit);
         TControlBoard::RegisterSharedControl(ChangesQueueBytesLimit, icb.DataShardControls.ChangesQueueBytesLimit);
+        TControlBoard::RegisterSharedControl(ChangeRecordsReadBytes, icb.DataShardControls.ChangeRecordsReadBytes);
 
         IcbRegistered = true;
     }

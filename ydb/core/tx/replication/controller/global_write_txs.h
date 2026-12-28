@@ -73,6 +73,8 @@ public:
         TAllocatedTxIds::TPtr allocatedTxIds,
         TAssignedTxIds assignedTxIds);
 
+    void SetMaxOpenWriteTxs(ui64 maxOpenWriteTxs);
+
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
         const TIndexBuilds& indexBuilds,

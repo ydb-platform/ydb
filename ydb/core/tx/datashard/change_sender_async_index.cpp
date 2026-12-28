@@ -4,7 +4,9 @@
 #include "change_sender_table_base.h"
 #include "datashard_impl.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/change_exchange/change_sender.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -296,6 +298,7 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
+        TControlBoard::RegisterSharedControl(MemLimit, AppData()->Icb->DataShardControls.ChangeSenderPrefetchBytes);
         ResolveUserTable();
     }
 

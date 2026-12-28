@@ -5,9 +5,11 @@
 #include "change_record_cdc_serializer.h"
 #include "datashard_user_table.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/change_sender_monitoring.h>
 #include <ydb/core/change_exchange/util.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
@@ -762,6 +764,7 @@ public:
     }
 
     void Bootstrap() {
+        TControlBoard::RegisterSharedControl(MemLimit, AppData()->Icb->DataShardControls.ChangeSenderPrefetchBytes);
         ResolveCdcStream();
     }
 

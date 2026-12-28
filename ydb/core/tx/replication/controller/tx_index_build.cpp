@@ -168,6 +168,7 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Assign(NIceDb::TNiceDb& db) {
+        const ui64 maxOpenWriteTxs = Self->GlobalMaxOpenWriteTxs;
         for (auto it = Self->PendingIndexTxIds.begin(); it != Self->PendingIndexTxIds.end();) {
             const auto id = TWorkerId::Parse((*it)->Get()->Record.GetWorker());
             const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
@@ -212,7 +213,7 @@ class TController::TTxIndexBuild: public TTxBase {
                         }
                     }
 
-                    if (!txId && build.AssignmentsSize() >= MaxOpenTxIds) {
+                    if (!txId && build.AssignmentsSize() >= maxOpenWriteTxs) {
                         auto& last = *build.MutableAssignments(build.AssignmentsSize() - 1);
                         txId = last.GetWriteTxId();
                         // An in-flight commit cannot be expanded; wait for it
@@ -225,7 +226,7 @@ class TController::TTxIndexBuild: public TTxBase {
                         }
                     }
 
-                    if (!txId && Self->AllocatedTxIds->Count() > 0 && build.AssignmentsSize() < MaxOpenTxIds) {
+                    if (!txId && Self->AllocatedTxIds->Count() > 0 && build.AssignmentsSize() < maxOpenWriteTxs) {
                         txId = *Self->AllocatedTxIds->Extract();
                         auto& assigned = *build.AddAssignments();
                         end.ToProto(assigned.MutableVersion());
@@ -410,6 +411,7 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
+        Self->GlobalWriteTxs.SetMaxOpenWriteTxs(Self->GlobalMaxOpenWriteTxs);
         Checkpoint(db);
         Progress(db);
         Assign(db);

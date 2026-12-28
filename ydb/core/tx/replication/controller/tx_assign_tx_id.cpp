@@ -100,6 +100,7 @@ public:
         }
 
         const auto alreadyCommittedVersion = FindAlreadyCommittedVersion(Self->CommittedVersions, replication);
+        Self->GlobalWriteTxs.SetMaxOpenWriteTxs(Self->GlobalMaxOpenWriteTxs);
 
         NIceDb::TNiceDb db(txc.DB);
         if (replication && Self->ShouldJoinFirstWriteTx(*replication)) {

@@ -58,6 +58,23 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
 
             THolder<TEvQuota::TEvClearance> reply = runtime->GrabEdgeEvent<TEvQuota::TEvClearance>();
             UNIT_ASSERT(reply->Result == TEvQuota::TEvClearance::EResult::Success);
+
+            auto checkBounds = [](const NMonitoring::THistogramPtr& histogram, const NMonitoring::TBucketBounds& expected) {
+                UNIT_ASSERT(histogram);
+                const auto snapshot = histogram->Snapshot();
+                UNIT_ASSERT_VALUES_EQUAL(snapshot->Count(), expected.size());
+                for (ui32 i = 0; i < snapshot->Count(); ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL(snapshot->UpperBound(i), expected[i]);
+                }
+            };
+            const auto service = runtime->GetAppData().Counters->GetSubgroup("counters", "quoter_service");
+            const auto resource = service->GetSubgroup("quoter", "__StaticRatedQuoter")->GetSubgroup("resource", "__StaticRatedResource");
+            const NMonitoring::TBucketBounds resourceBounds = {
+                0, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000, NMonitoring::HISTOGRAM_INF_BOUND};
+            checkBounds(resource->FindHistogram("RequestQueueTimeMs"), resourceBounds);
+            checkBounds(resource->FindHistogram("RequestTimeMs"), resourceBounds);
+            checkBounds(service->FindHistogram("RequestLatencyMs"), {
+                0, 1, 2, 5, 10, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000, NMonitoring::HISTOGRAM_INF_BOUND});
         }
 
         {

@@ -21,6 +21,13 @@ namespace NKikimr::NKqp {
 
 constexpr size_t MaxShuffleEliminationRelationCount = 256;
 
+// Mark joins have no CBO representation. Until the hypergraph checks null
+// rejection, keep null-safe joins as leaves too. In (A LEFT B) LEFT C,
+// B.k IS NOT DISTINCT FROM C.k can match C even when B is missing.
+inline bool IsCBOJoinBoundary(const TOpJoin& join) {
+    return join.IsMarkJoin() || HasEqualNullsKey(join.JoinKeys);
+}
+
 struct TShuffleEliminationContext {
     TSimpleSharedPtr<TOrderingsStateMachine> FSM;
     TTableAliasMap TableAliasMap;

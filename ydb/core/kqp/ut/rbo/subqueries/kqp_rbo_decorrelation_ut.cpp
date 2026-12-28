@@ -196,6 +196,30 @@ bool HasKey(const TOpJoin& join, TInfoUnitId caller, TInfoUnitId subplan) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
+    Y_UNIT_TEST(NullSafeKeysBoundCBOTrees) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), c = f.Id(), d = f.Id();
+        TBuildInitialCBOTreeRule build;
+        TExpandCBOTreeRule expand;
+
+        // A single null-safe key is enough to keep the join out of the tree.
+        auto mixed = MakeIntrusive<TOpJoin>(f.Read({a, b}), f.Read({c, d}), f.Pos, "Inner",
+            TJoinIUs{{a, c}, {b, d, true}});
+        UNIT_ASSERT(build.SimpleMatchAndApply(mixed, f.RboCtx, f.Props) == mixed);
+
+        auto ab = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, "Left", TJoinIUs{{a, b}});
+        auto lower = build.SimpleMatchAndApply(ab, f.RboCtx, f.Props);
+        UNIT_ASSERT(lower->Kind == EOperator::CBOTree);
+        auto boundary = MakeIntrusive<TOpJoin>(lower, f.Read({c}), f.Pos, "Left", TJoinIUs{{b, c, true}});
+        UNIT_ASSERT(expand.SimpleMatchAndApply(boundary, f.RboCtx, f.Props) == boundary);
+
+        // A regular join above the boundary can still start a new tree.
+        auto parent = MakeIntrusive<TOpJoin>(boundary, f.Read({d}), f.Pos, "Inner", TJoinIUs{{a, d}});
+        auto upper = build.SimpleMatchAndApply(parent, f.RboCtx, f.Props);
+        UNIT_ASSERT(upper->Kind == EOperator::CBOTree);
+        UNIT_ASSERT(upper->GetChild(0) == boundary);
+    }
+
     Y_UNIT_TEST(DomainKeysPreserveKnownNullabilityBeforeRetyping) {
         for (const bool annotated : {false, true}) {
             for (const bool nullable : {false, true}) {

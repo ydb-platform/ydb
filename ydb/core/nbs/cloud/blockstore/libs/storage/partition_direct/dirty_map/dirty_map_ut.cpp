@@ -98,6 +98,23 @@ void EraseAll(const TEraseHints& eraseHints, TBlocksDirtyMap& dirtyMap)
 
 Y_UNIT_TEST_SUITE(TDirtyMapTest)
 {
+    Y_UNIT_TEST(ShouldEraseOnlyConfirmedBelatedCopy)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+
+        // The record is not tracked. Every write to H0 succeeded, a write to
+        // H1 failed.
+        dirtyMap->OnBelatedWrite(
+            MakeKey(5),
+            MakeAnsweredHosts(
+                THostMask::MakeMask({THostIndex{0}, THostIndex{1}}),
+                THostMask::MakeOne(THostIndex{0})));
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0:1:5;",
+            dirtyMap->MakeEraseBelatedHint().DebugPrint());
+    }
+
     Y_UNIT_TEST(ShouldWaitForHedgedWriteBeforeErasingConfirmedCopy)
     {
         auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
@@ -131,6 +148,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
 
         dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, pending));
+        UNIT_ASSERT(dirtyMap->MakeEraseBelatedHint().GetAllHints().empty());
         eraseHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
         EraseAll(eraseHints, *dirtyMap);
@@ -327,192 +345,36 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
-    Y_UNIT_TEST(ShouldEraseCopyOfWriteWithoutQuorum)
+    Y_UNIT_TEST(ShouldEraseBelatedCopyOfForgottenRecord)
     {
-        const auto vchunkConfig = MakeTestVChunkConfig();
-        auto dirtyMap = MakeDirtyMap(vchunkConfig);
-
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
         const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{3});
 
-        // The write got no quorum and the client got an error, but H0 did
-        // write the data.
-        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        // The quorum is reached without H3, which has not responded yet.
+        dirtyMap->RegisterInflightWrite(key, range);
         dirtyMap->WriteFinished(
-            MakeKey(5),
+            key,
             range,
-            MakeAnsweredHosts(
-                MakePrimaryHosts(),
-                MakeHostMask(true, false, false, false, false)));
-
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-
-        // A newer overlapping write is written and flushed.
-        dirtyMap->RegisterInflightWrite(MakeKey(12), range);
-        dirtyMap->WriteFinished(
-            MakeKey(12),
-            range,
-            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+            {.Requested = MakePrimaryHosts().Union(pending),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts()});
         FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
 
-        // The copy of the write without quorum is erased first, the newer
-        // record waits for it.
-        auto eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
-
-        dirtyMap->EraseFinished(THostIndex{0}, {MakeKey(5)}, {});
-
-        // H1 and H2 never confirmed the write, so they are not erased. The
-        // restore barrier forgets the record, and only then the newer write
-        // may be erased.
-        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(5).Print(),
-            dirtyMap->GetTargetRestoreBarrier().Print());
-
-        dirtyMap->StatePersisted(
-            dirtyMap->GetCurrentGeneration(),
-            dirtyMap->GetTargetRestoreBarrier());
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-
-        eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            "H0:1:12;"
-            "H1:1:12;"
-            "H2:1:12;",
-            eraseHints.DebugPrint());
-    }
-
-    // A write rejected before any request is sent has no copy anywhere.
-    Y_UNIT_TEST(ShouldForgetWriteWithoutRequests)
-    {
-        const auto vchunkConfig = MakeTestVChunkConfig();
-        auto dirtyMap = MakeDirtyMap(vchunkConfig);
-
-        const auto range = TBlockRange16::WithLength(10, 10);
-
-        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-
-        dirtyMap->WriteFinished(MakeKey(5), range, TWriteHostsState{});
-
-        // The record does not stay and does not hold the PBuffer cleanup.
-        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
-        UNIT_ASSERT(!dirtyMap->GetSafeBarrierForErase().has_value());
-    }
-
-    Y_UNIT_TEST(ShouldEraseConfirmedCopiesOfWriteWithoutQuorum)
-    {
-        const auto vchunkConfig = MakeTestVChunkConfig();
-        auto dirtyMap = MakeDirtyMap(vchunkConfig);
-
-        const auto range = TBlockRange16::WithLength(10, 10);
-
-        // H0 responded before the request timed out, H1 and H2 have not
-        // responded yet: the client got an error, but H0 holds a copy.
-        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
-        dirtyMap->WriteFinished(
-            MakeKey(5),
-            range,
-            {.Requested = MakePrimaryHosts(),
-             .WithCopy = MakeHostMask(true, false, false, false, false),
-             .Confirmed = MakeHostMask(true, false, false, false, false)});
-
-        auto eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
-        EraseAll(eraseHints, *dirtyMap);
-
-        // H1 and H2 have not responded to the write: nothing more is erased.
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
-
-        // H1 responds OK. The erase is sent now, after the confirmation.
-        dirtyMap->OnBelatedWrite(
-            MakeKey(5),
-            MakeAnsweredHosts(
-                THostMask::MakeMask({THostIndex{1}}),
-                THostMask::MakeMask({THostIndex{1}})));
-        eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL("H1:1:5;", eraseHints.DebugPrint());
-        dirtyMap->EraseFinished(THostIndex{1}, {MakeKey(5)}, {});
-
-        // H2 is still silent.
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-
-        // H2 responds with an error. That does not prove that nothing landed,
-        // and it does not make H2 eligible for erase.
-        dirtyMap->OnBelatedWrite(
-            MakeKey(5),
-            MakeAnsweredHosts(
-                THostMask::MakeMask({THostIndex{2}}),
-                THostMask{}));
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(5).Print(),
-            dirtyMap->GetTargetRestoreBarrier().Print());
-
-        dirtyMap->StatePersisted(
-            dirtyMap->GetCurrentGeneration(),
-            dirtyMap->GetTargetRestoreBarrier());
-        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
-    }
-
-    // An error is not a confirmed write, so that host is not erased. A success
-    // that arrives before the barrier is committed is erased; a success that
-    // arrives after it is ignored, and recovery does not restore the copy.
-    Y_UNIT_TEST(ShouldCoverUnconfirmedHostByRestoreBarrier)
-    {
-        const auto vchunkConfig = MakeTestVChunkConfig();
-        auto dirtyMap = MakeDirtyMap(vchunkConfig);
-
-        const auto range = TBlockRange16::WithLength(10, 10);
-
-        // H0 confirmed the write. H1 and H2 have not responded yet.
-        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
-        dirtyMap->WriteFinished(
-            MakeKey(5),
-            range,
-            {.Requested = MakePrimaryHosts(),
-             .WithCopy = MakeHostMask(true, false, false, false, false),
-             .Confirmed = MakeHostMask(true, false, false, false, false)});
-
-        auto eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
-        EraseAll(eraseHints, *dirtyMap);
-
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(5).Print(),
-            dirtyMap->GetTargetRestoreBarrier().Print());
-
-        // H1's write lands before the barrier is committed: erase it.
-        dirtyMap->OnBelatedWrite(
-            MakeKey(5),
-            MakeAnsweredHosts(
-                THostMask::MakeMask({THostIndex{1}}),
-                THostMask::MakeMask({THostIndex{1}})));
-        eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL("H1:1:5;", eraseHints.DebugPrint());
-        dirtyMap->EraseFinished(THostIndex{1}, {MakeKey(5)}, {});
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-
+        // H3 is left to the restore barrier, so the record is forgotten.
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
         dirtyMap->StatePersisted(
             dirtyMap->GetCurrentGeneration(),
             dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
 
-        // H2's write lands after the record was forgotten.
-        dirtyMap->OnBelatedWrite(
-            MakeKey(5),
-            MakeAnsweredHosts(
-                THostMask::MakeMask({THostIndex{2}}),
-                THostMask::MakeMask({THostIndex{2}})));
-        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
-
-        dirtyMap->RestorePBuffer(MakeKey(5), range, THostIndex{2});
-        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        // The write to H3 succeeds after that: its copy is erased by lsn.
+        dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, pending));
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H3:1:5;",
+            dirtyMap->MakeEraseBelatedHint().DebugPrint());
     }
 
     Y_UNIT_TEST(ShouldCoverDisabledHostWithHedgedWriteByRestoreBarrier)
@@ -543,10 +405,6 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->GetCurrentGeneration(),
             dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
-
-        dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, pending));
-        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
     }
 
     Y_UNIT_TEST(ShouldKeepTotalPBufferCountersAfterRelease)
@@ -1158,7 +1016,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
-    Y_UNIT_TEST(ShouldHoldSafeBarrierForSubQuorumWriteUntilRestoreBarrier)
+    Y_UNIT_TEST(ShouldNotHoldSafeBarrierForSubQuorumWrite)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();
         auto dirtyMap = MakeDirtyMap(vchunkConfig);
@@ -1171,8 +1029,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
 
-        // A write that fails to reach a quorum of PBuffers keeps holding the
-        // barrier: its copies are still on the PBuffers.
+        // A write that fails to reach a quorum of PBuffers drops its pending
+        // entry and stops holding the barrier.
         dirtyMap->WriteFinished(
             MakeKey(123),
             range,
@@ -1180,33 +1038,6 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
                 MakePrimaryHosts(),
                 // 2 < quorum 3
                 MakeHostMask(true, true, false, false, false)));
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(123).Print(),
-            dirtyMap->GetSafeBarrierForErase()->Print());
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-
-        auto eraseHints = dirtyMap->MakeEraseHint(1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            "H0:1:123;"
-            "H1:1:123;",
-            eraseHints.DebugPrint());
-
-        EraseAll(eraseHints, *dirtyMap);
-
-        // H2 responded with an error and is not erased by lsn. The record
-        // keeps holding the cleanup barrier until the restore barrier
-        // is committed.
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(123).Print(),
-            dirtyMap->GetSafeBarrierForErase()->Print());
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(123).Print(),
-            dirtyMap->GetTargetRestoreBarrier().Print());
-
-        dirtyMap->StatePersisted(
-            dirtyMap->GetCurrentGeneration(),
-            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT(!dirtyMap->GetSafeBarrierForErase().has_value());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
@@ -2374,10 +2205,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
                 MakePrimaryHosts(),
                 MakeHostMask(true, true, false, false, false)));
 
-        // The record without quorum is kept until its copies are erased, but
-        // it is invisible to reads.
+        // write result with no quorum is skipped
         UNIT_ASSERT_VALUES_EQUAL(
-            inflightCounterBeforeWrite + 1,
+            inflightCounterBeforeWrite,
             dirtyMap->GetInflightCount());
 
         auto readHint =
@@ -2581,15 +2411,15 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             TPBufferKey{}.Print(),
             dirtyMap->GetTargetRestoreBarrier().Print());
 
-        // lsn 3 got no quorum. It is discarded, so it does not block the
-        // barrier, and it stays until its copies are erased.
+        // lsn 3 got no quorum and is dropped: lsn 5 can go under the restore
+        // barrier.
         dirtyMap->WriteFinished(
             MakeKey(3),
             range,
             MakeAnsweredHosts(
                 MakePrimaryHosts(),
                 MakeHostMask(true, false, false, false, false)));
-        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(5).Print(),
             dirtyMap->GetTargetRestoreBarrier().Print());
@@ -2597,9 +2427,6 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->StatePersisted(
             dirtyMap->GetCurrentGeneration(),
             dirtyMap->GetTargetRestoreBarrier());
-        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
-
-        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
@@ -2780,26 +2607,13 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
 
-        // Completing write 100 without quorum keeps it until the confirmed
-        // copies are erased and the restore barrier is committed. H2 responded
-        // with an error and is not erased by lsn, so the cleanup barrier
-        // stays on this record.
+        // Completing write 100 with sub-quorum drops it.
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
             MakeAnsweredHosts(
                 MakePrimaryHosts(),
                 MakeHostMask(true, true, false, false, false)));
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(100).Print(),
-            dirtyMap->GetSafeBarrierForErase()->Print());
-        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
-        UNIT_ASSERT_VALUES_EQUAL(
-            MakeKey(100).Print(),
-            dirtyMap->GetSafeBarrierForErase()->Print());
-        dirtyMap->StatePersisted(
-            dirtyMap->GetCurrentGeneration(),
-            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(200).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());

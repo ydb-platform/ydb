@@ -40,9 +40,10 @@ private:
     TVChunkRequestCounters Write;
     TVChunkRequestCounters Flush;
     TVChunkRequestCounters Erase;
+    TVChunkRequestCounters EraseBelated;
 
 public:
-    // Binds to operation=Read|Write|Flush|Erase subgroups.
+    // Binds to operation=Read|Write|Flush|Erase|EraseBelated subgroups.
     explicit TVChunkCounters(NMonitoring::TDynamicCounterPtr parent);
 
     // Publishes the disk-wide aggregate.

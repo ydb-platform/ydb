@@ -172,8 +172,10 @@ private:
     void DoFlush(bool force);
     void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
 
-    void DoErase(bool force);
+    void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);
     void OnEraseResponse(const TEraseRequestExecutor::TResponse& response);
+    void OnEraseBelatedResponse(
+        const TEraseRequestExecutor::TResponse& response);
 
     void MaybeStartPersist();
     void DoPersistDirtyMap();

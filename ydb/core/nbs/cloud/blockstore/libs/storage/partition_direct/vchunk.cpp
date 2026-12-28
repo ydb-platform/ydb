@@ -503,7 +503,8 @@ void TVChunk::OnBelatedWriteBlocksResponse(
 
     BlocksDirtyMap->OnBelatedWrite(bundle->GetPBufferKey(), hosts);
 
-    DoErase(false /* force */);
+    DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
+    DoErase(false, TBlocksDirtyMap::EEraseType::Belated);
     MaybeStartPersist();
     ScheduleCleaningUp();
 }
@@ -576,7 +577,7 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
     }
 
     DoFlush(false);
-    DoErase(false /* force */);
+    DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
 }
 
@@ -886,12 +887,12 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
 
     UpdatePendingCounters();
 
-    DoErase(false /* force */);
+    DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
     ScheduleCleaningUp();
 }
 
-void TVChunk::DoErase(bool force)
+void TVChunk::DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -899,8 +900,16 @@ void TVChunk::DoErase(bool force)
         return;
     }
 
-    auto hints =
-        BlocksDirtyMap->MakeEraseHint(force ? 1 : SyncRequestsBatchSize);
+    TEraseHints hints;
+    switch (eraseType) {
+        case TBlocksDirtyMap::EEraseType::Standard:
+            hints = BlocksDirtyMap->MakeEraseHint(
+                force ? 1 : SyncRequestsBatchSize);
+            break;
+        case TBlocksDirtyMap::EEraseType::Belated:
+            hints = BlocksDirtyMap->MakeEraseBelatedHint();
+            break;
+    };
 
     LOG_DEBUG(
         *ActorSystem,
@@ -923,12 +932,19 @@ void TVChunk::DoErase(bool force)
 
         auto future = eraseExecutor->GetFuture();
         future.Subscribe(
-            [weakSelf = weak_from_this()]   //
+            [weakSelf = weak_from_this(), eraseType]   //
             (const TFuture<TEraseRequestExecutor::TResponse>& f) mutable
             {
                 // Executor thread
                 if (auto self = weakSelf.lock()) {
-                    self->OnEraseResponse(f.GetValue());
+                    switch (eraseType) {
+                        case TBlocksDirtyMap::EEraseType::Standard:
+                            self->OnEraseResponse(f.GetValue());
+                            break;
+                        case TBlocksDirtyMap::EEraseType::Belated:
+                            self->OnEraseBelatedResponse(f.GetValue());
+                            break;
+                    };
                 }
             });
 
@@ -959,9 +975,27 @@ void TVChunk::OnEraseResponse(const TEraseRequestExecutor::TResponse& response)
     }
 
     UpdatePendingCounters();
-    DoErase(false /* force */);
+    DoErase(
+        false,   // force
+        TBlocksDirtyMap::EEraseType::Standard);
     // EraseFinished may have raised the restore barrier target.
     MaybeStartPersist();
+    ScheduleCleaningUp();
+}
+
+void TVChunk::OnEraseBelatedResponse(
+    const TEraseRequestExecutor::TResponse& response)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    for (size_t i = 0; i < response.EraseOk.size(); ++i) {
+        Stats.RequestFinished(EVChunkOperation::EraseBelated, true);
+    }
+    for (size_t i = 0; i < response.EraseFailed.size(); ++i) {
+        Stats.RequestFinished(EVChunkOperation::EraseBelated, false);
+    }
+
+    UpdatePendingCounters();
     ScheduleCleaningUp();
 }
 
@@ -1051,7 +1085,9 @@ void TVChunk::OnDirtyMapPersisted(
     BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
     PersistedFreshDDisks = freshDDisks;
     // Covered records left the map and no longer block newer overlapping ones.
-    DoErase(false /* force */);
+    DoErase(
+        false,   // force
+        TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
     DemoteIfNeeded();
     ScheduleCleaningUp();
@@ -1162,7 +1198,7 @@ void TVChunk::CleaningUp()
         BlocksDirtyMap->NeedErase() ? "NeedErase" : "");
 
     DoFlush(true);
-    DoErase(true /* force */);
+    DoErase(true, TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
 }
 
@@ -1176,6 +1212,9 @@ void TVChunk::UpdatePendingCounters()
     Stats.UpdatePending(
         EVChunkOperation::Erase,
         BlocksDirtyMap->GetErasePendingCount());
+    Stats.UpdatePending(
+        EVChunkOperation::EraseBelated,
+        BlocksDirtyMap->GetEraseBelatedCount());
     Stats.UpdateMinLsn(
         EVChunkOperation::Flush,
         BlocksDirtyMap->GetMinFlushPendingLsn());
@@ -1285,7 +1324,9 @@ void TVChunk::OnConfigPersisted(
     PersistedFreshDDisks = freshDDisks;
     ApplyConfig(config, message);
     DirectBlockGroup->CommitDDiskPromotion(config);
-    DoErase(false /* force */);
+    DoErase(
+        false,   // force
+        TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
     DemoteIfNeeded();
 }

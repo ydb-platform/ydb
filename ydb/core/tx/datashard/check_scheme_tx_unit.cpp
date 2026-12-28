@@ -6,8 +6,6 @@
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/flat_tier_predicate.h>
 
-#include <google/protobuf/util/message_differencer.h>
-
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
@@ -108,9 +106,11 @@ TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckBuildRetry(
         return EBuildRetry::Accept;
     }
 
-    google::protobuf::util::MessageDifferencer diff;
-    diff.IgnoreField(prepared.GetDescriptor()->FindFieldByNumber(NKikimrTxDataShard::TFlatSchemeTransaction::kSeqNoFieldNumber));
-    return diff.Compare(prepared, retry) ? EBuildRetry::Accept : EBuildRetry::Reject;
+    auto retryBody = retry;
+    prepared.ClearSeqNo();
+    retryBody.ClearSeqNo();
+    return prepared.SerializeAsString() == retryBody.SerializeAsString()
+        ? EBuildRetry::Accept : EBuildRetry::Reject;
 }
 
 EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,

@@ -11,6 +11,7 @@
 
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/resource_profile.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
@@ -25,6 +26,7 @@
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
+#include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/tablet_flat/flat_scan_events.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -2843,6 +2845,28 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
     }
 
+    // Records from different shards or topic partitions may interleave.
+    static void WaitForUnorderedRecords(TTestActorRuntime& runtime, const TActorId& edgeActor, const TVector<TString>& expected) {
+        for (ui32 attempt = 0; attempt < 100; ++attempt) {
+            auto remaining = expected;
+            const auto topic = GetTopicDescription(runtime, edgeActor, "/Root/Table/Stream");
+            for (const auto& partition : topic.GetPartitions()) {
+                for (const auto& [_, body] : GetRecords(runtime, edgeActor, "/Root/Table/Stream", partition.GetPartitionId())) {
+                    auto it = std::find_if(remaining.begin(), remaining.end(), [&](const auto& record) {
+                        return AreJsonsEqual(body, record);
+                    });
+                    UNIT_ASSERT_C(it != remaining.end(), "Unexpected or duplicated CDC record: " << body);
+                    remaining.erase(it);
+                }
+            }
+            if (remaining.empty()) {
+                return;
+            }
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_FAIL("CDC records did not arrive across topic partitions");
+    }
+
     static TActorId SendCdcVisibilityUpsert(TTestActorRuntime& runtime, ui64 shard, const TTableId& tableId, ui32 value) {
         const auto sender = runtime.AllocateEdgeActor();
         auto request = MakeWriteRequest(std::nullopt,
@@ -4367,36 +4391,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             WaitTxNotification(server, edgeActor, splitTxId);
         }
 
-        // CDC preserves key order, but records from different topic partitions may interleave.
-        auto waitForRecords = [&](const TVector<TString>& expected) {
-            for (ui32 attempt = 0; attempt < 100; ++attempt) {
-                TVector<TString> actual;
-                const auto topic = GetTopicDescription(runtime, edgeActor, "/Root/Table/Stream");
-                for (const auto& partition : topic.GetPartitions()) {
-                    for (const auto& record : GetRecords(runtime, edgeActor, "/Root/Table/Stream", partition.GetPartitionId())) {
-                        actual.push_back(record.second);
-                    }
-                }
-                UNIT_ASSERT_C(actual.size() <= expected.size(), "Unexpected or duplicated CDC records");
-                TVector<bool> matched(expected.size(), false);
-                for (const auto& record : actual) {
-                    bool found = false;
-                    for (size_t i = 0; i < expected.size(); ++i) {
-                        if (!matched[i] && AreJsonsEqual(record, expected[i])) {
-                            matched[i] = found = true;
-                            break;
-                        }
-                    }
-                    UNIT_ASSERT_C(found, "Unexpected CDC record: " << record);
-                }
-                if (actual.size() == expected.size()) {
-                    return;
-                }
-                runtime.SimulateSleep(TDuration::MilliSeconds(100));
-            }
-            UNIT_FAIL("CDC records did not arrive across the recovered topic partitions");
-        };
-        waitForRecords({
+        WaitForUnorderedRecords(runtime, edgeActor, {
             R"({"update":{"value":10},"key":[1]})",
             R"({"update":{"value":20},"key":[2]})",
             R"({"update":{"value":30},"key":[3]})",
@@ -4406,7 +4401,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         ExecSQL(server, edgeActor, R"(
             UPSERT INTO `/Root/Table` (key, value) VALUES (1, 11), (8, 80);
         )");
-        waitForRecords({
+        WaitForUnorderedRecords(runtime, edgeActor, {
             R"({"update":{"value":10},"key":[1]})",
             R"({"update":{"value":20},"key":[2]})",
             R"({"update":{"value":30},"key":[3]})",
@@ -5495,6 +5490,414 @@ Y_UNIT_TEST_SUITE(Cdc) {
         scans.Finish(EScan::ByOther);
         scans.RebootSchemeShard();
         queries.CheckWritesAndReads();
+    }
+
+    using TOperation = NKikimrDataEvents::TEvWrite::TOperation;
+
+    void CheckImagePrechargeColumnFamily(TOperation::EOperationType operation, bool separateFamily, bool limitMemory = false) {
+        const bool erase = operation == TOperation::OPERATION_DELETE;
+        const bool replace = operation == TOperation::OPERATION_REPLACE;
+        TPortManager portManager;
+        auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+            .SetEnableDataShardVolatileTransactions(erase);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndex(false);
+        InitRoot(server, sender);
+
+        // One row per page in each family. Only the placement of metadata differs.
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        const auto opts = SimpleTable()
+            .Columns({
+                {"key", "Uint32", true, false},
+                {"value", "Uint32", false, false},
+                {"metadata", "Json", false, false, separateFamily ? "compressed" : "default"},
+            })
+            .Families({
+                {.Name = "default", .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4},
+                {.Name = "compressed", .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4},
+            })
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", opts);
+        const ui64 shard = shards.at(0);
+
+        constexpr TStringBuf metadata = R"({"v":1})";
+        const TStringBuf newMetadata = replace ? "null" : metadata;
+        std::vector<TCell> initialCells;
+        std::vector<TCell> updatedCells;
+        TVector<TString> expected;
+        for (ui32 key = 1; key <= 32; ++key) {
+            initialCells.push_back(TCell::Make(key));
+            initialCells.push_back(TCell::Make(key * 10));
+            initialCells.emplace_back(metadata.data(), metadata.size());
+            updatedCells.push_back(TCell::Make(key));
+            if (erase) {
+                expected.push_back(TStringBuilder()
+                    << R"({"key":[)" << key << R"(],"erase":{},"ts":"***",)"
+                    << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "}}");
+            } else {
+                updatedCells.push_back(TCell::Make(key * 100));
+                expected.push_back(TStringBuilder()
+                    << R"({"key":[)" << key << R"(],")" << (replace ? "reset" : "update") << R"(":{},"ts":"***",)"
+                    << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "},"
+                    << R"("newImage":{"value":)" << key * 100 << R"(,"metadata":)" << newMetadata << "}}");
+            }
+        }
+        if (operation == TOperation::OPERATION_UPDATE) {
+            // A missing key after the first image fault must not produce a change record.
+            updatedCells.push_back(TCell::Make(33u));
+            updatedCells.push_back(TCell::Make(3300u));
+        }
+        Upsert(runtime, sender, shard, tableId, {}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            {1, 2, 3}, initialCells);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table",
+            WithVirtualTimestamps(NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false))));
+        const auto currentTableId = ResolveTableId(server, sender, "/Root/Table");
+        // The tablet gets its effective resource profile in the boot event.
+        auto configureLimit = runtime.AddObserver<TEvTablet::TEvBoot>([&](auto& ev) {
+            if (!limitMemory || ev->Get()->TabletID != shard) {
+                return;
+            }
+            TResourceProfiles::TResourceProfile profile;
+            profile.SetTabletType(NKikimrTabletBase::TTabletTypes::DataShard);
+            profile.SetName("default");
+            profile.SetTxMemoryLimit(12 << 20);
+            auto& profiles = ev->Get()->ResourceProfiles;
+            profiles = new TResourceProfiles;
+            profiles->AddProfile(profile);
+        });
+        RebootTablet(runtime, shard, sender);
+
+        // The write omits metadata, but the old image must include it.
+        using TWrite = NKikimrDataEvents::TEvWrite;
+        const auto mode = erase ? TWrite::MODE_VOLATILE_PREPARE : TWrite::MODE_PREPARE;
+        const auto columns = erase ? std::vector<ui32>{1} : std::vector<ui32>{1, 2};
+        auto request = MakeWriteRequest(100, mode, operation, currentTableId, columns, updatedCells);
+        const auto prepared = NKikimr::Write(runtime, sender, shard, std::move(request));
+        const ui64 before = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady");
+        SendProposeToCoordinator(runtime, sender, shards, {
+            .TxId = prepared.GetTxId(),
+            .Coordinator = prepared.GetDomainCoordinators(0),
+            .MinStep = prepared.GetMinStep(),
+            .MaxStep = prepared.GetMaxStep(),
+            .Volatile = erase,
+        });
+        WaitForWriteCompleted(runtime, sender);
+        const ui64 retries = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady") - before;
+        WaitForContent(server, sender, "/Root/Table/Stream", expected);
+
+        UNIT_ASSERT_C(retries > 0, "The write must encounter cold pages");
+        if (limitMemory) {
+            // With a hard limit we must not pin the whole value family on a retry.
+            UNIT_ASSERT_C(retries > 4, "Expected demand reads under a memory limit, got " << retries << " retries");
+            return;
+        }
+        // Allow one index and one data page round per family, independent of row count.
+        UNIT_ASSERT_C(retries <= 4, "Expected batch precharge for CDC images, got " << retries << " retries");
+    }
+
+    Y_UNIT_TEST_TWIN(ImagePrechargeColumnFamily, SeparateFamily) {
+        CheckImagePrechargeColumnFamily(TOperation::OPERATION_UPSERT, SeparateFamily);
+    }
+
+    Y_UNIT_TEST_TWIN(ImagePrechargeUpdate, SeparateFamily) {
+        CheckImagePrechargeColumnFamily(TOperation::OPERATION_UPDATE, SeparateFamily);
+    }
+
+    Y_UNIT_TEST_TWIN(ImagePrechargeReplace, SeparateFamily) {
+        CheckImagePrechargeColumnFamily(TOperation::OPERATION_REPLACE, SeparateFamily);
+    }
+
+    Y_UNIT_TEST_TWIN(ImagePrechargeDelete, SeparateFamily) {
+        CheckImagePrechargeColumnFamily(TOperation::OPERATION_DELETE, SeparateFamily);
+    }
+
+    Y_UNIT_TEST(ImagePrechargeWithMemoryLimit) {
+        CheckImagePrechargeColumnFamily(TOperation::OPERATION_UPSERT, /*separateFamily*/ true, /*limitMemory*/ true);
+    }
+
+    Y_UNIT_TEST(ImagePrechargeMemoryLimitOnRetry) {
+        TPortManager portManager;
+        auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root");
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(256 << 20);
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndex(false);
+        InitRoot(server, sender);
+
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        const auto opts = SimpleTable()
+            .Columns({
+                {"key", "Uint32", true, false},
+                {"value", "Uint32", false, false},
+                {"metadata", "Utf8", false, false, "extra"},
+            })
+            .Families({{.Name = "default"}, {.Name = "extra", .ColumnCodec = NKikimrSchemeOp::ColumnCodecPlain}})
+            .Policy(policy.Get())
+            .ExecutorCacheSize(16 << 20);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", opts);
+        const ui64 shard = shards.at(0);
+
+        const TString metadata(4096, 'z');
+        std::vector<TCell> initial, updates;
+        for (ui32 key = 1; key <= 32; ++key) {
+            initial.push_back(TCell::Make(key));
+            initial.push_back(TCell::Make(key * 10));
+            initial.emplace_back(metadata.data(), metadata.size());
+            updates.push_back(TCell::Make(key));
+            updates.push_back(TCell::Make(key * 100));
+        }
+        using TWrite = NKikimrDataEvents::TEvWrite;
+        Upsert(runtime, sender, shard, tableId, {}, TWrite::MODE_IMMEDIATE, {1, 2, 3}, initial);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table",
+            NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false)));
+        const auto currentTableId = ResolveTableId(server, sender, "/Root/Table");
+        RebootTablet(runtime, shard, sender);
+
+        // Key 1 is cold. Probing the other rows pins 31 warm metadata pages.
+        ExecSQL(server, sender, "SELECT metadata FROM `/Root/Table` WHERE key >= 2u");
+        TBlockEvents<NSharedCache::TEvRequest> pages(runtime, [&](const auto& ev) {
+            return ev->Get()->PageCollection->Label().TabletID() == shard &&
+                ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction);
+        });
+        auto request = MakeWriteRequest({}, TWrite::MODE_IMMEDIATE, TOperation::OPERATION_UPSERT,
+            currentTableId, {1, 2}, updates);
+        runtime.SendToPipe(shard, sender, request.release());
+        runtime.WaitFor("first key page", [&] { return !pages.empty(); }, TDuration::Seconds(5));
+
+        // Leave room for the first row above the initial 4 MiB allowance.
+        // The next miss must not be charged for the speculative pins.
+        TResourceProfilesPtr profiles = new TResourceProfiles;
+        profiles->GetProfile(NKikimrTabletBase::TTabletTypes::DataShard, "default")
+            ->SetTxMemoryLimit((4 << 20) + (32 << 10));
+        bool updated = false;
+        auto observeConfig = runtime.AddObserver<TEvTablet::TEvUpdateConfig>([&](auto& ev) {
+            updated |= ev->Get()->ResourceProfiles == profiles;
+        });
+        ForwardToTablet(runtime, shard, sender, NActors::NewEvent<TEvTablet::TEvUpdateConfig>(profiles));
+        runtime.WaitFor("transaction memory limit", [&] { return updated; }, TDuration::Seconds(5));
+        pages.Stop().Unblock();
+        WaitForWriteCompleted(runtime, sender);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexedInsertDeleteImagePrecharge, EnableIndexStreamWrite) {
+        TPortManager portManager;
+        auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+            .AddStoragePool("ssd")
+            .AddStoragePool("hdd")
+            .SetEnableDataShardVolatileTransactions(true);
+        settings.AppConfig->MutableTableServiceConfig()->SetEnableIndexStreamWrite(EnableIndexStreamWrite);
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        const auto opts = SimpleTable()
+            .Shards(2)
+            .Columns({
+                {"puid_hash", "Uint64", true, false},
+                {"puid", "Uint64", true, false},
+                {"reaction_type_id", "Uint32", true, false},
+                {"entity_type_id", "Uint32", true, false},
+                {"entity_id", "Uint64", true, false},
+                {"value", "Uint32", false, false},
+                {"metadata", "Json", false, false, "compressed"},
+                {"updated_at", "Timestamp", false, false},
+                {"deleted_at", "Timestamp", false, false},
+            })
+            .Indexes({{"idx_entity_to_puid", {"reaction_type_id", "entity_type_id", "entity_id", "puid"}}})
+            .Families({
+                {.Name = "default", .LogPoolKind = "ssd", .SysLogPoolKind = "ssd", .DataPoolKind = "ssd"},
+                {.Name = "compressed", .ColumnCodec = NKikimrSchemeOp::ColumnCodecLZ4, .DataPoolKind = "hdd"},
+            })
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", opts);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+
+        constexpr ui32 rowsPerShard = 16;
+        TVector<TString> expected;
+        TStringBuilder seed;
+        seed << "UPSERT INTO `/Root/Table` (puid_hash, puid, reaction_type_id, entity_type_id, entity_id, value, metadata) VALUES ";
+        for (ui32 i = 0; i < 2 * rowsPerShard; ++i) {
+            const ui64 hash = i < rowsPerShard ? 1 : (ui64(1) << 63);
+            seed << (i ? ", " : "") << "(" << hash << "ul, " << i << "ul, 11u, 1u, 2ul, " << i
+                 << "u, CAST(@@{\"v\":" << i << "}@@ AS Json))";
+            const TString image = TStringBuilder() << R"({"value":)" << i << R"(,"metadata":{"v":)" << i
+                << R"(},"updated_at":null,"deleted_at":null})";
+            expected.push_back(TStringBuilder() << R"({"key":[)" << hash << "," << i
+                << R"(,8,1,2],"update":{},"ts":"***","newImage":)" << image << "}");
+            expected.push_back(TStringBuilder() << R"({"key":[)" << hash << "," << i
+                << R"(,11,1,2],"erase":{},"ts":"***","oldImage":)" << image << "}");
+        }
+        ExecSQL(server, sender, seed);
+        for (const auto shard : shards) {
+            UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId).GetStatus(),
+                NKikimrTxDataShard::TEvCompactTableResult::OK);
+        }
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table",
+            WithVirtualTimestamps(NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false))));
+
+        struct TShardStats {
+            TActorId Actor;
+            ui64 RetriesBefore = 0;
+            ui32 MetadataPages = 0;
+            ui32 MetadataRequests = 0;
+            bool LockedCopy = false;
+            bool PreparedDelete = false;
+        };
+        THashMap<ui64, TShardStats> stats;
+        for (const auto shard : shards) {
+            RebootTablet(runtime, shard, sender);
+            stats[shard].Actor = ResolveTablet(runtime, shard);
+            stats[shard].RetriesBefore = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady");
+        }
+
+        using TWrite = NKikimrDataEvents::TEvWrite;
+        const auto copyType = EnableIndexStreamWrite
+            ? TWrite::TOperation::OPERATION_INSERT : TWrite::TOperation::OPERATION_UPSERT;
+        const auto sharedCache = runtime.GetLocalServiceId(NSharedCache::MakeSharedPageCacheId());
+        auto observeWrites = runtime.AddObserver<NEvents::TDataEvents::TEvWrite>([&](auto& ev) {
+            for (auto& [shard, shardStats] : stats) {
+                if (ev->GetRecipientRewrite() != shardStats.Actor) {
+                    continue;
+                }
+                const auto& record = ev->Get()->Record;
+                for (const auto& op : record.GetOperations()) {
+                    if (op.GetType() == TWrite::TOperation::OPERATION_DELETE) {
+                        UNIT_ASSERT_C(shardStats.LockedCopy && !record.GetLockTxId(), shard);
+                        UNIT_ASSERT_VALUES_EQUAL(record.GetTxMode(), TWrite::MODE_VOLATILE_PREPARE);
+                        // Even with a zero cache limit, the SELECT's pages can be reused until GC.
+                        // Deliver the wakeup directly to the cache actor before dispatching DELETE.
+                        runtime.Send(sharedCache, sender, NActors::NewEvent<TKikimrEvents::TEvWakeup>(
+                            static_cast<ui64>(NSharedCache::EWakeupTag::DoGCManual)));
+                        shardStats.PreparedDelete = true;
+                    } else {
+                        UNIT_ASSERT_VALUES_EQUAL(op.GetType(), copyType);
+                        UNIT_ASSERT_C(record.GetLockTxId() && !shardStats.PreparedDelete, shard);
+                        shardStats.LockedCopy = true;
+                    }
+                }
+            }
+        });
+        // The index lookup reads metadata too. Only count data pages on the compressed
+        // family's channel (hdd) after the DELETE reaches this shard.
+        auto observePages = runtime.AddObserver<NSharedCache::TEvRequest>([&](auto& ev) {
+            const auto& label = ev->Get()->PageCollection->Label();
+            auto* shardStats = stats.FindPtr(label.TabletID());
+            if (shardStats && shardStats->PreparedDelete && label.Channel() == 2 &&
+                ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction))
+            {
+                ui32 pages = 0;
+                for (const auto& page : ev->Get()->Pages) {
+                    pages += page.Type == NTable::NPage::EPage::DataPage;
+                }
+                shardStats->MetadataPages += pages;
+                shardStats->MetadataRequests += pages != 0;
+            }
+        });
+
+        ExecSQL(server, sender, R"(
+            $batch = SELECT puid_hash, puid, reaction_type_id, entity_type_id, entity_id, value, metadata, updated_at, deleted_at
+                FROM `/Root/Table` VIEW idx_entity_to_puid
+                WHERE reaction_type_id = 11u
+                ORDER BY entity_type_id, entity_id, puid, puid_hash
+                LIMIT 100000;
+            INSERT INTO `/Root/Table`
+            SELECT puid_hash, puid, 8u AS reaction_type_id, entity_type_id, entity_id, value, metadata, updated_at, deleted_at
+            FROM $batch;
+            DELETE FROM `/Root/Table` ON
+            SELECT puid_hash, puid, reaction_type_id, entity_type_id, entity_id FROM $batch;
+        )");
+        for (const auto& [shard, shardStats] : stats) {
+            UNIT_ASSERT_C(shardStats.PreparedDelete, "Missing DELETE on " << shard);
+            UNIT_ASSERT_VALUES_EQUAL(shardStats.MetadataPages, rowsPerShard);
+            UNIT_ASSERT_C(shardStats.MetadataRequests <= 2,
+                "Unbatched metadata reads on " << shard << ": " << shardStats.MetadataRequests);
+            // Allow one index and one data page round per family for each of the two writes.
+            const auto retries = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady") - shardStats.RetriesBefore;
+            UNIT_ASSERT_C(retries > 0 && retries <= 4 + 4, "Unexpected retry count on " << shard << ": " << retries);
+        }
+        WaitForUnorderedRecords(runtime, sender, expected);
+    }
+
+    Y_UNIT_TEST(ImagePrechargeSkipsReplacedRows) {
+        TPortManager portManager;
+        auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root");
+        settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.GetAppData().FeatureFlags.SetEnableLocalDBBtreeIndex(false);
+        InitRoot(server, sender);
+
+        auto policy = NLocalDb::CreateDefaultTablePolicy();
+        policy->MinDataPageSize = 1;
+        const auto opts = SimpleTable()
+            .Columns({
+                {"key", "Uint32", true, false},
+                {"value", "Uint32", false, false, "extra"},
+            })
+            .Families({{.Name = "default"}, {.Name = "extra"}})
+            .Policy(policy.Get())
+            .ExecutorCacheSize(1);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", opts);
+        const ui64 shard = shards.at(0);
+
+        constexpr ui32 rowCount = 8;
+        std::vector<TCell> cells;
+        for (ui32 key = 1; key <= rowCount; ++key) {
+            cells.push_back(TCell::Make(key));
+            cells.push_back(TCell::Make(key * 10));
+        }
+        Upsert(runtime, sender, shard, tableId, {}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, {1, 2}, cells);
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::OK);
+
+        // All but the first row now have a complete replacement in memory.
+        auto replace = MakeWriteRequest({}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, tableId,
+            {1, 2}, std::vector<TCell>(cells.begin() + 2, cells.end()));
+        NKikimr::Write(runtime, sender, shard, std::move(replace), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table",
+            NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false)));
+        const auto currentTableId = ResolveTableId(server, sender, "/Root/Table");
+        RebootTablet(runtime, shard, sender);
+
+        ui32 dataPages = 0;
+        auto observePages = runtime.AddObserver<NSharedCache::TEvRequest>([&](auto& ev) {
+            if (ev->Get()->PageCollection->Label().TabletID() == shard &&
+                ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction))
+            {
+                for (const auto& page : ev->Get()->Pages) {
+                    dataPages += page.Type == NTable::NPage::EPage::DataPage;
+                }
+            }
+        });
+        Upsert(runtime, sender, shard, currentTableId, {}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, {1, 2}, cells);
+        // Only the first row needs a key page and a value page from disk.
+        UNIT_ASSERT_VALUES_EQUAL(dataPages, 1 + 1);
     }
 
     Y_UNIT_TEST_TWIN(InitialScanPrecharge, KeysOnly) {

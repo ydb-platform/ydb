@@ -624,7 +624,8 @@ namespace NKikimr::NStorage {
         *details->MutablePileRegistry() = NBridge::MakeImpliedPileRegistry(bridgeConfig);
         // nodes of older versions don't handle inline piles (their VDisks abort, their bridge proxies loop), so they
         // must neither get the converted config nor connect to the ones having it
-        details->MutablePileRegistry()->SetRequiredFeatureLevel(GetConversionBridgeFeatureLevel(bridgeConfig));
+        details->MutablePileRegistry()->SetRequiredFeatureLevel(
+            GetConversionBridgeFeatureLevel(bridgeConfig, skipStoragePoolConversion));
         ApplyLocalLeaseConfirmation(bridgeConfig, details, details->MutablePileRegistry());
         if (config->HasBridgeRollback()) {
             // the cluster has been bridged and rolled back before; static group ids are never reused

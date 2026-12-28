@@ -21,7 +21,7 @@ namespace NKikimr::NStorage {
             auto ev = std::make_unique<TEvNodeWardenDynamicConfigSubscribe>();
             ev->Record.SetBridgeCapable(static_cast<bool>(Cfg->BridgeConfig));
             ev->Record.SetPileListChangeCapable(true);
-            ev->Record.SetBridgeFeatureLevel(BridgeFeatureLevelCombined);
+            ev->Record.SetBridgeFeatureLevel(BridgeFeatureLevel);
             TActivationContext::Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
                 ev.release(), IEventHandle::FlagSubscribeOnSession, ++StaticNodeSubscriptionCookie));
         } else if (timestamp != TMonotonic::Max()) {

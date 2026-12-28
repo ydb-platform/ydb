@@ -917,23 +917,22 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         }
         kept.emplace(id, std::move(object));
     }
-    // The last walk's topics that are not replicated stay listed as rows with their reasons.
-    THashSet<TString> keptPaths;
+    // The last walk's topics and tables that are not replicated stay listed as rows with their reasons.
+    THashSet<std::pair<TString, ui32>> keptPaths;
     for (const auto& [_, object] : kept) {
-        if (object.Kind == TReplication::ETargetKind::Topic) {
-            keptPaths.insert(object.SrcPath);
-        }
+        keptPaths.emplace(object.SrcPath, static_cast<ui32>(object.Kind));
     }
     for (const auto& entry : state.NotReplicatedObjects) {
-        if (!entry.Topic || !keptPaths.insert(entry.SrcPath).second) {
+        const auto kind = entry.Topic ? TReplication::ETargetKind::Topic : TReplication::ETargetKind::Table;
+        if (!(entry.Topic || entry.Table) || !keptPaths.emplace(entry.SrcPath, static_cast<ui32>(kind)).second) {
             continue;
         }
-        // An unadopted legacy mirror at the path may still follow an earlier topic there.
+        // An unadopted legacy target at the path may still follow an earlier object there.
         const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
-        const TStringBuf prefix = legacy && legacy->GetKind() == TReplication::ETargetKind::Topic
+        const TStringBuf prefix = legacy && legacy->GetKind() == kind
             ? notAdopted : TStringBuf("Not replicated");
         TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.SrcPath, .State = ESchemaObjectState::Blocked,
-            .Issue = TStringBuilder() << prefix << ": " << entry.Reason, .Kind = TReplication::ETargetKind::Topic};
+            .Issue = TStringBuilder() << prefix << ": " << entry.Reason, .Kind = kind};
         PersistSchemaObject(db, rid, object);
         kept.emplace(object.Id, std::move(object));
     }

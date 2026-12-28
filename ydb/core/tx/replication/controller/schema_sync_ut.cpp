@@ -326,7 +326,8 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         };
 
         run([&] { db.Materialize<Schema>(); });
-        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false}};
+        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false},
+            {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", false, true}};
         run([&] { PersistNotReplicatedObjects(db, 7, entries); });
         UNIT_ASSERT_VALUES_EQUAL(load(), entries);
         run([&] { PersistNotReplicatedObjects(db, 7, {}); });

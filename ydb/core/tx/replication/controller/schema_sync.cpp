@@ -189,7 +189,7 @@ bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<
 bool SetNotReplicatedObjects(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked) {
     // Replies arrive in any order: keep the list sorted so an unchanged walk compares equal.
     Sort(walked, [](const TNotReplicatedObject& a, const TNotReplicatedObject& b) {
-        return std::tie(a.SrcPath, a.Topic, a.Reason) < std::tie(b.SrcPath, b.Topic, b.Reason);
+        return std::tie(a.SrcPath, a.Topic, a.Table, a.Reason) < std::tie(b.SrcPath, b.Topic, b.Table, b.Reason);
     });
     if (state.NotReplicatedObjects == walked) {
         return false;
@@ -325,6 +325,7 @@ void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TN
         item.SetSrcPath(entry.SrcPath);
         item.SetReason(entry.Reason);
         item.SetTopic(entry.Topic);
+        item.SetTable(entry.Table);
     }
     row.Update(NIceDb::TUpdate<Schema::SchemaSync::NotReplicated>(proto.SerializeAsString()));
 }
@@ -336,7 +337,7 @@ TVector<TNotReplicatedObject> ParseNotReplicatedObjects(const TString& data) {
         return entries; // informational: the next walk lists them again
     }
     for (const auto& item : proto.GetNotReplicatedObjects()) {
-        entries.push_back({item.GetSrcPath(), item.GetReason(), item.GetTopic()});
+        entries.push_back({item.GetSrcPath(), item.GetReason(), item.GetTopic(), item.GetTable()});
     }
     return entries;
 }

@@ -36,6 +36,7 @@ struct TNotReplicatedObject {
     TString SrcPath; // an index: its name
     TString Reason;
     bool Topic = false;
+    bool Table = false; // a table the walk could not describe: kept as a row at DONE
 
     bool operator==(const TNotReplicatedObject&) const = default;
 };

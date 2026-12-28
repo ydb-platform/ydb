@@ -852,7 +852,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
         Result->NotReplicatedObjects.push_back({failed.SrcPath,
-            TStringBuilder() << "Cannot describe " << (topic ? "topic" : "table") << ": " << failed.Error, topic});
+            TStringBuilder() << "Cannot describe " << (topic ? "topic" : "table") << ": " << failed.Error, topic, !topic});
     }
 
     // Listing and describe disagree on the object (a stale side, or another database: TxIds repeat there, steps differ).

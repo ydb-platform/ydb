@@ -34,20 +34,23 @@ namespace NKikimr {
             TEvRestoreCorruptedBlobResult::TItem *Item;
             NMatrix::TVectorType Parts;
             TLogoBlobID HugeBlobId;
+            bool IsRangeRetry = false;
 
             TReadCmd(TDiskPart location, TEvRestoreCorruptedBlobResult::TItem *item, NMatrix::TVectorType parts,
-                    TLogoBlobID hugeBlobId)
+                    TLogoBlobID hugeBlobId, bool isRangeRetry = false)
                 : Location(location)
                 , Item(item)
                 , Parts(parts)
                 , HugeBlobId(hugeBlobId)
+                , IsRangeRetry(isRangeRetry)
             {}
         };
 
-        std::vector<TReadCmd> ReadQ;
+        // PDisk cookies point to these commands, and range retries may append commands while reads are in flight.
+        std::deque<TReadCmd> ReadQ;
 
         struct TDataExtractorMerger {
-            std::vector<TReadCmd>& ReadQ;
+            std::deque<TReadCmd>& ReadQ;
             const TBlobStorageGroupType GType;
             TEvRestoreCorruptedBlobResult::TItem *Item = nullptr;
 
@@ -129,6 +132,50 @@ namespace NKikimr {
             WritesPendingPerItem.resize(Items.size());
         }
 
+        template<typename T>
+        void VisitPartRanges(const TReadCmd& cmd, T&& callback) {
+            const auto& item = *cmd.Item;
+            ui32 dataSize = 0;
+            for (ui8 partIdx : cmd.Parts) {
+                dataSize += Info->Type.PartSize(TLogoBlobID(item.BlobId, partIdx + 1));
+            }
+            ui32 offset = 0;
+            TDiskBlob::DeriveBlobHeaderMode(dataSize, cmd.Location.Size, &offset);
+            for (ui8 partIdx : cmd.Parts) {
+                const TLogoBlobID partId(item.BlobId, partIdx + 1);
+                const ui32 partSize = Info->Type.PartSize(partId);
+                callback(partId, partSize, offset);
+                offset += partSize;
+            }
+        }
+
+        void IssueRead(TReadCmd& cmd) {
+            YDB_LOG_DEBUG(VDISKP(LogPrefix, "sending read to PDisk"),
+                {"marker", "VDS18"},
+                {"selfId", SelfId()},
+                {"location", cmd.Location},
+                {"blobId", cmd.Item->BlobId},
+                {"parts", cmd.Parts});
+            auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
+                cmd.Location.ChunkIdx, cmd.Location.Offset, cmd.Location.Size, NPriRead::HullLow, &cmd);
+            msg->BlobId = cmd.HugeBlobId;
+            Send(PDiskCtx->PDiskId, msg.release());
+            ++ReadsPending;
+        }
+
+        void RetryReadParts(TReadCmd& cmd) {
+            const auto available = cmd.Item->GetAvailableParts();
+            VisitPartRanges(cmd, [&](const TLogoBlobID& partId, ui32 partSize, ui32 offset) {
+                const ui32 partIdx = partId.PartId() - 1;
+                if (partSize && !available.Get(partIdx)) {
+                    const TDiskPart location(cmd.Location.ChunkIdx, cmd.Location.Offset + offset, partSize);
+                    ReadQ.emplace_back(location, cmd.Item, NMatrix::TVectorType::MakeOneHot(partIdx, cmd.Parts.GetSize()),
+                        TLogoBlobID(), true);
+                    IssueRead(ReadQ.back());
+                }
+            });
+        }
+
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
             return NKikimrServices::TActivity::BS_RESTORE_CORRUPTED_BLOB_ACTOR;
         }
@@ -167,17 +214,7 @@ namespace NKikimr {
                 IssueQuery();
             } else { // some data to read, generate reads
                 for (auto& cmd : ReadQ) {
-                    YDB_LOG_DEBUG(VDISKP(LogPrefix, "sending read to PDisk"),
-                        {"marker", "VDS18"},
-                        {"selfId", SelfId()},
-                        {"location", cmd.Location},
-                        {"blobId", cmd.Item->BlobId},
-                        {"parts", cmd.Parts});
-                    auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
-                        cmd.Location.ChunkIdx, cmd.Location.Offset, cmd.Location.Size, NPriRead::HullLow, &cmd);
-                    msg->BlobId = cmd.HugeBlobId;
-                    Send(PDiskCtx->PDiskId, msg.release());
-                    ++ReadsPending;
+                    IssueRead(cmd);
                 }
             }
         }
@@ -197,25 +234,22 @@ namespace NKikimr {
                         item.SetPartData(TLogoBlobID(item.BlobId, it.GetPartId()), it.GetPart());
                     }
                 } else if (!cmd->HugeBlobId) {
-                    ui32 dataSize = 0;
-                    for (ui8 partIdx : cmd->Parts) {
-                        dataSize += Info->Type.PartSize(TLogoBlobID(item.BlobId, partIdx + 1));
-                    }
-                    ui32 offset = 0;
-                    TDiskBlob::DeriveBlobHeaderMode(dataSize, msg->Data.Size(), &offset);
-                    for (ui8 partIdx : cmd->Parts) {
-                        const TLogoBlobID partId(item.BlobId, partIdx + 1);
-                        const ui32 partSize = Info->Type.PartSize(partId);
+                    VisitPartRanges(*cmd, [&](const TLogoBlobID& partId, ui32 partSize, ui32 offset) {
                         if (partSize && msg->Data.IsReadable(offset, partSize)) {
                             item.SetPartData(partId, TRope(msg->Data.Substr(offset, partSize)));
                         }
-                        offset += partSize;
-                    }
+                    });
                 }
                 const NMatrix::TVectorType& avail = item.GetAvailableParts();
-                if (avail.IsSupersetOf(item.Needed)) {
+                if (item.Status == NKikimrProto::UNKNOWN && avail.IsSupersetOf(item.Needed)) {
                     item.Status = NKikimrProto::OK; // item has been fully read from local sources
+                    if (WriteRestoredParts && (cmd->IsRangeRetry || !msg->Data.IsReadable())) {
+                        IssueWrite(item, cmd->Item - Items.data());
+                    }
                 }
+            }
+            if (msg->Status == NKikimrProto::CORRUPTED && !cmd->HugeBlobId && !cmd->IsRangeRetry) {
+                RetryReadParts(*cmd);
             }
             if (msg->Status != NKikimrProto::OK || !msg->Data.IsReadable()) {
                 YDB_LOG_WARN(VDISKP(LogPrefix, "failed to read data from PDisk"),

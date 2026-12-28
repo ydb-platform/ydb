@@ -54,14 +54,15 @@ struct TCheckIntegrityEnvBase {
     }
 
     TAutoPtr<TEventHandle<TEvRestoreCorruptedBlobResult>> RestorePart(const TVDiskID& vdiskId, ui32 partId,
-            const TDiskPart& corruptedPart) {
+            const TDiskPart& corruptedPart, bool writeRestoredParts = false) {
         const TActorId actorId = Info->GetActorId(TVDiskIdShort(vdiskId));
         const auto edge = Env.Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
         const TInstant deadline = Env.Runtime->GetClock() + TDuration::Seconds(30);
         std::vector<TEvRestoreCorruptedBlob::TItem> items;
         items.emplace_back(Id, NMatrix::TVectorType::MakeOneHot(partId - 1, Info->Type.TotalPartCount()), Info->Type,
             corruptedPart);
-        auto request = NActors::MakeEventUnique<TEvRestoreCorruptedBlob>(deadline, std::move(items), false, false);
+        auto request = NActors::MakeEventUnique<TEvRestoreCorruptedBlob>(deadline, std::move(items), writeRestoredParts,
+            false);
         auto event = IEventHandle::CreateUnique(actorId, edge, request.release());
         event->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
         Env.Runtime->Send(std::move(event), edge.NodeId());
@@ -127,6 +128,15 @@ struct TCheckIntegrityEnvBlock42 : public TCheckIntegrityEnvBase {
         }
     }
 
+    void PutPeerParts() {
+        const ui32 handoffPartId = Info->Type.DataParts();
+        for (ui32 partId = 2; partId <= handoffPartId + 1; ++partId) {
+            if (partId != handoffPartId) {
+                Env.PutBlob(VDisks[partId - 1], TLogoBlobID(Id, partId), Parts[partId - 1]);
+            }
+        }
+    }
+
     // store the part on the disk and make its sectors unreadable
     TDiskPart PutCorruptedPart(const TVDiskID& vdiskId, ui32 partId) {
         Env.PutBlob(vdiskId, TLogoBlobID(Id, partId), Parts[partId - 1]);
@@ -153,11 +163,11 @@ struct TCheckIntegrityEnvBlock42 : public TCheckIntegrityEnvBase {
 };
 
 struct TCheckIntegrityEnvMirror3dc : public TCheckIntegrityEnvBase {
-    TCheckIntegrityEnvMirror3dc()
+    TCheckIntegrityEnvMirror3dc(ui32 blobSize = 1024)
         : TCheckIntegrityEnvBase(TEnvironmentSetup::TSettings{
             .NodeCount = 9,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
-        })
+        }, blobSize)
     {}
 };
 
@@ -541,11 +551,7 @@ Y_UNIT_TEST_SUITE(CheckIntegrityBlock42) {
 
         // the other disks don't have enough parts to restore the corrupted one
         const ui32 handoffPartId = erasure.DataParts();
-        for (ui32 partId = 2; partId <= erasure.DataParts() + 1; ++partId) {
-            if (partId != handoffPartId) {
-                check.Env.PutBlob(check.VDisks[partId - 1], TLogoBlobID(check.Id, partId), check.Parts[partId - 1]);
-            }
-        }
+        check.PutPeerParts();
         const TVDiskID& handoff = check.VDisks[erasure.TotalPartCount()];
         check.PutCorruptedPart(handoff, 1);
         check.Env.PutBlob(handoff, TLogoBlobID(check.Id, handoffPartId), check.Parts[handoffPartId - 1]);
@@ -580,11 +586,7 @@ Y_UNIT_TEST_SUITE(CheckIntegrityBlock42) {
         }, 4_MB);
 
         const ui32 handoffPartId = erasure.DataParts();
-        for (ui32 partId = 2; partId <= erasure.DataParts() + 1; ++partId) {
-            if (partId != handoffPartId) {
-                check.Env.PutBlob(check.VDisks[partId - 1], TLogoBlobID(check.Id, partId), check.Parts[partId - 1]);
-            }
-        }
+        check.PutPeerParts();
         const TVDiskID& handoff = check.VDisks[erasure.TotalPartCount()];
         const TDiskPart corruptedPart = check.PutCorruptedPart(handoff, 1);
         check.Env.PutBlob(handoff, TLogoBlobID(check.Id, handoffPartId), check.Parts[handoffPartId - 1]);
@@ -625,69 +627,84 @@ Y_UNIT_TEST_SUITE(CheckIntegrityBlock42) {
     }
 
     PARITY_BLOCK_TEST(RestoreCorruptedPartFromJointInlineRecord) {
-        constexpr ui32 partSize = 20480;
-        const ui32 blobSize = erasure.SuggestDataSize(TErasureType::CrcModeNone, partSize, false);
-        TCheckIntegrityEnvBlock42 check(TEnvironmentSetup::TSettings{
-            .NodeCount = erasure.BlobSubgroupSize(),
-            .VDiskReplPausedAtStart = true,
-            .Erasure = erasure,
-            .VDiskConfigPreprocessor = [](TVDiskConfig& config) {
-                config.BlobHeaderMode = EBlobHeaderMode::NO_HEADER;
-            },
-            .SectorFormatInPDiskMock = false,
-        }, blobSize);
-        for (const auto& part : check.Parts) {
-            UNIT_ASSERT_VALUES_EQUAL(part.size(), partSize);
-        }
-
-        const ui32 handoffPartId = erasure.DataParts();
-        for (ui32 partId = 2; partId <= erasure.DataParts() + 1; ++partId) {
-            if (partId != handoffPartId) {
-                check.Env.PutBlob(check.VDisks[partId - 1], TLogoBlobID(check.Id, partId), check.Parts[partId - 1]);
+        for (bool deviceReadError : {false, true}) {
+            constexpr ui32 partSize = 20480;
+            const ui32 blobSize = erasure.SuggestDataSize(TErasureType::CrcModeNone, partSize, false);
+            TCheckIntegrityEnvBlock42 check(TEnvironmentSetup::TSettings{
+                .NodeCount = erasure.BlobSubgroupSize(),
+                .VDiskReplPausedAtStart = true,
+                .Erasure = erasure,
+                .VDiskConfigPreprocessor = [](TVDiskConfig& config) {
+                    config.BlobHeaderMode = EBlobHeaderMode::NO_HEADER;
+                },
+                .SectorFormatInPDiskMock = false,
+            }, blobSize);
+            for (const auto& part : check.Parts) {
+                UNIT_ASSERT_VALUES_EQUAL(part.size(), partSize);
             }
-        }
-        const TVDiskID& handoff = check.VDisks[erasure.TotalPartCount()];
-        check.Env.PutBlob(handoff, TLogoBlobID(check.Id, 1), check.Parts[0]);
-        check.Env.PutBlob(handoff, TLogoBlobID(check.Id, handoffPartId), check.Parts[handoffPartId - 1]);
 
-        const TActorId actorId = check.Info->GetActorId(TVDiskIdShort(handoff));
-        check.Env.CompactVDisk(actorId);
-        const auto layout = check.Env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
-            TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
-        std::optional<TDiskPart> location;
-        for (const auto& item : layout->Layout) {
-            if (item.Database == TEvBlobStorage::TEvCaptureVDiskLayoutResult::EDatabase::LogoBlobs
-                    && item.RecordType == TEvBlobStorage::TEvCaptureVDiskLayoutResult::ERecordType::InplaceBlob
-                    && item.BlobId.FullID() == check.Id) {
-                UNIT_ASSERT(!location);
-                location = item.Location;
-            }
-        }
-        UNIT_ASSERT(location);
-        UNIT_ASSERT_VALUES_EQUAL(location->Size, 2 * partSize);
-        const TDiskPart corruptedPart(location->ChunkIdx, location->Offset, partSize);
+            const ui32 handoffPartId = erasure.DataParts();
+            check.PutPeerParts();
+            const TVDiskID& handoff = check.VDisks[erasure.TotalPartCount()];
+            check.Env.PutBlob(handoff, TLogoBlobID(check.Id, 1), check.Parts[0]);
+            check.Env.PutBlob(handoff, TLogoBlobID(check.Id, handoffPartId), check.Parts[handoffPartId - 1]);
 
-        bool injectedGap = false;
-        check.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == NPDisk::TEvChunkReadResult::EventType) {
-                auto *msg = ev->Get<NPDisk::TEvChunkReadResult>();
-                if (msg->Status == NKikimrProto::OK && msg->ChunkIdx == location->ChunkIdx
-                        && msg->Offset == location->Offset) {
-                    UNIT_ASSERT_VALUES_EQUAL(msg->Data.Size(), location->Size);
-                    msg->Data.AddGap(corruptedPart.Offset, corruptedPart.Offset + corruptedPart.Size);
-                    injectedGap = true;
+            const TActorId actorId = check.Info->GetActorId(TVDiskIdShort(handoff));
+            check.Env.CompactVDisk(actorId);
+            const auto layout = check.Env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
+                TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+            std::optional<TDiskPart> location;
+            for (const auto& item : layout->Layout) {
+                if (item.Database == TEvBlobStorage::TEvCaptureVDiskLayoutResult::EDatabase::LogoBlobs
+                        && item.RecordType == TEvBlobStorage::TEvCaptureVDiskLayoutResult::ERecordType::InplaceBlob
+                        && item.BlobId.FullID() == check.Id) {
+                    UNIT_ASSERT(!location);
+                    location = item.Location;
                 }
             }
-            return true;
-        };
+            UNIT_ASSERT(location);
+            UNIT_ASSERT_VALUES_EQUAL(location->Size, 2 * partSize);
+            const TDiskPart corruptedPart(location->ChunkIdx, location->Offset, partSize);
 
-        auto result = check.RestorePart(handoff, 1, corruptedPart);
-        UNIT_ASSERT_C(result, "Timed out waiting for corrupted part restoration");
-        UNIT_ASSERT(injectedGap);
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Items.size(), 1);
-        const auto& item = result->Get()->Items.front();
-        UNIT_ASSERT_VALUES_EQUAL(item.Status, NKikimrProto::OK);
-        UNIT_ASSERT_VALUES_EQUAL(item.GetPartData(TLogoBlobID(check.Id, 1)).ConvertToString(), check.Parts[0]);
+            bool injectedFault = false;
+            bool wholeRecordError = false;
+            bool siblingRangeRead = false;
+            check.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() == NPDisk::TEvChunkReadResult::EventType) {
+                    auto *msg = ev->Get<NPDisk::TEvChunkReadResult>();
+                    if (msg->Status == NKikimrProto::OK && msg->ChunkIdx == location->ChunkIdx) {
+                        const ui32 readEnd = msg->Offset + msg->Data.Size();
+                        const bool overlaps = msg->Offset < corruptedPart.Offset + corruptedPart.Size
+                            && corruptedPart.Offset < readEnd;
+                        if (deviceReadError && overlaps) {
+                            wholeRecordError |= msg->Offset == location->Offset && msg->Data.Size() == location->Size;
+                            msg->Status = NKikimrProto::CORRUPTED;
+                            msg->Data.Clear();
+                            injectedFault = true;
+                        } else if (!deviceReadError && msg->Offset == location->Offset) {
+                            UNIT_ASSERT_VALUES_EQUAL(msg->Data.Size(), location->Size);
+                            msg->Data.AddGap(corruptedPart.Offset, corruptedPart.Offset + corruptedPart.Size);
+                            injectedFault = true;
+                        }
+                        siblingRangeRead |= deviceReadError && msg->Offset == location->Offset + partSize
+                            && msg->Data.Size() == partSize;
+                    }
+                }
+                return true;
+            };
+
+            auto result = check.RestorePart(handoff, 1, corruptedPart);
+            UNIT_ASSERT_C(result, "Timed out waiting for corrupted part restoration");
+            UNIT_ASSERT(injectedFault);
+            if (deviceReadError) {
+                UNIT_ASSERT(wholeRecordError);
+                UNIT_ASSERT(siblingRangeRead);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Items.size(), 1);
+            const auto& item = result->Get()->Items.front();
+            UNIT_ASSERT_VALUES_EQUAL(item.Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(item.GetPartData(TLogoBlobID(check.Id, 1)).ConvertToString(), check.Parts[0]);
+        }
     }
 
     PARITY_BLOCK_TEST(PlacementBlobIsRecoverableRestoredPartNotWritten) {
@@ -889,6 +906,54 @@ Y_UNIT_TEST_SUITE(CheckIntegrityMirror3dc) {
         UNIT_ASSERT(result->DataStatus == TEvBlobStorage::TEvCheckIntegrityResult::DS_ERROR);
 
         Cerr << result->DataInfo << Endl;
+    }
+
+    Y_UNIT_TEST(HeaderOnlyGapIsWrittenBack) {
+        TCheckIntegrityEnvMirror3dc check(4055);
+
+        const TVDiskID& vdiskId = check.VDisks[0];
+        check.Env.PutBlob(vdiskId, TLogoBlobID(check.Id, 1), check.Data);
+        const TActorId actorId = check.Info->GetActorId(TVDiskIdShort(vdiskId));
+        check.Env.CompactVDisk(actorId);
+        const auto layout = check.Env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
+            TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+        std::optional<TDiskPart> location;
+        for (const auto& item : layout->Layout) {
+            if (item.Database == TEvBlobStorage::TEvCaptureVDiskLayoutResult::EDatabase::LogoBlobs
+                    && item.BlobId.FullID() == check.Id) {
+                UNIT_ASSERT(item.RecordType == TEvBlobStorage::TEvCaptureVDiskLayoutResult::ERecordType::InplaceBlob);
+                UNIT_ASSERT(!location);
+                location = item.Location;
+            }
+        }
+        UNIT_ASSERT(location);
+
+        const ui32 headerSize = TDiskBlob::GetBlobHeaderSize(EBlobHeaderMode::OLD_HEADER);
+        UNIT_ASSERT_VALUES_EQUAL(location->Size, headerSize + check.Data.size());
+        bool injectedGap = false;
+        bool rewriteAttempted = false;
+        check.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NPDisk::TEvChunkReadResult::EventType) {
+                auto *msg = ev->Get<NPDisk::TEvChunkReadResult>();
+                if (msg->Status == NKikimrProto::OK && msg->ChunkIdx == location->ChunkIdx
+                        && msg->Offset == location->Offset) {
+                    msg->Data.AddGap(location->Offset, location->Offset + headerSize);
+                    injectedGap = true;
+                }
+            }
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVPut && ev->Get<TEvBlobStorage::TEvVPut>()->RewriteBlob) {
+                rewriteAttempted = true;
+                return false;
+            }
+            return true;
+        };
+
+        auto result = check.RestorePart(vdiskId, 1, *location, true);
+        UNIT_ASSERT_C(result, "Timed out waiting for corrupted part restoration");
+        UNIT_ASSERT(injectedGap);
+        UNIT_ASSERT(rewriteAttempted);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Items.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Items.front().Status, NKikimrProto::DEADLINE);
     }
 }
 

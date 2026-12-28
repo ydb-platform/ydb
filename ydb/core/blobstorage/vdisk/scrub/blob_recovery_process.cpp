@@ -179,12 +179,13 @@ namespace NKikimr {
     }
 
     NKikimrProto::EReplyStatus TBlobRecoveryActor::ProcessItemData(TEvRecoverBlobResult::TItem& item) {
-        if (item.GetAvailableParts().IsSupersetOf(item.Needed)) {
+        const auto available = item.GetAvailableParts();
+        if (available.IsSupersetOf(item.Needed)) {
             return NKikimrProto::OK;
         }
         ui32 numParts = 0;
-        for (size_t i = 0; i < item.Parts.size(); ++i) {
-            if ((item.PartsMask & (1 << i)) && Info->Type.PartSize(TLogoBlobID(item.BlobId, i + 1))) {
+        for (ui8 i : available) {
+            if (Info->Type.PartSize(TLogoBlobID(item.BlobId, i + 1))) {
                 ++numParts;
             }
         }

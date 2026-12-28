@@ -595,12 +595,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         auto flags = TSchemaSyncEnv::DefaultFlags();
         flags.SetEnableAsyncIndexReplication(false);
         const TString create = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));";
-        // A long poll interval: no round runs between the confirming walk and the pause below.
         TSchemaSyncEnv env(true, flags, {
             create,
             TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
             TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src` TO `" << user << "`;",
-        }, "/Root/src", {}, {}, user, 0, 5);
+        }, "/Root/src", {}, {}, user);
         env.WaitFor([&] {
             return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 1 && env.SyncDoneTargets() == 1;
         }, "index listed, scan confirmed");
@@ -614,10 +613,15 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         const auto status = client.ModifyPermissions("/Root/src/t",
             NYdb::NScheme::TModifyPermissionsSettings().AddInterruptInheritance(true)).GetValueSync();
         UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        // No later round applies: a second missing round would retire the old row.
+        auto seen = std::make_shared<std::atomic<bool>>(false);
+        InstallControllerGate(env, [seen](THolder<IActor> controller) -> IActor* {
+            return new TRoundsAfterSkipGate(std::move(controller), "/Root/src/t", "Cannot describe table: UNAUTHORIZED", seen);
+        });
         SetState(env, "STATE = 'STANDBY'");
         env.WaitFor([&] {
             const auto desc = env.Describe();
-            return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& entry) {
+            return seen->load() && AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& entry) {
                 return entry.GetSrcPath() == "/Root/src/t" && entry.GetReason().StartsWith("Cannot describe table: UNAUTHORIZED");
             });
         }, "replacement listed with its reason", TDuration::Seconds(30));

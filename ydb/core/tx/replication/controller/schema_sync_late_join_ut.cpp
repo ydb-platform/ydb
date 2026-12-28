@@ -129,23 +129,6 @@ private:
     std::shared_ptr<TStreamLimiterLog> Log;
 };
 
-class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
-public:
-    explicit TRegisterGateInstaller(THolder<IActor> installer)
-        : Installer(std::move(installer))
-    {}
-
-    void DoRun(IActor* controller) noexcept {
-        const std::unique_ptr<TRegisterGateInstaller> self(this);
-        if (controller) {
-            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
-        }
-    }
-
-private:
-    THolder<IActor> Installer;
-};
-
 // Drops schema round results until the reboot: a round commits in-memory NextTargetId and object rows over injected ones.
 class TRoundResultDropGate: public TDecorator {
 public:
@@ -155,24 +138,6 @@ public:
         return ev->GetTypeRewrite() != TEvPrivate::TEvSchemaRoundResult::EventType;
     }
 };
-
-// Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
-TActorId InstallControllerGate(TSchemaSyncEnv& env, std::function<IActor*(THolder<IActor>)> makeGate) {
-    auto& runtime = env.Destination.GetRuntime();
-    const TActorId controller = ResolveTablet(runtime, env.ControllerId);
-    const TActorId installed = runtime.AllocateEdgeActor();
-    THolder<IActor> installer(new TFunctorActor([controller, makeGate] {
-        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
-        THolder<IActor> gate(makeGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
-        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
-        mailbox.AttachActor(controller.LocalId(), gate.Release());
-    }, installed));
-    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
-    request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
-    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
-    return controller;
-}
 
 TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
     return InstallControllerGate(env, [log](THolder<IActor> controller) -> IActor* {

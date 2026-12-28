@@ -39,6 +39,8 @@ void TChangeSender::RegisterSender(ui64 partitionId) {
     Y_ABORT_UNLESS(!sender.ActorId);
     sender.ActorId = ActorOps->RegisterWithSameMailbox(SenderFactory->CreateSender(partitionId));
     --UninitSenders;
+
+    ScheduleReleaseIdleSenders();
 }
 
 void TChangeSender::CreateMissingSenders(const TVector<ui64>& partitionIds) {
@@ -116,6 +118,50 @@ void TChangeSender::KillSenders() {
 
     ReadySenders = 0;
     UninitSenders = 0;
+}
+
+void TChangeSender::SetIdleSenderTimeout(TDuration timeout) {
+    IdleSenderTimeout = timeout;
+}
+
+void TChangeSender::ScheduleReleaseIdleSenders() {
+    if (!IdleSenderTimeout || ReleaseIdleSendersScheduled) {
+        return;
+    }
+
+    ActorOps->Schedule(IdleSenderTimeout, new TEvChangeExchangePrivate::TEvReleaseIdleSenders());
+    ReleaseIdleSendersScheduled = true;
+}
+
+void TChangeSender::ReleaseIdleSenders() {
+    ReleaseIdleSendersScheduled = false;
+
+    bool hasRunningSenders = false;
+    for (auto& [_, sender] : Senders) {
+        if (!sender.ActorId) {
+            continue;
+        }
+
+        const bool recentlyUsed = std::exchange(sender.RecentlyUsed, false);
+        if (recentlyUsed || !sender.Ready) {
+            hasRunningSenders = true;
+            continue;
+        }
+
+        ActorOps->Send(std::exchange(sender.ActorId, {}), new TEvents::TEvPoisonPill());
+        sender.Ready = false;
+        --ReadySenders;
+        ++UninitSenders;
+    }
+
+    if (hasRunningSenders) {
+        ScheduleReleaseIdleSenders();
+    }
+}
+
+bool TChangeSender::IsRunningSender(ui64 partitionId, const TActorId& actorId) const {
+    const auto* sender = Senders.FindPtr(partitionId);
+    return sender && sender->ActorId == actorId;
 }
 
 void TChangeSender::EnqueueRecords(TVector<TEvChangeExchange::TEvEnqueueRecords::TRecordInfo>&& records) {
@@ -275,6 +321,7 @@ void TChangeSender::OnReady(ui64 partitionId) {
 
     auto& sender = it->second;
     sender.Ready = true;
+    sender.RecentlyUsed = true;
     ReadySenders++;
 
     if (sender.Pending) {

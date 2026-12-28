@@ -12,6 +12,7 @@
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/aclib/user_context.h>
@@ -540,6 +541,9 @@ class TCdcChangeSenderMain
         }
 
         Stream = TUserTable::TCdcStream(entry.CdcStreamInfo->Description);
+        SetIdleSenderTimeout(Stream.ResolvedTimestampsInterval
+            ? TDuration::Zero()
+            : TDuration::Seconds(AppData()->DataShardConfig.GetCdcSenderIdleTimeoutSeconds()));
 
         Y_ENSURE(entry.ListNodeEntry->Children.size() == 1);
         const auto& topic = entry.ListNodeEntry->Children.at(0);
@@ -712,7 +716,9 @@ class TCdcChangeSenderMain
     void Handle(NChangeExchange::TEvChangeExchangePrivate::TEvGone::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"eventDetails", ev->Get()->ToString()});
-        OnGone(ev->Get()->PartitionId);
+        if (IsRunningSender(ev->Get()->PartitionId, ev->Sender)) {
+            OnGone(ev->Get()->PartitionId);
+        }
     }
 
     void Handle(TEvChangeExchange::TEvRemoveSender::TPtr& ev) {
@@ -775,6 +781,7 @@ public:
             hFunc(TEvChangeExchange::TEvRemoveSender, Handle);
             hFunc(NChangeExchange::TEvChangeExchangePrivate::TEvReady, Handle);
             hFunc(NChangeExchange::TEvChangeExchangePrivate::TEvGone, Handle);
+            sFunc(NChangeExchange::TEvChangeExchangePrivate::TEvReleaseIdleSenders, ReleaseIdleSenders);
             HFunc(NMon::TEvRemoteHttpInfo, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }

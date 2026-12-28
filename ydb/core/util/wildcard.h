@@ -40,12 +40,8 @@ inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullM
         if (srcPos < srcSize && (wildcard[wldPos] == '?' || source[srcPos] == wildcard[wldPos])) {
             ++srcPos;
             ++wldPos;
-            if (!fullMatch || wldPos < wldSize) {
+            if (!fullMatch || wldPos < wldSize || srcPos == srcSize) {
                 continue;
-            }
-            // A finished pattern must also consume the whole source in full-match mode.
-            if (srcPos == srcSize) {
-                return true;
             }
         }
         if (fullMatch && starPatternPos != TStringBuf::npos && starSourcePos < srcSize) {

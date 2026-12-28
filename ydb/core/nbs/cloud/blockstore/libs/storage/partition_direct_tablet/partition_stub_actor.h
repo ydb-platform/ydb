@@ -14,8 +14,7 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 // but the volume tablet does the work. The stub boots, reports itself active
 // and handles only default tablet events.
 class TPartitionStubActor final
-    : public NKikimr::NTabletFlatExecutor::TTabletActor<
-          NActors::TActor<TPartitionStubActor>>
+    : public NActors::TActor<TPartitionStubActor>
     , public NKikimr::NTabletFlatExecutor::TTabletExecutedFlat
 {
 public:

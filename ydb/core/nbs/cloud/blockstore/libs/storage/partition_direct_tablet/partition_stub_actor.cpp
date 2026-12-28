@@ -10,7 +10,7 @@ using namespace NKikimr;
 TPartitionStubActor::TPartitionStubActor(
     const TActorId& tablet,
     TTabletStorageInfo* info)
-    : TTabletActor(&TThis::StateInit)
+    : TActor(&TThis::StateInit)
     , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
 {}
 

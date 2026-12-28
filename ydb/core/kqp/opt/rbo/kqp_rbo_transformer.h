@@ -92,8 +92,8 @@ private:
     void ReadColumnStatisticsRequest(const NKikimrKqpRbo::TColumnStatisticsRequest& proto);
     bool IsSuitableToRequestStatistics();
     void CollectTablesAndColumnsNames(NYql::TExprContext& ctx);
-    void CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage);
-    void CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage);
+    void CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage, NYql::TUdfDeterminism& udfs);
+    void CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage, NYql::TUdfDeterminism& udfs);
     void CollectJoinKeysColumns(TOpJoin* join, const TColumnLineage& lineage);
     void CollectJoinKeysTuple(const TVector<const TColumnLineageEntry*>& joinKeys);
     std::optional<TVector<TString>> FindEqHeightHistogramTuple(const TString& tableName, const THashSet<TString>& columns) const;

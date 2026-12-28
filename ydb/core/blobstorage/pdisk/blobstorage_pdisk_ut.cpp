@@ -3957,6 +3957,56 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         checkColor(TColor::GREEN);
     }
 
+    // Bids go through the queue of the PDisk worker, so a round opened on every cycle of it would call for the next.
+    Y_UNIT_TEST(CompactionArbiterOpensRoundOnlyWhenSpaceChanges) {
+        using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
+        using EArbiter = NPDisk::TEvCompactionArbiter::EKind;
+        using EBidder = NPDisk::TEvCompactionBidder::EKind;
+
+        TActorTestContext testCtx{{ .EnablePDiskSpaceColorOverride = true }};
+        TVDiskMock vdisk(&testCtx, true);
+        vdisk.InitFull();
+
+        auto send = [&](EBidder kind, ui64 roundId) {
+            auto ev = NActors::MakeEventUnique<NPDisk::TEvCompactionBidder>(kind, vdisk.PDiskParams->Owner,
+                vdisk.PDiskParams->OwnerRound, 0);
+            ev->RoundId = roundId;
+            testCtx.Send(ev.release());
+        };
+        auto recv = [&](EArbiter kind) {
+            auto ev = testCtx.Recv<NPDisk::TEvCompactionArbiter>();
+            UNIT_ASSERT_C(ev->Kind == kind, ev->ToString());
+            return ev;
+        };
+        auto bidNothingAndCheckIdle = [&](ui64 roundId) {
+            send(EBidder::Bid, roundId);
+            for (ui32 i = 0; i < 10; ++i) { // each response takes a cycle of the worker
+                testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
+                    NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                    NKikimrProto::OK);
+            }
+            testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk *pdisk) {
+                const auto& arbiter = *pdisk->CompactionArbiter;
+                UNIT_ASSERT_C(arbiter.IsPressure() && !arbiter.IsRoundOpen(), arbiter.ToString());
+                UNIT_ASSERT_VALUES_EQUAL_C(arbiter.GetRoundId(), roundId, arbiter.ToString());
+            });
+        };
+
+        send(EBidder::Register, 0);
+        UNIT_ASSERT(!recv(EArbiter::Pressure)->Pressure);
+
+        TAtomic prev = 0;
+        testCtx.GetRuntime()->GetAppData().Dcb->SetValue(
+            Sprintf("PDisk_%u_ForcedPDiskSpaceColor", testCtx.GetPDisk()->PCtx->PDiskId), TColor::YELLOW, prev);
+        UNIT_ASSERT(recv(EArbiter::Pressure)->Pressure);
+        const ui64 roundId = recv(EArbiter::CallForBids)->RoundId;
+        bidNothingAndCheckIdle(roundId);
+
+        vdisk.ReserveChunk();
+        UNIT_ASSERT_VALUES_EQUAL(recv(EArbiter::CallForBids)->RoundId, roundId + 1);
+        bidNothingAndCheckIdle(roundId + 1);
+    }
+
     // Verifies the UseDeviceOverestimationRatioMerged ICB option:
     //  - it is registered under NKikimrConfig::TImmediateControlsConfig
     //    ("icb->PDiskControls.UseDeviceOverestimationRatioMerged") as soon as

@@ -145,14 +145,24 @@ private:
     THolder<IActor> Installer;
 };
 
+// Drops schema round results until the reboot: a round commits in-memory NextTargetId and object rows over injected ones.
+class TRoundResultDropGate: public TDecorator {
+public:
+    using TDecorator::TDecorator;
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        return ev->GetTypeRewrite() != TEvPrivate::TEvSchemaRoundResult::EventType;
+    }
+};
+
 // Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
-TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+TActorId InstallControllerGate(TSchemaSyncEnv& env, std::function<IActor*(THolder<IActor>)> makeGate) {
     auto& runtime = env.Destination.GetRuntime();
     const TActorId controller = ResolveTablet(runtime, env.ControllerId);
     const TActorId installed = runtime.AllocateEdgeActor();
-    THolder<IActor> installer(new TFunctorActor([controller, log] {
+    THolder<IActor> installer(new TFunctorActor([controller, makeGate] {
         TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
-        THolder<IActor> gate(new TStreamLimiterGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId())), log));
+        THolder<IActor> gate(makeGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), gate.Release());
     }, installed));
@@ -161,6 +171,12 @@ TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLi
     runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
+}
+
+TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+    return InstallControllerGate(env, [log](THolder<IActor> controller) -> IActor* {
+        return new TStreamLimiterGate(std::move(controller), log);
+    });
 }
 
 // Wraps a stream-creator actor on its own mailbox; it has no grant yet, so installing is race-free.
@@ -381,7 +397,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
     };
 
     // Persists targets of the blocked /Root/src/late object without a destination path id, as a restart would find them.
+    // No round result is applied until the caller reboots the controller.
     void InjectTargets(TSchemaSyncEnv& env, const TVector<TInjectedTarget>& targets) {
+        InstallControllerGate(env, [](THolder<IActor> controller) -> IActor* {
+            return new TRoundResultDropGate(std::move(controller));
+        });
         const auto rid = env.GetReplicationId();
         const auto replications = env.LocalQuery(R"((
             (let range '('('Id (Null) (Void))))

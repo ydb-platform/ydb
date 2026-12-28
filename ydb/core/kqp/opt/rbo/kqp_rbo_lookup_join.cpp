@@ -8,6 +8,45 @@ namespace NKikimr::NKqp {
 using namespace NYql;
 using namespace NYql::NNodes;
 
+std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, TUdfDeterminism& udfs, bool& supported) {
+    TVector<TExpression> conjuncts;
+    // Ranges absorb conjuncts of the read predicate, so the fetched rows need the original one. A read with only
+    // point prefixes may carry it too (a lookup source read holds its whole predicate there).
+    if (read.OriginalPredicate.has_value()) {
+        const auto original = read.OriginalPredicate->SplitConjunct();
+        conjuncts.insert(conjuncts.end(), original.begin(), original.end());
+    } else if (read.HasRanges()) {
+        supported = false;
+        return std::nullopt;
+    }
+
+    if (filter) {
+        const auto filters = filter->GetFilterExpression().SplitConjunct();
+        conjuncts.insert(conjuncts.end(), filters.begin(), filters.end());
+    }
+
+    if (conjuncts.empty()) {
+        return std::nullopt;
+    }
+
+    // The filter is evaluated on a fetched row, so it can only refer to the fetched columns.
+    const auto& readOutputs = read.GetColumns();
+    for (const auto& conjunct : conjuncts) {
+        if (!conjunct.GetInputIUs(/*includeSubplanVars=*/true, /*includeCorrelatedDeps=*/true).IsSubsetOf(readOutputs)) {
+            supported = false;
+            return std::nullopt;
+        }
+        // The filter runs once per fetched row of every probe, so a row matched by several left rows is filtered
+        // several times. A volatile filter has to stay on the scan, which filters each row once.
+        if (!IsRepeatable(conjunct.Node, udfs)) {
+            supported = false;
+            return std::nullopt;
+        }
+    }
+
+    return MakeConjunction(conjuncts);
+}
+
 namespace {
 
 // Only a synchronous secondary index has one row in its implementation table per row of the main table. The posting

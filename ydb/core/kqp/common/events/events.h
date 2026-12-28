@@ -20,6 +20,9 @@
 namespace NKikimr::NKqp {
 
 struct TEvKqp {
+    struct TEvSendCsScanStats: public TEventPB<TEvSendCsScanStats,
+                                               NKikimrKqp::TEvSendCsScanStats, TKqpEvents::EvSendCsScanStats> {};
+
     struct TEvCurrentQueryStats : public TEventLocal<TEvCurrentQueryStats, TKqpEvents::EvCurrentQueryStats> {
         TString SessionId;
         ui64 RequestId;

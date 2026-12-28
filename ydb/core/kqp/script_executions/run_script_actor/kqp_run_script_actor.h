@@ -29,6 +29,8 @@ namespace NKikimr::NKqp {
 
 class TKqpCounters;
 
+bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph);
+
 struct TKqpRunScriptActorSettings {
     TString Database;
     TString ExecutionId;

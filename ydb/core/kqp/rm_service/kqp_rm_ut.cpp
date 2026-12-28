@@ -918,6 +918,54 @@ void KqpRm::ConcurrentTasks() {
 
 namespace {
 
+void CheckArrowQuota(const TQueryQuotaManagerPtr& query) {
+    const ui64 initial = query->GetCurrentQuota();
+    // Even a single step must be refused if it exceeds the query's remaining memory.
+    UNIT_ASSERT(!CreateArrowQuotaManager(query)->AllocateQuota(1, false));
+    auto arrow = CreateArrowQuotaManager(query, 16);
+    auto check = [&](ui64 allocated, ui64 reserved) {
+        UNIT_ASSERT_VALUES_EQUAL(arrow->GetCurrentQuota(), allocated);
+        UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), initial + reserved);
+        const auto details = query->GetMemoryDetails();
+        UNIT_ASSERT_VALUES_EQUAL(details.ArrowReservedMemory, reserved);
+        UNIT_ASSERT_VALUES_EQUAL(details.ChannelReservedMemory, 0);
+        UNIT_ASSERT_VALUES_EQUAL(details.Total.ReservedMemory, reserved);
+        UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryTotals().ReservedMemory, reserved);
+        UNIT_ASSERT_VALUES_EQUAL(details.Total.ExtraMemory, 0);
+    };
+
+    check(0, 0);
+    UNIT_ASSERT(arrow->AllocateQuota(11, false));
+    check(11, 16);
+    UNIT_ASSERT_VALUES_EQUAL(arrow->GetMemoryAvailability(), query->GetMemoryAvailability() + 5);
+    UNIT_ASSERT(!arrow->AllocateQuota(10'000, true));
+    UNIT_ASSERT(!arrow->AllocateQuota(10'000, false));
+    check(11, 16);
+    UNIT_ASSERT(arrow->AllocateQuota(5, true));
+    check(16, 16);
+    UNIT_ASSERT(arrow->AllocateQuota(200, false));
+    check(216, 224);
+    arrow->FreeQuota(216);
+    check(0, 160);
+    UNIT_ASSERT_VALUES_EQUAL(arrow->GetMaxMemorySize(), 216);
+
+    NPar::LocalExecutor().RunAdditionalThreads(4);
+    NPar::LocalExecutor().ExecRange([&](int) {
+        for (ui32 i = 0; i < 100; ++i) {
+            UNIT_ASSERT(arrow->AllocateQuota(64, false));
+            arrow->FreeQuota(64);
+        }
+    }, 0, 4, NPar::TLocalExecutor::WAIT_COMPLETE);
+    check(0, 160);
+
+    // A surviving buffer holds only a weak reference. Its quota is returned at query teardown.
+    UNIT_ASSERT(arrow->AllocateQuota(200, false));
+    check(200, 208);
+    arrow.reset();
+    UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), initial);
+    UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryDetails().ArrowReservedMemory, 0);
+}
+
 void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query, bool taskAware = true) {
     auto check = [&](ui64 channel, std::initializer_list<TQueryMemoryDetails::TTask> tasks) {
         const auto details = query->GetMemoryDetails();
@@ -980,6 +1028,7 @@ void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query, bool taskAwa
     check(0, {{11, {20, 0}}});
     first.reset();
     check(0, {});
+    CheckArrowQuota(query);
 }
 
 } // namespace

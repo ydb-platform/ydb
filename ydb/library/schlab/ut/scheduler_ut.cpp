@@ -217,6 +217,58 @@ Y_UNIT_TEST_SUITE(TForsetiOwnership) {
         UNIT_ASSERT_VALUES_EQUAL(deadline((1ull << 52) - 1, 1, 8192), Max<ui64>());
     }
 
+    Y_UNIT_TEST(WeightChangeRestoresIdleGateDeadline) {
+        TScheduler scheduler;
+        scheduler.AddCbs(0, 0, TCbs{}, 0);
+        TCbs other;
+        other.Weight = (1ull << 53) - 1;
+        scheduler.AddCbs(0, 1, std::move(other), 0);
+
+        auto first = scheduler.CreateJob();
+        first->Cost = 4096;
+        UNIT_ASSERT(scheduler.AddJob(first, 0, 0, 1));
+        UNIT_ASSERT_VALUES_EQUAL(first->Deadline, Max<ui64>());
+        UNIT_ASSERT(scheduler.SelectJob(2) == first.Get());
+        scheduler.CompleteJob(4098, first.Get());
+
+        scheduler.GetCbs(0, 1)->Weight = 1;
+        scheduler.UpdateTotalWeight(4099);
+        auto next = scheduler.CreateJob();
+        next->Cost = 4096;
+        UNIT_ASSERT(scheduler.AddJob(next, 0, 0, 4100));
+        UNIT_ASSERT_VALUES_EQUAL(next->Deadline, 4099 + 2 * 4096);
+        UNIT_ASSERT(scheduler.SelectJob(next->Deadline) == next.Get());
+        scheduler.CompleteJob(next->Deadline + next->Cost, next.Get());
+    }
+
+    Y_UNIT_TEST(WeightChangeRestoresQueuedGateDeadline) {
+        for (ui64 total : {1ull << 53, (1ull << 52) - 1}) {
+            TScheduler scheduler;
+            scheduler.AddCbs(0, 0, TCbs{}, 0);
+            TCbs other;
+            other.Weight = total - 1;
+            scheduler.AddCbs(1, 0, std::move(other), 0);
+
+            auto waiting = scheduler.CreateJob();
+            waiting->Cost = 4096;
+            UNIT_ASSERT(scheduler.AddJob(waiting, 0, 0, 1));
+            auto competitor = scheduler.CreateJob();
+            competitor->Cost = 32768;
+            UNIT_ASSERT(scheduler.AddJob(competitor, 1, 0, 2));
+            const ui64 earlier = competitor->Deadline;
+            UNIT_ASSERT_GT(waiting->Deadline, earlier);
+
+            scheduler.GetCbs(1, 0)->Weight = 1;
+            scheduler.UpdateTotalWeight(3);
+            UNIT_ASSERT_VALUES_EQUAL(waiting->Deadline, 3 + 2 * 4096);
+            UNIT_ASSERT_VALUES_EQUAL(competitor->Deadline, earlier);
+            UNIT_ASSERT(scheduler.SelectJob(4) == waiting.Get());
+            UNIT_ASSERT_VALUES_EQUAL(waiting->Deadline, scheduler.GetCbs(0, 0)->CbsDeadline);
+            scheduler.CompleteJob(4 + waiting->Cost, waiting.Get());
+            TSchedulerTest::Check(scheduler);
+        }
+    }
+
     Y_UNIT_TEST(EqualDeadlinesUseRegistrationOrder) {
         TScheduler scheduler;
         scheduler.SetIsBinLogEnabled(false);
@@ -296,7 +348,7 @@ Y_UNIT_TEST_SUITE(TForsetiOwnership) {
                 if (step % 73 == 0) {
                     auto* cbs = scheduler.GetCbs(focus / 10, focus % 10);
                     cbs->Weight = 1 + rng() % 10;
-                    scheduler.UpdateTotalWeight();
+                    scheduler.UpdateTotalWeight(now);
                     auto job = cbs->PeekTailJob();
                     if (job) {
                         const ui64 oldCost = job->Cost;

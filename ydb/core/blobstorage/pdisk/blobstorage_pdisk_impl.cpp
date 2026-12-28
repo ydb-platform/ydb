@@ -2130,10 +2130,17 @@ void TPDisk::UpdateCompactionArbiter() {
         CompactionAdmissionColorCached = color;
         CompactionArbiter->SetAdmissionColor(static_cast<NKikimrBlobStorage::TPDiskSpaceColor::E>(color), space, out);
     }
-    // Owner registration, removal and quota/reserve changes can alter effective
-    // headroom without changing the number of free physical chunks.
     CompactionArbiterForcedColor = GetForcedPDiskSpaceColorIcb();
-    CompactionArbiter->OnSpaceChanged(space, out);
+    // Only a change may open a round: the bids that answer it start the next cycle of the worker, so opening one on
+    // every cycle never ends while nobody has anything to compact. An owner, quota or reserve change that shows in
+    // neither the colour nor the number of free chunks waits for the next Dirty, which bidders repeat on their own.
+    const ui32 freeChunks = Keeper.GetFreeChunkCount();
+    const auto color = space.GetColor();
+    if (freeChunks != CompactionArbiterFreeChunks || color != CompactionArbiterColor) {
+        CompactionArbiterFreeChunks = freeChunks;
+        CompactionArbiterColor = color;
+        CompactionArbiter->OnSpaceChanged(space, out);
+    }
     SendCompactionArbiterOutbox(out);
 }
 
@@ -2936,7 +2943,7 @@ std::optional<TString> TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& c
     ConfigureCbs(ownerId, GateHugeUser, cfg.HugeWeight * bytesTotalWeight);
     ConfigureCbs(ownerId, GateSyncLog, cfg.SyncLogWeight * bytesTotalWeight);
     ConfigureCbs(ownerId, GateLow, cfg.LowReadWeight);
-    ForsetiScheduler.UpdateTotalWeight();
+    ForsetiScheduler.UpdateTotalWeight(ForsetiTimeNs);
     return {};
 }
 

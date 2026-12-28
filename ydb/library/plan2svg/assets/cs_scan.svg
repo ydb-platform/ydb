@@ -1,0 +1,98 @@
+<defs xmlns="http://www.w3.org/2000/svg">
+    <clipPath id="cs-grid"><path clip-rule="evenodd"/></clipPath>
+<style>
+    .cs-toggle { cursor:pointer; fill:#555 }
+    .cs-toggle[aria-expanded=true] path { transform-origin:7px 7px; transform:rotate(90deg) }
+    [data-cs-panel]:not(.cs-open) { display:none }
+    .cs { font:11px/18px Verdana,sans-serif; overflow-wrap:anywhere; background:white }
+    .cs-header { display:flex; flex-wrap:wrap; align-items:center; gap:2px 30px; background:var(--header); padding:3px 6px }
+    .cs-header > b:first-child { width:calc(var(--name-width) - 30px) }
+    .cs-row { display:grid; grid-template-columns:var(--cols); gap:3px; margin-top:2px }
+    .cs-row > * { min-width:0; padding:2px 5px; background:var(--bg) }
+    .cs-row > :nth-child(2), .cs-row > :nth-child(3) { padding-inline:2px; text-align:center }
+    .cs summary { cursor:pointer; list-style:none }
+    .cs summary::-webkit-details-marker { display:none }
+    .cs summary:hover > * { background:var(--header) }
+    .cs summary > b::before { content:"▸"; display:inline-block; width:12px }
+    .cs details[open] > summary > b::before { content:"▾" }
+    .cs .cs-step { padding-left:25px }
+    .cs-calls { background:var(--header); padding:1px 3px }
+    .cs-time { display:grid; grid-template-columns:auto 1fr minmax(52px,auto); column-gap:6px; align-content:start; text-align:right }
+    .cs-time > :nth-child(3n+1) { text-align:left }
+    .cs i { display:block; height:12px; margin:auto 0; background:#e4e4e4 }
+    .cs i i { height:100%; max-width:100%; background:#ababab }
+    .cs .cs-sources > i { height:4px; margin:3px }
+    .cs .cs-details { padding:0 }
+    .cs-details:not(:empty) { align-self:start; border:1px solid #656565 }
+    .cs-details > div + div, .cs .cs-values { border-top:2px solid white }
+    .cs-details > div:not(.cs-measurements,.cs-pair), .cs-pair > div > .cs-label, .cs-totals > div { padding:1px 5px }
+    .cs mark { background:#ece5f6; color:inherit; padding:1px 4px }
+    .cs-label { display:flex; justify-content:space-between; gap:10px }
+    .cs-pair, .cs-values, .cs-measurements { display:grid; gap:2px; background:white }
+    .cs-pair { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    .cs-pair > div, .cs-measurements > div { background:var(--bg) }
+    .cs-values { grid-template-columns:repeat(4,minmax(0,1fr)) }
+    .cs-measurements { grid-template-columns:minmax(0,2.7fr) repeat(4,minmax(0,1fr)) minmax(0,.8fr) }
+    .cs-values > *, .cs-measurements > * { padding:1px 4px; text-align:right }
+    .cs-measurements > :nth-child(6n+1) { text-align:left }
+    .cs-values b, .cs-measurements b { background:#e4e4e4 }
+    .cs span.cs-memory, .cs span.cs-input, .cs span.cs-output { padding:1px 5px }
+    .cs span.cs-memory, .cs-memory > span { background:var(--mem); color:white }
+    .cs span.cs-input, .cs-input > span { background:var(--input); color:white }
+    .cs span.cs-output, .cs-output > span { background:var(--output); color:white }
+</style>
+<script><![CDATA[
+window.addEventListener("load", () => {
+    const root = document.getElementById("cs-grid").ownerSVGElement;
+    const panels = root.querySelectorAll("[data-cs-panel]");
+    const layout = new ResizeObserver(entries => {
+        for (const {target} of entries) {
+            const panel = target.closest("svg");
+            const delta = target.offsetHeight - panel.height.baseVal.value;
+            if (delta) resize_nodes(panel, delta);
+        }
+    });
+    for (const button of root.querySelectorAll(".cs-toggle")) {
+        const stage = button.closest("svg");
+        const panel = stage.nextElementSibling;
+        const summary = panel.querySelector(".cs-header");
+        button.querySelector("title").textContent = Array.from(summary.children, field => field.textContent).join("\n");
+        layout.observe(panel.querySelector(".cs"));
+        const toggle = () => {
+            if (stage.classList.contains("folded")) toggle_fold(stage);
+            button.setAttribute("aria-expanded", String(panel.classList.toggle("cs-open")));
+        };
+        button.addEventListener("click", event => {
+            event.stopPropagation();
+            toggle();
+        });
+        button.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                toggle();
+            }
+        });
+    }
+
+    // Leave gaps in the query-wide timeline wherever a scan panel is open.
+    const grid = root.querySelector("#cs-grid path");
+    const updateGrid = () => {
+        let path = "M0 0H" + root.width.baseVal.value + "V" + root.height.baseVal.value + "H0Z";
+        for (const panel of panels) {
+            if (!panel.height.baseVal.value || panel.closest(".folded ~ svg")) continue;
+            const y = root.getScreenCTM().inverse().multiply(panel.getScreenCTM()).f;
+            path += "M0 " + y + "H" + root.width.baseVal.value + "v" + panel.height.baseVal.value + "H0Z";
+        }
+        grid.setAttribute("d", path);
+    };
+    for (const item of root.querySelectorAll(":scope > line, :scope > rect")) {
+        if (item.getAttribute("height") === root.getAttribute("height")) {
+            item.setAttribute("height", "100%");
+        }
+        item.setAttribute("clip-path", "url(#cs-grid)");
+    }
+    new MutationObserver(updateGrid).observe(root, {attributes:true, attributeFilter:["height"]});
+    updateGrid();
+});
+]]></script>
+</defs>

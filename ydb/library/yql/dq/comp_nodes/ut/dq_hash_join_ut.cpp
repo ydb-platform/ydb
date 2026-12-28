@@ -1207,6 +1207,51 @@ TJoinTestData InnerJoinNullKeysDoNotMatchByDefaultTestData() {
     return td;
 }
 
+TJoinTestData CompositeNullTupleKeyTestData(bool leftIsBuild) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TProgramBuilder& pb = *setup.PgmBuilder;
+    TType* idType = pb.NewDataType(NUdf::TDataType<i32>::Id);
+    TType* optInt = pb.NewOptionalType(idType);
+    TType* keyType = pb.NewTupleType({optInt, optInt});
+    const auto optI32 = [&](std::optional<i32> v) {
+        return v ? pb.NewOptional(pb.NewDataLiteral<i32>(*v)) : pb.NewEmptyOptional(optInt);
+    };
+    const auto key = [&](std::optional<i32> x, std::optional<i32> y) {
+        return pb.NewTuple({optI32(x), optI32(y)});
+    };
+    const auto makeList = [&](TType* rowType, TRuntimeNode::TList items) {
+        const auto list = pb.NewList(rowType, items);
+        return TypeAndValue{list.GetStaticType(), setup.BuildGraph(list)->GetValue()};
+    };
+
+    TRuntimeNode::TList leftRows = {
+        pb.NewTuple({optI32(std::nullopt), key(10, 0)}),
+        pb.NewTuple({optI32(2), key(std::nullopt, 2)}),
+        pb.NewTuple({optI32(3), key(30, 3)}),
+    };
+    TRuntimeNode::TList rightRows = {
+        pb.NewTuple({pb.NewDataLiteral<i32>(-1), key(10, 0)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-2), key(std::nullopt, 2)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-3), key(10, std::nullopt)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-5), key(std::nullopt, 3)}),
+    };
+
+    td.Left = makeList(pb.NewTupleType({optInt, keyType}), std::move(leftRows));
+    td.Right = makeList(pb.NewTupleType({idType, keyType}), std::move(rightRows));
+
+    td.Result = makeList(pb.NewTupleType({optInt, keyType, idType, keyType}), {
+        pb.NewTuple({optI32(std::nullopt), key(10, 0), pb.NewDataLiteral<i32>(-1), key(10, 0)}),
+    });
+
+    td.LeftKeyColmns = {1};
+    td.RightKeyColmns = {1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}, {1, EJoinSide::kRight}};
+    td.Kind = EJoinKind::Inner;
+    td.JoinSettings.BuildSide = leftIsBuild ? NMiniKQL::EBuildSide::Left : NMiniKQL::EBuildSide::Right;
+    return td;
+}
+
 // -0.0 matches +0.0 and any NaN matches any NaN, as EquateFloats does; -inf still differs from +inf.
 TJoinTestData InnerJoinDoubleKeysTestData() {
     TJoinTestData td;
@@ -3412,6 +3457,20 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
                     Test(NarrowNullBuildKeysTestData(kind, buildSide, allNullBuild), true);
                 }
             }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestTupleKeyWithNullPayloadFilter, BlockJoin) {
+        for (bool leftIsBuild : {false, true}) {
+            if (leftIsBuild && !BlockJoin) {
+                continue;
+            }
+            auto td = CompositeNullTupleKeyTestData(leftIsBuild);
+            td.LeftFilter = [setup = td.Setup.get()](TRuntimeNode::TList row) {
+                auto& pb = setup->GetDqProgramBuilder();
+                return pb.Not(pb.Exists(row[0]));
+            };
+            Test(std::move(td), BlockJoin);
         }
     }
 

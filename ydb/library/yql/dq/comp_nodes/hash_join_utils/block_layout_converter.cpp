@@ -61,6 +61,9 @@ struct IColumnDataExtractor {
     
     virtual ui32 GetElementSize() = 0;
     virtual NPackedTuple::EColumnSizeType GetElementSizeType() = 0;
+    NPackedTuple::EColumnRole GetColumnRole(NPackedTuple::EColumnRole role) const {
+        return role;
+    }
     virtual bool IsFloatingPoint() {
         return false;
     }
@@ -634,6 +637,7 @@ struct TColumnDataExtractorTraits {
 class TBlockLayoutConverter : public IBlockLayoutConverter {
     auto GetColumns_(const TVector<arrow::Datum>& columns, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) {
         Y_ENSURE(columns.size() == Extractors_.size());
+        IsBitmapNull_.resize(columns.size(), true);
 
         TVector<const ui8*> columnsData;
         TVector<const ui8*> columnsNullBitmap;
@@ -666,35 +670,8 @@ public:
         : Extractors_(std::move(extractors))
         , InnerMapping_(Extractors_.size())
         , RememberNullBitmaps_(rememberNullBitmaps)
-        , IsBitmapNull_(Extractors_.size(), true)
     {
-        Y_ENSURE(roles.size() == Extractors_.size());
-
-        ui32 colCounter = 0;
-        TVector<NPackedTuple::TColumnDesc> columnDescrs;
-        for (size_t i = 0; i < Extractors_.size(); ++i) {
-            auto& extractor = Extractors_[i];
-            auto& mapping = InnerMapping_[i];
-            auto prevSize = InnerExtractors_.size();
-            extractor->AppendInnerExtractors(InnerExtractors_);
-
-            for (size_t j = 0; j < InnerExtractors_.size() - prevSize; ++j) {
-                NPackedTuple::TColumnDesc descr;
-                descr.Role = roles[i];
-                columnDescrs.push_back(descr);
-                mapping.push_back(colCounter);
-                colCounter++;
-            }
-        }
-
-        for (size_t i = 0; i < columnDescrs.size(); ++i) {
-            auto& descr = columnDescrs[i];
-            descr.DataSize = InnerExtractors_[i]->GetElementSize();
-            descr.SizeType = InnerExtractors_[i]->GetElementSizeType();
-            descr.FloatingPoint = InnerExtractors_[i]->IsFloatingPoint();
-        }
-
-        TupleLayout_ = NPackedTuple::TTupleLayout::Create(columnDescrs);
+        TupleLayout_ = MakePackedTupleLayout(Extractors_, roles, InnerExtractors_, InnerMapping_);
     }
 
     void Pack(const TVector<arrow::Datum>& columns, TPackResult& packed) override {
@@ -754,7 +731,7 @@ public:
             }
 
             bool isBitmapNull = false;
-            if (RememberNullBitmaps_) {
+            if (RememberNullBitmaps_ && !IsBitmapNull_.empty()) {
                 isBitmapNull = IsBitmapNull_[i];
             }
             columns[i] = Extractors_[i]->ReserveArray(bytesCount, packed.NTuples, isBitmapNull);
@@ -806,7 +783,9 @@ IBlockLayoutConverter::TPtr MakeBlockLayoutConverter(
 {
     TVector<IColumnDataExtractor::TPtr> extractors;
 
-    for (auto type: types) {
+    for (auto* type : types) {
+        MKQL_ENSURE(GetHashJoinColumnLayout(type) != EHashJoinColumnLayout::Serialized,
+                    "Unsupported block hash join column type: " << PrintNode(type, true));
         extractors.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits>(typeInfoHelper, type, nullptr, pool));
     }
 

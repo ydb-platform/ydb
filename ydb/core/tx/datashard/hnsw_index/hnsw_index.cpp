@@ -25,9 +25,9 @@
 
 #include <cmath>
 #include <tuple>
-#include <queue>
 #include <cstring>
 #include <istream>
+#include <limits>
 #include <ostream>
 
 namespace NKikimr::NDataShard {
@@ -502,34 +502,56 @@ namespace NKikimr::NDataShard {
                 return result;
             }
 
-            std::unique_ptr<const similarity::Object> queryObj(
-                new similarity::Object(-1, -1, Graph->Dimension * sizeof(float), view.Data));
+            const similarity::Object queryObj(-1, -1, Graph->Dimension * sizeof(float), view.Data);
 
             // Dirty base nodes may hide live candidates, but a large journal
             // must never turn ANN into an ef ~= journal-size traversal.
             const size_t baseK = Min(k, Graph->Keys.size());
-            const size_t graphK = baseK + Min(Min(ChangeCount(), Graph->Keys.size() - baseK), Max<size_t>(k, efSearch));
-            similarity::KNNQuery<float> query(*Graph->Space, queryObj.get(), static_cast<unsigned>(Max<size_t>(graphK, 1)));
+            const bool hasJournal = !Changes->Rows.empty();
+            const size_t changeCount = ChangeCount();
+            const size_t graphK = baseK + Min(Min(changeCount, Graph->Keys.size() - baseK), Max<size_t>(k, efSearch));
+            similarity::KNNQuery<float> query(*Graph->Space, &queryObj, static_cast<unsigned>(Max<size_t>(graphK, 1)));
             std::vector<similarity::Hnsw<float>::ByteL2Result> byteCandidates;
             const bool exactByteDistances = Graph->Index && Graph->Index->SearchWithEf(&query, efSearch, &byteCandidates);
+            // Inner product uses the same dot product as SQL. For packed L2,
+            // SQL's float sum is also exact as long as every possible squared
+            // sum fits in the consecutive integer range of a float.
+            constexpr size_t MaxExactByteL2Dimensions =
+                (size_t{1} << std::numeric_limits<float>::digits) / (255 * 255);
+            result.ScoresMatchSql = !hasJournal
+                && (Graph->Settings.metric() == VectorIndexSettings::SIMILARITY_INNER_PRODUCT
+                    || (exactByteDistances && Graph->Dimension <= MaxExactByteL2Dimensions));
 
             // A double can represent every squared byte distance exactly and
             // compare it with the distance of a fractional journal vector.
-            using TCandidate = std::pair<double, TString>;
-            std::priority_queue<TCandidate> nearest;
+            struct TCandidate {
+                double Distance;
+                const TString* Key;
+
+                bool operator<(const TCandidate& other) const {
+                    return std::tie(Distance, *Key) < std::tie(other.Distance, *other.Key);
+                }
+            };
+            std::vector<TCandidate> nearest;
+            nearest.reserve(Min(k, size_t{64}));
             auto add = [&](const TString& key, double distance) {
                 if (std::isnan(distance)) { result.Covered = false; return; }
-                TCandidate candidate(distance, key);
-                if (nearest.size() < k) {
-                    nearest.push(std::move(candidate));
-                } else if (candidate < nearest.top()) {
-                    nearest.pop();
-                    nearest.push(std::move(candidate));
+                const TCandidate candidate{distance, &key};
+                if (!hasJournal) {
+                    nearest.push_back(candidate);
+                } else if (nearest.size() < k) {
+                    nearest.push_back(candidate);
+                    std::push_heap(nearest.begin(), nearest.end());
+                } else if (candidate < nearest.front()) {
+                    std::pop_heap(nearest.begin(), nearest.end());
+                    nearest.back() = candidate;
+                    std::push_heap(nearest.begin(), nearest.end());
                 }
             };
             size_t cleanGraphCandidates = 0;
             auto addGraph = [&](size_t idx, double distance) {
-                if (idx < Graph->Keys.size() && !Changes->Find(Graph->Keys[idx], readVersion, BaseVersion)) {
+                if (idx < Graph->Keys.size()
+                        && (!hasJournal || !Changes->Find(Graph->Keys[idx], readVersion, BaseVersion))) {
                     ++cleanGraphCandidates;
                     add(Graph->Keys[idx], distance);
                 }
@@ -539,8 +561,8 @@ namespace NKikimr::NDataShard {
                     addGraph(id, distance);
                 }
             } else {
-                // Clone the query's heap before destructively popping its rows.
-                std::unique_ptr<similarity::KNNQueue<float>> candidates(query.Result()->Clone());
+                // This search owns the query and consumes its result once.
+                auto* candidates = query.MutableResult();
                 while (!candidates->Empty()) {
                     const float distance = candidates->TopDistance();
                     const auto* object = candidates->Pop();
@@ -561,19 +583,25 @@ namespace NKikimr::NDataShard {
                 } else {
                     similarity::Object deltaObj(-1, -1, Graph->Dimension * sizeof(float), deltaView.Data);
                     const float distance = Graph->SquaredGraphDistances
-                        ? std::sqrt(similarity::HnswFloatL2SquaredDistance(*queryObj, deltaObj))
+                        ? std::sqrt(similarity::HnswFloatL2SquaredDistance(queryObj, deltaObj))
                         : query.DistanceObjLeft(&deltaObj);
                     add(key, distance);
                 }
             }
-            result.Results.reserve(nearest.size());
-            while (!nearest.empty()) {
-                const auto distance = nearest.top().first;
-                result.Results.emplace_back(nearest.top().second,
-                    static_cast<float>(exactByteDistances ? std::sqrt(distance) : distance));
-                nearest.pop();
+            if (hasJournal) {
+                std::sort_heap(nearest.begin(), nearest.end());
+            } else {
+                // The graph returned at most k results. Sort once using the
+                // same distance and key ordering as the journal merge.
+                std::sort(nearest.begin(), nearest.end());
             }
-            std::reverse(result.Results.begin(), result.Results.end());
+            result.Results.reserve(nearest.size());
+            for (const auto& [distance, key] : nearest) {
+                const float score = exactByteDistances
+                    ? (result.ScoresMatchSql ? std::sqrt(static_cast<float>(distance)) : static_cast<float>(std::sqrt(distance)))
+                    : static_cast<float>(distance);
+                result.Results.emplace_back(*key, score);
+            }
             return result;
         }
 
@@ -632,7 +660,7 @@ namespace NKikimr::NDataShard {
         }
 
         size_t ChangeCount() const {
-            return Changes->CountAfter(BaseVersion);
+            return Changes->Rows.empty() ? 0 : Changes->CountAfter(BaseVersion);
         }
 
         bool CanRead(TRowVersion version) const {

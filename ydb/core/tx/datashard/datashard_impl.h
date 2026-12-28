@@ -25,6 +25,7 @@
 #include "hnsw_index/hnsw_index_build_actor.h"
 #include "hnsw_index/hnsw_memory_tracker.h"
 #include "hnsw/cache/cache.h"
+#include <ydb/core/base/tablet_resolver.h>
 #include "incr_restore_scan.h"
 #include "datashard_tli.h"
 #include "multi_txids.h"
@@ -2179,6 +2180,9 @@ public:
 
     void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
     void Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&);
+    void Handle(TEvHnswCache::TEvBorrowLeaderGraph::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvHnswCache::TEvBorrowedLeaderGraph::TPtr& ev, const TActorContext&);
+    void Handle(TEvTabletResolver::TEvForwardResult::TPtr& ev, const TActorContext&);
 
     void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
         Y_ENSURE(HnswCacheMemoryTracker);
@@ -3365,13 +3369,24 @@ private:
     // Independent graphs, journals and build state keyed by local table and
     // logical index path id. Multiple indexes may use the same embedding column.
     //
-    // Committed leader writes maintain versioned per-key deltas. Followers
-    // build from their local rows and invalidate on changes to those rows.
+    struct TBorrowedHnswGraph {
+        std::weak_ptr<const THnswIndex> Graph;
+        std::shared_ptr<void> JournalReservation;
+        ui32 Generation = 0;
+        ui32 CheckpointStep = 0;
+    };
+
+    // Committed leader writes maintain versioned per-key deltas. A follower
+    // invalidates its private view on local row changes.
     struct THnswIndexCacheEntry {
         TString GraphKey;
         static constexpr ui64 PendingTransactionBytes = 256;
         ui32 LocalTid = 0;
         std::shared_ptr<NDataShard::THnswIndex> Index;
+        std::optional<TBorrowedHnswGraph> BorrowedGraph;
+        ui64 BorrowRequestId = 0;
+        ui32 BorrowFromStep = 0;
+        TInstant NextBorrowAttemptAt;
         ui64 RowCountAtBuild = 0;
         ui64 IndexSchemaVersion = 0;
         ui64 MemoryOwner = 0;
@@ -3444,6 +3459,10 @@ private:
     }
 
     bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    bool TryBorrowHnswGraph(THnswIndexCacheEntry& entry, const TUserTable& table, TPathId indexId);
+    std::shared_ptr<const THnswIndex> GetBorrowedHnswGraph(
+        const THnswIndexCacheEntry& entry, TRowVersion readVersion) const;
+    class TTxBorrowLeaderHnswGraph;
     static bool CanEvictHnswGraph(const THnswIndexCacheEntry* entry, const TString& key);
     void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
 
@@ -3472,6 +3491,11 @@ private:
     bool HnswCacheRegistrationComplete = false;
     bool HnswCacheRegistrationPending = false;
     ui64 NextHnswGraphId = 0;
+    ui64 NextHnswBorrowRequestId = 0;
+    ui64 HnswLeaderResolveId = 0;
+    ui32 HnswLeaderResolveGeneration = 0;
+    TActorId HnswLeaderActor;
+    TInstant NextHnswLeaderResolveAt;
     TTransQueue TransQueue;
     TOutReadSets OutReadSets;
     TPipeline Pipeline;
@@ -3988,6 +4012,7 @@ protected:
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
+            HFunc(TEvHnswCache::TEvBorrowLeaderGraph, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -4068,6 +4093,7 @@ protected:
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
+            HFunc(TEvHnswCache::TEvBorrowLeaderGraph, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
@@ -4197,6 +4223,8 @@ protected:
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
+            HFunc(TEvHnswCache::TEvBorrowedLeaderGraph, Handle);
+            HFunc(TEvTabletResolver::TEvForwardResult, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
         default:

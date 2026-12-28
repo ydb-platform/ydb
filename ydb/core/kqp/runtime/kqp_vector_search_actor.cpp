@@ -835,7 +835,12 @@ namespace NKikimr {
                 TIntrusivePtr<NActors::TProtoArenaHolder> arena;
                 const bool useFollowers = Settings.GetUseFollowers() && !(IsHnsw() && Snapshot.IsValid());
                 auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
-                const bool routeShards = UsesHnswShardRouting() && !parents.empty();
+                const bool hnswShardRouting = UsesHnswShardRouting();
+                if (src->GetUseFollowers() && IsHnsw()) {
+                    // Only a covered, unprefixed HNSW search can combine separate replica snapshots.
+                    src->SetAllowInconsistentReads(hnswShardRouting && PostingCovers);
+                }
+                const bool routeShards = hnswShardRouting && !parents.empty();
                 // Unprefixed indexes can have postings before there are centroids to route on.
                 const bool fullRange = !routeShards && IsUnprefixedHnsw();
                 if (fullRange) {

@@ -31,6 +31,8 @@ namespace NKikimr::NDataShard {
     struct THnswSearchResult {
         std::vector<std::pair<TString, float>> Results;
         bool Covered = true;
+        // The distances can be returned as SQL scores without fetching the vectors.
+        bool ScoresMatchSql = false;
     };
 
     // Owned by the tablet mailbox. Generations share committed history, never

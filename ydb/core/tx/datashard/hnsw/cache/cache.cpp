@@ -269,6 +269,22 @@ private:
         }
     }
 
+    void Handle(TEvHnswCache::TEvBorrowedLeaderGraph::TPtr& ev) {
+        auto reply = ev->Release();
+        if (!Enabled() || reply->Follower.NodeId() != SelfId().NodeId()) {
+            return;
+        }
+        auto* entry = Entries.FindPtr(reply->GraphKey);
+        const auto follower = reply->Follower;
+        if (!Clients.contains(follower) || !entry || entry->Owner != ev->Sender || !entry->Graph) {
+            return;
+        }
+        entry->LastAccess = TActivationContext::Monotonic();
+        reply->Graph = entry->Graph;
+        Counters->GetCounter("SharedAcquires", true)->Inc();
+        Send(follower, reply.Release());
+    }
+
     void HandleWakeup() {
         const auto now = TActivationContext::Monotonic();
         const bool enabled = Enabled();
@@ -332,6 +348,7 @@ private:
             hFunc(TEvHnswCache::TEvAcquire, Handle);
             hFunc(TEvHnswCache::TEvForget, Handle);
             hFunc(TEvHnswCache::TEvReclaimableChecked, Handle);
+            hFunc(TEvHnswCache::TEvBorrowedLeaderGraph, Handle);
             hFunc(NMemory::TEvConsumerRegistered, Handle);
             hFunc(NMemory::TEvConsumerLimit, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);

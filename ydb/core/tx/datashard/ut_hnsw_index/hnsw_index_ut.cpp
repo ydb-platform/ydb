@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+#include <ydb/library/yql/udfs/common/knn/knn-distance.h>
 #include <ydb/library/yql/udfs/common/knn/knn-serializer-shared.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -455,6 +456,41 @@ namespace NKikimr::NDataShard {
                 thread.join();
             }
             UNIT_ASSERT(correct);
+        }
+
+        Y_UNIT_TEST(ReportsSqlScoresOnlyForCompatibleKernels) {
+            for (const bool euclidean : {false, true}) {
+                using TSettings = Ydb::Table::VectorIndexSettings;
+                const auto settings = MakeSettings(euclidean ? TSettings::DISTANCE_EUCLIDEAN
+                    : TSettings::SIMILARITY_INNER_PRODUCT, TSettings::VECTOR_TYPE_FLOAT, 5);
+                const auto first = euclidean ? SerializeFloatVector({5, 6, 7, 8, 9})
+                    : SerializeFloatVector({4096, -4096, 0, 0, 1});
+                const auto target = euclidean ? SerializeFloatVector({9, 6, 1, 8, 9})
+                    : SerializeFloatVector({4096, 4096, 0, 0, 1});
+                const auto second = SerializeFloatVector({5, 9, 2, 8, 3});
+                const std::vector<std::pair<TString, TString>> rows{{"a", first}, {"b", second}};
+                TString error;
+                auto index = THnswIndex::Build(settings, rows, 1_MB, error, false, nullptr, std::make_shared<int>(0));
+                UNIT_ASSERT_C(index, error);
+                const auto result = index->Search(target, 2);
+                UNIT_ASSERT(result.Covered);
+                UNIT_ASSERT_VALUES_EQUAL(result.Results.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(result.ScoresMatchSql, !euclidean || NX86::HaveAVX2());
+                if (result.ScoresMatchSql) {
+                    for (const auto& [key, distance] : result.Results) {
+                        const auto& vector = key == "a" ? first : second;
+                        const auto expected = euclidean ? KnnDistance<float>::EuclideanDistance(vector, target)
+                            : KnnDistance<float>::DotProduct(vector, target);
+                        UNIT_ASSERT_VALUES_EQUAL(distance, euclidean ? expected.value() : -expected.value());
+                    }
+                }
+                if (euclidean) {
+                    const auto fractional = SerializeFloatVector({0.25f, 0, 0, 0, 0});
+                    UNIT_ASSERT(!index->Search(fractional, 2).ScoresMatchSql);
+                }
+                UNIT_ASSERT(index->Upsert("a", first));
+                UNIT_ASSERT(!index->Search(target, 2).ScoresMatchSql);
+            }
         }
 
         Y_UNIT_TEST(LosslessByteL2PreservesVersionedFloatUpdates) {

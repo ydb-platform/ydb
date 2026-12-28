@@ -7563,9 +7563,12 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
     }
 
     struct THnswLifecycleFixture {
+        using TMetric = Ydb::Table::VectorIndexSettings::Metric;
+
         TPortManager Ports;
         TTestHelper Helper;
         ui64 ReadId = 0;
+        const TMetric Metric;
 
         static TServerSettings Configure(TPortManager& ports, bool follower) {
             TServerSettings settings(ports.GetPort(2134));
@@ -7581,14 +7584,17 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }
 
         explicit THnswLifecycleFixture(bool follower = false, bool annotate = true,
-                bool shadow = false, ui64 minRows = 1)
+                bool shadow = false, ui64 minRows = 1,
+                TMetric metric = Ydb::Table::VectorIndexSettings::DISTANCE_COSINE)
             : Helper(Configure(Ports, follower), 1, follower)
+            , Metric(metric)
         {
             TVector<TShardedTableOptions::TColumn> columns = {{"key", "Uint32", true, false}, {"label", "Uint32", false, false},
                                                              {"emb", "String", false, false}};
             Helper.CreateCustomTable("hnsw-lifecycle", columns, annotate, {}, [&](auto& table) {
                 if (shadow) { table.MutablePartitionConfig()->SetShadowData(true); }
                 auto* settings = table.MutableLocalHnswIndex()->MutableHnswIndexDescription()->MutableSettings()->mutable_settings();
+                settings->set_metric(Metric);
                 settings->set_m(16);
                 settings->set_min_rows(minRows);
             });
@@ -7609,7 +7615,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
 
         Ydb::Table::VectorIndexSettings Settings() const {
             Ydb::Table::VectorIndexSettings settings;
-            settings.set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_COSINE);
+            settings.set_metric(Metric);
             settings.set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
             settings.set_vector_dimension(2);
             settings.set_min_rows(1);
@@ -9322,8 +9328,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
     }
 
-    Y_UNIT_TEST(HnswFollowerBuildsLocallyAndInvalidatesOnRedo) {
-        THnswLifecycleFixture fixture(true);
+    Y_UNIT_TEST_TWIN(HnswFollowerBorrowsLeaderGraphAndInvalidatesOnRedo, Euclidean) {
+        using TSettings = Ydb::Table::VectorIndexSettings;
+        THnswLifecycleFixture fixture(true, true, false, 1,
+            Euclidean ? TSettings::DISTANCE_EUCLIDEAN : TSettings::DISTANCE_COSINE);
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         // Put a valid vector past the first scan batch while keeping the graph small.
         ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
@@ -9356,23 +9364,60 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             const auto stats = follower->GetHnswIndexStats(table.LocalTid, id);
             UNIT_ASSERT(stats);
             UNIT_ASSERT_C(stats->CacheMisses || stats->CacheHits, "The follower read is ineligible for HNSW");
-            runtime.WaitFor("a graph readable at the follower edge", [&] {
-                return follower->GetHnswIndex(table.LocalTid, 3, fixture.Settings(), false,
-                    follower->GetHnswBuildVersion(), id) != nullptr;
+            std::shared_ptr<THnswIndex> graph;
+            // With follower stats disabled, the next read refreshes the MVCC edge.
+            runtime.WaitFor("the follower to replay the graph checkpoint", [&] {
+                graph = follower->GetHnswIndex(table.LocalTid, 3, fixture.Settings(), false, TRowVersion::Max(), id);
+                return bool(graph);
             }, TDuration::Minutes(5));
+            const auto leader = fixture.Index();
+            UNIT_ASSERT(leader && graph->SharesGraphWith(*leader));
             UNIT_ASSERT_VALUES_EQUAL(fixture.Read(expected)->Record.GetStats().GetRows(), 1u);
+            const auto ready = follower->GetHnswIndexStats(table.LocalTid, id);
+            UNIT_ASSERT(ready && ready->Ready);
+            UNIT_ASSERT_VALUES_EQUAL(ready->Builds, 0u);
+        };
+        auto readCovered = [&](ui32 expected, TRowVersion version = TRowVersion::Max()) {
+            auto request = fixture.Request(version);
+            request->Record.ClearColumns();
+            request->Record.AddColumns(1); // Primary key
+            request->Record.AddColumns(3); // Embedding used only to compute the score
+            auto* top = request->Record.MutableVectorTopK();
+            top->SetColumn(1);
+            top->SetReturnScores(true);
+            top->SetOmitVectorPayload(true);
+            const auto result = fixture.Helper.SendRead("hnsw-lifecycle", request.release());
+            fixture.Check(*result, expected);
+            UNIT_ASSERT(result->GetCells(0)[1].IsNull());
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetVectorScores(0), 0.0);
         };
         UNIT_ASSERT_GT(fixture.Read()->Record.GetStats().GetRows(), 1u);
         warm(1);
+        readCovered(1);
+        {
+            // A covered score can be computed without returning the embedding,
+            // but an additional non-key column still needs the ordinary read.
+            auto request = fixture.Request();
+            auto* top = request->Record.MutableVectorTopK();
+            top->SetReturnScores(true);
+            top->SetOmitVectorPayload(true);
+            const auto result = fixture.Helper.SendRead("hnsw-lifecycle", request.release());
+            fixture.Check(*result, 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->GetCells(0)[1].AsValue<ui32>(), 7u);
+            UNIT_ASSERT(result->GetCells(0)[2].IsNull());
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), 1u);
+        }
         UNIT_ASSERT(follower);
         const auto tid = follower->GetUserTables().begin()->second->LocalTid;
 
         // The idle follower must release its graph even without stats ticks.
-        const std::weak_ptr<THnswIndex> idle = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
-        UNIT_ASSERT(!idle.expired());
+        const auto idle = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
+        UNIT_ASSERT(idle);
         runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(false);
         runtime.SimulateSleep(TDuration::Seconds(6));
-        UNIT_ASSERT(idle.expired());
+        UNIT_ASSERT(!idle->CanRead(TRowVersion::Max()));
+        UNIT_ASSERT(!follower->GetHnswIndex(tid, 3, fixture.Settings(), false));
         runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(true);
         warm(1);
 
@@ -9389,9 +9434,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         runtime.SimulateSleep(TDuration::Seconds(2));
         UNIT_ASSERT(!first->CanRead(TRowVersion::Max()));
         warm(3);
+        readCovered(3);
+        readCovered(1, snapshot);
         const auto historical = fixture.Helper.SendRead("hnsw-lifecycle", fixture.Request(snapshot).release());
         fixture.Check(*historical, 1);
-        UNIT_ASSERT_GT(historical->Record.GetStats().GetRows(), 1u);
 
         const auto second = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
         UNIT_ASSERT(second && second != first);

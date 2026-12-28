@@ -505,6 +505,10 @@ namespace NKikimr::NDataShard {
                 Retry = true;
                 return true;
             }
+            if (InitialBuild && Self->IsFollower() && Self->TryBorrowHnswGraph(entry, *table, IndexId)) {
+                Retry = !entry.BorrowedGraph && --entry.InitialBuildAttemptsLeft;
+                return true;
+            }
             const ui64 limit = Self->GetHnswCacheMemoryLimit();
             if (!limit) {
                 Self->HnswCacheMemoryTracker->Request(Min(entry.RetryMemoryBytes, THnswCacheMemoryTracker::InitialBuildMemoryBytes),
@@ -622,6 +626,9 @@ namespace NKikimr::NDataShard {
         if (entry.Index && entry.Index->CanRead(readVersion)) {
             return entry.Index;
         }
+        if (auto graph = GetBorrowedHnswGraph(entry, readVersion)) {
+            return graph->CreateView(graph->GetBaseVersion(), entry.Changes);
+        }
         for (auto generation = entry.Retained.rbegin(); generation != entry.Retained.rend(); ++generation) {
             if ((*generation)->CanRead(readVersion)) {
                 return *generation;
@@ -643,6 +650,13 @@ namespace NKikimr::NDataShard {
         auto* entry = GetOrCreateHnswIndexEntry(localTid, indexId);
         if (!entry || entry->Building || entry->RebuildScheduled || entry->Index) {
             return;
+        }
+        if (entry->BorrowedGraph) {
+            if (!entry->BorrowedGraph->Graph.expired() && Executor()
+                    && entry->BorrowedGraph->Generation == Executor()->Generation()) {
+                return;
+            }
+            InvalidateHnswIndex(localTid, indexId);
         }
         if (IsFollower()) {
             // Pending builds need cleanup even before the first graph exists.
@@ -843,6 +857,8 @@ namespace NKikimr::NDataShard {
         entry.Changes = CreateTabletHnswChanges();
         entry.Changes->Valid = false;
         entry.Index.reset();
+        entry.BorrowedGraph.reset();
+        entry.BorrowRequestId = 0;
         entry.Retained.clear();
         entry.Generations.clear();
         entry.Pending.clear();
@@ -1071,7 +1087,14 @@ namespace NKikimr::NDataShard {
         const auto low = SnapshotManager.GetLowWatermark();
         const auto floor = GetHnswBuildVersion();
         THashMap<ui32, std::vector<TRowVersion>> readVersions;
-        ForEachHnswIndexEntry([&](ui32 tid, const TPathId&, auto& entry) {
+        ForEachHnswIndexEntry([&](ui32 tid, const TPathId& indexId, auto& entry) {
+            if (entry.BorrowedGraph) {
+                if (entry.BorrowedGraph->Graph.expired() || !Executor()
+                        || entry.BorrowedGraph->Generation != Executor()->Generation()) {
+                    InvalidateHnswIndex(tid, indexId);
+                }
+                return;
+            }
             if (entry.Changes->Valid) {
                 RefreshHnswSnapshotPins(entry);
             }
@@ -1297,7 +1320,7 @@ namespace NKikimr::NDataShard {
         if (!entry) {
             return {};
         }
-        return THnswIndexStats{bool(entry->Index), entry->Building,
+        return THnswIndexStats{bool(entry->Index) || bool(GetBorrowedHnswGraph(*entry, GetHnswBuildVersion())), entry->Building,
             HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetUsed(entry->MemoryOwner) : 0,
             entry->CacheHits, entry->CacheMisses, entry->Rebuilds, entry->Builds,
             entry->UnsupportedReads, entry->RangeFallbacks, entry->CandidateFallbacks};

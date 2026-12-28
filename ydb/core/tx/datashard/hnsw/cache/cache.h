@@ -25,6 +25,8 @@ struct TEvHnswCache {
         EvEvictIdleGraph,
         EvCheckReclaimable,
         EvReclaimableChecked,
+        EvBorrowLeaderGraph,
+        EvBorrowedLeaderGraph,
         EvEnd,
     };
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_HNSW_CACHE));
@@ -91,6 +93,33 @@ struct TEvHnswCache {
 
         ui64 Sample = 0;
         TVector<TGraph> Graphs;
+    };
+
+    struct TEvBorrowLeaderGraph : NActors::TEventLocal<TEvBorrowLeaderGraph, EvBorrowLeaderGraph> {
+        ui64 TabletId = 0;
+        ui32 LocalTid = 0;
+        TPathId IndexId;
+        ui64 SchemaVersion = 0;
+        ui64 RequestId = 0;
+        ui64 MemoryOwner = 0;
+        ui32 Generation = 0;
+        ui32 AppliedStep = 0;
+        Ydb::Table::VectorIndexSettings Settings;
+    };
+
+    struct TEvBorrowedLeaderGraph : NActors::TEventLocal<TEvBorrowedLeaderGraph, EvBorrowedLeaderGraph> {
+        NActors::TActorId Follower;
+        ui32 LocalTid = 0;
+        TPathId IndexId;
+        ui64 RequestId = 0;
+        ui32 Generation = 0;
+        ui32 CheckpointStep = 0;
+        TString GraphKey;
+        // The cache keeps the published view alive. Only active readers pin
+        // graph storage, so idle followers do not prevent eviction.
+        std::weak_ptr<const THnswIndex> Graph;
+        std::shared_ptr<THnswIndexChanges> Changes;
+        std::shared_ptr<void> JournalReservation;
     };
 };
 

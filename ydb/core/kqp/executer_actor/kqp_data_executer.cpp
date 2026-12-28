@@ -730,10 +730,10 @@ private:
     void PrepareVectorExecution() {
         VectorExecution = TKqpVectorExecution::Prepare(Request, TasksGraph, GetUserRequestContext(), bool(BufferActorId));
         if (VectorExecution) {
-            // Keep the same snapshot decision as the generic vector transform,
-            // whose inner reads discover the affected posting shards at runtime.
+            // The search actor resolves posting shards at runtime.
             TasksGraph.GetMeta().UnknownAffectedShardCount = true;
-            ImmediateTx = GetSnapshot().IsValid();
+            ImmediateTx = GetSnapshot().IsValid() || (VectorExecution->IsHnswSearch()
+                && AppData()->FeatureFlags.GetEnableHnswIndex());
             OnShardsResolve();
             return;
         }

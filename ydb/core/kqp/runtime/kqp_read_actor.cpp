@@ -673,6 +673,8 @@ public:
         ReadActorStateSpan.EndOk();
 
         auto keyDesc = std::move(request->ResultSet[0].KeyDescription);
+        const bool useSnapshotForHnswFanout = UseFollowers && Settings->HasVectorTopK()
+            && Settings->GetVectorTopK().HasHnswEfSearch() && !Settings->GetAllowInconsistentReads();
 
         if (keyDesc->GetPartitions().empty()) {
             TString error = TStringBuilder() << "No partitions to read from '" << Settings->GetTable().GetTablePath() << "'";
@@ -697,7 +699,7 @@ public:
                 PendingShards.PushBack(state.Release());
                 return;
             }
-        } else if (!Snapshot.IsValid() && !state->FollowerSnapshot.IsValid()
+        } else if (!useSnapshotForHnswFanout && !Snapshot.IsValid() && !state->FollowerSnapshot.IsValid()
                 && !Settings->HasLockTxId() && !Settings->GetAllowInconsistentReads()) {
             return RuntimeError("Inconsistent reads without locks", NDqProto::StatusIds::UNAVAILABLE);
         }
@@ -761,10 +763,6 @@ public:
                 {"rangesCount", ranges.size()},
                 {"pointsCount", points.size()});
 
-            auto newShard = MakeHolder<TShardState>(partition.ShardId);
-            // A split continues the original range at its own snapshot.
-            newShard->FollowerSnapshot = state->FollowerSnapshot;
-
             if (routeHnswShards) {
                 // Both partitions and centroid ranges are sorted by key.
                 for (; rangeIndex < hnswRoutingRanges.size(); ++rangeIndex) {
@@ -780,6 +778,8 @@ public:
                         continue;
                     }
                     if (comparison == 0) {
+                        auto newShard = MakeHolder<TShardState>(partition.ShardId);
+                        newShard->FollowerSnapshot = state->FollowerSnapshot;
                         newShard->AddRange(TSerializedTableRange(partitionRange));
                         newShards.push_back(std::move(newShard));
                     }
@@ -787,6 +787,10 @@ public:
                 }
                 continue;
             }
+
+            auto newShard = MakeHolder<TShardState>(partition.ShardId);
+            // A split continues the original range at its own snapshot.
+            newShard->FollowerSnapshot = state->FollowerSnapshot;
 
             if (state->HasRanges()) {
                 for (ui64 j = rangeIndex; j < ranges.size(); ++j) {
@@ -853,8 +857,7 @@ public:
             return;
         }
 
-        if (UseFollowers && newShards.size() > 1 && Settings->HasVectorTopK()
-                && Settings->GetVectorTopK().HasHnswEfSearch()) {
+        if (useSnapshotForHnswFanout && newShards.size() > 1) {
             // Posting rows can move between shards. Read them at one snapshot
             // on the leaders, including when a previously read shard splits.
             Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));

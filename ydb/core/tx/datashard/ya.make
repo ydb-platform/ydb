@@ -13,6 +13,7 @@ SRCS(
     datashard_failpoints.h
     datashard_impl.h
     hnsw_index/datashard_hnsw.cpp
+    hnsw_index/datashard_hnsw_sharing.cpp
     hnsw_index/hnsw_index_build_actor.cpp
     datashard_kqp.h
     datashard_locks_db.h

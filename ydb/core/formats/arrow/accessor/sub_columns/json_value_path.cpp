@@ -45,13 +45,21 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
         return TConclusionStatus::Fail(issues.ToOneLineString());
     }
 
+    // The parser reports byte columns within each line.
+    TVector<size_t> lineStartByteOffsets{0};
+    for (size_t bytePos = 0; bytePos < jsonPath.size(); ++bytePos) {
+        if (jsonPath[bytePos] == '\n') {
+            lineStartByteOffsets.push_back(bytePos + 1);
+        }
+    }
+
     NYql::NJsonPath::TJsonPathReader reader(path);
     auto it = &reader.ReadFirst();
     auto prevPos = jsonPath.size();
     TSplittedJsonPath result;
 
     while (it->Type == NYql::NJsonPath::EJsonPathItemType::MemberAccess || it->Type == NYql::NJsonPath::EJsonPathItemType::ArrayAccess) {
-        auto currentPos = it->Pos.Column;
+        auto currentPos = lineStartByteOffsets[it->Pos.Row - 1] + it->Pos.Column;
         if (settings.FillTypes) {
             result.PathTypes.push_back(it->Type);
         }

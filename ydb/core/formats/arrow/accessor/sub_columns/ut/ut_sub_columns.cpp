@@ -427,6 +427,33 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         }
     }
 
+    void CheckJsonPathRemainder(TStringBuf storedPath, TStringBuf path, TStringBuf expected) {
+        NSubColumns::TJsonPathAccessorTrie trie;
+        UNIT_ASSERT(trie.Insert(storedPath, TTrivialArray::BuildEmpty(std::make_shared<arrow::BinaryType>()), NSubColumns::EValueType::BinaryJson).IsSuccess());
+
+        auto accessorResult = trie.GetAccessor(path);
+        UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
+        auto accessor = accessorResult.DetachResult();
+        UNIT_ASSERT(accessor->IsValid());
+        UNIT_ASSERT_VALUES_EQUAL(accessor->GetRemainingPath(), expected);
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterNonAsciiKey) {
+        CheckJsonPathRemainder(R"($."ключ".a)", R"($."ключ".a[0])", "strict $[0]");
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterNonAsciiKey) {
+        CheckJsonPathRemainder(R"($."ключ")", R"($."ключ".a)", "strict $.a");
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterLineBreak) {
+        CheckJsonPathRemainder(R"($."ключ".a)", "$.\"ключ\"\n.a[0]", "strict $[0]");
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterCrLf) {
+        CheckJsonPathRemainder("$.a", "$.a\r\n.b", "strict $.b");
+    }
+
     std::shared_ptr<TTrivialArray> CreateTrivialArrayAccessor(TStringBuf data) {
         auto binaryJsonResult = NBinaryJson::SerializeToBinaryJson(data);
         UNIT_ASSERT(std::holds_alternative<NBinaryJson::TBinaryJson>(binaryJsonResult));

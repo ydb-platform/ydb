@@ -2,16 +2,11 @@
 
 #include "storage.h"
 
-#include <yql/essentials/core/file_storage/defs/downloader.h>
-
 #include <library/cpp/threading/future/future.h>
-#include <library/cpp/uri/http_url.h>
 
 #include <util/folder/path.h>
 #include <util/generic/ptr.h>
 #include <util/generic/string.h>
-
-#include <vector>
 
 namespace NYql {
 
@@ -36,17 +31,5 @@ public:
 };
 
 using TFileStoragePtr = TIntrusivePtr<IFileStorage>;
-
-// Will use auto-cleaned temporary directory if storagePath is empty
-TFileStoragePtr CreateFileStorage(const TFileStorageConfig& params, const std::vector<NFS::IDownloaderPtr>& downloaders = {});
-
-TFileStoragePtr WithAsync(TFileStoragePtr fs);
-
-inline TFileStoragePtr CreateAsyncFileStorage(const TFileStorageConfig& params, const std::vector<NFS::IDownloaderPtr>& downloaders = {}) {
-    return WithAsync(CreateFileStorage(params, downloaders));
-}
-
-void LoadFsConfigFromFile(TStringBuf path, TFileStorageConfig& params);
-void LoadFsConfigFromResource(TStringBuf path, TFileStorageConfig& params);
 
 } // namespace NYql

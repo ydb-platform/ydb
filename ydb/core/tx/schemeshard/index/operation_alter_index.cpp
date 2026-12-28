@@ -154,7 +154,8 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .NotUnderDeleting()
-                .IsTableIndex();
+                .IsTableIndex()
+                .NotUnderOperation();
 
             if (!context.IsAllowedPrivateTables) {
                 checks.IsCommonSensePath();

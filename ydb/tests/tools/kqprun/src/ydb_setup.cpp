@@ -6,12 +6,10 @@
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
 #include <ydb/core/cms/console/immediate_controls_configurator.h>
 #include <ydb/core/grpc_services/grpc_request_proxy.h>
+#include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
-#include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
 #include <ydb/core/testlib/basics/storage.h>
 #include <ydb/core/testlib/test_client.h>
-#include <ydb/core/tx/cdc_aggregator/public/events.h>
-#include <ydb/core/tx/cdc_aggregator/service/service.h>
 #include <ydb/core/tx/replication/service/service.h>
 
 #include <ydb/library/aws_init/aws.h>
@@ -586,9 +584,6 @@ private:
             const auto replication =
                 GetRuntime()->Register(NKikimr::NReplication::CreateReplicationService(), node, userPool, NActors::TMailboxType::HTSwap);
             GetRuntime()->RegisterService(NKikimr::NReplication::MakeReplicationServiceId(nodeId), replication, node);
-            const auto cdc =
-                GetRuntime()->Register(NKikimr::NCdcAggregator::CreateCdcAggregatorService(), node, userPool, NActors::TMailboxType::HTSwap);
-            GetRuntime()->RegisterService(NKikimr::NCdcAggregator::MakeCdcAggregatorServiceId(nodeId), cdc, node);
 
             // The basic runtime can send its control subscription before the tenant dispatcher exists.
             GetRuntime()->Register(NKikimr::NConsole::CreateImmediateControlsConfigurator(
@@ -715,7 +710,7 @@ public:
 
     NKikimr::NKqp::TEvKqp::TEvQueryResponse::TPtr SchemeQueryRequest(const TRequestOptions& query) {
         ui32 nodeIndex = GetNodeIndexForDatabase(query.Database);
-        auto event = MakeHolder<NKikimr::NKqp::TEvKqp::TEvQueryRequest>();
+        auto event = THolder(NActors::NewEvent<NKikimr::NKqp::TEvKqp::TEvQueryRequest>());
         FillQueryRequest(query, NKikimrKqp::QUERY_TYPE_SQL_DDL, nodeIndex, event->Record);
 
         return RunKqpProxyRequest<NKikimr::NKqp::TEvKqp::TEvQueryRequest, NKikimr::NKqp::TEvKqp::TEvQueryResponse>(std::move(event), nodeIndex);
@@ -723,7 +718,7 @@ public:
 
     NKikimr::NKqp::TEvKqp::TEvScriptResponse::TPtr ScriptRequest(const TScriptRequest& script) {
         ui32 nodeIndex = GetNodeIndexForDatabase(script.Options.Database);
-        auto event = MakeHolder<NKikimr::NKqp::TEvKqp::TEvScriptRequest>();
+        auto event = THolder(NActors::NewEvent<NKikimr::NKqp::TEvKqp::TEvScriptRequest>());
         event->RetryMapping = script.RetryMapping;
         FillQueryRequest(script.Options, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT, nodeIndex, event->Record);
 
@@ -742,7 +737,7 @@ public:
 
     NKikimr::NKqp::TEvKqp::TEvQueryResponse::TPtr YqlScriptRequest(const TRequestOptions& query) {
         ui32 nodeIndex = GetNodeIndexForDatabase(query.Database);
-        auto event = MakeHolder<NKikimr::NKqp::TEvKqp::TEvQueryRequest>();
+        auto event = THolder(NActors::NewEvent<NKikimr::NKqp::TEvKqp::TEvQueryRequest>());
         FillQueryRequest(query, NKikimrKqp::QUERY_TYPE_SQL_SCRIPT, nodeIndex, event->Record);
 
         return RunKqpProxyRequest<NKikimr::NKqp::TEvKqp::TEvQueryRequest, NKikimr::NKqp::TEvKqp::TEvQueryResponse>(
@@ -752,7 +747,7 @@ public:
     NKikimr::NKqp::TEvGetScriptExecutionOperationResponse::TPtr GetScriptExecutionOperationRequest(
         const TString& database, const TString& operation, const TString& userSID) const {
         NKikimr::NOperationId::TOperationId operationId(operation);
-        auto event = MakeHolder<NKikimr::NKqp::TEvGetScriptExecutionOperation>(GetDatabasePath(database), operationId, userSID);
+        auto event = THolder(NActors::NewEvent<NKikimr::NKqp::TEvGetScriptExecutionOperation>(GetDatabasePath(database), operationId, userSID));
 
         return RunKqpProxyRequest<NKikimr::NKqp::TEvGetScriptExecutionOperation, NKikimr::NKqp::TEvGetScriptExecutionOperationResponse>(
             std::move(event), database);
@@ -764,22 +759,19 @@ public:
         const auto executionId = NKikimr::NKqp::ScriptExecutionIdFromOperation(operation, error);
         Y_ENSURE(executionId, error);
 
-        ui32 nodeIndex = GetNodeIndexForDatabase(database);
-        NActors::TActorId edgeActor = GetRuntime()->AllocateEdgeActor(nodeIndex);
-        auto rowsLimit = Settings_.AppConfig.GetQueryServiceConfig().GetScriptResultRowsLimit();
-        auto sizeLimit = Settings_.AppConfig.GetQueryServiceConfig().GetScriptResultSizeLimit();
-        NActors::IActor* fetchActor = NKikimr::NKqp::CreateGetScriptExecutionResultActor(
-            edgeActor, GetDatabasePath(database), *executionId, userSID, resultSetId, 0, rowsLimit, sizeLimit, TInstant::Max());
+        const auto& config = Settings_.AppConfig.GetQueryServiceConfig();
+        auto event = THolder(NActors::NewEvent<NKikimr::NKqp::TEvFetchScriptResultsRequest>(GetDatabasePath(database), *executionId, userSID,
+            resultSetId, /* offset */ 0, config.GetScriptResultRowsLimit(), config.GetScriptResultSizeLimit(), TInstant::Max()));
 
-        GetRuntime()->Register(fetchActor, nodeIndex, GetRuntime()->GetAppData(nodeIndex).UserPoolId);
-
-        return GetRuntime()->GrabEdgeEvent<NKikimr::NKqp::TEvFetchScriptResultsResponse>(edgeActor);
+        return RunKqpProxyRequest<NKikimr::NKqp::TEvFetchScriptResultsRequest, NKikimr::NKqp::TEvFetchScriptResultsResponse>(
+            std::move(event), database);
     }
 
     NKikimr::NKqp::TEvForgetScriptExecutionOperationResponse::TPtr ForgetScriptExecutionOperationRequest(
         const TString& database, const TString& operation, const TString& userSID) const {
         NKikimr::NOperationId::TOperationId operationId(operation);
-        auto event = MakeHolder<NKikimr::NKqp::TEvForgetScriptExecutionOperation>(GetDatabasePath(database), operationId, userSID);
+        auto event =
+            THolder(NActors::NewEvent<NKikimr::NKqp::TEvForgetScriptExecutionOperation>(GetDatabasePath(database), operationId, userSID));
 
         return RunKqpProxyRequest<NKikimr::NKqp::TEvForgetScriptExecutionOperation, NKikimr::NKqp::TEvForgetScriptExecutionOperationResponse>(
             std::move(event), database);
@@ -788,7 +780,8 @@ public:
     NKikimr::NKqp::TEvCancelScriptExecutionOperationResponse::TPtr CancelScriptExecutionOperationRequest(
         const TString& database, const TString& operation, const TString& userSID) const {
         NKikimr::NOperationId::TOperationId operationId(operation);
-        auto event = MakeHolder<NKikimr::NKqp::TEvCancelScriptExecutionOperation>(GetDatabasePath(database), operationId, userSID);
+        auto event =
+            THolder(NActors::NewEvent<NKikimr::NKqp::TEvCancelScriptExecutionOperation>(GetDatabasePath(database), operationId, userSID));
 
         return RunKqpProxyRequest<NKikimr::NKqp::TEvCancelScriptExecutionOperation, NKikimr::NKqp::TEvCancelScriptExecutionOperationResponse>(
             std::move(event), database);
@@ -812,7 +805,7 @@ public:
         if (TraceUploader_) {
             // Query responses may precede the end of their parent actor spans.
             Sleep(TDuration::MilliSeconds(300));
-            auto event = std::make_unique<TTraceFileUploader::TEvFlush>();
+            auto event = NActors::MakeEventUnique<TTraceFileUploader::TEvFlush>();
             const auto future = event->Promise.GetFuture();
             GetRuntime()->GetActorSystem(0)->Send(*TraceUploader_, event.release());
             future.GetValueSync();
@@ -887,7 +880,7 @@ private:
         NActors::TActorId edgeActor = GetRuntime()->AllocateEdgeActor(nodeIndex);
         NActors::TActorId kqpProxy = NKikimr::NKqp::MakeKqpProxyID(GetRuntime()->GetNodeId(nodeIndex));
 
-        GetRuntime()->Send(new NActors::IEventHandle(
+        GetRuntime()->Send(NActors::IEventHandle::Create(
                                kqpProxy, edgeActor, event.Release(), 0, 0, nullptr, trace ? NewTraceId() : NWilson::TTraceId()), nodeIndex);
 
         return GetRuntime()->GrabEdgeEvent<TResponse>(edgeActor);
@@ -933,7 +926,7 @@ private:
 
     TQueryRequest GetQueryRequest(const TRequestOptions& query) {
         ui32 targetNodeIndex = GetNodeIndexForDatabase(query.Database);
-        auto event = std::make_unique<NKikimr::NKqp::TEvKqp::TEvQueryRequest>();
+        auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqp::TEvQueryRequest>();
         FillQueryRequest(query, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY, targetNodeIndex, event->Record);
 
         if (auto progressStatsPeriodMs = Settings_.AppConfig.GetQueryServiceConfig().GetProgressStatsPeriodMs()) {

@@ -28,7 +28,7 @@ struct TArrayBuilderTestData {
     NMiniKQL::TScopedAlloc Alloc;
     NMiniKQL::TTypeEnvironment Env;
     NMiniKQL::TProgramBuilder PgmBuilder;
-    NMiniKQL::TMemoryUsageInfo MemInfo;
+    NMiniKQL::TMemoryUsageHolder MemInfo;
     arrow::MemoryPool* const ArrowPool;
 };
 

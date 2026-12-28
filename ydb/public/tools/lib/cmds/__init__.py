@@ -467,8 +467,8 @@ def resolve_http_proxy_config(arguments):
     return config
 
 
-def deploy(arguments, actor_system_config=None):
-    """Deploy a cluster, optionally replacing actor-system defaults in a newly generated config."""
+def deploy(arguments, actor_system_config=None, table_service_config=None):
+    """Deploy a cluster, optionally overriding actor-system and table-service defaults in a new config."""
     initialize_working_dir(arguments)
     recipe = Recipe(arguments)
 
@@ -564,6 +564,7 @@ def deploy(arguments, actor_system_config=None):
         enforce_user_token_requirement=enforce_user_token_requirement,
         default_clusteradmin=default_clusteradmin,
         overrided_actor_system_config=actor_system_config,
+        table_service_config=table_service_config,
         **optionals
     )
 

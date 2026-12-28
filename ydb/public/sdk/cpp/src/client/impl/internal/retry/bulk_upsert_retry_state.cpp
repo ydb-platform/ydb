@@ -12,10 +12,6 @@ const TRetryOperationSettings& TBulkUpsertRetryState::Settings() const {
     return Settings_;
 }
 
-bool TBulkUpsertRetryState::HasBackup() const {
-    return Backup_.has_value();
-}
-
 void TBulkUpsertRetryState::CreateBackup(const Ydb::Table::BulkUpsertRequest& request) {
     const auto& rows = request.rows();
     Backup_.emplace(NYdb::TType(rows.type()), rows.value());

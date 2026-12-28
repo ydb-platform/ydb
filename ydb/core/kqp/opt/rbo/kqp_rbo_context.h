@@ -2,11 +2,13 @@
 
 #include "traces/kqp_rbo_trace_log.h"
 
+#include <ydb/core/kqp/common/udf_determinism/udf_determinism.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
 #include <ydb/core/kqp/opt/logical/kqp_opt_cbo.h>
 
 #include <library/cpp/json/writer/json_value.h>
 
+#include <functional>
 #include <optional>
 #include <utility>
 #include <util/generic/hash.h>
@@ -60,6 +62,7 @@ public:
     NYql::TTypeAnnotationContext& TypeCtx;
     NYql::IGraphTransformer& TypeAnnTransformer;
     const NMiniKQL::IFunctionRegistry& FuncRegistry;
+    NYql::TUdfDeterminism UdfDeterminism;
     NOpt::TKqpProviderContext CBOCtx;
     std::optional<NJson::TJsonValue> ExecutionJson;
     std::optional<NJson::TJsonValue> ExplainJson;
@@ -67,4 +70,11 @@ public:
     TRBOTraceLog TraceLog;
 };
 
+namespace NTesting {
+
+// Cache service tests inject optimizer outcomes and races in a single-threaded runtime.
+using TRboCacheHook = std::function<void(const TOptimizerInput&, TOptimizerCacheOutput&)>;
+inline thread_local const TRboCacheHook* RboCacheHook = nullptr;
+
+} // namespace NTesting
 } // namespace NKikimr::NKqp

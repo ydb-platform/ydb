@@ -217,8 +217,16 @@ int GetConstraintSignatureScore(const std::vector<EConstraintKind>& signature)
     return score;
 }
 
-bool CanOmitOrderBy(int keyPrefix, TRange<TOrderItem> orderItems, TRange<std::string> keyColumns)
+bool CanOmitOrderBy(
+    int keyPrefix,
+    TRange<TOrderItem> orderItems,
+    TRange<std::string> keyColumns,
+    bool mergeVersionedRows)
 {
+    if (!mergeVersionedRows) {
+        return false;
+    }
+
     for (const auto& item : orderItems) {
         if (item.Descending) {
             return false;

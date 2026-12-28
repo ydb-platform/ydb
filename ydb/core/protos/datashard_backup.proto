@@ -20,6 +20,20 @@ message TChecksumState {
     }
 }
 
+message TDataDigestState {
+    message TPending {
+        optional string UploadId = 1;
+        optional bytes Digest = 2;
+    }
+
+    oneof State {
+        // Saved with the intent to complete this multipart upload.
+        TPending Pending = 1;
+        // Saved with a successful backup or restore result.
+        bytes Confirmed = 2;
+    }
+}
+
 message TS3DownloadState {
     optional bytes EncryptedDeserializerState = 1 [(Ydb.sensitive) = true]; // Contains secure key
 
@@ -31,6 +45,9 @@ message TS3DownloadState {
         optional bool ChecksumComplete = 3;
     }
     optional TParquet Parquet = 2;
+
+    // Digest of the rows covered by this committed resume position.
+    optional bytes DataDigest = 4;
 }
 
 message TChangeMetadata {

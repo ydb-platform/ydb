@@ -77,6 +77,8 @@ PRAGMA RelativePathPrefix = "folder";
 SELECT * FROM test;
 ```
 
+{% if feature_bulk_tables and backend_name != "YDB" %}
+
 ### UseTablePrefixForEach {#use-table-prefix-for-each}
 
 | Value type | Default |
@@ -84,6 +86,12 @@ SELECT * FROM test;
 | Flag | false |
 
 EACH uses [TablePathPrefix](#table-path-prefix) for each list item.
+
+{% else %}
+
+<a id="use-table-prefix-for-each"></a>
+
+{% endif %}
 
 ### Warning {#warning}
 
@@ -158,19 +166,14 @@ StrictJoinKeyTypes is a [scoped](pragma.md#pragmascope) setting.
 
 {% endif %}
 
-### AnsiInForEmptyOrNullableItemsCollections
+### AnsiInForEmptyOrNullableItemsCollections {#ansiinforemptyornullableitemscollections}
 
-| Value type | Default |
-| --- | --- |
-| Flag | false |
+This pragma enables [ANSI semantics for `IN`](expressions.md#in-null) when comparing with `NULL` or processing an empty collection. Query Service uses these semantics by default. To enable them explicitly, specify `PRAGMA AnsiInForEmptyOrNullableItemsCollections;`. To explicitly select legacy behavior, specify `PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;`.
 
-This pragma brings the behavior of the `IN` operator in accordance with the standard when there's `NULL` in the left or right side of `IN`. The behavior of `IN` when on the right side there is a Tuple with elements of different types also changed. Examples:
+The pragma also affects comparisons against a tuple whose elements have different types. The following examples show differences from legacy behavior:
 
-`1 IN (2, 3, NULL) = NULL (was Just(False))`
-`NULL IN () = Just(False) (was NULL)`
-`(1, null) IN ((2, 2), (3, 3)) = Just(False) (was NULL)`
-
-For more information about the `IN` behavior when operands include `NULL`s, see [here](expressions.md#in). You can explicitly select the old behavior by specifying the pragma `DisableAnsiInForEmptyOrNullableItemsCollections`. If no pragma is set, then a warning is issued and the old version works.
+- `NULL IN ()` returns `FALSE`. In legacy mode, the result was `NULL`.
+- `(1, NULL) IN ((2, 2), (3, 3))` returns `FALSE`. In legacy mode, the result was `NULL`.
 
 ### AnsiRankForNullableKeys
 
@@ -262,6 +265,31 @@ UnicodeLiterals is a [scoped](pragma.md#pragmascope) setting.
 
 When this mode is enabled, a warning will be generated for string literals without suffixes like "foo"/'bar'/@@multiline@@. It can be suppressed by explicitly choosing the suffix `s` for the `String` type, or `u` for the `Utf8` type.
 WarnUntypedStringLiterals is a [scoped](pragma.md#pragmascope) setting.
+
+{% if backend_name != "YDB" %}
+
+### RuntimeLogLevel {#runtime-log-level}
+
+| Value type | Default |
+| --- | --- |
+| String, one of `Trace`, `Debug`, `Info`, `Notice`, `Warn`, `Error`, `Fatal` | `Info` |
+
+Allows you to change the logging level of calculations (for example, for UDFs) during query execution or at the stage of declaring the UDF signature.
+
+{% endif %}
+
+### SimplePg
+
+`SimplePg`/`DisableSimplePg`
+
+| Value Type | Default |
+| --- | --- |
+| Flag | false |
+
+When enabled, functions from the [SimplePg](../udf/list/simple_pg.md) module are imported into the global function scope.
+When disabled, the `SimplePg::` prefix is ​​required to call them.
+
+`SimplePg` is a [scoped](#pragmascope) setting.
 
 ### AllowDotInAlias
 
@@ -460,7 +488,7 @@ SELECT $foo;
 | ----- | ------------------------ |
 | 0     | Cost-based optimizer is disabled. |
 | 1     | Cost-based optimizer is disabled, but estimates are computed and available. |
-| 2     | Cost-based optimizer is enabled only for queries that include [column-oriented tables](../concepts/glossary.md#column-oriented-table). |
+| 2     | Cost-based optimizer is enabled only for queries that include [column-oriented tables](../../../concepts/glossary.md#column-oriented-table). |
 | 3     | Cost-based optimizer is enabled for all queries, but `LookupJoin` is preferred for row-oriented tables. |
 | 4     | Cost-based optimizer is enabled for all queries. |
 
@@ -524,6 +552,15 @@ Selecting a cluster for calculations that don't access tables.
 | Flag | false |
 
 Getting diagnostic information from YQL as an additional result of a query.
+
+{% if backend_name != "YDB" %}
+
+### `DebugPositions`
+
+Disable deduplication of expression evaluation that may lead to errors (`Ensure`/`Unwrap` or UDF call).
+This may result in slower query at the cost of increasing the precision of the position that will be tied to a runtime error.
+
+{% endif %}
 
 {% endif %}
 

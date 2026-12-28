@@ -34,7 +34,7 @@ bool TRowBatchWriter::Write(TRange<TUnversionedRow> rows)
     ReadyEvent_ = NewPromise<void>();
     ReadyEvent_.TrySetFrom(Underlying_->Write(std::move(block)));
 
-    return ReadyEvent_.IsSet() && ReadyEvent_.GetOrCrash().IsOK();
+    return ReadyEvent_.IsSetOK();
 }
 
 TFuture<void> TRowBatchWriter::GetReadyEvent()

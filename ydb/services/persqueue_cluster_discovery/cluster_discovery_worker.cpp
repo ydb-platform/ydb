@@ -1,5 +1,6 @@
 #include "cluster_discovery_worker.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_select.h>
 #include <ydb/services/persqueue_cluster_discovery/cluster_ordering/weighed_ordering.h>
 
@@ -160,6 +161,14 @@ public:
         return DatacenterClassifier->ClassifyAddress(address);
     }
 
+    static TVector<TClustersList::TCluster> LocalClusterOnly(const TClustersList& clustersList) {
+        TVector<TClustersList::TCluster> clusters;
+        if (clustersList.LocalCluster) {
+            clusters.push_back(*clustersList.LocalCluster);
+        }
+        return clusters;
+    }
+
     void Process() {
         auto* result = TEvDiscoverPQClustersRequest::AllocateResult<DiscoverClustersResult>(Request);
 
@@ -177,13 +186,21 @@ public:
                 IsInfracloudClient = true;
             }
 
-            const auto& visibleClusters = ClustersList->GetClusters(authority);
-            const TString account = AccountNameFromDatabase(Request->GetDatabaseName().GetOrElse(TString()));
-            const auto& readClusters = ClustersList->GetReadClusters(account);
+            if (AppData(Ctx())->FeatureFlags.GetEnablePQClusterDiscoveryLocalOnly()) {
+                const auto localClusters = LocalClusterOnly(*ClustersList);
+                statusCode = ProcessWriteSessions(localClusters, *result);
+                if (statusCode == Ydb::StatusIds::SUCCESS) {
+                    statusCode = ProcessReadSessions(localClusters, *result);
+                }
+            } else {
+                const auto& visibleClusters = ClustersList->GetClusters(authority);
+                const TString account = AccountNameFromDatabase(Request->GetDatabaseName().GetOrElse(TString()));
+                const auto& readClusters = ClustersList->GetReadClusters(account);
 
-            statusCode = ProcessWriteSessions(visibleClusters, *result);
-            if (statusCode == Ydb::StatusIds::SUCCESS) {
-                statusCode = ProcessReadSessions(readClusters, *result);
+                statusCode = ProcessWriteSessions(visibleClusters, *result);
+                if (statusCode == Ydb::StatusIds::SUCCESS) {
+                    statusCode = ProcessReadSessions(readClusters, *result);
+                }
             }
 
             result->set_version(ClustersList->Version);

@@ -5,8 +5,9 @@ import health as health_mod
 import logging
 import unittest
 
-from unittest.mock import patch
 from concurrent.futures import Future
+from subprocess import CompletedProcess, TimeoutExpired
+from unittest.mock import call, patch
 
 
 # Add custom TRACE log level (lower than DEBUG)
@@ -34,10 +35,12 @@ class TestAsyncHealthcheckRunner(unittest.TestCase):
             'pile1': ['host1', 'host2', 'host3'],
             'pile2': ['host1', 'host2', 'host3'],
         }
-        self.runner = health_mod.AsyncHealthcheckRunner(path_to_cli='cli', initial_piles=self.initial_piles, use_https=False)
+        self.runner = health_mod.AsyncHealthcheckRunner(path_to_cli='cli', initial_piles=self.initial_piles)
+        self.runner._pile_list_uses_columns = True
+        self.addCleanup(self.runner.stop)
 
     def _make_health_side_effect(self, responses_by_pile):
-        def side_effect(pile_name, endpoints, executor, use_https=False):
+        def side_effect(path_to_cli, pile_name, endpoints, executor, ydb_auth_opts=None):
             results_map = {}
             for ep in endpoints:
                 state, bad_list = responses_by_pile[pile_name].get(ep, ('GOOD', []))
@@ -46,7 +49,7 @@ class TestAsyncHealthcheckRunner(unittest.TestCase):
         return side_effect
 
     def _make_admin_side_effect(self, generation, states_map):
-        def side_effect(path_to_cli, endpoints, executor):
+        def side_effect(path_to_cli, endpoints, executor, ydb_auth_opts=None, *, use_columns):
             piles = {name: health_mod.PileAdminItem(name, state) for name, state in states_map.items()}
             return make_completed_future(health_mod.PileAdminStates(generation, piles))
         return side_effect
@@ -149,7 +152,9 @@ class TestAsyncHealthcheckRunner(unittest.TestCase):
         self.assertEqual(state['pile2'].admin_states.piles['pile2'].admin_reported_state, 'SYNCHRONIZED')
 
         # New runner to test vice versa mapping cleanly
-        runner2 = health_mod.AsyncHealthcheckRunner(path_to_cli='cli', initial_piles=self.initial_piles, use_https=False)
+        runner2 = health_mod.AsyncHealthcheckRunner(path_to_cli='cli', initial_piles=self.initial_piles)
+        runner2._pile_list_uses_columns = True
+        self.addCleanup(runner2.stop)
         with patch.object(health_mod, '_async_pile_health_check', side_effect=self._make_health_side_effect({
             'pile1': {ep: ('GOOD', []) for ep in self.initial_piles['pile1']},
             'pile2': {ep: ('GOOD', []) for ep in self.initial_piles['pile2']},
@@ -178,6 +183,115 @@ class TestAsyncHealthcheckRunner(unittest.TestCase):
         state = self.runner.get_health_state()
         self.assertEqual(state['pile1'].admin_states.generation, 2)
         self.assertEqual(state['pile2'].admin_states.generation, 2)
+
+
+class TestPileListPolling(unittest.TestCase):
+    def setUp(self):
+        self.endpoints = ["host1", "host2"]
+        self.auth_opts = ["--profile", "observer"]
+        self.runner = health_mod.AsyncHealthcheckRunner("cli", {"pile1": self.endpoints}, ydb_auth_opts=self.auth_opts)
+        self.addCleanup(self.runner.stop)
+        health = health_mod.PileHealth(
+            "pile1", {endpoint: health_mod.EndpointHealthCheckResult("GOOD", []) for endpoint in self.endpoints}
+        )
+        self.runner._pile_world_views["pile1"].health = health
+
+    def test_colored_help_selects_projected_polling(self):
+        csv_result = CompletedProcess(
+            "cli", 0, stdout=b'Pile,PileState,Generation\n"pile,1",PRIMARY,42\n,NOT_PROVISIONED,42\n'
+        )
+        help_result = CompletedProcess("cli", 0, b"  \x1b[1;32m--columns\x1b[0m COLUMN,...\n")
+        with patch.object(health_mod.subprocess, "run", return_value=help_result) as help_call:
+            with patch.object(health_mod, "execute_cli_command_parallel", side_effect=[csv_result, None]) as poll:
+                self.runner._update_pile_lists()
+                self.runner._update_pile_lists()
+
+        help_call.assert_called_once()
+        cmd = ["admin", "cluster", "bridge", "list", "piles", "--format", "csv", "--columns", "Pile,PileState,Generation"]
+        self.assertEqual(poll.call_args_list, [call("cli", cmd, self.endpoints, ydb_auth_opts=self.auth_opts)] * 2)
+        state = self.runner.get_health_state()["pile1"].admin_states
+        self.assertEqual(state.generation, 42)
+        self.assertEqual(state.piles["pile,1"].admin_reported_state, "PRIMARY")
+        self.assertEqual(state.piles[""].admin_reported_state, "INACTIVE")
+
+    def test_legacy_cli_keeps_json_polling(self):
+        json_result = CompletedProcess(
+            "cli", 0, stdout=b'{"generation": 42, "piles": [{"pile_name": "pile1", "state": "PRIMARY"}]}'
+        )
+        with patch.object(health_mod.subprocess, "run", return_value=CompletedProcess("cli", 0, b"  --detailed\n")) as help_call:
+            with patch.object(health_mod, "execute_cli_command_parallel", return_value=json_result) as poll:
+                self.runner._update_pile_lists()
+                self.runner._update_pile_lists()
+
+        help_call.assert_called_once()
+        cmd = ["admin", "cluster", "bridge", "list", "--format=json"]
+        self.assertEqual(poll.call_args_list, [call("cli", cmd, self.endpoints, ydb_auth_opts=self.auth_opts)] * 2)
+        state = self.runner.get_health_state()["pile1"].admin_states
+        self.assertEqual(state.generation, 42)
+        self.assertEqual(state.piles["pile1"].admin_reported_state, "PRIMARY")
+
+    def test_legacy_cli_recovers_after_help_timeout(self):
+        help_results = [TimeoutExpired("cli", 10), CompletedProcess("cli", 0, b"  --detailed\n")]
+        json_result = CompletedProcess(
+            "cli", 0, stdout=b'{"generation": 42, "piles": [{"pile_name": "pile1", "state": "PRIMARY"}]}'
+        )
+        with patch.object(health_mod.time, "monotonic", return_value=100.0) as clock:
+            with patch.object(health_mod.subprocess, "run", side_effect=help_results) as help_call:
+                with patch.object(health_mod, "execute_cli_command_parallel", side_effect=[None, None, json_result]) as poll:
+                    with self.assertLogs(health_mod.logger, level="WARNING"):
+                        self.runner._update_pile_lists()
+                    clock.return_value += health_mod.PILES_REFRESH_INTERVAL_SECONDS
+                    self.runner._update_pile_lists()
+                    help_call.assert_called_once()
+
+                    clock.return_value = 100.0 + health_mod.PILE_LIST_PROBE_RETRY_SECONDS
+                    self.runner._update_pile_lists()
+
+        self.assertEqual(help_call.call_count, 2)
+        projected = ["admin", "cluster", "bridge", "list", "piles", "--format", "csv", "--columns", "Pile,PileState,Generation"]
+        legacy = ["admin", "cluster", "bridge", "list", "--format=json"]
+        self.assertEqual(poll.call_args_list, [
+            call("cli", projected, self.endpoints, ydb_auth_opts=self.auth_opts),
+            call("cli", projected, self.endpoints, ydb_auth_opts=self.auth_opts),
+            call("cli", legacy, self.endpoints, ydb_auth_opts=self.auth_opts),
+        ])
+        state = self.runner.get_health_state()["pile1"].admin_states
+        self.assertEqual(state.generation, 42)
+        self.assertEqual(state.piles["pile1"].admin_reported_state, "PRIMARY")
+
+    def test_successful_csv_stops_help_retries(self):
+        csv_result = CompletedProcess("cli", 0, stdout=b"Pile,PileState,Generation\npile1,PRIMARY,42\n")
+        with patch.object(health_mod.time, "monotonic", return_value=100.0) as clock:
+            with patch.object(health_mod.subprocess, "run", side_effect=TimeoutExpired("cli", 10)) as help_call:
+                with patch.object(health_mod, "execute_cli_command_parallel", return_value=csv_result) as poll:
+                    with self.assertLogs(health_mod.logger, level="WARNING"):
+                        self.runner._update_pile_lists()
+                    clock.return_value += health_mod.PILE_LIST_PROBE_RETRY_SECONDS + 1
+                    self.runner._update_pile_lists()
+
+        help_call.assert_called_once()
+        cmd = ["admin", "cluster", "bridge", "list", "piles", "--format", "csv", "--columns", "Pile,PileState,Generation"]
+        self.assertEqual(poll.call_args_list, [call("cli", cmd, self.endpoints, ydb_auth_opts=self.auth_opts)] * 2)
+        state = self.runner.get_health_state()["pile1"].admin_states
+        self.assertEqual(state.generation, 42)
+
+    def test_empty_or_inconsistent_csv_is_ignored(self):
+        header = b"Pile,PileState,Generation\n"
+        outputs = [
+            header + b"pile1,PRIMARY,42\n",
+            header + b"pile1,PRIMARY,43\npile2,SYNCHRONIZED,44\n",
+            header,
+        ]
+        self.runner._pile_list_uses_columns = True
+        with patch.object(
+            health_mod, "execute_cli_command_parallel",
+            side_effect=[CompletedProcess("cli", 0, stdout) for stdout in outputs],
+        ):
+            for _ in outputs:
+                self.runner._update_pile_lists()
+                state = self.runner.get_health_state()["pile1"].admin_states
+                self.assertEqual(state.generation, 42)
+                self.assertEqual(list(state.piles), ["pile1"])
 
 
 if __name__ == '__main__':

@@ -4,8 +4,31 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_multi_map.h>
 #include <util/generic/hash_set.h>
+#include <util/system/types.h>
 
 namespace NYql {
+
+// Fibonacci hashing spreads changes in low bits into high bits.
+// Multiplication by an odd constant is reversible modulo 2^64.
+// https://probablydance.com/2018/06/16/fibonacci-hashing-the-optimization-that-the-world-forgot-or-a-better-alternative-to-integer-modulo/
+constexpr ui64 FibbonacciHash(ui64 value) {
+    return value * 11400714819323198485ULL;
+}
+
+// Addition, XOR-shifts and multiplication by odd constants are invertible
+// modulo 2^64, so this transformation is reversible.
+// Needed to achieve unbiased distribution for bit-sensitive application like HLL,
+// as opposed to raw collision minimization.
+// https://github.com/lemire/testingRNG/blob/master/source/splitmix64.h#L45
+constexpr ui64 SplitMix(ui64 value) {
+    constexpr ui64 GoldenGamma = 0x9e3779b97f4a7c15ULL;
+    constexpr ui64 C1 = 0xbf58476d1ce4e5b9ULL;
+    constexpr ui64 C2 = 0x94d049bb133111ebULL;
+    value += GoldenGamma;
+    value = (value ^ (value >> 30)) * C1;
+    value = (value ^ (value >> 27)) * C2;
+    return value ^ (value >> 31);
+}
 
 #ifndef NDEBUG
 size_t VaryingHash(size_t src);

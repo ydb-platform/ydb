@@ -17,6 +17,7 @@ IF (OS_LINUX)
         contrib/libs/protobuf
         library/cpp/containers/absl
         library/cpp/monlib/dynamic_counters
+        library/cpp/threading/bounded_queue
         library/cpp/threading/queue
     )
 
@@ -45,6 +46,7 @@ RECURSE(
 
 RECURSE_FOR_TESTS(
     ut
+    ut_madvise
     ut_mem_pool_limit_32
     ut_mem_pool_limit_128
 )

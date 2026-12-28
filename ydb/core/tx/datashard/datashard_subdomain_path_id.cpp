@@ -1,6 +1,8 @@
 #include "datashard_impl.h"
 
 #include <ydb/core/actorlib_impl/long_timer.h>
+#include <ydb/core/base/subdomain.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 
 #include <util/random/random.h>
 
@@ -37,6 +39,8 @@ public:
     { }
 
     TTxType GetTxType() const override { return TXTYPE_PERSIST_SUBDOMAIN_PATH_ID; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Self->CurrentSchemeShardId == SchemeShardId &&
@@ -142,21 +146,43 @@ void TDataShard::StartWatchingSubDomainPathId() {
     }
 }
 
+TString TDataShard::RecordSubDomainSpaceRejection(bool dataEvent) const {
+    const bool quota = IsSubDomainDiskQuotaExceeded();
+    const bool storage = IsSubDomainStorageSpaceExhausted();
+    IncCounter(COUNTER_DATABASE_SPACE_REJECTED);
+    if (quota || !storage) {
+        IncCounter(dataEvent ? COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED : COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+    }
+    if (storage) {
+        IncCounter(dataEvent ? COUNTER_WRITE_DATABASE_STORAGE_SPACE_EXHAUSTED : COUNTER_PREPARE_DATABASE_STORAGE_SPACE_EXHAUSTED);
+    }
+    if (!quota && !storage) {
+        return "Cannot perform writes: database is out of disk space";
+    }
+    return NKikimr::NEvWrite::NErrorCodes::DatabaseSpaceErrorMessage(quota, storage);
+}
+
 class TDataShard::TTxPersistSubDomainOutOfSpace : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 public:
-    TTxPersistSubDomainOutOfSpace(TDataShard* self, bool outOfSpace)
+    TTxPersistSubDomainOutOfSpace(TDataShard* self, bool outOfSpace, ui64 reasons)
         : TTransactionBase(self)
         , OutOfSpace(outOfSpace)
+        , Reasons(reasons)
     { }
 
     TTxType GetTxType() const override { return TXTYPE_PERSIST_SUBDOMAIN_OUT_OF_SPACE; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
 
-        if (Self->SubDomainOutOfSpace != OutOfSpace) {
-            Self->PersistSys(db, Schema::Sys_SubDomainOutOfSpace, ui64(OutOfSpace ? 1 : 0));
+        if (Self->SubDomainOutOfSpace != OutOfSpace || Self->SubDomainSpaceReasons != Reasons) {
+            Self->PersistSys(db, Schema::Sys_SubDomainOutOfSpace, OutOfSpace);
+            Self->PersistSys(db, Schema::Sys_SubDomainSpaceReasons, Reasons);
+            Self->PersistSys(db, Schema::Sys_SubDomainSpaceReasonsGeneration, Self->Generation());
             Self->SubDomainOutOfSpace = OutOfSpace;
+            Self->SubDomainSpaceReasons = Reasons;
         }
 
         return true;
@@ -168,6 +194,7 @@ public:
 
 private:
     const bool OutOfSpace;
+    const ui64 Reasons;
 };
 
 class TDataShard::TTxPersistSubDomainTablesMetricsLevel : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -178,6 +205,8 @@ public:
     { }
 
     TTxType GetTxType() const override { return TXTYPE_PERSIST_SUBDOMAIN_TABLES_METRICS_LEVEL; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
@@ -203,14 +232,20 @@ void TDataShard::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev, 
     if (SubDomainPathId && msg->PathId == *SubDomainPathId) {
         const auto& domainDescription = msg->Result->GetPathDescription().GetDomainDescription();
 
-        const bool outOfSpace = domainDescription.GetDomainState().GetDiskQuotaExceeded();
+        const auto& state = domainDescription.GetDomainState();
+        const auto [quota, storage] = GetDatabaseSpaceErrors(state);
+        const bool outOfSpace = quota || storage;
+        const ui64 reasons = state.GetStorageSpaceExhausted() && !storage
+            ? 0
+            : (quota ? DiskQuotaExceeded : 0) | (storage ? StorageSpaceExhausted : 0);
 
         YDB_LOG_DEBUG_CTX(ctx, "Discovered subdomain state",
             {"pathId", msg->PathId},
             {"outOfSpace", outOfSpace},
+            {"spaceReasons", reasons},
             {"tabletId", TabletID()});
 
-        Execute(new TTxPersistSubDomainOutOfSpace(this, outOfSpace), ctx);
+        Execute(new TTxPersistSubDomainOutOfSpace(this, outOfSpace, reasons), ctx);
 
         // Persisted so that a restart keeps emitting detailed metrics without
         // waiting for the next subdomain publish.

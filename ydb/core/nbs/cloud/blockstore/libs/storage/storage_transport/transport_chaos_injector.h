@@ -4,11 +4,13 @@
 
 #include <library/cpp/threading/hot_swap/hot_swap.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 #include <util/system/mutex.h>
 
 #include <memory>
+#include <optional>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
@@ -30,6 +32,12 @@ public:
 
     // Returns true when nodeId is disabled.
     [[nodiscard]] bool IsNodeDisabled(ui32 nodeId) const override;
+
+    // Delivers subsequent direct writes to nodeId and loses their replies.
+    void LoseWriteRepliesFromNode(ui32 nodeId) override;
+
+    // Returns true when the replies to direct writes to nodeId are lost.
+    [[nodiscard]] bool AreWriteRepliesLost(ui32 nodeId) const override;
 
     // Arms a fault rule; armed rules are listed by GetFaultRules.
     void ArmFaultRule(TFaultRule rule) override;
@@ -123,9 +131,16 @@ public:
         const THostConnection& connection) override;
 
 private:
-    struct TDisabledNodes: public TAtomicRefCount<TDisabledNodes>
+    // A node is in at most one of these modes; the default is enabled.
+    enum class ENodeMode
     {
-        THashSet<ui32> NodeIds;
+        Disabled,           // Requests to the node fail with undelivery.
+        WriteRepliesLost,   // Direct writes land, their replies are lost.
+    };
+
+    struct TNodeModes: public TAtomicRefCount<TNodeModes>
+    {
+        THashMap<ui32, ENodeMode> Modes;
     };
 
     struct TFaultRules: public TAtomicRefCount<TFaultRules>
@@ -133,9 +148,14 @@ private:
         TVector<TFaultRule> Items;
     };
 
+    // Returns the node mode, or nothing when the node is enabled.
+    [[nodiscard]] std::optional<ENodeMode> GetNodeMode(ui32 nodeId) const;
+    // Sets the node mode, or clears it (enabled), in one atomic store.
+    void SetNodeMode(ui32 nodeId, std::optional<ENodeMode> mode);
+
     const TStorageTransportPtr UnderlyingTransport;
 
-    THotSwap<TDisabledNodes> DisabledNodes{MakeIntrusive<TDisabledNodes>()};
+    THotSwap<TNodeModes> NodeModes{MakeIntrusive<TNodeModes>()};
 
     // Serializes writers of FaultRules. THotSwap replaces the pointer
     // without compare-and-swap, so concurrent stores lose updates.

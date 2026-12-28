@@ -100,8 +100,8 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             payload.MutableStorageConfig()->CopyFrom(peerConfig);
             THashMap<TString, TString> params;
             UNIT_ASSERT(payload.SerializeToString(&params["distconf"]));
-            env.Runtime->Send(new IEventHandle(connectionChecker, edge,
-                new TEvInterconnect::TEvCheckIncomingConnection(9, std::move(params))), 1);
+            env.Runtime->Send(IEventHandle::Create(connectionChecker, edge,
+                NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnection>(9, std::move(params))), 1);
             return WaitReply<TEvInterconnect::TEvCheckIncomingConnectionResult>(env, edge, "bridge handshake after a pile crash");
         };
         const auto response = checkConnection(*lastCommittedConfig);
@@ -199,7 +199,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         auto put = [&](TString data) {
             const TLogoBlobID id(100500, 1, blobs.size() + 1, 0, data.size(), 0);
             runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvPut(id, data,
+                SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data,
                     runtime->GetClock() + TDuration::Seconds(30)));
             });
             auto response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(sender, false,
@@ -209,7 +209,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             blobs.emplace_back(id, std::move(data));
         };
         auto checkData = [&](ui32 readGroupId, ui32 nodeId, bool rejoined = true) {
-            runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), sender,
+            runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender,
                 new TEvNodeWardenQueryGroupInfo(readGroupId)), 1);
             auto info = env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(sender, false,
                 runtime->GetClock() + TDuration::Seconds(30));
@@ -218,7 +218,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             const auto generation = info->Get()->Record.GetGroup().GetGroupGeneration();
             for (const auto& [id, data] : blobs) {
                 runtime->WrapInActorContext(sender, [&] {
-                    auto *request = new TEvBlobStorage::TEvGet(id, 0, 0,
+                    auto *request = NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
                         runtime->GetClock() + TDuration::Seconds(30), NKikimrBlobStorage::FastRead);
                     request->ForceGroupGeneration = generation;
                     SendToBSProxy(sender, readGroupId, request);
@@ -261,8 +261,8 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
         SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         // The root's acknowledgement can precede propagation to the local bridge proxy.
-        runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), sender,
-            new TEvNodeWardenQueryStorageConfig(true)), 1);
+        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender,
+            NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), 1);
         const auto disconnectDeadline = runtime->GetClock() + TDuration::Seconds(30);
         for (;;) {
             auto response = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(sender, false, disconnectDeadline);
@@ -273,7 +273,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
                 break;
             }
         }
-        runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+        runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(1), sender, nullptr, 0), 1);
         put("while two piles are disconnected");
         put(TString(128_KB, 'b'));
@@ -526,7 +526,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         auto put = [&](ui32 size) {
             const TLogoBlobID id(tabletId, 1, ++step, 0, size, 0);
             runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvPut(id, TString(size, 'x'), TInstant::Max()));
+                SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, TString(size, 'x'), TInstant::Max()));
             });
             const auto res = WaitReply<TEvBlobStorage::TEvPutResult>(env, sender, TStringBuilder() << "put " << id);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -688,14 +688,14 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
                 // the target gets the Keep flag now, while the data stays in the source only: the scan of the next
                 // stage finds a record of the blob in the target, but with no data in it
                 runtime->WrapInActorContext(sender, [&] {
-                    SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvCollectGarbage(tabletId, 1, 1, 0, false, 0, 0,
+                    SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, 1, 1, 0, false, 0, 0,
                         new TVector<TLogoBlobID>(1, keptId), nullptr, TInstant::Max(), false));
                 });
                 const auto res = WaitReply<TEvBlobStorage::TEvCollectGarbageResult>(env, sender, "keep");
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
 
                 // blobs only, nothing of blocks and barriers
-                auto *request = new TEvBlobStorage::TEvAssimilate(ui64(0), std::make_tuple(ui64(0), ui8(0)),
+                auto *request = NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(ui64(0), std::make_tuple(ui64(0), ui8(0)),
                     std::nullopt, true, true);
                 request->ForceGroupGeneration = NBridgeTest::GetNodeGroupGeneration(env, target.GetRawId(), 9);
                 const TActorId edge = runtime->AllocateEdgeActor(9, __FILE__, __LINE__);
@@ -775,7 +775,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         auto sendProgress = [&](const auto& progress) {
             auto update = std::make_unique<TEvBlobStorage::TEvControllerUpdateSyncerState>();
             update->Record.AddSyncers()->CopyFrom(progress);
-            runtime->Send(new IEventHandle(progressRecipient, progressSender, update.release()),
+            runtime->Send(IEventHandle::Create(progressRecipient, progressSender, update.release()),
                 env.Settings.ControllerNodeId);
         };
         env.Sim(TDuration::Seconds(11));

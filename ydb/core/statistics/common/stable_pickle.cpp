@@ -55,7 +55,7 @@ NUdf::TUnboxedValue MakeElementValue(const TPickleColumnValue& col) {
 struct TStablePickleTupleBuilder::TImpl {
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
 
     std::vector<TColumnSignature> CachedSignature;

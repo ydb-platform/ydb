@@ -36,6 +36,12 @@ public:
 void StartWritingPreparedBatch(
     NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch, const TWritingContext& context);
 
+// MaxRowSizeBytes of the column shard config
+ui64 GetMaxRowSizeBytes();
+
+// Fails if the values of a row take more than limit bytes: the width of a fixed size type, the length of a string. No limit if 0.
+TConclusionStatus CheckRowsSize(const std::shared_ptr<arrow::RecordBatch>& batch, const ui64 limit);
+
 class TStartWritingPreparedBatchTask: public NConveyor::ITask, public NColumnShard::TMonitoringObjectsCounter<TStartWritingPreparedBatchTask> {
 private:
     NEvWrite::TWriteData WriteData;
@@ -67,7 +73,7 @@ private:
     const NArrow::TContainerWithIndexes<arrow::RecordBatch> Batch;
     const TWritingContext Context;
     const NArrow::TSimpleRow MinKey;
-    const bool ReadsExistingRows;
+    const bool InternalScanRequired;
 
 public:
     const NEvWrite::TWriteData& GetWriteData() const {
@@ -90,17 +96,17 @@ public:
         return MinKey;
     }
 
-    bool GetReadsExistingRows() const {
-        return ReadsExistingRows;
+    bool NeedsInternalScan() const {
+        return InternalScanRequired;
     }
 
     TEvPassWriteGate(NEvWrite::TWriteData&& writeData, NArrow::TContainerWithIndexes<arrow::RecordBatch>&& batch, const TWritingContext& context,
-        NArrow::TSimpleRow&& minKey, const bool readsExistingRows)
+        NArrow::TSimpleRow&& minKey, const bool needsInternalScan)
         : WriteData(std::move(writeData))
         , Batch(std::move(batch))
         , Context(context)
         , MinKey(std::move(minKey))
-        , ReadsExistingRows(readsExistingRows)
+        , InternalScanRequired(needsInternalScan)
     {
     }
 };

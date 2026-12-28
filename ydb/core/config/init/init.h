@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/driver_lib/run/service_mask.h>
+#include <ydb/core/driver_lib/service_initializer/service_mask.h>
 #include <ydb/core/base/event_filter.h>
 #include <ydb/core/util/source_location.h>
 #include <ydb/core/protos/config.pb.h>
@@ -16,6 +16,8 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <vector>
 
 namespace NKikimr::NConfig {
 
@@ -191,9 +193,14 @@ public:
     virtual const TString& GetPrimaryIssueMessage() const = 0;
     virtual const TString& GetIssuesText() const = 0;
     virtual const std::optional<TString>& GetMainYamlConfig() const = 0;
-    virtual const std::optional<TString>& GetStorageYamlConfig() const = 0;
     virtual const TString& GetSourceAddress() const = 0;
     virtual bool IsTransient() const = 0;
+};
+
+struct TSeedNodeFetchSettings {
+    std::vector<TString> HostOptions;
+    ui32 InterconnectPort = 0;
+    std::optional<TString> NodeRegistrationToken;
 };
 
 class IConfigClient {
@@ -204,8 +211,7 @@ public:
         const TVector<TString>& addrs,
         const IEnv& env,
         IInitLogger& logger,
-        const std::vector<TString>& hostOptions,
-        int interconnectPort) const = 0;
+        const TSeedNodeFetchSettings& settings) const = 0;
 };
 
 // ===
@@ -279,7 +285,6 @@ using TOpaqueConfigParser = std::function<std::shared_ptr<const ::google::protob
 struct TConfigsDispatcherInitInfo {
     NKikimrConfig::TAppConfig InitialConfig;
     TString StartupConfigYaml;
-    TString StartupStorageYaml;
     TMap<TString, TString> Labels;
     std::variant<std::monostate, TDenyList, TAllowList> ItemsServeRules;
     std::optional<TDebugInfo> DebugInfo;

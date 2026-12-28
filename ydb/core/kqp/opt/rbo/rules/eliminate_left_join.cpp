@@ -4,7 +4,7 @@ namespace NKikimr {
 namespace NKqp {
 
 bool TEliminateLeftJoinRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
-    return input->Kind == EOperator::Join;
+    return input->Kind == EOperator::Join && CastOperator<TOpJoin>(*input).JoinKind == "Left";
 }
 
 // Given this shape:

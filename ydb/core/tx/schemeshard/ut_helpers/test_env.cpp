@@ -14,6 +14,7 @@
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
@@ -46,10 +47,10 @@ using namespace NKikimr;
 using namespace NSchemeShard;
 
 // BlockStoreVolume mock for testing schemeshard
-class TFakeBlockStoreVolume : public TActor<TFakeBlockStoreVolume>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TFakeBlockStoreVolume : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBlockStoreVolume>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeBlockStoreVolume(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -96,10 +97,10 @@ private:
 };
 
 // BlockStorePartitionDirect mock for testing schemeshard
-class TFakeBlockStorePartitionDirect : public TActor<TFakeBlockStorePartitionDirect>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TFakeBlockStorePartitionDirect : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBlockStorePartitionDirect>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeBlockStorePartitionDirect(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -130,10 +131,10 @@ public:
     }
 };
 
-class TFakeFileStore : public TActor<TFakeFileStore>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TFakeFileStore : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeFileStore>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 public:
     TFakeFileStore(const TActorId& tablet, TTabletStorageInfo* info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet,  new NMiniKQL::TMiniKQLFactory)
     {}
 
@@ -635,6 +636,9 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     , SchemeShardLogPriority(opts.SchemeShardLogPriority_)
 {
     EnableYDBBacktraceFormat();
+    // Fresh test clusters reuse table path ids and must not share schema caches.
+    NOlap::TSchemaCachesManager::DropCaches();
+
     ui64 hive = TTestTxConfig::Hive;
     ui64 schemeRoot = TTestTxConfig::SchemeShard;
     ui64 coordinator = TTestTxConfig::Coordinator;
@@ -664,6 +668,9 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     if (opts.EnableCompactFulltextIndex_) {
         app.FeatureFlags.SetEnableCompactFulltextIndex(*opts.EnableCompactFulltextIndex_);
     }
+    if (opts.EnableFulltextIndexTtl_) {
+        app.FeatureFlags.SetEnableFulltextIndexTtl(*opts.EnableFulltextIndexTtl_);
+    }
     app.FeatureFlags.SetEnableSuperLemmer(opts.EnableSuperLemmer_);
     app.FeatureFlags.SetEnableJsonIndex(true);
     app.FeatureFlags.SetEnableSetColumnConstraint(true);
@@ -674,8 +681,7 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     app.SetEnableMoveIndex(opts.EnableMoveIndex_);
     app.SetEnableRebuildIndex(opts.EnableRebuildIndex_);
     app.SetEnableChangefeedInitialScan(opts.EnableChangefeedInitialScan_);
-    app.SetEnableCdcAggregator(opts.EnableCdcAggregator_);
-    app.SetEnableCdcKeyRangeHeartbeats(opts.EnableCdcKeyRangeHeartbeats_);
+    app.SetEnableCdcKeyRangePartitioning(opts.EnableCdcKeyRangePartitioning_);
     app.SetEnableNotNullDataColumns(opts.EnableNotNullDataColumns_);
     app.SetEnableAlterDatabaseCreateHiveFirst(opts.EnableAlterDatabaseCreateHiveFirst_);
     app.SetEnableTopicDiskSubDomainQuota(opts.EnableTopicDiskSubDomainQuota_);
@@ -688,6 +694,7 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     }
     app.SetEnableServerlessExclusiveDynamicNodes(opts.EnableServerlessExclusiveDynamicNodes_);
     app.SetEnableAddColumsWithDefaults(opts.EnableAddColumsWithDefaults_);
+    app.SetEnableCsDefaultValues(opts.EnableCsDefaultValues_);
     app.SetEnableReplaceIfExistsForExternalEntities(opts.EnableReplaceIfExistsForExternalEntities_);
     app.SetEnableChangefeedsOnIndexTables(opts.EnableChangefeedsOnIndexTables_);
     app.SetEnableTieringInColumnShard(opts.EnableTieringInColumnShard_);
@@ -731,6 +738,18 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     }
     if (opts.MaxStoredIndexBuilds_) {
         app.SchemeShardConfig.SetMaxStoredIndexBuilds(*opts.MaxStoredIndexBuilds_);
+    }
+    if (opts.BuildIndexMaxBatchRows_) {
+        app.SchemeShardConfig.SetBuildIndexMaxBatchRows(*opts.BuildIndexMaxBatchRows_);
+    }
+    if (opts.BuildIndexMaxBatchBytes_) {
+        app.SchemeShardConfig.SetBuildIndexMaxBatchBytes(*opts.BuildIndexMaxBatchBytes_);
+    }
+    if (opts.BuildColumnsMaxBatchRows_) {
+        app.SchemeShardConfig.SetBuildColumnsMaxBatchRows(*opts.BuildColumnsMaxBatchRows_);
+    }
+    if (opts.BuildColumnsMaxBatchBytes_) {
+        app.SchemeShardConfig.SetBuildColumnsMaxBatchBytes(*opts.BuildColumnsMaxBatchBytes_);
     }
 
     // graph settings
@@ -1008,7 +1027,7 @@ void NSchemeShardUT_Private::TTestEnv::TestWaitTabletDeletion(NActors::TTestActo
 
     for (ui64 tabletId : tabletIds) {
         Cerr << "wait until " << tabletId << " is deleted" << Endl;
-        auto ev = new TEvFakeHive::TEvSubscribeToTabletDeletion(tabletId);
+        auto ev = NActors::NewEvent<TEvFakeHive::TEvSubscribeToTabletDeletion>(tabletId);
         ForwardToTablet(runtime, hive, sender, ev);
     }
 
@@ -1034,7 +1053,7 @@ void NSchemeShardUT_Private::TTestEnv::TestWaitShardDeletion(NActors::TTestActor
 
     for (auto shardIdx : shardIds) {
         Cerr << "Waiting until shard idx " << shardIdx << " is deleted" << Endl;
-        auto ev = new TEvPrivate::TEvSubscribeToShardDeletion(shardIdx);
+        auto ev = NActors::NewEvent<TEvPrivate::TEvSubscribeToShardDeletion>(shardIdx);
         ForwardToTablet(runtime, schemeShard, sender, ev);
     }
 
@@ -1095,7 +1114,7 @@ void NSchemeShardUT_Private::TTestEnv::WaitForExtSubdomainCleanup(NActors::TTest
 
 void NSchemeShardUT_Private::TTestEnv::SimulateSleep(NActors::TTestActorRuntime &runtime, TDuration duration) {
     auto sender = runtime.AllocateEdgeActor();
-    runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+    runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
     runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
 }
 
@@ -1130,8 +1149,7 @@ void NSchemeShardUT_Private::TTestEnv::TestServerlessComputeResourcesModeInHive(
     const TSubDomainKey subdomainKey(pathDescr.GetDomainDescription().GetDomainKey());
 
     const TActorId sender = runtime.AllocateEdgeActor();
-    auto ev = MakeHolder<TEvFakeHive::TEvRequestDomainInfo>(subdomainKey);
-    ForwardToTablet(runtime, hive, sender, ev.Release());
+    ForwardToTablet(runtime, hive, sender, NActors::NewEvent<TEvFakeHive::TEvRequestDomainInfo>(subdomainKey));
 
     const auto event = runtime.GrabEdgeEvent<TEvFakeHive::TEvRequestDomainInfoReply>(sender);
     UNIT_ASSERT(event);

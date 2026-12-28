@@ -92,9 +92,14 @@ ydb:
     - counter: interconnect
     - counter: vdisks
       type: static
-    - counter: vdisks_async
-      type: static
-      scrapeInterval: 120s
+    # Enable vdisks_extended for background latency and flag-enabled details.
+    # During upgrades use both jobs. See README.md for temporary TargetDown silences.
+    # - counter: vdisks_async
+    #   type: static
+    #   scrapeInterval: 120s
+    # - counter: vdisks_extended
+    #   type: static
+    #   scrapeInterval: 120s
     - counter: healthcheck
       type: static
       metricsPath: /healthcheck

@@ -138,13 +138,16 @@ private: \
     static_assert(true)
 
 #define PHOENIX_REGISTER_FIELD(fieldTag, fieldName, ...) \
-    registrar.template Field<fieldTag, &TAccessor::fieldName>(#fieldName) __VA_ARGS__ ()
+    registrar.template Field<&TAccessor::fieldName>(fieldTag, #fieldName) __VA_ARGS__ ()
 
 #define PHOENIX_REGISTER_DELETED_FIELD(fieldTag, fieldType, fieldName, version, ...) \
-    registrar \
-        .template VirtualField<fieldTag>(#fieldName, [] (TThis* /*this_*/, auto& context) { \
-            Load<fieldType>(context); \
-        }) \
+    registrar                                                                        \
+        .VirtualField(                                                               \
+            fieldTag,                                                                \
+            #fieldName,                                                              \
+            [] (TThis* /*this_*/, auto& context) {                                   \
+                Load<fieldType>(context);                                            \
+            })                                                                       \
         .BeforeVersion(version) __VA_ARGS__ ()
 
 #define PHOENIX_DECLARE_TYPE(type, typeTag) \

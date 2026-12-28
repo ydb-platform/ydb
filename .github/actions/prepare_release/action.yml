@@ -7,8 +7,8 @@ inputs:
   version-file:
     description: 'Path to version.txt file (e.g., ydb/apps/ydb/version.txt)'
     required: true
-  changelog-file:
-    description: 'Path to CHANGELOG.md file (optional, e.g., ydb/apps/ydb/CHANGELOG.md)'
+  changelog-dir:
+    description: 'Product directory containing towncrier.toml, changelog.d, CHANGELOG.md and version.txt'
     required: false
     default: ''
   branch-prefix:
@@ -77,33 +77,20 @@ runs:
         git checkout -b "$BRANCH_NAME"
         echo "branch-name=$BRANCH_NAME" >> $GITHUB_OUTPUT
         echo "Created branch: $BRANCH_NAME"
-    - name: Check CHANGELOG.md format
-      if: ${{ inputs.changelog-file != '' }}
+    - name: Build changelog from pending entries
+      if: ${{ inputs.changelog-dir != '' }}
       shell: bash
+      working-directory: ${{ inputs.changelog-dir }}
+      env:
+        NEW_VERSION: ${{ steps.update-version.outputs.new-version }}
       run: |
-        FIRST_LINE=$(head -n 1 ${{ inputs.changelog-file }})
-        SECOND_LINE=$(head -n 2 ${{ inputs.changelog-file }} | tail -n 1)
-        THIRD_LINE=$(head -n 3 ${{ inputs.changelog-file }} | tail -n 1)
-        if [[ -z "$FIRST_LINE" ]] && [[ "$SECOND_LINE" =~ ^##.*##$ ]] && [[ -z "$THIRD_LINE" ]]; then
-          echo "Error: CHANGELOG has nothing new since last release"
-          exit 1
-        fi
+        python3 "$GITHUB_ACTION_PATH/changelog.py" --release-version "$NEW_VERSION"
+        git add -- CHANGELOG.md
     - name: Update version file
       shell: bash
       run: |
         echo "${{ steps.update-version.outputs.new-version }}" > ${{ inputs.version-file }}
         git add ${{ inputs.version-file }}
-    - name: Update CHANGELOG
-      if: ${{ inputs.changelog-file != '' }}
-      shell: bash
-      run: |
-        NEW_VERSION="${{ steps.update-version.outputs.new-version }}"
-        echo "" > /tmp/changelog_header.md
-        echo "## $NEW_VERSION ##" >> /tmp/changelog_header.md
-        echo "" >> /tmp/changelog_header.md
-        cat /tmp/changelog_header.md ${{ inputs.changelog-file }} > /tmp/new_changelog.md
-        mv /tmp/new_changelog.md ${{ inputs.changelog-file }}
-        git add ${{ inputs.changelog-file }}
     - name: Create version file
       shell: bash
       run: |

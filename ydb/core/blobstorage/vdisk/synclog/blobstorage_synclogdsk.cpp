@@ -48,7 +48,7 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////////
         TOneChunk::~TOneChunk() {
             if (Notifier) {
-                Notifier->Notify([this] () {return new TEvSyncLogFreeChunk(ChunkIdx);});
+                Notifier->Notify([this] () {return NActors::NewEvent<TEvSyncLogFreeChunk>(ChunkIdx);});
             }
         }
 

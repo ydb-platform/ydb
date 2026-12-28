@@ -12,7 +12,7 @@
 #include <ydb/core/formats/arrow/program/graph_execute.h>
 #include <ydb/core/formats/arrow/program/graph_optimization.h>
 #include <ydb/core/formats/arrow/program/projection.h>
-#include <ydb/core/formats/arrow/program/stream_logic.h>
+#include <ydb/core/formats/arrow/program/short_circuit_logic.h>
 
 #include <ydb/library/formats/arrow/helpers/array.h>
 #include <ydb/library/arrow_kernels/operations.h>
@@ -334,7 +334,8 @@ std::shared_ptr<NExecution::TCompiledGraph> BuildMergeFilterSimpleGraph(const bo
     builder.Add(std::make_shared<TConstProcessor>(std::make_shared<arrow::Int64Scalar>(56), 3));
     builder.Add(std::make_shared<TConstProcessor>(std::make_shared<arrow::Int64Scalar>(0), 4));
 
-    builder.Add(std::make_shared<TConstProcessor>(std::make_shared<arrow::StringScalar>("abc"), 10));
+    builder.Add(std::make_shared<TConstProcessor>(
+        std::make_shared<arrow::StringScalar>("$.abc"), 10));
     {
         auto proc = TCalculationProcessor::Build(TColumnChainInfo::BuildVector({2, 10}), TColumnChainInfo(10001),
             std::make_shared<TSimpleFunction>(EOperation::Add), std::make_shared<TGetJsonPath>()).DetachResult();
@@ -676,13 +677,13 @@ Y_UNIT_TEST_SUITE(ProgramStep) {
 
         auto chain = BuildMergeFilterSimpleGraph(false);
         Cerr << chain->DebugDOT() << Endl;
-        YDB_LOG_VERIFY(chain->DebugStats() == "[TOTAL:Const:2;Calculation:4;Projection:1;Filter:1;FetchOriginalData:2;AssembleOriginalData:3;CheckIndexData:1;StreamLogic:1;ReserveMemory:1;];SUB:[AssembleOriginalData:1;];",
+        YDB_LOG_VERIFY(chain->DebugStats() == "[TOTAL:Const:2;Calculation:4;Projection:1;Filter:1;FetchOriginalData:2;AssembleOriginalData:3;CheckIndexData:1;ShortCircuitLogic:1;ReserveMemory:1;];SUB:[AssembleOriginalData:1;];",
             {"debug", chain->DebugStats()});
     }
 
     Y_UNIT_TEST(MergeFilterSimpleIndexMemory) {
         auto chain = BuildMergeFilterSimpleGraph(true);
-        YDB_LOG_VERIFY(chain->DebugStats() == "[TOTAL:Const:2;Calculation:4;Projection:1;Filter:1;FetchOriginalData:2;AssembleOriginalData:3;CheckIndexData:1;StreamLogic:1;ReserveMemory:2;];SUB:[AssembleOriginalData:1;];",
+        YDB_LOG_VERIFY(chain->DebugStats() == "[TOTAL:Const:2;Calculation:4;Projection:1;Filter:1;FetchOriginalData:2;AssembleOriginalData:3;CheckIndexData:1;ShortCircuitLogic:1;ReserveMemory:2;];SUB:[AssembleOriginalData:1;];",
             {"debug", chain->DebugStats()});
         UNIT_ASSERT_VALUES_EQUAL(CountIndexReservesWiredToIndexFetch(chain), 1);
     }

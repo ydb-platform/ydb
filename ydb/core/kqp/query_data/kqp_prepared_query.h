@@ -5,6 +5,8 @@
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/kqp_physical_types.pb.h>
+#include <ydb/core/protos/kqp_table_sink.pb.h>
 
 #include <util/generic/vector.h>
 
@@ -115,6 +117,11 @@ public:
         return Proto->GetHasPqSources();
     }
 
+    // PRAGMA ydb.MaxTasksPerStage of the whole query, 0 - unlimited.
+    ui64 GetMaxTasksPerStage() const {
+        return PreparedQuery ? PreparedQuery->GetPhysicalQuery().GetMaxTasksPerStage() : 0;
+    }
+
     const ::google::protobuf::RepeatedPtrField< ::NKqpProto::TKqpPhyParamBinding> & GetParamBindings() const {
         return Proto->GetParamBindings();
     }
@@ -149,6 +156,10 @@ public:
 
     TKqpPhyTxHolder(const std::shared_ptr<const NKikimrKqp::TPreparedQuery>& pq, const NKqpProto::TKqpPhyTx* proto,
         const std::shared_ptr<TPreparedQueryAllocHolder>& alloc, TIntrusivePtr<TTableConstInfoMap> tableConstInfoById);
+
+    const NKqpProto::TKqpPhyVectorExecution* GetVectorExecution() const {
+        return Proto->HasVectorExecution() ? &Proto->GetVectorExecution() : nullptr;
+    }
 
     bool IsLiteralTx() const;
 
@@ -190,6 +201,7 @@ private:
         EBatchMode BatchMode = EBatchMode::None;
         bool UnexpectedReadOp = false;
         bool UnexpectedWriteOp = false;
+        bool HasUnsafeTruncate = false;
     };
     std::optional<TProperties> Properties;
 
@@ -213,6 +225,10 @@ public:
 
     const TQueryTableAccess& GetTableAccess() const;
     bool IsBatchQuery() const;
+
+    bool HasUnsafeTruncate() const {
+        return Properties && Properties->HasUnsafeTruncate;
+    }
 
     const TKqpPhyTxHolder::TConstPtr& GetPhyTx(ui32 idx) const;
     TKqpPhyTxHolder::TConstPtr GetPhyTxOrEmpty(ui32 idx) const;

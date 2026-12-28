@@ -44,7 +44,7 @@ bool PDiskGenStatusHandlerErrorAware(const TActorContext &ctx,
     auto status = ev->Get()->Record.GetStatus();
     if (status != NKikimrProto::OK) {
         // Finished
-        ctx.Send(notifyId, new TEvents::TEvCompleted(0, status));
+        ctx.Send(notifyId, NActors::NewEvent<TEvents::TEvCompleted>(0, status));
         return true;
     }
     return false;
@@ -60,7 +60,7 @@ bool PDiskGenStatusHandleYellowMoveZone(const TActorContext &ctx,
     Y_ABORT_UNLESS(status == NKikimrProto::OK, "Status=%d (%s)", status, NKikimrProto::EReplyStatus_Name(status).c_str());
     if (flags & NKikimrBlobStorage::EStatusFlags::StatusDiskSpaceLightYellowMove) {
         // Finished
-        ctx.Send(notifyId, new TEvents::TEvCompleted(0, 0x28733642)); // signature
+        ctx.Send(notifyId, NActors::NewEvent<TEvents::TEvCompleted>(0, 0x28733642)); // signature
         return true;
     }
     return false;
@@ -169,7 +169,7 @@ class TRangeGet : public TActorBootstrapped<TRangeGet> {
             CheckOrder(rec, lbgreater);
         }
 
-        ctx.Send(NotifyID, new TEvents::TEvCompleted());
+        ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
         Die(ctx);
     }
 
@@ -254,7 +254,7 @@ class TManyPuts : public TActorBootstrapped<TManyPuts> {
         ui32 msgsSent = MsgNum - BadSteps->size();
         YDB_LOG_NOTICE_CTX(ctx, "TOTALLY SENT messages",
             {"msgsSent", msgsSent});
-        ctx.Send(NotifyID, new TEvents::TEvCompleted());
+        ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
         Die(ctx);
     }
 
@@ -451,7 +451,7 @@ class TManyMultiPuts : public TActorBootstrapped<TManyMultiPuts> {
         ui32 msgsSent = MsgNum - BadSteps->size();
         YDB_LOG_NOTICE_CTX(ctx, "TOTALLY SENT messages",
             {"msgsSent", msgsSent});
-        ctx.Send(NotifyID, new TEvents::TEvCompleted());
+        ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
         Die(ctx);
     }
 
@@ -645,7 +645,7 @@ class TManyGets : public TActorBootstrapped<TManyGets> {
         ++Step;
         if (Step == MsgNum) {
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             Die(ctx);
         } else {
             SendGet(ctx);
@@ -763,7 +763,7 @@ class TGet : public TActorBootstrapped<TGet> {
             fprintf(stderr, "ERROR\n");
         }
 
-        ctx.Send(NotifyID, new TEvents::TEvCompleted());
+        ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
         Die(ctx);
     }
 
@@ -854,7 +854,7 @@ class TPutGC : public TActorBootstrapped<TPutGC> {
     void Handle(TEvBlobStorage::TEvVCollectGarbageResult::TPtr &ev, const TActorContext &ctx) {
         Y_ABORT_UNLESS(ev->Get()->Record.GetStatus() == NKikimrProto::OK, "Status=%d", ev->Get()->Record.GetStatus());
         YDB_LOG_NOTICE_CTX(ctx, "TEvVCollectGarbageResult succeded");
-        ctx.Send(NotifyID, new TEvents::TEvCompleted());
+        ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
         TThis::Die(ctx);
     }
 
@@ -937,7 +937,7 @@ class TWaitForCompactionOneDisk : public TActorBootstrapped<TWaitForCompactionOn
     }
 
     void Handle(TEvCompactVDiskResult::TPtr&, const TActorContext& ctx) {
-        ctx.Send(NotifyID, new TEvents::TEvCompleted());
+        ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
         Die(ctx);
     }
 
@@ -951,7 +951,7 @@ class TWaitForCompactionOneDisk : public TActorBootstrapped<TWaitForCompactionOn
 
         if (logoBlobsCompacted && blocksCompacted && barriersCompacted) {
             // Finished
-            Send(NotifyID, new TEvents::TEvCompleted());
+            Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             PassAway();
         } else {
             Become(&TThis::StateSchedule);
@@ -1006,7 +1006,7 @@ class TWaitForCompaction : public TActorBootstrapped<TWaitForCompaction> {
         Counter--;
         if (Counter == 0) {
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             Die(ctx);
         }
     }
@@ -1052,7 +1052,7 @@ class TWaitForDefragOneDisk : public TActorBootstrapped<TWaitForDefragOneDisk> {
         if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
             Check(ev);
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             Die(ctx);
         } else {
             SendRequest();
@@ -1112,7 +1112,7 @@ class TWaitForDefrag : public TActorBootstrapped<TWaitForDefrag> {
         Counter--;
         if (Counter == 0) {
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             Die(ctx);
         }
     }
@@ -1297,7 +1297,7 @@ class TWaitForSync : public TActorBootstrapped<TWaitForSync> {
         if (Counter == 0) {
             if (MutualSyncState.IsSynced()) {
                 // Finished
-                ctx.Send(NotifyID, new TEvents::TEvCompleted());
+                ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
                 Die(ctx);
             } else {
                 // Retry
@@ -1352,7 +1352,7 @@ class TCheckDbEmptynessActor : public TActorBootstrapped<TCheckDbEmptynessActor>
         auto status = record.GetLocalRecoveryInfo();
         ui64 startLsn = status.GetStartLsn();
         Y_ABORT_UNLESS((ExpectEmpty && startLsn == 0) || (!ExpectEmpty && startLsn != 0));
-        ctx.Send(NotifyID, new TEvents::TEvCompleted());
+        ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
         TThis::Die(ctx);
     }
 
@@ -1430,7 +1430,7 @@ class TPutGCToCorrespondingVDisksActor : public TActorBootstrapped<TPutGCToCorre
         --Counter;
         if (Counter == 0) {
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             TThis::Die(ctx);
         }
     }
@@ -1650,7 +1650,7 @@ private:
         --Counter;
         if (Counter == 0) {
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             TThis::Die(ctx);
         }
     }
@@ -1706,7 +1706,7 @@ class TCheckDataSnapshotActor : public TActorBootstrapped<TCheckDataSnapshotActo
     void Next(const TActorContext &ctx) {
         if (Cur == End) {
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted(0, 1));
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>(0, 1));
             TThis::Die(ctx);
         } else {
             // send read
@@ -1985,7 +1985,7 @@ TSyncRunner::TReturnValue TSyncRunner::Run(const TActorContext &ctx, TAutoPtr<IA
         });
     _Event->Reset();
     *ReturnValue = TReturnValue {0, 0};
-    ctx.Send(WorkerID, new TEvRunActor(actor));
+    ctx.Send(WorkerID, NActors::NewEvent<TEvRunActor>(actor));
     _Event->Wait();
     Conf->UnregisterTimeoutCallback(handle);
     return *ReturnValue;
@@ -2061,7 +2061,7 @@ class TManyPutsToOneVDiskActor : public TActorBootstrapped<TManyPutsToOneVDiskAc
                 SendRequest(ctx);
             } else {
                 // Finished
-                ctx.Send(NotifyID, new TEvents::TEvCompleted());
+                ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
                 TThis::Die(ctx);
             }
         }
@@ -2168,7 +2168,7 @@ class TManyPutsToCorrespondingVDisksActor : public TActorBootstrapped<TManyPutsT
         --Counter;
         if (Counter == 0 && !Cur->IsValid()) {
             // Finished
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             TThis::Die(ctx);
         } else if (Cur->IsValid()) {
             SendRequest(ctx);

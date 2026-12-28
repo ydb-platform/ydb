@@ -3,6 +3,8 @@ import asyncio
 import tempfile
 import time
 import unittest
+from contextlib import asynccontextmanager
+from unittest.mock import patch
 
 import grpc
 import yaml
@@ -30,6 +32,23 @@ def update_request(*pairs, quorum=()):
     return req
 
 
+class OperationTest(unittest.TestCase):
+    def test_unpack_requires_completed_success(self):
+        result_type = ydb_bridge_pb2.GetClusterStateResult
+        result = result_type(generation=42)
+        op = operations.ok(result)
+        self.assertEqual(operations.unpack(op, result_type), result)
+
+        op.ready = False
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            operations.unpack(op, result_type)
+
+        op.ready = True
+        op.status = model.GENERIC_ERROR
+        with self.assertRaisesRegex(ValueError, "failed with status"):
+            operations.unpack(op, result_type)
+
+
 class GrpcCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._clusters = []
@@ -48,6 +67,29 @@ class GrpcCase(unittest.IsolatedAsyncioTestCase):
         resp = await c.bridge(label).GetClusterState(ydb_bridge_pb2.GetClusterStateRequest())
         self.assertEqual(resp.operation.status, model.SUCCESS)
         return operations.unpack(resp.operation, ydb_bridge_pb2.GetClusterStateResult)
+
+    @asynccontextmanager
+    async def silenced_get_state(self, c, pile, label):
+        node = c.topo.node_by_label(label)
+        runtime = c.procs[pile].runtimes[node.index_in_pile]
+        await self.control(c, pile, label=label, op="silence", on=True, methods=["GetClusterState"])
+
+        waiting = asyncio.Event()
+        wait_silence = runtime._wait_silence
+
+        async def observe_wait():
+            waiting.set()
+            await wait_silence()
+
+        with patch.object(runtime, "_wait_silence", observe_wait):
+            pending = asyncio.create_task(self.get_state(c, label))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=5.0)
+                self.assertFalse(pending.done())
+                yield pending
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     async def update(self, c, label, *pairs, quorum=(), metadata=None):
         resp = await c.bridge(label).UpdateClusterState(update_request(*pairs, quorum=quorum), metadata=metadata)
@@ -342,13 +384,10 @@ class FaultTest(GrpcCase):
     async def test_silence_is_released_by_clear(self):
         c = await self.make()
         label = c.label("pile1")
-        await self.control(c, "pile1", label=label, op="silence", on=True)
-        pending = asyncio.ensure_future(self.get_state(c, label))
-        await asyncio.sleep(0.3)
-        self.assertFalse(pending.done())
-        await self.control(c, "pile1", label=label, op="silence", on=False)
-        got = await asyncio.wait_for(pending, 2.0)
-        self.assertEqual(got.generation, 1)
+        async with self.silenced_get_state(c, "pile1", label) as pending:
+            await self.control(c, "pile1", label=label, op="silence", on=False)
+            got = await asyncio.wait_for(pending, 2.0)
+            self.assertEqual(got.generation, 1)
 
     async def test_silence_max_clears_itself(self):
         c = await self.make()
@@ -386,12 +425,10 @@ class FaultTest(GrpcCase):
     async def test_silence_cancelled_by_down(self):
         c = await self.make()
         label = c.label("pile1", 2)
-        await self.control(c, "pile1", label=label, op="silence", on=True)
-        pending = asyncio.ensure_future(self.get_state(c, label))
-        await asyncio.sleep(0.2)
-        await self.control(c, "pile1", label=label, op="down", on=True)
-        with self.assertRaises(grpc.aio.AioRpcError):
-            await asyncio.wait_for(pending, 3.0)
+        async with self.silenced_get_state(c, "pile1", label) as pending:
+            await self.control(c, "pile1", label=label, op="down", on=True)
+            with self.assertRaises(grpc.aio.AioRpcError):
+                await asyncio.wait_for(pending, 3.0)
 
     async def test_unavailable_on_every_node_does_not_break_the_peer_links(self):
         c = await self.make()
@@ -406,6 +443,38 @@ class FaultTest(GrpcCase):
 
 
 class HealthOverGrpcTest(GrpcCase):
+    async def test_self_check_filters_details_without_changing_the_verdict(self):
+        c = await self.make()
+        label = c.label("pile1")
+        inst = c.inst("pile1")
+        state = inst.state.copy()
+        state.per_pile[1] = model.Stored.NOT_SYNCHRONIZED_2
+        inst.replica.force(state, True)
+        await self.control(c, "pile1", label=label, op="healthcheck_status", value="ORANGE")
+
+        async def check(**options):
+            request = ydb_monitoring_pb2.SelfCheckRequest(**options)
+            response = await c.monitoring(label).SelfCheck(request, timeout=2)
+            return operations.unpack(response.operation, ydb_monitoring_pb2.SelfCheckResult)
+
+        flag = ydb_monitoring_pb2.StatusFlag
+        full = await check(return_verbose_status=True)
+        self.assertTrue(full.database_status)
+        self.assertEqual([(i.status, i.level) for i in full.issue_log], [
+            (flag.RED, 5), (flag.BLUE, 6), (flag.ORANGE, 1)])
+        self.assertEqual(full.issue_log[-1].type, "HEALTHCHECK_STATUS")
+        default = await check()
+        self.assertFalse(default.database_status)
+        self.assertEqual(list(default.issue_log), list(full.issue_log))
+        severe = await check(minimum_status=flag.RED)
+        self.assertEqual(list(severe.issue_log), [full.issue_log[0], full.issue_log[-1]])
+        shallow = await check(maximum_level=5)
+        self.assertEqual(list(shallow.issue_log), [full.issue_log[0], full.issue_log[-1]])
+        filtered = await check(minimum_status=flag.RED, maximum_level=1)
+        self.assertEqual(list(filtered.issue_log), [full.issue_log[-1]])
+        self.assertEqual(filtered.self_check_result, full.self_check_result)
+        self.assertEqual(filtered.location, full.location)
+
     async def test_failed_stage2_pile_is_reported_as_a_bridge_group_failure(self):
         c = await self.make()
         inst = c.inst("pile1")
@@ -414,7 +483,7 @@ class HealthOverGrpcTest(GrpcCase):
         state.per_pile[1] = model.Stored.NOT_SYNCHRONIZED_2
         inst.replica.force(state, True)
         self.assertTrue(model.requires_data_quorum(state.per_pile[1]))
-        data = await self.self_check(c, c.label("pile1"))
+        data = await self.self_check(c, c.label("pile1"), return_verbose_status=True)
         self.assertEqual(data["self_check_result"], "MAINTENANCE_REQUIRED")
         self.assertEqual(len(data["issue_log"]), 1)
         issue = data["issue_log"][0]
@@ -422,8 +491,8 @@ class HealthOverGrpcTest(GrpcCase):
         self.assertEqual(issue["location"]["storage"]["pool"]["group"]["pile"]["name"], "pile2")
         self.assertEqual(data["database_status"][0]["storage"]["pools"][0]["groups"][0]["overall"], "ORANGE")
 
-    async def self_check(self, c, label):
-        resp = await c.monitoring(label).SelfCheck(ydb_monitoring_pb2.SelfCheckRequest())
+    async def self_check(self, c, label, **options):
+        resp = await c.monitoring(label).SelfCheck(ydb_monitoring_pb2.SelfCheckRequest(**options))
         result = operations.unpack(resp.operation, ydb_monitoring_pb2.SelfCheckResult)
         return json_format.MessageToDict(result, preserving_proto_field_name=True)
 
@@ -458,6 +527,11 @@ class HealthOverGrpcTest(GrpcCase):
 
         await wait_until(blamed, message="auto blame of the dead pile")
         data = await self.self_check(c, label)
+        blamed_piles = {
+            issue["location"]["storage"]["pool"]["group"]["pile"]["name"]
+            for issue in data.get("issue_log", []) if self.demo_filter(issue)
+        }
+        self.assertEqual(blamed_piles, {"pile2"})
         # The dead pile's state storage also reports RED PILE_* issues, as on the server.
         self.assertEqual(data["self_check_result"], "EMERGENCY")
         op = await self.update(c, label, ("pile2", DISC))
@@ -655,13 +729,11 @@ class DisconnectedPileStopsServingTest(GrpcCase):
     async def test_disconnect_does_not_wait_for_a_silenced_read_rpc(self):
         c = await self.make()
         label = c.label("pile2")
-        await self.control(c, "pile2", label=label, op="silence", on=True)
-        pending = asyncio.create_task(self.get_state(c, label))
-        await asyncio.sleep(0.1)
-        op = await asyncio.wait_for(self.update(c, c.label("pile1"), ("pile2", DISC)), timeout=2.0)
-        self.assertEqual(op.status, model.SUCCESS, op.issues)
-        with self.assertRaises(grpc.aio.AioRpcError):
-            await asyncio.wait_for(pending, timeout=3.0)
+        async with self.silenced_get_state(c, "pile2", label) as pending:
+            op = await asyncio.wait_for(self.update(c, c.label("pile1"), ("pile2", DISC)), timeout=2.0)
+            self.assertEqual(op.status, model.SUCCESS, op.issues)
+            with self.assertRaises(grpc.aio.AioRpcError):
+                await asyncio.wait_for(pending, timeout=3.0)
         await wait_until(lambda: self.refused(c, label), timeout=3.0, message="silent reader is drained")
 
     async def test_a_rejoining_pile_serves_again_once_it_is_not_synchronized_2(self):

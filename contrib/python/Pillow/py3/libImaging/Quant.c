@@ -20,23 +20,14 @@
 
 #include "Imaging.h"
 
-#include <stdio.h>
 #include <stdlib.h>
-#include <memory.h>
-#include <time.h>
+#include <stdint.h>
 
 #include "QuantTypes.h"
 #include "QuantOctree.h"
 #include "QuantPngQuant.h"
 #include "QuantHash.h"
 #include "QuantHeap.h"
-
-/* MSVC9.0 */
-#ifndef UINT32_MAX
-#define UINT32_MAX 0xffffffff
-#endif
-
-#define NO_OUTPUT
 
 typedef struct {
     uint32_t scale;
@@ -103,7 +94,8 @@ static uint32_t
 pixel_hash(const HashTable *h, const Pixel pixel) {
     PixelHashData *d = (PixelHashData *)hashtable_get_user_data(h);
     return PIXEL_HASH(
-        pixel.c.r >> d->scale, pixel.c.g >> d->scale, pixel.c.b >> d->scale);
+        pixel.c.r >> d->scale, pixel.c.g >> d->scale, pixel.c.b >> d->scale
+    );
 }
 
 static int
@@ -111,9 +103,11 @@ pixel_cmp(const HashTable *h, const Pixel pixel1, const Pixel pixel2) {
     PixelHashData *d = (PixelHashData *)hashtable_get_user_data(h);
     uint32_t A, B;
     A = PIXEL_HASH(
-        pixel1.c.r >> d->scale, pixel1.c.g >> d->scale, pixel1.c.b >> d->scale);
+        pixel1.c.r >> d->scale, pixel1.c.g >> d->scale, pixel1.c.b >> d->scale
+    );
     B = PIXEL_HASH(
-        pixel2.c.r >> d->scale, pixel2.c.g >> d->scale, pixel2.c.b >> d->scale);
+        pixel2.c.r >> d->scale, pixel2.c.g >> d->scale, pixel2.c.b >> d->scale
+    );
     return (A == B) ? 0 : ((A < B) ? -1 : 1);
 }
 
@@ -129,7 +123,8 @@ new_count_func(const HashTable *h, const Pixel key, uint32_t *val) {
 
 static void
 rehash_collide(
-    const HashTable *h, Pixel *keyp, uint32_t *valp, Pixel newkey, uint32_t newval) {
+    const HashTable *h, Pixel *keyp, uint32_t *valp, Pixel newkey, uint32_t newval
+) {
     *valp += newval;
 }
 
@@ -140,9 +135,6 @@ create_pixel_hash(Pixel *pixelData, uint32_t nPixels) {
     PixelHashData *d;
     HashTable *hash;
     uint32_t i;
-#ifndef NO_OUTPUT
-    uint32_t timer, timer2, timer3;
-#endif
 
     /* malloc check ok, small constant allocation */
     d = malloc(sizeof(PixelHashData));
@@ -152,34 +144,17 @@ create_pixel_hash(Pixel *pixelData, uint32_t nPixels) {
     hash = hashtable_new(pixel_hash, pixel_cmp);
     hashtable_set_user_data(hash, d);
     d->scale = 0;
-#ifndef NO_OUTPUT
-    timer = timer3 = clock();
-#endif
     for (i = 0; i < nPixels; i++) {
         if (!hashtable_insert_or_update_computed(
-                hash, pixelData[i], new_count_func, exists_count_func)) {
+                hash, pixelData[i], new_count_func, exists_count_func
+            )) {
             ;
         }
         while (hashtable_get_count(hash) > MAX_HASH_ENTRIES) {
             d->scale++;
-#ifndef NO_OUTPUT
-            printf("rehashing - new scale: %d\n", (int)d->scale);
-            timer2 = clock();
-#endif
             hashtable_rehash_compute(hash, rehash_collide);
-#ifndef NO_OUTPUT
-            timer2 = clock() - timer2;
-            printf("rehash took %f sec\n", timer2 / (double)CLOCKS_PER_SEC);
-            timer += timer2;
-#endif
         }
     }
-#ifndef NO_OUTPUT
-    printf("inserts took %f sec\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
-#ifndef NO_OUTPUT
-    printf("total        %f sec\n", (clock() - timer3) / (double)CLOCKS_PER_SEC);
-#endif
     return hash;
 }
 
@@ -260,8 +235,7 @@ mergesort_pixels(PixelList *head, int i) {
         return head;
     }
     for (c = t = head; c && t;
-         c = c->next[i], t = (t->next[i]) ? t->next[i]->next[i] : NULL)
-        ;
+         c = c->next[i], t = (t->next[i]) ? t->next[i]->next[i] : NULL);
     if (c) {
         if (c->prev[i]) {
             c->prev[i]->next[i] = NULL;
@@ -300,25 +274,6 @@ mergesort_pixels(PixelList *head, int i) {
     return head;
 }
 
-#if defined(TEST_MERGESORT) || defined(TEST_SORTED)
-static int
-test_sorted(PixelList *pl[3]) {
-    int i, n, l;
-    PixelList *t;
-
-    for (i = 0; i < 3; i++) {
-        n = 0;
-        l = 256;
-        for (t = pl[i]; t; t = t->next[i]) {
-            if (l < t->p.a.v[i])
-                return 0;
-            l = t->p.a.v[i];
-        }
-    }
-    return 1;
-}
-#endif
-
 static int
 box_heap_cmp(const Heap *h, const void *A, const void *B) {
     BoxNode *a = (BoxNode *)A;
@@ -336,80 +291,21 @@ splitlists(
     PixelList *nt[2][3],
     uint32_t nCount[2],
     int axis,
-    uint32_t pixelCount) {
+    uint32_t pixelCount
+) {
     uint32_t left;
 
     PixelList *l, *r, *c, *n;
     int i;
     int nRight;
-#ifndef NO_OUTPUT
-    int nLeft;
-#endif
     int splitColourVal;
 
-#ifdef TEST_SPLIT
-    {
-        PixelList *_prevTest, *_nextTest;
-        int _i, _nextCount[3], _prevCount[3];
-        for (_i = 0; _i < 3; _i++) {
-            for (_nextCount[_i] = 0, _nextTest = h[_i];
-                 _nextTest && _nextTest->next[_i];
-                 _nextTest = _nextTest->next[_i], _nextCount[_i]++)
-                ;
-            for (_prevCount[_i] = 0, _prevTest = t[_i];
-                 _prevTest && _prevTest->prev[_i];
-                 _prevTest = _prevTest->prev[_i], _prevCount[_i]++)
-                ;
-            if (_nextTest != t[_i]) {
-                printf("next-list of axis %d does not end at tail\n", _i);
-                exit(1);
-            }
-            if (_prevTest != h[_i]) {
-                printf("prev-list of axis %d does not end at head\n", _i);
-                exit(1);
-            }
-            for (; _nextTest && _nextTest->prev[_i]; _nextTest = _nextTest->prev[_i])
-                ;
-            for (; _prevTest && _prevTest->next[_i]; _prevTest = _prevTest->next[_i])
-                ;
-            if (_nextTest != h[_i]) {
-                printf("next-list of axis %d does not loop back to head\n", _i);
-                exit(1);
-            }
-            if (_prevTest != t[_i]) {
-                printf("prev-list of axis %d does not loop back to tail\n", _i);
-                exit(1);
-            }
-        }
-        for (_i = 1; _i < 3; _i++) {
-            if (_prevCount[_i] != _prevCount[_i - 1] ||
-                _nextCount[_i] != _nextCount[_i - 1] ||
-                _prevCount[_i] != _nextCount[_i]) {
-                printf(
-                    "{%d %d %d} {%d %d %d}\n",
-                    _prevCount[0],
-                    _prevCount[1],
-                    _prevCount[2],
-                    _nextCount[0],
-                    _nextCount[1],
-                    _nextCount[2]);
-                exit(1);
-            }
-        }
-    }
-#endif
     nCount[0] = nCount[1] = 0;
     nRight = 0;
-#ifndef NO_OUTPUT
-    nLeft = 0;
-#endif
     for (left = 0, c = h[axis]; c;) {
         left = left + c->count;
         nCount[0] += c->count;
         c->flag = 0;
-#ifndef NO_OUTPUT
-        nLeft++;
-#endif
         c = c->next[axis];
         if (left * 2 > pixelCount) {
             break;
@@ -422,9 +318,6 @@ splitlists(
                 break;
             }
             c->flag = 0;
-#ifndef NO_OUTPUT
-            nLeft++;
-#endif
             nCount[0] += c->count;
         }
     }
@@ -440,21 +333,10 @@ splitlists(
             }
             c->flag = 1;
             nRight++;
-#ifndef NO_OUTPUT
-            nLeft--;
-#endif
             nCount[0] -= c->count;
             nCount[1] += c->count;
         }
     }
-#ifndef NO_OUTPUT
-    if (!nLeft) {
-        for (c = h[axis]; c; c = c->next[axis]) {
-            printf("[%d %d %d]\n", c->p.c.r, c->p.c.g, c->p.c.b);
-        }
-        printf("warning... trivial split\n");
-    }
-#endif
 
     for (i = 0; i < 3; i++) {
         l = r = NULL;
@@ -509,9 +391,6 @@ split(BoxNode *node) {
     gl = node->tail[1]->p.c.g;
     bh = node->head[2]->p.c.b;
     bl = node->tail[2]->p.c.b;
-#ifdef TEST_SPLIT
-    printf("splitting node [%d %d %d] [%d %d %d] ", rl, gl, bl, rh, gh, bh);
-#endif
     f[0] = (rh - rl) * 77;
     f[1] = (gh - gl) * 150;
     f[2] = (bh - bl) * 29;
@@ -524,87 +403,12 @@ split(BoxNode *node) {
             axis = i;
         }
     }
-#ifdef TEST_SPLIT
-    printf("along axis %d\n", axis + 1);
-#endif
-
-#ifdef TEST_SPLIT
-    {
-        PixelList *_prevTest, *_nextTest;
-        int _i, _nextCount[3], _prevCount[3];
-        for (_i = 0; _i < 3; _i++) {
-            if (node->tail[_i]->next[_i]) {
-                printf("tail is not tail\n");
-                printf(
-                    "node->tail[%d]->next[%d]=%p\n", _i, _i, node->tail[_i]->next[_i]);
-            }
-            if (node->head[_i]->prev[_i]) {
-                printf("head is not head\n");
-                printf(
-                    "node->head[%d]->prev[%d]=%p\n", _i, _i, node->head[_i]->prev[_i]);
-            }
-        }
-
-        for (_i = 0; _i < 3; _i++) {
-            for (_nextCount[_i] = 0, _nextTest = node->head[_i];
-                 _nextTest && _nextTest->next[_i];
-                 _nextTest = _nextTest->next[_i], _nextCount[_i]++)
-                ;
-            for (_prevCount[_i] = 0, _prevTest = node->tail[_i];
-                 _prevTest && _prevTest->prev[_i];
-                 _prevTest = _prevTest->prev[_i], _prevCount[_i]++)
-                ;
-            if (_nextTest != node->tail[_i]) {
-                printf("next-list of axis %d does not end at tail\n", _i);
-            }
-            if (_prevTest != node->head[_i]) {
-                printf("prev-list of axis %d does not end at head\n", _i);
-            }
-            for (; _nextTest && _nextTest->prev[_i]; _nextTest = _nextTest->prev[_i])
-                ;
-            for (; _prevTest && _prevTest->next[_i]; _prevTest = _prevTest->next[_i])
-                ;
-            if (_nextTest != node->head[_i]) {
-                printf("next-list of axis %d does not loop back to head\n", _i);
-            }
-            if (_prevTest != node->tail[_i]) {
-                printf("prev-list of axis %d does not loop back to tail\n", _i);
-            }
-        }
-        for (_i = 1; _i < 3; _i++) {
-            if (_prevCount[_i] != _prevCount[_i - 1] ||
-                _nextCount[_i] != _nextCount[_i - 1] ||
-                _prevCount[_i] != _nextCount[_i]) {
-                printf(
-                    "{%d %d %d} {%d %d %d}\n",
-                    _prevCount[0],
-                    _prevCount[1],
-                    _prevCount[2],
-                    _nextCount[0],
-                    _nextCount[1],
-                    _nextCount[2]);
-            }
-        }
-    }
-#endif
     node->axis = axis;
     if (!splitlists(
-            node->head, node->tail, heads, tails, newCounts, axis, node->pixelCount)) {
-#ifndef NO_OUTPUT
-        printf("list split failed.\n");
-#endif
+            node->head, node->tail, heads, tails, newCounts, axis, node->pixelCount
+        )) {
         return 0;
     }
-#ifdef TEST_SPLIT
-    if (!test_sorted(heads[0])) {
-        printf("bug in split");
-        exit(1);
-    }
-    if (!test_sorted(heads[1])) {
-        printf("bug in split");
-        exit(1);
-    }
-#endif
     /* malloc check ok, small constant allocation */
     left = malloc(sizeof(BoxNode));
     right = malloc(sizeof(BoxNode));
@@ -621,26 +425,6 @@ split(BoxNode *node) {
         node->head[i] = NULL;
         node->tail[i] = NULL;
     }
-#ifdef TEST_SPLIT
-    if (left->head[0]) {
-        rh = left->head[0]->p.c.r;
-        rl = left->tail[0]->p.c.r;
-        gh = left->head[1]->p.c.g;
-        gl = left->tail[1]->p.c.g;
-        bh = left->head[2]->p.c.b;
-        bl = left->tail[2]->p.c.b;
-        printf("   left node  [%3d %3d %3d] [%3d %3d %3d]\n", rl, gl, bl, rh, gh, bh);
-    }
-    if (right->head[0]) {
-        rh = right->head[0]->p.c.r;
-        rl = right->tail[0]->p.c.r;
-        gh = right->head[1]->p.c.g;
-        gl = right->tail[1]->p.c.g;
-        bh = right->head[2]->p.c.b;
-        bl = right->tail[2]->p.c.b;
-        printf("   right node [%3d %3d %3d] [%3d %3d %3d]\n", rl, gl, bl, rh, gh, bh);
-    }
-#endif
     left->l = left->r = NULL;
     right->l = right->r = NULL;
     left->axis = right->axis = -1;
@@ -668,8 +452,7 @@ median_cut(PixelList *hl[3], uint32_t imPixelCount, int nPixels) {
         return NULL;
     }
     for (i = 0; i < 3; i++) {
-        for (tl[i] = hl[i]; tl[i] && tl[i]->next[i]; tl[i] = tl[i]->next[i])
-            ;
+        for (tl[i] = hl[i]; tl[i] && tl[i]->next[i]; tl[i] = tl[i]->next[i]);
         root->head[i] = hl[i];
         root->tail[i] = tl[i];
     }
@@ -686,10 +469,8 @@ median_cut(PixelList *hl[3], uint32_t imPixelCount, int nPixels) {
             }
         } while (compute_box_volume(thisNode) == 1);
         if (!split(thisNode)) {
-#ifndef NO_OUTPUT
-            printf("Oops, split failed...\n");
-#endif
-            exit(1);
+            ImagingQuantHeapFree(h);
+            return NULL;
         }
         ImagingQuantHeapAdd(h, (void *)(thisNode->l));
         ImagingQuantHeapAdd(h, (void *)(thisNode->r));
@@ -715,27 +496,6 @@ free_box_tree(BoxNode *n) {
     free(n);
 }
 
-#ifdef TEST_SPLIT_INTEGRITY
-static int
-checkContained(BoxNode *n, Pixel *pp) {
-    if (n->l && n->r) {
-        return checkContained(n->l, pp) + checkContained(n->r, pp);
-    }
-    if (n->l || n->r) {
-#ifndef NO_OUTPUT
-        printf("box tree is dead\n");
-#endif
-        return 0;
-    }
-    if (pp->c.r <= n->head[0]->p.c.r && pp->c.r >= n->tail[0]->p.c.r &&
-        pp->c.g <= n->head[1]->p.c.g && pp->c.g >= n->tail[1]->p.c.g &&
-        pp->c.b <= n->head[2]->p.c.b && pp->c.b >= n->tail[2]->p.c.b) {
-        return 1;
-    }
-    return 0;
-}
-#endif
-
 static int
 annotate_hash_table(BoxNode *n, HashTable *h, uint32_t *box) {
     PixelList *p;
@@ -745,17 +505,11 @@ annotate_hash_table(BoxNode *n, HashTable *h, uint32_t *box) {
         return annotate_hash_table(n->l, h, box) && annotate_hash_table(n->r, h, box);
     }
     if (n->l || n->r) {
-#ifndef NO_OUTPUT
-        printf("box tree is dead\n");
-#endif
         return 0;
     }
     for (p = n->head[0]; p; p = p->next[0]) {
         PIXEL_UNSCALE(&(p->p), &q, d->scale);
         if (!hashtable_insert(h, q, *box)) {
-#ifndef NO_OUTPUT
-            printf("hashtable insert failed\n");
-#endif
             return 0;
         }
     }
@@ -782,7 +536,8 @@ _distance_index_cmp(const void *a, const void *b) {
 
 static int
 resort_distance_tables(
-    uint32_t *avgDist, uint32_t **avgDistSortKey, Pixel *p, uint32_t nEntries) {
+    uint32_t *avgDist, uint32_t **avgDistSortKey, Pixel *p, uint32_t nEntries
+) {
     uint32_t i, j, k;
     uint32_t **skRow;
     uint32_t *skElt;
@@ -811,7 +566,8 @@ resort_distance_tables(
 
 static int
 build_distance_tables(
-    uint32_t *avgDist, uint32_t **avgDistSortKey, Pixel *p, uint32_t nEntries) {
+    uint32_t *avgDist, uint32_t **avgDistSortKey, Pixel *p, uint32_t nEntries
+) {
     uint32_t i, j;
     DistanceWithIndex *dwi;
 
@@ -832,16 +588,9 @@ build_distance_tables(
     }
     for (i = 0; i < nEntries; i++) {
         for (j = 0; j < nEntries; j++) {
-            dwi[j] = (DistanceWithIndex){
-                &(avgDist[i * nEntries + j]),
-                j
-            };
+            dwi[j] = (DistanceWithIndex){&(avgDist[i * nEntries + j]), j};
         }
-        qsort(
-            dwi,
-            nEntries,
-            sizeof(DistanceWithIndex),
-            _distance_index_cmp);
+        qsort(dwi, nEntries, sizeof(DistanceWithIndex), _distance_index_cmp);
         for (j = 0; j < nEntries; j++) {
             avgDistSortKey[i * nEntries + j] = dwi[j].distance;
         }
@@ -858,7 +607,8 @@ map_image_pixels(
     uint32_t nPaletteEntries,
     uint32_t *avgDist,
     uint32_t **avgDistSortKey,
-    uint32_t *pixelArray) {
+    uint32_t *pixelArray
+) {
     uint32_t *aD, **aDSK;
     uint32_t idx;
     uint32_t i, j;
@@ -905,7 +655,8 @@ map_image_pixels_from_quantized_pixels(
     uint32_t **avgDistSortKey,
     uint32_t *pixelArray,
     uint32_t *avg[3],
-    uint32_t *count) {
+    uint32_t *count
+) {
     uint32_t *aD, **aDSK;
     uint32_t idx;
     uint32_t i, j;
@@ -963,7 +714,8 @@ map_image_pixels_from_median_box(
     HashTable *medianBoxHash,
     uint32_t *avgDist,
     uint32_t **avgDistSortKey,
-    uint32_t *pixelArray) {
+    uint32_t *pixelArray
+) {
     uint32_t *aD, **aDSK;
     uint32_t idx;
     uint32_t i, j;
@@ -979,9 +731,6 @@ map_image_pixels_from_median_box(
             continue;
         }
         if (!hashtable_lookup(medianBoxHash, pixelData[i], &pixelVal)) {
-#ifndef NO_OUTPUT
-            printf("pixel lookup failed\n");
-#endif
             return 0;
         }
         initialdist = _DISTSQR(paletteData + pixelVal, pixelData + i);
@@ -1015,7 +764,9 @@ compute_palette_from_median_cut(
     uint32_t nPixels,
     HashTable *medianBoxHash,
     Pixel **palette,
-    uint32_t nPaletteEntries) {
+    uint32_t nPaletteEntries,
+    BoxNode *root
+) {
     uint32_t i;
     uint32_t paletteEntry;
     Pixel *p;
@@ -1043,24 +794,7 @@ compute_palette_from_median_cut(
         }
     }
     for (i = 0; i < nPixels; i++) {
-#ifdef TEST_SPLIT_INTEGRITY
-        if (!(i % 100)) {
-            printf("%05d\r", i);
-            fflush(stdout);
-        }
-        if (checkContained(root, pixelData + i) > 1) {
-            printf("pixel in two boxes\n");
-            for (i = 0; i < 3; i++) {
-                free(avg[i]);
-            }
-            free(count);
-            return 0;
-        }
-#endif
         if (!hashtable_lookup(medianBoxHash, pixelData[i], &paletteEntry)) {
-#ifndef NO_OUTPUT
-            printf("pixel lookup failed\n");
-#endif
             for (i = 0; i < 3; i++) {
                 free(avg[i]);
             }
@@ -1068,12 +802,6 @@ compute_palette_from_median_cut(
             return 0;
         }
         if (paletteEntry >= nPaletteEntries) {
-#ifndef NO_OUTPUT
-            printf(
-                "panic - paletteEntry>=nPaletteEntries (%d>=%d)\n",
-                (int)paletteEntry,
-                (int)nPaletteEntries);
-#endif
             for (i = 0; i < 3; i++) {
                 free(avg[i]);
             }
@@ -1109,7 +837,8 @@ compute_palette_from_median_cut(
 
 static int
 recompute_palette_from_averages(
-    Pixel *palette, uint32_t nPaletteEntries, uint32_t *avg[3], uint32_t *count) {
+    Pixel *palette, uint32_t nPaletteEntries, uint32_t *avg[3], uint32_t *count
+) {
     uint32_t i;
 
     for (i = 0; i < nPaletteEntries; i++) {
@@ -1128,7 +857,8 @@ compute_palette_from_quantized_pixels(
     uint32_t nPaletteEntries,
     uint32_t *avg[3],
     uint32_t *count,
-    uint32_t *qp) {
+    uint32_t *qp
+) {
     uint32_t i;
 
     memset(count, 0, sizeof(uint32_t) * nPaletteEntries);
@@ -1137,9 +867,6 @@ compute_palette_from_quantized_pixels(
     }
     for (i = 0; i < nPixels; i++) {
         if (qp[i] >= nPaletteEntries) {
-#ifndef NO_OUTPUT
-            printf("scream\n");
-#endif
             return 0;
         }
         avg[0][qp[i]] += pixelData[i].c.r;
@@ -1162,7 +889,8 @@ k_means(
     Pixel *paletteData,
     uint32_t nPaletteEntries,
     uint32_t *qp,
-    int threshold) {
+    int threshold
+) {
     uint32_t *avg[3];
     uint32_t *count;
     uint32_t i;
@@ -1204,23 +932,22 @@ k_means(
         goto error_2;
     }
 
-#ifndef NO_OUTPUT
-    printf("[");
-    fflush(stdout);
-#endif
     while (1) {
         if (!built) {
             compute_palette_from_quantized_pixels(
-                pixelData, nPixels, paletteData, nPaletteEntries, avg, count, qp);
+                pixelData, nPixels, paletteData, nPaletteEntries, avg, count, qp
+            );
             if (!build_distance_tables(
-                avgDist, avgDistSortKey, paletteData, nPaletteEntries)) {
+                    avgDist, avgDistSortKey, paletteData, nPaletteEntries
+                )) {
                 goto error_3;
             }
             built = 1;
         } else {
             recompute_palette_from_averages(paletteData, nPaletteEntries, avg, count);
             resort_distance_tables(
-                avgDist, avgDistSortKey, paletteData, nPaletteEntries);
+                avgDist, avgDistSortKey, paletteData, nPaletteEntries
+            );
         }
         changes = map_image_pixels_from_quantized_pixels(
             pixelData,
@@ -1231,21 +958,15 @@ k_means(
             avgDistSortKey,
             qp,
             avg,
-            count);
+            count
+        );
         if (changes < 0) {
             goto error_3;
         }
-#ifndef NO_OUTPUT
-        printf(".(%d)", changes);
-        fflush(stdout);
-#endif
         if (changes <= threshold) {
             break;
         }
     }
-#ifndef NO_OUTPUT
-    printf("]\n");
-#endif
     if (avgDistSortKey) {
         free(avgDistSortKey);
     }
@@ -1290,7 +1011,8 @@ quantize(
     Pixel **palette,
     uint32_t *paletteLength,
     uint32_t **quantizedPixels,
-    int kmeans) {
+    int kmeans
+) {
     PixelList *hl[3];
     HashTable *h;
     BoxNode *root;
@@ -1302,90 +1024,34 @@ quantize(
     uint32_t **avgDistSortKey;
     Pixel *p;
 
-#ifndef NO_OUTPUT
-    uint32_t timer, timer2;
-#endif
-
-#ifndef NO_OUTPUT
-    timer2 = clock();
-    printf("create hash table...");
-    fflush(stdout);
-    timer = clock();
-#endif
     h = create_pixel_hash(pixelData, nPixels);
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
     if (!h) {
         goto error_0;
     }
 
-#ifndef NO_OUTPUT
-    printf("create lists from hash table...");
-    fflush(stdout);
-    timer = clock();
-#endif
     hl[0] = hl[1] = hl[2] = NULL;
     hashtable_foreach(h, hash_to_list, hl);
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
 
     if (!hl[0]) {
         goto error_1;
     }
 
-#ifndef NO_OUTPUT
-    printf("mergesort lists...");
-    fflush(stdout);
-    timer = clock();
-#endif
     for (i = 0; i < 3; i++) {
         hl[i] = mergesort_pixels(hl[i], i);
     }
-#ifdef TEST_MERGESORT
-    if (!test_sorted(hl)) {
-        printf("bug in mergesort\n");
-        goto error_1;
-    }
-#endif
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
-
-#ifndef NO_OUTPUT
-    printf("median cut...");
-    fflush(stdout);
-    timer = clock();
-#endif
     root = median_cut(hl, nPixels, nQuantPixels);
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
     if (!root) {
         goto error_1;
     }
     nPaletteEntries = 0;
-#ifndef NO_OUTPUT
-    printf("median cut tree to hash table...");
-    fflush(stdout);
-    timer = clock();
-#endif
-    annotate_hash_table(root, h, &nPaletteEntries);
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
-#ifndef NO_OUTPUT
-    printf("compute palette...\n");
-    fflush(stdout);
-    timer = clock();
-#endif
-    if (!compute_palette_from_median_cut(pixelData, nPixels, h, &p, nPaletteEntries)) {
+    if (!annotate_hash_table(root, h, &nPaletteEntries)) {
         goto error_3;
     }
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
+    if (!compute_palette_from_median_cut(
+            pixelData, nPixels, h, &p, nPaletteEntries, root
+        )) {
+        goto error_3;
+    }
 
     free_box_tree(root);
     root = NULL;
@@ -1416,77 +1082,19 @@ quantize(
     }
 
     if (!map_image_pixels_from_median_box(
-            pixelData, nPixels, p, nPaletteEntries, h, avgDist, avgDistSortKey, qp)) {
+            pixelData, nPixels, p, nPaletteEntries, h, avgDist, avgDistSortKey, qp
+        )) {
         goto error_7;
     }
 
-#ifdef TEST_NEAREST_NEIGHBOUR
-#include <math.h>
-    {
-        uint32_t bestmatch, bestdist, dist;
-        HashTable *h2;
-        printf("nearest neighbour search (full search)...");
-        fflush(stdout);
-        timer = clock();
-        h2 = hashtable_new(unshifted_pixel_hash, unshifted_pixel_cmp);
-        for (i = 0; i < nPixels; i++) {
-            if (hashtable_lookup(h2, pixelData[i], &paletteEntry)) {
-                bestmatch = paletteEntry;
-            } else {
-                bestmatch = 0;
-                bestdist = _SQR(pixelData[i].c.r - p[0].c.r) +
-                           _SQR(pixelData[i].c.g - p[0].c.g) +
-                           _SQR(pixelData[i].c.b - p[0].c.b);
-                for (j = 1; j < nPaletteEntries; j++) {
-                    dist = _SQR(pixelData[i].c.r - p[j].c.r) +
-                           _SQR(pixelData[i].c.g - p[j].c.g) +
-                           _SQR(pixelData[i].c.b - p[j].c.b);
-                    if (dist == bestdist && j == qp[i]) {
-                        bestmatch = j;
-                    }
-                    if (dist < bestdist) {
-                        bestdist = dist;
-                        bestmatch = j;
-                    }
-                }
-                hashtable_insert(h2, pixelData[i], bestmatch);
-            }
-            if (qp[i] != bestmatch) {
-                printf ("discrepancy in matching algorithms pixel %d [%d %d] %f %f\n",
-                    i,qp[i],bestmatch,
-                    sqrt((double)(_SQR(pixelData[i].c.r-p[qp[i]].c.r)+
-                                  _SQR(pixelData[i].c.g-p[qp[i]].c.g)+
-                                  _SQR(pixelData[i].c.b-p[qp[i]].c.b))),
-                    sqrt((double)(_SQR(pixelData[i].c.r-p[bestmatch].c.r)+
-                                  _SQR(pixelData[i].c.g-p[bestmatch].c.g)+
-                                  _SQR(pixelData[i].c.b-p[bestmatch].c.b)))
-                   );
-            }
-        }
-        hashtable_free(h2);
-    }
-#endif
-#ifndef NO_OUTPUT
-    printf("k means...\n");
-    fflush(stdout);
-    timer = clock();
-#endif
-    if (kmeans) {
+    if (kmeans > 0) {
         k_means(pixelData, nPixels, p, nPaletteEntries, qp, kmeans - 1);
     }
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-#endif
 
     *quantizedPixels = qp;
     *palette = p;
     *paletteLength = nPaletteEntries;
 
-#ifndef NO_OUTPUT
-    printf("cleanup...");
-    fflush(stdout);
-    timer = clock();
-#endif
     if (avgDist) {
         free(avgDist);
     }
@@ -1494,10 +1102,6 @@ quantize(
         free(avgDistSortKey);
     }
     destroy_pixel_hash(h);
-#ifndef NO_OUTPUT
-    printf("done (%f)\n", (clock() - timer) / (double)CLOCKS_PER_SEC);
-    printf("-----\ntotal time %f\n", (clock() - timer2) / (double)CLOCKS_PER_SEC);
-#endif
     return 1;
 
 error_7:
@@ -1560,7 +1164,8 @@ quantize2(
     Pixel **palette,
     uint32_t *paletteLength,
     uint32_t **quantizedPixels,
-    int kmeans) {
+    int kmeans
+) {
     HashTable *h;
     uint32_t i;
     uint32_t mean[3];
@@ -1624,10 +1229,11 @@ quantize2(
     }
 
     if (!map_image_pixels(
-            pixelData, nPixels, p, nQuantPixels, avgDist, avgDistSortKey, qp)) {
+            pixelData, nPixels, p, nQuantPixels, avgDist, avgDistSortKey, qp
+        )) {
         goto error_4;
     }
-    if (kmeans) {
+    if (kmeans > 0) {
         k_means(pixelData, nPixels, p, nQuantPixels, qp, kmeans - 1);
     }
 
@@ -1649,6 +1255,12 @@ error_1:
     return 0;
 }
 
+/**
+ * Quantize `im` down to at most `colors` palette entries,
+ * returning a newly allocated result.
+ *
+ * Contract: im is read-only.
+ */
 Imaging
 ImagingQuantize(Imaging im, int colors, int mode, int kmeans) {
     int i, j;
@@ -1672,21 +1284,24 @@ ImagingQuantize(Imaging im, int colors, int mode, int kmeans) {
         return (Imaging)ImagingError_ValueError("bad number of colors");
     }
 
-    if (strcmp(im->mode, "L") != 0 && strcmp(im->mode, "P") != 0 &&
-        strcmp(im->mode, "RGB") != 0 && strcmp(im->mode, "RGBA") != 0) {
+    if (im->mode != IMAGING_MODE_L && im->mode != IMAGING_MODE_P &&
+        im->mode != IMAGING_MODE_RGB && im->mode != IMAGING_MODE_RGBA) {
         return ImagingError_ModeError();
     }
 
     /* only octree and imagequant supports RGBA */
-    if (!strcmp(im->mode, "RGBA") && mode != 2 && mode != 3) {
+    if (im->mode == IMAGING_MODE_RGBA && mode != 2 && mode != 3) {
         return ImagingError_ModeError();
     }
 
-    if (im->xsize > INT_MAX / im->ysize) {
+    // Hoisted here as these are invariant over the loops below.
+    int xsize = im->xsize, ysize = im->ysize;
+
+    if (xsize > INT_MAX / ysize) {
         return ImagingError_MemoryError();
     }
     /* malloc check ok, using calloc for final overflow, x*y above */
-    p = calloc(im->xsize * im->ysize, sizeof(Pixel));
+    p = calloc((size_t)xsize * ysize, sizeof(Pixel));
     if (!p) {
         return ImagingError_MemoryError();
     }
@@ -1696,59 +1311,78 @@ ImagingQuantize(Imaging im, int colors, int mode, int kmeans) {
     /* FIXME: maybe we could load the hash tables directly from the
        image data? */
 
-    if (!strcmp(im->mode, "L")) {
+    if (im->mode == IMAGING_MODE_L) {
         /* grayscale */
 
         /* FIXME: converting a "L" image to "P" with 256 colors
            should be done by a simple copy... */
+        ImagingSectionEnter(&cookie);
+        MUTEX_LOCK(&im->mutex);
 
-        for (i = y = 0; y < im->ysize; y++) {
-            for (x = 0; x < im->xsize; x++, i++) {
-                p[i].c.r = p[i].c.g = p[i].c.b = im->image8[y][x];
+        for (i = y = 0; y < ysize; y++) {
+            UINT8 *in = im->image8[y];
+            for (x = 0; x < xsize; x++, i++) {
+                p[i].c.r = p[i].c.g = p[i].c.b = in[x];
                 p[i].c.a = 255;
             }
         }
+        MUTEX_UNLOCK(&im->mutex);
+        ImagingSectionLeave(&cookie);
 
-    } else if (!strcmp(im->mode, "P")) {
+    } else if (im->mode == IMAGING_MODE_P) {
         /* palette */
+        ImagingSectionEnter(&cookie);
+        MUTEX_LOCK(&im->mutex);
 
         pp = im->palette->palette;
 
-        for (i = y = 0; y < im->ysize; y++) {
-            for (x = 0; x < im->xsize; x++, i++) {
-                v = im->image8[y][x];
+        for (i = y = 0; y < ysize; y++) {
+            UINT8 *in = im->image8[y];
+            for (x = 0; x < xsize; x++, i++) {
+                v = in[x];
                 p[i].c.r = pp[v * 4 + 0];
                 p[i].c.g = pp[v * 4 + 1];
                 p[i].c.b = pp[v * 4 + 2];
                 p[i].c.a = pp[v * 4 + 3];
             }
         }
+        MUTEX_UNLOCK(&im->mutex);
+        ImagingSectionLeave(&cookie);
 
-    } else if (!strcmp(im->mode, "RGB") || !strcmp(im->mode, "RGBA")) {
+    } else if (im->mode == IMAGING_MODE_RGB || im->mode == IMAGING_MODE_RGBA) {
         /* true colour */
+        ImagingSectionEnter(&cookie);
+        MUTEX_LOCK(&im->mutex);
 
-        withAlpha = !strcmp(im->mode, "RGBA");
+        withAlpha = im->mode == IMAGING_MODE_RGBA;
         int transparency = 0;
         unsigned char r = 0, g = 0, b = 0;
-        for (i = y = 0; y < im->ysize; y++) {
-            for (x = 0; x < im->xsize; x++, i++) {
-                p[i].v = im->image32[y][x];
-                if (withAlpha && p[i].c.a == 0) {
-                    if (transparency == 0) {
-                        transparency = 1;
-                        r = p[i].c.r;
-                        g = p[i].c.g;
-                        b = p[i].c.b;
-                    } else {
-                        /* Set all subsequent transparent pixels
-                        to the same colour as the first */
-                        p[i].c.r = r;
-                        p[i].c.g = g;
-                        p[i].c.b = b;
+        for (i = y = 0; y < ysize; y++) {
+            INT32 *in = im->image32[y];
+            for (x = 0; x < xsize; x++, i++) {
+                p[i].v = in[x];
+                if (withAlpha) {
+                    if (p[i].c.a == 0) {
+                        if (transparency == 0) {
+                            transparency = 1;
+                            r = p[i].c.r;
+                            g = p[i].c.g;
+                            b = p[i].c.b;
+                        } else {
+                            /* Set all subsequent transparent pixels
+                            to the same colour as the first */
+                            p[i].c.r = r;
+                            p[i].c.g = g;
+                            p[i].c.b = b;
+                        }
                     }
+                } else {
+                    p[i].c.a = 255;
                 }
             }
         }
+        MUTEX_UNLOCK(&im->mutex);
+        ImagingSectionLeave(&cookie);
 
     } else {
         free(p);
@@ -1756,51 +1390,29 @@ ImagingQuantize(Imaging im, int colors, int mode, int kmeans) {
     }
 
     ImagingSectionEnter(&cookie);
-
     switch (mode) {
         case 0:
             /* median cut */
             result = quantize(
-                p,
-                im->xsize * im->ysize,
-                colors,
-                &palette,
-                &paletteLength,
-                &newData,
-                kmeans);
+                p, xsize * ysize, colors, &palette, &paletteLength, &newData, kmeans
+            );
             break;
         case 1:
             /* maximum coverage */
             result = quantize2(
-                p,
-                im->xsize * im->ysize,
-                colors,
-                &palette,
-                &paletteLength,
-                &newData,
-                kmeans);
+                p, xsize * ysize, colors, &palette, &paletteLength, &newData, kmeans
+            );
             break;
         case 2:
             result = quantize_octree(
-                p,
-                im->xsize * im->ysize,
-                colors,
-                &palette,
-                &paletteLength,
-                &newData,
-                withAlpha);
+                p, xsize * ysize, colors, &palette, &paletteLength, &newData, withAlpha
+            );
             break;
         case 3:
 #ifdef HAVE_LIBIMAGEQUANT
             result = quantize_pngquant(
-                p,
-                im->xsize,
-                im->ysize,
-                colors,
-                &palette,
-                &paletteLength,
-                &newData,
-                withAlpha);
+                p, xsize, ysize, colors, &palette, &paletteLength, &newData, withAlpha
+            );
 #else
             result = -1;
 #endif
@@ -1814,13 +1426,23 @@ ImagingQuantize(Imaging im, int colors, int mode, int kmeans) {
     ImagingSectionLeave(&cookie);
 
     if (result > 0) {
-        imOut = ImagingNewDirty("P", im->xsize, im->ysize);
+        imOut = ImagingNewDirty(IMAGING_MODE_P, xsize, ysize);
+        if (!imOut) {
+            free(newData);
+            free(palette);
+            return NULL;
+        }
         ImagingSectionEnter(&cookie);
 
-        for (i = y = 0; y < im->ysize; y++) {
-            for (x = 0; x < im->xsize; x++) {
-                imOut->image8[y][x] = (unsigned char)newData[i++];
+        // restrict safe: imOut is a fresh allocation and
+        //                newData was just allocated by the quantizer.
+        for (i = y = 0; y < ysize; y++) {
+            UINT8 *restrict out = imOut->image8[y];
+            const uint32_t *restrict in = newData + i;
+            for (x = 0; x < xsize; x++) {
+                out[x] = (UINT8)in[x];
             }
+            i += xsize;
         }
 
         free(newData);
@@ -1839,7 +1461,7 @@ ImagingQuantize(Imaging im, int colors, int mode, int kmeans) {
         }
 
         if (withAlpha) {
-            strcpy(imOut->palette->mode, "RGBA");
+            imOut->palette->mode = IMAGING_MODE_RGBA;
         }
 
         free(palette);
@@ -1851,7 +1473,8 @@ ImagingQuantize(Imaging im, int colors, int mode, int kmeans) {
         if (result == -1) {
             return (Imaging)ImagingError_ValueError(
                 "dependency required by this method was not "
-                "enabled at compile time");
+                "enabled at compile time"
+            );
         }
 
         return (Imaging)ImagingError_ValueError("quantization error");

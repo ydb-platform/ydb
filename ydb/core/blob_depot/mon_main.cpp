@@ -456,6 +456,10 @@ namespace NKikimr::NBlobDepot {
                                     mode = "Unknown";
                                 }
                                 BD_MON_TABLE_ROW("Mode", mode);
+                                if (Self->Config.HasBridgeGroupGeneration()) {
+                                    BD_MON_TABLE_ROW("Bridge group generation", Self->Config.GetBridgeGroupGeneration());
+                                    BD_MON_TABLE_ROW("Backup configuration revision", Self->Config.GetBackupConfigRevision());
+                                }
 
                                 auto id_formatter = [] (auto x) { return x; };
 
@@ -475,6 +479,15 @@ namespace NKikimr::NBlobDepot {
                                     BD_MON_TABLE_ROW("TargetObjectBytes", FormatByteSize(asyncMode.GetTargetObjectBytes()));
                                     BD_MON_TABLE_ROW("RepackBelowLivePercent", asyncMode.GetRepackBelowLivePercent());
                                     BD_MON_TABLE_ROW("UploadPutsInFlight", asyncMode.GetUploadPutsInFlight());
+                                    if (Self->Data->IsLoaded()) {
+                                        const ui64 hot = Self->Data->GetTotalStoredDataSize();
+                                        BD_MON_TABLE_ROW("Hot data", FormatByteSize(hot));
+                                        BD_MON_TABLE_ROW("Hot data above target", FormatByteSize(hot - Min(hot, asyncMode.GetHotTargetBytes())));
+                                        if (Self->IsHotWriteAdmissionEnabled()) {
+                                            BD_MON_TABLE_ROW("Write headroom", FormatByteSize(Self->GetHotWriteHeadroom()));
+                                            BD_MON_TABLE_ROW("Available write credit", FormatByteSize(Self->GetAvailableHotWriteBytes()));
+                                        }
+                                    }
                                 }
 
                                 BD_MON_TABLE_ROW("Endpoint", s3Settings.GetEndpoint());
@@ -686,6 +699,15 @@ document.addEventListener("DOMContentLoaded", ready);
                     }
                     DIV_CLASS("panel-body") {
                         KEYVALUE_TABLE({
+                            if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
+                                KEYVALUE_UP("Restore generation", "r.generation", Config.GetRecommissionGeneration());
+                                KEYVALUE_UP("Restore phase", "r.phase", GetRecommissionPhase());
+                                KEYVALUE_UP("Restored bytes on this boot", "r.copied", FormatByteSize(RecommissionBytesCopied));
+                                KEYVALUE_UP("Restore bytes in flight", "r.pending", FormatByteSize(RecommissionBytesInFlight));
+                                KEYVALUE_UP("Catch-up passes", "r.passes", RecommissionCatchUpPasses);
+                                KEYVALUE_UP("Pending changes", "r.changes", GetRecommissionChanges());
+                                KEYVALUE_UP("Restore error", "r.error", "");
+                            }
                             KEYVALUE_UP("Decommit state", "d.state", DecommitState);
                             KEYVALUE_UP("Assimilator state", "d.running", GroupAssimilatorId ? "running" : "stopped");
                             KEYVALUE_UP("Last assimilated blob id", "d.last_assimilated_blob_id",
@@ -966,6 +988,15 @@ document.addEventListener("DOMContentLoaded", ready);
             data["d.state"] = TStringBuilder() << DecommitState;
             data["d.last_assimilated_blob_id"] = Data->LastAssimilatedBlobId ? Data->LastAssimilatedBlobId->ToString() : "<null>";
             AsStats.ToJson(data, pretty);
+            if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
+                data["r.generation"] = Config.GetRecommissionGeneration();
+                data["r.phase"] = GetRecommissionPhase();
+                data["r.copied"] = formatSize(RecommissionBytesCopied);
+                data["r.pending"] = formatSize(RecommissionBytesInFlight);
+                data["r.passes"] = RecommissionCatchUpPasses;
+                data["r.changes"] = GetRecommissionChanges();
+                data["r.error"] = RecommissionError;
+            }
         }
 
         json["data"] = std::move(data);

@@ -1,5 +1,5 @@
 // The same scheduler and the same command language as the simulator CLI, but linked into the caller's process:
-// no pipe, no process switch and no per-command round-trip. Used by sim5.py through ctypes.
+// no pipe, no process switch and no per-command round-trip. Used by bench/engine.py through ctypes.
 //
 //   void* kqp_sim_new(unsigned long long seed);
 //   const char* kqp_sim_exec(void* handle, const char* line);  // the reply line, valid until the next call

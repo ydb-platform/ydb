@@ -112,17 +112,16 @@ bool TRetryEventsQueue::Heartbeat() {
 }
 
 void TRetryEventsQueue::Connect() {
-    auto connectEvent = MakeHolder<TEvInterconnect::TEvConnectNode>();
+    auto connectEvent = NActors::MakeEventUnique<TEvInterconnect::TEvConnectNode>();
     auto proxyId = TActivationContext::InterconnectProxy(RecipientId.NodeId());
-    TActivationContext::Send(new IEventHandle(proxyId, SenderId, connectEvent.Release(), 0, 0));
+    TActivationContext::Send(IEventHandle::Create(proxyId, SenderId, connectEvent.release(), 0, 0));
 }
 
 void TRetryEventsQueue::Unsubscribe() {
     if (Connected) {
         Connected = false;
-        auto unsubscribeEvent = MakeHolder<TEvents::TEvUnsubscribe>();
-        TActivationContext::Send(
-            new IEventHandle(TActivationContext::InterconnectProxy(RecipientId.NodeId()), SenderId, unsubscribeEvent.Release(), 0, 0));
+        TActivationContext::Send(IEventHandle::Create(
+            TActivationContext::InterconnectProxy(RecipientId.NodeId()), SenderId, NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0, 0));
     }
 }
 
@@ -154,8 +153,8 @@ void TRetryEventsQueue::ScheduleRetry() {
         RetryState.ConstructInPlace();
     }
 
-    auto ev = MakeHolder<TEvRetryQueuePrivate::TEvRetry>(EventQueueId);
-    TActivationContext::Schedule(RetryState->GetNextDelay(), new IEventHandle(SelfId, SelfId, ev.Release()));
+    TActivationContext::Schedule(
+        RetryState->GetNextDelay(), IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvRetryQueuePrivate::TEvRetry>(EventQueueId)));
 }
 
 void TRetryEventsQueue::ScheduleHeartbeat() {
@@ -164,8 +163,8 @@ void TRetryEventsQueue::ScheduleHeartbeat() {
     }
 
     HeartbeatScheduled = true;
-    auto ev = MakeHolder<TEvRetryQueuePrivate::TEvEvHeartbeat>(EventQueueId);
-    TActivationContext::Schedule(TDuration::Seconds(PING_PERIOD_SECONDS), new IEventHandle(SelfId, SelfId, ev.Release()));
+    TActivationContext::Schedule(TDuration::Seconds(PING_PERIOD_SECONDS),
+        IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvRetryQueuePrivate::TEvEvHeartbeat>(EventQueueId)));
 }
 
 TDuration TRetryEventsQueue::TRetryState::GetNextDelay() {

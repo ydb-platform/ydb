@@ -1,0 +1,5 @@
+SELECT
+    CAST(operand AS Decimal (35, 9)) AS result
+FROM
+    Input
+;

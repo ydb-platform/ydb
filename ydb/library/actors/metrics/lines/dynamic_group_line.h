@@ -27,6 +27,7 @@ namespace NActors {
         TDynamicGroupSchema& operator=(const TDynamicGroupSchema&) = delete;
 
     private:
+        TString Format;
         TVector<TVector<TLineLabelView>> LabelViews;
         TVector<TLineFieldMeta> Metadata;
     };
@@ -62,10 +63,11 @@ namespace NActors {
     public:
         template<class TSystem>
         static TDynamicGroupLine Create(TSystem* system, TStringBuf name,
-                TVector<TDynamicGroupField> fields, EGroupUpdateMode mode = EGroupUpdateMode::All) {
+                TVector<TDynamicGroupField> fields, EGroupUpdateMode mode = EGroupUpdateMode::All,
+                std::span<const TLabel> labels = {}) {
             TDynamicGroupLine result;
             result.Schema = std::make_shared<TDynamicGroupSchema>(std::move(fields), mode);
-            result.Line = system->template CreateLine<TDynamicGroupFrontend>(name, {}, {result.Schema});
+            result.Line = system->template CreateLine<TDynamicGroupFrontend>(name, labels, {result.Schema});
             return result;
         }
         bool Append(std::span<const TLineNumericValue> values) noexcept {

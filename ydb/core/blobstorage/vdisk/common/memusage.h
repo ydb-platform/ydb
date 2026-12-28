@@ -9,6 +9,8 @@
 #include <util/generic/list.h>
 #include <util/generic/vector.h>
 
+#include <utility>
+
 namespace NKikimr {
 
     class TMemoryConsumer {
@@ -49,8 +51,15 @@ namespace NKikimr {
         TMemoryConsumerWithDropOnDestroy(const TMemoryConsumer &other)
             : TMemoryConsumer(other)
         {}
-        TMemoryConsumerWithDropOnDestroy(TMemoryConsumerWithDropOnDestroy&& other) = default;
-        explicit TMemoryConsumerWithDropOnDestroy(const TMemoryConsumerWithDropOnDestroy& other) = default;
+        TMemoryConsumerWithDropOnDestroy(TMemoryConsumerWithDropOnDestroy&& other) noexcept
+            : TMemoryConsumer(other)
+            , MemConsumed(std::exchange(other.MemConsumed, 0))
+        {}
+        explicit TMemoryConsumerWithDropOnDestroy(const TMemoryConsumerWithDropOnDestroy& other)
+            : TMemoryConsumer(other)
+        {
+            Delta(other.MemConsumed);
+        }
 
         ~TMemoryConsumerWithDropOnDestroy() {
             TMemoryConsumer::Subtract(MemConsumed);
@@ -115,7 +124,9 @@ namespace NKikimr {
             ~TTracker() {
                 size_t capacity = Base.GetCapacity();
                 ssize_t delta = capacity - InitialCapacity;
-                Base.Consumer.Delta(delta);
+                if (delta) {
+                    Base.Consumer.Delta(delta);
+                }
 #ifndef NDEBUG
                 Base.LastCapacity = capacity;
 #endif

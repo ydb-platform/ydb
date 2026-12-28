@@ -224,14 +224,15 @@ void TDataShardUserDb::InsertRow(
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected InsertRow for an unknown table");
 
-    if (RowExists(tableId, key)) {
+    NTable::TSelectStats stats;
+    if (RowExists(tableId, key, stats)) {
         // Compatibility with old stats.
         // We count read only if row exists.
         IncreaseSelectCounters(key);
         throw TUniqueConstrainException();
     }
 
-    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops, userCtx);
+    UpsertRowInt(NTable::ERowOp::Upsert, tableId, localTableId, key, ops, userCtx, !stats.KeyFound);
 
     IncreaseUpdateCounters(key, ops);
 }
@@ -412,14 +413,20 @@ void TDataShardUserDb::UpsertRowInt(
     ui64 localTableId,
     const TArrayRef<const TRawTypeValue> key,
     const TArrayRef<const NIceDb::TUpdateOp> ops,
-    TIntrusivePtr<NACLib::TUserContext> userCtx)
+    TIntrusivePtr<NACLib::TUserContext> userCtx,
+    bool keyAbsent)
 {
     TSmallVec<TCell> keyCells = ConvertTableKeys(key);
 
     const TUserTable& tableInfo = *Self.GetUserTables().at(tableId.PathId.LocalPathId);
     TConstArrayRef<TCell> uniqueKey = GetUniqueIndexKey(keyCells, tableInfo.UniqueIndexKeySize);
 
-    CheckWriteConflicts(tableId, uniqueKey);
+    // A locked INSERT that missed the full key in every layer cannot encounter
+    // conflicting writes. A unique index prefix may still match other keys.
+    const bool skipConflictCheck = LockTxId && keyAbsent && uniqueKey.size() == keyCells.size();
+    if (!skipConflictCheck) {
+        CheckWriteConflicts(tableId, uniqueKey);
+    }
 
     if (LockTxId) {
         Self.SysLocksTable().SetWriteLock(tableId, uniqueKey);
@@ -460,8 +467,17 @@ bool TDataShardUserDb::RowExists(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key)
 {
+    NTable::TSelectStats stats;
+    return RowExists(tableId, key, stats);
+}
+
+bool TDataShardUserDb::RowExists(
+    const TTableId& tableId,
+    const TArrayRef<const TRawTypeValue> key,
+    NTable::TSelectStats& stats)
+{
     NTable::TRowState rowState;
-    const auto ready = SelectRow(tableId, key, {}, rowState);
+    const auto ready = SelectRow(tableId, key, {}, rowState, stats);
     switch (ready) {
         case NTable::EReady::Page: {
             throw TNotReadyTabletException();

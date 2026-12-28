@@ -8,7 +8,6 @@ private:
     ui32 CurrentStepIdx = 0;
     YDB_READONLY(TMonotonic, StepStartInstant, TMonotonic::Zero());
     std::shared_ptr<TFetchingScript> Script;
-    std::optional<TMonotonic> StepEndIfStepIsAsync = std::nullopt;
 
 public:
     TFetchingScriptCursor(const std::shared_ptr<TFetchingScript>& script, const ui32 index)
@@ -18,8 +17,12 @@ public:
         YDB_LOG_VERIFY(!Script->IsFinished(CurrentStepIdx));
     }
 
+    const IFetchingStep& GetCurrentStep() const {
+        return *Script->GetStep(CurrentStepIdx);
+    }
+
     const TString& GetName() const {
-        return Script->GetStep(CurrentStepIdx)->GetName();
+        return GetCurrentStep().GetName();
     }
 
     TString GetPrevName() const {

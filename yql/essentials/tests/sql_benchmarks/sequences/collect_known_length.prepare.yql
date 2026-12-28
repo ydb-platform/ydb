@@ -1,0 +1,6 @@
+SELECT
+    index * 32L AS first,
+    index * 32L + 32L AS after_last
+FROM
+    Input
+;

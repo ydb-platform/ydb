@@ -30,14 +30,14 @@ Paths below are relative to the repository root. Use this skill for Nemesis (н�
 | Runtime wiring and HTTP contracts | ydb/tests/stability/nemesis/app.py; ydb/tests/stability/nemesis/routers/orchestrator_router.py; ydb/tests/stability/nemesis/routers/agent_router.py |
 | Fault catalog, runners, target payloads | ydb/tests/stability/nemesis/internal/nemesis/cluster_entries.py; ydb/tests/stability/nemesis/internal/nemesis/catalog.py; ydb/tests/stability/nemesis/internal/nemesis/runners/ |
 | Topology and failure budgets | ydb/tests/stability/nemesis/internal/orchestrator/nemesis/cluster_inventory.py; ydb/tests/stability/nemesis/internal/orchestrator/nemesis/failure_model.py |
-| Scheduling and recovery | ydb/tests/stability/nemesis/internal/orchestrator/nemesis/boundary_scheduler.py; schedule_loop.py, recovery_probe.py, hc_model.py in the same directory |
+| Scheduling and recovery | ydb/tests/stability/nemesis/internal/orchestrator/nemesis/boundary_scheduler.py; recovery_probe.py, hc_model.py in the same directory |
 | Liveness and safety registration | ydb/tests/stability/nemesis/internal/orchestrator/orchestrator_warden_catalog.py; ydb/tests/stability/nemesis/internal/agent/agent_warden_catalog.py |
 | Unit tests | ydb/tests/stability/nemesis/ut/ya.make |
 
 ## Change and validate the framework
 
 1. Trace a fault through catalog → planner/ChaosTarget → dispatch → runner → recovery predicate. Keep node/slot/disk IDs explicit; do not substitute guessed node IDs for missing inventory.
-2. Keep failure-budget accounting through partial dispatch and recovery confirmation. Inspect both schedulers and manual API paths when changing this contract. Elapsed recovery time alone does not release a lease.
+2. Keep failure-budget accounting through partial dispatch and recovery confirmation. Inspect the scheduler and manual API paths when changing this contract. Elapsed recovery time alone does not release a lease.
 3. Use the README extension recipe for new runners, planners, and wardens. Select target_kind, impact_scope, guard_mode, recovery, and boundary_safe deliberately; a custom planner must honor the reserved target before opting into the boundary scheduler.
 4. Start framework validation with the small unit target, following the active build-environment instructions:
 

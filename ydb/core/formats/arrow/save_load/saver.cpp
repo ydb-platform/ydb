@@ -1,11 +1,12 @@
 #include "saver.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
 TColumnSaver::TColumnSaver(const NArrow::NSerialization::TSerializerContainer serializer)
     : Serializer(serializer)
 {
-    Y_ABORT_UNLESS(Serializer);
+    YDB_ABORT_UNLESS_OR_THROW(Serializer);
 }
 
 bool TColumnSaver::IsHardPacker() const {
@@ -19,7 +20,7 @@ TString TColumnSaver::Apply(std::shared_ptr<arrow::Array> data, std::shared_ptr<
 }
 
 TString TColumnSaver::Apply(const std::shared_ptr<arrow::RecordBatch>& data) const {
-    Y_ABORT_UNLESS(Serializer);
+    YDB_ABORT_UNLESS_OR_THROW(Serializer);
     NArrow::NSerialization::TSerializerContainer serializer = Serializer;
     if (SerializerBySizeUpperBorder.size()) {
         auto it = SerializerBySizeUpperBorder.lower_bound(data->num_rows());

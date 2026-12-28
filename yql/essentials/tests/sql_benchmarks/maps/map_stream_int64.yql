@@ -1,0 +1,5 @@
+SELECT
+    ListLast(YQL::ForwardList(YQL::Map(YQL::Iterator(values), ($item) -> ($item + 1L)))) AS value
+FROM
+    Input
+;

@@ -5,6 +5,7 @@ FORK_SUBTESTS()
 SIZE(MEDIUM)
 
 SRCS(
+    full_sync_tail.cpp
     phantom_blobs.cpp
 )
 

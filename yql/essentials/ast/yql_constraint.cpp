@@ -515,9 +515,7 @@ const TSortedConstraintNode* TSortedConstraintNode::MakeCommon(const std::vector
 
     std::optional<TContainerType> content;
     for (const auto* constraint : constraints) {
-        if (constraint->GetConstraint<TEmptyConstraintNode>()) {
-            ; // just ignore this input with any other constraints
-        } else if (const auto sort = constraint->GetConstraint<TSortedConstraintNode>()) {
+        if (const auto sort = constraint->GetConstraint<TSortedConstraintNode>()) {
             const auto& nextContent = sort->GetContent();
             if (content) {
                 const auto size = std::min(content->size(), nextContent.size());
@@ -541,9 +539,8 @@ const TSortedConstraintNode* TSortedConstraintNode::MakeCommon(const std::vector
             } else {
                 content = nextContent;
             }
-        } else {
-            content.reset();
-            break;
+        } else if (!constraint->GetConstraint<TEmptyConstraintNode>()) {
+            return nullptr;
         }
     }
 
@@ -1803,21 +1800,21 @@ TPartOfConstraintNode<TOriginalConstraintNode>::GetColumnMapping(TExprContext& c
     return mapping;
 }
 
-template <class TOriginalConstraintNode>
-const TPartOfConstraintNode<TOriginalConstraintNode>*
-TPartOfConstraintNode<TOriginalConstraintNode>::MakeCommon(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
-    if (constraints.empty()) {
-        return nullptr;
-    }
+namespace {
 
-    if (constraints.size() == 1) {
-        return constraints.front()->GetConstraint<TPartOfConstraintNode>();
-    }
-
+template <class TPart>
+const TPart* MakeCommonPart(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
     bool first = true;
-    TMapType mapping;
+    typename TPart::TMapType mapping;
     for (const auto* constraint : constraints) {
-        const auto part = constraint->GetConstraint<TPartOfConstraintNode>();
+        if constexpr (std::is_same_v<TPart, TPartOfStreamingConstraintNode>) {
+            // An empty result produces no values whose event-time lineage must agree.
+            if (constraint->GetConstraint<TEmptyConstraintNode>()) {
+                continue;
+            }
+        }
+
+        const auto part = constraint->GetConstraint<TPart>();
         if (!part) {
             return nullptr;
         }
@@ -1825,30 +1822,41 @@ TPartOfConstraintNode<TOriginalConstraintNode>::MakeCommon(const std::vector<con
             mapping = part->GetColumnMapping();
             first = false;
         } else {
-            for (const auto& nextMapping : part->GetColumnMapping()) {
-                if (const auto it = mapping.find(nextMapping.first); mapping.cend() != it) {
-                    TPartType result;
-                    std::set_intersection(
-                        it->second.cbegin(), it->second.cend(),
-                        nextMapping.second.cbegin(), nextMapping.second.cend(),
-                        std::back_inserter(result),
-                        [](const typename TPartType::value_type& c1, const typename TPartType::value_type& c2) {
-                            return c1 < c2;
-                        });
-                    if (result.empty()) {
-                        mapping.erase(it);
-                    } else {
-                        it->second = std::move(result);
-                    }
+            const auto& nextMapping = part->GetColumnMapping();
+            for (auto it = mapping.begin(); mapping.end() != it;) {
+                const auto next = nextMapping.find(it->first);
+                if (nextMapping.cend() == next) {
+                    it = mapping.erase(it);
+                    continue;
+                }
+
+                typename TPart::TPartType result;
+                std::set_intersection(
+                    it->second.cbegin(), it->second.cend(),
+                    next->second.cbegin(), next->second.cend(),
+                    std::back_inserter(result));
+                if (result.empty()) {
+                    it = mapping.erase(it);
+                } else {
+                    it->second = std::move(result);
+                    ++it;
                 }
             }
         }
         if (mapping.empty()) {
-            break;
+            return nullptr;
         }
     }
 
-    return mapping.empty() ? nullptr : ctx.MakeConstraint<TPartOfConstraintNode>(std::move(mapping));
+    return mapping.empty() ? nullptr : ctx.MakeConstraint<TPart>(std::move(mapping));
+}
+
+} // namespace
+
+template <class TOriginalConstraintNode>
+const TPartOfConstraintNode<TOriginalConstraintNode>*
+TPartOfConstraintNode<TOriginalConstraintNode>::MakeCommon(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
+    return MakeCommonPart<TPartOfConstraintNode>(constraints, ctx);
 }
 
 template <class TOriginalConstraintNode>
@@ -2278,52 +2286,7 @@ const TConstraintWithFieldsNode* TStreamingConstraintNode::DoGetSimplifiedForTyp
 template <>
 const TPartOfStreamingConstraintNode*
 TPartOfStreamingConstraintNode::MakeCommon(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
-    bool first = true;
-    TMapType mapping;
-    for (const auto* constraint : constraints) {
-        // An empty result produces no values whose event-time lineage must agree.
-        if (constraint->GetConstraint<TEmptyConstraintNode>()) {
-            continue;
-        }
-
-        const auto part = constraint->GetConstraint<TPartOfStreamingConstraintNode>();
-        if (!part) {
-            return nullptr;
-        }
-        if (first) {
-            mapping = part->GetColumnMapping();
-            first = false;
-        } else {
-            const auto& nextMapping = part->GetColumnMapping();
-            for (auto it = mapping.begin(); mapping.end() != it;) {
-                const auto next = nextMapping.find(it->first);
-                if (nextMapping.cend() == next) {
-                    it = mapping.erase(it);
-                    continue;
-                }
-
-                TPartType result;
-                std::set_intersection(
-                    it->second.cbegin(), it->second.cend(),
-                    next->second.cbegin(), next->second.cend(),
-                    std::back_inserter(result),
-                    [](const TPartType::value_type& c1, const TPartType::value_type& c2) {
-                        return c1 < c2;
-                    });
-                if (result.empty()) {
-                    it = mapping.erase(it);
-                } else {
-                    it->second = std::move(result);
-                    ++it;
-                }
-            }
-        }
-        if (mapping.empty()) {
-            return nullptr;
-        }
-    }
-
-    return mapping.empty() ? nullptr : ctx.MakeConstraint<TPartOfStreamingConstraintNode>(std::move(mapping));
+    return MakeCommonPart<TPartOfStreamingConstraintNode>(constraints, ctx);
 }
 
 template class TPartOfConstraintNode<TStreamingConstraintNode>;
@@ -2460,6 +2423,16 @@ NYT::TNode TVarIndexConstraintNode::ToYson() const {
 }
 
 const TVarIndexConstraintNode* TVarIndexConstraintNode::MakeCommon(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
+    // Any branch can produce the result, so a partial mapping cannot prove unreachability.
+    for (const auto* branch : constraints) {
+        if (!branch->GetConstraint<TVarIndexConstraintNode>()) {
+            return nullptr;
+        }
+    }
+    return MergeFields(constraints, ctx);
+}
+
+const TVarIndexConstraintNode* TVarIndexConstraintNode::MergeFields(const std::vector<const TConstraintSet*>& constraints, TExprContext& ctx) {
     if (constraints.empty()) {
         return nullptr;
     }

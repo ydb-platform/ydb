@@ -962,41 +962,6 @@ void TTupleLayout::Concat(
     }
 }
 
-TPackResult TTupleLayout::Flatten(TArrayRef<TPackResult> tuples) const {
-    TPackResult flattened;
-    flattened.NTuples = std::accumulate(tuples.begin(), tuples.end(), i64{0},
-                                        [](i64 summ, const auto& packRes) { return summ += packRes.NTuples; });
-
-    i64 totalTuplesSize = std::accumulate(tuples.begin(), tuples.end(), i64{0}, [](i64 summ, const auto& packRes) {
-        return summ += std::ssize(packRes.PackedTuples);
-    });
-    flattened.PackedTuples.reserve(totalTuplesSize);
-
-    i64 totalOverflowSize =
-        std::accumulate(tuples.begin(), tuples.end(), i64{0},
-                        [](i64 summ, const auto& packRes) { return summ += std::ssize(packRes.Overflow); });
-    flattened.Overflow.reserve(totalOverflowSize);
-
-
-    ui32 tupleSize = TotalRowSize;
-    for (const TPackResult& tupleBatch : tuples) {
-        MKQL_ENSURE(flattened.PackedTuples.size() / tupleSize <= std::numeric_limits<ui32>::max(),
-                    "dstCount exceeds ui32 range");
-        MKQL_ENSURE(tupleBatch.PackedTuples.size() / tupleSize <= std::numeric_limits<ui32>::max(),
-                    "srcCount exceeds ui32 range");
-        MKQL_ENSURE(tupleBatch.Overflow.size() <= std::numeric_limits<ui32>::max(),
-                    "srcOverflowSize exceeds ui32 range");
-        ui32 dstCount = flattened.PackedTuples.size() / tupleSize;
-        ui32 srcCount = tupleBatch.PackedTuples.size() / tupleSize;
-        ui32 srcOverflowSize = tupleBatch.Overflow.size();
-        Concat(flattened.PackedTuples, flattened.Overflow,
-                                dstCount, tupleBatch.PackedTuples.data(),
-                                tupleBatch.Overflow.data(), srcCount,
-                                srcOverflowSize);
-    }
-    return flattened;
-
-}
 ui32 TTupleLayout::GetTupleVarSize(const ui8* inTuple) const {
     ui32 result = 0;
     for (const auto& col: VariableColumns) {

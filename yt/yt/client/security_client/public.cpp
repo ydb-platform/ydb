@@ -9,7 +9,6 @@ const NYPath::TYPath RootAccountCypressPath("//sys/account_tree");
 const std::string TmpAccountName("tmp");
 const std::string SysAccountName("sys");
 const std::string IntermediateAccountName("intermediate");
-const std::string ChunkWiseAccountingMigrationAccountName("chunk_wise_accounting_migration");
 const std::string SequoiaAccountName("sequoia");
 
 const std::string GuestUserName("guest");
@@ -30,6 +29,7 @@ const std::string YqlAgentUserName("yql_agent");
 const std::string TabletBalancerUserName("tablet_balancer");
 const std::string PermissionCacheUserName("yt-permission-cache");
 const std::string ReplicatedTableTrackerUserName("yt-replicated-table-tracker");
+const std::string ChaosReplicatedTableTrackerUserName("chaos-replicated-table-tracker");
 const std::string ChunkReplicaCacheUserName("yt-chunk-replica-cache");
 const std::string SignatureKeysmithUserName("yt-signature-keysmith");
 

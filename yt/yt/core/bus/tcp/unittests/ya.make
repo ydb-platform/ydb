@@ -42,6 +42,15 @@ SPLIT_FACTOR(5)
 
 SIZE(MEDIUM)
 
+IF (OS_LINUX AND NOT OPENSOURCE)
+    TAG(ya:map_root_user)
+    SRCS(network_namespace.cpp)
+    PEERDIR(
+        devtools/executor/net
+        library/cpp/testing/hook
+    )
+ENDIF()
+
 IF (OS_DARWIN)
     SIZE(LARGE)
     TAG(

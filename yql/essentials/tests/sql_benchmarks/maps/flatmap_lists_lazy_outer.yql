@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListFlatMap(ListReplicate(items, 2UL), ($items) -> ($items))) AS value
+FROM
+    Input
+;

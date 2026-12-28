@@ -3,12 +3,18 @@
 
 #include <util/generic/strbuf.h>
 
-
 extern "C" int LLVMFuzzerTestOneInput(const ui8* data, size_t size) {
+    const TStringBuf input(reinterpret_cast<const char*>(data), size);
     auto encoder = NMonitoring::EncoderFake();
 
     try {
-        NMonitoring::DecodeJson({reinterpret_cast<const char*>(data), size}, encoder.Get());
+        NMonitoring::DecodeJson(input, encoder.Get());
+    } catch (...) {
+    }
+
+    try {
+        NMonitoring::DecodeJsonWithStrategy(
+            input, encoder.Get(), "name", NMonitoring::ECommonDataParsingStrategy::CutMetricsArrayValidated);
     } catch (...) {
     }
 

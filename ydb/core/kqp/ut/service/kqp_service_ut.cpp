@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/shutdown/controller.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/kqp/session_actor/kqp_query_state.h>
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/core/base/counters.h>
@@ -53,8 +54,8 @@ namespace {
         runtime.SetObserverFunc(grab);
 
         auto shutdownState = new TKqpShutdownState();
-        runtime.Send(new IEventHandle(NKqp::MakeKqpNodeServiceID(nodeId), {},
-                     new TEvKqp::TEvInitiateShutdownRequest(shutdownState)), nodeIndexToShutdown);
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpNodeServiceID(nodeId), {},
+                     NActors::NewEvent<TEvKqp::TEvInitiateShutdownRequest>(shutdownState)), nodeIndexToShutdown);
 
         auto future = kikimr.RunInThreadPool([&queryClient, &query](){
             return queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
@@ -129,9 +130,9 @@ Y_UNIT_TEST_SUITE(KqpService) {
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == NWorkloadManager::TEvContinueRequest::EventType && ++continueRequests == 1) {
                 const auto* msg = ev->Get<NWorkloadManager::TEvContinueRequest>();
-                auto copy = std::make_unique<NWorkloadManager::TEvContinueRequest>(
-                    msg->QueryId, msg->Status, msg->PoolId, msg->PoolConfig, msg->Issues);
-                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, copy.release(), ev->Flags, ev->Cookie));
+                runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender,
+                    NActors::NewEvent<NWorkloadManager::TEvContinueRequest>(
+                        msg->QueryId, msg->Status, msg->PoolId, msg->PoolConfig, msg->Issues), ev->Flags, ev->Cookie));
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
@@ -490,7 +491,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         // no RequestCtx (so the session uses the remote CancelationActor cancel path) and a
         // CancelationActor pointing at the already-dead gRPC request actor.
         auto edge = runtime->AllocateEdgeActor();
-        auto ev = std::make_unique<TEvKqp::TEvQueryRequest>();
+        auto ev = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         ActorIdToProto(edge, ev->Record.MutableRequestActorId());
         ActorIdToProto(deadRpcActor, ev->Record.MutableCancelationActor());
         auto& req = *ev->Record.MutableRequest();
@@ -501,7 +502,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         auto* txControl = req.MutableTxControl();
         txControl->mutable_begin_tx()->mutable_serializable_read_write();
         txControl->set_commit_tx(true);
-        runtime->Send(new IEventHandle(MakeKqpProxyID(runtime->GetNodeId(0)), edge, ev.release()));
+        runtime->Send(IEventHandle::Create(MakeKqpProxyID(runtime->GetNodeId(0)), edge, ev.release()));
 
         // Wait until the compute actors are up AND the session has issued its cancel
         // subscription (which we are holding).
@@ -683,7 +684,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         // A pattern that has lost its compiled code is not queued for compilation over and over again, so waiting for
         // more compilations than there are unique programs would never finish.
         auto async_compilation_condition = [&]() {
-            if (useCache) {
+            if (useCache && SupportsAsyncPatternCompilation) {
                 if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::On) {
                     return *counters.CompiledComputationPatterns != AsyncPatternCompilationUniqueRequestsSize;
                 } else if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::OnWithLimit) {
@@ -755,6 +756,18 @@ Y_UNIT_TEST_SUITE(KqpService) {
             // Only the same few programs are executed over and over, and 10 MB is plenty of room for their patterns,
             // so all of them settle in the cache: none is ever pushed out and built again from scratch.
             UNIT_ASSERT_VALUES_EQUAL(static_cast<i64>(*patternEvictions), 0);
+
+            if (!SupportsAsyncPatternCompilation) {
+                auto& runtime = *kikimr.GetTestServer().GetRuntime();
+                const auto nodeId = runtime.GetNodeId();
+                UNIT_ASSERT(!runtime.GetActorSystem(0)->LookupLocalService(MakeKqpCompileComputationPatternServiceID(nodeId)));
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<i64>(*counters.CompiledComputationPatterns), 0);
+                auto cache = GetKqpResourceManager(nodeId)->GetPatternCache();
+                UNIT_ASSERT(cache);
+                UNIT_ASSERT_GT(cache->GetCacheHits(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(cache->GetPatternsToCompileSize(), 0);
+                return;
+            }
 
             if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::On) {
                 // Nothing takes the compiled code away, so every pattern is compiled exactly once.
@@ -1058,8 +1071,8 @@ struct TDictCase {
             if (ev->GetTypeRewrite() == TEvKqpNode::TEvStartKqpTasksRequest::EventType) {
                 if (nodeShuttingDownReceived && ev->Recipient.NodeId() != shuttingDownNodeId) {
                     retryStarted = true;
-                    auto disconnectEv = new TEvInterconnect::TEvNodeDisconnected(shuttingDownNodeId);
-                    runtime.Send(new IEventHandle(executerActorId, TActorId(), disconnectEv), 0, true);
+                    auto disconnectEv = NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(shuttingDownNodeId);
+                    runtime.Send(IEventHandle::Create(executerActorId, TActorId(), disconnectEv), 0, true);
                 }
             }
 
@@ -1069,8 +1082,8 @@ struct TDictCase {
         runtime.SetObserverFunc(observer);
 
         auto shutdownState = new TKqpShutdownState();
-        runtime.Send(new IEventHandle(NKqp::MakeKqpNodeServiceID(shuttingDownNodeId), {},
-                     new TEvKqp::TEvInitiateShutdownRequest(shutdownState)), nodeToShutdown);
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpNodeServiceID(shuttingDownNodeId), {},
+                     NActors::NewEvent<TEvKqp::TEvInitiateShutdownRequest>(shutdownState)), nodeToShutdown);
 
         auto result = kikimr.RunCall([&queryClient]() {
             return queryClient.ExecuteQuery(R"(

@@ -464,6 +464,10 @@ public:
         LogPrefix = TStringBuilder() << "SelfId: " << this->SelfId() << ", " << LogPrefix;
     }
 
+    IKqpGateway::TKqpSnapshot& GetReadSnapshot(TShardState& shard) {
+        return UsePerShardFollowerSnapshots ? shard.FollowerSnapshot : Snapshot;
+    }
+
     void StartTableScan() {
         ScanStarted = true;
         if (UseFollowers && Settings->HasVectorTopK() && Settings->GetVectorTopK().HasHnswIndexId()
@@ -472,6 +476,8 @@ public:
             // Each cache keeps its own pipe to the tablet. Keep this selection
             // for retries, ACKs and cleanup of the same read.
             PipeCacheId = MakeVectorReadFollowerPipeCacheID(SelfId().Hash() % VectorReadFollowerPipeCacheCount);
+            // Only these HNSW reads keep a separate follower snapshot per shard.
+            UsePerShardFollowerSnapshots = true;
         }
         THolder<TShardState> stateHolder = MakeHolder<TShardState>(Settings->GetShardIdHint());
         PendingShards.PushBack(stateHolder.Get());
@@ -699,7 +705,7 @@ public:
                 PendingShards.PushBack(state.Release());
                 return;
             }
-        } else if (!useSnapshotForHnswFanout && !Snapshot.IsValid() && !state->FollowerSnapshot.IsValid()
+        } else if (!useSnapshotForHnswFanout && !GetReadSnapshot(*state).IsValid()
                 && !Settings->HasLockTxId() && !Settings->GetAllowInconsistentReads()) {
             return RuntimeError("Inconsistent reads without locks", NDqProto::StatusIds::UNAVAILABLE);
         }
@@ -863,8 +869,9 @@ public:
             Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
             HasEstablishedPipe.clear();
             PipeCacheId = MainPipeCacheId;
+            Snapshot = GetReadSnapshot(*state);
             UseFollowers = false;
-            Snapshot = state->FollowerSnapshot;
+            UsePerShardFollowerSnapshots = false;
             if (!Snapshot.IsValid()) {
                 ResolveSnapshotDatabase(request->ResultSet.front().DomainInfo);
             }
@@ -1091,7 +1098,7 @@ public:
 
         YQL_ENSURE(!Settings->GetIsBatch() || BatchOperationReadColumns.size() == KeyColumnTypes.size());
 
-        const auto& snapshot = UseFollowers ? state->FollowerSnapshot : Snapshot;
+        const auto& snapshot = GetReadSnapshot(*state);
         if (snapshot.IsValid()) {
             record.MutableSnapshot()->SetTxId(snapshot.TxId);
             record.MutableSnapshot()->SetStep(snapshot.Step);
@@ -1374,7 +1381,7 @@ public:
             }
         }
 
-        auto& snapshot = UseFollowers ? Reads[id].Shard->FollowerSnapshot : Snapshot;
+        auto& snapshot = GetReadSnapshot(*Reads[id].Shard);
         if (!snapshot.IsValid() && record.HasSnapshot()) {
             snapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
         }
@@ -2021,6 +2028,7 @@ private:
 
     TIntrusivePtr<TKqpCounters> Counters;
     bool UseFollowers;
+    bool UsePerShardFollowerSnapshots = false;
     NActors::TActorId PipeCacheId;
 
     size_t TotalRetries = 0;

@@ -1807,6 +1807,8 @@ size_t TProducer::GetIdleSessionsCount() {
 }
 
 TCloseResult TProducer::Close(TDuration closeTimeout) {
+    // Completing a flush can release the last external producer reference.
+    auto self = weak_from_this().lock();
     if (Closed.exchange(true)) {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         return TCloseResult{
@@ -1822,6 +1824,10 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     ShutdownFuture.Wait(CloseDeadline);
     RunUserEventLoop();
     Done.store(true);
+    if (!ShutdownFuture.HasValue() && TryAcquireMainWorker()) {
+        // No further ACK may arrive to wake the worker and fail pending flushes.
+        RunMainWorkerAcquired(-1, /*flushOnly=*/true);
+    }
     WriterNameLease.Release();
     if (WriterMetrics) {
         WriterMetrics->OnClosed();
@@ -2219,7 +2225,7 @@ void TProducer::HandleClientMessage(TMessageInfo&& message) {
 }
 
 void TProducer::HandleClientFlush(NThreading::TPromise<TFlushResult> promise) {
-    if (Closed.load() || MessagesWorker->InFlightMessages.empty()) {
+    if (MessagesWorker->InFlightMessages.empty()) {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         bool isClosedDueToError = sessionClosedEvent &&
             sessionClosedEvent->GetStatus() != EStatus::SUCCESS;
@@ -2298,7 +2304,7 @@ void TProducer::RunMainWorkerLoop() {
     }
 }
 
-void TProducer::RunMainWorkerAcquired(std::int64_t owner) {
+void TProducer::RunMainWorkerAcquired(std::int64_t owner, bool flushOnly) {
     MainWorkerOwner = owner;
     NextEpoch();
 
@@ -2313,9 +2319,11 @@ void TProducer::RunMainWorkerAcquired(std::int64_t owner) {
 
         {
             std::unique_lock lock(GlobalLock);
-            eventsPromise = EventsWorker->DoWork();
-            RunUserEventLoop();
-            needRerun = RunSplittedPartitionWorkers();
+            if (!flushOnly) {
+                eventsPromise = EventsWorker->DoWork();
+                RunUserEventLoop();
+                needRerun = RunSplittedPartitionWorkers();
+            }
             DrainClientRequests();
             if (!Done.load()) {
                 SessionsWorker->DoWork();
@@ -2335,7 +2343,7 @@ void TProducer::RunMainWorkerAcquired(std::int64_t owner) {
 
         const auto isClosed = Closed.load();
         const auto closeTimeout = GetCloseTimeout();
-        if (isClosed && (Done.load() || (MessagesWorker->IsQueueEmpty() && ClientRequests.IsEmpty()) || closeTimeout == TDuration::Zero())) {
+        if (isClosed && ClientRequests.IsEmpty() && (Done.load() || MessagesWorker->IsQueueEmpty() || closeTimeout == TDuration::Zero())) {
             // Use the canonical wake path: rotate under EventsWorker's Lock and fire outside.
             auto closeWakeup = EventsWorker->WakeAndRotate();
             closeWakeup.TrySetValue();

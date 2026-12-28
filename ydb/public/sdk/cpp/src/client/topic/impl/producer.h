@@ -389,7 +389,7 @@ private:
     bool TryAcquireMainWorker();
     void WakeMainWorkerThread();
     void RunMainWorkerLoop();
-    void RunMainWorkerAcquired(std::int64_t owner);
+    void RunMainWorkerAcquired(std::int64_t owner, bool flushOnly = false);
 
     void NonBlockingClose();
 

@@ -592,3 +592,50 @@ grpc_config: {port: 2135}
         self.assertEqual(_pending_disks(config, expected)[('h', '/d')], 'Initial')
         disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Normal
         self.assertEqual(_pending_disks(config, expected), {('h', '/e'): 'not registered'})
+
+    def test_disk_readiness_without_connected_on_26_3(self):
+        from ydb.core.protos import blobstorage_config_pb2, blobstorage_disk_pb2, blobstorage_base3_pb2
+        from ydb.tools.ydbd_slice.blobstorage_init import _pending_disks
+
+        config = blobstorage_config_pb2.TBaseConfig()
+        node = config.Node.add(NodeId=1, LastConnectTimestamp=20, LastDisconnectTimestamp=10, LastSeenTimestamp=30)
+        node.HostKey.Fqdn = 'h'
+        disk = config.PDisk.add(NodeId=1, Path='/d', DriveStatus=blobstorage_base3_pb2.ACTIVE)
+        disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Normal
+        disk.PDiskMetrics.UpdateTimestamp = 25
+        key = ('h', '/d')
+
+        def pending(version=3):
+            return _pending_disks(config, {key}, interface_version=version)
+
+        self.assertEqual(pending(), {})
+        for version in (None, 0, 4, 8):
+            with self.subTest(version=version):
+                self.assertEqual(pending(version), {key: 'node disconnected'})
+
+        disk.DriveStatus = blobstorage_base3_pb2.INACTIVE
+        self.assertEqual(pending(), {key: 'INACTIVE'})
+        disk.DriveStatus = blobstorage_base3_pb2.ACTIVE
+        disk.PDiskMetrics.ClearField('State')
+        self.assertEqual(pending(), {key: 'no state reported'})
+        disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Initial
+        self.assertEqual(pending(), {key: 'Initial'})
+        disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Normal
+
+        for obj, field, value in (
+            (node, 'LastConnectTimestamp', 0),
+            (node, 'LastDisconnectTimestamp', 20),
+            (node, 'LastDisconnectTimestamp', 21),
+            (node, 'LastSeenTimestamp', 0),
+            (disk.PDiskMetrics, 'UpdateTimestamp', 0),
+            (disk.PDiskMetrics, 'UpdateTimestamp', 19),
+            (disk.PDiskMetrics, 'UpdateTimestamp', 31),
+        ):
+            with self.subTest(field=field, value=value):
+                original = getattr(obj, field)
+                setattr(obj, field, value)
+                self.assertEqual(pending(), {key: 'node disconnected'})
+                setattr(obj, field, original)
+
+        config.Node.add(NodeId=2, Connected=True)
+        self.assertEqual(pending(), {key: 'node disconnected'})

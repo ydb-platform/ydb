@@ -1689,6 +1689,40 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         }
     }
 
+    Y_UNIT_TEST(DistributedCommitWaitRoles) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        auto [runtime, server, sender] = CreateServer(1, config);
+        ExecSQL(runtime, sender, R"(
+            CREATE TABLE `/Root/WaitRoles` (
+                Id Uint32, Ref Uint32, PRIMARY KEY (Id),
+                INDEX ByRef GLOBAL SYNC ON (Ref)
+            );
+        )", 0, Ydb::StatusIds::SUCCESS, {}, 0, NKikimrKqp::QUERY_TYPE_SQL_DDL);
+        auto* uploader = RegisterUploader(runtime);
+        for (const ui8 level : {11, 12}) {
+            ClearUploader(*uploader);
+            ExecSQL(runtime, sender, TStringBuilder() << "UPSERT INTO `/Root/WaitRoles` (Id, Ref) VALUES ("
+                << static_cast<ui32>(level) << "u, 42u);", level);
+            const auto* commit = FindSpan(*uploader, "Commit");
+            UNIT_ASSERT(commit);
+            const auto* complete = FindAttribute(*commit, "ydb.commit.wait_complete");
+            if (level < 12) {
+                UNIT_ASSERT(!complete);
+                continue;
+            }
+            UNIT_ASSERT(complete && complete->value().bool_value());
+            const auto* last = FindAttribute(*commit, "ydb.commit.last_role");
+            UNIT_ASSERT(last);
+            const auto& role = last->value().string_value();
+            UNIT_ASSERT(role == "primary" || role == "sync_index");
+            UNIT_ASSERT(FindAttribute(*commit, "ydb.commit.primary_only_us"));
+            UNIT_ASSERT(FindAttribute(*commit, "ydb.commit.sync_index_only_us"));
+            UNIT_ASSERT(FindAttribute(*commit, "ydb.commit.shared_us"));
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*commit, "ydb.commit.unknown_us")->value().int_value(), 0);
+        }
+    }
+
     Y_UNIT_TEST(DistributedCommitPhaseOutcomes) {
         auto [runtime, server, sender] = CreateServer();
         CreateShardedTable(server, sender, "/Root", "table-1", 2, false);

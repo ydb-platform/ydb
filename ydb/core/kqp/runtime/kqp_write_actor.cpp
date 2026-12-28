@@ -1,6 +1,8 @@
 #include "kqp_write_actor.h"
 
+#include <ydb/core/kqp/tracing/kqp_commit_wait.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
+#include <library/cpp/time_provider/monotonic.h>
 #include "kqp_buffer_lock_actor.h"
 #include "kqp_buffer_lookup_actor.h"
 #include "kqp_lock_logging.h"
@@ -5442,8 +5444,56 @@ public:
         }
     }
 
+    void TraceCommitParticipants(const IKqpTransactionManager::TCommitInfo& info) {
+        if (!BufferWriteActorStateSpan || BufferWriteActorStateSpan.GetTraceId().GetVerbosity() < 12) {
+            return;
+        }
+        if (info.ShardsInfo.size() > TCommitResultWait::MaxParticipants || TxManager->HasTopics()) {
+            BufferWriteActorStateSpan.Attribute("ydb.commit.wait_complete", false);
+            return;
+        }
+        CommitWait = std::make_unique<TCommitResultWait>();
+        for (const auto& shard : info.ShardsInfo) {
+            using ERole = TCommitResultWait::ERole;
+            auto role = ERole::Unknown;
+            const auto& path = TxManager->GetShardMeta(shard.ShardId).PathId;
+            if (path && (shard.AffectedFlags & IKqpTransactionManager::EAction::WRITE)) {
+                if (StreamWrittenIndexImplTables.contains(path) || DirectWrittenIndexImplTables.contains(path)) {
+                    role = ERole::SyncIndex;
+                } else if (WriteInfos.contains(path)) {
+                    role = ERole::Primary;
+                }
+            }
+            CommitWait->Add(shard.ShardId, role);
+        }
+    }
+
+    void TraceCommitResult(ui64 shardId, bool committed) {
+        if (!CommitWait) {
+            return;
+        }
+        CommitWait->Result(shardId, TMonotonic::Now().MicroSeconds());
+        if (!committed) {
+            return;
+        }
+        const auto wait = std::move(CommitWait);
+        if (!BufferWriteActorStateSpan) {
+            return;
+        }
+        auto& span = BufferWriteActorStateSpan;
+        span.Attribute("ydb.commit.wait_complete", wait->Complete());
+        span.Attribute("ydb.commit.last_role", TString(wait->LastRole()));
+        if (wait->Complete()) {
+            span.Attribute("ydb.commit.primary_only_us", static_cast<i64>(wait->PrimaryOnlyUs));
+            span.Attribute("ydb.commit.sync_index_only_us", static_cast<i64>(wait->IndexOnlyUs));
+            span.Attribute("ydb.commit.shared_us", static_cast<i64>(wait->SharedUs));
+            span.Attribute("ydb.commit.unknown_us", static_cast<i64>(wait->UnknownUs));
+        }
+    }
+
     void SendCommitToCoordinator() {
         const auto commitInfo = TxManager->GetCommitInfo();
+        TraceCommitParticipants(commitInfo);
 
         auto ev = MakeHolder<TEvTxProxy::TEvProposeTransaction>();
 
@@ -5576,6 +5626,9 @@ public:
             case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusPlanned:
                 TxProxyMon->ClientTxStatusPlanned->Inc();
                 TxPlanned = true;
+                if (CommitWait) {
+                    CommitWait->Planned(TMonotonic::Now().MicroSeconds());
+                }
                 CommitPhase.End(Ydb::StatusIds::SUCCESS);
                 StartCommitPhase({"Apply commit", "CommitApplyShards", "TKqpBufferWriteActor", nullptr, "DataShard"});
                 if (TxManager->GetIsolationLevel() == NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE) {
@@ -6433,6 +6486,7 @@ public:
             --PendingCommitShards;
         }
         const bool committed = TxManager->ConsumeCommitResult(shardId);
+        TraceCommitResult(shardId, committed);
         CommitPhase.Acknowledge(shardId, committed);
         if (committed) {
             if (FlushDeferredLocksBrokenIfPending()) return;
@@ -7028,6 +7082,7 @@ private:
     NWilson::TSpan BufferWriteActorStateSpan;
     NWilson::TTraceId LastTraceId_;
     TCommitTracePhase CommitPhase;
+    std::unique_ptr<TCommitResultWait> CommitWait;
     TIntrusivePtr<NACLib::TUserContext> UserCtx;
     ui64 QuerySpanId = 0;
 };

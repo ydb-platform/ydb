@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/tracing/kqp_commit_wait.h>
 #include <ydb/core/kqp/tracing/kqp_execution_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
@@ -23,6 +24,43 @@ using namespace NKqp::NTest;
 
 Y_UNIT_TEST_SUITE(TKqpTrace) {
     TFakeWilsonUploader* RegisterUploader(NActors::TTestActorRuntimeBase& runtime);
+
+    Y_UNIT_TEST(CommitWaitCountsOnlyOutstandingResultsAfterPlanning) {
+        using TWait = NKqp::TCommitResultWait;
+        using ERole = TWait::ERole;
+        for (const bool indexLast : {true, false}) {
+            TWait wait;
+            wait.Add(1, ERole::Primary);
+            wait.Add(2, ERole::SyncIndex);
+            wait.Planned(100);
+            wait.Result(indexLast ? 1 : 2, 140);
+            UNIT_ASSERT(!wait.Complete());
+            wait.Result(indexLast ? 2 : 1, 165);
+            UNIT_ASSERT(wait.Complete());
+            UNIT_ASSERT_VALUES_EQUAL(wait.SharedUs, 40);
+            UNIT_ASSERT_VALUES_EQUAL(wait.IndexOnlyUs, indexLast ? 25 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(wait.PrimaryOnlyUs, indexLast ? 0 : 25);
+            UNIT_ASSERT_VALUES_EQUAL(TString(wait.LastRole()), indexLast ? "sync_index" : "primary");
+        }
+        TWait early;
+        early.Add(1, ERole::Primary);
+        early.Add(2, ERole::SyncIndex);
+        early.Result(2, 10);
+        early.Planned(20);
+        early.Result(1, 30);
+        UNIT_ASSERT(early.Complete());
+        UNIT_ASSERT_VALUES_EQUAL(early.PrimaryOnlyUs, 10);
+        UNIT_ASSERT_VALUES_EQUAL(early.SharedUs, 0);
+
+        TWait unknown;
+        unknown.Add(1, ERole::Unknown);
+        unknown.Planned(50);
+        unknown.Result(1, 65);
+        UNIT_ASSERT_VALUES_EQUAL(unknown.UnknownUs, 15);
+        UNIT_ASSERT_VALUES_EQUAL(TString(unknown.LastRole()), "unknown");
+        unknown.Result(1, 66);
+        UNIT_ASSERT(!unknown.Complete());
+    }
 
     Y_UNIT_TEST(RegionsPreserveParentsAcrossRestarts) {
         NActors::TTestActorRuntimeBase runtime;

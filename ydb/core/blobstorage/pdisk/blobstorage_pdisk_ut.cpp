@@ -2856,7 +2856,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
 
         auto send = [&](EBidder kind, ui64 roundId) {
-            auto ev = NActors::MakeEventUnique<NPDisk::TEvCompactionBidder>(kind, vdisk.PDiskParams->Owner,
+            auto ev = std::make_unique<NPDisk::TEvCompactionBidder>(kind, vdisk.PDiskParams->Owner,
                 vdisk.PDiskParams->OwnerRound, 0);
             ev->RoundId = roundId;
             testCtx.Send(ev.release());
@@ -2870,7 +2870,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             send(EBidder::Bid, roundId);
             for (ui32 i = 0; i < 10; ++i) { // each response takes a cycle of the worker
                 testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                    NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                    new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                     NKikimrProto::OK);
             }
             testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk *pdisk) {

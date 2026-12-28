@@ -3,6 +3,7 @@
 #include <ydb/library/accessor/validator.h>
 #include <ydb/core/tx/columnshard/blobs_action/common/const.h>
 #include <ydb/core/tx/schemeshard/olap/schema/schema.h>
+#include <google/protobuf/util/message_differencer.h>
 namespace NKikimr::NSchemeShard {
 
 void TOlapIndexSchema::SerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& indexSchema) const {
@@ -41,6 +42,13 @@ bool TOlapIndexSchema::ApplyUpdate(const TOlapSchema& currentSchema, const TOlap
         errors.AddError(NKikimrScheme::StatusInvalidParameter,
             TStringBuilder() << "Invalid index '" << GetName() << "': " << status.GetErrorMessage());
         return false;
+    }
+    NKikimrSchemeOp::TOlapIndexDescription currentMeta;
+    NKikimrSchemeOp::TOlapIndexDescription requestedMeta;
+    IndexMeta->SerializeToProto(currentMeta);
+    object->SerializeToProto(requestedMeta);
+    if (google::protobuf::util::MessageDifferencer::Equivalent(currentMeta, requestedMeta)) {
+        return true;
     }
     auto conclusion = IndexMeta->CheckModificationCompatibility(object);
     if (conclusion.IsFail()) {

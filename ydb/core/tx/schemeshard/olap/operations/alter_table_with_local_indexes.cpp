@@ -4,6 +4,8 @@
 
 #include <ydb/core/tx/schemeshard/olap/operations/local_index_helpers.h>
 
+#include <algorithm>
+
 namespace NKikimr::NSchemeShard {
 
 TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
@@ -118,7 +120,7 @@ TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextI
 
     // Validate all index upserts and drops before pushing any operation parts
     TVector<std::pair<TString, NKikimrSchemeOp::TIndexAlteringConfig>> validatedIndexConfigs;
-    THashSet<TString> validatedDropIndexes;
+    THashSet<TString> indexPathsToDrop;
 
     if (hasAlterSchema) {
         const auto& alterSchema = tx.GetAlterColumnTable().GetAlterSchema();
@@ -138,12 +140,17 @@ TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextI
 
         // Validate all drop indexes
         for (const auto& dropIdx : alterSchema.GetDropIndexes()) {
-            if (!existingIndexNames.contains(dropIdx)) {
+            if (existingIndexNames.contains(dropIdx)) {
+                indexPathsToDrop.insert(dropIdx);
+                continue;
+            }
+
+            const auto tableInfo = context.SS->ColumnTables.GetVerifiedPtr(tablePath->PathId);
+            const auto& indexes = tableInfo->Description.GetSchema().GetIndexes();
+            if (std::ranges::none_of(indexes, [&](const auto& index) { return index.GetName() == dropIdx; })) {
                 return {CreateReject(nextId, NKikimrScheme::StatusSchemeError,
                     TStringBuilder() << "Cannot drop index '" << dropIdx << "' because it does not exist")};
             }
-
-            validatedDropIndexes.insert(dropIdx);
         }
 
         // Validate all move indexes (RENAME INDEX operations)
@@ -247,8 +254,8 @@ TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextI
             }
         }
 
-        // Create drop operations for validated drop indexes
-        for (const auto& dropIdx : validatedDropIndexes) {
+        // Create drop operations for indexes with scheme objects
+        for (const auto& dropIdx : indexPathsToDrop) {
             auto scheme = TransactionTemplate(
                 parentPathStr + "/" + tableName,
                 NKikimrSchemeOp::EOperationType::ESchemeOpDropTableIndex);

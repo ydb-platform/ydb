@@ -1,0 +1,18 @@
+/* sort outputs */
+
+use plato;
+
+pragma Engine = "ytflow";
+pragma Ytflow.Cluster = "plato";
+pragma Ytflow.PipelinePath = "pipelines/test";
+
+pragma Ytflow.ComputationNamePrefix = "first";
+$first = select * from InputA;
+insert into OutputA select * from $first;
+insert into OutputD select * from $first;
+
+pragma Ytflow.ComputationNamePrefix = "second";
+insert into OutputB select * from InputB;
+
+pragma Ytflow.ComputationNamePrefix = "";
+insert into OutputC select * from InputC;

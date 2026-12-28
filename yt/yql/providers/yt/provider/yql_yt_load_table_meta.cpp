@@ -181,15 +181,14 @@ public:
             return TStatus::Ok;
         }
 
-        if (State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY) == ETmpSecurityMode::Force
-            && !State_->Types->OperationOptions.ProjectSlug)
-        {
+        if (State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY) == ETmpSecurityMode::Force) {
             State_->UseSecureTmp->store(true);
         }
 
         auto config = loadEpoch ? State_->Configuration->GetSettingsVer(settingsVer) : State_->Configuration->Snapshot();
         opts.Config(config)
             .ReadOnly(State_->Types->IsReadOnly || State_->Types->EngineType == EEngineType::Ytflow)
+            .PassiveExecution(State_->PassiveExecution)
             .Epoch(loadEpoch);
 
         auto future = State_->Gateway->GetTableInfo(std::move(opts));
@@ -250,7 +249,12 @@ public:
                     if (!rowSpec->Parse(tableDesc.Meta->Attrs, parseExpressionColumns, ctx)) {
                         return TStatus::Error;
                     }
-                    if (!State_->Configuration->UseNativeDescSort.Get().GetOrElse(false) && rowSpec->ClearNativeDescendingSort(ctx)) {
+                    // Schema changes and their predicted epochs must retain the physical sort order.
+                    if (!(tableDesc.Intents & TYtTableIntent::Alter)
+                        && !(tableDesc.RowSpec && tableDesc.RowSpec->IsSorted())
+                        && !State_->Configuration->UseNativeDescSort.Get().GetOrElse(false)
+                        && rowSpec->ClearNativeDescendingSort(ctx))
+                    {
                         if (!ctx.AddWarning(YqlIssue(TPosition(), EYqlIssueCode::TIssuesIds_EIssueCode_YT_NATIVE_DESC_SORT_IGNORED, "Native descending sort is ignored"))) {
                             return TStatus::Error;
                         }
@@ -326,7 +330,7 @@ public:
                     const TString tmpFolder = GetUserTablesTmpFolder(*State_->Configuration, cluster);
                     if (!securityTagsSet.empty() && tmpFolder.empty()) {
                         const auto tmpSecurity = State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY);
-                        if (tmpSecurity != ETmpSecurityMode::Disable && !State_->Types->OperationOptions.ProjectSlug) {
+                        if (tmpSecurity != ETmpSecurityMode::Disable) {
                             State_->UseSecureTmp->store(true);
                         }
 

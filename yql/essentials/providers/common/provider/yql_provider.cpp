@@ -1127,46 +1127,9 @@ bool FillUsedFilesImpl(
 }
 
 void GetToken(const TString& string, TString& out, const TTypeAnnotationContext& type) {
-    auto separator = string.find(":");
-    const auto p0 = string.substr(0, separator);
-    if (p0 == "api") {
-        const auto p1 = string.substr(separator + 1);
-        if (p1 == "oauth") {
-            out = type.Credentials->GetUserCredentials().OauthToken;
-        } else if (p1 == "cookie") {
-            out = type.Credentials->GetUserCredentials().BlackboxSessionIdCookie;
-        } else {
-            YQL_ENSURE(false, "unexpected token id");
-        }
-    } else if (p0 == "token" || p0 == "cluster") {
-        const auto p1 = string.substr(separator + 1);
-        auto cred = type.Credentials->FindCredential(p1);
-        if (cred == nullptr) {
-            if (p0 == "cluster") {
-                TStringBuf clusterName = p1;
-                if (clusterName.SkipPrefix("default_")) {
-                    for (auto& x : type.DataSources) {
-                        if (auto token = x->ResolveClusterToken(TString(clusterName))) {
-                            out = *token;
-                            return;
-                        }
-                    }
-                    for (auto& x : type.DataSinks) {
-                        if (auto token = x->ResolveClusterToken(TString(clusterName))) {
-                            out = *token;
-                            return;
-                        }
-                    }
-                }
-            }
-
-            YQL_ENSURE(false, "unexpected token id");
-        }
-
-        out = cred->Content;
-    } else {
-        YQL_ENSURE(false, "unexpected token prefix");
-    }
+    auto token = type.ResolveToken(string);
+    YQL_ENSURE(token, << token.error().GetMessage());
+    out = std::move(*token);
 }
 
 void FillSecureParams(
@@ -1560,6 +1523,13 @@ double GetDataReplicationFactor(double factor, const TExprNode* node, const TExp
             if (isMany.GetOrElse(true)) {
                 factor *= 5.0;
             }
+        }
+    } else if (TCoBlockMapJoinCore::Match(node)) {
+        const TCoBlockMapJoinCore join(node);
+        const auto index = join.RightInput().Maybe<TCoBlockMapJoinIndex>();
+        const bool any = index && HasSetting(index.Cast().Options().Ref(), "any");
+        if (!any && !join.JoinKind().Ref().IsAtom({"LeftSemi", "LeftOnly"})) {
+            factor *= 5.0;
         }
     } else if (TCoSwitch::Match(node)) {
         double switchFactor = 0.0;

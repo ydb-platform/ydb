@@ -16,6 +16,8 @@ END()
 
 RECURSE_FOR_TESTS(
     bits_storage
+    bloom
+    bloom_ngramm
     helper
     portions
 )

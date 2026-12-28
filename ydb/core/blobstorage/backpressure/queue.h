@@ -41,6 +41,7 @@ class TBlobStorageQueue {
         ui64 MsgId;
         ui64 SequenceId;
         TInstant Deadline;
+        TMonotonic CostSettingsRequestedAt;
         const ui64 QueueCookie;
         ui64 Cost;
         bool DirtyCost;
@@ -181,8 +182,7 @@ public:
         return InFlightCost;
     }
 
-    void UpdateCostModel(TInstant now, const NKikimrBlobStorage::TVDiskCostSettings& settings,
-            const TBlobStorageGroupType& type);
+    bool UpdateCostModel(TInstant now, TCostModel newCostModel);
     void InvalidateCosts();
     bool SetMaxWindowSize(ui64 maxWindowSize);
     std::shared_ptr<const TCostModel> GetCostModel() const;
@@ -191,13 +191,15 @@ public:
 
     void SendToVDisk(const TActorContext& ctx, const TActorId& remoteVDisk, ui32 vdiskOrderNumber);
 
-    void ReplyWithError(TItem& item, NKikimrProto::EReplyStatus status, const TString& errorReason, const TActorContext& ctx);
-    bool Expecting(ui64 msgId, ui64 sequenceId) const;
+    void ReplyWithError(TItem& item, NKikimrProto::EReplyStatus status, const TString& errorReason,
+            const TActorContext& ctx, const TVDiskID* currentVDiskId = nullptr);
+    bool Expecting(ui64 msgId, ui64 sequenceId, TMonotonic& costSettingsRequestedAt) const;
     bool OnResponse(ui64 msgId, ui64 sequenceId, ui64 cookie, TActorId *outSender, ui64 *outCookie, TDuration *processingTime);
 
     void Unwind(ui64 failedMsgId, ui64 failedSequenceId, ui64 expectedMsgId, ui64 expectedSequenceId);
 
-    void DrainQueue(NKikimrProto::EReplyStatus status, const TString& errorReason, const TActorContext &ctx);
+    void DrainQueue(NKikimrProto::EReplyStatus status, const TString& errorReason, const TVDiskID& currentVDiskId,
+            const TActorContext& ctx);
 
     void OnConnect();
 

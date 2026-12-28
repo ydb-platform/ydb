@@ -245,6 +245,10 @@ public:
                 ResolveStatisticsAggregatorForAnalyze();
                 break;
             case TOperationId::SCRIPT_EXECUTION:
+                if (!CheckScriptExecutionApi()) {
+                    return;
+                }
+
                 SendGetScriptExecutionOperation();
                 break;
             case TOperationId::REASSIGN_TABLETS:

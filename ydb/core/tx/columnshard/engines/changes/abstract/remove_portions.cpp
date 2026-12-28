@@ -29,7 +29,6 @@ void TRemovePortionsChange::DoApplyOnExecute(
     }
 
     THashSet<ui64> usedPortionIds;
-    auto schemaPtr = context.EngineLogs.GetVersionedIndex().GetLastSchema();
     for (auto&& [_, i] : Portions) {
         Y_ABORT_UNLESS(!i->HasRemoveSnapshot());
         YDB_LOG_VERIFY(usedPortionIds.emplace(i->GetPortionId()).second,
@@ -38,28 +37,15 @@ void TRemovePortionsChange::DoApplyOnExecute(
             portionCopy.SetRemoveSnapshot(context.Snapshot);
         };
         context.EngineLogs.GetGranuleVerified(i->GetPathId()).ModifyPortionOnExecute(context.DBWrapper,
-            fetchedDataAccessors.GetPortionAccessorVerified(i->GetPortionId()), pred, schemaPtr->GetIndexInfo().GetPKFirstColumnId());
+            fetchedDataAccessors.GetPortionAccessorVerified(i->GetPortionId()), pred);
     }
 }
 
 void TRemovePortionsChange::DoApplyOnComplete(
     NColumnShard::TColumnShard* self, TWriteIndexCompleteContext& context, const TDataAccessorsResult& /*fetchedDataAccessors*/) {
-    if (self) {
-        self->Counters.GetTabletCounters()->IncCounter(NColumnShard::COUNTER_PORTIONS_DEACTIVATED, Portions.size());
-
-        for (auto& [_, portionInfo] : Portions) {
-            self->Counters.GetTabletCounters()->IncCounter(NColumnShard::COUNTER_BYTES_DEACTIVATED, portionInfo->GetTotalBlobBytes());
-            self->Counters.GetTabletCounters()->IncCounter(NColumnShard::COUNTER_RAW_BYTES_DEACTIVATED, portionInfo->GetTotalRawBytes());
-        }
-    }
-
-    for (auto&& [_, i] : Portions) {
-        Y_ABORT_UNLESS(!i->HasRemoveSnapshot());
-        const auto pred = [&](const std::shared_ptr<TPortionInfo>& portion) {
-            portion->SetRemoveSnapshot(context.Snapshot);
-        };
-        context.EngineLogs.ModifyPortionOnComplete(i, pred);
-        context.EngineLogs.AddCleanupPortion(i);
+    const auto* counters = self ? &self->GetTabletCounters() : nullptr;
+    for (const auto& [_, portion] : Portions) {
+        context.EngineLogs.DeactivatePortionOnComplete(portion, context.Snapshot, counters);
     }
 }
 

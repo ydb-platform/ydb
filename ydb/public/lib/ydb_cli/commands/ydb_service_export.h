@@ -19,6 +19,11 @@ public:
     TCommandExport(bool useExportToYt);
 };
 
+struct TExportItem {
+    TString Source;
+    TString Destination;
+};
+
 class TCommandExportToYt : public TYdbOperationCommand,
                            public TCommandWithYtProxy,
                            public TCommandWithYtToken,
@@ -31,9 +36,7 @@ public:
     virtual int Run(TConfig& config) override;
 
 private:
-    struct TItemFields {
-        TString Source;
-        TString Destination;
+    struct TItemFields : TExportItem {
         bool Append = true;
     };
     DEFINE_PARSEABLE_STRUCT(TItem, TItemFields, Source, Destination, Append);
@@ -59,11 +62,7 @@ public:
 protected:
     void ParseItems(TConfig& config, const TString& optionName);
 
-    struct TItemFields {
-        TString Source;
-        TString Destination;
-    };
-    DEFINE_PARSEABLE_STRUCT(TItem, TItemFields, Source, Destination);
+    DEFINE_PARSEABLE_STRUCT(TItem, TExportItem, Source, Destination);
 
     TVector<TItem> Items;
     TVector<TRegExMatch> ExclusionPatterns;
@@ -78,6 +77,9 @@ protected:
     TString EncryptionAlgorithm;
     TString EncryptionKey;
     TString EncryptionKeyFile;
+
+private:
+    bool ShouldExpandItems() const;
 };
 
 class TCommandExportToS3 : public TCommandExportBase,
@@ -92,7 +94,7 @@ public:
     virtual int Run(TConfig& config) override;
 
 private:
-    DEFINE_PARSEABLE_STRUCT(TItemS3, TItemFields, Source, Destination);
+    DEFINE_PARSEABLE_STRUCT(TItemS3, TExportItem, Source, Destination);
 
     TString AwsEndpoint;
     ES3Scheme AwsScheme = ES3Scheme::HTTPS;
@@ -112,7 +114,7 @@ public:
     virtual int Run(TConfig& config) override;
 
 private:
-    DEFINE_PARSEABLE_STRUCT(TItemNfs, TItemFields, Source, Destination);
+    DEFINE_PARSEABLE_STRUCT(TItemNfs, TExportItem, Source, Destination);
 };
 
 }

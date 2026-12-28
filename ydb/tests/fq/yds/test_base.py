@@ -76,6 +76,21 @@ class YdbTopics(StreamingTestBase):
     def checkpoint(self, query, count=2, timeout=120):
         self.wait_completed_checkpoints(self.kikimr, query.rsplit('/', 1)[1], checkpoints_count=count, timeout=timeout)
 
+    def wait_compute_actors(self, query, timeout=120):
+        """Wait for the actor count to match the current streaming graph."""
+        counts = {}
+
+        def match_query():
+            # Checkpoint storage and other internal queries also create compute actors.
+            counts['expected'] = self.metrics(query).get('streaming.query.tasks.count', 0)
+            counts['actual'] = sum(
+                self.get_actor_count(self.kikimr, node_id, 'KQP_COMPUTE_ACTOR')
+                for node_id in counter_nodes(self.kikimr.cluster)
+            )
+            return counts['expected'] > 0 and counts['actual'] == counts['expected']
+
+        assert wait_for(match_query, timeout_seconds=timeout, step_seconds=0.5), counts
+
     def wait_actor_count(self, activity, expected):
         def count():
             return sum(

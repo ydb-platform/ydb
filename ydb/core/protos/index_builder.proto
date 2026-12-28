@@ -1,3 +1,4 @@
+import "ydb/core/protos/generated_column.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
 import "ydb/public/api/protos/ydb_operation.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
@@ -23,11 +24,18 @@ message TColumnBuildSetting {
     // before it is written into the row. Used for hot-shard mitigation of monotone
     // sequences when the sequence column is part of a range-partitioned PK/index.
     optional bool bit_reverse_sequence_value = 6;
+    // As with sequence builds, default_from_literal.type carries the output type.
+    optional NKikimrSchemeOp.TDefaultExpressionColumnDescription default_from_expression = 7;
+    // Immutable identity of the column created by a generated-column build.
+    optional uint32 ColumnId = 8;
+    // MiniKQL program supplied by KQP and used only during the generated-column build.
+    optional bytes GeneratedProgram = 9;
 }
 
 message TColumnBuildSettings {
     repeated TColumnBuildSetting column = 1;
     optional string Table = 2;
+    optional uint64 BuildIndexId = 3;
 }
 
 message TIndexBuildScanSettings {
@@ -35,6 +43,8 @@ message TIndexBuildScanSettings {
     optional uint64 MaxBatchBytes = 2 [ default = 8388608 ];
     optional uint32 MaxBatchRetries = 3 [ default = 50 ];
     optional uint64 MaxCheckpointBytes = 4 [ default = 104857600 ]; // 100 MB
+    // Local and prefixed K-means replay cache. Defaults to MaxBatchBytes when absent.
+    optional uint64 MaxPrefixCacheBytes = 5;
 }
 
 message TMeteringStats {
@@ -103,6 +113,11 @@ message TEvGetResponse {
     optional Ydb.StatusIds.StatusCode Status = 1;
     repeated Ydb.Issue.IssueMessage Issues = 2;
     optional TIndexBuild IndexBuild = 3;
+}
+
+message TEvCheckHnswBuildGate {
+    optional uint64 IndexBuildId = 1;
+    optional uint64 TableLocalId = 2;
 }
 
 message TEvCancelRequest {

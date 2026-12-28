@@ -16,9 +16,13 @@
 
 ## База данных {#db}
 
-Команда `admin database dump` выгружает в клиентскую файловую систему данные и метаданные базы данных, в описанном в статье [{#T}](../file-structure.md) формате:
+{% note warning "Экспериментальный API" %}
 
-{% include [limitation](./limitation-dump-column-tables.md) %}
+Для выгрузки асинхронных репликаций и трансферов команды `admin database dump` и `tools dump` используют экспериментальный API {{ ydb-short-name }} (draft). Поддержка выгрузки этих объектов может измениться без сохранения обратной совместимости.
+
+{% endnote %}
+
+Команда `admin database dump` выгружает в клиентскую файловую систему данные и метаданные базы данных, в описанном в статье [{#T}](../file-structure.md) формате:
 
 {% include [limitation](./limitation-dump-secrets.md) %}
 
@@ -35,8 +39,6 @@
 ## Объекты схемы данных {#schema-objects}
 
 Команда `tools dump` выгружает в клиентскую файловую систему данные и информацию об объектах схемы данных, в описанном в статье [{#T}](../file-structure.md) формате:
-
-{% include [limitation](./limitation-dump-column-tables.md) %}
 
 {% include [limitation](./limitation-dump-secrets.md) %}
 

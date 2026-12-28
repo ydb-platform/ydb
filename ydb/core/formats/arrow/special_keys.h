@@ -7,6 +7,7 @@
 #include <ydb/library/formats/arrow/replace_key.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -29,11 +30,11 @@ protected:
     void Initialize(const std::shared_ptr<arrow::RecordBatch>& data) {
         Schema = data->schema();
         Rows = TRowsCollection(data);
-        YDB_LOG_VERIFY(data);
+        YDB_LOG_VERIFY_OR_THROW(data);
         Y_DEBUG_ABORT_UNLESS(data->ValidateFull().ok());
-        YDB_LOG_VERIFY(data->num_rows());
-        YDB_LOG_VERIFY(data->num_columns());
-        YDB_LOG_VERIFY(data->num_rows() <= 2,
+        YDB_LOG_VERIFY_OR_THROW(data->num_rows());
+        YDB_LOG_VERIFY_OR_THROW(data->num_columns());
+        YDB_LOG_VERIFY_OR_THROW(data->num_rows() <= 2,
             {"count", data->num_rows()});
     }
 
@@ -75,7 +76,7 @@ public:
     }
 
     TSpecialKeys(const TString& data) {
-        Y_ABORT_UNLESS(DeserializeFromString(data));
+        YDB_ABORT_UNLESS_OR_THROW(DeserializeFromString(data));
     }
 
     TString SerializePayloadToString() const;

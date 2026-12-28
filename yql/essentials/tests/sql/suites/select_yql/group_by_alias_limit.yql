@@ -1,0 +1,3 @@
+PRAGMA YqlSelect = 'force';
+
+SELECT c FROM (SELECT 1 AS a) GROUP BY a AS c LIMIT c;

@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 G_BENCHMARK()
 
 PEERDIR(
@@ -14,5 +12,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     param.cpp
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

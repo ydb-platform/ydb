@@ -8,7 +8,7 @@ namespace NKikimr {
         if (cgi.Has("maxUnreadableBlobs")) {
             TryFromString<ui32>(cgi.Get("maxUnreadableBlobs"), maxUnreadableBlobs);
         }
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(RenderHtml(maxUnreadableBlobs), ev->Get()->SubRequestId));
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(RenderHtml(maxUnreadableBlobs), ev->Get()->SubRequestId));
     }
 
     TString TScrubCoroImpl::RenderHtml(ui32 maxUnreadableBlobs) const {

@@ -6,6 +6,7 @@ on:
 jobs:
   sync:
     name: Upload the latest GitHub Actions Runner
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -20,8 +21,9 @@ jobs:
       - name: Prepare s3cmd
         uses: ./.github/actions/s3cmd
         with:
-          s3_key_id: ${{ secrets.AWS_KEY_ID }}
-          s3_key_secret: ${{ secrets.AWS_KEY_VALUE }}
+          s3_endpoint: https://storage.yandexcloud.net
+          s3_key_id: ${{ secrets.RUNNER_MIRROR_S3_ACCESS_KEY_ID }}
+          s3_key_secret: ${{ secrets.RUNNER_MIRROR_S3_SECRET_ACCESS_KEY }}
       - name: sync
         run: bash ./ydb/ci/sync_github_runner.sh
         env:

@@ -1,6 +1,8 @@
 #include "regexp.h"
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
+
 namespace NKikimr::NBackup {
 
 std::vector<TRegExMatch> CallCombineRegexps(const std::vector<TString>& regexps) {
@@ -22,6 +24,15 @@ Y_UNIT_TEST_SUITE(CallCombineRegexpsTest) {
         auto regexps = CallCombineRegexps({});
 
         UNIT_ASSERT(regexps.empty());
+    }
+
+    Y_UNIT_TEST(EmptyPatternsDoNotMatchEverything) {
+        auto regexps = CallCombineRegexps({"", "foo", "", "bar"});
+
+        UNIT_ASSERT_VALUES_EQUAL(regexps.size(), 1);
+        UNIT_ASSERT(regexps.front().Match("foo"));
+        UNIT_ASSERT(regexps.front().Match("bar"));
+        UNIT_ASSERT(!regexps.front().Match("qux"));
     }
 
     Y_UNIT_TEST(InvalidRegexpThrows) {
@@ -46,6 +57,34 @@ Y_UNIT_TEST_SUITE(CallCombineRegexpsTest) {
         UNIT_ASSERT_VALUES_EQUAL(regexps.size(), 1);
         UNIT_ASSERT(regexps.front().Match("foo"));
         UNIT_ASSERT(regexps.front().Match("bar"));
+    }
+
+    Y_UNIT_TEST(CaptureReferencesKeepTheirOriginalTargets) {
+        for (const char* pattern : {R"((?<name>private)-\1$)", R"((?<name>private)-(?1)$)", R"((?<name>private)-\g<1>$)"}) {
+            const auto regexps = CallCombineRegexps({"(?<other>scratch)", pattern});
+            const auto matches = [&](const char* path) {
+                return std::any_of(regexps.begin(), regexps.end(), [&](const TRegExMatch& regexp) {
+                    return regexp.Match(path);
+                });
+            };
+
+            UNIT_ASSERT_C(matches("private-private"), pattern);
+            UNIT_ASSERT_C(matches("scratch"), pattern);
+            UNIT_ASSERT_C(!matches("private-public"), pattern);
+        }
+    }
+
+    Y_UNIT_TEST(SkipVerbDoesNotSuppressSiblingPattern) {
+        const auto regexps = CallCombineRegexps({"foo(*SKIP)(*F)|bar", "foo"});
+        const auto matches = [&](const char* path) {
+            return std::any_of(regexps.begin(), regexps.end(), [&](const TRegExMatch& regexp) {
+                return regexp.Match(path);
+            });
+        };
+
+        UNIT_ASSERT(matches("foo"));
+        UNIT_ASSERT(matches("bar"));
+        UNIT_ASSERT(!matches("qux"));
     }
 
     Y_UNIT_TEST(SpecialCharactersPreservedInCombinedRegexp) {

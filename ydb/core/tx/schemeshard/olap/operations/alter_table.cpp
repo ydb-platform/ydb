@@ -370,8 +370,10 @@ public:
                 }
             }
             const auto& alter = Transaction.GetAlterColumnTable();
+            const auto& genericAlter = Transaction.GetAlterTable();
             const bool statisticsChange = Transaction.HasAlterColumnTable()
-                && (alter.UpsertMultiColumnStatisticsSize() || alter.DropMultiColumnStatisticsSize());
+                ? (alter.UpsertMultiColumnStatisticsSize() || alter.DropMultiColumnStatisticsSize())
+                : (genericAlter.MultiColumnStatisticsSize() || genericAlter.DropMultiColumnStatisticsSize());
             if (statisticsChange) {
                 // Statistics-only updates must be published before notifying completion.
                 context.OnComplete.PublishToSchemeBoard(OperationId, path->PathId);

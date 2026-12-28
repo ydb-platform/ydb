@@ -22,6 +22,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/kqp/common/simple
     ydb/core/statistics/ut_common
     ydb/library/yql/udfs/statistics_internal
     ydb/public/sdk/cpp/src/client/proto

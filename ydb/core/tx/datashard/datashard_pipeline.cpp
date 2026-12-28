@@ -48,6 +48,8 @@ TPipeline::~TPipeline()
 
 void TPipeline::Reset() {
     ImmediateOps.clear();
+    Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, 0);
+    Self->SetCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY, 0);
     ActiveOps.clear();
     ActivePlannedOps.clear();
     DataTxCache.clear();
@@ -113,13 +115,18 @@ void TPipeline::UpdateConfig(NIceDb::TNiceDb& db, const NKikimrSchemeOp::TPipeli
 bool TPipeline::AddImmediateOp(TOperation::TPtr op)
 {
     auto p = ImmediateOps.emplace(op->GetTxId(), op);
+    if (p.second && !op->IsReadOnly()) {
+        Self->IncCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
     return p.second;
 }
 
 void TPipeline::RemoveImmediateOp(TOperation::TPtr op)
 {
-    ImmediateOps.erase(op->GetTxId());
+    if (ImmediateOps.erase(op->GetTxId()) && !op->IsReadOnly()) {
+        Self->DecCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
 }
 
@@ -1240,13 +1247,6 @@ ui64 TPipeline::OutdatedCleanupStep() const
     return LastPlannedTx.Step;
 }
 
-ui64 TPipeline::AllowedSchemaStep() const {
-    // Database freeze may advance the write edge beyond the mediator step for
-    // its final resolved record. Every planned write after thaw must respect
-    // the same floor as immediate writes, including after a reboot.
-    return Max(LastPlannedTx.Step + 1, Self->SnapshotManager.GetImmediateWriteEdge().Step + 1);
-}
-
 ui64 TPipeline::AllowedDataStep() const
 {
     ui64 latestStep = 0;
@@ -1256,7 +1256,7 @@ ui64 TPipeline::AllowedDataStep() const
     }
 
     return Max(
-        AllowedSchemaStep(),
+        LastPlannedTx.Step + 1,
         latestStep ? latestStep + 1 : TAppData::TimeProvider->Now().MilliSeconds());
 }
 
@@ -1473,8 +1473,8 @@ void TPipeline::ProcessDisconnected(ui32 nodeId)
 {
     for (auto &pr : ActiveOps) {
         if (pr.second->HasProcessDisconnectsFlag()) {
-            auto *ev = new TDataShard::TEvPrivate::TEvNodeDisconnected(nodeId);
-            pr.second->AddInputEvent(new IEventHandle(Self->SelfId(), Self->SelfId(), ev));
+            auto *ev = NActors::NewEvent<TDataShard::TEvPrivate::TEvNodeDisconnected>(nodeId);
+            pr.second->AddInputEvent(IEventHandle::Create(Self->SelfId(), Self->SelfId(), ev));
             AddCandidateOp(pr.second);
         }
     }
@@ -1608,7 +1608,11 @@ TOperation::TPtr TPipeline::BuildOperation(TEvDataShard::TEvProposeTransaction::
             return tx;
         }
 
-        if (tx->GetSnapshotTx().HasCreateVolatileSnapshot()) {
+        if (tx->GetSnapshotTx().HasChecksumCheckpoint()) {
+            tx->SetProposeBlockerFlag();
+            tx->SetGlobalReaderFlag();
+            tx->SetGlobalWriterFlag();
+        } else if (tx->GetSnapshotTx().HasCreateVolatileSnapshot()) {
             tx->SetReadOnlyFlag();
             tx->SetGlobalReaderFlag();
         } else if (tx->GetSnapshotTx().HasDropVolatileSnapshot()) {

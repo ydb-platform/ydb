@@ -1,11 +1,16 @@
 #include "kqp_scan_data.h"
 
+#include <ydb/core/protos/tx_datashard.pb.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
+#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+
 #include <yql/essentials/public/udf/udf_ut_helpers.h>
 #include <util/generic/guid.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <cstdint>
 #include <cstring>
 
 namespace NKikimr::NMiniKQL {
@@ -354,7 +359,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         TVector<TDataRow> rows = TestRows();
         std::shared_ptr<arrow::RecordBatch> batch = VectorToBatch(rows, rows.front().MakeArrowSchema());
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TKqpScanComputeContext::TScanData scanData({}, TTableRange({}), rows.front().Columns(), {}, rows.front().Columns());
@@ -416,12 +421,56 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
         scanData.Clear();
     }
 
+    Y_UNIT_TEST(AlignDecimalScanBlock) {
+        using TDecimal = NYql::NDecimal::TInt128;
+        constexpr auto misalignment = alignof(TDecimal) / 2;
+        const TDecimal values[] = {11, 42, 0};
+        auto storage = arrow::AllocateBuffer(sizeof(values) + misalignment).ValueOrDie();
+        std::memcpy(storage->mutable_data() + misalignment, values, sizeof(values));
+        std::shared_ptr<arrow::Buffer> valuesStorage(std::move(storage));
+        auto unaligned = arrow::SliceBuffer(valuesStorage, misalignment);
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<std::uintptr_t>(unaligned->data()) % alignof(TDecimal), misalignment);
+
+        auto bitmap = arrow::AllocateEmptyBitmap(3).ValueOrDie();
+        *bitmap->mutable_data() = 0b011;
+        auto type = arrow::fixed_size_binary(sizeof(TDecimal));
+        auto array = arrow::MakeArray(arrow::ArrayData::Make(type, 2, {bitmap, unaligned}, /*null_count=*/1, /*offset=*/1));
+        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("decimal", type)}), array->length(), {array});
+
+        NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta meta;
+        meta.SetReadType(NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta::BLOCKS);
+        auto* column = meta.AddColumns();
+        column->SetId(1);
+        column->SetType(NTypeIds::Decimal);
+        NScheme::ProtoFromTypeInfo(TTypeInfo(NScheme::TDecimalType(22, 9)), {}, *column->MutableTypeInfo());
+
+        TScopedAlloc alloc(__LOCATION__);
+        TMemoryUsageHolder memInfo("");
+        THolderFactory factory(alloc.Ref(), memInfo);
+        TKqpScanComputeContext::TScanData scanData(meta, NYql::NDqProto::DQ_STATS_MODE_BASIC);
+        scanData.AddData(batch, {}, factory, 0, 0, 0, false);
+
+        NUdf::TUnboxedValue block;
+        NUdf::TUnboxedValue count;
+        NUdf::TUnboxedValue* output[] = {&block, &count};
+        UNIT_ASSERT_VALUES_EQUAL(scanData.FillDataValues(output), 2);
+
+        auto result = std::static_pointer_cast<arrow::FixedSizeBinaryArray>(TArrowBlock::From(block).GetDatum().make_array());
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<std::uintptr_t>(result->data()->buffers[1]->data()) % alignof(TDecimal), 0);
+        UNIT_ASSERT_VALUES_EQUAL(result->data()->buffers[1]->size(), 2 * sizeof(TDecimal));
+        UNIT_ASSERT(!result->IsNull(0));
+        UNIT_ASSERT(result->IsNull(1));
+        TDecimal value;
+        std::memcpy(&value, result->GetValue(0), sizeof(value));
+        UNIT_ASSERT(value == values[1]);
+    }
+
     Y_UNIT_TEST(DifferentNumberOfInputAndResultColumns) {
         TVector<TDataRow> rows = TestRows();
         std::vector<std::shared_ptr<arrow::Field>> fields = { arrow::field("i8", arrow::int8()) };
         std::shared_ptr<arrow::RecordBatch> batch = VectorToBatch(rows, std::make_shared<arrow::Schema>(fields));
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TSmallVec<TKqpComputeContextBase::TColumn> resultCols;
@@ -452,7 +501,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
 
     Y_UNIT_TEST(EmptyColumns) {
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TKqpScanComputeContext::TScanData scanData({}, TTableRange({}), {}, {}, {});
@@ -472,7 +521,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
 
     Y_UNIT_TEST(EmptyColumnsAndNonEmptyArrowBatch) {
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
         TKqpScanComputeContext::TScanData scanData({}, TTableRange({}), {}, {}, {});
 
@@ -492,7 +541,7 @@ Y_UNIT_TEST_SUITE(TKqpScanData) {
 
     Y_UNIT_TEST(FailOnUnsupportedPgType) {
         NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-        TMemoryUsageInfo memInfo("");
+        TMemoryUsageHolder memInfo("");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         TSmallVec<TKqpComputeContextBase::TColumn> cols{{

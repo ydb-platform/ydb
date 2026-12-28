@@ -1276,6 +1276,14 @@ const TVector<TReadRange>& GetRangesCompat(const TRichYPath& path);
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TRawLockResult
+{
+    TLockId LockId;
+    TNodeId NodeId;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 /// Statistics about table columns.
 struct TTableColumnarStatistics
 {
@@ -1310,14 +1318,14 @@ struct TMultiTablePartition
     /// Aggregate statistics of all the table ranges in the partition.
     TStatistics AggregateStatistics;
 
-    /// Partition cookie that can be passed to @ref NYT::IClientBase::CreatePartitionReader
+    /// Partition cookie that can be passed to @ref NYT::IClientBase::CreateTablePartitionReader.
     TMaybe<TString> Cookie;
 };
 
 /// Table partitions from GetTablePartitions command.
 struct TMultiTablePartitions
 {
-    /// Disjoint partitions into which the input tables were divided.
+    /// Partitions may overlap when the input row ranges overlap.
     TVector<TMultiTablePartition> Partitions;
 };
 

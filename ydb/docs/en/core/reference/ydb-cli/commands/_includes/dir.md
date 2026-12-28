@@ -67,7 +67,8 @@ Look up the description of the directory deletion command:
 | `-f`, `--force` | Do not prompt for confirmation. |
 | `-i` | Prompt for deletion confirmation on each object. |
 | `-I` | Show a single confirmation prompt. |
-| `--timeout <value>` | Operation timeout, ms. |
+| `--in-flight N` | Remove at most `N` objects concurrently in recursive mode. The value must be positive. The default is `16`. With `-i`, the command removes one object at a time. |
+| `--timeout DURATION` | Timeout for each server request, for example, `30s` or `1m`. A number without a unit specifies milliseconds. |
 
 If you try to delete a non-empty directory without the `-r` or `--recursive` option, the command fails with an error.
 

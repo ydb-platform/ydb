@@ -122,6 +122,8 @@ static TKikimrRunner GetKikimrWithJoinSettings(
     }
 
     NKikimrConfig::TAppConfig appConfig;
+    // These tests assert join plans and optimizer statistics produced by the legacy optimizer.
+    appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
     appConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(useStreamLookupJoin);
     appConfig.MutableTableServiceConfig()->SetEnableOrderOptimizaionFSM(true);
     appConfig.MutableTableServiceConfig()->SetCompileTimeoutMs(TDuration::Minutes(10).MilliSeconds());
@@ -363,7 +365,8 @@ private:
 
         bool containsLookupOrMap =
             (joinLower.find("lookup") != std::string::npos) ||
-            (joinLower.find("map") != std::string::npos);
+            (joinLower.find("map") != std::string::npos) ||
+            (joinLower.find("scalarhash") != std::string::npos);
 
         UNIT_ASSERT_C(containsLookupOrMap, TStringBuilder{} << joinLower << " isn't map or lookup join, but expected to be!");
     }
@@ -894,7 +897,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"t1", "t2"});
         UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-        UNIT_ASSERT(!join.LhsShuffled);
+        UNIT_ASSERT(join.LhsShuffled);
         UNIT_ASSERT(join.RhsShuffled);
 
         UNIT_ASSERT(resultSets.size() == 1);
@@ -911,20 +914,230 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         {
             auto join = joinFinder.Find({"t1", "t2"});
             UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-            UNIT_ASSERT(!join.LhsShuffled);
+            UNIT_ASSERT(join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
 
         {
             auto join = joinFinder.Find({"t1", "t2", "t3"});
             UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (BlockHash)");
-            UNIT_ASSERT(!join.LhsShuffled);
+            UNIT_ASSERT(join.LhsShuffled);
             UNIT_ASSERT(join.RhsShuffled);
         }
 
         UNIT_ASSERT(resultSets.size() == 1);
         auto resultSet = FormatResultSetYson(resultSets[0]);
         UNIT_ASSERT_EQUAL_C(resultSet, "[[1;1;1;1]]", resultSet);
+    }
+
+    void CreateMixedTypeJoinKeyTables(NQuery::TSession& session) {
+        const auto schema = session.ExecuteQuery(R"(
+            CREATE TABLE `/Root/ints` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+            CREATE TABLE `/Root/decimals` (id Int64 NOT NULL, k Decimal(22,2) NOT NULL, int_key Int64, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        const auto insertInts = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/ints` (id, k) VALUES
+                (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8),
+                (9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (14, 14), (15, 15), (16, 16);
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(insertInts.IsSuccess(), insertInts.GetIssues().ToString());
+        const auto insertDecimals = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/decimals` (id, k, int_key)
+            SELECT id, CAST(k AS Decimal(22,2)), k FROM `/Root/ints`;
+            UPSERT INTO `/Root/decimals` (id, k, int_key) VALUES (17, Decimal("1.50", 22, 2), NULL);
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(insertDecimals.IsSuccess(), insertDecimals.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST(HashShuffleMixedTypeJoinKeys) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        config.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr{TKikimrSettings(config).SetWithSampleTables(false)};
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateMixedTypeJoinKeyTables(session);
+
+        // Both tables are partitioned by id, so joining on k needs two shuffles.
+        for (const bool shuffleElimination : {false, true}) {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = 'true';\n"
+                << "PRAGMA ydb.OptShuffleElimination = '" << (shuffleElimination ? "true" : "false") << "';\n"
+                << R"(
+                    PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                    PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+
+                    SELECT COUNT(*) AS matches
+                    FROM `/Root/ints` AS a
+                    JOIN `/Root/decimals` AS b ON a.k = b.k;
+                )";
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), TStringBuilder() << result.GetIssues().ToString() << "\n" << query);
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ShuffleEliminationMixedTypeKeys, BlockHash) {
+        NKikimrConfig::TAppConfig config;
+        auto* service = config.MutableTableServiceConfig();
+        service->SetEnableNewRBO(false);
+        service->SetAllowOlapDataQuery(true);
+        service->MutableAggregationConfig()->SetAggregationComputeThreads(4);
+        service->MutableAggregationConfig()->SetCSScanThreadsPerNode(4);
+        auto settings = TKikimrSettings(config).SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateMixedTypeJoinKeyTables(session);
+
+        const auto probe = session.ExecuteQuery(R"(
+            CREATE TABLE `/Root/probe` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+            CREATE TABLE `/Root/shadow` (_kqp_join_key_0 Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (_kqp_join_key_0))
+                PARTITION BY HASH(_kqp_join_key_0) WITH (STORE = COLUMN, PARTITION_COUNT = 4);
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(probe.IsSuccess(), probe.GetIssues().ToString());
+        const auto fill = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/probe` SELECT * FROM `/Root/ints`;
+            UPSERT INTO `/Root/shadow` SELECT 17 - id AS _kqp_join_key_0, k FROM `/Root/ints`;
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
+
+        auto check = [&](TStringBuf from, TStringBuf hints, size_t shuffles, bool checkCast = false,
+                         TStringBuf select = "COUNT(b.id)", TStringBuf expected = "[[16u]]") {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.UseBlockHashJoin = '" << (BlockHash ? "true" : "false") << "';\n"
+                << "PRAGMA ydb.OptShuffleElimination = 'true';\n"
+                << "PRAGMA ydb.CostBasedOptimizationLevel = '4';\n"
+                << "PRAGMA ydb.OptimizerHints = '" << hints << "';\n"
+                << "SELECT " << select << " FROM " << from << ";";
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString() << query);
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+            const auto plan = result.GetStats()->GetPlan();
+            UNIT_ASSERT(plan);
+            NJson::TJsonValue json;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(*plan, &json, true), *plan);
+            UNIT_ASSERT_VALUES_EQUAL_C(FindPlanNodes(json.GetMapSafe().at("Plan"), "HashFunc").size(), shuffles, query << GetPrettyJSON(json["SimplifiedPlan"]));
+            if (checkCast) {
+                const auto ast = result.GetStats()->GetAst();
+                UNIT_ASSERT(ast);
+                const auto keys = CollectHashShuffleDescriptions(TString{*plan});
+                UNIT_ASSERT_C(AnyOf(keys, [](const TString& key) { return key.Contains("_kqp_join_key_"); }), *ast);
+                const TStringBuf text(*ast);
+                UNIT_ASSERT_C(text.Contains(BlockHash ? "BlockHashJoinCore" : "GraceJoinCore"), text);
+                const auto cast = text.find("Cast");
+                const auto shuffle = text.find("DqCnHashShuffle");
+                UNIT_ASSERT_C(cast < shuffle && shuffle != TStringBuf::npos, text);
+            }
+        };
+
+        const TStringBuf twoTables = "JoinType(a b Shuffle) JoinOrder(a b)";
+        // Keep generated keys distinct from output aliases, even after a projection is pulled above the join.
+        check("(SELECT k AS _kqp_join_key_0, id FROM `/Root/ints`) AS a "
+              "JOIN `/Root/decimals` AS b ON a.id = b.k", twoTables, 2, false,
+              "COUNT(*), SUM(a._kqp_join_key_0)", "[[16u;[136]]]");
+        // The name id survives, but its Int64 partitioning cannot be used for Decimal.
+        check("(SELECT CAST(id AS Decimal(22,2)) AS id FROM `/Root/ints`) AS a "
+              "JOIN `/Root/decimals` AS b ON a.id = b.k", twoTables, 2);
+        check("(SELECT CAST(id AS Decimal(22,2)) AS id FROM `/Root/ints`) AS a "
+              "JOIN `/Root/probe` AS b ON a.id = b.k", twoTables, 2);
+        // A join can reuse the grouping shuffle on k only while k keeps its type.
+        check("(SELECT k FROM `/Root/ints` GROUP BY k) AS a "
+              "JOIN `/Root/probe` AS b ON a.k = b.k", twoTables, 2);
+        check("(SELECT CAST(k AS Decimal(22,2)) AS k FROM (SELECT k FROM `/Root/ints` GROUP BY k)) AS a "
+              "JOIN `/Root/probe` AS b ON a.k = b.k", twoTables, 3);
+        check("(SELECT CAST(k AS Decimal(22,2)) AS k FROM (SELECT DISTINCT k FROM `/Root/ints`)) AS a "
+              "JOIN `/Root/probe` AS b ON a.k = b.k", twoTables, 3);
+        // The pruned partition key must not be confused with the generated cast of k.
+        check("`/Root/shadow` AS a JOIN `/Root/decimals` AS b ON a.k = b.k", twoTables, 2);
+        // A filter and a cast of a different column preserve the partitioning by id.
+        check("(SELECT id, CAST(k AS Int32) AS k FROM `/Root/ints` WHERE id > 0) AS a "
+              "JOIN `/Root/decimals` AS b ON a.id = b.int_key", twoTables, 1, false,
+              "COUNT(b.id), SUM(a.k)", "[[16u;[136]]]");
+        check("(SELECT id AS x FROM `/Root/ints`) AS a "
+              "JOIN `/Root/decimals` AS b ON a.x = b.int_key", twoTables, 1);
+        // A nullable foreign key still hashes like the non-null partition key.
+        check("`/Root/ints` AS a JOIN `/Root/decimals` AS b ON a.id = b.int_key", twoTables, 1);
+        // Both joins can use the original partitioning through the nullable foreign key.
+        check("`/Root/ints` AS a JOIN `/Root/decimals` AS b ON a.id = b.int_key "
+              "JOIN `/Root/probe` AS c ON b.int_key = c.k",
+              "JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)", 2);
+        check("`/Root/ints` AS a JOIN `/Root/decimals` AS b ON a.id = b.k", twoTables, 2, true);
+        // A left join converts the Decimal side. The original Int64 partitioning is still usable.
+        check("`/Root/ints` AS a LEFT JOIN `/Root/decimals` AS b ON a.id = b.k", twoTables, 1, true);
+        // b.k participates in two predicates and only one of them needs a cast.
+        check("`/Root/decimals` AS a LEFT JOIN `/Root/ints` AS b ON a.id = b.k AND a.k = b.k", twoTables, 2);
+        // Both joins can use the same converted a.id and its Decimal partitioning.
+        check("`/Root/ints` AS a JOIN `/Root/decimals` AS b ON a.id = b.k "
+              "JOIN `/Root/decimals` AS c ON a.id = c.k",
+              "JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)", 3);
+        // The second join can no longer reuse the original Int64 partitioning of a.id.
+        check("`/Root/ints` AS a JOIN `/Root/decimals` AS b ON a.id = b.k "
+              "JOIN `/Root/ints` AS c ON a.id = c.k",
+              "JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)", 4);
+        // A cast on the broadcast side must not invalidate the probe side's partitioning.
+        check("`/Root/probe` AS a JOIN `/Root/ints` AS b ON a.k = b.k "
+              "JOIN `/Root/decimals` AS c ON b.id = c.k JOIN `/Root/ints` AS d ON a.id = d.k",
+              "JoinType(b c Shuffle) JoinType(a b c Broadcast) JoinType(a b c d Shuffle) JoinOrder((a (b c)) d)", 3);
+        // A fresh shuffle on b.id restores a reusable partitioning for the final join.
+        check("`/Root/ints` AS a JOIN `/Root/decimals` AS b ON a.id = b.k "
+              "JOIN `/Root/ints` AS c ON b.id = c.k JOIN `/Root/ints` AS d ON b.id = d.k",
+              "JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinType(a b c d Shuffle) JoinOrder(((a b) c) d)", 5);
+    }
+
+    Y_UNIT_TEST_TWIN(BlockHashShuffleV1OptionalJoinKeys, EnableShuffleElimination) {
+        NKikimrConfig::TAppConfig config;
+        auto* tableService = config.MutableTableServiceConfig();
+        tableService->SetEnableNewRBO(false);
+        tableService->SetAllowOlapDataQuery(true);
+        tableService->SetDefaultHashShuffleFuncType(NKikimrConfig::TTableServiceConfig_EHashKind_HASH_V1);
+        tableService->SetBlockChannelsMode(NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE);
+        TKikimrRunner kikimr{TKikimrSettings(config).SetWithSampleTables(false)};
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateMixedTypeJoinKeyTables(session);
+
+        // The last join needs both the original and the optional version of a.k.
+        for (const TStringBuf join : {"INNER JOIN `/Root/decimals` AS b ON a.id = b.int_key",
+                                      "INNER JOIN `/Root/decimals` AS b ON a.k = b.int_key",
+                                      "LEFT JOIN `/Root/decimals` AS b ON a.k = b.k",
+                                      "LEFT JOIN `/Root/decimals` AS b ON a.k = b.id AND a.k = b.k"}) {
+            const TString query = TStringBuilder()
+                << "PRAGMA ydb.OptShuffleElimination = '" << (EnableShuffleElimination ? "true" : "false") << "';\n"
+                << R"(
+                PRAGMA ydb.UseBlockHashJoin = 'true';
+                PRAGMA ydb.UseScalarHashJoin = 'true';
+                PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+
+                SELECT COUNT(b.id) AS matches FROM `/Root/ints` AS a
+            )" << join << ';';
+            const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), "[[16u]]", query);
+
+            const auto plan = result.GetStats()->GetPlan();
+            UNIT_ASSERT(plan);
+            NJson::TJsonValue planJson;
+            UNIT_ASSERT_C(NJson::ReadJsonTree(*plan, &planJson, true), *plan);
+            const auto hashFunctions = FindPlanNodes(planJson.GetMapSafe().at("Plan"), "HashFunc");
+            UNIT_ASSERT_VALUES_EQUAL_C(hashFunctions.size(), 2, *plan);
+            for (const auto& hashFunction : hashFunctions) {
+                UNIT_ASSERT_VALUES_EQUAL_C(hashFunction.GetStringSafe(), "HashV1", *plan);
+            }
+
+            const auto ast = result.GetStats()->GetAst();
+            UNIT_ASSERT(ast);
+            UNIT_ASSERT_C(TStringBuf(*ast).Contains("BlockHashJoinCore"), *ast);
+        }
     }
 
     Y_UNIT_TEST_TWIN(ShuffleEliminationManyKeysJoinPredicate, EnableSeparationComputeActorsFromRead) {
@@ -995,11 +1208,11 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto joinFinder = TFindJoinWithLabels(plan);
         {
             auto join = joinFinder.Find({"customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address"});
-            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (Map)");
+            UNIT_ASSERT_EQUAL(join.Join, "InnerJoin (ScalarHash)");
         }
         {
             auto join = joinFinder.Find({"customer_demographics", "customer", "customer_address", "store_sales"});
@@ -1020,7 +1233,7 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         // Inner join: nation (25 rows) is broadcast -> MapJoin.
         {
             auto join = joinFinder.Find({"nation", "customer"});
-            UNIT_ASSERT_C(join.Join == "InnerJoin (Map)", join.Join);
+            UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
         }
 
         // Outer join: the (nation join customer) output inherits customer's c_custkey partitioning.
@@ -1042,16 +1255,16 @@ Y_UNIT_TEST_SUITE(KqpJoinOrder) {
         auto [plan, _] =  ExecuteJoinOrderTestGenericQueryWithStats("queries/tpch9.sql", "stats/tpch100s.json", false, true);
         auto joinFinder = TFindJoinWithLabels(plan);
         auto join = joinFinder.Find({"nation"}, TFindJoinWithLabels::PartialMatch);
-        UNIT_ASSERT_C(join.Join == "InnerJoin (Map)", join.Join);
+        UNIT_ASSERT_C(join.Join == "InnerJoin (ScalarHash)", join.Join);
     }
 
     Y_UNIT_TEST(OltpJoinTypeHintCBOTurnOFF) {
         auto [plan, _] = ExecuteJoinOrderTestGenericQueryWithStats("queries/oltp_join_type_hint_cbo_turnoff.sql", "stats/basic.json", false, false, false);
         auto joinFinder = TFindJoinWithLabels(plan);
         UNIT_ASSERT(joinFinder.Find({"R", "S"}).Join == "InnerJoin (BlockHash)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (Map)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T"}).Join == "InnerJoin (ScalarHash)");
         UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U"}).Join == "InnerJoin (BlockHash)");
-        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (Map)");
+        UNIT_ASSERT(joinFinder.Find({"R", "S", "T", "U", "V"}).Join == "InnerJoin (ScalarHash)");
     }
 
     Y_UNIT_TEST_TWIN(TestJoinOrderHintsSimple, ColumnStore) {

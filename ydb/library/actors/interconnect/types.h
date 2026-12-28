@@ -47,6 +47,23 @@ namespace NActors {
         static TVector<const char*> Reasons;
     };
 
+    // Interconnect session implementation that carries a connection: TInterconnectSessionTCP (v1) or
+    // TInterconnectSessionTCPv2 (v2, io_uring data plane).
+    enum class EInterconnectSessionVersion : ui8 {
+        None,
+        V1,
+        V2,
+    };
+
+    inline TStringBuf ToStringBuf(EInterconnectSessionVersion version) {
+        switch (version) {
+            case EInterconnectSessionVersion::None: return {};
+            case EInterconnectSessionVersion::V1: return "v1";
+            case EInterconnectSessionVersion::V2: return "v2";
+        }
+        return {};
+    }
+
     struct TProgramInfo {
         ui64 PID = 0;
         ui64 StartTime = 0;
@@ -65,8 +82,17 @@ namespace NActors {
         bool AllowDisablingPayloadChecksums = {};
         bool UseSessionV2 = {};
         bool AllowRdmaSendReceive = {};
+        // ICv2 stream compression negotiated in the handshake (ZSTD is the only codec). XDC compression is
+        // set only when UseCompressionZstd is set and both peers agreed on it; it takes effect only with an
+        // active XDC socket.
+        bool UseCompressionZstd = {};
+        bool UseXdcCompression = {};
         TString AuthCN;
         NActors::TScopeId PeerScopeId;
+
+        const char* GetCompressionName() const {
+            return !UseCompressionZstd ? "none" : UseXdcCompression ? "zstd main+xdc" : "zstd main";
+        }
     };
 
 } // NActors

@@ -246,7 +246,7 @@ bool TParallelFileInputState::NextValue() {
 }
 
 void TDqYtReadWrapperRPC::MakeState(TComputationContext& ctx, NUdf::TUnboxedValue& state) const {
-    auto settings = CreateInputStreams(false, Token, ClusterName, Timeout, Inflight > 1, Tables, SamplingSpec);
+    auto settings = CreateInputStreams(false, Token, ClusterUrl, Timeout, Inflight > 1, Tables, SamplingSpec);
     state = ctx.HolderFactory.Create<TDqYtReadWrapperBase<TDqYtReadWrapperRPC, TParallelFileInputState>::TState>(Specs, ctx.HolderFactory, 4_MB, Inflight, std::move(settings));
 }
 }

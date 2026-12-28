@@ -30,10 +30,7 @@ private:
 
 
 private:
-    enum EEventCookie : ui64 {
-        WRITE_REQUEST_COOKIE = 1,
-        UPDATE_WRITE_TIMESTAMP = 2
-    };
+    static constexpr ui64 WRITE_REQUEST_COOKIE = 1;
 
 private:
 
@@ -52,6 +49,7 @@ private:
             HFuncTraced(TEvPQ::TEvUpdateCounters, Handle);
             HFuncTraced(TEvPQ::TEvRewindCommitResult, HandleRewindCommit);
             HFuncTraced(TEvPQ::TEvPersistDone, Handle);
+            HFuncTraced(TEvPQ::TEvReadBalancerChanged, Handle);
             HFuncTraced(TEvents::TEvPoisonPill, Handle);
         default:
             break;
@@ -74,6 +72,7 @@ private:
             HFuncTraced(TEvPQ::TEvReaderEventArrived, ProcessNextReaderEvent);
             HFuncTraced(TEvPQ::TEvRewindCommitResult, HandleRewindCommit);
             HFuncTraced(TEvPQ::TEvPersistDone, Handle);
+            HFuncTraced(TEvPQ::TEvReadBalancerChanged, Handle);
             HFuncTraced(TEvents::TEvPoisonPill, Handle);
         default:
             break;
@@ -89,7 +88,7 @@ private:
 
     void ProcessError(const TActorContext& ctx, const TString& msg);
     void ProcessError(const TActorContext& ctx, const TString& msg, const NKikimrClient::TResponse& response);
-    void AfterSuccesWrite(const TActorContext& ctx);
+    void AfterSuccesWrite();
     void ProcessWriteResponse(
         const TActorContext& ctx,
         const NKikimrClient::TPersQueuePartitionResponse& response
@@ -126,6 +125,7 @@ public:
     void Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvUpdateCounters::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvReadBalancerChanged::TPtr& ev, const TActorContext& ctx);
     void HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx);
     void TryToRead(const TActorContext& ctx);
     void TryToWrite(const TActorContext& ctx);
@@ -139,7 +139,6 @@ public:
     void HandleRewindCommit(TEvPQ::TEvRewindCommitResult::TPtr& ev, const TActorContext& ctx);
     void RequestSourcePartitionStatus(TEvPQ::TEvRequestPartitionStatus::TPtr& ev, const TActorContext& ctx);
     void RequestSourcePartitionStatus();
-    void TryUpdateWriteTimetsamp(const TActorContext &ctx);
     void AddMessagesToQueue(std::vector<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>&& messages);
     void StartWaitNextReaderEvent(const TActorContext& ctx);
 
@@ -195,13 +194,16 @@ private:
     y_absl::flat_hash_map<TString, ui64> ReplicatedOffsetsByConsumers;
     TInstant LastReplicationDataTimestamp;
     TMaybe<ui64> MirroredOffsetToSend;
+    TMaybe<NKikimrPQ::TPQTabletConfig> NewTabletConfig;
+    TMaybe<ui64> LastSentConfigVersion;
 };
 
 bool AppendToWriteRequest(
     NKikimrClient::TPersQueuePartitionRequest& request,
     NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage& message,
     bool& incorrectRequest,
-    ui64& nextOffset
+    ui64& nextOffset,
+    bool mirrorProducerId = true
 );
 
 }// NPQ

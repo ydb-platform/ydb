@@ -2,8 +2,12 @@
 
 #include <ydb/public/api/grpc/ydb_export_v1.grpc.pb.h>
 
-#include <library/cpp/json/json_reader.h>
+#include <ydb/library/testlib/helpers.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/regex/pcre/regexp.h>
+
+#include <algorithm>
 #include <type_traits>
 
 const TString TEST_BUCKET = "test-bucket";
@@ -24,6 +28,8 @@ public:
     grpc::Status ExportToFs(grpc::ServerContext*, const Ydb::Export::ExportToFsRequest* request, Ydb::Export::ExportToFsResponse* response) override {
         ++ExportCalls;
         CHECK_EXP(request->settings().base_path() == CommonDstPrefix, "Incorrect FS base path");
+        CHECK_EXP(request->settings().source_path() == CommonSourcePrefix, "Incorrect FS source path");
+        CheckExcludeRegexps(request->settings());
         CheckItems(request);
         return FillResponse<Ydb::Export::ExportToFsResult>(response, "fs");
     }
@@ -83,13 +89,46 @@ public:
             "Incorrect symmetric encryption key: \"" << encryptionSettings.symmetric_key().key() << "\" instead of \"" << SymmetricKey << "\"");
     }
 
-    void CheckExcludeRegexps(const Ydb::Export::ExportToS3Settings& settings) {
+    template <typename TSettings>
+    void CheckExcludeRegexps(const TSettings& settings) {
         CHECK_EXP(settings.exclude_regexps_size() == static_cast<int>(ExcludeRegexps.size()),
             "Exclude regexps size does not match. settings.exclude_regexps_size(): " << settings.exclude_regexps_size() << ". ExcludeRegexps.size(): " << ExcludeRegexps.size());
         for (int i = 0; i < settings.exclude_regexps_size() && i < static_cast<int>(ExcludeRegexps.size()); ++i) {
             CHECK_EXP(settings.exclude_regexps(i) == ExcludeRegexps[i],
                 "Incorrect exclude regexp at " << i << ": \"" << settings.exclude_regexps(i) << "\" instead of \"" << ExcludeRegexps[i] << "\"");
         }
+        if (LegacySelectedItem) {
+            CheckLegacySelection(settings);
+        }
+    }
+
+    template <typename TSettings>
+    void CheckLegacySelection(const TSettings& settings) {
+        std::vector<TRegExMatch> regexps;
+        TString combined;
+        for (const auto& pattern : settings.exclude_regexps()) {
+            regexps.emplace_back(pattern);
+            combined += (combined.empty() ? "(?:" : "|(?:") + TString(pattern) + ")";
+        }
+        try {
+            TRegExMatch regexp(combined);
+            regexps = {std::move(regexp)};
+        } catch (const yexception&) {
+            // Legacy servers fall back to the original expressions if the alternation fails to compile.
+        }
+
+        std::vector<TString> selected;
+        for (const auto& item : settings.items()) {
+            // Both test tables are direct children of the export root.
+            const TString name(TStringBuf(item.source_path()).RNextTok('/'));
+            if (std::none_of(regexps.begin(), regexps.end(), [&](const TRegExMatch& regexp) {
+                return regexp.Match(name.c_str());
+            })) {
+                selected.emplace_back(item.source_path());
+            }
+        }
+        CHECK_EXP(selected.size() == 1 && selected.front() == *LegacySelectedItem,
+            "Legacy regex evaluation must select only " << *LegacySelectedItem << ", selected " << selected.size() << " items");
     }
 
     template <typename TResult, typename TResponse>
@@ -133,6 +172,7 @@ public:
         SymmetricKey.clear();
         IncludeIndexData = false;
         ExcludeRegexps.clear();
+        LegacySelectedItem.Clear();
         ExpectedExportCalls = 1;
         ExportCalls = 0;
         BadRequestMessage.clear();
@@ -239,6 +279,11 @@ public:
         return *this;
     }
 
+    TExportImpl& ExpectLegacySelectedItem(TString source) {
+        LegacySelectedItem = std::move(source);
+        return *this;
+    }
+
     std::vector<std::pair<TString, TString>> Items;
     TString Bucket;
     TString S3Endpoint;
@@ -258,6 +303,7 @@ public:
     TString SymmetricKey;
     bool IncludeIndexData = false;
     std::vector<TString> ExcludeRegexps;
+    TMaybe<TString> LegacySelectedItem;
     int ExpectedExportCalls = 1;
     int ExportCalls = 0;
     TString BadRequestMessage;
@@ -267,6 +313,13 @@ class TTableImpl : public TMockTableService {
 public:
     grpc::Status DescribeTable(grpc::ServerContext* context, const Ydb::Table::DescribeTableRequest* request, Ydb::Table::DescribeTableResponse* response) override {
         Y_UNUSED(context);
+        if (request->path() == DeniedPath) {
+            auto* op = response->mutable_operation();
+            op->set_ready(true);
+            op->set_status(Ydb::StatusIds::UNAUTHORIZED);
+            op->add_issues()->set_message("Access denied to " + DeniedPath);
+            return grpc::Status::OK;
+        }
         Ydb::Table::DescribeTableResult res;
         res.mutable_self()->set_name(TStringBuf(request->path()).RNextTok('/'));
         res.mutable_self()->set_type(Ydb::Scheme::Entry::TABLE);
@@ -286,7 +339,10 @@ public:
 
     void ClearExpectations() override {
         TableAttributes.clear();
+        DeniedPath.clear();
     }
+
+    TString DeniedPath;
 
 private:
     THashMap<TString, THashMap<TString, TString>> TableAttributes;
@@ -300,19 +356,191 @@ class TExportFixture : public TCliTestFixture {
     }
 
 public:
-    TList<TString> S3ExportArgs(const TList<TString>& options) {
-        TList<TString> args = {
-            "-e", GetEndpoint(), "-d", GetDatabase(), "export", "s3",
-            "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
-            "--access-key", "test-key", "--secret-key", "test-access-key",
-            "--destination-prefix", "dst",
-        };
+    TList<TString> ExportArgs(const TList<TString>& options, const TString& database = {}, bool nfs = false) {
+        TList<TString> args = {"-e", GetEndpoint(), "-d", database.empty() ? GetDatabase() : database, "export"};
+        if (nfs) {
+            args.insert(args.end(), {"nfs", "--fs-path", "/dst"});
+        } else {
+            args.insert(args.end(), {"s3", "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+                "--access-key", "test-key", "--secret-key", "test-access-key", "--destination-prefix", "dst"});
+        }
         args.insert(args.end(), options.begin(), options.end());
         return args;
     }
 };
 
 Y_UNIT_TEST_SUITE(ExportTest) {
+    Y_UNIT_TEST_F(ExpandExternalObjectsAndCoordinationNodes, TExportFixture) {
+        for (const bool nfs : {false, true}) {
+            Service<TSchemeImpl>()
+                .ExpectListDirectory(GetDatabase())
+                .ExpectChild(GetDatabase(), "nested", Ydb::Scheme::Entry::DIRECTORY)
+                .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE)
+                .ExpectChild(GetDatabase(), "skip_table", Ydb::Scheme::Entry::EXTERNAL_TABLE)
+                .ExpectChild(GetDatabase(), "skip_node", Ydb::Scheme::Entry::COORDINATION_NODE)
+                .ExpectListDirectory(GetDatabase() + "/nested")
+                .ExpectChild(GetDatabase() + "/nested", "coord", Ydb::Scheme::Entry::COORDINATION_NODE)
+                .ExpectChild(GetDatabase() + "/nested", "source", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE)
+                .ExpectChild(GetDatabase() + "/nested", "table", Ydb::Scheme::Entry::EXTERNAL_TABLE);
+            auto& service = Service<TExportImpl>();
+            service.ExpectCommonDstPrefix("/dst")
+                .ExpectItem(GetDatabase() + "/nested/coord", nfs ? "" : "/dst/nested/coord")
+                .ExpectItem(GetDatabase() + "/nested/source", nfs ? "" : "/dst/nested/source")
+                .ExpectItem(GetDatabase() + "/nested/table", nfs ? "" : "/dst/nested/table");
+
+            TList<TString> args = {"-e", GetEndpoint(), "-d", GetDatabase(), "export"};
+            if (nfs) {
+                args.insert(args.end(), {"nfs", "--fs-path", "/dst"});
+            } else {
+                service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                    .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key");
+                args.insert(args.end(), {"s3", "--destination-prefix", "/dst",
+                    "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+                    "--access-key", "test-key", "--secret-key", "test-access-key"});
+            }
+            args.insert(args.end(), {"--exclude", "skip"});
+            RunCli(std::move(args));
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseCommonBase, TExportFixture) {
+        for (const auto& [nfs, expand] : {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
+            Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+            if (expand) {
+                Service<TSchemeImpl>().ExpectListDirectory("root/path/orders", Ydb::Scheme::Entry::TABLE);
+            }
+            Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix("root/path").ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                .ExpectItem("orders", "");
+            auto args = ExportArgs({"--root-path", "root/path", "--include", "orders"}, "tenant", nfs);
+            if (expand) {
+                args.insert(args.end(), {"--exclude", "^never$"});
+                Service<TExportImpl>().ExpectExcludeRegexp("^never$");
+            }
+            RunCli(args);
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseRootExclusions, TExportFixture) {
+        for (const TString root : {"", ".", "reports", "reports/", "/test_database/tenant/reports", "table"}) {
+            for (const auto& [nfs, excludeAll] : {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
+                const TString listRoot = root.empty() || root == "." ? TString(".") : root == "reports/" ? TString("reports") : root;
+                Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+                Service<TSchemeImpl>().ExpectListDirectory(listRoot,
+                    root == "table" ? Ydb::Scheme::Entry::TABLE : Ydb::Scheme::Entry::DIRECTORY);
+                if (root != "table") {
+                    Service<TSchemeImpl>().ExpectChild(listRoot, "keep", Ydb::Scheme::Entry::TABLE)
+                        .ExpectChild(listRoot, "skip", Ydb::Scheme::Entry::TABLE);
+                }
+                auto& service = Service<TExportImpl>();
+                service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                    .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                    .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                    .ExpectExcludeRegexp(excludeAll ? "^.*$" : "^skip$");
+                if (root == "table") {
+                    service.ExpectItem(".", nfs ? "" : "dst");
+                } else {
+                    service.ExpectItem("keep", nfs ? "" : "dst/keep")
+                        .ExpectItem("skip", nfs ? "" : "dst/skip");
+                }
+                if (excludeAll) {
+                    service.ReplyWithBadRequest("Nothing to export");
+                    ExpectFail();
+                }
+                auto args = ExportArgs({"--exclude", excludeAll ? "^.*$" : "^skip$"}, "tenant", nfs);
+                if (!root.empty()) {
+                    args.insert(args.end(), {"--root-path", root});
+                }
+                TString error;
+                RunCli(args, {}, {}, &error);
+                if (excludeAll) {
+                    UNIT_ASSERT_STRING_CONTAINS(error, "Nothing to export");
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseEmptyExpansionDoesNotStartExport, TExportFixture) {
+        for (const bool nfs : {false, true}) {
+            Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+            Service<TSchemeImpl>().ExpectListDirectory("reports");
+            Service<TExportImpl>().ExpectNoExportCall();
+            ExpectFail();
+            TString error;
+            RunCli(ExportArgs({"--root-path", "reports", "--exclude", "^skip$"}, "tenant", nfs), {}, {}, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, "No items to export");
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseDotIncludeExclusion, TExportFixture) {
+        Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+        Service<TSchemeImpl>().ExpectListDirectory("reports/./private", Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix("reports").ExpectCommonDstPrefix("dst")
+            .ExpectItem("private", "").ExpectExcludeRegexp("^private$")
+            .ReplyWithBadRequest("Nothing to export");
+        ExpectFail();
+        TString error;
+        RunCli(ExportArgs({"--root-path", "reports", "--include", "./private", "--exclude", "^private$"}, "tenant"), {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Nothing to export");
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseAbsoluteIncludeExclusion, TExportFixture) {
+        const TString source = GetDatabase() + "/tenant/reports/private";
+        for (const auto& [nfs, root] : {std::pair<bool, TString>{false, "reports"}, {true, "reports"},
+                                      {false, GetDatabase() + "/tenant/reports/priv"}, {true, GetDatabase() + "/tenant/reports/priv"}}) {
+            Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+            Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE);
+            Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix(nfs ? "/dst" : "dst")
+                .ExpectItem(source, "").ExpectExcludeRegexp("^private$");
+            if (root == "reports") {
+                Service<TExportImpl>().ReplyWithBadRequest("Nothing to export");
+                ExpectFail();
+            }
+            RunCli(ExportArgs({"--root-path", root, "--include", source, "--exclude", "^private$"}, "tenant", nfs));
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseKeepsAbsoluteIncludeForServerExclusion, TExportFixture) {
+        const TString source = GetDatabase() + "/tenant/reports/keep";
+        const TString exclude = "^/|^skip$";
+        for (const TString& root : {TString("reports"), GetDatabase() + "/tenant/./reports"}) {
+            Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+            Service<TSchemeImpl>().ExpectListDirectory(source, Ydb::Scheme::Entry::TABLE)
+                .ExpectListDirectory(root + "/skip", Ydb::Scheme::Entry::TABLE);
+            Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root).ExpectCommonDstPrefix("dst")
+                .ExpectItem(source, "").ExpectItem("skip", "").ExpectExcludeRegexp(exclude);
+
+            RunCli(ExportArgs({"--root-path", root, "--include", source, "--include", "skip",
+                "--exclude", exclude}, "tenant"));
+        }
+    }
+
+    Y_UNIT_TEST_F(RelativeDatabaseExclusionsKeepBackreferencesOnLegacyServer, TExportFixture) {
+        const TString privateTable = GetDatabase() + "/tenant/reports/private-private";
+        const TString scratchPattern = "(?<other>scratch)";
+        const TString privatePattern = R"((?<name>private)-\1$)";
+        Service<TSchemeImpl>().ExpectedDatabase = "tenant";
+        Service<TSchemeImpl>().ExpectListDirectory(privateTable, Ydb::Scheme::Entry::TABLE)
+            .ExpectListDirectory("reports/orders", Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix("reports").ExpectCommonDstPrefix("dst")
+            .ExpectItem(privateTable, "").ExpectItem("orders", "")
+            .ExpectExcludeRegexp(scratchPattern).ExpectExcludeRegexp(privatePattern)
+            .ExpectExcludeRegexp("(*NO_START_OPT)(?!)")
+            .ExpectLegacySelectedItem("orders");
+
+        RunCli(ExportArgs({"--root-path", "reports", "--include", privateTable, "--include", "orders",
+            "--exclude", scratchPattern, "--exclude", privatePattern}, "tenant"));
+    }
+
     Y_UNIT_TEST_F(BadRequestDoesNotRetryWithTablesOnly, TExportFixture) {
         for (const bool nfs : {false, true}) {
             for (const bool includeTable : {false, true}) {
@@ -341,6 +569,19 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                     ExpectFail();
                     RunCli(std::move(args));
                 }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(RejectEmptyExcludePattern, TExportFixture) {
+        const TList<TString> cases[] = {{"--exclude", ""}, {"--exclude="}};
+        for (bool nfs : {false, true}) {
+            for (const auto& options : cases) {
+                Service<TExportImpl>().ExpectNoExportCall();
+                ExpectFail();
+                TString error;
+                RunCli(ExportArgs(options, "tenant", nfs), {}, {}, &error);
+                UNIT_ASSERT_STRING_CONTAINS(error, "--exclude requires a non-empty pattern");
             }
         }
     }
@@ -424,7 +665,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 service.ExpectParquet(*testCase.RowGroupSize);
             }
 
-            auto args = S3ExportArgs(testCase.Options);
+            auto args = ExportArgs(testCase.Options);
             args.insert(args.end(), {"--format", "proto-json-base64"});
             const auto output = RunCli(std::move(args));
             NJson::TJsonValue operation;
@@ -463,7 +704,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
             Service<TExportImpl>().ExpectNoExportCall();
             ExpectFail();
             TString error;
-            RunCli(S3ExportArgs(testCase.Options), testCase.Env, {}, &error);
+            RunCli(ExportArgs(testCase.Options), testCase.Env, {}, &error);
             UNIT_ASSERT_STRING_CONTAINS(error, testCase.Error);
         }
     }
@@ -588,6 +829,193 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         );
     }
 
+    Y_UNIT_TEST_QUAD_F(ApplyAnchoredExcludePathsDuringClientExpansion, IsNfs, UseDbPath, TExportFixture) {
+        const TString root = UseDbPath ? GetDatabase() : GetDatabase() + "/export-root";
+        const TString nested = root + "/nested";
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root)
+            .ExpectChild(root, "table", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "nested", Ydb::Scheme::Entry::DIRECTORY)
+            .ExpectListDirectory(nested)
+            .ExpectChild(nested, "table", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(nested, "skip", Ydb::Scheme::Entry::TABLE);
+
+        auto& exportService = Service<TExportImpl>();
+        if constexpr (!IsNfs) {
+            exportService.ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key");
+        }
+        exportService.ExpectCommonSourcePrefix(UseDbPath ? TString{} : root)
+            .ExpectCommonDstPrefix(IsNfs ? "/dst" : "dst")
+            .ExpectItem(nested + "/table", IsNfs ? "" : "dst/nested/table");
+
+        TList<TString> options = {"--exclude", "^table$", "--exclude", "^nested/skip$"};
+        if constexpr (!UseDbPath) {
+            // The filter sees only the portion of the path below the export root.
+            options.insert(options.end(), {"--root-path", root, "--exclude", "export-root/"});
+        }
+        RunCli(ExportArgs(options, /* database */ "", IsNfs));
+    }
+
+    Y_UNIT_TEST_F(ApplyFullPathExcludesOutsideRootPath, TExportFixture) {
+        const TString root = GetDatabase() + "/backup";
+        const TString outsideRoot = GetDatabase() + "/other/table";
+        const TString outsideExcluded = GetDatabase() + "/other/skip";
+        // backup-old shares the string prefix with its sibling backup.
+        const TString samePrefix = root + "-old/table";
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root + "/table", Ydb::Scheme::Entry::TABLE)
+            .ExpectListDirectory(outsideRoot, Ydb::Scheme::Entry::TABLE)
+            .ExpectListDirectory(outsideExcluded, Ydb::Scheme::Entry::TABLE)
+            .ExpectListDirectory(samePrefix, Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>()
+            .ExpectCommonSourcePrefix(root)
+            .ExpectCommonDstPrefix("/dst")
+            .ExpectItem(outsideRoot, /* dstPrefix */ "")
+            .ExpectItem(samePrefix, /* dstPrefix */ "");
+
+        RunCli(ExportArgs({"--root-path", "backup", "--include", "table",
+            "--include", outsideRoot, "--item", "src=" + outsideExcluded + ",dst=skip", "--include", samePrefix,
+            "--exclude", "^(table|other/table|-old/table)$", "--exclude", "^/.*/other/skip$"},
+            /* database */ "", /* nfs */ true));
+    }
+
+    Y_UNIT_TEST_F(ApplyAnchoredExcludeWithAbsoluteAndRelativeRootPaths, TExportFixture) {
+        const TString root = GetDatabase() + "/backup";
+        const TString nested = root + "/nested";
+        // Each spelling must resolve to the absolute root before listing and export.
+        const TString rootPaths[] = {"backup", "backup/", root + "//"};
+        for (const auto& rootPath : rootPaths) {
+            Service<TSchemeImpl>()
+                .ExpectListDirectory(root)
+                .ExpectChild(root, "table", Ydb::Scheme::Entry::TABLE)
+                .ExpectChild(root, "nested", Ydb::Scheme::Entry::DIRECTORY)
+                .ExpectListDirectory(nested)
+                .ExpectChild(nested, "table", Ydb::Scheme::Entry::TABLE);
+
+            Service<TExportImpl>()
+                .ExpectCommonSourcePrefix(root)
+                .ExpectCommonDstPrefix("/dst")
+                .ExpectItem(nested + "/table", /* dstPrefix */ "");
+
+            RunCli(ExportArgs({"--root-path", rootPath, "--exclude", "^table$"}, /* database */ "", /* nfs */ true));
+        }
+    }
+
+    Y_UNIT_TEST_F(RejectRootPathThatNormalizesToEmpty, TExportFixture) {
+        for (const TString root : {"/", "//", "/./"}) {
+            Service<TSchemeImpl>()
+                .ExpectListDirectory(GetDatabase())
+                .ExpectChild(GetDatabase(), "keep", Ydb::Scheme::Entry::TABLE)
+                .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::TABLE);
+            Service<TExportImpl>().ExpectNoExportCall();
+            ExpectFail();
+
+            RunCli(ExportArgs({"--root-path", root, "--exclude", "^skip$"}));
+        }
+    }
+
+    Y_UNIT_TEST_F(PassRootPathUnchangedForServerExpansion, TExportFixture) {
+        for (const TString& root : {TString("/"), GetDatabase().substr(1) + "/backup"}) {
+            Service<TExportImpl>()
+                .ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key")
+                .ExpectCommonSourcePrefix(root)
+                .ExpectCommonDstPrefix("dst");
+
+            RunCli(ExportArgs({"--root-path", root}));
+        }
+    }
+
+    Y_UNIT_TEST_F(ExportWithTwoLeadingSlashesInRootPath, TExportFixture) {
+        // Resolving a relative --item source uses the normalized root even without --exclude.
+        const TString root = GetDatabase() + "/backup";
+        const TString keep = root + "/keep";
+        Service<TSchemeImpl>().ExpectListDirectory(keep, Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>()
+            .ExpectBucket(TEST_BUCKET)
+            .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key")
+            .ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix(root)
+            .ExpectItem(keep, "keep");
+
+        RunCli({
+            "-e", GetEndpoint(), "-d", GetDatabase(), "export", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--root-path", "/" + root, "--item", "src=keep,dst=keep",
+        });
+    }
+
+    Y_UNIT_TEST_F(ExportWithRepeatedSlashesInDatabasePath, TExportFixture) {
+        const TString database = GetDatabase() + "//tenant";
+        const TString root = GetDatabase() + "/tenant/backup";
+        Service<TSchemeImpl>().ExpectedDatabase = database;
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root + "/keep", Ydb::Scheme::Entry::TABLE)
+            .ExpectListDirectory(root + "/other", Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>()
+            .ExpectBucket(TEST_BUCKET)
+            .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+            .ExpectS3AccessKey("test-key")
+            .ExpectS3SecretKey("test-access-key")
+            .ExpectCommonSourcePrefix(root)
+            .ExpectItem(root + "/keep", "keep")
+            .ExpectItem(root + "/other", "other");
+
+        RunCli({
+            "-e", GetEndpoint(), "-d", database, "export", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", TEST_S3_ENDPOINT,
+            "--access-key", "test-key", "--secret-key", "test-access-key",
+            "--root-path", "backup", "--item", "src=keep,dst=keep",
+            "--item", "src=" + database + "/backup/other,dst=other",
+        });
+    }
+
+    Y_UNIT_TEST_QUAD_F(ApplyRootRelativeExcludesToItems, IsNfs, AlsoInclude, TExportFixture) {
+        const TString root = GetDatabase() + "/backup";
+        const TString live = root + "/live";
+        auto& schemeService = Service<TSchemeImpl>();
+        schemeService
+            .ExpectListDirectory(live)
+            .ExpectChild(live, "orders", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(live, "skip", Ydb::Scheme::Entry::TABLE);
+
+        auto& exportService = Service<TExportImpl>();
+        if constexpr (!IsNfs) {
+            exportService.ExpectBucket(TEST_BUCKET)
+                .ExpectS3Endpoint(TEST_S3_ENDPOINT)
+                .ExpectS3AccessKey("test-key")
+                .ExpectS3SecretKey("test-access-key");
+        }
+        exportService.ExpectCommonSourcePrefix(root)
+            .ExpectCommonDstPrefix(IsNfs ? "/dst" : "dst")
+            .ExpectItem(live + "/orders", "renamed/orders");
+
+        // The relative source path controls filtering even when the item changes the destination.
+        TList<TString> options = {"--root-path", "backup", "--item", "src=live,dst=renamed",
+            "--exclude", "^live/skip$", "--exclude", "^" + live + "/orders$"};
+        if constexpr (AlsoInclude) {
+            // Selecting the excluded table again does not add it back to the export.
+            schemeService.ExpectListDirectory(live + "/skip", Ydb::Scheme::Entry::TABLE);
+            options.insert(options.end(), {"--include", "live/skip"});
+        }
+        RunCli(ExportArgs(options, /* database */ "", IsNfs));
+    }
+
+    Y_UNIT_TEST_F(ExcludeTableAtExportRootWithEmptyRelativePath, TExportFixture) {
+        const TString root = GetDatabase() + "/table";
+        Service<TSchemeImpl>().ExpectListDirectory(root, Ydb::Scheme::Entry::TABLE);
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        RunCli(ExportArgs({"--root-path", root, "--exclude", "^$"}));
+    }
+
     Y_UNIT_TEST_F(SkipNotExportableItems, TExportFixture) {
         Service<TSchemeImpl>()
             .ExpectListDirectory("/test_database/export-root")
@@ -638,6 +1066,20 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(DoNotStartPartialExportWhenTableAttributesAreInaccessible, TExportFixture) {
+        const TString root = GetDatabase() + "/reports";
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root)
+            .ExpectChild(root, "orders", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "payments", Ydb::Scheme::Entry::TABLE);
+        Service<TTableImpl>().DeniedPath = root + "/payments";
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        TString error;
+        RunCli(ExportArgs({"--include", "reports", "--exclude", "^scratch$"}), {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Access denied to " + root + "/payments");
+    }
+
     Y_UNIT_TEST_F(ExcludeClientFilterFailsWhenAllItemsFilteredOut, TExportFixture) {
         Service<TSchemeImpl>()
             .ExpectListDirectory("/test_database/export-root")
@@ -663,69 +1105,19 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         );
     }
 
-    Y_UNIT_TEST_F(ExcludeClientFilterUsesDatabaseRootWithoutRootPathAndItems, TExportFixture) {
-        Service<TSchemeImpl>()
-            .ExpectListDirectory(GetDatabase())
-            .ExpectChild(GetDatabase(), "keep", Ydb::Scheme::Entry::TABLE)
-            .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::TABLE);
-
-        Service<TExportImpl>()
-            .ExpectBucket(TEST_BUCKET)
-            .ExpectS3Endpoint(TEST_S3_ENDPOINT)
-            .ExpectS3AccessKey("test-key")
-            .ExpectS3SecretKey("test-access-key")
-            .ExpectCommonDstPrefix("dst")
-            .ExpectItem(GetDatabase() + "/keep", "dst/keep");
-
-        RunCli(
-            {
-                "-v",
-                "-e", GetEndpoint(),
-                "-d", GetDatabase(),
-                "export", "s3",
-                "--bucket", TEST_BUCKET,
-                "--s3-endpoint", TEST_S3_ENDPOINT,
-                "--access-key", "test-key",
-                "--secret-key", "test-access-key",
-                "--destination-prefix", "dst",
-                "--exclude", "skip",
-            }
-        );
-    }
-
-    Y_UNIT_TEST_F(ExcludeClientFilterSucceedsWithRootPathAndNoItems, TExportFixture) {
-        Service<TSchemeImpl>()
-            .ExpectListDirectory("/test_database/export-root")
-            .ExpectChild("/test_database/export-root", "keep", Ydb::Scheme::Entry::TABLE)
-            .ExpectChild("/test_database/export-root", "skip", Ydb::Scheme::Entry::TABLE);
-
-        Service<TExportImpl>()
-            .ExpectBucket(TEST_BUCKET)
-            .ExpectS3Endpoint(TEST_S3_ENDPOINT)
-            .ExpectS3AccessKey("test-key")
-            .ExpectS3SecretKey("test-access-key")
-            .ExpectCommonSourcePrefix("/test_database/export-root")
-            .ExpectCommonDstPrefix("dst")
-            .ExpectItem("/test_database/export-root/keep", "dst/keep");
-
-        RunCli(
-            {
-                "-v",
-                "-e", GetEndpoint(),
-                "-d", GetDatabase(),
-                "export", "s3",
-                "--bucket", TEST_BUCKET,
-                "--s3-endpoint", TEST_S3_ENDPOINT,
-                "--access-key", "test-key",
-                "--secret-key", "test-access-key",
-                "--root-path", "/test_database/export-root",
-                "--destination-prefix", "dst",
-                "--exclude", "skip",
-            }
-        );
-    }
-
     Y_UNIT_TEST_F(PassEncryptionKey, TExportFixture) {
+        // An incomplete configuration must never silently start an unencrypted export.
+        const TString keyFile = EnvFile("encryption-key", "key");
+        auto reject = [&](const TList<TString>& options, const TString& message) {
+            Service<TExportImpl>().ExpectNoExportCall();
+            ExpectFail();
+            TString error;
+            RunCli(ExportArgs(options), {}, {}, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, message);
+        };
+        reject({"--encryption-algorithm", "AES-128-GCM"}, "No encryption key provided");
+        reject({"--encryption-key-file", keyFile}, "No encryption algorithm provided");
+
         {
             Service<TExportImpl>()
                 .ExpectBucket(TEST_BUCKET)
@@ -753,8 +1145,6 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 }
             );
         }
-
-        const TString keyFile = EnvFile("encryption-key", "key");
 
         {
             Service<TExportImpl>()

@@ -132,15 +132,17 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TS3Manager::HandlePrepareWriteS3(TEvBlobDepot::TEvPrepareWriteS3::TPtr ev) {
-        if (Self->IsDataCoolingEnabled()) {
+        const auto reject = [&](NKikimrProto::EReplyStatus status, const char* reason) {
             auto [response, record] = TEvBlobDepot::MakeResponseFor(*ev);
             for (size_t i = 0; i < ev->Get()->Record.ItemsSize(); ++i) {
                 auto *item = record->AddItems();
-                item->SetStatus(NKikimrProto::ERROR);
-                item->SetErrorReason("Async S3 uses tablet-side uploads");
+                item->SetStatus(status);
+                item->SetErrorReason(reason);
             }
             TActivationContext::Send(response.release());
-            return;
+        };
+        if (Self->IsDataCoolingEnabled()) {
+            return reject(NKikimrProto::ERROR, "Async S3 uses tablet-side uploads");
         }
 
         ApplyMaxWritesInFlight();
@@ -150,6 +152,10 @@ namespace NKikimr::NBlobDepot {
         const bool concurrencyThrottled = S3WritesInFlight >= CurrentMaxWritesInFlight;
 
         if (timeThrottled || concurrencyThrottled) {
+            const size_t bytes = ev->Get()->GetCachedByteSize();
+            if (PendingPrepareWrites.size() >= MaxPendingPrepareWrites || bytes > MaxPendingPrepareBytes - PendingPrepareBytes) {
+                return reject(NKikimrProto::TRYLATER, "S3 prepare queue size limit exceeded");
+            }
             YDB_LOG_DEBUG_COMP(BLOB_DEPOT, "TEvPrepareWriteS3 queued",
                 {"marker", "BDTS23"},
                 {"id", Self->GetLogId()},
@@ -158,6 +164,7 @@ namespace NKikimr::NBlobDepot {
                 {"S3WritesInFlight", S3WritesInFlight},
                 {"currentMaxWritesInFlight", CurrentMaxWritesInFlight},
                 {"queueSize", PendingPrepareWrites.size()});
+            PendingPrepareBytes += bytes;
             PendingPrepareWrites.push_back(std::move(ev));
             Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_S3_PUT_PENDING_QUEUE_SIZE] = PendingPrepareWrites.size();
             if (timeThrottled && !PutWakeupScheduled) {
@@ -239,6 +246,7 @@ namespace NKikimr::NBlobDepot {
         while (!PendingPrepareWrites.empty() && S3WritesInFlight < CurrentMaxWritesInFlight) {
             auto ev = std::move(PendingPrepareWrites.front());
             PendingPrepareWrites.pop_front();
+            PendingPrepareBytes -= ev->Get()->GetCachedByteSize();
 
             // the pipe server this request came through may have vanished (or have been superseded by a newer
             // connection of the same agent) while the request was sitting in the queue -- there is no one to answer
@@ -267,6 +275,7 @@ namespace NKikimr::NBlobDepot {
         size_t numDropped = 0;
         for (auto& ev : PendingPrepareWrites) {
             if (ev->Recipient == pipeServerId) {
+                PendingPrepareBytes -= ev->Get()->GetCachedByteSize();
                 ++numDropped;
             } else {
                 remain.push_back(std::move(ev));

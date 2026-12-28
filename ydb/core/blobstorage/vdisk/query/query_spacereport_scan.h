@@ -8,7 +8,9 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_logoblob.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_glue.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullrecmerger.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/generic/hullds_sst.h>
 
 #include <array>
 #include <optional>

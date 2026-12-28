@@ -55,23 +55,23 @@ struct TTestSetup : public NUnitTest::TBaseFixture {
     }
 
     NNebiusCloud::TEvAccessService::TEvAuthenticateResponse* Authenticate(const TString& iamToken, const TString& requestId = {}, TAutoPtr<IEventHandle>* eventHandle = nullptr) {
-        auto request = MakeHolder<NNebiusCloud::TEvAccessService::TEvAuthenticateRequest>();
+        auto request = NActors::MakeEventUnique<NNebiusCloud::TEvAccessService::TEvAuthenticateRequest>();
         request->Request.set_iam_token(iamToken);
         request->RequestId = requestId;
-        Runtime.Send(new IEventHandle(AccessServiceActorId, EdgeActor, request.Release()));
+        Runtime.Send(IEventHandle::Create(AccessServiceActorId, EdgeActor, request.release()));
         NNebiusCloud::TEvAccessService::TEvAuthenticateResponse* result = Runtime.GrabEdgeEvent<NNebiusCloud::TEvAccessService::TEvAuthenticateResponse>(eventHandle ? *eventHandle : EventHandle);
         UNIT_ASSERT_C(result, iamToken << '-' << requestId);
         return result;
     }
 
     NNebiusCloud::TEvAccessService::TEvAuthorizeResponse* Authorize(const TString& iamToken, const TString& permission, const TString& pathId, const TString& requestId = {}, TAutoPtr<IEventHandle>* eventHandle = nullptr) {
-        auto request = MakeHolder<NNebiusCloud::TEvAccessService::TEvAuthorizeRequest>();
+        auto request = NActors::MakeEventUnique<NNebiusCloud::TEvAccessService::TEvAuthorizeRequest>();
         auto& check = (*request->Request.mutable_checks())[0];
         check.set_iam_token(iamToken);
         check.mutable_permission()->set_name(permission);
         check.mutable_resource_path()->add_path()->set_id(pathId);
         request->RequestId = requestId;
-        Runtime.Send(new IEventHandle(AccessServiceActorId, EdgeActor, request.Release()));
+        Runtime.Send(IEventHandle::Create(AccessServiceActorId, EdgeActor, request.release()));
         NNebiusCloud::TEvAccessService::TEvAuthorizeResponse* result = Runtime.GrabEdgeEvent<NNebiusCloud::TEvAccessService::TEvAuthorizeResponse>(eventHandle ? *eventHandle : EventHandle);
         UNIT_ASSERT_C(result, iamToken << '-' << permission << '-' << pathId << '-' << requestId);
         return result;

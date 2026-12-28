@@ -146,6 +146,23 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
 
         const TString nestedRows = RunQuerySortedRows(client, nestedQuery);
         UNIT_ASSERT_C(nestedRows.Contains("hello"), nestedRows);
+
+        const TString shuffleQuery = R"(
+            PRAGMA TablePathPrefix='/Root';
+            PRAGMA ydb.OptShuffleElimination='false';
+            PRAGMA ydb.OptimizerHints='JoinType(L R Shuffle)';
+            PRAGMA ydb.UseBlockHashJoin='true';
+            SELECT L.name AS name
+            FROM NestedL AS L
+            INNER JOIN NestedR AS R ON L.id = R.id;
+        )";
+        auto shuffleExplain = client.ExecuteQuery(shuffleQuery, TTxControl::NoTx(),
+            TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
+        UNIT_ASSERT_C(shuffleExplain.IsSuccess(), shuffleExplain.GetIssues().ToString());
+        const TString shuffleAst(*shuffleExplain.GetStats()->GetAst());
+        UNIT_ASSERT_C(shuffleAst.Contains("GraceJoinCore"), shuffleAst);
+        UNIT_ASSERT_C(shuffleAst.Contains("DqCnHashShuffle"), shuffleAst);
+        UNIT_ASSERT_VALUES_EQUAL(RunQuerySortedRows(client, shuffleQuery), "\"hello\";");
     }
 }
 

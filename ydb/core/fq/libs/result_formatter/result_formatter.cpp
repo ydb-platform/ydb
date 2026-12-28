@@ -368,7 +368,7 @@ void FormatResultSet(NJson::TJsonValue& root, const NYdb::TResultSet& resultSet,
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NKikimr::NMiniKQL::TTypeEnvironment typeEnv(alloc);
 
-    TMemoryUsageInfo memInfo("BuildYdbResultSet");
+    TMemoryUsageHolder memInfo("BuildYdbResultSet");
     THolderFactory holderFactory(alloc.Ref(), memInfo);
 
     NJson::TJsonValue& columns = root["columns"];

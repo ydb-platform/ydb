@@ -1,0 +1,14 @@
+$run = ($input_dictionary, $input_key) -> (
+    Block(
+        ($parent) -> {
+            $dictionary, $result = MutDictPop(ToMutDict($input_dictionary, $parent), $input_key);
+            RETURN LinearDestroy($result, $dictionary);
+        }
+    )
+);
+
+SELECT
+    $run(dictionary, key) AS value
+FROM
+    Input
+;

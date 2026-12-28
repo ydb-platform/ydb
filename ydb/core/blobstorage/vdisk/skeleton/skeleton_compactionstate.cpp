@@ -27,13 +27,13 @@ namespace NKikimr {
         auto &req = insRes.first->second;
 
         if (req.CompactLogoBlobs) {
-            ctx.Send(LogoBlobsActorId, new TEvHullCompact(EHullDbType::LogoBlobs, requestId, mode, req.TablesToCompact, force));
+            ctx.Send(LogoBlobsActorId, NActors::NewEvent<TEvHullCompact>(EHullDbType::LogoBlobs, requestId, mode, req.TablesToCompact, force));
         }
         if (req.CompactBlocks) {
-            ctx.Send(BlocksActorId, new TEvHullCompact(EHullDbType::Blocks, requestId, mode, req.TablesToCompact, force));
+            ctx.Send(BlocksActorId, NActors::NewEvent<TEvHullCompact>(EHullDbType::Blocks, requestId, mode, req.TablesToCompact, force));
         }
         if (req.CompactBarriers) {
-            ctx.Send(BarriersActorId, new TEvHullCompact(EHullDbType::Barriers, requestId, mode, req.TablesToCompact, force));
+            ctx.Send(BarriersActorId, NActors::NewEvent<TEvHullCompact>(EHullDbType::Barriers, requestId, mode, req.TablesToCompact, force));
         }
     }
 

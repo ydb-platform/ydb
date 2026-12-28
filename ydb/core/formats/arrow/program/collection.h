@@ -13,6 +13,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 
 #include <variant>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -23,7 +24,7 @@ private:
 public:
     explicit TAccessorCollectedContainer(const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& data)
         : Data(data) {
-        YDB_LOG_VERIFY(Data);
+        YDB_LOG_VERIFY_OR_THROW(Data);
     }
 
     explicit TAccessorCollectedContainer(const arrow::Datum& data);
@@ -50,7 +51,7 @@ private:
 
 public:
     void TakeSequenceFrom(const TAccessorsCollection& collection) {
-        YDB_LOG_VERIFY(ColumnIdsSequence.empty() || ColumnIdsSequence == collection.ColumnIdsSequence);
+        YDB_LOG_VERIFY_OR_THROW(ColumnIdsSequence.empty() || ColumnIdsSequence == collection.ColumnIdsSequence);
         ColumnIdsSequence = collection.ColumnIdsSequence;
     }
 
@@ -59,11 +60,11 @@ public:
     }
 
     void AddMarker(const i64 marker) {
-        YDB_LOG_VERIFY(Markers.emplace(marker).second);
+        YDB_LOG_VERIFY_OR_THROW(Markers.emplace(marker).second);
     }
 
     void RemoveMarker(const i64 marker) {
-        YDB_LOG_VERIFY(Markers.erase(marker));
+        YDB_LOG_VERIFY_OR_THROW(Markers.erase(marker));
     }
 
     bool IsEmptyFilter() const {
@@ -90,7 +91,7 @@ public:
     }
 
     ui32 GetRecordsCountActualVerified() const {
-        YDB_LOG_VERIFY(!!RecordsCountActual);
+        YDB_LOG_VERIFY_OR_THROW(!!RecordsCountActual);
         return *RecordsCountActual;
     }
 
@@ -100,7 +101,7 @@ public:
             return Accessors.begin()->second->GetRecordsCount();
         }
         if (UseFilter) {
-            YDB_LOG_VERIFY(!!RecordsCountActual);
+            YDB_LOG_VERIFY_OR_THROW(!!RecordsCountActual);
             return *RecordsCountActual;
         }
         // Not-applied filter mode: arrays keep their original length once a non-trivial filter is collected. Before that
@@ -108,7 +109,7 @@ public:
         if (RecordsCountActual && Filter->IsTotalAllowFilter()) {
             return *RecordsCountActual;
         }
-        YDB_LOG_VERIFY(!!RecordsCountOriginal);
+        YDB_LOG_VERIFY_OR_THROW(!!RecordsCountOriginal);
         return *RecordsCountOriginal;
     }
 
@@ -132,7 +133,7 @@ public:
         if (UseFilter == value) {
             return;
         }
-        YDB_LOG_VERIFY(Filter->IsTotalAllowFilter());
+        YDB_LOG_VERIFY_OR_THROW(Filter->IsTotalAllowFilter());
         UseFilter = value;
     }
 
@@ -173,9 +174,9 @@ public:
     void Upsert(const ui32 columnId, const std::shared_ptr<IChunkedArray>& data, const bool withFilter);
 
     void AddConstantVerified(const ui32 columnId, const std::shared_ptr<arrow::Scalar>& scalar) {
-        YDB_LOG_VERIFY(columnId);
-        YDB_LOG_VERIFY(scalar);
-        YDB_LOG_VERIFY(Constants.emplace(columnId, scalar).second);
+        YDB_LOG_VERIFY_OR_THROW(columnId);
+        YDB_LOG_VERIFY_OR_THROW(scalar);
+        YDB_LOG_VERIFY_OR_THROW(Constants.emplace(columnId, scalar).second);
     }
 
     class TChunksMerger {
@@ -186,7 +187,7 @@ public:
 
     public:
         void AddChunk(const arrow::Datum& datum) {
-            YDB_LOG_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             Chunks.emplace_back(datum);
             if (datum.is_scalar()) {
                 IsScalar = true;
@@ -194,7 +195,7 @@ public:
         }
 
         [[nodiscard]] TConclusion<arrow::Datum> Execute() {
-            YDB_LOG_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             Finished = true;
             if (IsScalar) {
                 if (Chunks.size() == 1) {
@@ -283,11 +284,11 @@ public:
 
             arrow::Datum GetDatum(const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<arrow::Datum>& scalars) const {
                 if (ArrayIndex) {
-                    YDB_LOG_VERIFY(*ArrayIndex < (ui32)batch->num_columns());
+                    YDB_LOG_VERIFY_OR_THROW(*ArrayIndex < (ui32)batch->num_columns());
                     return batch->column_data(*ArrayIndex);
                 } else {
-                    YDB_LOG_VERIFY(ScalarIndex);
-                    YDB_LOG_VERIFY(*ScalarIndex < scalars.size());
+                    YDB_LOG_VERIFY_OR_THROW(ScalarIndex);
+                    YDB_LOG_VERIFY_OR_THROW(*ScalarIndex < scalars.size());
                     return scalars[*ScalarIndex];
                 }
             }
@@ -301,9 +302,9 @@ public:
 
     public:
         void AddArray(const std::shared_ptr<IChunkedArray>& arr, ui32 columnId) {
-            YDB_LOG_VERIFY(!Started);
+            YDB_LOG_VERIFY_OR_THROW(!Started);
             if (Arrays.size()) {
-                YDB_LOG_VERIFY(ArraysOriginal.back()->GetRecordsCount() == arr->GetRecordsCount(),
+                YDB_LOG_VERIFY_OR_THROW(ArraysOriginal.back()->GetRecordsCount() == arr->GetRecordsCount(),
                     {"last", ArraysOriginal.back()->GetRecordsCount()},
                     {"new", arr->GetRecordsCount()},
                     {"lastType", ArraysOriginal.back()->GetType()},
@@ -319,24 +320,24 @@ public:
         }
 
         void AddScalar(const std::shared_ptr<arrow::Scalar>& scalar) {
-            YDB_LOG_VERIFY(!Started);
+            YDB_LOG_VERIFY_OR_THROW(!Started);
             Scalars.emplace_back(scalar);
             Addresses.emplace_back(TArrayAddress::Scalar(Scalars.size() - 1));
         }
 
         void AddDictionary(const std::shared_ptr<TDictionaryArray>& dictionary, const ui32 index) {
-            YDB_LOG_VERIFY(!Started);
-            YDB_LOG_VERIFY(Arrays.empty());
-            YDB_LOG_VERIFY(!SpecialArgument);
+            YDB_LOG_VERIFY_OR_THROW(!Started);
+            YDB_LOG_VERIFY_OR_THROW(Arrays.empty());
+            YDB_LOG_VERIFY_OR_THROW(!SpecialArgument);
             std::vector<TPart> parts;
             parts.emplace_back(dictionary);
             SpecialArgument.emplace(index, false, std::move(parts));
         }
 
         void AddComposite(const std::vector<std::shared_ptr<IChunkedArray>>& chunks, const ui32 index) {
-            YDB_LOG_VERIFY(!Started);
-            YDB_LOG_VERIFY(Arrays.empty());
-            YDB_LOG_VERIFY(!SpecialArgument);
+            YDB_LOG_VERIFY_OR_THROW(!Started);
+            YDB_LOG_VERIFY_OR_THROW(Arrays.empty());
+            YDB_LOG_VERIFY_OR_THROW(!SpecialArgument);
             std::vector<TPart> parts;
             parts.reserve(chunks.size());
             for (const auto& chunk : chunks) {
@@ -362,12 +363,12 @@ public:
 
         void StartRead(const bool concatenate) {
             Started = true;
-            YDB_LOG_VERIFY(!Table);
-            YDB_LOG_VERIFY(Arrays.size() || Scalars.size() || SpecialArgument);
+            YDB_LOG_VERIFY_OR_THROW(!Table);
+            YDB_LOG_VERIFY_OR_THROW(Arrays.size() || Scalars.size() || SpecialArgument);
             if (Arrays.size()) {
                 Table = arrow::Table::Make(std::make_shared<arrow::Schema>(Fields), Arrays);
                 if (concatenate) {
-                    Table = TStatusValidator::GetValid(Table->CombineChunks());
+                    Table = TStatusValidator::GetValidOrThrow(Table->CombineChunks());
                 }
                 TableReader.emplace(*Table);
             }
@@ -380,8 +381,8 @@ public:
         }
 
         std::optional<TBatch> ReadNext() {
-            YDB_LOG_VERIFY(Started);
-            YDB_LOG_VERIFY(!Finished);
+            YDB_LOG_VERIFY_OR_THROW(Started);
+            YDB_LOG_VERIFY_OR_THROW(!Finished);
             if (SpecialArgument) {
                 if (SpecialArgument->NextPartIndex == SpecialArgument->Parts.size()) {
                     Finished = true;
@@ -409,9 +410,9 @@ public:
                 ConstantsRead = true;
                 return TBatch{ Scalars, nullptr, 0 };
             } else {
-                YDB_LOG_VERIFY(Table);
+                YDB_LOG_VERIFY_OR_THROW(Table);
                 std::shared_ptr<arrow::RecordBatch> chunk;
-                TStatusValidator::Validate(TableReader->ReadNext(&chunk));
+                TStatusValidator::ValidateOrThrow(TableReader->ReadNext(&chunk));
                 if (!chunk) {
                     Finished = true;
                     return {};
@@ -447,7 +448,7 @@ public:
         } else {
             auto itConst = Constants.find(columnId);
             if (!optional) {
-                YDB_LOG_VERIFY(itConst != Constants.end());
+                YDB_LOG_VERIFY_OR_THROW(itConst != Constants.end());
             } else {
                 if (itConst == Constants.end()) {
                     return;
@@ -464,15 +465,16 @@ public:
         }
     }
 
-    void CutFilter(const ui32 recordsCount, const ui32 limit, const bool reverse) {
+    [[nodiscard]] TConclusionStatus CutFilter(const ui32 recordsCount, const ui32 limit, const bool reverse) {
         if (recordsCount < limit) {
-            return;
+            return TConclusionStatus::Success();
         }
         if (UseFilter) {
             auto filter = NArrow::TColumnFilter::BuildAllowFilter().Cut(recordsCount, limit, reverse);
-            AddFilter(filter);
+            return AddFilter(filter);
         } else {
             *Filter = Filter->Cut(recordsCount, limit, reverse);
+            return TConclusionStatus::Success();
         }
     }
 
@@ -504,7 +506,7 @@ public:
 
     const std::shared_ptr<IChunkedArray>& GetAccessorVerified(const ui32 columnId) const {
         auto it = Accessors.find(columnId);
-        YDB_LOG_VERIFY(it != Accessors.end(),
+        YDB_LOG_VERIFY_OR_THROW(it != Accessors.end(),
             {"id", columnId});
         return it->second.GetData();
     }
@@ -522,7 +524,7 @@ public:
 
     std::shared_ptr<arrow::Field> GetFieldVerified(const ui32 columnId) const {
         auto it = Accessors.find(columnId);
-        YDB_LOG_VERIFY(it != Accessors.end());
+        YDB_LOG_VERIFY_OR_THROW(it != Accessors.end());
         return std::make_shared<arrow::Field>(::ToString(columnId), it->second->GetDataType());
     }
 
@@ -538,30 +540,10 @@ public:
         return UseFilter ? nullptr : Filter;
     }
 
-    void AddFilter(const TColumnFilter& filter) {
-        if (filter.IsTotalAllowFilter()) {
-            // IsTotalAllowFilter() is true for both the sentinel empty filter and a single-span Add(true, N)
-            // carrying row-count metadata; only the latter passes the !IsEmpty() gate below.
-            if (filter.IsEmpty()) {
-                return;
-            }
-            // Exclusive duplicate interval: allow-all over explicit row span. Keep metadata for fetch gates.
-            if (!UseFilter && Filter->IsEmpty()) {
-                *Filter = filter;
-                RecordsCountActual = filter.GetFilteredCount();
-            }
-            return;
-        }
-        if (!UseFilter) {
-            *Filter = Filter->And(filter);
-        } else {
-            *Filter = Filter->CombineSequentialAnd(filter);
-            for (auto&& i : Accessors) {
-                i.second = TAccessorCollectedContainer(i.second.GetData()->ApplyFilter(filter, i.second.GetData()));
-            }
-        }
-        RecordsCountActual = Filter->GetFilteredCount();
-    }
+    // Narrows the collection by the filter. The filter has to be built in the current row space: the length of the held
+    // arrays (filter applied) or the length of the already collected filter (filter not applied). A mismatch is an
+    // invariant violation reported as a failed status (the process aborts in debug builds).
+    [[nodiscard]] TConclusionStatus AddFilter(const TColumnFilter& filter);
 };
 
 }   // namespace NKikimr::NArrow::NAccessor

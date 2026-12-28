@@ -1,12 +1,12 @@
 pkgs: attrs: with pkgs; rec {
-  version = "2025-02-25";
-  revision = "a6f71cbc3a1e1b8b9df241e081fa0ffdcde96249";
+  version = "2026-12-20";
+  revision = "d0e7548cfebc49d9f5ed3419276968d529ef4ffb";
 
   src = fetchFromGitHub {
     owner = "libcxxrt";
     repo = "libcxxrt";
     rev = "${revision}";
-    hash = "sha256-+oTjU/DgOEIwJebSVkSEt22mJSdeONozB8FfzEiESHU=";
+    hash = "sha256-BBLCYKiGRtglJTz/u0BcbRMzQ/ezN3P2OOvYrGhIfgw=";
   };
 
   nativeBuildInputs = [ cmake ];

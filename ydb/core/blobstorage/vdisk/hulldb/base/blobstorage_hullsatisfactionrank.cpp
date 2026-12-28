@@ -59,7 +59,7 @@ namespace NKikimr {
         status = FreshWeight.Update(FreshRank.GetRank());
         if (status.Changed) {
             if (!msg) {
-                msg = std::make_unique<NPDisk::TEvConfigureScheduler>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound);
+                msg = NActors::MakeEventUnique<NPDisk::TEvConfigureScheduler>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound);
             }
             msg->SchedulerCfg.FreshWeight = status.Weight;
         }
@@ -67,7 +67,7 @@ namespace NKikimr {
         status = LevelWeight.Update(LevelRank.GetRank());
         if (status.Changed) {
             if (!msg) {
-                msg = std::make_unique<NPDisk::TEvConfigureScheduler>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound);
+                msg = NActors::MakeEventUnique<NPDisk::TEvConfigureScheduler>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound);
             }
             msg->SchedulerCfg.CompWeight = status.Weight;
         }

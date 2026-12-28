@@ -10,6 +10,9 @@
 #include <yt/cpp/mapreduce/http/context.h>
 #include <yt/cpp/mapreduce/http/requests.h>
 
+#include <util/generic/hash.h>
+#include <util/system/mutex.h>
+
 namespace NYT {
 namespace NDetail {
 
@@ -583,6 +586,8 @@ protected:
 private:
     void CheckShutdown() const;
 
+    const TNode& GetCachedCypressValue(const TString& path) override;
+
 private:
     ITransactionPingerPtr TransactionPinger_;
 
@@ -590,9 +595,13 @@ private:
     TMutex Lock_;
     std::unique_ptr<TYtPoller> YtPoller_;
 
-    // Cached cluster configuration to be returned from |GetClusterConfig|.
+    // Cached cluster configuration returned by |GetDynamicConfiguration|.
     TMutex ClusterConfigLock_;
     std::optional<TNode::TMapType> ClusterConfig_;
+
+    // Shared by patchable fields that read the same Cypress path.
+    TMutex CypressValueCacheLock_;
+    THashMap<TString, TNode> CypressValueCache_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

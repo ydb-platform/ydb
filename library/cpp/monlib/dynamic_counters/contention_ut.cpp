@@ -7,6 +7,29 @@ using namespace NMonitoring;
 
 Y_UNIT_TEST_SUITE(TDynamicCountersContentionTest) {
 
+    Y_UNIT_TEST(SnapshotReadsShareLockWithLiveExpiringCounter) {
+        TDynamicCounters counters;
+        auto live = counters.GetExpiringCounter("live");
+        counters.GetSubgroup("zone", "west");
+
+        TManualEvent locked, finished;
+        bool shared = false;
+        TThread reader([&] {
+            counters.EnumerateSubgroups([&](const TString&, const TString&) {
+                locked.Signal();
+                shared = finished.WaitT(TDuration::Seconds(10));
+            });
+        });
+        reader.Start();
+        locked.WaitI();
+        counters.ReadLabelPage("sensor", nullptr);
+        counters.ReadSnapshotExcept("zone");
+        counters.ReadSnapshot();
+        finished.Signal();
+        reader.Join();
+        UNIT_ASSERT_C(shared, "Read waited for the other reader to release the group lock");
+    }
+
     Y_UNIT_TEST(EnsureNonlocking) {
         TDynamicCounterPtr counters = MakeIntrusive<TDynamicCounters>();
 

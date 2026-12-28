@@ -23,6 +23,11 @@ items:
   include:
     mode: link
     path: ydb-cli/toc_p.yaml
+- name: ydbd
+  href: ydbd/index.md
+  include:
+    mode: link
+    path: ydbd/toc_p.yaml
 - name: YDB Native SDK
   href: ydb-sdk/index.md
   include:

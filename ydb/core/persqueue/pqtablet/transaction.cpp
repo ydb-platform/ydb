@@ -8,7 +8,10 @@
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_TX
 
-#define TX_ENSURE(condition) AFL_ENSURE(condition)("TxId", TxId)("State", NKikimrPQ::TTransaction_EState_Name(State))
+#define TX_ENSURE(condition, ...) YDB_LOG_ENSURE(condition,             \
+    {"txId", TxId},                                                     \
+    {"state", NKikimrPQ::TTransaction_EState_Name(State)},              \
+    __VA_ARGS__)
 
 namespace NKikimr::NPQ {
 
@@ -341,7 +344,8 @@ void TDistributedTransaction::OnReadSet(const NKikimrTx::TEvReadSet& event,
         NKikimrPQ::TPartitions d;
         if (data.HasData()) {
             auto r = data.GetData().UnpackTo(&d);
-            TX_ENSURE(r)("description", "Unexpected data");
+            TX_ENSURE(r,
+                {"description", "Unexpected data"});
         }
 
         for (auto& v : *d.MutablePartition()) {

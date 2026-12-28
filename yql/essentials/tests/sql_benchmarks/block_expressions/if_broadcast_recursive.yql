@@ -1,0 +1,5 @@
+SELECT
+    IF(Opaque(TRUE), AsTuple(2L), item) AS value
+FROM
+    Input
+;

@@ -48,7 +48,7 @@ Y_UNIT_TEST_SUITE(TStateStorage2RingGroups) {
             const TActorId proxy = MakeStateStorageProxyID();
             const auto edge = Runtime.AllocateEdgeActor(1);
             Runtime.WrapInActorContext(edge, [&] {
-                Runtime.Send(new IEventHandle(proxy, edge, new TEvStateStorage::TEvLookup(TabletId, 0,
+                Runtime.Send(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(TabletId, 0,
                     TEvStateStorage::TProxyOptions::SigAsync), IEventHandle::FlagTrackDelivery));
             });
 

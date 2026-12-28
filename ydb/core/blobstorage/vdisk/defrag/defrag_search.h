@@ -111,15 +111,14 @@ namespace NKikimr {
         }
 
         std::optional<TKeyLogoBlob> Scan(TDuration maxTime) {
-            THeapIterator<TKeyLogoBlob, TMemRecLogoBlob, true> heapIt(&Iter);
             ui64 endTime = GetCycleCountFast() + DurationToCycles(maxTime);
             ui32 count = 0;
             auto callback = [&](TKeyLogoBlob /*key*/, auto* /*merger*/) {
                 return ++count % 1024 != 0 || GetCycleCountFast() < endTime;
             };
-            heapIt.Walk(std::nullopt, this, callback);
-            return heapIt.Valid()
-                ? std::make_optional(heapIt.GetCurKey())
+            Iter.Walk(std::nullopt, this, callback);
+            return Iter.Valid()
+                ? std::make_optional(Iter.GetCurKey())
                 : std::nullopt;
         }
 

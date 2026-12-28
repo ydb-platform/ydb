@@ -714,6 +714,141 @@ Y_UNIT_TEST_SUITE(TICDirectStorageTransportTest)
     }
 
     Y_UNIT_TEST_F(
+        DirectPathWriteToManyPBuffersSessionBrokenBlamesCoordinator,
+        TStorageTransportTestFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport =
+            std::make_shared<TICStorageTransportTestAdapter>(Runtime.get());
+        auto* transportPtr = transport.get();
+        transportPtr->EnableFakeDirectSession();
+
+        const auto& pbufferIds = transportPtr->GetPBufferIds();
+        UNIT_ASSERT(pbufferIds.size() >= 2);
+        transportPtr->SetPendingWriteToPBuffer(
+            EConnectionType::PBuffer,
+            pbufferIds[0]);
+
+        auto connect =
+            transportPtr->Connect(MakePBufferConnection(pbufferIds[0]));
+        WaitFuture(executor, connect.ConnectFuture, WaitTimeout);
+        auto connection = MakePBufferConnection(
+            pbufferIds[0],
+            connect.ConnectFuture.GetValueSync().GetDDiskInstanceGuid());
+
+        TString writeBuf(DefaultBlockSize, 'M');
+        const auto protoIds = ToProto(pbufferIds);
+        auto done = NewPromise<
+            IStorageTransport::TEvWriteToManyPersistentBuffersResult>();
+
+        transportPtr->WriteToManyPBuffers(
+            connection,
+            NDDisk::TBlockSelector{0, 0, DefaultBlockSize},
+            /*lsn=*/8,
+            NDDisk::TWriteInstruction(0),
+            protoIds,
+            TDuration::Seconds(1),
+            MakeSgList(writeBuf),
+            /*checksums=*/{},
+            nullptr,
+            [done](const auto& result, auto) mutable
+            { done.SetValue(result); });
+
+        DoAllExecutorAndRuntimeWork(executor);
+        UNIT_ASSERT(!done.GetFuture().HasValue());
+
+        // The session breaks before the coordinator replies.
+        transportPtr->ShutdownFakeDirectSession();
+        WaitFuture(executor, done.GetFuture(), WaitTimeout);
+
+        const auto& response = done.GetFuture().GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(protoIds.size(), response.ResultSize());
+        for (const auto& single: response.GetResult()) {
+            const bool isCoordinator =
+                single.GetPersistentBufferId().ShortDebugString() ==
+                protoIds[0].ShortDebugString();
+            if (isCoordinator) {
+                UNIT_ASSERT(
+                    single.GetResult().GetStatus() ==
+                    NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED);
+                UNIT_ASSERT_STRINGS_EQUAL(
+                    SessionBrokenErrorMessage,
+                    single.GetResult().GetErrorReason());
+            } else {
+                UNIT_ASSERT(
+                    single.GetResult().GetStatus() ==
+                    NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+                UNIT_ASSERT_STRINGS_EQUAL(
+                    CoordinatorFailedErrorMessage,
+                    single.GetResult().GetErrorReason());
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldAnswerAllPBuffersOnUndelivery,
+        TStorageTransportTestFixture)
+    {
+        for (const bool direct: {false, true}) {
+            auto executor = MakeExecutor();
+            auto transport =
+                std::make_shared<TICStorageTransportTestAdapter>(Runtime.get());
+            if (direct) {
+                transport->EnableFakeDirectSession();
+            }
+
+            const NBsController::TDDiskId missingId(
+                transport->GetNodeId(),
+                999,
+                999);
+            auto connection = MakePBufferConnection(missingId, 1);
+            auto ids = transport->GetPBufferIds();
+            ids[0] = missingId;
+            const auto protoIds = ToProto(ids);
+            TString writeBuf(DefaultBlockSize, 'u');
+            auto done = NewPromise<
+                IStorageTransport::TEvWriteToManyPersistentBuffersResult>();
+
+            transport->WriteToManyPBuffers(
+                connection,
+                NDDisk::TBlockSelector{0, 0, DefaultBlockSize},
+                8,
+                NDDisk::TWriteInstruction(0),
+                protoIds,
+                TDuration::Seconds(1),
+                MakeSgList(writeBuf),
+                {},
+                nullptr,
+                [done](const auto& result, auto) mutable
+                { done.SetValue(result); });
+            WaitFuture(executor, done.GetFuture(), WaitTimeout);
+
+            const auto& response = done.GetFuture().GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL(protoIds.size(), response.ResultSize());
+            THashSet<TString> answered;
+            for (const auto& single: response.GetResult()) {
+                const auto id =
+                    single.GetPersistentBufferId().ShortDebugString();
+                UNIT_ASSERT(
+                    single.GetResult().GetStatus() ==
+                    NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
+                // Only the coordinator is undelivered, the others never got
+                // the request.
+                UNIT_ASSERT_STRINGS_EQUAL(
+                    id == protoIds[0].ShortDebugString()
+                        ? UndeliveryErrorMessage
+                        : CoordinatorFailedErrorMessage,
+                    single.GetResult().GetErrorReason());
+                answered.insert(id);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(protoIds.size(), answered.size());
+            for (const auto& id: protoIds) {
+                UNIT_ASSERT(answered.contains(id.ShortDebugString()));
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(
         DirectPathUndeliveredCompletesWithError,
         TStorageTransportTestFixture)
     {

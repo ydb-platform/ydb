@@ -25,11 +25,29 @@ TGeneratorStateProcessor::TGeneratorStateProcessor(const TFsPath& path, bool cle
 }
 
 void TGeneratorStateProcessor::FinishPortion(const TString& source, ui64 from, ui64 size) {
-    auto g = Guard(Lock);
-    bool needSave = StateImpl[source].FinishPortion(from, size, State[source].Position);
-    if (needSave) {
-        Save();
+    bool needSave;
+    {
+        auto g = Guard(Lock);
+        needSave = StateImpl[source].FinishPortion(from, size, State[source].Position);
     }
+    if (needSave && Path.IsDefined()) {
+        auto g = Guard(SaveLock);
+        // Take the snapshot after acquiring the writer lock so saves cannot regress.
+        Save(GetState());
+    }
+}
+
+TGeneratorStateProcessor::TState TGeneratorStateProcessor::GetState() const {
+    auto g = Guard(Lock);
+    return State;
+}
+
+std::optional<ui64> TGeneratorStateProcessor::GetPosition(const TString& source) const {
+    auto g = Guard(Lock);
+    if (const auto it = State.find(source); it != State.end()) {
+        return it->second.Position;
+    }
+    return std::nullopt;
 }
 
 bool TGeneratorStateProcessor::TSourceStateImpl::FinishPortion(ui64 from, ui64 size, ui64& position) {
@@ -61,10 +79,10 @@ void TGeneratorStateProcessor::Load() {
     }
 }
 
-void TGeneratorStateProcessor::Save() const {
-    if (Path.IsDefined() && !State.empty()) {
+void TGeneratorStateProcessor::Save(const TState& snapshot) const {
+    if (!snapshot.empty()) {
         NJson::TJsonValue root;
-        for (const auto& [source, state]: State) {
+        for (const auto& [source, state]: snapshot) {
             root["sources"][source]["position"] = state.Position;
         }
         {

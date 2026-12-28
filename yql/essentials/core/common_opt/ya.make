@@ -12,6 +12,7 @@ SRCS(
     yql_co_flow2.cpp
     yql_co_flow3.cpp
     yql_co_flowidaw1.cpp
+    yql_co_ifpresent.cpp
     yql_co_last.cpp
     yql_co_pgselect.cpp
     yql_co_simple1.cpp

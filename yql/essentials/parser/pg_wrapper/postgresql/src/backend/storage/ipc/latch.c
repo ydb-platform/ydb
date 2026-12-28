@@ -204,7 +204,7 @@ static inline int WaitEventSetWaitBlock(WaitEventSet *set, int cur_timeout,
  * latches, before it issues any InitLatch() or OwnLatch() calls.
  */
 void
-InitializeLatchSupport(void)
+InitializeLatchSupport(bool setupSignal)
 {
 #if defined(WAIT_USE_SELF_PIPE)
 	int			pipefd[2];
@@ -277,7 +277,8 @@ InitializeLatchSupport(void)
 	ReserveExternalFD();
 	ReserveExternalFD();
 
-	pqsignal(SIGURG, latch_sigurg_handler);
+	if (setupSignal)
+		pqsignal(SIGURG, latch_sigurg_handler);
 #endif
 
 #ifdef WAIT_USE_SIGNALFD
@@ -313,7 +314,8 @@ InitializeLatchSupport(void)
 
 #ifdef WAIT_USE_KQUEUE
 	/* Ignore SIGURG, because we'll receive it via kqueue. */
-	pqsignal(SIGURG, SIG_IGN);
+	if (setupSignal)
+		pqsignal(SIGURG, SIG_IGN);
 #endif
 }
 

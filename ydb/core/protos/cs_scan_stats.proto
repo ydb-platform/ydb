@@ -1,0 +1,107 @@
+syntax = "proto3";
+option cc_enable_arenas = true;
+
+package NKikimr.NColumnShard;
+option java_package = "ru.yandex.kikimr.proto";
+
+message TMeasurement {
+    uint64 Sum = 1;
+    uint64 Count = 2;
+    uint64 Min = 3;
+    uint64 Max = 4;
+}
+
+message TFetchColumnsDetails {
+    message TColumnReadBytes {
+        uint32 ColumnId = 1;
+        TMeasurement ReadBytes = 2;
+    }
+
+    repeated TColumnReadBytes ReadBytesPerColumn = 1;
+}
+
+message TAssembleDetails {
+    message TColumnAssemblerInfo {
+        uint32 ColumnId = 1;
+        // An empty string means the codec is unknown. UNCOMPRESSED is a separate value.
+        string Codec = 2;
+        string Encoding = 3;
+        TMeasurement InputBytes = 4;
+        TMeasurement OutputBytes = 5;
+    }
+
+    // One entry per (ColumnId, Codec, Encoding)
+    repeated TColumnAssemblerInfo Columns = 1;
+}
+
+message TPKFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    // Set of column IDs used by the primary key filters.
+    repeated uint32 ColumnIds = 3;
+}
+
+message TShardingFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    // Set of column IDs used by the sharding filters.
+    repeated uint32 ColumnIds = 3;
+}
+
+message TDeletionFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+    uint64 Skipped = 3;
+}
+
+message TDuplicateFilterDetails {
+    TMeasurement InputRows = 1;
+    TMeasurement OutputRows = 2;
+}
+
+message TProgramDetails {
+    // TODO: Add SSA program stats.
+}
+
+message TStep {
+    string Name = 1;
+    uint64 Calls = 2;
+    uint64 ActiveTimeUs = 3;
+    uint64 WaitTimeUs = 4;
+    oneof Details {
+        TMeasurement ReserveMemory = 18; // Requested bytes per allocation step invocation.
+        TFetchColumnsDetails FetchColumns = 19;
+        TAssembleDetails Assemble = 20;
+        TPKFilterDetails PKFilter = 21;
+        TShardingFilterDetails ShardingFilter = 22;
+        TDeletionFilterDetails DeletionFilter = 23;
+        TDuplicateFilterDetails DuplicateFilter = 24;
+        TProgramDetails Program = 25;
+    }
+}
+
+enum EMetastepKind {
+    UNSPECIFIED = 0;
+    PREPARE_SOURCE = 1;
+    SHARDING_FILTER = 2;
+    FETCH_FILTER_INPUTS = 3;
+    DELETION_FILTER = 4;
+    PK_FILTER = 5;
+    CONFLICT_CHECK = 6;
+    DUPLICATE_FILTER = 7;
+    PROGRAM = 8;
+    FETCH_PROJECTION_COLUMNS = 9;
+    BUILD_RESULT = 10;
+}
+
+message TMetastep {
+    EMetastepKind Kind = 1;
+    // Steps in script order, aggregated by name within this metastep.
+    repeated TStep Steps = 2;
+    uint64 Calls = 3;
+}
+
+message TScanStats {
+    // One entry per observed metastep kind, in EMetastepKind order.
+    repeated TMetastep Metasteps = 1;
+}

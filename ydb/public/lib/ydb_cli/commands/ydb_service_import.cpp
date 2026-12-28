@@ -587,7 +587,7 @@ void TCommandImportFileBase::Config(TConfig& config) {
         .DefaultValue(HumanReadableSize(defaults.BytesPerRequest_, SF_BYTES)).StoreResult(&BytesPerRequest);
     const bool delimited = InputFormat == EDataFormat::Csv || InputFormat == EDataFormat::Tsv;
     // Keep fewer protobuf batches in memory when parsing outpaces the server.
-    constexpr ui64 defaultCsvRequests = 64;
+    constexpr ui64 defaultCsvRequests = 50;
     config.Opts->AddLongOption("max-in-flight",
         "Maximum number of concurrent requests. Lower this to reduce memory usage.")
         .DefaultValue(delimited ? defaultCsvRequests : defaults.MaxInFlightRequests_).StoreResult(&MaxInFlightRequests);

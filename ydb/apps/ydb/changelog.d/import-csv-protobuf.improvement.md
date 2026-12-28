@@ -1,1 +1,1 @@
-Improved CSV and TSV import performance for string and numeric columns. To limit memory usage, the default number of concurrent requests for the standard protobuf format is now 64 instead of 100. You can override it with `--max-in-flight`.
+Improved CSV and TSV import performance for string and numeric columns. To limit memory usage, the default number of concurrent requests for the standard protobuf format is now 50 instead of 100. You can override it with `--max-in-flight`.

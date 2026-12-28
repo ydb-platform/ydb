@@ -25,8 +25,8 @@ ui64 ParseInFlightLimit(TVector<TString> args) {
 
 Y_UNIT_TEST_SUITE(ImportFileInFlight) {
     Y_UNIT_TEST(UseLowerDefaultForProtobufBatchesOnly) {
-        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromCsv>({"csv"}), 64);
-        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromTsv>({"tsv", "--send-format", "tvalue"}), 64);
+        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromCsv>({"csv"}), 50);
+        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromTsv>({"tsv", "--send-format", "tvalue"}), 50);
         UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromCsv>({"csv", "--send-format", "arrow"}), 100);
         UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromParquet>({"parquet"}), 100);
         UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromJson>({"json"}), 100);

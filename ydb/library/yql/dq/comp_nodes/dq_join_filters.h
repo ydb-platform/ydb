@@ -429,16 +429,15 @@ Y_FORCE_INLINE T FloatArith(EArithOp op, T a, T b) noexcept {
 struct TSimpleCmp {
     bool Active = false;
     bool RhsIsConst = false;
-    bool HasScale = false;
+    std::optional<EArithOp> Arithmetic;
     ECmpOp Op = ECmpOp::Eq;
     EValKind Kind = EValKind::Int64;
     TBoundCol ColA{};
     TBoundCol ColB{};
     TConstVal Const{};
-    TConstVal Scale{};
 
     template <typename T>
-    Y_FORCE_INLINE bool EvalFixed(TSingleTuple probe, TSingleTuple build, T cval, T sval) const noexcept {
+    Y_FORCE_INLINE bool EvalFixed(TSingleTuple probe, TSingleTuple build, T TConstVal::* field) const noexcept {
         const TSingleTuple tA = ColA.Side == ESide::Probe ? probe : build;
         if (IsColNull(tA, ColA)) {
             return false;
@@ -446,19 +445,19 @@ struct TSimpleCmp {
         const T a = ReadUnaligned<T>(tA.PackedData + ColA.DataOffset);
         T b;
         if (RhsIsConst) {
-            b = cval;
+            b = Const.*field;
         } else {
             const TSingleTuple tB = ColB.Side == ESide::Probe ? probe : build;
             if (IsColNull(tB, ColB)) {
                 return false;
             }
             b = ReadUnaligned<T>(tB.PackedData + ColB.DataOffset);
-            if (HasScale) {
+            if (Arithmetic) {
                 if constexpr (std::is_floating_point_v<T>) {
-                    b = b * sval;
+                    b = FloatArith(*Arithmetic, b, Const.*field);
                 } else {
-                    using U = std::make_unsigned_t<T>;
-                    b = static_cast<T>(static_cast<U>(b) * static_cast<U>(sval));
+                    using U = std::conditional_t<(sizeof(T) < sizeof(ui32)), ui32, std::make_unsigned_t<T>>;
+                    b = WrapArith<T, U>(*Arithmetic, b, Const.*field);
                 }
             }
         }
@@ -467,16 +466,16 @@ struct TSimpleCmp {
 
     Y_FORCE_INLINE bool Eval(TSingleTuple probe, TSingleTuple build) const noexcept {
         switch (Kind) {
-            case EValKind::Int8: return EvalFixed<i8>(probe, build, Const.I8, Scale.I8);
-            case EValKind::Uint8: return EvalFixed<ui8>(probe, build, Const.U8, Scale.U8);
-            case EValKind::Int16: return EvalFixed<i16>(probe, build, Const.I16, Scale.I16);
-            case EValKind::Uint16: return EvalFixed<ui16>(probe, build, Const.U16, Scale.U16);
-            case EValKind::Int32: return EvalFixed<i32>(probe, build, Const.I32, Scale.I32);
-            case EValKind::Uint32: return EvalFixed<ui32>(probe, build, Const.U32, Scale.U32);
-            case EValKind::Int64: return EvalFixed<i64>(probe, build, Const.I64, Scale.I64);
-            case EValKind::Uint64: return EvalFixed<ui64>(probe, build, Const.U64, Scale.U64);
-            case EValKind::Float: return EvalFixed<float>(probe, build, Const.F32, Scale.F32);
-            case EValKind::Double: return EvalFixed<double>(probe, build, Const.F64, Scale.F64);
+            case EValKind::Int8: return EvalFixed<i8>(probe, build, &TConstVal::I8);
+            case EValKind::Uint8: return EvalFixed<ui8>(probe, build, &TConstVal::U8);
+            case EValKind::Int16: return EvalFixed<i16>(probe, build, &TConstVal::I16);
+            case EValKind::Uint16: return EvalFixed<ui16>(probe, build, &TConstVal::U16);
+            case EValKind::Int32: return EvalFixed<i32>(probe, build, &TConstVal::I32);
+            case EValKind::Uint32: return EvalFixed<ui32>(probe, build, &TConstVal::U32);
+            case EValKind::Int64: return EvalFixed<i64>(probe, build, &TConstVal::I64);
+            case EValKind::Uint64: return EvalFixed<ui64>(probe, build, &TConstVal::U64);
+            case EValKind::Float: return EvalFixed<float>(probe, build, &TConstVal::F32);
+            case EValKind::Double: return EvalFixed<double>(probe, build, &TConstVal::F64);
             default: return false;
         }
     }
@@ -489,6 +488,7 @@ struct TProgram {
     TVector<TInstr> Code;
     TVector<std::string> Strings;
     TSimpleCmp Simple{};
+    TSimpleCmp Second{};
 
     explicit operator bool() const noexcept {
         return !Code.empty();
@@ -616,7 +616,9 @@ struct TProgram {
 
     Y_FORCE_INLINE bool Eval(TSingleTuple probe, TSingleTuple build) const noexcept {
         if (Y_LIKELY(Simple.Active)) {
-            return Simple.Eval(probe, build);
+            // At the root of a filter only TRUE passes. A NULL comparison
+            // therefore rejects the pair just like FALSE, even under AND.
+            return Simple.Eval(probe, build) && (!Second.Active || Second.Eval(probe, build));
         }
         return EvalProgram(probe, build);
     }
@@ -624,82 +626,93 @@ struct TProgram {
   private:
     void TryBuildSimpleCmp() noexcept {
         Simple = {};
+        Second = {};
         size_t n = Code.size();
         if (n >= 2 && Code[n - 1].Op == EOp::Coalesce && Code[n - 2].Op == EOp::PushConst &&
             Code[n - 2].Kind == EValKind::Bool && !Code[n - 2].Const.Bool) {
             n -= 2;
         }
-        if (n < 3 || Code[n - 1].Op != EOp::Cmp || !IsFixedNumeric(Code[n - 1].Kind)) {
-            return;
+        if (n >= 7 && Code[n - 1].Op == EOp::And) {
+            // Postfix bytecode: each supported comparison takes 3 or 5 instructions.
+            const size_t split = Code[2].Op == EOp::Cmp ? 3 : 5;
+            const auto first = MatchSimpleCmp(Code.data(), split);
+            const auto second = MatchSimpleCmp(Code.data() + split, n - 1 - split);
+            if (first.Active && second.Active) {
+                Simple = first;
+                Second = second;
+            }
+        } else {
+            Simple = MatchSimpleCmp(Code.data(), n);
         }
-        const ECmpOp op = static_cast<ECmpOp>(Code[n - 1].SubOp);
-        const EValKind kind = Code[n - 1].Kind;
+    }
+
+    static TSimpleCmp MatchSimpleCmp(const TInstr* code, size_t n) noexcept {
+        TSimpleCmp result;
+        if ((n != 3 && n != 5) || code[n - 1].Op != EOp::Cmp || !IsFixedNumeric(code[n - 1].Kind)) {
+            return result;
+        }
+        const ECmpOp op = static_cast<ECmpOp>(code[n - 1].SubOp);
+        const EValKind kind = code[n - 1].Kind;
 
         if (n == 3) {
-            const auto& i0 = Code[0];
-            const auto& i1 = Code[1];
+            const auto& i0 = code[0];
+            const auto& i1 = code[1];
             if (i0.Op == EOp::LoadCol && i1.Op == EOp::LoadCol && i0.Kind == kind && i1.Kind == kind) {
-                Simple.Active = true;
-                Simple.Op = op;
-                Simple.Kind = kind;
-                Simple.ColA = i0.Bound;
-                Simple.ColB = i1.Bound;
-                return;
+                result.Active = true;
+                result.Op = op;
+                result.Kind = kind;
+                result.ColA = i0.Bound;
+                result.ColB = i1.Bound;
+                return result;
             }
             if (i0.Op == EOp::LoadCol && i1.Op == EOp::PushConst && i0.Kind == kind && i1.Kind == kind) {
-                Simple.Active = true;
-                Simple.RhsIsConst = true;
-                Simple.Op = op;
-                Simple.Kind = kind;
-                Simple.ColA = i0.Bound;
-                Simple.Const = i1.Const;
-                return;
+                result.Active = true;
+                result.RhsIsConst = true;
+                result.Op = op;
+                result.Kind = kind;
+                result.ColA = i0.Bound;
+                result.Const = i1.Const;
+                return result;
             }
             if (i0.Op == EOp::PushConst && i1.Op == EOp::LoadCol && i0.Kind == kind && i1.Kind == kind) {
-                Simple.Active = true;
-                Simple.RhsIsConst = true;
-                Simple.Op = FlipCmp(op);
-                Simple.Kind = kind;
-                Simple.ColA = i1.Bound;
-                Simple.Const = i0.Const;
-                return;
+                result.Active = true;
+                result.RhsIsConst = true;
+                result.Op = FlipCmp(op);
+                result.Kind = kind;
+                result.ColA = i1.Bound;
+                result.Const = i0.Const;
+                return result;
             }
         } else if (n == 5) {
-            const auto matchMul = [&](const TInstr& a, const TInstr& b, const TInstr& m, TBoundCol& outCol, TConstVal& outScale) {
-                if (m.Op != EOp::Arith || static_cast<EArithOp>(m.SubOp) != EArithOp::Mul || m.Kind != kind) {
-                    return false;
-                }
-                if (a.Op == EOp::PushConst && b.Op == EOp::LoadCol && a.Kind == kind && b.Kind == kind) {
-                    outScale = a.Const;
-                    outCol = b.Bound;
-                    return true;
-                }
-                if (a.Op == EOp::LoadCol && b.Op == EOp::PushConst && a.Kind == kind && b.Kind == kind) {
-                    outCol = a.Bound;
-                    outScale = b.Const;
-                    return true;
-                }
-                return false;
-            };
-            if (Code[0].Op == EOp::LoadCol && Code[0].Kind == kind &&
-                matchMul(Code[1], Code[2], Code[3], Simple.ColB, Simple.Scale)) {
-                Simple.Active = true;
-                Simple.HasScale = true;
-                Simple.Op = op;
-                Simple.Kind = kind;
-                Simple.ColA = Code[0].Bound;
-                return;
+            // Normalize to column CMP (column OP constant). Never reassociate
+            // arithmetic across the comparison (rounding and overflow matter).
+            const bool flip = code[3].Op == EOp::LoadCol;
+            const auto& plain = code[flip ? 3 : 0];
+            const TInstr* expr = code + (flip ? 0 : 1);
+            if (plain.Op != EOp::LoadCol || plain.Kind != kind ||
+                expr[2].Op != EOp::Arith || expr[2].Kind != kind) {
+                return result;
             }
-            if (Code[3].Op == EOp::LoadCol && Code[3].Kind == kind &&
-                matchMul(Code[0], Code[1], Code[2], Simple.ColB, Simple.Scale)) {
-                Simple.Active = true;
-                Simple.HasScale = true;
-                Simple.Op = FlipCmp(op);
-                Simple.Kind = kind;
-                Simple.ColA = Code[3].Bound;
-                return;
+            const auto arithmetic = static_cast<EArithOp>(expr[2].SubOp);
+            if (arithmetic != EArithOp::Add && arithmetic != EArithOp::Sub && arithmetic != EArithOp::Mul) {
+                return result;
             }
+            const bool constFirst = expr[0].Op == EOp::PushConst;
+            const auto& col = expr[constFirst ? 1 : 0];
+            const auto& literal = expr[constFirst ? 0 : 1];
+            if (col.Op != EOp::LoadCol || literal.Op != EOp::PushConst ||
+                col.Kind != kind || literal.Kind != kind || (constFirst && arithmetic == EArithOp::Sub)) {
+                return result;
+            }
+            result.Active = true;
+            result.Arithmetic = arithmetic;
+            result.Op = flip ? FlipCmp(op) : op;
+            result.Kind = kind;
+            result.ColA = plain.Bound;
+            result.ColB = col.Bound;
+            result.Const = literal.Const;
         }
+        return result;
     }
 
     bool EvalProgram(TSingleTuple probe, TSingleTuple build) const noexcept {

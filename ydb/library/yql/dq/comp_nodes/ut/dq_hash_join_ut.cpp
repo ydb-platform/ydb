@@ -4987,6 +4987,32 @@ TJoinTestData NativeFilterArithmeticTestData(EBuildSide buildSide) {
     return td;
 }
 
+TJoinTestData NativeFilterRangeTestData(EBuildSide buildSide, bool reverseSub) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> keys = {1, 2, 3, 4, 5, 6};
+    TVector<std::optional<i64>> left = {std::nullopt, 12, 10, 11, 19, 20};
+    TVector<std::optional<i64>> right = {10, std::nullopt, 10, 10, 10, 10};
+    td.Left = ConvertVectorsToTuples(setup, keys, left);
+    td.Right = ConvertVectorsToTuples(setup, keys, right);
+    td.Kind = EJoinKind::Inner;
+    td.JoinSettings.BuildSide = buildSide;
+    td.CommonFilter = [s = td.Setup.get(), reverseSub](TRuntimeNode::TList a, TRuntimeNode::TList b) {
+        auto& pb = s->GetDqProgramBuilder();
+        // Both limits equal 20 on this input. Constant minus column must
+        // fall back for the entire expression, including the first comparison.
+        auto upper = reverseSub ? pb.Sub(pb.NewDataLiteral<i64>(30), b[1])
+                                : pb.Add(b[1], pb.NewDataLiteral<i64>(10));
+        return pb.Coalesce(pb.And({pb.Greater(a[1], b[1]), pb.Less(a[1], upper)}),
+                           pb.NewDataLiteral<bool>(false));
+    };
+    TVector<ui64> expectedKeys = {4, 5};
+    TVector<std::optional<i64>> expectedLeft = {11, 19};
+    TVector<std::optional<i64>> expectedRight = {10, 10};
+    td.Result = ConvertVectorsToTuples(setup, expectedKeys, expectedLeft, expectedKeys, expectedRight);
+    return td;
+}
+
 TJoinTestData NativeFilterStringsTestData() {
     TJoinTestData td;
     auto& setup = *td.Setup;
@@ -5128,6 +5154,13 @@ Y_UNIT_TEST_SUITE(TDqNativeJoinFilterTest) {
     Y_UNIT_TEST_TWIN(NativeFilterArithmeticAndScale, BlockJoin) {
         for (EBuildSide buildSide : {EBuildSide::Right, EBuildSide::Left}) {
             Test(NativeFilterArithmeticTestData(buildSide), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterRangeAndFallback, BlockJoin) {
+        for (EBuildSide buildSide : {EBuildSide::Right, EBuildSide::Left}) {
+            Test(NativeFilterRangeTestData(buildSide, false), BlockJoin);
+            Test(NativeFilterRangeTestData(buildSide, true), BlockJoin);
         }
     }
 

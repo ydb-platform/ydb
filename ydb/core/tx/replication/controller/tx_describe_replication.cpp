@@ -379,8 +379,7 @@ public:
             return true;
         }
 
-        if (record.GetIncludeStats()
-            && !Replication->GetConfig().HasTransferSpecific()
+        if (!Replication->GetConfig().HasTransferSpecific()
             && Replication->GetState() != TReplication::EState::Done
             && Replication->GetDesiredState() != TReplication::EState::Done
             && Replication->GetYdbProxy())
@@ -393,7 +392,7 @@ public:
 
                 if (CanDescribeMirror(*Replication, *target)) {
                     TargetsToDescribe.emplace(tid, TTopicToDescribe{target->GetSrcPath(), target->GetStreamConsumerName()});
-                } else if (NeedsTableDescribe(target->GetKind())
+                } else if (record.GetIncludeStats() && NeedsTableDescribe(target->GetKind())
                     && !target->GetFinalScanProgress(Replication->GetCredentialsRevision()))
                 {
                     TargetsToDescribe.emplace(tid, TTableToDescribe{target->GetSrcPath()});
@@ -404,7 +403,7 @@ public:
                 return true;
             }
 
-            return DescribeReplication(Replication, true, true);
+            return DescribeReplication(Replication, record.GetIncludeStats(), record.GetIncludeStats());
         }
 
         return DescribeReplication(Replication, record.GetIncludeStats(), false);
@@ -662,8 +661,8 @@ public:
                 }
             }
         }
-        if (merged) {
-            ctx.Send(to, BuildResult(Replication, false, true, &*merged).Release());
+        if (Replication && (merged || !carry.IncludeScanProgress)) {
+            ctx.Send(to, BuildResult(Replication, false, carry.IncludeScanProgress, merged ? &*merged : &fresh).Release());
         } else if (last) {
             ctx.Send(to, Result.Release());
         } else {
@@ -717,7 +716,8 @@ public:
                 }
                 // Keep this round's stats for the replay: active scan progress is not cached.
                 if (carry.Revision != revision) {
-                    carry = TDescribeStatsCarry{.Deadline = carry.Deadline, .Revision = revision};
+                    carry.Revision = revision;
+                    carry.Stats.clear();
                 }
                 carry.Stats.insert(carry.Stats.begin(), stats);
                 Self->RunTxDescribeReplication(ev, ctx, std::move(carry));
@@ -728,9 +728,13 @@ public:
         } else if (TargetsToDescribe) {
             Y_ABORT_UNLESS(Replication);
             const auto revision = Replication->GetCredentialsRevision();
-            auto carry = Carry.value_or(TDescribeStatsCarry{.Deadline = ctx.Now() + DescribeStatsTimeout});
+            auto carry = Carry.value_or(TDescribeStatsCarry{
+                .Deadline = ctx.Now() + DescribeStatsTimeout,
+                .IncludeScanProgress = PubEv->Get()->Record.GetIncludeStats(),
+            });
             if (carry.Revision != revision) {
-                carry = TDescribeStatsCarry{.Deadline = carry.Deadline, .Revision = revision};
+                carry.Revision = revision;
+                carry.Stats.clear();
             }
             // Concurrent stats requests share a running describer that covers their targets.
             for (const auto& describer : Replication->GetTargetDescribers()) {

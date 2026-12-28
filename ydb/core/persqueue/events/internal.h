@@ -144,7 +144,7 @@ struct TEvPQ {
         EvPipeDisconnected,
         EvReserveBytes,
         EvPartitionLabeledCountersDrop,
-        EvReservedUpdateWriteTimestamp,
+        EvUpdateWriteTimestamp,
         EvHandleWriteResponse,
         EvQuotaDeadlineCheck,
         EvRegisterMessageGroup,

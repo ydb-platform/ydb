@@ -7,6 +7,7 @@
 #include <ydb/core/protos/external_sources.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
 
 #include <util/generic/hash_set.h>
 
@@ -143,6 +144,9 @@ void FillCreateExternalTableColumnDesc(NKikimrSchemeOp::TExternalTableDescriptio
         columnDesc.SetName(columnIt->second.Name);
         columnDesc.SetType(columnIt->second.Type);
         columnDesc.SetNotNull(columnIt->second.NotNull);
+        if (columnIt->second.TypeInfo.GetTypeId() == NScheme::NTypeIds::Decimal) {
+            NScheme::ProtoFromTypeInfo(columnIt->second.TypeInfo, columnIt->second.TypeMod, *columnDesc.MutableTypeInfo());
+        }
     }
     NKikimrExternalSources::TGeneral general;
     general.set_location(settings.Location);

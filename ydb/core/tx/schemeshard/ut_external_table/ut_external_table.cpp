@@ -1,5 +1,8 @@
+#include <ydb/core/scheme/protos/type_info.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+
+#include <util/generic/algorithm.h>
 
 using namespace NKikimr::NSchemeShard;
 using namespace NKikimr;
@@ -556,21 +559,49 @@ Y_UNIT_TEST_SUITE(TExternalTableTest) {
 
     Y_UNIT_TEST(Decimal) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableParameterizedDecimal(true).RunFakeConfigDispatcher(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableReplaceIfExistsForExternalEntities(true).RunFakeConfigDispatcher(true));
         ui64 txId = 100;
-        CreateExternalDataSource(runtime, env, txId++);
-        TestCreateExternalTable(runtime, txId++, "/MyRoot", R"_(
+        CreateExternalDataSource(runtime, env, ++txId);
+        TestCreateExternalTable(runtime, ++txId, "/MyRoot", R"_(
                 Name: "ExternalTable"
                 SourceType: "General"
                 DataSourcePath: "/MyRoot/ExternalDataSource"
                 Location: "/"
-                Columns { Name: "key" Type: "Decimal(35,9)" }
+                Columns { Name: "amount" Type: "Decimal(35,9)" }
+                Columns { Name: "legacy" Type: "Decimal" }
             )_",
             { NKikimrScheme::StatusAccepted });
+        env.TestWaitNotification(runtime, txId);
 
-        env.TestWaitNotification(runtime, txId - 1);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        auto columns = CheckExternalTable(runtime, 1, "/");
+        SortBy(columns, [](const auto& column) {
+            return column.GetId();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].GetType(), "Decimal(35,9)");
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].GetTypeInfo().GetDecimalPrecision(), 35);
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].GetTypeInfo().GetDecimalScale(), 9);
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].GetType(), "Decimal(22,9)");
 
-        TestLs(runtime, "/MyRoot/ExternalTable", false, NLs::PathExist);
+        TestCreateExternalTableOrReplace(runtime, ++txId, "/MyRoot", R"(
+                Name: "ExternalTable"
+                SourceType: "General"
+                DataSourcePath: "/MyRoot/ExternalDataSource"
+                Location: "/"
+                Columns { Name: "amount" Type: "Decimal" TypeInfo { DecimalPrecision: 12 DecimalScale: 0 } NotNull: true }
+            )",
+            { NKikimrScheme::StatusAccepted });
+        env.TestWaitNotification(runtime, txId);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        const auto replaced = CheckExternalTable(runtime, 2, "/");
+        UNIT_ASSERT_VALUES_EQUAL(replaced.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(replaced[0].GetType(), "Decimal(12,0)");
+        UNIT_ASSERT_VALUES_EQUAL(replaced[0].GetTypeInfo().GetDecimalPrecision(), 12);
+        UNIT_ASSERT(replaced[0].GetTypeInfo().HasDecimalScale());
+        UNIT_ASSERT_VALUES_EQUAL(replaced[0].GetTypeInfo().GetDecimalScale(), 0);
+        UNIT_ASSERT(replaced[0].GetNotNull());
     }
 
     Y_UNIT_TEST(ReplaceExternalTableOverDroppedTable) {

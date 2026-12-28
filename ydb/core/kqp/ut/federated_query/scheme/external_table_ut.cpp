@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/library/testlib/helpers.h>
@@ -209,6 +210,59 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                                     .ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToOneLineString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Changing external data source type is not allowed");
+        }
+    }
+
+    Y_UNIT_TEST(DecimalColumnDescription) {
+        NYql::TCreateExternalTableSettings settings;
+        settings.ColumnOrder = { "amount", "id" };
+        settings.Columns["amount"] = NYql::TKikimrColumnMetadata("amount", 0, "Decimal(12,2)", false, NScheme::TDecimalType(12, 2));
+        settings.Columns["id"] = NYql::TKikimrColumnMetadata("id", 0, "Uint64", true);
+
+        NKikimrSchemeOp::TExternalTableDescription request;
+        NSchemeHelpers::FillCreateExternalTableColumnDesc(request, "ExternalTable", settings);
+        UNIT_ASSERT_VALUES_EQUAL(request.ColumnsSize(), 2);
+        const auto& amount = request.GetColumns(0);
+        UNIT_ASSERT_VALUES_EQUAL(amount.GetType(), "Decimal(12,2)");
+        UNIT_ASSERT_VALUES_EQUAL(amount.GetTypeInfo().GetDecimalPrecision(), 12);
+        UNIT_ASSERT_VALUES_EQUAL(amount.GetTypeInfo().GetDecimalScale(), 2);
+        UNIT_ASSERT(!request.GetColumns(1).HasTypeInfo());
+    }
+
+    Y_UNIT_TEST(DecimalColumns) {
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableExternalDataSources(true).SetWithSampleTables(false));
+        auto client = kikimr.GetQueryClient();
+        const auto created = client.ExecuteQuery(R"(
+            CREATE EXTERNAL DATA SOURCE ds WITH (
+                SOURCE_TYPE = "ObjectStorage", LOCATION = "https://storage.example/bucket", AUTH_METHOD = "NONE"
+            );
+            CREATE EXTERNAL TABLE ext (
+                c_acctbal Decimal(12, 2),
+                whole Decimal(1, 0) NOT NULL,
+                fraction Decimal(35, 35)
+            ) WITH (DATA_SOURCE = "ds", LOCATION = "/", FORMAT = "parquet");
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        auto stub = Ydb::Table::V1::TableService::NewStub(grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
+        const auto table = Describe<Ydb::Table::DescribeExternalTableResult>(*stub, &TTable::DescribeExternalTable, "/Root", "/Root/ext");
+        UNIT_ASSERT_VALUES_EQUAL(table.columns_size(), 3);
+        const auto& amount = table.columns(0).type().optional_type().item().decimal_type();
+        UNIT_ASSERT_VALUES_EQUAL(amount.precision(), 12);
+        UNIT_ASSERT_VALUES_EQUAL(amount.scale(), 2);
+        const auto& whole = table.columns(1).type().decimal_type();
+        UNIT_ASSERT_VALUES_EQUAL(whole.precision(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(whole.scale(), 0);
+        const auto& fraction = table.columns(2).type().optional_type().item().decimal_type();
+        UNIT_ASSERT_VALUES_EQUAL(fraction.precision(), 35);
+        UNIT_ASSERT_VALUES_EQUAL(fraction.scale(), 35);
+
+        for (const auto* type : { "Decimal(0,0)", "Decimal(36,0)", "Decimal(12,13)" }) {
+            const auto invalid = client.ExecuteQuery(fmt::format(R"(
+                CREATE EXTERNAL TABLE invalid (amount {}) WITH (DATA_SOURCE = "ds", LOCATION = "/", FORMAT = "parquet");
+            )", type), NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(!invalid.IsSuccess(), type);
+            UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Invalid decimal");
         }
     }
 

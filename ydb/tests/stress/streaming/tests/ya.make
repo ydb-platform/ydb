@@ -31,6 +31,9 @@ REQUIREMENTS(
 
 SIZE(MEDIUM)
 
+FORK_SUBTESTS()
+SPLIT_FACTOR(12)
+
 DEPENDS(
     ydb/apps/ydb
     ydb/tests/stress/streaming

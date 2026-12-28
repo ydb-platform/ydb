@@ -4,7 +4,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
 
     FORK_SUBTESTS()
     # the chunks of the default split come close to the timeout of MEDIUM tests
-    SPLIT_FACTOR(20)
+    SPLIT_FACTOR(32)
 
     SRCS(
         bridge_cluster_state.cpp

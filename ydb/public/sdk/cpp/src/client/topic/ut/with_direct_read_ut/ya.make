@@ -10,6 +10,7 @@ ELSE()
 ENDIF()
 
 FORK_SUBTESTS()
+SPLIT_FACTOR(12)
 
 PEERDIR(
     contrib/libs/opentelemetry-cpp

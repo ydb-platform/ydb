@@ -1,6 +1,7 @@
 UNITTEST_FOR(ydb/core/health_check)
 
 FORK_SUBTESTS()
+SPLIT_FACTOR(28)
 
 SIZE(MEDIUM)
 

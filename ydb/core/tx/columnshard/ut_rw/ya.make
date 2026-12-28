@@ -2,7 +2,7 @@ UNITTEST_FOR(ydb/core/tx/columnshard)
 
 FORK_SUBTESTS()
 
-SPLIT_FACTOR(60)
+SPLIT_FACTOR(136)
 
 IF (SANITIZER_TYPE == "thread" OR SANITIZER_TYPE == "memory")
     SIZE(LARGE)

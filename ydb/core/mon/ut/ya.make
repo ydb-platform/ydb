@@ -2,6 +2,8 @@ UNITTEST_FOR(ydb/core/mon)
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:1)
+FORK_SUBTESTS()
+SPLIT_FACTOR(6)
 
 IF (SANITIZER_TYPE == "thread")
     SUPPRESSIONS(tsan.supp)

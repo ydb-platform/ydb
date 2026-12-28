@@ -336,7 +336,7 @@ private:
     void RunTxDropReplication(TEvPrivate::TEvDropReplication::TPtr& ev, const TActorContext& ctx);
     struct TDescribeStatsCarry {
         TInstant Deadline;
-        bool IncludeScanProgress = false;
+        bool IncludeStats = false;
         // The caller's own stats from earlier rounds of this source revision, newest first.
         ui64 Revision = 0;
         TVector<std::shared_ptr<const TEvPrivate::TEvDescribeTargetsResult::TResult>> Stats;

@@ -5,9 +5,11 @@ import logging
 import time
 from concurrent import futures
 
+from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
+
 from .kikimr_runner import KiKiMR, KikimrExternalNode
 from .kikimr_cluster_interface import KiKiMRClusterInterface
-import yaml
+
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +40,11 @@ class ExternalKiKiMRCluster(KiKiMRClusterInterface):
             yaml_config=None):
 
         with open(cluster_template, 'r') as r:
-            self.__cluster_template = yaml.safe_load(r.read())
+            self.__cluster_template = load_cluster_yaml(r)
         self.__yaml_config = None
         if yaml_config is not None:
             with open(yaml_config, 'r') as r:
-                self.__yaml_config = yaml.safe_load(r.read())
+                self.__yaml_config = load_cluster_yaml(r)
         self.__kikimr_configure_binary_path = kikimr_configure_binary_path
         self._slots = None
         self.__kikimr_path = kikimr_path

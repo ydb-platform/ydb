@@ -157,6 +157,19 @@ public:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TLockResponseParser
+    : public TResponseParserBase<TRawLockResult>
+{
+public:
+    void SetResponse(TMaybe<TNode> node) override
+    {
+        EnsureSomething(node);
+        Result_.SetValue(ParseLockResponse(*node));
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TCanonizeYPathResponseParser
     : public TResponseParserBase<TRichYPath>
 {
@@ -336,7 +349,11 @@ void THttpRawBatchRequest::ExecuteBatch(const TExecuteBatchOptions& options)
             SetErrorResult(std::current_exception());
             throw;
         }
-        ParseResponse(std::move(result), RequestRetryPolicy_.Get());
+        bool hasRetriableErrors;
+        ParseResponse(result, RequestRetryPolicy_, hasRetriableErrors);
+        if (!hasRetriableErrors) {
+            RequestRetryPolicy_->DiscountLastAttempt();
+        }
     }
 }
 
@@ -487,13 +504,13 @@ TFuture<TNodeId> THttpRawBatchRequest::Link(
         Nothing());
 }
 
-TFuture<TLockId> THttpRawBatchRequest::Lock(
+TFuture<TRawLockResult> THttpRawBatchRequest::Lock(
     const TTransactionId& transaction,
     const TYPath& path,
     ELockMode mode,
     const TLockOptions& options)
 {
-    return AddRequest<TGuidResponseParser>(
+    return AddRequest<TLockResponseParser>(
         "lock",
         SerializeParamsForLock(transaction, Context_.Config->Prefix, path, mode, options),
         Nothing());
@@ -663,26 +680,28 @@ void THttpRawBatchRequest::FillParameterList(size_t maxSize, TNode* result, TIns
 void THttpRawBatchRequest::ParseResponse(
     const TResponseInfo& requestResult,
     const IRequestRetryPolicyPtr& retryPolicy,
+    bool& hasRetriableErrors,
     TInstant now)
 {
     TNode node = NodeFromYsonString(requestResult.Response);
-    return ParseResponse(node, requestResult.RequestId, retryPolicy, now);
+    ParseResponse(std::move(node), requestResult.RequestId, retryPolicy, hasRetriableErrors, now);
 }
 
 void THttpRawBatchRequest::ParseResponse(
     TNode node,
     const TString& requestId,
     const IRequestRetryPolicyPtr& retryPolicy,
+    bool& hasRetriableErrors,
     TInstant now)
 {
-    EnsureType(node, TNode::List);
-    auto& responseList = node.AsList();
+    auto& responseList = node.IsMap() ? node.ChildAsList("results") : node.AsList();
     const auto size = responseList.size();
     Y_ENSURE(size <= BatchItemList_.size(),
         "Size of server response exceeds size of batch request;"
         " size of batch: " << BatchItemList_.size() <<
         " size of server response: " << size << '.');
 
+    hasRetriableErrors = false;
     for (size_t i = 0; i != size; ++i) {
         try {
             EnsureType(responseList[i], TNode::Map);
@@ -696,7 +715,9 @@ void THttpRawBatchRequest::ParseResponse(
                     BatchItemList_[i].ResponseParser->SetResponse(Nothing());
                 } else {
                     TErrorResponse error(TYtError(errorIt->second), requestId);
-                    if (auto curInterval = IsRetriable(error) ? retryPolicy->OnRetriableError(error) : Nothing()) {
+                    const bool retriable = IsRetriable(error);
+                    hasRetriableErrors |= retriable;
+                    if (auto curInterval = retriable ? retryPolicy->OnRetriableError(error) : Nothing()) {
                         YT_TLOG_INFO("Batch subrequest failed; will retry")
                             .With("Request", RequestInfo(BatchItemList_[i].Parameters))
                             .With("Error", error.what());

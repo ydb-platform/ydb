@@ -39,7 +39,9 @@ message TPersQueuePartitionRequest {
 
         optional uint64 SizeEstimate = 18;
         optional bool ReadToBlobEnd = 19 [default = false];
-        optional bool CanReadBatches = 20 [default = false];
+        reserved 20;
+        reserved "CanReadBatches";
+        repeated int32 SupportedBatchCodecs = 21; // Topic API codec IDs
     }
 
     message TCmdUpdateReadMetrics {
@@ -126,10 +128,6 @@ message TPersQueuePartitionRequest {
         optional bool IsBatch = 25;
     }
 
-    message TCmdUpdateWriteTimestamp {
-        optional int64 WriteTimeMS = 1; //for mirroring only
-    }
-
     message TCmdGetMaxSeqNo {
         repeated bytes SourceId = 2; //list of sourceIds to request
     }
@@ -171,10 +169,6 @@ message TPersQueuePartitionRequest {
     message TCmdAbortDeferredStaging {
     }
 
-    message TCmdEmitHeartbeat {
-        optional NKikimrPQ.THeartbeat Heartbeat = 1;
-    }
-
     optional string Topic = 1; //mandatory for request for partitions
     optional int32 Partition = 2; //mandatory for request for partitions
     optional string OwnerCookie = 3; //mandatory for write
@@ -199,13 +193,13 @@ message TPersQueuePartitionRequest {
     optional TCmdSplitMessageGroup CmdSplitMessageGroup = 22;
     optional TCmdUpdateReadMetrics CmdUpdateReadMetrics = 29;
     optional TCmdAbortDeferredStaging CmdAbortDeferredStaging = 30;
-    optional TCmdEmitHeartbeat CmdEmitHeartbeat = 31;
 
     optional NActorsProto.TActorId PipeClient = 15;
 
     optional uint64 Cookie = 16; //client cookie to be returned in response
 
-    optional TCmdUpdateWriteTimestamp CmdUpdateWriteTimestamp = 17;
+    reserved 17;
+    reserved "CmdUpdateWriteTimestamp";
 
     optional bool IsDirectWrite = 18 [default = false];
     optional uint64 PutUnitsSize = 19;
@@ -556,11 +550,6 @@ message TPersQueuePartitionResponse {
     message TCmdAbortDeferredStagingResult {
     }
 
-    message TCmdEmitHeartbeatResult {
-        optional uint64 Step = 1;
-        optional uint64 TxId = 2;
-    }
-
     repeated TCmdWriteResult CmdWriteResult = 1;
     optional TCmdGetMaxSeqNoResult CmdGetMaxSeqNoResult = 2;
     optional TCmdReadResult CmdReadResult = 3;
@@ -571,7 +560,6 @@ message TPersQueuePartitionResponse {
     optional TCmdPublishDirectReadResult CmdForgetReadResult = 9;
     optional TCmdRestoreDirectReadSessionResult CmdRestoreDirectReadResult = 10;
     optional TCmdAbortDeferredStagingResult CmdAbortDeferredStagingResult = 11;
-    optional TCmdEmitHeartbeatResult CmdEmitHeartbeatResult = 12;
 
     optional uint64 Cookie = 6;
     // Close the client session on this error instead of retrying inside the proxy.

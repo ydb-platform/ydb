@@ -145,10 +145,10 @@ Y_UNIT_TEST_SUITE(WebLoginService) {
         runtime->RegisterService(MakeTicketParserID(), edge);
 
         const auto authorize = [&](NHttp::THttpIncomingRequestPtr request) {
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 env.GetWebLoginService(),
                 edge,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(std::move(request))));
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(std::move(request))));
 
             TAutoPtr<IEventHandle> handle;
             return runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicket>(handle)->TraceContext.RequestId;
@@ -181,7 +181,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         const auto edge = env.GetServer().GetRuntime()->AllocateEdgeActor();
 
         {
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLoginRequest("user1", "password1")
             )));
 
@@ -249,7 +249,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         const auto edge = env.GetServer().GetRuntime()->AllocateEdgeActor();
 
         {
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLoginRequest("user1", "bad_password")
             )));
 
@@ -320,7 +320,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         const auto edge = env.GetServer().GetRuntime()->AllocateEdgeActor();
 
         {
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLoginRequest("user1@ldap", "password1")
             )));
 
@@ -394,7 +394,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         const auto edge = env.GetServer().GetRuntime()->AllocateEdgeActor();
 
         {
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLoginRequest("user1@ldap", "bad_password")
             )));
 
@@ -467,7 +467,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         const auto edge = env.GetServer().GetRuntime()->AllocateEdgeActor();
 
         {
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLoginRequest("bad_user@ldap", "password1")
             )));
 
@@ -541,7 +541,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         const auto edge = env.GetServer().GetRuntime()->AllocateEdgeActor();
 
         {
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLoginRequest("user1@ldap", "password1")
             )));
 
@@ -587,7 +587,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
 
         TString ydbSessionId;
         {
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLoginRequest("user1", "password1")
             )));
 
@@ -605,7 +605,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
 
         // Then we are ready to test some authentication on /logout
         {  // no cookie
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLogoutRequest("not-an-ydb_session_id", ydbSessionId)
             )));
 
@@ -617,7 +617,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
             WaitForAuditLogLines(lines, expectedLines);
         }
         {  // bad cookie
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLogoutRequest("ydb_session_id", "jklhagsfjhg")
             )));
 
@@ -629,7 +629,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
             WaitForAuditLogLines(lines, expectedLines);
         }
         {  // good cookie
-            env.GetServer().GetRuntime()->Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(
+            env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
                 MakeLogoutRequest("ydb_session_id", ydbSessionId)
             )));
 

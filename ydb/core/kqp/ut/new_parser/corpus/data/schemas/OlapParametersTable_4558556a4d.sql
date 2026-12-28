@@ -1,0 +1,21 @@
+CREATE TABLE `/Root/olapStore/OlapParametersTable` (
+    `key` Int32 NOT NULL,
+    `Int8_column` Int32,
+    `Int16_column` Int32,
+    `Int32_column` Int32,
+    `Int64_column` Int64,
+    `UInt8_column` Uint32,
+    `UInt16_column` Uint32,
+    `UInt32_column` Uint32,
+    `UInt64_column` Uint64,
+    `Double_column` Double,
+    `Float_column` Float,
+    `String_column` String,
+    `Utf8_column` Utf8,
+    `Json_column` Json,
+    `Yson_column` Yson,
+    `Timestamp_column` Timestamp,
+    `Date_column` Date,
+    `Datetime_column` Datetime,
+    PRIMARY KEY (`key`)
+) WITH (STORE = COLUMN);

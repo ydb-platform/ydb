@@ -4,6 +4,8 @@
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
+#include <yql/essentials/public/purecalc/abi/interface/exception.h>
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 namespace NFq::NRowDispatcher {
 
@@ -28,6 +30,8 @@ private:
 };
 
 TString GetMemoryLimitExceededMessage(const NKikimr::TMemoryLimitExceededException& error, TStringBuf context = {});
+TString GetMemoryLimitExceededMessage(const NYql::NPureCalc::TMemoryException& error, TStringBuf context = {});
+NYql::NPureCalc::NAbi::TExceptionClassifierV1 GetMemoryExceptionRefiner();
 void LimitAllocator(NKikimr::NMiniKQL::TScopedAlloc& alloc, const NYql::NDq::IMemoryQuotaManager::TPtr& manager,
     TString memoryName = "MkqlAlloc", NMonitoring::TDynamicCounterPtr counters = {});
 

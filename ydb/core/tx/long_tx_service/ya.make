@@ -11,11 +11,14 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/html/pcdata
     library/cpp/lwtrace
     library/cpp/lwtrace/mon
     ydb/core/base
+    ydb/core/tx
     ydb/core/tx/columnshard
     ydb/core/tx/long_tx_service/public
+    ydb/core/tx/scheme_cache
     ydb/library/services
 )
 

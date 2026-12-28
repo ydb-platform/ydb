@@ -15,8 +15,7 @@ namespace NKikimr::NPQ {
 namespace {
 
 class TMirrorCredentialsInitializer
-    : public NActors::TActorBootstrapped<TMirrorCredentialsInitializer>
-    , public NActors::IActorExceptionHandler
+    : public NActors::TActorWithExceptionHandler<NActors::TActorBootstrapped<TMirrorCredentialsInitializer>>
 {
     void Reply(NActors::IEventBase* event) {
         Send(Parent, event, 0, Cookie);
@@ -24,7 +23,7 @@ class TMirrorCredentialsInitializer
     }
 
     void ReplyError(const TString& error) {
-        Reply(new TEvPQ::TEvCredentialsCreated(error));
+        Reply(NActors::NewEvent<TEvPQ::TEvCredentialsCreated>(error));
     }
 
     void StartProviderFactory() {
@@ -41,11 +40,11 @@ class TMirrorCredentialsInitializer
                 } catch (...) {
                     error = CurrentExceptionMessage();
                 }
-                event = MakeHolder<TEvPQ::TEvCredentialsCreated>(error);
+                event = THolder(NActors::NewEvent<TEvPQ::TEvCredentialsCreated>(error));
             } else {
-                event = MakeHolder<TEvPQ::TEvCredentialsCreated>(result.GetValue());
+                event = THolder(NActors::NewEvent<TEvPQ::TEvCredentialsCreated>(result.GetValue()));
             }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, event.Release()));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, event.Release()));
         });
     }
 
@@ -80,9 +79,9 @@ class TMirrorCredentialsInitializer
             selfId = SelfId()
         ](const NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription>& result) {
             try {
-                actorSystem->Send(selfId, new NKqp::TEvDescribeSecretsResponse(result.GetValue()));
+                actorSystem->Send(selfId, NActors::NewEvent<NKqp::TEvDescribeSecretsResponse>(result.GetValue()));
             } catch (...) {
-                actorSystem->Send(selfId, new NKqp::TEvDescribeSecretsResponse({
+                actorSystem->Send(selfId, NActors::NewEvent<NKqp::TEvDescribeSecretsResponse>(NKqp::TEvDescribeSecretsResponse::TDescription{
                     Ydb::StatusIds::INTERNAL_ERROR,
                     {NYql::TIssue(CurrentExceptionMessage())}
                 }));
@@ -161,7 +160,7 @@ public:
         entry.Path = SplitPath(TopicPath);
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)));
     }
 
     STATEFN(StateWork) {

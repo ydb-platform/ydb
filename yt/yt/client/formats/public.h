@@ -1,10 +1,18 @@
 #pragma once
 
+#include <yt/yt/client/table_client/public.h>
+
 #include <yt/yt/core/misc/public.h>
 
 #include <yt/yt/core/logging/log.h>
 
+#include <util/generic/size_literals.h>
+
 namespace NYT::NFormats {
+
+////////////////////////////////////////////////////////////////////////////////
+
+inline constexpr i64 RowBufferFlushThreshold = 7 * 128_KBs;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -84,6 +92,17 @@ DECLARE_REFCOUNTED_STRUCT(TBlobFormatConfig)
 
 DECLARE_REFCOUNTED_STRUCT(IYamrConsumer)
 
+template <class TRow>
+struct IFormatEncoder;
+
+template <class TRow>
+struct IFormatWriter;
+
+using ISchemafulFormatWriter = IFormatWriter<NTableClient::TUnversionedRow>;
+using IVersionedFormatWriter = IFormatWriter<NTableClient::TVersionedRow>;
+
+DECLARE_REFCOUNTED_TYPE(ISchemafulFormatWriter)
+DECLARE_REFCOUNTED_TYPE(IVersionedFormatWriter)
 DECLARE_REFCOUNTED_STRUCT(ISchemalessFormatWriter)
 
 DECLARE_REFCOUNTED_STRUCT(TControlAttributesConfig)

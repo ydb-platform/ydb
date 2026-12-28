@@ -21,6 +21,7 @@
 #include <ydb/core/fq/libs/row_dispatcher/row_dispatcher_service.h>
 #include <ydb/core/fq/libs/shared_resources/shared_resources.h>
 #include <ydb/core/fq/libs/test_connection/test_connection.h>
+#include <ydb/core/fq/libs/wasm_services/query/query.h>
 #include <ydb/core/protos/config.pb.h>
 
 #include <ydb/library/actors/http/http_proxy.h>
@@ -145,6 +146,11 @@ void Init(const NFq::NConfig::TConfig& protoConfig, ui32 nodeId, const TActorReg
         NYql::CreateCompositeTaskTransformFactory({ NYql::CreateCommonDqTaskTransformFactory() });
 
     auto asyncIoFactory = MakeIntrusive<NYql::NDq::TDqAsyncIoFactory>();
+    std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules;
+    if (protoConfig.GetWasmServices().GetEnabled()) {
+        wasmModules = NWasmServices::RegisterServiceTransforms(
+            *asyncIoFactory, protoConfig.GetWasmServices(), appData->UserPoolId, yqCounters->GetSubgroup("subsystem", "wasm_services"));
+    }
 
     const auto httpGateway =
         NYql::IHTTPGateway::Make(&protoConfig.GetGateways().GetHttpGateway(), yqCounters->GetSubgroup("subcomponent", "http_gateway"));
@@ -202,7 +208,11 @@ void Init(const NFq::NConfig::TConfig& protoConfig, ui32 nodeId, const TActorReg
 
         s3ActorsFactory->RegisterS3ReadActorFactory(*asyncIoFactory, credentialsFactory, httpGateway, s3HttpRetryPolicy, readActorFactoryCfg,
             yqCounters->GetSubgroup("subsystem", "S3ReadActor"), protoConfig.GetGateways().GetS3().GetAllowLocalFiles());
-        s3ActorsFactory->RegisterS3WriteActorFactory(*asyncIoFactory, credentialsFactory, httpGateway, s3HttpRetryPolicy);
+        s3ActorsFactory->RegisterS3WriteActorFactory(*asyncIoFactory, credentialsFactory, httpGateway,
+            {
+                .Default = s3HttpRetryPolicy,
+                .DataUpload = NYql::GetFqHTTPRetryPolicy(NYql::ERewindRetry::Enabled),
+            });
 
         RegisterGenericProviderFactories(*asyncIoFactory, credentialsFactory, connectorClient);
         RegisterDqPqWriteActorFactory(*asyncIoFactory, yqSharedResources->UserSpaceYdbDriver, credentialsFactory, pqGateway,
@@ -285,7 +295,7 @@ void Init(const NFq::NConfig::TConfig& protoConfig, ui32 nodeId, const TActorReg
         auto fetcher = CreatePendingFetcher(yqSharedResources, NKikimr::CreateYdbCredentialsProviderFactory, protoConfig,
             appData->FunctionRegistry, TAppData::TimeProvider, TAppData::RandomProvider, dqCompFactory, serviceCounters, credentialsFactory,
             httpGateway, connectorClient, std::move(pqCmConnections), clientCounters, tenant, appData->Mon, s3ActorsFactory,
-            pqGatewayFactory ? pqGatewayFactory : NYql::CreatePqNativeGatewayFactory(pqServices));
+            pqGatewayFactory ? pqGatewayFactory : NYql::CreatePqNativeGatewayFactory(pqServices), std::move(wasmModules));
 
         actorRegistrator(MakePendingFetcherId(nodeId), fetcher);
     }

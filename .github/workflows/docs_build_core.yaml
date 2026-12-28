@@ -123,7 +123,7 @@ jobs:
         with:
           revision: "pr-${{ github.event_name == 'workflow_dispatch' && inputs.pull_number || github.event.pull_request.number }}-${{ steps.sha.outputs.value }}"
           src-root: "./ydb/docs"
-          cli-version: "stable"
+          cli-version: "5.72.0"
           use-ya-opensource: false
 
       - name: Fail on documentation build issues

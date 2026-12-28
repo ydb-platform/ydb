@@ -1,0 +1,15 @@
+$rows = YQL::Self(AsAtom('0'));
+
+$ordered = YQL::TimeOrderRecover(
+    YQL::ToFlow($rows),
+    ($row) -> ($row.time),
+    Interval('-PT0.000002S'),
+    Interval('PT0.000004S'),
+    2U
+);
+
+SELECT
+    time AS value
+FROM
+    AS_TABLE(YQL::ForwardList($ordered))
+;

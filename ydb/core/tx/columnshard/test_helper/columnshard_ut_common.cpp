@@ -4,6 +4,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_resolver.h>
+#include <ydb/core/base/tx_processing.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/protos/data_events.pb.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
@@ -13,6 +14,7 @@
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/sys_view/portions/schema.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
+#include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/transactions/operators/backup.h>
 #include <ydb/core/tx/columnshard/transactions/operators/restore.h>
@@ -21,10 +23,12 @@
 #include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 #include <ydb/core/tx/tiering/manager.h>
 #include <ydb/core/tx/tiering/tier/object.h>
+#include <ydb/core/tx/time_cast/time_cast.h>
 #include <ydb/core/tx/tx_processing.h>
 
 #include <ydb/public/lib/value/value.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr::NTxUT {
@@ -87,6 +91,9 @@ void TTester::Setup(TTestActorRuntime& runtime, TVector<TIntrusivePtr<NFake::TPr
     app.AddDomain(domain.Release());
     const bool mockDisk = !dsProxies.empty();
     SetupTabletServices(runtime, &app, mockDisk, {}, nullptr, false, std::move(dsProxies));
+    if (!runtime.IsRealThreads()) {
+        SetFakeMediatorAutoAdvance(runtime, true);
+    }
 
     // No LongTxService actor is created in this basic test runtime, so install a stand-in registry with a
     // live OldestCollectionTime; otherwise TRegistryScanSnapshotGuard sees a frozen Zero freshness and
@@ -124,6 +131,7 @@ void RefreshTiering(TTestBasicRuntime& runtime, const TActorId& sender) {
 namespace {
 std::optional<TPlanStep> ProposeSchemaTxOptional(TTestBasicRuntime& runtime, TActorId& sender, const TString& txBody, const ui64 txId) {
     auto event = std::make_unique<TEvColumnShard::TEvProposeTransaction>(NKikimrTxColumnShard::TX_KIND_SCHEMA, 0, sender, txId, txBody, 0, 0);
+    *event->Record.MutableProcessingParams() = ExtractProcessingParams(*runtime.GetAppData().DomainsInfo->GetDomain());
     const auto now = runtime.GetTimeProvider()->Now();
     ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, event.release());
     auto ev = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender);
@@ -352,12 +360,32 @@ void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, TPlanStep planStep
     PlanCommit(runtime, sender, TTestTxConfig::TxTablet0, planStep, txIds);
 }
 
+void AdvanceMediatorTime(TTestBasicRuntime& runtime, const TActorId& sender, ui64 step) {
+    runtime.Send(MakeMediatorTimecastProxyID(), sender, new TEvMediatorTimecast::TEvUpdate(0, 0, step));
+}
+
 void Wakeup(TTestBasicRuntime& runtime, const TActorId& sender, const ui64 shardId) {
     auto wakeup = std::make_unique<TEvPrivate::TEvPeriodicWakeup>(true);
     ForwardToTablet(runtime, shardId, sender, wakeup.release());
 }
 
+NKikimrTxDataShard::TEvCompactTableResult::EStatus CompactTable(
+    TTestBasicRuntime& runtime, const TActorId& sender, const ui64 pathId, const ui64 forcedCompactionTxId, const ui64 shardId) {
+    auto request = std::make_unique<TEvDataShard::TEvCompactTable>(/*ownerId=*/1, pathId);
+    request->Record.SetTxId(forcedCompactionTxId);
+    ForwardToTablet(runtime, shardId, sender, request.release());
+    TEvDataShard::TEvCompactTableResult::TPtr result;
+    for (ui32 i = 0; i < 120 && !result; ++i) {
+        Wakeup(runtime, sender, shardId);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        result = runtime.GrabEdgeEvent<TEvDataShard::TEvCompactTableResult>(sender, TDuration::MilliSeconds(1));
+    }
+    UNIT_ASSERT_C(result, "the shard has not answered the forced compaction");
+    return result->Get()->Record.GetStatus();
+}
+
 void PlanCommit(TTestBasicRuntime& runtime, TActorId& sender, ui64 shardId, TPlanStep planStep, const TSet<ui64>& txIds) {
+    UNIT_ASSERT(!txIds.empty());
     auto plan = std::make_unique<TEvTxProcessing::TEvPlanStep>(planStep.Val(), 0, shardId);
     for (ui64 txId : txIds) {
         auto tx = plan->Record.AddTransactions();
@@ -407,6 +435,11 @@ TCell MakeTestCell(const TTypeInfo& typeInfo, ui32 value, std::vector<TString>& 
         return TCell::Make<float>(value);
     } else if (type == NTypeIds::Double) {
         return TCell::Make<double>(value);
+    } else if (type == NTypeIds::Decimal) {
+        const std::pair<ui64, i64> decimal(value, 0);
+        mem.push_back(TString(reinterpret_cast<const char*>(&decimal), sizeof(decimal)));
+        const TString& str = mem.back();
+        return TCell(str.data(), str.size());
     }
 
     UNIT_ASSERT(false);
@@ -549,7 +582,14 @@ void TTestSchema::InitSchema(const std::vector<NArrow::NTest::TTestColumn>& colu
         auto* plannerConstructor = schema->MutableOptions()->MutableCompactionPlannerConstructor();
         plannerConstructor->SetClassName(*specials.CompactionPlanner);
         if (*specials.CompactionPlanner == "tiling++") {
-            plannerConstructor->MutableTiling()->SetJson("{}");
+            plannerConstructor->MutableTiling()->SetJson(specials.CompactionPlannerFeatures);
+        } else if (*specials.CompactionPlanner == "tiling-s") {
+            // Through the planner's own constructor, the way a DDL request stores the settings.
+            NJson::TJsonValue features;
+            UNIT_ASSERT(NJson::ReadJsonFastTree(specials.CompactionPlannerFeatures, &features));
+            const auto constructor = NOlap::NStorageOptimizer::IOptimizerPlannerConstructor::BuildDefault(*specials.CompactionPlanner);
+            constructor->DeserializeFromJson(features).Validate();
+            constructor->SerializeToProto(*plannerConstructor);
         } else if (*specials.CompactionPlanner == "lc-buckets") {
             plannerConstructor->MutableLCBuckets();   // the default levels
         } else {
@@ -694,6 +734,21 @@ ui64 CountTxInfoRows(TTestBasicRuntime& runtime, ui64 tabletId) {
         )
     )");
     return NClient::TValue::Create(result)[0]["List"].Size();
+}
+
+std::optional<ui64> ReadIndexCounter(TTestBasicRuntime& runtime, ui64 tabletId, ui32 counterId) {
+    const auto result = LocalMiniKQL(runtime, tabletId, Sprintf(R"(
+        (
+            (let key '('('Index (Uint32 '0)) '('Counter (Uint32 '%u))))
+            (let select '('ValueUI64))
+            (return (AsList (SetResult 'Result (SelectRow 'IndexCounters key select))))
+        )
+    )", counterId));
+    const auto& row = result.GetValue().GetStruct(0).GetOptional();
+    if (!row.HasOptional()) {
+        return std::nullopt;
+    }
+    return row.GetOptional().GetStruct(0).GetOptional().GetUint64();
 }
 
 ui64 CountBackgroundSessionsRows(TTestBasicRuntime& runtime, ui64 tabletId) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/kqp/common/simple/table_bindings.h>
+
 #include "yql_kikimr_gateway.h"
 
 #include <ydb/core/kqp/common/simple/temp_tables.h>
@@ -18,6 +20,9 @@
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 
+#include <memory>
+#include <optional>
+
 class ITimeProvider;
 class IRandomProvider;
 
@@ -35,6 +40,10 @@ class TKqpTableInfo;
 
 namespace NKikimr {
 
+namespace NScheme {
+class TTypeInfo;
+}
+
 namespace NGRpcService {
 
 class IRequestCtxMtSafe;
@@ -46,6 +55,7 @@ namespace NKqp {
 struct TUserRequestContext;
 class TQueryData;
 class TCompileTrace;
+class TGenericPlanner;
 
 } // namespace NKqp
 
@@ -73,12 +83,18 @@ class TTypeAnnotationNode;
 class IDataProvider;
 struct TTypeAnnotationContext;
 class TExprNode;
+class IModuleResolver;
+struct TColumnExpressionSql;
 
 namespace NProto {
 
 class TTranslationSettings;
 
 } // namespace NProto
+
+// Ordinary types use the supplied metadata name (including an empty name) or resolve by type ID when the name is omitted.
+const TTypeAnnotationNode* MakeKikimrColumnType(const NKikimr::NScheme::TTypeInfo& typeInfo,
+    bool notNull, TExprContext& ctx, std::optional<TStringBuf> ordinaryTypeName = std::nullopt);
 
 const TStringBuf KikimrMkqlProtoFormat = "mkql_proto";
 
@@ -134,6 +150,9 @@ enum class EKikimrQueryType {
     Script, // ExecuteScript
 };
 
+TColumnExpressionSql MakeColumnExpressionSql(EKikimrQueryType queryType, const TString& cluster,
+    const TKikimrConfiguration& config, TExprContext& ctx, const std::shared_ptr<IModuleResolver>& modules);
+
 struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         TIntrusivePtr<ITimeProvider> timeProvider, TIntrusivePtr<IRandomProvider> randomProvider);
@@ -141,6 +160,7 @@ struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const TKikimrQueryContext&) = delete;
     TKikimrQueryContext& operator=(const TKikimrQueryContext&) = delete;
 
+    std::shared_ptr<NKikimr::NKqp::TGenericPlanner> GenericPlanner;
     bool PrepareOnly = false;
 
     /*
@@ -197,6 +217,9 @@ public:
     const TStructExprType* SchemeNode = nullptr;
     TMaybe<TString> RelativePath;
 
+    // These lambdas belong to the current query's expression context.
+    THashMap<TString, TExprNode::TPtr> DefaultExpressionLambdas;
+
     bool Load(TExprContext& ctx, bool withVirtualColumns = false);
     void ToYson(NYson::TYsonWriter& writer) const;
 
@@ -235,6 +258,7 @@ public:
         ETableType tableType = ETableType::Table, bool sysViewRewritten = false);
     TKikimrTableDescription& GetTable(const TString& cluster, const TString& table);
 
+    TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx);
     const TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table,
         TPositionHandle pos, TExprContext& ctx) const;
 
@@ -260,15 +284,54 @@ public:
 
     void Reset() {
         Tables.clear();
+        TableArguments.clear();
+        Bindings.reset();
+        BindingsDeclaredAt.Clear();
+    }
+
+    void ResetBindingPosition() {
+        BindingsDeclaredAt.Clear();
     }
 
     void SetTempTables(NKikimr::NKqp::TKqpTempTablesState::TConstPtr tempTablesState) {
         TempTablesState = std::move(tempTablesState);
     }
 
+    // Compilation keeps the SQL names. Physical identities belong to this execution only.
+    using TTableArguments = THashMap<TString, TKikimrTableMetadataPtr>;
+    const TTableArguments& GetTableArguments() const {
+        return TableArguments;
+    }
+
+    // The configuration transformer may visit the same pragma again; a second declaration is another position.
+    bool SetBindings(NKikimr::NKqp::TTableBindings::TPtr bindings, const TPosition& declaredAt) {
+        if (BindingsDeclaredAt && (BindingsDeclaredAt->first != declaredAt.Row || BindingsDeclaredAt->second != declaredAt.Column)) {
+            return false;
+        }
+        BindingsDeclaredAt = std::make_pair(declaredAt.Row, declaredAt.Column);
+        Bindings = std::move(bindings);
+        return true;
+    }
+    const NKikimr::NKqp::TTableBindings* GetBindings() const {
+        return Bindings.get();
+    }
+    bool HasTableArguments() const {
+        return !TableArguments.empty();
+    }
+    // True for a logical name or a path under it.
+    bool IsBoundPath(TStringBuf path) const {
+        return Bindings && Bindings->IsBound(path);
+    }
+    TKikimrTableMetadataPtr RegisterTableArgument(const TString& logicalPath, const TKikimrTableMetadataPtr& loaded);
+    // Query block dependencies follow storage identity, even when two parameters refer to the same table.
+    TString DependencyKey(const TString& cluster, const TString& table) const;
+
 private:
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
+    NKikimr::NKqp::TTableBindings::TPtr Bindings;
+    TMaybe<std::pair<ui32, ui32>> BindingsDeclaredAt; // row, column of the pragma
+    TTableArguments TableArguments;
 
     THashMap<TString, TString> IndexTableToMainTable;
 };
@@ -602,6 +665,11 @@ private:
     TIntrusivePtr<NKikimr::NKqp::TUserRequestContext> UserRequestContext;
     THolder<TVisitorTransformerBase> InternalTypeAnnTransformer;
 };
+
+// Compile generated expressions in the current query context before native
+// lowering, using the same validation and coercions as provider annotation.
+IGraphTransformer::TStatus CompileTableGeneratedColumnExpressions(TKikimrTableDescription& table,
+    const TString& cluster, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx);
 
 TIntrusivePtr<IDataProvider> CreateKikimrDataSource(
     const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,

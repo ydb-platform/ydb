@@ -85,7 +85,7 @@ private:
         for (auto& permission : ReportGetPermissions) {
             Update(now, permission.LastUpdateMs, permission.Level);
         }
-        Schedule(TDuration::MilliSeconds(LeakDurationMs.Update(now)), new TEvents::TEvWakeup);
+        Schedule(TDuration::MilliSeconds(LeakDurationMs.Update(now)), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:

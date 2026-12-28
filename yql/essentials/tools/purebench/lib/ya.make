@@ -17,7 +17,7 @@ PEERDIR(
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/schema/mkql
     yql/essentials/public/langver
-    yql/essentials/public/purecalc
+    yql/essentials/public/purecalc/impl
     yql/essentials/public/purecalc/io_specs/arrow
     yql/essentials/public/udf
     yql/essentials/public/udf/service/exception_policy

@@ -337,6 +337,9 @@ void TClientCommand::CheckForExecutableOptions(TConfig& config) {
     while (argc < config.ArgC && config.ArgV[argc][0] == '-') {
         const NLastGetopt::TOpt* opt = nullptr;
         TStringBuf optName(config.ArgV[argc]);
+        if (optName == "--") {
+            break;
+        }
         auto eqPos = optName.find('=');
         optName = optName.substr(0, eqPos);
         if (optName.StartsWith("--")) {

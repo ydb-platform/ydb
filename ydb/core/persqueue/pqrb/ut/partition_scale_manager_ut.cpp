@@ -1,6 +1,7 @@
 #include "pqrb_ut_common.h"
 
 #include <ydb/core/persqueue/pqrb/partition_scale_manager.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
@@ -21,6 +22,7 @@ enum EEv {
     EvTrySend,
     EvMirrorHandled,
     EvReady,
+    EvSendConfig,
 };
 
 struct TEvScaleStatus : TEventLocal<TEvScaleStatus, EvScaleStatus> {
@@ -55,6 +57,10 @@ struct TEvMirrorHandled : TEventLocal<TEvMirrorHandled, EvMirrorHandled> {
 };
 
 struct TEvReady : TEventLocal<TEvReady, EvReady> {};
+
+struct TEvSendConfig : TEventLocal<TEvSendConfig, EvSendConfig> {
+    NKikimrPQ::TPQTabletConfig Config;
+};
 
 NKikimrPQ::TPQTabletConfig MakeScaleConfig(
     ui32 maxPartitions,
@@ -131,7 +137,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        Send(Edge, new TEvReady());
+        Send(Edge, NActors::NewEvent<TEvReady>());
     }
 
     STRICT_STFUNC(StateWork,
@@ -141,6 +147,7 @@ public:
         hFunc(TEvAbort, Handle);
         hFunc(TEvDieMgr, Handle);
         hFunc(TEvTrySend, Handle);
+        hFunc(TEvSendConfig, Handle);
         hFunc(TEvPQ::TEvMirrorTopicDescription, Handle);
         hFunc(TPartitionScaleRequest::TEvPartitionScaleRequestDone, Handle);
         hFunc(TEvents::TEvWakeup, Handle);
@@ -178,15 +185,19 @@ private:
         Manager.TrySendScaleRequest(ActorContext());
     }
 
+    void Handle(TEvSendConfig::TPtr& ev) {
+        Manager.TrySendConfigUpdate(std::move(ev->Get()->Config), ActorContext());
+    }
+
     void Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev) {
         auto result = Manager.HandleMirrorTopicDescriptionResult(ev, ActorContext());
-        Send(Edge, new TEvMirrorHandled(std::move(result)));
+        Send(Edge, NActors::NewEvent<TEvMirrorHandled>(std::move(result)));
     }
 
     void Handle(TPartitionScaleRequest::TEvPartitionScaleRequestDone::TPtr& ev) {
         const auto status = ev->Get()->Status;
         Manager.HandleScaleRequestResult(ev, ActorContext());
-        Send(Edge, new TPartitionScaleRequest::TEvPartitionScaleRequestDone(status));
+        Send(Edge, NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(status));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -232,18 +243,114 @@ void SendScale(
     TMaybe<TString> boundary = TString("m"),
     TMaybe<NKikimrPQ::TPartitionScaleParticipants> participants = Nothing()
 ) {
-    auto ev = MakeHolder<TEvScaleStatus>();
+    auto ev = NActors::MakeEventUnique<TEvScaleStatus>();
     ev->PartitionId = partitionId;
     ev->Status = status;
     ev->SplitBoundary = std::move(boundary);
     ev->Participants = std::move(participants);
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, ev.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.release()));
+    DispatchFor(tc);
+}
+
+void SendConfig(TTestContext& tc, const TActorId& host, const NKikimrPQ::TPQTabletConfig& config) {
+    auto ev = NActors::MakeEventUnique<TEvSendConfig>();
+    ev->Config = config;
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.release()));
     DispatchFor(tc);
 }
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPqrbPartitionScaleManager) {
+
+Y_UNIT_TEST(ConfigUpdateWithoutScaling) {
+    TTestContext tc;
+    tc.Prepare();
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto config = MakeScaleConfig(1, 1);
+    config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+    auto host = StartHost(tc, config);
+    // The manager receives an alter config already prepared by PQRB.
+    config.ClearPartitionIds();
+    config.ClearPartitions();
+    config.ClearAllPartitions();
+    config.SetReplicatedConfigVersion(17);
+    config.MutablePartitionConfig()->SetLifetimeSeconds(3600);
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured);
+
+    const auto& proposal = captured.Records.front();
+    const auto& modify = proposal.GetTransaction().GetModifyScheme();
+    const auto& group = modify.GetAlterPersQueueGroup();
+    UNIT_ASSERT_VALUES_EQUAL(proposal.GetDatabaseName(), "/Root");
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(modify.GetOperationType()),
+        static_cast<int>(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup));
+    UNIT_ASSERT(modify.GetInternal());
+    UNIT_ASSERT_VALUES_EQUAL(modify.ApplyIfSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(modify.GetApplyIf(0).GetPathId(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(modify.GetApplyIf(0).GetPathVersion(), 1);
+    UNIT_ASSERT(modify.GetApplyIf(0).GetCheckEntityVersion());
+    UNIT_ASSERT_VALUES_EQUAL(group.GetName(), "topic");
+    UNIT_ASSERT_VALUES_EQUAL(group.GetPQTabletConfig().SerializeAsString(), config.SerializeAsString());
+    UNIT_ASSERT_VALUES_EQUAL(group.SplitSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(group.MergeSize(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(group.RootPartitionBoundariesSize(), 0);
+}
+
+Y_UNIT_TEST(ConfigAndSplitShareInflightRequest) {
+    TTestContext tc;
+    tc.Prepare();
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto config = MakeScaleConfig(10, 1);
+    auto host = StartHost(tc, config);
+    config.SetReplicatedConfigVersion(1);
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured);
+
+    SendScale(tc, host, 0);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge,
+        NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete)));
+    WaitProposes(tc, captured, 2);
+    const auto& split = captured.Records.back().GetTransaction().GetModifyScheme().GetAlterPersQueueGroup();
+    UNIT_ASSERT_VALUES_EQUAL(split.SplitSize(), 1);
+    UNIT_ASSERT(!split.HasPQTabletConfig());
+
+    config.SetReplicatedConfigVersion(2);
+    SendConfig(tc, host, config);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 2u);
+}
+
+Y_UNIT_TEST(FailedConfigUpdateUsesBackoff) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    auto config = MakeScaleConfig(1, 1);
+    config.MutablePartitionStrategy()->SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::DISABLED);
+    config.SetReplicatedConfigVersion(1);
+    auto host = StartHost(tc, config);
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured);
+
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge,
+        NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecError)));
+    DispatchFor(tc);
+    SendConfig(tc, host, config);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+
+    tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
+    SendConfig(tc, host, config);
+    WaitProposes(tc, captured, 2);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.back().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig().GetReplicatedConfigVersion(), 1);
+}
 
 Y_UNIT_TEST(EmptyDatabasePathDoesNotSendUntilUpdated) {
     TTestContext tc;
@@ -257,7 +364,7 @@ Y_UNIT_TEST(EmptyDatabasePathDoesNotSendUntilUpdated) {
     SendScale(tc, host, 0);
     UNIT_ASSERT_VALUES_EQUAL(blocked.Records.size(), 0u);
 
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvUpdateDb("/Root")));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvUpdateDb>("/Root")));
     WaitProposes(tc, blocked);
 }
 
@@ -272,7 +379,7 @@ Y_UNIT_TEST(NormalStatusRemovesPendingSplit) {
 
     SendScale(tc, host, 0);
     SendScale(tc, host, 0, NKikimrPQ::EScaleStatus::NORMAL);
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvUpdateDb("/Root")));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvUpdateDb>("/Root")));
     DispatchFor(tc, TDuration::MilliSeconds(200));
     UNIT_ASSERT_VALUES_EQUAL(blocked.Records.size(), 0u);
 }
@@ -289,6 +396,24 @@ Y_UNIT_TEST(SplitWithoutBoundaryUsesMiddleOfRange) {
     WaitProposes(tc, blocked);
     UNIT_ASSERT_VALUES_EQUAL(GroupOf(blocked).SplitSize(), 1u);
     UNIT_ASSERT(!GroupOf(blocked).GetSplit(0).GetSplitBoundary().empty());
+}
+
+Y_UNIT_TEST(SplitWithBoundaryDoesNotRequireBytewiseOrderedRange) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+
+    TProposeCapture blocked;
+    InstallProposeCapture(tc, blocked);
+    auto config = MakeScaleConfig(10, 1);
+    auto* keyRange = config.MutableAllPartitions(0)->MutableKeyRange();
+    keyRange->SetFromBound(TString("\xff\x00", 2));
+    keyRange->SetToBound(TString("\x00\x02", 2));
+    auto host = StartHost(tc, config);
+    SendScale(tc, host, 0, NKikimrPQ::EScaleStatus::NEED_SPLIT, TString("\x00\x01", 2));
+    WaitProposes(tc, blocked);
+    UNIT_ASSERT_VALUES_EQUAL(GroupOf(blocked).SplitSize(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(GroupOf(blocked).GetSplit(0).GetSplitBoundary(), TString("\x00\x01", 2));
 }
 
 Y_UNIT_TEST(EmptySplitBoundaryIsDropped) {
@@ -380,6 +505,30 @@ Y_UNIT_TEST(UnorderedSplitWhenChildAlreadyExists) {
     UNIT_ASSERT_VALUES_EQUAL(split.ChildPartitionIdsSize(), 2u);
 }
 
+Y_UNIT_TEST(MirroredRootOverlapUsesLocalBoundary) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableMirroredTopicSplitMerge(true);
+
+    TProposeCapture blocked;
+    InstallProposeCapture(tc, blocked);
+    auto host = StartHost(tc, MakeScaleConfig(10, 2, true));
+    NKikimrPQ::TPartitionScaleParticipants participants;
+    participants.AddChildPartitionIds(1);
+    participants.AddChildPartitionIds(2);
+    // The source split at "m", outside the local range ["a", "b"). Root 1 already exists.
+    SendScale(tc, host, 0, NKikimrPQ::EScaleStatus::NEED_SPLIT, TString("m"), participants);
+    WaitProposes(tc, blocked);
+
+    const auto& split = GroupOf(blocked).GetSplit(0);
+    UNIT_ASSERT(split.GetCreateRootLevelSibling());
+    UNIT_ASSERT_VALUES_EQUAL(split.ChildPartitionIdsSize(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetChildPartitionIds(0), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(split.GetChildPartitionIds(1), 2u);
+    UNIT_ASSERT(split.GetSplitBoundary() > "a" && split.GetSplitBoundary() < "b");
+}
+
 Y_UNIT_TEST(QuotaLimitsNumberOfSplits) {
     TTestContext tc;
     tc.Prepare();
@@ -433,10 +582,10 @@ Y_UNIT_TEST(SuccessfulResultRetriesRemainingSplits) {
     WaitProposes(tc, blocked);
     UNIT_ASSERT_VALUES_EQUAL(blocked.Records.size(), 1u);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(
+        NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete
         )
     ));
@@ -455,16 +604,16 @@ Y_UNIT_TEST(FailedResultSchedulesRetry) {
     WaitProposes(tc, blocked);
     UNIT_ASSERT_VALUES_EQUAL(blocked.Records.size(), 1u);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(
+        NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError
         )
     ));
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvTrySend()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvTrySend>()));
     DispatchFor(tc);
     UNIT_ASSERT_VALUES_EQUAL_C(blocked.Records.size(), 1u, "Retry must wait for backoff");
 
@@ -485,7 +634,7 @@ Y_UNIT_TEST(AbortInflightAllowsNewRequest) {
     WaitProposes(tc, blocked);
     UNIT_ASSERT_VALUES_EQUAL(blocked.Records.size(), 1u);
 
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvAbort()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvAbort>()));
     DispatchFor(tc);
     SendScale(tc, host, 0);
     WaitProposes(tc, blocked, 2);
@@ -498,7 +647,7 @@ Y_UNIT_TEST(DiePoisonsInflightRequest) {
 
     auto host = StartHost(tc, MakeScaleConfig(10, 1));
     SendScale(tc, host, 0);
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvDieMgr()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvDieMgr>()));
     DispatchFor(tc);
 }
 
@@ -543,20 +692,20 @@ Y_UNIT_TEST(ReorderPrefersSmallerPrescribedChildren) {
     early.AddChildPartitionIds(2);
     early.AddChildPartitionIds(3);
 
-    auto first = MakeHolder<TEvScaleStatus>();
+    auto first = NActors::MakeEventUnique<TEvScaleStatus>();
     first->PartitionId = 0;
     first->SplitBoundary = TString("m");
     first->Participants = late;
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, first.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, first.release()));
 
-    auto second = MakeHolder<TEvScaleStatus>();
+    auto second = NActors::MakeEventUnique<TEvScaleStatus>();
     second->PartitionId = 1;
     second->SplitBoundary = TString("n");
     second->Participants = early;
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, second.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, second.release()));
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvUpdateDb("/Root")));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvUpdateDb>("/Root")));
     WaitProposes(tc, blocked);
 
     UNIT_ASSERT_VALUES_EQUAL(GroupOf(blocked).GetSplit(0).GetPartition(), 1u);
@@ -583,7 +732,7 @@ Y_UNIT_TEST(PrescribedSplitAheadOfNextIdIsPostponed) {
     SendScale(tc, host, 0, NKikimrPQ::EScaleStatus::NEED_SPLIT, TString("n"), next);
     UNIT_ASSERT_VALUES_EQUAL(blocked.Records.size(), 0u);
 
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvUpdateDb("/Root")));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvUpdateDb>("/Root")));
     WaitProposes(tc, blocked);
 
     const auto& group = GroupOf(blocked);
@@ -612,7 +761,7 @@ Y_UNIT_TEST(PrescribedSplitsInIdOrderAreSentTogether) {
 
     SendScale(tc, host, 3, NKikimrPQ::EScaleStatus::NEED_SPLIT, TString("m"), secondChildren);
     SendScale(tc, host, 1, NKikimrPQ::EScaleStatus::NEED_SPLIT, TString("n"), firstChildren);
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, new TEvUpdateDb("/Root")));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvUpdateDb>("/Root")));
     WaitProposes(tc, blocked);
 
     const auto& group = GroupOf(blocked);
@@ -631,10 +780,10 @@ Y_UNIT_TEST(MirrorDescriptionCreatesRootBoundaries) {
     TProposeCapture blocked;
     InstallProposeCapture(tc, blocked);
     auto host = StartHost(tc, MakeScaleConfig(10, 1, true));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(MakeDescribeResult(3))
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(MakeDescribeResult(3))
     ));
     auto handled = tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10));
     UNIT_ASSERT(handled);
@@ -655,10 +804,10 @@ Y_UNIT_TEST(MirrorDescriptionQuotaTooLowSendsNothing) {
     TProposeCapture blocked;
     InstallProposeCapture(tc, blocked);
     auto host = StartHost(tc, MakeScaleConfig(1, 1, true));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(MakeDescribeResult(3))
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(MakeDescribeResult(3))
     ));
     auto handled = tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10));
     UNIT_ASSERT(handled);
@@ -676,10 +825,10 @@ Y_UNIT_TEST(MirrorDescriptionMismatchReturnsError) {
     auto* p = proto.add_partitions();
     p->set_partition_id(2);
     p->set_active(true);
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(NYdb::NTopic::TDescribeTopicResult(
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(NYdb::NTopic::TDescribeTopicResult(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()),
             std::move(proto)
         ))
@@ -695,19 +844,19 @@ Y_UNIT_TEST(InvalidMirrorDescriptionIsIgnored) {
     tc.Runtime->SetScheduledLimit(10000);
 
     auto host = StartHost(tc, MakeScaleConfig(10, 1, true));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(TString("nope"))
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(TString("nope"))
     ));
     auto handled = tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10));
     UNIT_ASSERT(handled);
     UNIT_ASSERT(handled->Result.has_value());
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(MakeDescribeResult(1, false))
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(MakeDescribeResult(1, false))
     ));
     handled = tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10));
     UNIT_ASSERT(handled);
@@ -722,10 +871,10 @@ Y_UNIT_TEST(MatchingMirrorDescriptionDoesNotScale) {
     TProposeCapture blocked;
     InstallProposeCapture(tc, blocked);
     auto host = StartHost(tc, MakeScaleConfig(10, 2, true));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(MakeDescribeResult(2))
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(MakeDescribeResult(2))
     ));
     auto handled = tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10));
     UNIT_ASSERT(handled);
@@ -739,10 +888,10 @@ Y_UNIT_TEST(NonMirroredTopicClearsMirrorInfo) {
     tc.Runtime->SetScheduledLimit(10000);
 
     auto host = StartHost(tc, MakeScaleConfig(10, 1, false));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(MakeDescribeResult(5))
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(MakeDescribeResult(5))
     ));
     auto handled = tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10));
     UNIT_ASSERT(handled);
@@ -755,16 +904,16 @@ Y_UNIT_TEST(UpdateConfigClearsMirrorInfoWhenMirroringDisabled) {
     tc.Runtime->SetScheduledLimit(10000);
 
     auto host = StartHost(tc, MakeScaleConfig(10, 1, true));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         host,
         tc.Edge,
-        new TEvPQ::TEvMirrorTopicDescription(MakeDescribeResult(1))
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(MakeDescribeResult(1))
     ));
     Y_UNUSED(tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10)));
 
-    auto ev = MakeHolder<TEvUpdateConfig>();
+    auto ev = NActors::MakeEventUnique<TEvUpdateConfig>();
     ev->Config = MakeScaleConfig(10, 1, false);
-    tc.Runtime->Send(new IEventHandle(host, tc.Edge, ev.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.release()));
     DispatchFor(tc);
 }
 

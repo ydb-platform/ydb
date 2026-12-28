@@ -203,7 +203,7 @@ class SchemeEntry(object):
         size_bytes,
         *args,
         interrupt_permission_inheritance=False,
-        **kwargs
+        **kwargs,
     ):
         """
         Represents a scheme entry.
@@ -473,7 +473,7 @@ def _wrap_scheme_entry(entry_pb, scheme_entry_cls=None, *args, **kwargs):
         entry_pb.size_bytes,
         *args,
         interrupt_permission_inheritance=entry_pb.interrupt_permission_inheritance,
-        **kwargs
+        **kwargs,
     )
 
 

@@ -38,6 +38,10 @@ struct THostSnapshot
     THostErrorsInfo Errors;
     TDirtyMapHostStats DirtyMapStats;
     TLatencyByOperation LatencyByOperation;
+    // Whether the DBG accepts the removal of the host and, if not, why.
+    // Evaluated for the Full snapshot only.
+    bool CanBeRemoved = false;
+    TString RemoveRejectReason;
 };
 
 // Configures per-node failure injection independently for each DBG.
@@ -57,9 +61,10 @@ struct TChaosConfig
     {
         enum class EChaosMode
         {
-            Disabled,   // Requests to the node are disabled.
-            Enabled,    // Requests to the node are enabled.
-            Partial,    // Only some requests to the node are disabled.
+            Disabled,           // Requests to the node are disabled.
+            Enabled,            // Requests to the node are enabled.
+            Partial,            // Only some requests to the node are disabled.
+            WriteRepliesLost,   // Direct writes land, their replies are lost.
         };
 
         EChaosMode Mode = EChaosMode::Enabled;

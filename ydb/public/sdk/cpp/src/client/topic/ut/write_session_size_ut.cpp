@@ -6,6 +6,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <unordered_set>
+
 namespace NYdb::inline Dev::NTopic::NTests {
 namespace {
 
@@ -16,6 +18,7 @@ struct TTestBlock {
     ui32 CodecID = static_cast<ui32>(ECodec::RAW);
     size_t OriginalSize = 0;
     std::vector<std::string_view> OriginalDataRefs;
+    std::vector<std::string> PartitionKeysSample;
     std::string Data;
     bool Compressed = false;
 };
@@ -78,18 +81,15 @@ size_t BuildTopicWriteRequestBlockSize(
         FillTx(request, messages.front().Tx);
     }
 
-    if (block.MessageCount > 1) {
-        auto* message = request.add_messages();
-        message->set_seq_no(-1);
+    if (IsBatchCodec(static_cast<ECodec>(block.CodecID))) {
+        auto* message = request.add_encoded_batch();
+        message->set_min_seq_no(-1);
+        message->set_max_seq_no(-1);
+        message->set_messages_count(block.MessageCount);
         *message->mutable_created_at() =
             google::protobuf::util::TimeUtil::MillisecondsToTimestamp(messages.front().CreatedAt.MilliSeconds());
-        FillMetadata(*message, messages.front().MessageMeta);
-        for (size_t i = 1; i < block.MessageCount; ++i) {
-            for (const auto& item : messages[i].MessageMeta) {
-                if (item.first == NGrpc::PARTITION_KEY_META_KEY) {
-                    FillMetadata(*message, {item});
-                }
-            }
+        for (const auto& key : block.PartitionKeysSample) {
+            message->add_partition_keys_sample(key);
         }
         message->set_uncompressed_size(static_cast<i64>(block.OriginalSize));
         message->set_data(block.Data);
@@ -161,7 +161,7 @@ Y_UNIT_TEST_SUITE(WriteSessionGrpcSize) {
     Y_UNIT_TEST(EstimateTopicWriteRequestBatchBlockSize) {
         TTestBlock block;
         block.MessageCount = 3;
-        block.CodecID = static_cast<ui32>(ECodec::GZIP);
+        block.CodecID = static_cast<ui32>(ECodec::KAFKA_BATCH);
         block.OriginalSize = 100;
         block.Data = "compressed-batch";
         block.Compressed = true;
@@ -184,6 +184,70 @@ Y_UNIT_TEST_SUITE(WriteSessionGrpcSize) {
             },
         };
 
+        block.PartitionKeysSample = {"partition-key-1", "partition-key-2"};
+        const size_t estimate = NGrpc::EstimateTopicWriteRequestBlockSize(block, messages, true);
+        const size_t actual = BuildTopicWriteRequestBlockSize(block, messages, true);
+        AssertEstimateCloseToActual(estimate, actual);
+    }
+
+    Y_UNIT_TEST(PartitionKeysReservoirSample) {
+        std::vector<std::string> sample;
+        size_t seenKeys = 0;
+        for (size_t i = 0; i < NGrpc::MAX_PARTITION_KEYS_SAMPLE_SIZE; ++i) {
+            NGrpc::AddPartitionKeySample(sample, seenKeys, std::to_string(i));
+            UNIT_ASSERT_VALUES_EQUAL(sample.size(), i + 1);
+            UNIT_ASSERT_VALUES_EQUAL(sample.back(), std::to_string(i));
+        }
+
+        for (size_t i = NGrpc::MAX_PARTITION_KEYS_SAMPLE_SIZE; i < 100; ++i) {
+            NGrpc::AddPartitionKeySample(sample, seenKeys, std::to_string(i));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(seenKeys, 100u);
+        UNIT_ASSERT_VALUES_EQUAL(sample.size(), 16u);
+        UNIT_ASSERT_VALUES_EQUAL((std::unordered_set<std::string>(sample.begin(), sample.end()).size()), 16u);
+
+        sample.clear();
+        seenKeys = 0;
+        for (size_t i = 0; i < 100; ++i) {
+            NGrpc::AddPartitionKeySample(sample, seenKeys, "same-key");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(sample.size(), 16u);
+        for (const auto& key : sample) {
+            UNIT_ASSERT_VALUES_EQUAL(key, "same-key");
+        }
+    }
+
+    Y_UNIT_TEST(EstimateTopicWriteRequestSampledBatchBlockSize) {
+        TTestBlock block;
+        block.MessageCount = 100;
+        block.CodecID = static_cast<ui32>(ECodec::KAFKA_BATCH);
+        block.OriginalSize = 1000;
+        block.Data = "compressed-batch";
+        block.Compressed = true;
+
+        std::vector<TTestMessage> messages(block.MessageCount);
+        size_t seenKeys = 0;
+        for (size_t i = 0; i < messages.size(); ++i) {
+            auto& message = messages[i];
+            message.MessageMeta.emplace_back(NGrpc::PARTITION_KEY_META_KEY, std::string(i + 1, 'x'));
+            NGrpc::AddPartitionKeySample(block.PartitionKeysSample, seenKeys, message.MessageMeta.back().second);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(block.PartitionKeysSample.size(), 16u);
+        const size_t estimate = NGrpc::EstimateTopicWriteRequestBlockSize(block, messages, true);
+        const size_t actual = BuildTopicWriteRequestBlockSize(block, messages, true);
+        AssertEstimateCloseToActual(estimate, actual);
+    }
+
+    Y_UNIT_TEST(EstimateTopicWriteRequestSingleMessageBatchBlockSize) {
+        TTestBlock block;
+        block.MessageCount = 1;
+        block.CodecID = MinBatchCodecId + 1;
+        block.OriginalSize = 100;
+        block.Data = "encoded-batch";
+        block.Compressed = true;
+        block.PartitionKeysSample = {"partition-key"};
+
+        std::vector<TTestMessage> messages(1);
         const size_t estimate = NGrpc::EstimateTopicWriteRequestBlockSize(block, messages, true);
         const size_t actual = BuildTopicWriteRequestBlockSize(block, messages, true);
         AssertEstimateCloseToActual(estimate, actual);

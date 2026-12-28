@@ -81,6 +81,26 @@ Y_UNIT_TEST_SUITE(TMonitoringTests) {
         TestActorId(ctx, monitoring, sender, path, params, HTTPUNAVAILABLE);
     }
 
+    Y_UNIT_TEST(IndexEscapesStringAttributes) {
+        auto context = MakeHolder<TTestContext>();
+        context->Initialize(TAppPrepare().Unwrap());
+
+        const auto monitoring = CreateMonitoring(*context);
+        const auto sender = context->AllocateEdgeActor();
+        const TString path = "/Root/Research & Development <2026>";
+        context->Send(monitoring, sender, new TSchemeBoardMonEvents::TEvRegister(
+            NKikimrServices::TActivity::SCHEME_BOARD_SUBSCRIBER_ACTOR, {{"Path", path}}));
+
+        TMockMonRequest request;
+        context->Send(monitoring, sender, new NMon::TEvHttpInfo(request));
+
+        auto ev = context->GrabEdgeEvent<NMon::TEvHttpInfoRes>(sender);
+        UNIT_ASSERT(ev->Get());
+        const auto& answer = static_cast<NMon::TEvHttpInfoRes*>(ev->Get())->Answer;
+        UNIT_ASSERT_STRING_CONTAINS(answer, "/Root/Research &amp; Development &lt;2026&gt;");
+        UNIT_ASSERT(!answer.Contains(path));
+    }
+
     Y_UNIT_TEST(ValidActorId) {
         auto context = MakeHolder<TTestContext>();
         context->Initialize(TAppPrepare().Unwrap());

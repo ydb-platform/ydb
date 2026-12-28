@@ -95,7 +95,7 @@ namespace NKikimr {
             }
 
             void Finish(const TActorContext& ctx) {
-                ctx.Send(LocalRecoveryActorId, new TEvBulkSstsLoaded{std::move(Segments)});
+                ctx.Send(LocalRecoveryActorId, NActors::NewEvent<TEvBulkSstsLoaded>(std::move(Segments)));
                 Die(ctx);
             }
 

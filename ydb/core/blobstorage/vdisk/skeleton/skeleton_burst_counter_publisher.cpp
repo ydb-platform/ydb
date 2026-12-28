@@ -25,7 +25,7 @@ public:
 private:
     void Publish() {
         VCtx->CostTracker->PublishBurstCounters();
-        Schedule(Interval, new TEvents::TEvWakeup);
+        Schedule(Interval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STRICT_STFUNC(StateWork,

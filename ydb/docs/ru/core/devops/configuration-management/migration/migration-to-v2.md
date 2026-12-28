@@ -102,7 +102,7 @@
 
     - Вручную
 
-        При ручном запуске добавьте опцию `--config-dir` к команде `ydbd server`, не указывая опцию `--yaml-config`:
+        При ручном запуске добавьте опцию `--config-dir` к команде [`ydbd server`](../../../reference/ydbd/server.md), не указывая опцию `--yaml-config`:
 
         ```bash
         ydbd server --config-dir /opt/ydb/config-dir

@@ -328,8 +328,9 @@ TEST(TStatisticsTest, CompactSerialization)
     EXPECT_EQ(parsedStatistics.GetTimestamp(), statistics.GetTimestamp());
 }
 
-TEST(TStatisticsTest, GetRangeByPrefix) {
-    TStatistics statistics = CreateStatistics({
+TEST(TStatisticsTest, GetRangeByPrefix)
+{
+    auto statistics = CreateStatistics({
         {"a"_L, 1},
         {"b"_L / "a"_L, 1},
         {"b"_L / "aa"_L / "a"_L, 1},
@@ -344,7 +345,7 @@ TEST(TStatisticsTest, GetRangeByPrefix) {
 
     {
         auto actualRange = statistics.GetRangeByPrefix("b"_L);
-        TStatistics expectedRange = CreateStatistics({
+        auto expectedRange = CreateStatistics({
             {"b"_L / "a"_L, 1},
             {"b"_L / "aa"_L / "a"_L, 1},
             {"b"_L / TStatisticPathLiteral(std::string(1, std::numeric_limits<char>::max())), 1},

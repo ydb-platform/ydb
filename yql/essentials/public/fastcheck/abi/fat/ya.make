@@ -24,6 +24,16 @@ PEERDIR(
     yql/essentials/public/fastcheck/abi/impl
 )
 
+IF (YQL_USE_CURRENT_LANGUAGE_DATA)
+    PEERDIR(
+        yql/essentials/public/fastcheck/metadata/impl
+    )
+ELSE()
+    PEERDIR(
+        yql/essentials/public/fastcheck/metadata
+    )
+ENDIF()
+
 END()
 
 RECURSE_FOR_TESTS(

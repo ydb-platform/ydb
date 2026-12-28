@@ -180,10 +180,16 @@ bool IsSameProtoType(const NKikimrMiniKQL::TType& actual, const NKikimrMiniKQL::
 
 bool CanCacheQuery(const NKqpProto::TKqpPhyQuery& query) {
     for (const auto& tx : query.GetTransactions()) {
-        if (tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME
-            || FindTableTruncateSink(tx))
-        {
+        // Keep CHECKSUM TABLE plans cacheable so Table API clients can execute them by prepared query ID.
+        if (tx.GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME && !tx.GetSchemeOperation().HasPublishChecksum()) {
             return false;
+        }
+
+        if (const auto* sink = FindTableTruncateSink(tx)) {
+            const auto& table = sink->GetTableTruncateSettings().GetTable();
+            if (query.TransactionsSize() != 1 || !table.GetOwnerId() || !table.GetTableId() || !table.GetVersion()) {
+                return false;
+            }
         }
 
         for (const auto& stage : tx.GetStages()) {

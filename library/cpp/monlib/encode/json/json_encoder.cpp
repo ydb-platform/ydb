@@ -13,6 +13,8 @@
 #include <util/generic/algorithm.h>
 #include <util/string/escape.h>
 
+#include <optional>
+
 namespace NMonitoring {
     namespace {
         enum class EJsonStyle {
@@ -25,14 +27,30 @@ namespace NMonitoring {
         ///////////////////////////////////////////////////////////////////////
         class TJsonWriter {
         public:
-            TJsonWriter(IOutputStream* out, int indentation, EJsonStyle style, TStringBuf metricNameLabel)
+            TJsonWriter(IOutputStream* out, int indentation, EJsonStyle style, TStringBuf metricNameLabel,
+                        std::optional<ui32> defaultStartTime)
                 : Buf_(NJsonWriter::HEM_UNSAFE, out)
                 , Style_(style)
                 , MetricNameLabel_(metricNameLabel)
-                , CurrentMetricName_()
+                , DefaultStartTime_(defaultStartTime)
             {
                 Buf_.SetIndentSpaces(indentation);
                 Buf_.SetWriteNanAsString();
+            }
+
+            void WriteCommonStartTime(std::optional<ui32> startTimeSeconds = std::nullopt) {
+                if (DefaultStartTime_ && !WrittenCommonStartTime_) {
+                    WrittenCommonStartTime_ = startTimeSeconds.value_or(*DefaultStartTime_);
+                    Buf_.WriteKey("commonStartTimeSeconds");
+                    Buf_.WriteULongLong(*WrittenCommonStartTime_);
+                }
+            }
+
+            void WriteStartTime(ui32 startTimeSeconds) {
+                if (WrittenCommonStartTime_ && startTimeSeconds != 0 && startTimeSeconds != *WrittenCommonStartTime_) {
+                    Buf_.WriteKey("st");
+                    Buf_.WriteULongLong(startTimeSeconds);
+                }
             }
 
             void WriteTime(TInstant time) {
@@ -232,6 +250,10 @@ namespace NMonitoring {
             EJsonStyle Style_;
             TString MetricNameLabel_;
             TString CurrentMetricName_;
+
+        private:
+            const std::optional<ui32> DefaultStartTime_;
+            std::optional<ui32> WrittenCommonStartTime_;
         };
 
         ///////////////////////////////////////////////////////////////////////
@@ -239,8 +261,9 @@ namespace NMonitoring {
         ///////////////////////////////////////////////////////////////////////
         class TEncoderJson final: public IMetricEncoder, public TJsonWriter {
         public:
-            TEncoderJson(IOutputStream* out, int indentation, EJsonStyle style, TStringBuf metricNameLabel)
-                : TJsonWriter{out, indentation, style, metricNameLabel}
+            TEncoderJson(IOutputStream* out, int indentation, EJsonStyle style, TStringBuf metricNameLabel,
+                         std::optional<ui32> defaultStartTime = std::nullopt)
+                : TJsonWriter{out, indentation, style, metricNameLabel, defaultStartTime}
             {
             }
 
@@ -268,10 +291,21 @@ namespace NMonitoring {
                 WriteTime(time);
             }
 
+            void OnCommonStartTimeSeconds(ui32 startTimeSeconds) override {
+                State_.Expect(TEncoderState::EState::ROOT);
+                WriteCommonStartTime(startTimeSeconds);
+            }
+
+            void OnStartTimeSeconds(ui32 startTimeSeconds) override {
+                State_.Expect(TEncoderState::EState::METRIC);
+                MetricStartTimeSeconds_ = startTimeSeconds;
+            }
+
             void OnMetricBegin(EMetricType type) override {
                 State_.Switch(TEncoderState::EState::ROOT, TEncoderState::EState::METRIC);
                 if (Buf_.KeyExpected()) {
                     // first metric, so open metrics array
+                    WriteCommonStartTime();
                     Buf_.WriteKey(TStringBuf(Style_ == EJsonStyle::Solomon ? "sensors" : "metrics"));
                     Buf_.BeginList();
                 }
@@ -293,6 +327,9 @@ namespace NMonitoring {
                     // not closed timeseries array
                     Buf_.EndList();
                 }
+
+                WriteStartTime(MetricStartTimeSeconds_);
+                MetricStartTimeSeconds_ = 0;
 
                 if (!TimeSeries_ && LastPoint_.HasValue()) {
                     // we have seen only one point between OnMetricBegin() and
@@ -420,6 +457,7 @@ namespace NMonitoring {
             TEncoderState State_;
             TTypedPoint LastPoint_;
             bool TimeSeries_ = false;
+            ui32 MetricStartTimeSeconds_ = 0;
         };
 
         ///////////////////////////////////////////////////////////////////////
@@ -427,10 +465,18 @@ namespace NMonitoring {
         ///////////////////////////////////////////////////////////////////////
         class TBufferedJsonEncoder : public TBufferedEncoderBase, public TJsonWriter {
         public:
-            TBufferedJsonEncoder(IOutputStream* out, int indentation, EJsonStyle style, TStringBuf metricNameLabel)
-                : TJsonWriter{out, indentation, style, metricNameLabel}
+            TBufferedJsonEncoder(IOutputStream* out, int indentation, EJsonStyle style, TStringBuf metricNameLabel,
+                                 std::optional<ui32> defaultStartTime = std::nullopt)
+                : TJsonWriter{out, indentation, style, metricNameLabel, defaultStartTime}
             {
                 MetricsMergingMode_ = EMetricsMergingMode::MERGE_METRICS;
+            }
+
+            void OnCommonStartTimeSeconds(ui32 startTimeSeconds) override {
+                State_.Expect(TEncoderState::EState::ROOT);
+                if (!ExplicitCommonStartTime_ && Metrics_.empty()) {
+                    ExplicitCommonStartTime_ = startTimeSeconds;
+                }
             }
 
             ~TBufferedJsonEncoder() override {
@@ -449,6 +495,9 @@ namespace NMonitoring {
 
                 Buf_.BeginObject();
 
+                if (ExplicitCommonStartTime_ || !Metrics_.empty()) {
+                    WriteCommonStartTime(ExplicitCommonStartTime_);
+                }
                 WriteTime(CommonTime_);
                 if (CommonLabels_.size() > 0) {
                     Buf_.WriteKey(TStringBuf(Style_ == EJsonStyle::Solomon ? "commonLabels": "labels"));
@@ -481,6 +530,7 @@ namespace NMonitoring {
                 WriteLabels(metric.Labels, false);
 
                 WriteFlags(metric);
+                WriteStartTime(metric.StartTimeSeconds);
                 metric.TimeSeries.SortByTs();
                 if (metric.TimeSeries.Size() == 1) {
                     const auto& point = metric.TimeSeries[0];
@@ -528,6 +578,7 @@ namespace NMonitoring {
             }
 
         private:
+            std::optional<ui32> ExplicitCommonStartTime_;
             bool Closed_{false};
         };
     }
@@ -536,8 +587,16 @@ namespace NMonitoring {
         return MakeHolder<TEncoderJson>(out, indentation, EJsonStyle::Solomon, "");
     }
 
+    IMetricEncoderPtr EncoderJsonWithStartTime(IOutputStream* out, int indentation, ui32 defaultCommonStartTimeSeconds) {
+        return MakeHolder<TEncoderJson>(out, indentation, EJsonStyle::Solomon, "", defaultCommonStartTimeSeconds);
+    }
+
     IMetricEncoderPtr BufferedEncoderJson(IOutputStream* out, int indentation) {
         return MakeHolder<TBufferedJsonEncoder>(out, indentation, EJsonStyle::Solomon, "");
+    }
+
+    IMetricEncoderPtr BufferedEncoderJsonWithStartTime(IOutputStream* out, int indentation, ui32 defaultCommonStartTimeSeconds) {
+        return MakeHolder<TBufferedJsonEncoder>(out, indentation, EJsonStyle::Solomon, "", defaultCommonStartTimeSeconds);
     }
 
     IMetricEncoderPtr EncoderCloudJson(IOutputStream* out, int indentation, TStringBuf metricNameLabel) {

@@ -163,6 +163,7 @@ namespace NMonitoring {
         TLazyCounter* LazyCounterWithOpts(TLabels labels, std::function<ui64()> supplier, TMetricOpts opts = {});
         TRate* Rate(TLabels labels);
         TRate* RateWithOpts(TLabels labels, TMetricOpts opts = {});
+        TRate* RateWithOpts(TLabels labels, TMetricOpts opts, ui32 startTimeSeconds);
         TLazyRate* LazyRate(TLabels labels, std::function<ui64()> supplier);
         TLazyRate* LazyRateWithOpts(TLabels labels, std::function<ui64()> supplier, TMetricOpts opts = {});
 
@@ -181,6 +182,11 @@ namespace NMonitoring {
                 TLabels labels,
                 IHistogramCollectorPtr collector,
                 TMetricOpts opts = {});
+        THistogram* HistogramRateWithOpts(
+            TLabels labels,
+            IHistogramCollectorPtr collector,
+            TMetricOpts opts,
+            ui32 startTimeSeconds);
 
         THistogram* HistogramCounter(
                 TLabels labels,

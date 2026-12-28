@@ -1,6 +1,7 @@
 #pragma once
 #include "fetching.h"
 
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/limiter/grouped_memory/usage/abstract.h>
 
 namespace NKikimr::NOlap::NReader::NCommon {
@@ -60,7 +61,7 @@ public:
         class TStartJob: public IAsyncJob {
         private:
             const ui64 Memory;
-            const TFetchingScriptCursor Step;
+            TFetchingScriptCursor Step;
             const NArrow::NSSA::IMemoryCalculationPolicy::EStage StageIndex;
             const bool NeedNextStep;
 
@@ -81,7 +82,7 @@ public:
             virtual void Start(std::unique_ptr<TDataSourceLease> sourceLease) override;
         };
 
-        TFetchingStepAllocation(std::unique_ptr<TDataSourceLease> sourceLease, const ui64 mem, const TFetchingScriptCursor& step,
+        TFetchingStepAllocation(std::unique_ptr<TDataSourceLease> sourceLease, const ui64 mem, TFetchingScriptCursor&& step,
             const NArrow::NSSA::IMemoryCalculationPolicy::EStage stageIndex, const bool needNextStep);
     };
 
@@ -99,8 +100,9 @@ public:
         return StageIndex;
     }
 
-    TAllocateMemoryStep(const TColumnsSetIds& columns, const EMemType memType, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stageIndex)
-        : TBase("ALLOCATE_MEMORY::" + ::ToString(stageIndex))
+    TAllocateMemoryStep(const TColumnsSetIds& columns, const EMemType memType, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stageIndex,
+        NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("ALLOCATE_MEMORY::" + ::ToString(stageIndex), kind)
         , StageIndex(stageIndex)
     {
         AddAllocation(columns, memType);
@@ -130,8 +132,9 @@ public:
     virtual ui64 GetProcessingDataSize(const IDataSource& source) const override;
     virtual TConclusion<TExecutionResult> DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TAssemblerStep(const std::shared_ptr<TColumnsSet>& columns, const TString& specName = Default<TString>())
-        : TBase("ASSEMBLER" + (specName ? "::" + specName : ""))
+    TAssemblerStep(const std::shared_ptr<TColumnsSet>& columns, const TString& specName = Default<TString>(),
+        NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("ASSEMBLER" + (specName ? "::" + specName : ""), kind)
         , Columns(columns)
     {
         YDB_LOG_VERIFY(Columns);
@@ -146,8 +149,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& /*step*/) const override;
 
-    TBuildStageResultStep()
-        : TBase("BUILD_STAGE_RESULT")
+    TBuildStageResultStep(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("BUILD_STAGE_RESULT", kind)
     {
     }
 };
@@ -166,8 +169,9 @@ public:
 
     virtual TConclusion<TExecutionResult> DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TOptionalAssemblerStep(const std::shared_ptr<TColumnsSet>& columns, const TString& specName = Default<TString>())
-        : TBase("OPTIONAL_ASSEMBLER" + (specName ? "::" + specName : ""))
+    TOptionalAssemblerStep(const std::shared_ptr<TColumnsSet>& columns, const TString& specName = Default<TString>(),
+        NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("OPTIONAL_ASSEMBLER" + (specName ? "::" + specName : ""), kind)
         , Columns(columns)
     {
         YDB_LOG_VERIFY(Columns);
@@ -176,6 +180,16 @@ public:
 };
 
 class TColumnBlobsFetchingStep: public IFetchingStep {
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
+        auto* bytes = step.MutableFetchColumns()->MutableReadBytesPerColumn();
+        bytes->Reserve(Columns.GetColumnsCount());
+        for (const ui32 id : Columns.GetColumnIds()) {
+            auto& column = *bytes->Add();
+            column.SetColumnId(id);
+            NKqp::SetSingleMeasurement(*column.MutableReadBytes(), 0);
+        }
+    }
+
 private:
     using TBase = IFetchingStep;
     YDB_READONLY_DEF(TColumnsSetIds, Columns);
@@ -192,8 +206,8 @@ protected:
 public:
     virtual ui64 GetProcessingDataSize(const IDataSource& source) const override;
 
-    TColumnBlobsFetchingStep(const TColumnsSetIds& columns)
-        : TBase("FETCHING_COLUMNS")
+    TColumnBlobsFetchingStep(const TColumnsSetIds& columns, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("FETCHING_COLUMNS", kind)
         , Columns(columns)
     {
         YDB_LOG_VERIFY(Columns.GetColumnsCount());

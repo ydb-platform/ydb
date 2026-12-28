@@ -1,0 +1,5 @@
+SELECT
+    Visit(value, ($item) -> (Substring($item, 1)), ($item) -> ($item)) AS result
+FROM
+    Input
+;

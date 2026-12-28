@@ -91,7 +91,12 @@ namespace NKqp {
     XX(DB_KQP_QUERIES_WITH_RANGE_SCAN, QueriesWithRangeScan) \
     XX(DB_KQP_QUERIES_WITH_FULL_SCAN, QueriesWithFullScan) \
     XX(DB_KQP_YDB_RESPONSE_BYTES, YdbResponseBytes) \
-    XX(DB_KQP_CREATE_SESSION_REQ, CreateSessionRequests)
+    XX(DB_KQP_CREATE_SESSION_REQ, CreateSessionRequests) \
+    XX(DB_KQP_COMPILE_PRE_CBO_GRAPH_ATTEMPTS, PreCboGraphAttempts) \
+    XX(DB_KQP_COMPILE_PRE_CBO_GRAPH_RESUMED, PreCboGraphResumed) \
+    XX(DB_KQP_COMPILE_PRE_CBO_GRAPH_REJECTED, PreCboGraphRejected) \
+    XX(DB_KQP_GENERIC_PLAN_HITS, GenericPlanHits) \
+    XX(DB_KQP_SNAPSHOT_RW_REQUESTS, SnapshotRWRequests)
 
 #define DB_KQP_HISTOGRAM_COUNTERS_MAP(XX) \
     XX(DB_KQP_QUERY_LATENCY_EXECUTE, QueryLatencies[NKikimrKqp::QUERY_ACTION_EXECUTE]) \

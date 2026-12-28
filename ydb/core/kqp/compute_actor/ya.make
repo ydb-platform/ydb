@@ -7,6 +7,7 @@ SRCS(
     kqp_compute_events.cpp
     kqp_compute_state.cpp
     kqp_pure_compute_actor.cpp
+    kqp_remote_embedder_stage.cpp
     kqp_scan_common.cpp
     kqp_scan_compute_actor.cpp
     kqp_scan_compute_manager.cpp
@@ -20,6 +21,7 @@ PEERDIR(
     ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/kqp/common/events
+    ydb/core/kqp/common/stats
     ydb/core/kqp/federated_query
     ydb/core/kqp/federated_query/actors/lookup_actor
     ydb/core/kqp/runtime
@@ -40,7 +42,9 @@ PEERDIR(
     ydb/library/yql/providers/solomon/actors
     ydb/library/yql/providers/ydb_external/actors
     ydb/library/yql/providers/yt/async_io
+    ydb/library/yql/public/udf
     ydb/services/udf_store/wasm
+    yql/essentials/minikql
     yql/essentials/public/issue
 )
 

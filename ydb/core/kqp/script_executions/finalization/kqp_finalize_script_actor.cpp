@@ -1,5 +1,6 @@
 #include "kqp_finalize_script_actor.h"
 
+#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/fq/libs/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/federated_query/actors/kqp_federated_query_actors.h>
@@ -9,6 +10,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/datashard/const.h>
 
+#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/library/yql/providers/s3/actors/yql_s3_applicator_actor.h>
 #include <ydb/library/yql/providers/s3/proto/sink.pb.h>
 
@@ -48,15 +50,26 @@ public:
         description.QueryPlanCompressionMethod = artifacts.PlanCompressionMethod;
         description.Issues.AddIssues(artifacts.Issues);
 
-        Register(CreateSaveScriptFinalStatusActor(SelfId(), std::move(Request)));
+        Register(CreateSaveScriptFinalStatusActor(SelfId(), description));
         Become(&TScriptFinalizerActor::FetchState);
     }
 
     STRICT_STFUNC(FetchState,
+        IgnoreFunc(TEvents::TEvWakeup);
         hFunc(TEvSaveScriptFinalStatusResponse, Handle);
     )
 
     void Handle(TEvSaveScriptFinalStatusResponse::TPtr& ev) {
+        if (ev->Get()->Status == Ydb::StatusIds::SUCCESS && ev->Get()->CheckpointGraphIdToCheck) {
+            CheckpointGraphId = std::move(ev->Get()->CheckpointGraphIdToCheck);
+            Send(NYql::NDq::MakeCheckpointStorageID(), new NFq::TEvCheckpointStorage::TEvGetCheckpointsMetadataRequest(CheckpointGraphId,
+                                                           { NFq::ECheckpointStatus::PendingCommit, NFq::ECheckpointStatus::Completed },
+                                                           /* limit */ 1), IEventHandle::FlagTrackDelivery);
+            Schedule(FinalizationTimeout, new TEvents::TEvWakeup(CheckpointLookupTimeoutTag));
+            Become(&TScriptFinalizerActor::CheckpointState);
+            return;
+        }
+
         if (!ev->Get()->ApplicateScriptExternalEffectRequired || ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
             auto& into = *ev->Get();
             Reply(into.Status, into.ExecutionEntryExists, into.FinalStatusAlreadySaved, std::move(into.Issues));
@@ -81,14 +94,47 @@ public:
     }
 
 private:
+    static constexpr ui64 CheckpointLookupTimeoutTag = 1;
+
+    STRICT_STFUNC(CheckpointState,
+        hFunc(NFq::TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse, Handle);
+        sFunc(TEvents::TEvUndelivered, CheckpointLookupFailed);
+        sFunc(TEvents::TEvWakeup, CheckpointLookupFailed);
+    )
+
+    void CheckpointLookupFailed() {
+        Reply(Ydb::StatusIds::UNAVAILABLE, /* executionEntryExists */ true, /* alreadyStopped */ false,
+            { NYql::TIssue("Could not verify the lost runner's checkpoint") });
+    }
+
+    void Handle(NFq::TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse::TPtr& ev) {
+        auto& response = *ev->Get();
+        if (response.Issues) {
+            Reply(Ydb::StatusIds::UNAVAILABLE, /* executionEntryExists */ true, /* alreadyStopped */ false, std::move(response.Issues));
+            return;
+        }
+
+        // A new execution can reuse the graph ID, but always advances its coordinator generation.
+        const auto& checkpoints = response.Checkpoints;
+        if (checkpoints.empty() || checkpoints.front().GraphId != CheckpointGraphId ||
+            checkpoints.front().CheckpointId.CoordinatorGeneration != static_cast<ui64>(LeaseGeneration)) {
+            CheckpointGraphId.clear();
+        }
+
+        Register(CreateSaveScriptFinalStatusActor(SelfId(), Request->Get()->Description, std::move(CheckpointGraphId)));
+        Become(&TScriptFinalizerActor::FetchState);
+    }
+
     STRICT_STFUNC(PrepareState,
         hFunc(TEvents::TEvWakeup, Handle);
         hFunc(TEvDescribeSecretsResponse, Handle);
         hFunc(NFq::TEvents::TEvEffectApplicationResult, Handle);
     )
 
-    void Handle(TEvents::TEvWakeup::TPtr&) {
-        FinishScriptFinalization(Ydb::StatusIds::TIMEOUT, "Script finalization timeout");
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag != CheckpointLookupTimeoutTag) {
+            FinishScriptFinalization(Ydb::StatusIds::TIMEOUT, "Script finalization timeout");
+        }
     }
 
     void FetchSecrets() {
@@ -220,6 +266,7 @@ private:
     const EFinalizationStatus FinalizationStatus;
     const i64 LeaseGeneration = 0;
     TEvScriptFinalizeRequest::TPtr Request;
+    TString CheckpointGraphId;
 
     const TDuration FinalizationTimeout;
     const std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;

@@ -42,7 +42,7 @@ public:
         }
 
         // put blocks
-        SendToBSProxy(GetActorContext(), Info->GroupID, new TEvBlobStorage::TEvBlock(1, numGenerations - 1, TInstant::Max()));
+        SendToBSProxy(GetActorContext(), Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(1, numGenerations - 1, TInstant::Max()));
         auto response = WaitForSpecificEvent<TEvBlobStorage::TEvBlockResult>(&TDiscoverFaultToleranceTest::ProcessUnexpectedEvent);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, NKikimrProto::OK);
 
@@ -65,10 +65,10 @@ public:
                     failedSubgroupDisks += TBlobStorageGroupInfo::TSubgroupVDisks(&Info->GetTopology(), nodeId);
                 }
             }
-            const bool restorable = Info->GetQuorumChecker().CheckFailModelForSubgroup(failedSubgroupDisks);
+            const bool restorable = TBlobStorageGroupInfo::CheckGeometryFailModelForSubgroup(failedSubgroupDisks);
 
             SetFailedDisks(failedDisks);
-            SendToBSProxy(GetActorContext(), Info->GroupID, new TEvBlobStorage::TEvDiscover(tabletId, 0, false, false,
+            SendToBSProxy(GetActorContext(), Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 0, false, false,
                 TInstant::Max(), 0, true));
             auto resp = WaitForSpecificEvent<TEvBlobStorage::TEvDiscoverResult>(&TDiscoverFaultToleranceTest::ProcessUnexpectedEvent);
 
@@ -109,7 +109,7 @@ public:
                     TLogoBlobID::MaxChannel, TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie),
                     disks, false);
 
-            SendToBSProxy(GetActorContext(), Info->GroupID, new TEvBlobStorage::TEvDiscover(tabletId, 0, true, true, TInstant::Max(), 0, true));
+            SendToBSProxy(GetActorContext(), Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 0, true, true, TInstant::Max(), 0, true));
             auto response = WaitForSpecificEvent<TEvBlobStorage::TEvDiscoverResult>(&TDiscoverFaultToleranceTest::ProcessUnexpectedEvent);
 
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, NKikimrProto::OK);

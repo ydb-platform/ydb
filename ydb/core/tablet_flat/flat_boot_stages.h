@@ -43,10 +43,14 @@ namespace NBoot {
 
         }
 
+        void HandlePageCacheReady() {
+            Execute();
+        }
+
     private: /* IStep, boot logic DSL actor interface   */
         void Start() override
         {
-            Execute();
+            Logic->WaitForPageCache(this);
         }
 
         void HandleStep(TIntrusivePtr<IStep>) override
@@ -128,6 +132,7 @@ namespace NBoot {
                 }
 
                 auto &schema = Back->DatabaseImpl->Scheme->Tables.at(se.Table);
+                const bool tierManaged = schema.UsesTiering();
 
                 auto processBundles = [&](TVector<TSwitch::TBundle> &bundles) {
                     for (auto &bundle: bundles) {
@@ -139,17 +144,20 @@ namespace NBoot {
                             // for borrowed parts, otherwise we cannot perform
                             // many important gc tasks without knowing the full
                             // list of blobs.
-                            if (schema.ColdBorrow && !bundle.Deltas && bundle.LargeGlobIds[0].Lead.TabletID() != Back->Tablet) {
+                            if (schema.ColdBorrow && !bundle.Deltas && bundle.PageCollections[0].Label().TabletID() != Back->Tablet) {
                                 Back->DatabaseImpl->Merge(
                                     se.Table,
                                     new NTable::TColdPartStore(
-                                        std::move(bundle.LargeGlobIds),
+                                        std::move(bundle.PageCollections),
                                         std::move(bundle.Legacy),
                                         std::move(bundle.Opaque),
                                         bundle.Epoch));
                                 continue;
                             }
 
+                            if (const ui32 tier = tierManaged ? schema.CompactionPolicy->GetTierForLevel(bundle.Level) : 0) {
+                                Logic->Result().PartTiers.emplace(bundle.PageCollections.front().Label(), tier);
+                            }
                             Pending += Spawn<TBundleLoadStep>(se.Table, bundle);
                         }
                     }

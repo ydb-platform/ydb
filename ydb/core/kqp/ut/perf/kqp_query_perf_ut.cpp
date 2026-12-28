@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -145,46 +146,49 @@ std::tuple<Ydb::TableStats::QueryStats, NYdb::TResultSets> ExecQuery(const TKiki
     }
 }
 
+void CheckReadStages(const Ydb::TableStats::QueryStats& stats, size_t expectedStages, i64 expectedTasks) {
+    NJson::TJsonValue plan;
+    NJson::ReadJsonTree(stats.query_plan(), &plan, true);
+
+    const auto stages = FindPlanStages(plan);
+    UNIT_ASSERT_VALUES_EQUAL_C(stages.size(), expectedStages, stats.query_plan());
+
+    i64 totalTasks = 0;
+    for (const auto& stage : stages) {
+        if (stage.GetMapSafe().contains("Stats")) {
+            totalTasks += stage["Stats"]["Tasks"].GetIntegerSafe();
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL_C(totalTasks, expectedTasks, stats.query_plan());
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpQueryPerf) {
-    Y_UNIT_TEST_TWIN(KvRead, QueryService) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(KvRead, QueryService, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
 
         auto params = TParamsBuilder()
             .AddParam("$key").Uint64(102).Build()
             .Build();
 
-        auto [stats, _] = ExecQuery(kikimr, QueryService, Q1_(R"(
+        auto [stats, results] = ExecQuery(kikimr, QueryService, Q1_(R"(
             DECLARE $key AS Uint64;
 
             SELECT * FROM EightShard
             WHERE Key = $key;
         )"), params);
 
-        // Cerr << stats.query_plan() << Endl;
-
+        CompareYson(R"([[[3];[102u];["Value2"]]])", FormatResultSetYson(results[0]));
+        AssertTableStats(stats, "/Root/EightShard", {.ExpectedReads = 1});
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 1);
 
-        NJson::TJsonValue plan;
-        NJson::ReadJsonTree(stats.query_plan(), &plan, true);
-
-        auto stages = FindPlanStages(plan);
-        UNIT_ASSERT_VALUES_EQUAL(stages.size(), 2);
-
-        i64 totalTasks = 0;
-        for (const auto& stage : stages) {
-            if (stage.GetMapSafe().contains("Stats")) {
-                totalTasks += stage.GetMapSafe().at("Stats").GetMapSafe().at("Tasks").GetIntegerSafe();
-            }
-        }
-
-        UNIT_ASSERT_VALUES_EQUAL(totalTasks, 1);
+        CheckReadStages(stats, NewRbo ? 1 : 2, 1);
     }
 
-    Y_UNIT_TEST_TWIN(RangeLimitRead, QueryService) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(RangeLimitRead, QueryService, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
 
         auto params = TParamsBuilder()
             .AddParam("$from").Int32(1).Build()
@@ -192,7 +196,7 @@ Y_UNIT_TEST_SUITE(KqpQueryPerf) {
             .AddParam("$limit").Uint64(3).Build()
             .Build();
 
-        auto [stats, _] = ExecQuery(kikimr, QueryService, Q1_(R"(
+        auto [stats, results] = ExecQuery(kikimr, QueryService, Q1_(R"(
             DECLARE $from AS Int32;
             DECLARE $to AS Int32;
             DECLARE $limit AS Uint64;
@@ -203,43 +207,34 @@ Y_UNIT_TEST_SUITE(KqpQueryPerf) {
             LIMIT $limit;
         )"), params);
 
-        // Cerr << stats.query_plan() << Endl;
-
+        CompareYson(R"([
+            [[101u];["One"];[1];["Value1"]];
+            [[102u];["Two"];[2];["Value1"]];
+            [[103u];["One"];[3];["Value2"]]
+        ])", FormatResultSetYson(results[0]));
         AssertTableStats(stats, "/Root/Join1", {
             .ExpectedReads = 3,
         });
 
-        // For data query, additional precompute for LIMIT: Min(1001,$limit)
-        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), QueryService ? 1 : 2);
+        // Only legacy data queries materialize Min(1001,$limit) in a separate phase.
+        const bool precompute = !NewRbo && !QueryService;
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), precompute ? 2 : 1);
         for (const auto& phase : stats.query_phases()) {
             UNIT_ASSERT(phase.affected_shards() <= 1);
         }
 
-        NJson::TJsonValue plan;
-        NJson::ReadJsonTree(stats.query_plan(), &plan, true);
-
-        auto stages = FindPlanStages(plan);
-        // TODO: Should be 2/3 stages?
-        UNIT_ASSERT_VALUES_EQUAL(stages.size(), QueryService ? 3 : 4);
-
-        i64 totalTasks = 0;
-        for (const auto& stage : stages) {
-            if (stage.GetMapSafe().contains("Stats")) {
-                totalTasks += stage.GetMapSafe().at("Stats").GetMapSafe().at("Tasks").GetIntegerSafe();
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(totalTasks, QueryService ? 2 : 3);
+        CheckReadStages(stats, NewRbo ? 2 : (QueryService ? 3 : 4), precompute ? 3 : 2);
     }
 
-    Y_UNIT_TEST_TWIN(RangeRead, QueryService) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(RangeRead, QueryService, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
 
         auto params = TParamsBuilder()
             .AddParam("$from").Int32(2).Build()
             .AddParam("$to").Int32(7).Build()
             .Build();
 
-        auto [stats, _] = ExecQuery(kikimr, QueryService, Q1_(R"(
+        auto [stats, results] = ExecQuery(kikimr, QueryService, Q1_(R"(
             DECLARE $from AS Int32;
             DECLARE $to AS Int32;
 
@@ -248,9 +243,13 @@ Y_UNIT_TEST_SUITE(KqpQueryPerf) {
             ORDER BY Key;
         )"), params);
 
-
-        // Cerr << stats.query_plan() << Endl;
-
+        CompareYson(R"([
+            [[103u];["One"];[3];["Value2"]];
+            [[104u];["Two"];[4];["Value2"]];
+            [[105u];["One"];[5];["Value3"]];
+            [[106u];["Two"];[6];["Value3"]];
+            [[107u];["One"];[7];["Value4"]]
+        ])", FormatResultSetYson(results[0]));
         AssertTableStats(stats, "/Root/Join1", {
             .ExpectedReads = 5,
         });
@@ -258,22 +257,9 @@ Y_UNIT_TEST_SUITE(KqpQueryPerf) {
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 2);
 
-        NJson::TJsonValue plan;
-        NJson::ReadJsonTree(stats.query_plan(), &plan, true);
-
-        auto stages = FindPlanStages(plan);
-        UNIT_ASSERT_VALUES_EQUAL(stages.size(), 3);
-
-        i64 totalTasks = 0;
-        for (const auto& stage : stages) {
-            if (stage.GetMapSafe().contains("Stats")) {
-                totalTasks += stage.GetMapSafe().at("Stats").GetMapSafe().at("Tasks").GetIntegerSafe();
-            }
-        }
-
-        // Not implicit limit (1000 rows) for QueryService means no sequential reads.
+        // QueryService has no implicit row limit, so these reads run in parallel.
         // TODO: Consider enabling sequential reads even without rows limit.
-        UNIT_ASSERT_VALUES_EQUAL(totalTasks, QueryService ? 3 : 2);
+        CheckReadStages(stats, NewRbo ? 2 : 3, QueryService ? 3 : 2);
     }
 
     Y_UNIT_TEST_QUAD(IndexLookupJoin, EnableStreamLookup, QueryService) {
@@ -660,8 +646,8 @@ Y_UNIT_TEST_SUITE(KqpQueryPerf) {
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
     }
 
-    Y_UNIT_TEST_TWIN(AggregateToScalar, QueryService) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(AggregateToScalar, QueryService, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
 
         auto params = TParamsBuilder()
             .AddParam("$group").Uint32(1).Build()
@@ -677,7 +663,8 @@ Y_UNIT_TEST_SUITE(KqpQueryPerf) {
 
         CompareYson(R"([[["Anna"];[3800u]]])", FormatResultSetYson(results[0]));
 
-        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
+        AssertTableStats(stats, "/Root/Test", {.ExpectedReads = 2});
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), NewRbo ? 1 : 2);
     }
 
     Y_UNIT_TEST_TWIN(MultiDeleteFromTable, QueryService) {

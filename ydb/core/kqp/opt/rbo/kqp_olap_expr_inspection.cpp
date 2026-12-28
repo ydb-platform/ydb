@@ -83,6 +83,7 @@ void InspectOlapExpressionImpl(const TExprNode::TPtr& node, TOlapFilterInspectio
         InspectOlapExpressionImpl(projections.Input().Ptr(), inspection);
         for (const auto& projectionNode : projections.Projections()) {
             const auto projection = TExprBase(projectionNode).Cast<TKqpOlapProjection>();
+            inspection.ProjectionColumns.emplace_back(projection.ColumnName().StringValue());
             InspectOlapExpressionImpl(projection.OlapOperation().Ptr(), inspection);
         }
         return;

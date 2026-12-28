@@ -1,6 +1,7 @@
 UNITTEST()
 
 SRCS(
+    cs_scan_stats_ut.cpp
     query_plan_ut.cpp
 )
 

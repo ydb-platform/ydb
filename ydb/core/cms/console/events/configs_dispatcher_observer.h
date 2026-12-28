@@ -26,8 +26,6 @@ struct TConfigsDispatcherState {
     EConfigSource ConfigSource = EConfigSource::Unknown;
     TString ConfigSourceLabel;
     TString ConfigurationVersion;
-    bool HasStorageYaml = false;
-    size_t StorageYamlSize = 0;
     bool YamlConfigEnabled = false;
     size_t SubscriptionsCount = 0;
     
@@ -51,10 +49,6 @@ struct TConfigsDispatcherState {
                 break;
         }
         ss << "\nConfigurationVersion: " << ConfigurationVersion;
-        ss << "\nHasStorageYaml: " << (HasStorageYaml ? "yes" : "no");
-        if (HasStorageYaml) {
-            ss << " (" << StorageYamlSize << " bytes)";
-        }
         ss << "\nYamlConfigEnabled: " << YamlConfigEnabled;
         ss << "\nSubscriptionsCount: " << SubscriptionsCount;
         return ss.Str();

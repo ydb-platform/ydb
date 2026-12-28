@@ -56,7 +56,7 @@ public:
     static ui32 GetUsableThreads();
     static ui32 GetPossibleMaxLimitThreads();
     bool NeedLLVM() const;
-    ui32 CalcTasksOptimalCount(const ui32 availableThreadsCount, const std::optional<ui32> previousStageTasksCount) const;
+    ui32 CalcTasksOptimalCount(const ui32 availableThreadsCount, const ui32 nodesCount, const std::optional<ui32> previousStageTasksCount) const;
 };
 
 }

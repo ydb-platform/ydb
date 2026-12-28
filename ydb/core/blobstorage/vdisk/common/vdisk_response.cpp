@@ -4,6 +4,8 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
 #include <util/system/datetime.h>
 
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_VDISK_CHUNKS
 
 namespace NKikimr {
@@ -11,7 +13,6 @@ namespace NKikimr {
 template <class TRecord>
 void ReportResponse(const TRecord& record, const TCommonHandleClass& handleClass, const TIntrusivePtr<TVDiskContext>& vCtx);
 void LogOOSStatus(ui32 flags, const TLogoBlobID& blobId, const TString& vDiskLogPrefix, std::atomic<ui32>& curFlags);
-void UpdateMonOOSStatus(ui32 flags, const std::shared_ptr<NMonGroup::TOutOfSpaceGroup>& monGroup);
 void UpdateMonResponseStatus(NKikimrProto::EReplyStatus status, const TCommonHandleClass& handleClass, const std::shared_ptr<NMonGroup::TResponseStatusGroup>& monGroup);
 
 void SendVDiskResponse(const TActorContext &ctx, const TActorId &recipient, IEventBase *ev, ui64 cookie, const TIntrusivePtr<TVDiskContext>& vCtx, const TCommonHandleClass& handleClass) {
@@ -39,6 +40,22 @@ void SendVDiskResponse(const TActorContext &ctx, const TActorId &recipient, IEve
                 HANDLE_EVENT(TEvBlobStorage::TEvVCollectGarbageResult)
 #undef HANDLE_EVENT
         }
+
+        // The epoch must be read here, after the effect of the request has become visible in Hull.
+        switch (ev->Type()) {
+#define HANDLE_EVENT(T) \
+            case TEvBlobStorage::T::EventType: \
+                static_cast<TEvBlobStorage::T *>(ev)->Record.SetRecoveryEpoch(vCtx->GetRecoveryEpoch()); \
+                break;
+
+            HANDLE_EVENT(TEvVPutResult)
+            HANDLE_EVENT(TEvVMultiPutResult)
+            HANDLE_EVENT(TEvVGetResult)
+            HANDLE_EVENT(TEvVBlockResult)
+            HANDLE_EVENT(TEvVCollectGarbageResult)
+            HANDLE_EVENT(TEvVStatusResult)
+#undef HANDLE_EVENT
+        }
     }
 
     switch (ev->Type()) {
@@ -56,6 +73,7 @@ void SendVDiskResponse(const TActorContext &ctx, const TActorId &recipient, IEve
         HANDLE_EVENT(TEvVPatchFoundParts)
         HANDLE_EVENT(TEvVPatchXorDiffResult)
         HANDLE_EVENT(TEvVPatchResult)
+        HANDLE_EVENT(TEvVMovedPatchResult)
 
 #undef HANDLE_EVENT
 
@@ -64,7 +82,7 @@ void SendVDiskResponse(const TActorContext &ctx, const TActorId &recipient, IEve
             break;
     }
 
-    auto event = std::make_unique<IEventHandle>(recipient, ctx.SelfID, ev, IEventHandle::MakeFlags(channel, 0), cookie);
+    auto event = IEventHandle::CreateUnique(recipient, ctx.SelfID, ev, IEventHandle::MakeFlags(channel, 0), cookie);
     if (TEvVResultBase *base = dynamic_cast<TEvVResultBase *>(ev)) {
         base->FinalizeAndSend(ctx, std::move(event));
     } else {
@@ -173,22 +191,37 @@ void UpdateMonOOSStatus(ui32 flags, const std::shared_ptr<NMonGroup::TOutOfSpace
     if (!monGroup) {
         return;
     }
-    if (!(flags & NKikimrBlobStorage::StatusIsValid)) {
+    using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
+    const std::optional<TColor::E> color = StatusFlagToValidSpaceColor(flags);
+    if (!color) {
         return;
     }
 
-    if (flags & NKikimrBlobStorage::StatusDiskSpaceRed) {
-        monGroup->ResponsesWithDiskSpaceRed().Inc();
-    } else if (flags & NKikimrBlobStorage::StatusDiskSpaceOrange) {
-        monGroup->ResponsesWithDiskSpaceOrange().Inc();
-    } else if (flags & NKikimrBlobStorage::StatusDiskSpaceLightOrange) {
-        monGroup->ResponsesWithDiskSpaceLightOrange().Inc();
-    } else if (flags & NKikimrBlobStorage::StatusDiskSpacePreOrange) {
-        monGroup->ResponsesWithDiskSpacePreOrange().Inc();
-    } else if (flags & NKikimrBlobStorage::StatusDiskSpaceYellowStop) {
-        monGroup->ResponsesWithDiskSpaceYellowStop().Inc();
-    } else if (flags & NKikimrBlobStorage::StatusDiskSpaceLightYellowMove) {
-        monGroup->ResponsesWithDiskSpaceLightYellowMove().Inc();
+    switch (*color) {
+        case TColor::BLACK:
+        case TColor::RED:
+            monGroup->ResponsesWithDiskSpaceRed().Inc();
+            break;
+        case TColor::ORANGE:
+            monGroup->ResponsesWithDiskSpaceOrange().Inc();
+            break;
+        case TColor::PRE_ORANGE:
+            monGroup->ResponsesWithDiskSpacePreOrange().Inc();
+            break;
+        case TColor::LIGHT_ORANGE:
+            monGroup->ResponsesWithDiskSpaceLightOrange().Inc();
+            break;
+        case TColor::YELLOW:
+            monGroup->ResponsesWithDiskSpaceYellowStop().Inc();
+            break;
+        case TColor::LIGHT_YELLOW:
+            monGroup->ResponsesWithDiskSpaceLightYellowMove().Inc();
+            break;
+        case TColor::CYAN:
+        case TColor::GREEN:
+        case NKikimrBlobStorage::TPDiskSpaceColor_E_TPDiskSpaceColor_E_INT_MIN_SENTINEL_DO_NOT_USE_:
+        case NKikimrBlobStorage::TPDiskSpaceColor_E_TPDiskSpaceColor_E_INT_MAX_SENTINEL_DO_NOT_USE_:
+            break;
     }
 }
 

@@ -3,6 +3,7 @@ YQL_LIBRARY()
 SRCS(
     kqp_opt_log_effects.cpp
     kqp_opt_log_extract.cpp
+    kqp_opt_log_fulltext_index.cpp
     kqp_opt_log_helpers.cpp
     kqp_opt_log_join.cpp
     kqp_opt_log_indexes.cpp

@@ -18,7 +18,7 @@ NJson::TJsonValue LoadJsonResource(TStringBuf filename) {
 }
 
 std::unique_ptr<TUdfMeta> LoadDefaultUdfMeta() {
-    auto json = LoadJsonResource("udfs_basic.json");
+    auto json = LoadJsonResource("/fastcheck/udfs_basic.json");
     return ParseUdfMeta(json);
 }
 

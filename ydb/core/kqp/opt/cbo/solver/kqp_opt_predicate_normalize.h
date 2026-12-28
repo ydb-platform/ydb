@@ -1,7 +1,11 @@
 #pragma once
 
+#include "kqp_opt_constant_expr.h"
+
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
+
+#include <optional>
 
 namespace NKikimr::NKqp {
 
@@ -31,6 +35,7 @@ enum class EPredicateKind : ui8 {
     NonAttribute, // neither side is a column
     NonConstant,  // column vs a non-constant expression
     Parameter,    // column vs an expression with parameters
+    ParameterSet, // column IN a list parameter, the list size is unknown
     MergedRanges, // comparisons on one attribute, the column is in the union of Ranges
     NullCheck,    // IS NOT NULL on a column, IS NULL under NOT
     Unknown,      // a predicate the builder does not recognize; kept so that an Or or a key match does not lose it
@@ -57,6 +62,7 @@ struct TTreeNode {
     TString ColumnType;
     TMaybe<TString> TableAlias;
     TPredicateRange Range;      // Comparison with a literal value
+    bool DistinctPreserved = true; // no many-to-one cast on the attribute side, so the column's NDV and histogram apply
 
     // For MergedRanges
     TVector<TPredicateRange> Ranges;                   // disjoint, sorted; empty when an And intersection is empty
@@ -69,7 +75,8 @@ struct TColumnStatisticsUsedMembers {
     struct TColumnStatisticsUsedMember {
         enum _ : ui32 {
             EEquality,
-            EInequality
+            EInequality,
+            EParameterEquality
         };
 
         TColumnStatisticsUsedMember(TCoMember member, ui32 predicateType)
@@ -89,12 +96,22 @@ struct TColumnStatisticsUsedMembers {
         Data.emplace_back(std::move(member), TColumnStatisticsUsedMember::EInequality);
     }
 
+    void AddParameterEquality(const TCoMember& member) {
+        Data.emplace_back(std::move(member), TColumnStatisticsUsedMember::EParameterEquality);
+    }
+
     TVector<TColumnStatisticsUsedMember> Data{};
 };
 
 namespace NPredicateTree {
 
 TMaybe<TString> IsAttribute(const TExprBase& input);
+
+// False when the attribute expression goes through a SafeCast that can map distinct values to one
+bool PreservesDistinctValues(const TExprBase& input);
+
+// Precision and scale of a (possibly optional) Decimal type
+bool GetDecimalParams(const NYql::TTypeAnnotationNode* type, ui8& precision, ui8& scale);
 
 EInequalityPredicateType GetOppositePredicateType(EInequalityPredicateType predicate);
 
@@ -115,11 +132,30 @@ public:
         bool collectMemberEqualities = false,
         bool collectConstantMembers = false
     )
+        : TPredicateTreeBuilder({}, std::move(stats), collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
+    {}
+
+    TPredicateTreeBuilder(
+        TUdfFoldingCheck canFoldUdfs,
+        std::shared_ptr<TOptimizerStatistics> stats,
+        bool collectColumnsStatUsedMembers = false,
+        bool collectMemberEqualities = false,
+        bool collectConstantMembers = false
+    )
         : Stats(std::move(stats))
+        , CanFoldUdfs(std::move(canFoldUdfs))
         , CollectColumnsStatUsedMembers(collectColumnsStatUsedMembers)
         , CollectMemberEqualities(collectMemberEqualities)
         , CollectConstantMembers(collectConstantMembers)
     {}
+
+    bool IsConstant(const TExprBase& expr) const {
+        return IsConstantExpr(expr.Ptr(), true, CanFoldUdfs);
+    }
+
+    bool IsConstantWithParams(const TExprBase& expr) const {
+        return IsConstantExprWithParams(expr.Ptr(), CanFoldUdfs);
+    }
 
     // Builds the predicate tree and collects members as configured.
     std::shared_ptr<TTreeNode> Build(const TExprBase& input);
@@ -204,10 +240,11 @@ protected:
         bool underNot = false
     );
 
-    void CollectColumnStatsUsedMember(const TExprBase& attribute, bool equality);
+    void CollectColumnStatsUsedMember(const TExprBase& attribute, ui32 predicateType);
 
 private:
     std::shared_ptr<TOptimizerStatistics> Stats;
+    TUdfFoldingCheck CanFoldUdfs;
 
     bool CollectColumnsStatUsedMembers = false;
     TColumnStatisticsUsedMembers ColumnStatsUsedMembers{};
@@ -221,7 +258,7 @@ private:
 
 // The key ranges the extractor would build for a key, predicted on the normalized predicate tree, so that the
 // candidates can be scored and costed without building their ranges.
-struct TKeyMatch {
+struct TKeyRangeMatch {
     size_t PointPrefixLen = 0;
     size_t UsedPrefixLen = 0;
     TMaybe<size_t> ExpectedMaxRanges;
@@ -229,8 +266,20 @@ struct TKeyMatch {
 
     // The part of the predicate the ranges enforce, null if none
     std::shared_ptr<TTreeNode> Consumed;
+    // The part of the predicate pinning the first len key columns, for len up to PointPrefixLen.
+    // Also null where the conjuncts would misstate the rows of the points: several conjuncts intersected on a column,
+    // or disjuncts sharing points.
+    TVector<std::shared_ptr<TTreeNode>> PointConsumed;
+    // The ranges as tuples over the used key prefix when every bound is a literal
+    std::optional<TVector<TVector<TPredicateRange>>> Tuples;
+    // Points of the point prefix; an upper bound when disjuncts overlap
+    size_t PointRanges = 0;
 };
 
-TKeyMatch MatchKey(const std::shared_ptr<TTreeNode>& node, const TVector<TString>& keyColumns, const TMaybe<size_t>& maxRanges);
+TKeyRangeMatch MatchKey(const std::shared_ptr<TTreeNode>& node, const TVector<TString>& keyColumns, const TMaybe<size_t>& maxRanges);
+
+std::shared_ptr<TTreeNode> PointPrefixConsumed(const TKeyRangeMatch& match, size_t len);
+
+TString RangesToString(const TKeyRangeMatch& match);
 
 } // namespace NKikimr::NKqp

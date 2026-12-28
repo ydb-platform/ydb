@@ -21,7 +21,7 @@ using TRow = std::array<i64, 3>;
 struct TMergeTest {
     TScopedAlloc Alloc;
     TTypeEnvironment TypeEnv;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TMultiType* InputType;
     TInstant StartTs;

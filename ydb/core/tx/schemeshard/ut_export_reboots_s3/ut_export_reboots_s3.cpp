@@ -943,7 +943,6 @@ Y_UNIT_TEST_SUITE(TExportToS3WithRebootsTests) {
             TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
             {
                 TInactiveZone inactive(activeZone);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
                 NACLib::TDiffACL diffACL;
                 diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "user0@builtin");
@@ -988,7 +987,6 @@ Y_UNIT_TEST_SUITE(TExportToS3WithRebootsTests) {
             TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
             {
                 TInactiveZone inactive(activeZone);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
                 NACLib::TDiffACL diffACL;
                 diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "user0@builtin");
@@ -1037,7 +1035,6 @@ Y_UNIT_TEST_SUITE(TExportToS3WithRebootsTests) {
             TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
             {
                 TInactiveZone inactive(activeZone);
-                runtime.GetAppData().FeatureFlags.SetEnableSysViewPermissionsExport(true);
 
                 NACLib::TDiffACL diffACL;
                 diffACL.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "user0@builtin");

@@ -39,12 +39,5 @@ TStatistic GetLogBatch(uint64_t logOffset, std::vector<TLogMessage>& logBatch, u
 TValue BuildLogBatchValue(const std::vector<TLogMessage>& logBatch);
 TStatus WriteLogBatch(TTableClient& tableClient, const std::string& table, const std::vector<TLogMessage>& logBatch,
                    const TRetryOperationSettings& retrySettings);
-TDuration MeasureBulkUpsertWallTime(
-    TTableClient& tableClient,
-    const std::string& table,
-    uint64_t logOffset,
-    uint32_t idOffset,
-    const TBulkUpsertSettings& settings,
-    size_t batchSize = BULK_UPSERT_BATCH_SIZE);
 TStatistic Select(TTableClient& client, const std::string& path);
 void DropTable(TTableClient& client, const std::string& path);

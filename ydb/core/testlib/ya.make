@@ -1,5 +1,8 @@
 LIBRARY()
 
+# Discard .debug_aranges to avoid DWARF32 relocation overflow
+INCLUDE(${ARCADIA_ROOT}/ydb/apps/ydbd/fix_large_binary_linkage.inc)
+
 SRCS(
     actor_helpers.cpp
     actor_helpers.h
@@ -77,7 +80,6 @@ PEERDIR(
     ydb/core/testlib/actors
     ydb/core/testlib/basics
     ydb/core/testlib/tablet_helpers
-    ydb/core/tx/cdc_aggregator/tablet
     ydb/core/tx/columnshard
     ydb/core/tx/conveyor/service
     ydb/core/tx/conveyor/usage
@@ -130,6 +132,7 @@ PEERDIR(
     ydb/services/replication
     ydb/services/scheme_secret
     ydb/services/tablet
+    ydb/services/workload_manager/registry
     ydb/services/workload_manager/service
     ydb/services/ydb
     ydb/services/ymq

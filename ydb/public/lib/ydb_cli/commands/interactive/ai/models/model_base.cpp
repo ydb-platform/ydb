@@ -29,13 +29,9 @@ TModelBase::TResponse TModelBase::HandleMessages(const std::vector<TMessage>& me
     requestJsonWriter.WriteJsonValue(&ChatCompletionRequest);
     auto request = requestJsonWriter.Str();
 
-    if (onStartWaiting) {
-        onStartWaiting();
-    }
-
     auto response = [&]() {
         try {
-            auto res = HttpExecutor.Post(std::move(request));
+            auto res = HttpExecutor.Post(std::move(request), onStartWaiting);
             if (onFinishWaiting) {
                 onFinishWaiting();
             }

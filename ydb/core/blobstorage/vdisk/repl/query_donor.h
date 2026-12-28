@@ -93,9 +93,15 @@ namespace NKikimr {
             auto& result = Result->Record;
             for (const auto& item : ev->Get()->Record.GetResult()) {
                 const ui64 index = item.GetCookie();
-                Y_DEBUG_ABORT_UNLESS(UnresolvedItems[index]);
+                if (!item.HasCookie() || index >= result.ResultSize() || !UnresolvedItems.Get(index)) {
+                    continue;
+                }
 
                 auto *res = result.MutableResult(index);
+                if (LogoBlobIDFromLogoBlobID(item.GetBlobID()) != LogoBlobIDFromLogoBlobID(res->GetBlobID()) ||
+                        !ev->Get()->IsPayloadIdValid(item)) {
+                    continue;
+                }
 
                 if (item.GetStatus() == NKikimrProto::OK) {
                     const bool keep = res->GetKeep();
@@ -124,7 +130,7 @@ namespace NKikimr {
         void PassAway() override {
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_VDISK_GET, "Finished query",
                 {"selfId", SelfId()});
-            Send(ParentId, new TEvents::TEvGone);
+            Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             SendVDiskResponse(TActivationContext::AsActorContext(), Sender, Result.release(), Cookie, VCtx, Query->Record.GetHandleClass());
             TActorBootstrapped::PassAway();
         }

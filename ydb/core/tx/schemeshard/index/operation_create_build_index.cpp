@@ -352,8 +352,14 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
                 Y_ENSURE(!indexColumns.KeyColumns.empty());
                 indexDataColumns.insert(indexColumns.KeyColumns.back());
             }
-            result.push_back(createImplTable(CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), indexLevelTableDesc)));
-            result.push_back(createImplTable(CalcVectorKmeansTreePostingImplTableDesc(tableInfo, tableInfo->PartitionConfig(), indexDataColumns, indexPostingTableDesc)));
+            auto level = CalcVectorKmeansTreeLevelImplTableDesc(tableInfo->PartitionConfig(), indexLevelTableDesc);
+            auto posting = CalcVectorKmeansTreePostingImplTableDesc(tableInfo, tableInfo->PartitionConfig(), indexDataColumns, indexPostingTableDesc);
+            if (indexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw && !prefixVectorIndex && !forReplication) {
+                ConfigureHnswPostingPartitions(tableInfo, indexDesc.GetHnswIndexDescription().GetSettings(),
+                    GetHnswPostingPartitionLimit(*domainInfo, level), posting);
+            }
+            result.push_back(createImplTable(std::move(level)));
+            result.push_back(createImplTable(std::move(posting)));
             if (prefixVectorIndex) {
                 const THashSet<TString> prefixColumns{indexDesc.GetKeyColumnNames().begin(), indexDesc.GetKeyColumnNames().end() - 1};
                 result.push_back(createImplTable(CalcVectorKmeansTreePrefixImplTableDesc(

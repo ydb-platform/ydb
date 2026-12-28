@@ -1,5 +1,7 @@
 PY2TEST()
 
+WITHOUT_LICENSE_TEXTS()
+
 PEERDIR(
     contrib/deprecated/python/scandir
 )

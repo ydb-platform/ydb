@@ -3,6 +3,75 @@ import json
 
 from build.plugins.lib.nots.package_manager.lockfile import Lockfile, PnpmLockfileHelper
 from build.plugins.lib.nots.package_manager import lockfile as lockfile_module
+from build.plugins.lib.nots.package_manager.package_manager import PackageManager
+
+
+@pytest.mark.parametrize(
+    "lockfile_section",
+    [
+        {"importers": {".": {"dependencies": {"pkg": {"specifier": "link:../pkg"}}}}},
+        {"importers": {".": {"dependencies": {"pkg": {"specifier": "workspace:../pkg", "version": "link:../pkg"}}}}},
+        {"snapshots": {"pkg@1.2.3": {"optionalDependencies": {"peer": "link:../peer"}}}},
+        {"snapshots": {"pkg@1.2.3(peer@link:../peer)": {}}},
+        {"packages": {"@scope/pkg@link:../pkg": {}}},
+    ],
+)
+def test_lockfile_rejects_link_dependencies(tmp_path, lockfile_section):
+    path = tmp_path / "pnpm-lock.yaml"
+    path.write_text(json.dumps({"lockfileVersion": "9.0", **lockfile_section}))
+
+    with pytest.raises(ValueError, match="unsupported protocol in '.*link:") as error:
+        Lockfile.load(str(path))
+    assert "`ya tool nots install --lockfile-only`" in str(error.value)
+
+
+def test_lockfile_accepts_workspace_dependency_resolved_to_file(tmp_path):
+    path = tmp_path / "pnpm-lock.yaml"
+    importer = {"dependencies": {"pkg": {"specifier": "workspace:../pkg", "version": "file:../pkg"}}}
+    path.write_text(json.dumps({"lockfileVersion": "9.0", "importers": {".": importer}}))
+
+    assert Lockfile.load(str(path)).get_importers() == {".": importer}
+
+
+def test_local_peers_include_transitive_and_overridden_directories(tmp_path):
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text('{"dependencies": {"direct": "workspace:../direct"}}')
+    (project / "pnpm-lock.yaml").write_text(
+        """lockfileVersion: '9.0'
+overrides: {indirect: 'file:../replacement'}
+importers:
+  .:
+    dependencies:
+      direct: {specifier: 'workspace:../direct', version: 'file:../direct'}
+packages:
+  direct@file:../direct: {resolution: {type: directory, directory: ../direct}}
+  indirect@file:../replacement: {resolution: {type: directory, directory: ../replacement}}
+  other@1.0.0: {resolution: {integrity: sha512-test}}
+snapshots:
+  direct@file:../direct:
+    dependencies: {indirect: 'file:../replacement'}
+"""
+    )
+
+    assert PackageManager(str(project), module_path="app").get_local_peers() == ["direct", "replacement"]
+
+
+@pytest.mark.parametrize(("has_deps", "local_cli"), [(False, False), (True, True)])
+def test_prepare_deps_validates_existing_lockfile_without_fetching_tarballs(tmp_path, has_deps, local_cli):
+    sources = tmp_path / "project"
+    sources.mkdir()
+    (sources / "pnpm-lock.yaml").write_text(
+        'lockfileVersion: "9.0"\noverrides:\n  dep: link:../dep\n'
+    )
+    pm = PackageManager(str(sources), module_path="project")
+
+    with pytest.raises(ValueError, match="pnpm-lock.yaml: overrides.dep .*link:") as error:
+        pm.calc_prepare_deps_inouts_and_resources("__tarballs__", has_deps, local_cli)
+    if not has_deps:
+        assert (
+            "If the project has no dependencies or overrides, remove the stale pnpm-lock.yaml." in str(error.value)
+        )
 
 
 @pytest.mark.parametrize("version", ["9.0", 9.0])
@@ -35,17 +104,16 @@ def test_lockfile_rejects_missing_version(tmp_path, data):
 
 
 @pytest.mark.parametrize(
-    "snapshot, package_id, name",
+    "snapshot, package_id",
     [
-        ("pkg@1.2.3", "pkg@1.2.3", "pkg"),
-        ("@scope/pkg@1.2.3", "@scope/pkg@1.2.3", "@scope/pkg"),
-        ("pkg@1.2.3(peer@4.5.6)", "pkg@1.2.3", "pkg"),
-        ("@scope/pkg@1.2.3(@peer/a@2.0.0)(b@3.0.0(@peer/nested@4.0.0))", "@scope/pkg@1.2.3", "@scope/pkg"),
+        ("pkg@1.2.3", "pkg@1.2.3"),
+        ("@scope/pkg@1.2.3", "@scope/pkg@1.2.3"),
+        ("pkg@1.2.3(peer@4.5.6)", "pkg@1.2.3"),
+        ("@scope/pkg@1.2.3(@peer/a@2.0.0)(b@3.0.0(@peer/nested@4.0.0))", "@scope/pkg@1.2.3"),
     ],
 )
-def test_v9_package_ids_keep_peer_contexts_separate(snapshot, package_id, name):
+def test_v9_package_ids_keep_peer_contexts_separate(snapshot, package_id):
     assert PnpmLockfileHelper.package_id_from_snapshot_id(snapshot) == package_id
-    assert PnpmLockfileHelper.package_name_from_package_id(package_id) == name
 
 
 def test_get_importers_does_not_convert_legacy_root_dependencies():

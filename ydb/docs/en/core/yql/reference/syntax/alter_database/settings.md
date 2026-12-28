@@ -1,5 +1,7 @@
 # Change database settings
 
+{% include [alter-database-experimental-warning](../../../../_includes/alter-database-experimental-warning.md) %}
+
 Changes database settings. Only a database administrator can perform this operation.
 
 ## Syntax

@@ -179,7 +179,8 @@ class TNeumannJoinTable : public NNonCopyable::TMoveOnly {
         const size_t nTuples = static_cast<size_t>(BuildData_.NTuples);
         for (; resumeIndex < nTuples; ++resumeIndex) {
             consume(TSingleTuple{
-                BuildData_.PackedTuples.data() + resumeIndex * RowWidth_,
+                // MarkUsed and the unmatched-row scan use the table's order, including inline rows.
+                Table_.PackedRow(resumeIndex),
                 BuildData_.Overflow.data()
             });
             if (isFull()) {

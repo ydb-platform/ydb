@@ -35,6 +35,8 @@ DEPENDS(
     yql/essentials/udfs/test/test_import
 )
 DATA(
+    arcadia/yql/essentials/data/language/features.json
+    arcadia/yql/essentials/data/language/langver.json
     arcadia/yql/essentials/tests/sql/minirun # python files
     arcadia/yql/essentials/tests/sql/suites
 )

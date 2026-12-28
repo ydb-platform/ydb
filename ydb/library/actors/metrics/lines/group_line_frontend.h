@@ -209,6 +209,10 @@ namespace NActors {
                 .ReadRange = &TGroupLineFrontend<TDescriptor, TStoragePolicy>::ReadRange,
                 .Fields = Fields,
                 .ReadNumericRange = &ReadNumericRange,
+                .StorageFormat = []<size_t... I>(std::index_sequence<I...>) {
+                    return MetricStorageFormat<TGroupLineFrontend, typename TField<I>::TValueType...>();
+                }(Indices),
+                .TimestampStep = MetricTimestampStep<TStoragePolicy>(),
             };
             return descriptor;
         }

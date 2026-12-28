@@ -1,0 +1,1 @@
+PRAGMA Kikimr.OptEnableOlapPushdownAggregate = "true";PRAGMA Kikimr.OptEnableOlapProvideComputeSharding = "true";SELECT level, COUNT(*) AS c FROM `/Root/olapStore/olapTable` GROUP BY level ORDER BY level

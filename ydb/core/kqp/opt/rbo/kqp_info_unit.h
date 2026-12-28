@@ -83,6 +83,8 @@ private:
 using TInfoUnitId = ui32;
 using TUnorderedIUs = NPrivate::TAdaptiveBitSetStorage;
 
+class TPlanSnapshotAccess;
+
 // IDs are array indices in one plan. Add creates a new logical definition even
 // when its name already exists. Names are not binding-lookup keys or final
 // output labels. For Read outputs, ColumnName is the physical source column.
@@ -102,7 +104,7 @@ public:
         return Add(TInfoUnit("", std::move(label)), prefix);
     }
 
-    // A fresh binding for the same value, e.g. at a Replicate port. A temporary
+    // A fresh binding for the same value, e.g. at a Replicate output. A temporary
     // keeps its annotation under the new ID; other labels are copied.
     TInfoUnitId AddCopy(TInfoUnitId source) {
         Y_ENSURE(source < Entries_.size(), "Unknown information-unit ID " << source);
@@ -180,6 +182,9 @@ public:
     }
 
 private:
+    // A pre-CBO snapshot restores entries, annotations and counters exactly.
+    friend class TPlanSnapshotAccess;
+
     struct TEntry {
         TInfoUnit InfoUnit;
         // The generation prefix, engaged only for temporaries.

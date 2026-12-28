@@ -9,6 +9,7 @@
 #include <util/system/event.h>
 
 #include <chrono>
+#include <future>
 #include <optional>
 #include <thread>
 
@@ -325,6 +326,58 @@ Y_UNIT_TEST(CloseReasonCommandsAreCompleteAndDeduplicated) {
 }
 
 }
+
+Y_UNIT_TEST_SUITE(QuerySessionPool) {
+
+    Y_UNIT_TEST(DeadlineCallbackRunsOutsidePoolLock) {
+        struct TWaiter final: NSessionPool::IGetSessionCtx {
+            NThreading::TPromise<EStatus> Promise = NThreading::NewPromise<EStatus>();
+
+            TDeadline GetDeadline() const override {
+                return TDeadline::Now();
+            }
+
+            void ScheduleOnDeadlineWaiterCleanup() override {
+                // The test drives deadline cleanup directly, without the periodic task.
+            }
+
+            void ReplyError(TStatus status) override {
+                Promise.SetValue(status.GetStatus());
+            }
+
+            void ReplySessionToUser(TKqpSessionCommon*) override {
+                UNIT_FAIL("Unexpected idle session");
+            }
+
+            void ReplyNewSession() override {
+                UNIT_FAIL("Unexpected session creation");
+            }
+        };
+
+        NSessionPool::TSessionPool pool(1);
+        pool.IncrementActiveCounterUnsafe();
+        auto waiter = std::make_unique<TWaiter>();
+        auto result = waiter->Promise.GetFuture();
+        pool.GetSession(std::move(waiter));
+        UNIT_ASSERT(!result.IsReady());
+
+        std::future<void> next;
+        bool returnedDuringCallback = false;
+        result.Subscribe([&](const auto&) {
+            // A direct call would deadlock the test on regression. Join only after cleanup.
+            next = std::async(std::launch::async, [&pool] {
+                pool.GetSession(std::make_unique<TWaiter>());
+            });
+            returnedDuringCallback = next.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        });
+
+        pool.ClearOldWaiters();
+        UNIT_ASSERT(result.GetValue() == EStatus::CLIENT_RESOURCE_EXHAUSTED);
+        next.get();
+        UNIT_ASSERT_C(returnedDuringCallback, "GetSession blocked until the deadline callback returned");
+    }
+
+} // Y_UNIT_TEST_SUITE(QuerySessionPool)
 
 Y_UNIT_TEST_SUITE(QuerySessionStatusInterception) {
 

@@ -1986,6 +1986,28 @@ Y_UNIT_TEST(TestDecimalComparisonBlocks) {
     RunComparisonCasesBlocks("GreaterOrEqual", greaterOrEqualCases);
 }
 
+Y_UNIT_TEST(TestDecimalComparisonNullableOffsets) {
+    using TOptionalLeft = TMaybe<NTest::TDecimalLiteral<3, 2>>;
+    using TOptionalRight = TMaybe<NTest::TDecimalLiteral<5, 4>>;
+    const TVector<TOptionalLeft> leftArray{Nothing(), TOptionalLeft{123}};
+    const TOptionalLeft leftScalar{123};
+    const TVector<TOptionalRight> rightArray{Nothing(), TOptionalRight{12300}};
+    const TOptionalRight rightScalar{12300};
+    const TVector<TMaybe<bool>> expected{Nothing(), true};
+
+    const auto run = [](TSetup<false>& setup, TRuntimeNode leftNode, TRuntimeNode rightNode) {
+        auto& builder = *setup.PgmBuilder;
+        const auto shape = GetResultShape({leftNode.GetStaticType(), rightNode.GetStaticType()});
+        const auto resultType = builder.NewBlockType(
+            builder.NewOptionalType(builder.NewDataType(NUdf::TDataType<bool>::Id)), shape);
+        return builder.BlockFunc("Equals", resultType, {leftNode, rightNode});
+    };
+
+    TBlockHelper().TestKernelFuzzied(leftArray, rightScalar, expected, run);
+    TBlockHelper().TestKernelFuzzied(leftScalar, rightArray, expected, run);
+    TBlockHelper().TestKernelFuzzied(leftArray, rightArray, expected, run);
+}
+
 Y_UNIT_TEST_LLVM(TestComparesWithIntegral) {
     TSetup<LLVM> setup;
     TProgramBuilder& pb = *setup.PgmBuilder;

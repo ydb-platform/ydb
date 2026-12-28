@@ -11,6 +11,7 @@
 #include <util/generic/vector.h>
 #include <util/generic/string.h>
 #include <util/generic/hash.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 extern "C" {
 #include <yql/essentials/parser/pg_wrapper/postgresql/src/include/catalog/pg_type_d.h>
@@ -564,7 +565,7 @@ size_t AddValue(const TMutableColumnPtr& column, const TCell& cell, NScheme::TTy
         auto typeId = type.GetTypeId();
         if (typeId == NScheme::NTypeIds::Pg) {
             // TODO: support pg types
-            Y_ABORT_UNLESS(false, "pg types are not supported");
+            YDB_ABORT_UNLESS_OR_THROW(false, "pg types are not supported");
         } else if (typeId == NScheme::NTypeIds::Decimal) {
             AddDecimal(column, cell);
         } else {

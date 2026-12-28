@@ -12,21 +12,44 @@
 
 namespace NKikimr::NOlap {
 
+bool TChangesWithAppend::ShouldCancel(const TColumnEngineForLogs& engine) const {
+    for (const auto& portion : GetPortionsToAccess()) {
+        const auto truncate = engine.GetGranuleVerified(portion->GetPathId()).GetLastTruncate();
+        if (!truncate) {
+            continue;
+        }
+        const auto& appearance = portion->GetAppearanceSnapshotVerified();
+        if (appearance <= *truncate) {
+            YDB_LOG_INFO("truncate invalidated an input portion",
+                {"pathId", portion->GetPathId()},
+                {"portionId", portion->GetPortionId()},
+                {"appearance", appearance},
+                {"truncate", *truncate});
+            return true;
+        }
+    }
+    return false;
+}
+
 void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
     THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
-    auto schemaPtr = context.EngineLogs.GetVersionedIndex().GetLastSchema();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {
         YDB_LOG_VERIFY(FetchedDataAccessors);
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
         PortionsToMove.ApplyOnExecute(self, context, *FetchedDataAccessors);
     }
-    const auto predRemoveDroppedTable = [self](const TWritePortionInfoWithBlobsResult& item) {
+    const auto predRemoveDroppedTable = [this, self](const TWritePortionInfoWithBlobsResult& item) {
         auto& portionInfo = item.GetPortionResult();
         if (!!self && !self->TablesManager.HasTable(portionInfo.GetPortionInfo().GetPathId(), false)) {
             YDB_LOG_WARN("",
                 {"event", "skip_inserted_data"},
                 {"reason", "table_removed"},
                 {"pathId", portionInfo.GetPortionInfo().GetPathId()});
+            // The successful write batch still records Keep for these blobs, but no portion will own them.
+            for (const auto& blob : item.GetBlobs()) {
+                BlobsAction.GetRemoving(blob.GetOperator()->GetStorageId())->DeclareRemove(static_cast<TTabletId>(self->TabletID()),
+                    blob.GetBlobIdVerified());
+            }
             return true;
         } else {
             return false;
@@ -37,7 +60,8 @@ void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self,
         const auto& portionInfo = portionInfoWithBlobs.GetPortionResult().GetPortionInfoPtr();
         YDB_LOG_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second,
             {"portionInfo", portionInfo->DebugString(true)});
-        portionInfoWithBlobs.GetPortionResult().SaveToDatabase(context.DBWrapper, schemaPtr->GetIndexInfo().GetPKFirstColumnId(), false);
+        context.EngineLogs.GetGranuleVerified(portionInfo->GetPathId()).AppendPortionOnExecute(context.DBWrapper,
+            portionInfoWithBlobs.GetPortionResult());
     }
 }
 

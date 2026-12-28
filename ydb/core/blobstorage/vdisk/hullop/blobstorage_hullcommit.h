@@ -167,7 +167,7 @@ namespace NKikimr {
             LevelIndex->CurEntryPointLsn = LsnSeg.Last;
 
             if (CommitRecord.DeleteChunks) {
-                ctx.Send(Ctx->SkeletonId, new TEvNotifyChunksDeleted(LsnSeg.Last, CommitRecord.DeleteChunks));
+                ctx.Send(Ctx->SkeletonId, NActors::NewEvent<TEvNotifyChunksDeleted>(LsnSeg.Last, CommitRecord.DeleteChunks));
             }
 
             Finish(ctx);
@@ -281,7 +281,7 @@ namespace NKikimr {
                     DebugMessage << " caller# " << CallerInfo;
                 }
                 TRcBuf data = TRcBuf(GenerateEntryPointData());
-                CommitMsg = std::make_unique<NPDisk::TEvLog>(Ctx->PDiskCtx->Dsk->Owner, Ctx->PDiskCtx->Dsk->OwnerRound,
+                CommitMsg = NActors::MakeEventUnique<NPDisk::TEvLog>(Ctx->PDiskCtx->Dsk->Owner, Ctx->PDiskCtx->Dsk->OwnerRound,
                     PDiskSignatureForHullDbKey<TKey>(), CommitRecord, data, LsnSeg, nullptr, TWriteSource::HullDbCommit, NPDisk::TEvLog::TCallback());
             }
         }
@@ -455,7 +455,7 @@ namespace NKikimr {
                     std::move(levelIndex),
                     notifyID,
                     secondNotifyID,
-                    std::move(std::unique_ptr<IEventBase>(new TEvAddBulkSstResult)),
+                    NActors::MakeEventUnique<TEvAddBulkSstResult>(),
                     {std::move(chunksAdded), std::move(chunksDeleted), std::move(replSst), numRecoveredBlobs},
                     TString(),
                     0)
@@ -486,7 +486,7 @@ namespace NKikimr {
                     std::move(levelIndex),
                     notifyID,
                     secondNotifyID,
-                    std::move(std::unique_ptr<IEventBase>(new TEvAddFullSyncSstsResult)),
+                    NActors::MakeEventUnique<TEvAddFullSyncSstsResult>(),
                     std::move(chunksAdded),
                     TString(),
                     0)

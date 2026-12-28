@@ -6,15 +6,87 @@ import os
 import subprocess
 import logging
 import yatest.common
+from yatest.common import runtime
 import shutil
 import shlex
 import allure
-import random
-from contextlib import AbstractContextManager
-from time import time
+import tempfile
+import sys
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
+from threading import BoundedSemaphore, Lock
+from time import monotonic, sleep, time
 from typing import Union, Optional, Tuple, List, Dict, Any, NamedTuple
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _ssh_options() -> list[str]:
+    options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+               '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
+    key_file = os.getenv('SSH_KEY_FILE')
+    if key_file:
+        options += ['-i', key_file]
+    return options
+
+
+@dataclass
+class _SshMaster:
+    directory: tempfile.TemporaryDirectory
+    command: list[str]
+    socket: str
+    channels: BoundedSemaphore = field(default_factory=lambda: BoundedSemaphore(8))
+    users: int = 0
+
+
+_ssh_masters: dict[str, _SshMaster] = {}
+_ssh_master_lock = Lock()
+
+
+@contextmanager
+def shared_ssh_connection(host):
+    """Authenticate once and reuse the SSH connection for concurrent commands and copies."""
+    with _ssh_master_lock:
+        master = _ssh_masters.get(host)
+        if master is None:
+            directory = tempfile.TemporaryDirectory(prefix='olap-ssh-', dir='/tmp')
+            socket = os.path.join(directory.name, 'control')
+            user = os.getenv('SSH_USER')
+            command = ['ssh', *_ssh_options(), *(['-l', user] if user else []), '-S', socket]
+            try:
+                subprocess.run([*command, '-MNf', '--', host], check=True, timeout=30)
+            except BaseException:
+                directory.cleanup()
+                raise
+            # Reserve room below OpenSSH's default MaxSessions of 10.
+            master = _SshMaster(directory, command, socket)
+            _ssh_masters[host] = master
+        master.users += 1
+    try:
+        yield
+    finally:
+        with _ssh_master_lock:
+            master.users -= 1
+            if master.users == 0:
+                del _ssh_masters[host]
+                try:
+                    subprocess.run([*master.command, '-O', 'exit', '--', host], capture_output=True, timeout=15)
+                except (OSError, subprocess.TimeoutExpired):
+                    LOGGER.warning('Failed to close shared SSH connection on %s', host, exc_info=True)
+                finally:
+                    master.directory.cleanup()
+
+
+@contextmanager
+def _ssh_channel(host):
+    with _ssh_master_lock:
+        master = _ssh_masters.get(host)
+    if master is None:
+        yield []
+    else:
+        with master.channels:
+            # If the master disappears, fail instead of authenticating in every queued client.
+            yield ['-o', f'ControlPath={master.socket}', '-o', 'ControlMaster=no', '-o', 'ProxyCommand=false']
 
 
 class ExecutionResult(NamedTuple):
@@ -23,6 +95,18 @@ class ExecutionResult(NamedTuple):
     stderr: str
     is_timeout: bool
     exit_code: Optional[int] = None
+
+
+def _execute_process(command, *, shell=False, timeout=None, check=True, capture_with_pipes=False):
+    if not capture_with_pipes:
+        try:
+            runtime.get_param_dict_copy()
+        except yatest.common.NoRuntimeFormed:
+            capture_with_pipes = True
+    if capture_with_pipes:
+        return subprocess.run(command, shell=shell, timeout=timeout, capture_output=True, check=check)
+    result = yatest.common.execute(command, shell=shell, timeout=timeout, check_exit_code=check)
+    return subprocess.CompletedProcess(command, result.exit_code, result.std_out, result.std_err)
 
 
 class RemoteExecutor:
@@ -125,7 +209,7 @@ class RemoteExecutor:
     @classmethod
     def execute_command(
         cls, host: str, cmd: Union[str, list], raise_on_error: bool = True,
-        timeout: Optional[float] = None, raise_on_timeout: bool = True
+        timeout: Optional[float] = None, raise_on_timeout: bool = True, *, capture_with_pipes: bool = False
     ) -> ExecutionResult:
         """
         Выполняет команду на хосте через SSH или локально
@@ -212,6 +296,10 @@ class RemoteExecutor:
                 elif hasattr(execution_obj, 'returncode'):
                     exit_code = execution_obj.returncode
 
+            if exit_code == 0:
+                # yatest can report a sanitizer failure even when the process exits successfully.
+                raise e
+
             # Фильтруем SSH предупреждения для удаленных команд
             if not is_local:
                 stderr = cls._filter_ssh_warnings(stderr)
@@ -241,26 +329,17 @@ class RemoteExecutor:
                 exit_code=exit_code
             )
 
+        def _run_command(command, *, shell=False):
+            result = _execute_process(command, shell=shell, timeout=timeout, check=False, capture_with_pipes=capture_with_pipes)
+            return cls._safe_decode(result.stdout or b''), cls._safe_decode(result.stderr or b''), result.returncode
+
         def _execute_local_command(cmd: Union[str, list]) -> ExecutionResult:
             """Выполняет команду локально"""
             LOGGER.info(f"Detected localhost ({host}), executing command locally: {cmd}")
 
             full_cmd = cmd
             try:
-                execution = yatest.common.execute(
-                    full_cmd,
-                    wait=True,
-                    check_exit_code=False,
-                    timeout=timeout,
-                    shell=isinstance(cmd, str)
-                )
-
-                stdout = (cls._safe_decode(execution.std_out)
-                          if hasattr(execution, 'std_out') and execution.std_out else "")
-                stderr = (cls._safe_decode(execution.std_err)
-                          if hasattr(execution, 'std_err') and execution.std_err else "")
-
-                exit_code = getattr(execution, 'exit_code', getattr(execution, 'returncode', 0))
+                stdout, stderr, exit_code = _run_command(full_cmd, shell=isinstance(cmd, str))
                 # Если команда завершилась с ошибкой, но stderr пустой, добавляем синтетическое сообщение
                 if exit_code != 0 and not stderr.strip():
                     stderr = f"Command failed with exit code {exit_code}, but stderr is empty"
@@ -275,6 +354,10 @@ class RemoteExecutor:
                     exit_code=exit_code
                 )
 
+            except subprocess.TimeoutExpired as e:
+                if raise_on_timeout:
+                    raise
+                return ExecutionResult(cls._safe_decode(e.output or b''), cls._safe_decode(e.stderr or b''), True)
             except yatest.common.ExecutionTimeoutError as e:
                 return _handle_timeout_error(e, full_cmd, is_local=True)
             except yatest.common.ExecutionError as e:
@@ -294,42 +377,23 @@ class RemoteExecutor:
             """Выполняет команду через SSH"""
             LOGGER.info(f"Executing SSH command on {host}: {cmd}")
 
-            ssh_cmd = ['ssh', "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
-
-            # Добавляем SSH пользователя и ключ
+            ssh_cmd = ['ssh', *_ssh_options()]
             ssh_user = os.getenv('SSH_USER')
-            if ssh_user is not None:
+            if ssh_user:
                 ssh_cmd += ['-l', ssh_user]
-            ssh_key_file = os.getenv('SSH_KEY_FILE')
-            if ssh_key_file is not None:
-                ssh_cmd += ['-i', ssh_key_file]
-
-            if isinstance(cmd, list):
-                full_cmd = ssh_cmd + [host] + cmd
-            else:
-                full_cmd = ssh_cmd + [host, cmd]
+            full_cmd = ssh_cmd + ['--', host, shlex.join(cmd) if isinstance(cmd, list) else cmd]
 
             try:
-                execution = yatest.common.execute(
-                    full_cmd,
-                    wait=True,
-                    check_exit_code=False,
-                    timeout=timeout
-                )
-
-                stdout = (cls._safe_decode(execution.std_out)
-                          if hasattr(execution, 'std_out') and execution.std_out else "")
-                stderr = (cls._safe_decode(execution.std_err)
-                          if hasattr(execution, 'std_err') and execution.std_err else "")
-
+                with _ssh_channel(host) as channel_options:
+                    full_cmd[1:1] = channel_options
+                    stdout, stderr, exit_code = _run_command(full_cmd)
                 stderr = cls._filter_ssh_warnings(stderr)
-
-                exit_code = getattr(execution, 'exit_code', getattr(execution, 'returncode', 0))
                 # Если команда завершилась с ошибкой, но stderr пустой, добавляем синтетическое сообщение
                 if exit_code != 0 and not stderr.strip():
                     stderr = f"Command failed with exit code {exit_code}, but stderr is empty"
                     LOGGER.warning(f"SSH command failed with exit code {exit_code} but produced no stderr output on {host}")
                 if exit_code != 0 and raise_on_error:
+                    LOGGER.error("SSH command failed on %s (exit %s): %s", host, exit_code, stderr)
                     raise subprocess.CalledProcessError(exit_code, full_cmd, stdout, stderr)
 
                 return ExecutionResult(
@@ -339,6 +403,10 @@ class RemoteExecutor:
                     exit_code=exit_code
                 )
 
+            except subprocess.TimeoutExpired as e:
+                if raise_on_timeout:
+                    raise
+                return ExecutionResult(cls._safe_decode(e.output or b''), cls._safe_decode(e.stderr or b''), True)
             except yatest.common.ExecutionTimeoutError as e:
                 return _handle_timeout_error(e, full_cmd, is_local=False)
             except yatest.common.ExecutionError as e:
@@ -364,7 +432,7 @@ class RemoteExecutor:
 # Удобные функции для прямого использования
 def execute_command(
     host: str, cmd: Union[str, list], raise_on_error: bool = True,
-    timeout: Optional[float] = None, raise_on_timeout: bool = True
+    timeout: Optional[float] = None, raise_on_timeout: bool = True, *, capture_with_pipes: bool = False
 ) -> ExecutionResult:
     """
     Удобная функция для выполнения команды на хосте
@@ -379,7 +447,7 @@ def execute_command(
     Returns:
         ExecutionResult: результат выполнения команды
     """
-    return RemoteExecutor.execute_command(host, cmd, raise_on_error, timeout, raise_on_timeout)
+    return RemoteExecutor.execute_command(host, cmd, raise_on_error, timeout, raise_on_timeout, capture_with_pipes=capture_with_pipes)
 
 
 def execute_command_legacy(
@@ -434,7 +502,8 @@ def ensure_directory_with_permissions(host: str, path: str, raise_on_error: bool
         return False
 
 
-def copy_file(local_path: str, host: str, remote_path: str, raise_on_error: bool = True) -> str:
+def copy_file(local_path: str, host: str, remote_path: str, raise_on_error: bool = True, *,
+              prepare_destination: bool = True) -> str:
     """
     Копирует файл на хост через SCP или локально
 
@@ -454,6 +523,15 @@ def copy_file(local_path: str, host: str, remote_path: str, raise_on_error: bool
         return None
 
     try:
+        if not prepare_destination:
+            if is_localhost(host):
+                if os.path.isdir(local_path):
+                    shutil.copytree(local_path, remote_path)
+                else:
+                    shutil.copy2(local_path, remote_path)
+            else:
+                _scp(local_path, host, remote_path)
+            return f"Copy successful: {remote_path}"
         if is_localhost(host):
             return _copy_file_unified(local_path, host, remote_path, is_local=True)
         else:
@@ -481,7 +559,6 @@ def _copy_file_unified(local_path: str, host: str, remote_path: str, is_local: b
             return f"Local copy successful: {remote_path}"
         except PermissionError:
             # Используем временный файл и sudo
-            import tempfile
             with tempfile.NamedTemporaryFile(delete=False, prefix="deploy_") as tmp_file:
                 temp_path = tmp_file.name
             shutil.copy2(local_path, temp_path)
@@ -493,24 +570,21 @@ def _copy_file_unified(local_path: str, host: str, remote_path: str, is_local: b
         filename = os.path.basename(local_path)
         tmp_path = f"/tmp/{filename}.{timestamp}.tmp"
 
-        # SCP в /tmp
-        scp_cmd = ['scp', "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
-
-        ssh_user = os.getenv('SSH_USER')
-        scp_host = f"{ssh_user}@{host}" if ssh_user else host
-
-        ssh_key_file = os.getenv('SSH_KEY_FILE')
-        if ssh_key_file:
-            scp_cmd += ['-i', ssh_key_file]
-
-        scp_cmd += [local_path, f"{scp_host}:{tmp_path}"]
-
-        yatest.common.execute(scp_cmd, wait=True, check_exit_code=True)
+        _scp(local_path, host, tmp_path)
 
         # Перемещаем из /tmp в целевое место
         if execute_command(host, f"mv {tmp_path} {remote_path}", raise_on_error=False).exit_code != 0:
             execute_command(host, f"sudo mv {tmp_path} {remote_path}", raise_on_error=True)
         return f"SCP copy successful: {remote_path}"
+
+
+def _scp(local_path: str, host: str, remote_path: str) -> None:
+    target_host = f'[{host}]' if ':' in host else host
+    user = os.getenv('SSH_USER')
+    target = f'{user}@{target_host}' if user else target_host
+    recursive = ['-r'] if os.path.isdir(local_path) else []
+    with _ssh_channel(host) as channel_options:
+        _execute_process(['scp', *channel_options, *_ssh_options(), *recursive, '--', local_path, f'{target}:{remote_path}'])
 
 
 def deploy_binary(local_path: str, host: str, target_dir: str, make_executable: bool = True) -> dict:
@@ -624,50 +698,100 @@ def get_remote_tmp_path(host: str, *localpath: str) -> str:
     return os.path.join(tmpdir, *localpath)
 
 
+class RemoteProcessStatusError(RuntimeError):
+    pass
+
+
 class LongRemoteExecution(AbstractContextManager):
-    def __init__(self, host: str, *cmd: str, env: dict[str, str] = {}):
-        self.host = host
+    def __init__(self, host: str, *cmd: str, env: Optional[dict[str, str]] = None):
+        self.host = host or 'localhost'
         self.cmd = shlex.join(cmd)
-        self_hash = f're_{abs(hash((self.host, self.cmd)))}_{random.randint(0, 1000000)}'
-        tmpdir = get_remote_tmp_path(self.host, self_hash)
-        self._script_path = os.path.join(tmpdir, f'run_{self_hash}.sh')
-        self._out_path = os.path.join(tmpdir, 'out.txt')
-        self._err_path = os.path.join(tmpdir, 'err.txt')
-        self._return_code_path = os.path.join(tmpdir, 'rc')
-        self._pid_path = os.path.join(tmpdir, 'pid')
         self._return_code = None
         self._out = None
         self._err = None
+        self._err_path = None
         self._finished = False
         self.allure = None
-        self.env = env
+        self.env = env or {}
 
     def start(self) -> None:
         assert not self._finished, 'command cannot be started again'
-        local_script_path = yatest.common.work_path(os.path.basename(self._script_path))
-        env_script = ''.join([f'export {var}="{val}"\n' for var, val in self.env.items()])
-        with open(local_script_path, 'w') as script_file:
-            script_file.write(f'''#!/bin/bash
-                {env_script}
-                {self.cmd} >{self._out_path} 2>{self._err_path}
-                echo -n $? >{self._return_code_path}
-            ''')
-        deploy_result = deploy_binary(local_script_path, self.host, os.path.dirname(self._script_path))
-        assert deploy_result.get('success', False), deploy_result.get('error', '')
-        execute_command(self.host, f'start-stop-daemon --start --pidfile {self._pid_path} --make-pid --background --no-close --exec {self._script_path} >/dev/null 2>&1')
+        self._directory = execute_command(self.host, ['mktemp', '-d', '/tmp/ydb-remote-exec.XXXXXXXX']).stdout.strip()
+        self._out_path = f'{self._directory}/out'
+        self._err_path = f'{self._directory}/err'
+        self._return_code_path = f'{self._directory}/rc'
+        self._pid_path = f'{self._directory}/pid'
+        script_path = f'{self._directory}/run.sh'
+        env_script = ''.join(f'export {var}={shlex.quote(val)}\n' for var, val in self.env.items())
+        script = (
+            # Keep the wrapper alive to record the exit code when terminating the process group.
+            "trap ':' TERM\n"
+            f'printf "%s" "$$" >{shlex.quote(self._pid_path)}\n'
+            f'{env_script}{self.cmd} >{shlex.quote(self._out_path)} 2>{shlex.quote(self._err_path)}\n'
+            f'printf "%s" "$?" >{shlex.quote(self._return_code_path)}\n'
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                local_script = os.path.join(directory, 'run.sh')
+                with open(local_script, 'w') as script_file:
+                    # Re-execute by filename so environment values stay out of bash's arguments.
+                    script_file.write('#!/bin/bash\n'
+                                      'if [[ $1 != --session ]]; then exec setsid bash "$0" --session; fi\n'
+                                      'rm -f -- "$0" || exit 1\n'
+                                      + script)
+                os.chmod(local_script, 0o700)
+                copy_file(local_script, self.host, script_path, prepare_destination=False)
+            launch = shlex.join(['start-stop-daemon', '--start', '--background', '--exec', script_path])
+            pid_path = shlex.quote(self._pid_path)
+            execute_command(self.host, f'{launch} && for i in $(seq 50); do '
+                            f'test ! -s {pid_path} || exit 0; sleep 0.1; done; exit 1')
+        except Exception:
+            execute_command(self.host, ['rm', '-rf', '--', self._directory], raise_on_error=False)
+            raise
 
     def is_running(self) -> bool:
         if self._finished:
             return False
-        cmd = f'start-stop-daemon --status --pidfile {self._pid_path}'
-        self._finished = execute_command(self.host, cmd, raise_on_error=False).exit_code != 0
+        rc_path = shlex.quote(self._return_code_path)
+        pid_path = shlex.quote(self._pid_path)
+        cmd = (f'if test -s {rc_path}; then cat {rc_path}; '
+               f'else start-stop-daemon --status --pidfile {pid_path}; fi')
+        deadline = monotonic() + 60
+        while True:
+            result = execute_command(self.host, cmd, raise_on_error=False, raise_on_timeout=False,
+                                     timeout=min(30, max(0.001, deadline - monotonic())), capture_with_pipes=True)
+            if not result.is_timeout and result.exit_code in (0, 1, 3):
+                break
+            remaining = deadline - monotonic()
+            if remaining <= 1 or (not result.is_timeout and result.exit_code not in (255, None)):
+                raise RemoteProcessStatusError(
+                    f'Cannot check remote process on {self.host} (exit {result.exit_code}): '
+                    f'{result.stderr}. Remote logs: {self._directory}'
+                )
+            sleep(1)
+
+        if result.exit_code == 0 and result.stdout.strip():
+            self._return_code = int(result.stdout.strip())
+        self._finished = result.exit_code != 0 or self._return_code is not None
         return not self._finished
 
+    def wait(self) -> int:
+        while self.is_running():
+            sleep(5)
+        code = self.return_code
+        if code is None:
+            raise RemoteProcessStatusError(
+                f'Remote process on {self.host} stopped without an exit code. Remote logs: {self._directory}'
+            )
+        return code
+
     def terminate(self) -> None:
-        execute_command(self.host, f'pkill -f {shlex.quote(self.cmd)}', raise_on_error=False)
+        if self.is_running():
+            execute_command(self.host, f'pid=$(cat {shlex.quote(self._pid_path)}) && /bin/kill -TERM -- "-$pid"',
+                            raise_on_error=False)
 
     def _get_content(self, path: str) -> Optional[str]:
-        res = execute_command(self.host, f'cat {path}', raise_on_error=False)
+        res = execute_command(self.host, ['cat', path], raise_on_error=False, raise_on_timeout=False, timeout=30)
         if res.exit_code != 0:
             return None
         return res.stdout
@@ -678,10 +802,14 @@ class LongRemoteExecution(AbstractContextManager):
             self._out = self._get_content(self._out_path)
         return self._out or ''
 
+    def read_stderr(self) -> str:
+        path = self._err_path
+        return (self._get_content(path) or '') if path else ''
+
     @property
     def stderr(self) -> str:
         if self._err is None:
-            self._err = self._get_content(self._err_path)
+            self._err = self.read_stderr()
         return self._err or ''
 
     @property
@@ -696,13 +824,25 @@ class LongRemoteExecution(AbstractContextManager):
         self.allure = allure.step('Run remote command')
         self.allure.params = {'host': self.host, 'command': self.cmd}
         self.allure.__enter__()
-        self.start()
+        try:
+            self.start()
+        except Exception:
+            self.allure.__exit__(*sys.exc_info())
+            raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.terminate()
-        if self.return_code is not None:
-            allure.attach(str(self.return_code), 'return code', allure.attachment_type.TEXT)
-        allure.attach(self.stdout, 'remote stdout', allure.attachment_type.TEXT)
-        allure.attach(self.stderr, 'remote stderr', allure.attachment_type.TEXT)
-        self.allure.__exit__(exc_type, exc_val, exc_tb)
+        try:
+            if isinstance(exc_val, RemoteProcessStatusError):
+                return
+            self.terminate()
+            try:
+                if self.return_code is not None:
+                    allure.attach(str(self.return_code), 'return code', allure.attachment_type.TEXT)
+                allure.attach(self.stdout, 'remote stdout', allure.attachment_type.TEXT)
+                allure.attach(self.stderr, 'remote stderr', allure.attachment_type.TEXT)
+            finally:
+                execute_command(self.host, ['rm', '-rf', '--', self._directory], raise_on_error=False,
+                                raise_on_timeout=False, timeout=30)
+        finally:
+            self.allure.__exit__(exc_type, exc_val, exc_tb)

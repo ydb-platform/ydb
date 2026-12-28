@@ -418,8 +418,8 @@ void TRateAccounting::Configure(const NKikimrKesus::TStreamingQuoterResource& pr
     // NOTE: Configure is called with effective props
     Props = props;
     ConfigureImpl();
-    TActivationContext::Send(new NActors::IEventHandle(AccountingActor, Kesus,
-        new TEvPrivate::TEvConfigure(TActivationContext::Now(), props)));
+    TActivationContext::Send(NActors::IEventHandle::Create(AccountingActor, Kesus,
+        NActors::NewEvent<TEvPrivate::TEvConfigure>(TActivationContext::Now(), props)));
 }
 
 void TRateAccounting::ConfigureImpl() {
@@ -496,8 +496,8 @@ bool TRateAccounting::RunAccounting(double& accountedConsumed) {
 
 void TRateAccounting::SetResourceCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& resourceCounters) {
     Counters.SetResourceCounters(resourceCounters);
-    TActivationContext::Send(new NActors::IEventHandle(AccountingActor, Kesus,
-        new TEvPrivate::TEvCounters(Counters)));
+    TActivationContext::Send(NActors::IEventHandle::Create(AccountingActor, Kesus,
+        NActors::NewEvent<TEvPrivate::TEvCounters>(Counters)));
 }
 
 bool TRateAccounting::RunAccountingNoClean(double& accountedConsumed) {
@@ -520,8 +520,8 @@ bool TRateAccounting::RunAccountingNoClean(double& accountedConsumed) {
     }
 
     // Offload hard work into accounting actor
-    TActivationContext::Send(new NActors::IEventHandle(AccountingActor, Kesus,
-        new TEvPrivate::TEvRunAccounting(
+    TActivationContext::Send(NActors::IEventHandle::Create(AccountingActor, Kesus,
+        NActors::NewEvent<TEvPrivate::TEvRunAccounting>(
             accountTill - History.Interval(),
             std::move(accountedHistory))));
     LWPROBE(ResourceAccountingSend, QuoterPath, Props.GetResourcePath(), accountTill, Accounted);
@@ -535,7 +535,7 @@ class TMeteringSink : public IBillSink {
 public:
     void Send(const NActors::TActorContext& ctx, const TBillRecord& billRecord) override {
         ctx.Send(NMetering::MakeMeteringServiceID(),
-            new NMetering::TEvMetering::TEvWriteMeteringJson(billRecord.ToString()));
+            NActors::NewEvent<NMetering::TEvMetering::TEvWriteMeteringJson>(billRecord.ToString()));
     }
 };
 

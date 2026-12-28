@@ -3,8 +3,10 @@
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import BaseCliTestWithDatabase
 from ydb.tests.oss.ydb_sdk_import import ydb
 
+import json
 import os
 import logging
+import shlex
 import pytest
 
 import yatest
@@ -67,7 +69,14 @@ class TestExecuteScriptWithParams(BaseTestScriptingServiceWithDatabase):
 
     def test_uint32(self):
         script = "DECLARE $par1 AS Uint32; SELECT * FROM `{}` WHERE key = $par1;".format(self.table_path)
-        output = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-s", script, "--param", "$par1=1"])
+        command = ["scripting", "yql", "-s", script]
+        preview = self.execute_ydb_cli_command_with_db(command + ["--explain", "--format", "json-unicode"])
+        plan = json.loads(preview)
+        assert plan["meta"]["type"] == "script"
+        assert len(plan["queries"]) == 1
+        assert self.table_path in json.dumps(plan["queries"][0])
+
+        output = self.execute_ydb_cli_command_with_db(command + ["--param", "$par1=1"])
         return self.canonical_result(output, self.tmp_path)
 
     def test_uint64_and_string(self):
@@ -91,10 +100,15 @@ class TestExecuteScriptWithParams(BaseTestScriptingServiceWithDatabase):
                  "Table.key AS key, "\
                  "Table.value AS value "\
                  "FROM (SELECT $values AS lst) FLATTEN BY lst AS Table;"
-        output = self.execute_ydb_cli_command_with_db(
-            ["scripting", "yql", "-s", script, "--param",
-             "$values=[{\"key\":1,\"value\":\"one\"},{\"key\":2,\"value\":\"two\"}]"]
-        )
+        # The structured parameter from extended help should survive shell quoting unchanged.
+        help_text = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-hh", "--help-ex"])
+        example, = [line[line.index("--param "):] for line in help_text.splitlines()
+                    if "--param " in line and "$values=" in line]
+        # shlex.split does not expand unquoted shell variables.
+        assert example.startswith("--param '$values=")
+        params = shlex.split(example)
+        assert params == ["--param", '$values=[{"key":1,"value":"one"},{"key":2,"value":"two"}]']
+        output = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-s", script, *params])
         return self.canonical_result(output, self.tmp_path)
 
 
@@ -228,27 +242,32 @@ class TestExecuteScriptWithParamsFromJson(BaseTestScriptingServiceWithDatabase):
         output = self.execute_ydb_cli_command_with_db(command + ["--param-file", str(self.tmp_path / "params.json"), "-s", script])
         return self.canonical_result(output, self.tmp_path)
 
-    def multiple_files(self, command):
-        param_data1 = '{\n' \
-            '   "str": "Строчка"\n' \
-            '}'
-        param_data2 = '{\n' \
-            '   "num": 1542\n' \
-            '}'
-        param_data3 = '{\n' \
-            '   "date": "2011-11-11"\n' \
-            '}'
-        script = "DECLARE $str AS Utf8; "\
-                 "DECLARE $num AS Uint64; "\
-                 "DECLARE $date AS Date; "\
-                 "SELECT $str AS str, $num as num, $date as date; "
-        self.write_data(param_data1, str(self.tmp_path / "param1.json"))
-        self.write_data(param_data2, str(self.tmp_path / "param2.json"))
-        self.write_data(param_data3, str(self.tmp_path / "param3.json"))
-        output = self.execute_ydb_cli_command_with_db(
-            command + ["--param-file", str(self.tmp_path / "param1.json"), "--param-file", str(self.tmp_path / "param2.json"),
-                       "--param-file", str(self.tmp_path / "param3.json"), "-s", script]
+    def multiple_files(self, command, *, check_conflicts=False):
+        title = self.tmp_path / "title.json"
+        count = self.tmp_path / "count.json"
+        report_date = self.tmp_path / "date.json"
+        title.write_text('{"str": "Строчка"}')
+        count.write_text('{"num": 1542}')
+        report_date.write_text('{"date": "2011-11-11"}')
+        script = (
+            "DECLARE $str AS Utf8; "
+            "DECLARE $num AS Uint64; "
+            "DECLARE $date AS /* report date */ Date; "
+            "SELECT $str AS str, $num as num, $date as date;"
         )
+        args = command + ["-s", script, "--param-file", str(title), "--param-file", str(count)]
+        if check_conflicts:
+            # Remove the default date before supplying a date for this run.
+            defaults = self.tmp_path / "defaults.json"
+            defaults.write_text('{"date": "2011-11-10"}')
+            with_defaults = args + ["--param-file", str(defaults)]
+            duplicate = self.execute_ydb_cli_command(with_defaults + ["--param-file", str(report_date)], check_exit_code=False)
+            assert duplicate.exit_code != 0 and "Parameter $date value found in more than one source" in duplicate.stderr
+            assert str(report_date) in duplicate.stderr and str(defaults) in duplicate.stderr
+            mixed = self.execute_ydb_cli_command(with_defaults + ["--input-file", str(report_date)], check_exit_code=False)
+            assert mixed.exit_code != 0 and 'Can\'t use both "--input-file" and "--param-file"' in mixed.stderr
+
+        output = self.execute_ydb_cli_command_with_db(args + ["--param-file", str(report_date)])
         return self.canonical_result(output, self.tmp_path)
 
     def ignore_excess_parameters(self, command):
@@ -268,9 +287,13 @@ class TestExecuteScriptWithParamsFromJson(BaseTestScriptingServiceWithDatabase):
         script = "DECLARE $a AS Uint64; " \
                  "SELECT $a AS a; "
         self.write_data(script, str(self.tmp_path / "script.yql"))
-        output = self.execute_ydb_cli_command_with_db(
-            command + ["-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
-        )
+        args = command + ["-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
+        rejected = self.execute_ydb_cli_command(args + ["-s", "SELECT 0;"], check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "mutually exclusive" in rejected.stderr
+        assert "--script" in rejected.stderr and "--file" in rejected.stderr
+
+        output = self.execute_ydb_cli_command_with_db(args)
         return self.canonical_result(output, self.tmp_path)
 
     def test_uint32(self):
@@ -286,7 +309,7 @@ class TestExecuteScriptWithParamsFromJson(BaseTestScriptingServiceWithDatabase):
         return self.struct(["scripting", "yql"])
 
     def test_multiple_files(self):
-        return self.multiple_files(["scripting", "yql"])
+        return self.multiple_files(["-v", "scripting", "yql"], check_conflicts=True)
 
     def test_ignore_excess_parameters(self):
         return self.ignore_excess_parameters(["scripting", "yql"])

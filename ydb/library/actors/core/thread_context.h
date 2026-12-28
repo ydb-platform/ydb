@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <ydb/library/actors/util/datetime.h>
-#include <ydb/library/actors/queues/mpmc_ring_queue.h>
 #include <util/system/tls.h>
 
 #include <library/cpp/lwtrace/shuttle.h>
@@ -90,7 +89,6 @@ namespace NActors {
         bool IsEnoughCpu = true;
         TWaitingStats<ui64> *WaitingStats = nullptr;
         bool IsCurrentRecipientAService = false;
-        TMPMCRingQueue<20>::EPopMode ActivationPopMode = TMPMCRingQueue<20>::EPopMode::ReallySlow;
         ui64 ProcessedActivationsByCurrentPool = 0;
 
 

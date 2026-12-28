@@ -1,5 +1,7 @@
 PY3TEST()
 
+FORK_SUBTESTS()
+
 TEST_SRCS(
     test_destination_rollback.py
 )

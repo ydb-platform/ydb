@@ -50,7 +50,11 @@ bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config) {
 }
 
 std::optional<TWriteModeError> GetWriteModeError(const NKikimrPQ::TPQTabletConfig& config) {
-    switch (config.GetWriteMode()) {
+    return GetWriteModeError(config.GetWriteMode());
+}
+
+std::optional<TWriteModeError> GetWriteModeError(NKikimrPQ::TPQTabletConfig::EWriteMode writeMode) {
+    switch (writeMode) {
         case NKikimrPQ::TPQTabletConfig::WRITE_AVAILABLE:
             return std::nullopt;
         case NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE:

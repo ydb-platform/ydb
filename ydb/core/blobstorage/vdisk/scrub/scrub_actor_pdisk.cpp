@@ -5,7 +5,7 @@ namespace NKikimr {
     std::optional<TRcBuf> TScrubCoroImpl::Read(const TDiskPart& part, TLogoBlobID hugeBlobId) {
         Y_VERIFY_S(part.ChunkIdx, ScrubCtx->VCtx->VDiskLogPrefix);
         Y_VERIFY_S(part.Size, ScrubCtx->VCtx->VDiskLogPrefix);
-        auto msg = std::make_unique<NPDisk::TEvChunkRead>(ScrubCtx->PDiskCtx->Dsk->Owner,
+        auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(ScrubCtx->PDiskCtx->Dsk->Owner,
             ScrubCtx->PDiskCtx->Dsk->OwnerRound, part.ChunkIdx, part.Offset, part.Size, NPriRead::HullLow, nullptr);
         msg->BlobId = hugeBlobId;
         ScrubCtx->VCtx->CountScrubCost(*msg);
@@ -29,7 +29,7 @@ namespace NKikimr {
         if (const size_t offset = alignedSize % ScrubCtx->PDiskCtx->Dsk->AppendBlockSize) {
             alignedSize += ScrubCtx->PDiskCtx->Dsk->AppendBlockSize - offset;
         }
-        auto msg = std::make_unique<NPDisk::TEvChunkWrite>(
+        auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(
             ScrubCtx->PDiskCtx->Dsk->Owner,
             ScrubCtx->PDiskCtx->Dsk->OwnerRound,
             part.ChunkIdx,

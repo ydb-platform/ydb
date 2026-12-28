@@ -24,6 +24,7 @@ struct TRemoveDirectoryRecursiveSettings : public NScheme::TRemoveDirectorySetti
 
     FLUENT_SETTING_DEFAULT(bool, NotExistsIsOk, false);
     FLUENT_SETTING_DEFAULT(bool, RemoveSelf, true);
+    FLUENT_SETTING_DEFAULT(bool, RejectSubdomains, false);
     FLUENT_SETTING_DEFAULT(bool, CreateProgressBar, false);
     FLUENT_SETTING_DEFAULT(ERecursiveListSkipMode, SkipMode, ERecursiveListSkipMode::Internal);
     FLUENT_SETTING_DEFAULT(ERecursiveRemovePrompt, Prompt, ERecursiveRemovePrompt::Never);
@@ -41,6 +42,12 @@ TStatus RemoveDirectoryRecursive(
 TStatus RemovePathRecursive(
     const TDriver& driver,
     const TString& path,
+    const TRemoveDirectoryRecursiveSettings& settings = {}
+);
+
+TStatus RemoveSchemeObject(
+    const TDriver& driver,
+    const NScheme::TSchemeEntry& entry,
     const TRemoveDirectoryRecursiveSettings& settings = {}
 );
 

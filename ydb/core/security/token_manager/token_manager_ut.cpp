@@ -92,7 +92,7 @@ struct TVmMetadataHandlerSettings {
 void HandleVmMetadataRequest(TTestActorSystem* runtime, const TVmMetadataHandlerSettings& settings) {
     auto outgoingRequestEv = runtime->WaitForEdgeActorEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(settings.HttpProxyId, false);
     if (settings.IsNetworkUnreachable) {
-        runtime->Send(new IEventHandle(outgoingRequestEv->Sender, settings.HttpProxyId, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Get()->Request, nullptr, "Network is unreachable")), settings.NodeId);
+        runtime->Send(IEventHandle::Create(outgoingRequestEv->Sender, settings.HttpProxyId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Get()->Request, nullptr, "Network is unreachable")), settings.NodeId);
         return;
     }
     const TString contentResponse = "{"
@@ -105,7 +105,7 @@ void HandleVmMetadataRequest(TTestActorSystem* runtime, const TVmMetadataHandler
                                                 "Connection: close\r\n"
                                                 "Content-Type: application/json; charset=utf-8\r\n"
                                                 "Content-Length: " + ToString(contentResponse.length()) + "\r\n\r\n" + contentResponse);
-    runtime->Send(new IEventHandle(outgoingRequestEv->Sender, settings.HttpProxyId, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Get()->Request, incomingResponse)), settings.NodeId);
+    runtime->Send(IEventHandle::Create(outgoingRequestEv->Sender, settings.HttpProxyId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Get()->Request, incomingResponse)), settings.NodeId);
 }
 
 }
@@ -150,7 +150,7 @@ Y_UNIT_TEST(CanGetTokenFromVmMetadata) {
     });
 
     NActors::TActorId fakeTicketParser = runtime.AllocateEdgeActor(nodeId);
-    runtime.Send(new IEventHandle(MakeTokenManagerID(), fakeTicketParser, new TEvTokenManager::TEvSubscribeUpdateToken(TOKEN_PROVIDER_NAME)), nodeId);
+    runtime.Send(IEventHandle::Create(MakeTokenManagerID(), fakeTicketParser, NActors::NewEvent<TEvTokenManager::TEvSubscribeUpdateToken>(TOKEN_PROVIDER_NAME)), nodeId);
     auto updateTokenEvPtr = runtime.WaitForEdgeActorEvent<TEvTokenManager::TEvUpdateToken>(fakeTicketParser, false);
     auto updateTokenEv = updateTokenEvPtr->Get();
     if (updateTokenEv->Status.Code == TEvTokenManager::TStatus::ECode::NOT_READY) {
@@ -204,7 +204,7 @@ Y_UNIT_TEST(CanRefreshTokenFromVmMetadata) {
     });
 
     NActors::TActorId fakeTicketParser = runtime.AllocateEdgeActor(nodeId);
-    runtime.Send(new IEventHandle(MakeTokenManagerID(), fakeTicketParser, new TEvTokenManager::TEvSubscribeUpdateToken(TOKEN_PROVIDER_NAME)), nodeId);
+    runtime.Send(IEventHandle::Create(MakeTokenManagerID(), fakeTicketParser, NActors::NewEvent<TEvTokenManager::TEvSubscribeUpdateToken>(TOKEN_PROVIDER_NAME)), nodeId);
     auto updateTokenEvPtr = runtime.WaitForEdgeActorEvent<TEvTokenManager::TEvUpdateToken>(fakeTicketParser, false);
     auto updateTokenEv = updateTokenEvPtr->Get();
     if (updateTokenEv->Status.Code == TEvTokenManager::TStatus::ECode::NOT_READY) {
@@ -278,7 +278,7 @@ Y_UNIT_TEST(CanHandleErrorFormVmMetadataservice) {
 
 
     NActors::TActorId fakeTicketParser = runtime.AllocateEdgeActor(nodeId);
-    runtime.Send(new IEventHandle(MakeTokenManagerID(), fakeTicketParser, new TEvTokenManager::TEvSubscribeUpdateToken(TOKEN_PROVIDER_NAME)), nodeId);
+    runtime.Send(IEventHandle::Create(MakeTokenManagerID(), fakeTicketParser, NActors::NewEvent<TEvTokenManager::TEvSubscribeUpdateToken>(TOKEN_PROVIDER_NAME)), nodeId);
     auto updateTokenEvPtr = runtime.WaitForEdgeActorEvent<TEvTokenManager::TEvUpdateToken>(fakeTicketParser, false);
     auto updateTokenEv = updateTokenEvPtr->Get();
     if (updateTokenEv->Status.Code == TEvTokenManager::TStatus::ECode::NOT_READY) {

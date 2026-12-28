@@ -241,6 +241,9 @@ namespace NUnifiedAgent {
         // and drop counter will be incremented.
         virtual void Send(TClientMessage&& message) = 0;
 
+        // Reports admission to the local send queue. Actual delivery remains asynchronous.
+        virtual bool TrySend(TClientMessage&&) { return false; }
+
         void Send(const TClientMessage& message) {
             Send(TClientMessage(message));
         }

@@ -2,11 +2,12 @@
 #include <ydb/core/formats/arrow/switch/switch_type.h>
 #include <ydb/library/formats/arrow/simple_builder/filler.h>
 #include <ydb/library/formats/arrow/simple_builder/array.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
 std::shared_ptr<arrow::Array> DictionaryToArray(const std::shared_ptr<arrow::DictionaryArray>& data) {
-    Y_ABORT_UNLESS(data);
+    YDB_ABORT_UNLESS_OR_THROW(data);
     return DictionaryToArray(*data);
 }
 
@@ -18,7 +19,7 @@ std::shared_ptr<arrow::Array> DictionaryToArray(const arrow::DictionaryArray& da
         using TDictionary = typename arrow::TypeTraits<TDictionaryValue>::ArrayType;
         constexpr bool noParams = arrow::TypeTraits<TDictionaryValue>::is_parameter_free;
         if constexpr (!noParams) {
-            Y_ABORT_UNLESS(false);
+            YDB_ABORT_UNLESS_OR_THROW(false);
             return true;
         }
         if constexpr (noParams) {
@@ -42,13 +43,13 @@ std::shared_ptr<arrow::Array> DictionaryToArray(const arrow::DictionaryArray& da
                         return true;
                     }
                 }
-                Y_ABORT_UNLESS(false);
+                YDB_ABORT_UNLESS_OR_THROW(false);
                 return true;
             });
         }
         return true;
     });
-    Y_ABORT_UNLESS(result);
+    YDB_ABORT_UNLESS_OR_THROW(result);
     return result;
 }
 
@@ -81,20 +82,20 @@ std::shared_ptr<arrow::RecordBatch> DictionaryToArray(const std::shared_ptr<arro
 }
 
 std::shared_ptr<arrow::DictionaryArray> ArrayToDictionary(const std::shared_ptr<arrow::Array>& data) {
-    Y_ABORT_UNLESS(IsDictionableArray(data));
+    YDB_ABORT_UNLESS_OR_THROW(IsDictionableArray(data));
     std::shared_ptr<arrow::DictionaryArray> result;
     SwitchType(data->type_id(), [&](const auto& type) {
         using TWrap = std::decay_t<decltype(type)>;
         if constexpr (arrow::has_string_view<typename TWrap::T>::value && arrow::TypeTraits<typename TWrap::T>::is_parameter_free) {
             auto resultArray = NConstruction::TDictionaryArrayConstructor<NConstruction::TLinearArrayAccessor<typename TWrap::T>>("absent", *data).BuildArray(data->length());
-            Y_ABORT_UNLESS(resultArray->type()->id() == arrow::Type::DICTIONARY);
+            YDB_ABORT_UNLESS_OR_THROW(resultArray->type()->id() == arrow::Type::DICTIONARY);
             result = static_pointer_cast<arrow::DictionaryArray>(resultArray);
         } else {
-            Y_ABORT_UNLESS(false);
+            YDB_ABORT_UNLESS_OR_THROW(false);
         }
         return true;
     });
-    Y_ABORT_UNLESS(result);
+    YDB_ABORT_UNLESS_OR_THROW(result);
     return result;
 }
 
@@ -120,7 +121,7 @@ std::shared_ptr<arrow::RecordBatch> ArrayToDictionary(const std::shared_ptr<arro
 }
 
 bool IsDictionableArray(const std::shared_ptr<arrow::Array>& data) {
-    Y_ABORT_UNLESS(data);
+    YDB_ABORT_UNLESS_OR_THROW(data);
     bool result = false;
     SwitchType(data->type_id(), [&](const auto& type) {
         using TWrap = std::decay_t<decltype(type)>;

@@ -17,6 +17,7 @@ LLVM_BC(
     arrow_binary_upgrade_create_empty_extension
     arrow_binary_upgrade_set_missing_value
     arrow_binary_upgrade_set_next_array_pg_type_oid
+    arrow_binary_upgrade_set_next_attribute_versions
     arrow_binary_upgrade_set_next_heap_pg_class_oid
     arrow_binary_upgrade_set_next_heap_relfilenode
     arrow_binary_upgrade_set_next_index_pg_class_oid

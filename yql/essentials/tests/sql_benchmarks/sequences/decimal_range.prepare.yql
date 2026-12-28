@@ -1,0 +1,7 @@
+SELECT
+    CAST(index AS Decimal (22, 9)) AS start_value,
+    CAST(index + 32L AS Decimal (22, 9)) AS end_value,
+    Decimal('1', 22, 9) AS step_value
+FROM
+    Input
+;

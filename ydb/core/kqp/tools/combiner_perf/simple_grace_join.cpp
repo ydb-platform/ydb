@@ -351,7 +351,7 @@ TRunResult RunTestOverGraph(const TRunParams& params, const bool needsVerificati
     if (params.TestMode == ETestMode::GraphOnly || params.TestMode == ETestMode::Full) {
         long maxRssBefore = GetMaxRSS();
         Cerr << "Raw MaxRSS before: " << maxRssBefore << Endl;
-        result.ResultTime = measureGraphTime(graphRun1);
+        result.Execution.emplace().ThreadTime = measureGraphTime(graphRun1);
         result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
 
         Cerr << "Raw MaxRSS after: " << GetMaxRSS() << Endl;

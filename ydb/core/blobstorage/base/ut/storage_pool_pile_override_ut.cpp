@@ -1,4 +1,6 @@
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
+#include <ydb/library/actors/protos/interconnect.pb.h>
+
 #include <library/cpp/testing/gtest/gtest.h>
 
 namespace NKikimr {
@@ -95,6 +97,63 @@ TEST(StoragePoolPileOverrides, PartiallyOverlappingPileSelectors) {
     EXPECT_TRUE(ValidateStoragePoolPileOverrides(config));
     config.MutableStoragePoolPileOverrides()->SwapElements(0, 1);
     EXPECT_TRUE(ValidateStoragePoolPileOverrides(config));
+}
+
+TEST(StoragePoolPileOverrides, ProposedFiltersRejectUnknownProperties) {
+    NKikimrConfig::TBlobStorageConfig proposed;
+    auto *rule = proposed.AddStoragePoolPileOverrides();
+    rule->AddPileName("dc2");
+    rule->SetAllKinds(true);
+    auto *filter = rule->MutablePDiskFilters()->AddPDiskFilter();
+    auto *property = filter->AddProperty();
+    property->SetType(NKikimrBlobStorage::SSD);
+    EXPECT_FALSE(ValidateProposedStoragePoolPileOverrides(proposed, nullptr));
+    // A constraint this binary does not understand would leave the pile without eligible disks. Whatever form it
+    // takes, a committed config with it must still pass the general validation after a rollback, and the same rule
+    // carried over from the current config is not a new override.
+    auto check = [&] {
+        EXPECT_TRUE(ValidateProposedStoragePoolPileOverrides(proposed, nullptr));
+        EXPECT_FALSE(ValidateStoragePoolPileOverrides(proposed));
+        const NKikimrConfig::TBlobStorageConfig current = proposed;
+        EXPECT_FALSE(ValidateProposedStoragePoolPileOverrides(proposed, &current));
+        rule->AddPileName("dc3");
+        EXPECT_TRUE(ValidateProposedStoragePoolPileOverrides(proposed, &current));
+        rule->MutablePileName()->RemoveLast();
+    };
+    property->GetReflection()->MutableUnknownFields(property)->AddVarint(100, 7); // Next to a known alternative.
+    check();
+    property->GetReflection()->MutableUnknownFields(property)->Clear();
+    auto *future = filter->AddProperty(); // An alternative this binary does not know: no known case is set.
+    future->GetReflection()->MutableUnknownFields(future)->AddVarint(100, 7);
+    check();
+    filter->MutableProperty()->RemoveLast();
+    auto *location = filter->AddProperty()->MutableLocation(); // A location field this binary does not know.
+    location->SetDataCenter("dc2");
+    location->GetReflection()->MutableUnknownFields(location)->AddVarint(100, 7);
+    check();
+}
+
+TEST(StoragePoolPileOverrides, DynamicOverrideRequiresType) {
+    NKikimrConfig::TBlobStorageConfig proposed;
+    auto *rule = proposed.AddStoragePoolPileOverrides();
+    rule->AddPileName("dc2");
+    rule->SetAllKinds(true);
+    auto *filter = rule->MutablePDiskFilters()->AddPDiskFilter();
+    filter->AddProperty()->SetKind(7);
+    // The controller would accept the rule and then fail to parse the filter on every allocation.
+    EXPECT_FALSE(ValidateStoragePoolPileOverrides(proposed));
+    EXPECT_TRUE(ValidateProposedStoragePoolPileOverrides(proposed, nullptr));
+    const NKikimrConfig::TBlobStorageConfig current = proposed;
+    EXPECT_FALSE(ValidateProposedStoragePoolPileOverrides(proposed, &current)); // Not a new rule.
+    filter->AddProperty()->SetType(NKikimrBlobStorage::SSD);
+    EXPECT_FALSE(ValidateProposedStoragePoolPileOverrides(proposed, nullptr));
+    // Static groups are matched by distconf, which does not require Type.
+    filter->MutableProperty()->RemoveLast();
+    rule->ClearAllKinds();
+    rule->SetStaticGroupOverride(true);
+    EXPECT_FALSE(ValidateProposedStoragePoolPileOverrides(proposed, nullptr));
+    rule->AddKind("ssd");
+    EXPECT_TRUE(ValidateProposedStoragePoolPileOverrides(proposed, nullptr));
 }
 
 TEST(StoragePoolPileOverrides, ReplaceAndInherit) {

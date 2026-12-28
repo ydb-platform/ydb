@@ -2,6 +2,7 @@
 #include "columns_storage.h"
 #include <ydb/core/formats/arrow/accessor/common/types.h>
 #include "others_storage.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -151,18 +152,18 @@ public:
         return IsValidFlag;
     }
     ui32 GetRecordIndex() const {
-        YDB_LOG_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
         return RecordIndex;
     }
     ui32 GetKeyIndex() const {
-        YDB_LOG_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
         return KeyIndex;
     }
 
     // Re-encode the current value to BinaryJson.
     NBinaryJson::TBinaryJson GetValueAsBinaryJson() const {
-        YDB_LOG_VERIFY(IsValidFlag);
-        YDB_LOG_VERIFY(CurrentValue);
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(CurrentValue);
         return CurrentValue->ToBinaryJson();
     }
 
@@ -170,20 +171,20 @@ public:
         return ValueType;
     }
     const TJsonValueView& GetValueView() const {
-        YDB_LOG_VERIFY(IsValidFlag);
-        YDB_LOG_VERIFY(CurrentValue);
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(CurrentValue);
         return *CurrentValue;
     }
     ui32 GetValueSize() const {
-        YDB_LOG_VERIFY(IsValidFlag);
-        YDB_LOG_VERIFY(CurrentValue);
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(CurrentValue);
         return CurrentValue->GetValueSize();
     }
 
     NJson::TJsonValue GetValue() const;
 
     bool HasValue() const {
-        YDB_LOG_VERIFY(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
         return CurrentValue.has_value();
     }
     bool operator<(const TGeneralIterator& item) const {
@@ -225,7 +226,7 @@ public:
         startRecordActor(recordIndex);
         for (ui32 iIter = 0; iIter < SortedIterators.size();) {
             auto& itColumn = *SortedIterators[iIter];
-            YDB_LOG_VERIFY(recordIndex <= itColumn.GetRecordIndex());
+            YDB_LOG_VERIFY_OR_THROW(recordIndex <= itColumn.GetRecordIndex());
             while (itColumn.GetRecordIndex() == recordIndex) {
                 if (itColumn.HasValue()) {
                     kvActor(itColumn.GetKeyIndex(), itColumn.GetValue(), itColumn.IsColumnKey());
@@ -238,7 +239,7 @@ public:
                 std::swap(SortedIterators[iIter], SortedIterators[SortedIterators.size() - 1]);
                 SortedIterators.pop_back();
             } else {
-                YDB_LOG_VERIFY(recordIndex < itColumn.GetRecordIndex());
+                YDB_LOG_VERIFY_OR_THROW(recordIndex < itColumn.GetRecordIndex());
                 ++iIter;
             }
         }
@@ -251,7 +252,7 @@ public:
                 std::swap(SortedIterators[iIter], SortedIterators[SortedIterators.size() - 1]);
                 SortedIterators.pop_back();
             } else {
-                YDB_LOG_VERIFY(recordIndex <= SortedIterators[iIter]->GetRecordIndex());
+                YDB_LOG_VERIFY_OR_THROW(recordIndex <= SortedIterators[iIter]->GetRecordIndex());
                 ++iIter;
             }
         }
@@ -311,7 +312,7 @@ public:
         remapOthers.resize(OthersData.GetStats().GetColumnsCount());
         for (ui32 i = 0; i < Addresses.size(); ++i) {
             if (i) {
-                YDB_LOG_VERIFY(Addresses[i].GetName() != Addresses[i - 1].GetName());
+                YDB_LOG_VERIFY_OR_THROW(Addresses[i].GetName() != Addresses[i - 1].GetName());
             }
             if (Addresses[i].GetIsColumn()) {
                 remapColumns[Addresses[i].GetOriginalIndex()] = i;

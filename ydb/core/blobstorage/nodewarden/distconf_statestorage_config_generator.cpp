@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/nodestate.h>
+#include <ydb/core/config/validation/validators.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
@@ -11,6 +12,91 @@
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
 namespace NKikimr::NStorage {
+    namespace {
+        std::optional<TString> ValidateDataCenterRingGroup(const TStateStorageInfo::TRingGroup& group, const THashMap<ui32, TString>& dcByNode) {
+            struct TRingCounts {
+                ui32 Total = 0;
+                ui32 Enabled = 0;
+            };
+            THashMap<TString, TRingCounts> ringsPerDc;
+            ui32 enabled = 0;
+            for (const auto& ring : group.Rings) {
+                TString dc;
+                for (const auto& replica : ring.Replicas) {
+                    const TString *location = dcByNode.FindPtr(replica.NodeId());
+                    if (!location || location->empty()) {
+                        return TStringBuilder() << "Missing data center for State Storage node " << replica.NodeId();
+                    }
+                    if (dc && dc != *location) {
+                        return "State Storage rings spanning multiple data centers cannot be used with DC failover";
+                    }
+                    dc = *location;
+                }
+                TRingCounts& counts = ringsPerDc[dc];
+                ++counts.Total;
+                if (!ring.IsDisabled) {
+                    ++counts.Enabled;
+                    ++enabled;
+                }
+            }
+
+            if (ringsPerDc.size() != 3 || group.NToSelect != group.Rings.size() ||
+                    !std::ranges::all_of(ringsPerDc, [&](const auto& item) { return item.second.Total * 3 == group.Rings.size(); })) {
+                return "DC failover requires State Storage to select all rings, distributed equally among three data centers";
+            }
+
+            // Rings are frozen during failover. Either DC may return first, and a quorum in every
+            // pair also guarantees a local majority in each equally sized DC.
+            ui32 quorum = group.NToSelect / 2 + 1;
+            for (const auto& [dc, counts] : ringsPerDc) {
+                ui32 votes = enabled - counts.Enabled;
+                if (votes < quorum) {
+                    return TStringBuilder() << "Only " << votes << " enabled ring" << (votes == 1 ? "" : "s")
+                        << " outside " << dc << ", need " << quorum << " for quorum";
+                }
+            }
+            return {};
+        }
+    }
+
+    std::optional<TString> ValidateDataCenterStateStorage(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (!HasExcludedDataCenters(config)) {
+            return {};
+        }
+        THashMap<ui32, TString> dcByNode;
+        THashSet<TString> activeDataCenters;
+        for (const auto& node : config.GetAllNodes()) {
+            const TString& dc = node.GetLocation().GetDataCenter();
+            dcByNode.emplace(node.GetNodeId(), dc);
+            activeDataCenters.insert(dc);
+        }
+        if (activeDataCenters.size() != 3 || activeDataCenters.contains(TString())) {
+            return "DC failover requires exactly three named data centers for static nodes";
+        }
+        for (const auto& dc : config.GetDataCenterStates().GetDataCenter()) {
+            if (dc.GetState() == NKikimrBlobStorage::TDataCenterState::EXCLUDED && !activeDataCenters.erase(dc.GetName())) {
+                return TStringBuilder() << "Unknown excluded data center: " << dc.GetName();
+            }
+        }
+        if (activeDataCenters.empty()) {
+            return "DC failover requires one or two active data centers";
+        }
+        for (const auto& [name, ss] : {std::pair{"StateStorage", &config.GetStateStorageConfig()},
+                                      std::pair{"StateStorageBoard", &config.GetStateStorageBoardConfig()},
+                                      std::pair{"SchemeBoard", &config.GetSchemeBoardConfig()}}) {
+            if (TString error = NConfig::ValidateStateStorageConfigLayout(name, *ss)) {
+                return error;
+            }
+            TIntrusivePtr<TStateStorageInfo> info = BuildStateStorageInfo(*ss);
+            for (const auto& group : info->RingGroups) {
+                if (std::optional<TString> error = ValidateDataCenterRingGroup(group, dcByNode)) {
+                    return TStringBuilder() << name << ": " << *error;
+                }
+            }
+        }
+        return {};
+    }
+
     constexpr ui32 defaultReplicasSpecificVolume = 200;
 
     TStateStoragePerPileGenerator::TStateStoragePerPileGenerator(THashMap<TString, std::vector<std::tuple<ui32, TNodeLocation>>>& nodes

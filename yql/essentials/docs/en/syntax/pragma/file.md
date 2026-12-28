@@ -2,9 +2,9 @@
 
 ## File {#file}
 
-| Value type | Default | Static/<br/>dynamic |
-| --- | --- | --- |
-| Two or three string arguments: alias, URL, and optional token name | — | Static |
+| Value type | Default | Static/<br/>dynamic | Allowed in project settings |
+| --- | --- | --- | --- |
+| Two or three string arguments: alias, URL, and optional token name | — | Static | Yes |
 
 Attach a file to the query by URL. For attaching files you can use the built-in functions [FilePath and FileContent](../../builtins/basic.md#filecontent).
 
@@ -12,9 +12,9 @@ When specifying the token name, its value will be used to access the target syst
 
 ## Folder {#folder}
 
-| Value type | Default | Static/<br/>dynamic |
-| --- | --- | --- |
-| Two or three string arguments: alias, URL, and optional token name | — | Static |
+| Value type | Default | Static/<br/>dynamic | Allowed in project settings |
+| --- | --- | --- | --- |
+| Two or three string arguments: alias, URL, and optional token name | — | Static | Yes |
 
 Attach a set of files to the query by URL. Works similarly to adding multiple files via [`PRAGMA File`](#file) by direct links to files with aliases obtained by combining a prefix with a file name using `/`.
 
@@ -22,9 +22,9 @@ When specifying the token name, its value will be used to access the target syst
 
 ## Library {#library}
 
-| Value type | Default | Static/<br/>dynamic |
-| --- | --- | --- |
-| One or two arguments: the file name and an optional URL | — | Static |
+| Value type | Default | Static/<br/>dynamic | Allowed in project settings |
+| --- | --- | --- | --- |
+| One or two arguments: the file name and an optional URL | — | Static | Yes |
 
 Treat the specified attached file as a library from which you can do [IMPORT](../export_import.md). The syntax type for the library is determined from the file extension:
 
@@ -56,11 +56,29 @@ IMPORT a SYMBOLS $x;
 SELECT $x;
 ```
 
+## DynamicLibrary {#dynamiclibrary}
+
+`PRAGMA DynamicLibrary("moduleName", content, "yql");` registers a library from a string literal or a named string expression. The optional third argument selects `yql` (SQL, the default) or `yqls` (s-expressions). SQL content may start with `--!ansi_lexer`.
+
+The module name must be nonempty and must not contain `/`. Its full name is `/dynlib/moduleName`, without extension removal. If the name is registered more than once, the first declaration wins.
+
+Imports inside exported expressions are resolved when those expressions are used, including imports generated with `EvaluateCode` and `FuncCode`. The referenced library must be registered by that point; otherwise, the import fails. Register dependencies before evaluating expressions that use them.
+
+A library's computed content may use exports of libraries declared earlier in the query, including through other libraries. Evaluation waits for those preceding declarations to be applied.
+
+{% note warning %}
+
+Construct query text carefully, especially when it contains user-controlled content. Incorrect escaping or concatenation of untrusted input into SQL text can cause SQL injection. Prefer [QuoteCode](../../builtins/codegen.md#quotecode) and [EvaluateCode](../../builtins/codegen.md#evaluatecode) to manipulate query fragments, and keep user-provided values separate from executable code.
+
+{% endnote %}
+
+Use the [DynamicImport](../../builtins/basic.md#dynamicimport) function to access exported symbols.
+
 ## Package
 
-| Value type | Default | Static /<br/>dynamic |
-| --- | --- | --- |
-| Two or three arguments: package name, URL and optional token | — | Static |
+| Value type | Default | Static /<br/>dynamic | Allowed in project settings |
+| --- | --- | --- | --- |
+| Two or three arguments: package name, URL and optional token | — | Static | Yes |
 
 Attach a hierarchical set of files to the query by URL, treating them as a package with a given name - an interconnected set of libraries.
 
@@ -87,9 +105,9 @@ SELECT $foo, $bar;
 
 ## OverrideLibrary
 
-| Value type | Default | Static/<br/>dynamic |
-| --- | --- | --- |
-| One argument: the file name | — | Static |
+| Value type | Default | Static/<br/>dynamic | Allowed in project settings |
+| --- | --- | --- | --- |
+| One argument: the file name | — | Static | Yes |
 
 Treat the specified attached file as a library and override with it one of package's libraries.
 
@@ -104,3 +122,11 @@ PRAGMA override_library("project/package/maybe/nested/module/name.yql");
 IMPORT pkg.project.package.foo SYMBOLS $foo;
 SELECT $foo;
 ```
+
+## FileOption
+
+| Arguments | Allowed in project settings |
+| --- | --- |
+| File alias, option key, and value | Yes |
+
+Sets an option for a file already declared with [PRAGMA File](#file) or attached to the query.

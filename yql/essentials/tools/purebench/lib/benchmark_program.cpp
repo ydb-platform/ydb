@@ -54,7 +54,7 @@ public:
         const TPickleInputSpec& /* inputSpec */,
         ui32 index,
         IInputStream* underlying,
-        NPureCalc::IWorker* worker)
+        NPureCalc::TWorker* worker)
         : NMiniKQL::TCustomListValue(memInfo)
         , Underlying_(underlying)
         , Worker_(worker)
@@ -89,7 +89,7 @@ public:
 private:
     mutable bool HasIterator_ = false;
     IInputStream* Underlying_;
-    NPureCalc::IWorker* Worker_;
+    NPureCalc::TWorker* Worker_;
     NMiniKQL::TScopedAlloc& ScopedAlloc_;
     NMiniKQL::TValuePackerGeneric<true> Packer_;
     TVector<char> RecordBuffer_;
@@ -326,7 +326,7 @@ TStringStream MakeGenInput(ui64 count) {
     TStringStream stream;
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment env(alloc);
-    NMiniKQL::TMemoryUsageInfo memInfo("MakeGenInput");
+    NMiniKQL::TMemoryUsageHolder memInfo("MakeGenInput");
     NMiniKQL::THolderFactory holderFactory(alloc.Ref(), memInfo);
     auto ui64Type = env.GetUi64Lazy();
     std::pair<TString, NMiniKQL::TType*> member("index", ui64Type);

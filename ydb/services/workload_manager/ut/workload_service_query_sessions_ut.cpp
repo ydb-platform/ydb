@@ -155,7 +155,7 @@ public:
         auto* msg = ev->Get();
         auto wrapper = std::make_shared<TWmSessionUpdaterWrapper>(FinalState, msg->WmSessionUpdater);
 
-        auto* proxyMsg = new NWorkloadManager::TEvPlaceRequestIntoPool(
+        auto* proxyMsg = NActors::NewEvent<NWorkloadManager::TEvPlaceRequestIntoPool>(
             msg->QueryId, msg->DatabaseId, msg->SessionId, msg->PoolId, msg->UserToken, msg->RequestText, wrapper);
 
         TActorId senderForWorkload = ev->Sender;
@@ -165,7 +165,7 @@ public:
             senderForWorkload = Register(interceptor);
         }
 
-        Send(new IEventHandle(WorkloadServiceId, senderForWorkload, proxyMsg, 0, ev->Cookie));
+        Send(IEventHandle::Create(WorkloadServiceId, senderForWorkload, proxyMsg, 0, ev->Cookie));
     }
 
 private:
@@ -568,7 +568,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
         auto secondSession = client.CreateSession().GetValueSync().GetSession();
 
         auto sendQuery = [&](const TString& sessionId, const TString& query, TActorId actor, ui64 cookie, bool report = true) {
-            auto event = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            auto event = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             event->Record.SetUserToken(NACLib::TUserToken("", "user@" BUILTIN_SYSTEM_DOMAIN, {}).SerializeAsString());
             auto* request = event->Record.MutableRequest();
             request->SetSessionId(sessionId);
@@ -581,7 +581,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
             request->SetReportWmStateChanges(report);
             request->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             request->MutableTxControl()->set_commit_tx(true);
-            runtime.Send(new IEventHandle(proxy, actor, event.Release(), 0, cookie));
+            runtime.Send(IEventHandle::Create(proxy, actor, event.release(), 0, cookie));
         };
         auto checkState = [&](ISessionUpdater::EState state, ui64 cookie) {
             auto event = runtime.GrabEdgeEvent<TEvWmStateChanged>(sender, FUTURE_WAIT_TIMEOUT);
@@ -639,7 +639,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
         // All WM transitions precede the completed query response. A marker
         // bounds the edge queue check without waiting for an absent event.
         for (auto actor : { sender, busySender }) {
-            runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvWakeup()));
+            runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
             runtime.WaitForEdgeEvents([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& event) {
                 UNIT_ASSERT_C(event->GetTypeRewrite() != TEvWmStateChanged::EventType, "Unexpected WM notification after query completion");
                 return event->GetTypeRewrite() == TEvents::TEvWakeup::EventType;

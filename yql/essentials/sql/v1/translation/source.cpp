@@ -67,6 +67,29 @@ bool ISource::IsFake() const {
     return false;
 }
 
+TDefaultExpressionSource::TDefaultExpressionSource(TNodePtr expr)
+    : ISource(expr->GetPos())
+    , Expr_(std::move(expr))
+{
+}
+
+bool TDefaultExpressionSource::AddAggregation(TContext& ctx, TAggregationPtr aggr) {
+    ctx.Error(aggr->GetPos()) << "Use of aggregation function is not allowed in DEFAULT expressions";
+    return false;
+}
+
+TNodePtr TDefaultExpressionSource::Build(TContext& ctx) {
+    if (!Expr_->Init(ctx, this)) {
+        return nullptr;
+    }
+    // Type-check every DEFAULT as a scalar with the same row parameter as the write projection.
+    return Y("Apply", BuildLambda(Pos_, Y("row"), Expr_), Y("AsStruct"));
+}
+
+TNodePtr TDefaultExpressionSource::DoClone() const {
+    return MakeIntrusive<TDefaultExpressionSource>(Expr_->Clone());
+}
+
 void ISource::AllColumns() {
     return;
 }

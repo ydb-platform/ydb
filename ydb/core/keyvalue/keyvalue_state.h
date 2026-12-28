@@ -465,6 +465,7 @@ public:
 
     // move data methods
     bool IsMoveDataInProgress() const { return MoveDataIsInProgress; }
+    THashSet<ui32> GetMoveDataGroups() const { return {MoveDataGroups.begin(), MoveDataGroups.end()}; }
 
     void ClearMoveDataBlobMovingStage();
     void ClearMoveDataTrashCheckingStage();

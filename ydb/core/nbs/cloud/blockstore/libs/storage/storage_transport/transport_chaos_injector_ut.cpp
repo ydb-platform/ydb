@@ -87,6 +87,48 @@ Y_UNIT_TEST_SUITE(TTransportChaosInjectorTest)
             injector->DeleteTabletChunks(connection).GetValueSync());
     }
 
+    Y_UNIT_TEST(ShouldDeliverDirectWriteAndLoseItsReply)
+    {
+        auto underlying = std::make_shared<TStorageTransportMock>();
+        auto injector = CreateTransportChaosInjector(underlying);
+        injector->LoseWriteRepliesFromNode(42);
+        UNIT_ASSERT(injector->AreWriteRepliesLost(42));
+        UNIT_ASSERT(!injector->IsNodeDisabled(42));
+
+        const TBlockChecksums checksums = {7};
+        const auto result = injector->WriteToPBuffer(
+            MakeConnection(42),
+            {},
+            1,
+            NKikimr::NDDisk::TWriteInstruction(0),
+            {},
+            checksums,
+            nullptr);
+
+        // The underlying transport got the write, the caller got an error.
+        UNIT_ASSERT_VALUES_EQUAL(checksums, underlying->LastWriteChecksums);
+        AssertUndelivered(result.GetValueSync());
+    }
+
+    Y_UNIT_TEST(ShouldKeepOneChaosModePerNode)
+    {
+        auto injector = CreateTransportChaosInjector(
+            std::make_shared<TStorageTransportMock>());
+
+        injector->LoseWriteRepliesFromNode(42);
+        injector->DisableNode(42);
+        UNIT_ASSERT(injector->IsNodeDisabled(42));
+        UNIT_ASSERT(!injector->AreWriteRepliesLost(42));
+
+        injector->LoseWriteRepliesFromNode(42);
+        UNIT_ASSERT(!injector->IsNodeDisabled(42));
+        UNIT_ASSERT(injector->AreWriteRepliesLost(42));
+
+        injector->EnableNode(42);
+        UNIT_ASSERT(!injector->IsNodeDisabled(42));
+        UNIT_ASSERT(!injector->AreWriteRepliesLost(42));
+    }
+
     Y_UNIT_TEST(ShouldDelegateAgainAfterNodeIsEnabled)
     {
         auto injector = CreateTransportChaosInjector(

@@ -1,0 +1,15 @@
+$apply = ($items) -> {
+    $result = YQL::Chopper(
+        YQL::ToFlow($items),
+        ($item) -> ($item),
+        ($key, $item) -> ($key != $item),
+        ($key, $group) -> (YQL::Take($group, 2UL))
+    );
+    RETURN ListLast(YQL::ForwardList($result));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

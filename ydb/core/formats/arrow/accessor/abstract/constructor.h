@@ -26,7 +26,6 @@ private:
     virtual TString DoDebugString() const {
         return "";
     }
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& item) const = 0;
     virtual TString DoSerializeToString(const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const = 0;
 
     virtual TConclusion<std::shared_ptr<IChunkedArray>> DoConstruct(
@@ -45,9 +44,7 @@ public:
 
     TString SerializeToString(const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const;
 
-    bool IsEqualWithSameTypeTo(const IConstructor& item) const {
-        return DoIsEqualWithSameTypeTo(item);
-    }
+    bool IsEqualWithSameTypeTo(const IConstructor& item) const;
 
     TString DebugString() const {
         return TStringBuilder() << GetClassName() << ":" << DoDebugString();
@@ -67,16 +64,12 @@ public:
         AFL_VERIFY(originalArray);
         if (originalArray->GetType() == GetType()) {
             return originalArray;
-        } else {
-            auto result = DoConstruct(originalArray, externalInfo);
-            if (result.IsFail()) {
-                return result;
-            }
-            AFL_VERIFY(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount())("result", result.GetResult()->GetRecordsCount())(
-                                                      "original", originalArray->GetRecordsCount());
-            return result;
         }
+        return Reconstruct(originalArray, externalInfo);
     }
+
+    TConclusion<std::shared_ptr<IChunkedArray>> Reconstruct(
+        const std::shared_ptr<IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const;
 
     bool DeserializeFromProto(const NKikimrArrowAccessorProto::TConstructor& proto) {
         return DoDeserializeFromProto(proto);

@@ -19,9 +19,6 @@ private:
 
     virtual TConclusion<std::shared_ptr<IChunkedArray>> DoConstruct(
         const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const override;
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& /*item*/) const override {
-        return true;
-    }
     virtual TString DoSerializeToString(
         const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const override;
 

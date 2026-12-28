@@ -173,6 +173,7 @@ Y_UNIT_TEST_SUITE(HasPathDatastreams) {
                 o_orderstatus String
             ) WITH (
                 DATA_SOURCE = "eds_s3",
+                VALIDATE = "false",
                 LOCATION = "h/s1/parquet/orders/",
                 FORMAT = "parquet",
                 FILE_PATTERN = "*.parquet"

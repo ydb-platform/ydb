@@ -3637,6 +3637,13 @@ Y_UNIT_TEST(ExternalTable) {
 
     auto session = NQuery::TQueryClient(env.GetDriver()).GetSession().GetValueSync().GetSession();
 
+    // The test data source has no bucket. Opt out again when replaying the stored definition.
+    auto replay = [&](std::string ddl) {
+        UNIT_ASSERT(ddl.find("VALIDATE") == std::string::npos);
+        ddl.insert(ddl.find("DATA_SOURCE ="), "VALIDATE = 'false', ");
+        ExecuteQuery(session, ddl);
+    };
+
     // `tier1` is created by the checker's constructor as an ObjectStorage
     // external data source.
     ExecuteQuery(session, R"(
@@ -3646,6 +3653,7 @@ Y_UNIT_TEST(ExternalTable) {
             Year Int32 NOT NULL
         ) WITH (
             DATA_SOURCE = "tier1",
+            VALIDATE = "false",
             LOCATION = "/folder1/",
             FORMAT = "csv_with_names",
             COMPRESSION = "gzip",
@@ -3676,7 +3684,7 @@ Y_UNIT_TEST(ExternalTable) {
     // equality is not stable — WITH-clause property order in the formatted
     // output is not deterministic.)
     ExecuteQuery(session, "DROP EXTERNAL TABLE `ext_table`;");
-    ExecuteQuery(session, query);
+    replay(query);
     auto recreated = checker.ShowCreateExternalTable(session, "ext_table");
     for (const auto& expected : {
              "`Key` Uint64 NOT NULL",
@@ -3698,6 +3706,7 @@ Y_UNIT_TEST(ExternalTable) {
             Key Utf8 NOT NULL
         ) WITH (
             DATA_SOURCE = "tier1",
+            VALIDATE = "false",
             LOCATION = "obj",
             FORMAT = "json_each_row"
         );
@@ -3708,7 +3717,7 @@ Y_UNIT_TEST(ExternalTable) {
     UNIT_ASSERT_C(minimalQuery.find("LOCATION = 'obj'") != std::string::npos, minimalQuery);
 
     ExecuteQuery(session, "DROP EXTERNAL TABLE `ext_table_minimal`;");
-    ExecuteQuery(session, minimalQuery);
+    replay(minimalQuery);
     auto minimalRecreated = checker.ShowCreateExternalTable(session, "ext_table_minimal");
     UNIT_ASSERT_C(minimalRecreated.find("`Key` Utf8 NOT NULL") != std::string::npos, minimalRecreated);
     UNIT_ASSERT_C(minimalRecreated.find("FORMAT = 'json_each_row'") != std::string::npos, minimalRecreated);
@@ -3723,6 +3732,7 @@ Y_UNIT_TEST(ExternalTable) {
             Month Int32 NOT NULL
         ) WITH (
             DATA_SOURCE = "tier1",
+            VALIDATE = "false",
             LOCATION = "/folder2/",
             FORMAT = "csv_with_names",
             PARTITIONED_BY = "['Year', 'Month']"
@@ -3732,7 +3742,7 @@ Y_UNIT_TEST(ExternalTable) {
     UNIT_ASSERT_C(multiQuery.find("PARTITIONED_BY = '[\"Year\", \"Month\"]'") != std::string::npos, multiQuery);
 
     ExecuteQuery(session, "DROP EXTERNAL TABLE `ext_table_multi_partition`;");
-    ExecuteQuery(session, multiQuery);
+    replay(multiQuery);
     auto multiRecreated = checker.ShowCreateExternalTable(session, "ext_table_multi_partition");
     for (const auto& expected : {
              "`Key` Uint64 NOT NULL",

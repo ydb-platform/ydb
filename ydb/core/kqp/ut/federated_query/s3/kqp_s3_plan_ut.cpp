@@ -108,6 +108,7 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
                 value Utf8 NOT NULL
             ) WITH (
                 DATA_SOURCE="write_data_source",
+                VALIDATE="false",
                 LOCATION="test_object_write/",
                 FORMAT="json_each_row",
                 COMPRESSION="gzip"

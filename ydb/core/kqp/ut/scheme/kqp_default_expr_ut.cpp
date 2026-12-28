@@ -2851,7 +2851,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         )", "DEFAULT expressions are not supported in external tables");
         fixture.Exec(R"(
             CREATE EXTERNAL TABLE TestTable (v Uint64)
-            WITH (DATA_SOURCE="/Root/ExternalSource", LOCATION="/");
+            WITH (DATA_SOURCE="/Root/ExternalSource", VALIDATE="false", LOCATION="/");
         )");
     }
 

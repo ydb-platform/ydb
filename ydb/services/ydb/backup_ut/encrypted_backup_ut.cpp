@@ -1119,6 +1119,7 @@ Y_UNIT_TEST_SUITE_F(EncryptedExportTest, TBackupEncryptionTestFixture) {
                 value Utf8 NOT NULL
             ) WITH (
                 DATA_SOURCE="/Root/EncryptedExportAndImport/dir1/dir2/dir3/ExternalDataSource",
+                VALIDATE="false",
                 LOCATION="folder",
                 FORMAT="csv_with_names",
                 COMPRESSION="gzip"
@@ -1301,6 +1302,7 @@ protected:
                             Value String
                         ) WITH (
                             DATA_SOURCE="/Root/Anonymized_Dir/Anonymized_DataSource",
+                            VALIDATE="false",
                             LOCATION="/"
                         );
 
@@ -1309,6 +1311,7 @@ protected:
                             Value String
                         ) WITH (
                             DATA_SOURCE="/Root/Anonymized_Dir/Anonymized_DataSource2",
+                            VALIDATE="false",
                             LOCATION="/"
                         );
                     )sql",

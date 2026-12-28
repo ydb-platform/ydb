@@ -227,6 +227,7 @@ class S3Client:
         projection=None,
         partitioned_by=None,
         compression=None,
+        validate=True,
         expect_error=False,
     ):
         name = self.path(name)
@@ -236,6 +237,8 @@ class S3Client:
             'LOCATION': path,
             'FORMAT': format,
         }
+        if not validate:
+            options['VALIDATE'] = 'false'
         options.update(format_setting or {})
         if compression:
             options['COMPRESSION'] = compression

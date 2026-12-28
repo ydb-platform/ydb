@@ -67,6 +67,7 @@ def create_external_table(session, external_table, external_data_source):
             value Utf8
         ) WITH (
             DATA_SOURCE = "{external_data_source}",
+            VALIDATE = "false",
             LOCATION = "whatever",
             FORMAT = "csv_with_names",
             COMPRESSION = "gzip"

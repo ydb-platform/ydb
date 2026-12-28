@@ -62,6 +62,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalDataSource) {
                 Value String
             ) WITH (
                 DATA_SOURCE="MyExternalDataSource",
+                VALIDATE="false",
                 LOCATION="/"
             );)";
 
@@ -510,6 +511,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalDataSource) {
             ) WITH (
                 DATA_SOURCE=")" << externalDataSourceName
                                       << R"(",
+                VALIDATE="false",
                 LOCATION="/"
             );)";
         {

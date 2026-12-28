@@ -133,6 +133,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)
@@ -192,6 +193,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)
@@ -269,6 +271,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/first_import/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
 
@@ -278,6 +281,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/second_import/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)
@@ -344,6 +348,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)
@@ -395,6 +400,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)
@@ -450,6 +456,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="json_each_row",
                 COMPRESSION="gzip"
             );
@@ -504,6 +511,7 @@ class TestSimpleTable(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="json_each_row",
                 COMPRESSION="gzip"
             );

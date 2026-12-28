@@ -1783,8 +1783,18 @@ TRestoreResult TRestoreClient::RestoreExternalTable(
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 
+    // A schema backup does not contain the external data. Restore it even if S3 is offline.
+    auto restoreQuery = query;
+    if (const auto pos = restoreQuery.find("DATA_SOURCE = '"); pos != TString::npos) {
+        restoreQuery.insert(pos, "VALIDATE = 'false', ");
+    }
     auto result = QueryClient.RetryQuerySync([&](NQuery::TSession session) {
-        return session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+        auto status = session.ExecuteQuery(restoreQuery, NQuery::TTxControl::NoTx()).ExtractValueSync();
+        if (status.GetStatus() == EStatus::SCHEME_ERROR && status.GetIssues().ToString().find("Unknown attribute VALIDATE") != std::string::npos) {
+            // Older servers already skip remote validation and reject the new option.
+            return session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+        }
+        return status;
     });
 
     if (result.IsSuccess()) {

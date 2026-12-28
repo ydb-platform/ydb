@@ -736,6 +736,7 @@ Y_UNIT_TEST_SUITE(KqpAffectedRowsPg) {
         AssertSuccessResult(session.ExecuteQuery(R"(
             CREATE EXTERNAL TABLE `/Root/AffectedRowsExternalTable` (id Uint64 NOT NULL) WITH (
                 DATA_SOURCE = "/Root/AffectedRowsDataSource",
+                VALIDATE = "false",
                 LOCATION = "/objects/",
                 FORMAT = "csv_with_names"
             );

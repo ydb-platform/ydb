@@ -4794,26 +4794,27 @@ private:
         }
 
         auto gateway = Gateway;
-        if (validate.value_or(false)) {
-            if (SessionCtx->Query().PrepareOnly) {
-                // Defer I/O until execution, when preceding DDL is visible. EXPLAIN never lists S3.
-                parameters.emplace_back("validate", "true");
-            } else {
-                const auto deadline = SessionCtx->Query().Deadlines.TimeoutAt;
-                if (!ValidationCancellation.stop_possible()) {
-                    ValidationCancellation = std::stop_source();
-                }
-                auto result = co_await ValidateExternalTable(
-                    existingOk && !replaceIfExists ? settings.ExternalTable : TString{},
-                    settings.DataSourcePath, settings.Location, std::move(partitionedBy), ExternalSourceFactory,
-                    [gateway, cluster](const TString& path, const IKikimrGateway::TLoadTableMetadataSettings& options) {
-                        return gateway->LoadTableMetadata(cluster, path, options);
-                    }, {.Deadline = deadline ? deadline : TInstant::Max(), .Cancellation = ValidationCancellation.get_token()});
-                if (!result.Success()) {
-                    co_return result;
-                }
-                settings.ValidationGuard = std::move(result.Guard);
+        const bool validateLocation = validate.value_or(true);
+        if (SessionCtx->Query().PrepareOnly) {
+            // Defer I/O to execution. Keep ordinary prepared DDL usable by schema import.
+            if (!validateLocation) {
+                parameters.emplace_back("validate", "false");
             }
+        } else if (validateLocation) {
+            const auto deadline = SessionCtx->Query().Deadlines.TimeoutAt;
+            if (!ValidationCancellation.stop_possible()) {
+                ValidationCancellation = std::stop_source();
+            }
+            auto result = co_await ValidateExternalTable(
+                existingOk && !replaceIfExists ? settings.ExternalTable : TString{},
+                settings.DataSourcePath, settings.Location, std::move(partitionedBy), ExternalSourceFactory,
+                [gateway, cluster](const TString& path, const IKikimrGateway::TLoadTableMetadataSettings& options) {
+                    return gateway->LoadTableMetadata(cluster, path, options);
+                }, {.Deadline = deadline ? deadline : TInstant::Max(), .Cancellation = ValidationCancellation.get_token()});
+            if (!result.Success()) {
+                co_return result;
+            }
+            settings.ValidationGuard = std::move(result.Guard);
         }
         co_return co_await gateway->CreateExternalTable(cluster, settings, true, existingOk, replaceIfExists);
     }

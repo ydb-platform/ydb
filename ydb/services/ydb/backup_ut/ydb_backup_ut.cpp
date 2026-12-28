@@ -2132,6 +2132,7 @@ void TestExternalTableSettingsArePreserved(
                     value Utf8 NOT NULL
                 ) WITH (
                     DATA_SOURCE = "%s",
+                    VALIDATE = "false",
                     LOCATION = "folder",
                     FORMAT = "csv_with_names",
                     COMPRESSION = "gzip"

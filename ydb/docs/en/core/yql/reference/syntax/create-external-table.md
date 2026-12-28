@@ -13,7 +13,7 @@ CREATE EXTERNAL TABLE table_name (
   LOCATION="path",
   FORMAT="format_name",
   COMPRESSION="compression_name",
-  VALIDATE="false"
+  VALIDATE="true"
 );
 ```
 
@@ -25,14 +25,16 @@ Where:
 * `format_name` — one of the [supported storage formats](../../../concepts/query_execution/federated_query/s3/formats.md).
 * `compression_name` — one of the [supported compression algorithms](../../../concepts/query_execution/federated_query/s3/formats.md#compression).
 
-Set `VALIDATE="true"` to check `LOCATION` when creating or replacing an S3 external table. {{ ydb-short-name }} uses the external data source's credentials to list objects in the bucket. If the bucket or path is missing, access is denied, or S3 fails to respond, the operation fails. A failed replacement leaves the existing table unchanged.
+By default, {{ ydb-short-name }} checks `LOCATION` when creating or replacing an S3 external table (`VALIDATE="true"`). {{ ydb-short-name }} uses the external data source's credentials to list objects in the bucket. If the bucket or path is missing, access is denied, or S3 fails to respond, the operation fails. A failed replacement leaves the existing table unchanged.
 
 * A file path must match an object key exactly. The object can be empty.
 * A wildcard pattern such as `logs/*.csv` must match at least one file.
 * A directory must contain an object or a subdirectory. A directory marker such as `logs/` is sufficient. With `PARTITIONED_BY`, the path is a directory even without a trailing slash.
 * `LOCATION="/"` accepts an empty bucket.
 
-The check requires permission to list the bucket. It does not inspect file contents, apply `FILE_PATTERN`, or evaluate partition projections. By default (`VALIDATE="false"`), {{ ydb-short-name }} checks the schema and options locally and skips this S3 request. You can create the table before uploading data.
+The check requires permission to list the bucket. It does not inspect file contents, apply `FILE_PATTERN`, or evaluate partition projections.
+
+To create a table before uploading data, set `VALIDATE="false"` in the `WITH` clause. This skips the S3 request. {{ ydb-short-name }} still checks the schema and options locally. The setting applies only to the current statement.
 
 Only a limited subset of data types is allowed:
 
@@ -56,7 +58,6 @@ CREATE EXTERNAL TABLE s3_test_data (
   DATA_SOURCE="bucket",
   LOCATION="folder/",
   FORMAT="csv_with_names",
-  COMPRESSION="gzip",
-  VALIDATE="true"
+  COMPRESSION="gzip"
 );
 ```

@@ -112,7 +112,7 @@ Y_UNIT_TEST_SUITE(KqpWorkerPathAliases) {
                 << "CREATE EXTERNAL DATA SOURCE `" << prefix << "/Source` WITH ("
                     "SOURCE_TYPE='ObjectStorage', LOCATION='my-bucket', AUTH_METHOD='NONE');"
                 << "CREATE EXTERNAL TABLE `" << prefix << "/External` (Key Uint64) WITH ("
-                    "DATA_SOURCE='" << prefix << "/Source', LOCATION='/');";
+                    "DATA_SOURCE='" << prefix << "/Source', VALIDATE='false', LOCATION='/');";
         };
         fixture.Scheme(createObjects(StartupAliases ? "/Alias" : "/Root/Before"));
         fixture.CheckScript(StartupAliases ? "/Alias/Rows" : "/Root/Before/Rows", "[[1u]]");

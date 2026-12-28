@@ -144,6 +144,7 @@ Pear;15;33'''
         binding_response = client.create_external_table(
             name=unique_prefix + "my_binding",
             path="fruits.csv",
+            validate=False,
             format="csv_with_names",
             data_source=connection_response.name,
             columns=[fruitType, priceType, intervalType],
@@ -340,6 +341,7 @@ Pear;15;33'''
         client.create_external_table(
             name=storage_binding_name,
             path=prefix,
+            validate=False,
             format=type_format,
             data_source=data_source,
             columns=[timeType, fruitType, priceType, weightType],
@@ -384,6 +386,7 @@ Pear;15;33'''
         client.create_external_table(
             name=storage_binding_name,
             path=prefix,
+            validate=False,
             format=type_format,
             data_source=data_source,
             columns=[timeType, fruitType, priceType, weightType],
@@ -420,6 +423,7 @@ Pear;15;33'''
         client.create_external_table(
             name=storage_binding_name,
             path=prefix,
+            validate=False,
             format=type_format,
             data_source=data_source,
             columns=[dateType, fruitType, priceType, weightType],

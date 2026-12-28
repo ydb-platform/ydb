@@ -482,9 +482,12 @@ public:
                 scheme.CopyFrom(schemeOp.GetCreateExternalTable());
                 auto& table = *scheme.MutableCreateExternalTable();
                 NKikimrExternalSources::TGeneral general;
-                if (table.GetSourceType() == "General" && general.ParseFromString(table.GetContent())
-                    && general.mutable_attributes()->erase("validate")) {
-                    table.SetContent(general.SerializeAsString());
+                if (table.GetSourceType() == "General" && general.ParseFromString(table.GetContent())) {
+                    // The provider only forwards an explicit opt-out. It is not a storage attribute.
+                    if (general.mutable_attributes()->erase("validate")) {
+                        table.SetContent(general.SerializeAsString());
+                        break;
+                    }
                     TString partitionedBy;
                     for (const auto& [key, value] : general.attributes()) {
                         if (to_lower(key) == "partitioned_by") {

@@ -166,19 +166,14 @@ StrictJoinKeyTypes is a [scoped](pragma.md#pragmascope) setting.
 
 {% endif %}
 
-### AnsiInForEmptyOrNullableItemsCollections
+### AnsiInForEmptyOrNullableItemsCollections {#ansiinforemptyornullableitemscollections}
 
-| Value type | Default |
-| --- | --- |
-| Flag | false |
+This pragma enables [ANSI semantics for `IN`](expressions.md#in-null) when comparing with `NULL` or processing an empty collection. Query Service uses these semantics by default. To enable them explicitly, specify `PRAGMA AnsiInForEmptyOrNullableItemsCollections;`. To explicitly select legacy behavior, specify `PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;`.
 
-This pragma brings the behavior of the `IN` operator in accordance with the standard when there's `NULL` in the left or right side of `IN`. The behavior of `IN` when on the right side there is a Tuple with elements of different types also changed. Examples:
+The pragma also affects comparisons against a tuple whose elements have different types. The following examples show differences from legacy behavior:
 
-`1 IN (2, 3, NULL) = NULL (was Just(False))`
-`NULL IN () = Just(False) (was NULL)`
-`(1, null) IN ((2, 2), (3, 3)) = Just(False) (was NULL)`
-
-For more information about the `IN` behavior when operands include `NULL`s, see [here](expressions.md#in). You can explicitly select the old behavior by specifying the pragma `DisableAnsiInForEmptyOrNullableItemsCollections`. If no pragma is set, then a warning is issued and the old version works.
+- `NULL IN ()` returns `FALSE`. In legacy mode, the result was `NULL`.
+- `(1, NULL) IN ((2, 2), (3, 3))` returns `FALSE`. In legacy mode, the result was `NULL`.
 
 ### AnsiRankForNullableKeys
 

@@ -1292,10 +1292,6 @@ void TPartition::Bootstrap(const TActorContext& ctx) {
 }
 
 void TPartition::Initialize(const TActorContext& ctx) {
-    // SyncWriteTime was removed; mirrored partitions always use source write time
-    // and therefore never manage a local write-timestamp estimate.
-    ManageWriteTimestampEstimate = MirroringEnabled(Config) ? false : IsLocalDC;
-
     CreationTime = ctx.Now();
     WriteCycleStartTime = ctx.Now();
 
@@ -1315,7 +1311,7 @@ void TPartition::Initialize(const TActorContext& ctx) {
     TotalPartitionWriteSpeed = Config.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
     TotalPartitionWriteSpeedInMessages = Config.GetPartitionConfig().GetWriteSpeedInMessagesPerSecond();
     LastUsedStorageMeterTimestamp = ctx.Now();
-    WriteTimestampEstimate = ManageWriteTimestampEstimate ? ctx.Now() : TInstant::Zero();
+    WriteTimestampEstimate = ctx.Now();
 
     CloudId = Config.GetYcCloudId();
     DbId = Config.GetYdbDatabaseId();

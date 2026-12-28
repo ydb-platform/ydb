@@ -54,7 +54,7 @@ jobs:
 
   binaries:
     needs: resolve
-    runs-on: [self-hosted, auto-provisioned]
+    runs-on: [self-hosted, auto-provisioned, build-preset-relwithdebinfo]
     timeout-minutes: 720
     strategy:
       fail-fast: false

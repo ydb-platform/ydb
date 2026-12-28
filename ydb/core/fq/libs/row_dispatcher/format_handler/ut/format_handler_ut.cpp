@@ -754,6 +754,38 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         ParseRecords({ GetRecord(43, R"({"payload":{"id":"second"}})") });
     }
 
+    Y_UNIT_TEST_F(StructuredMessageRecovery, TFormatHandlerFixture) {
+        TCountersDesc counters;
+        CreateFormatHandler({
+                                .FunctionRegistry = FunctionRegistry,
+                                .JsonParserConfig = { .FunctionRegistry = FunctionRegistry, .SkipErrors = true },
+                                .FiltersConfig = { .CompileServiceId = CompileService },
+                            },
+            { .ParsingFormat = "json_each_row" }, counters);
+        const auto partitionErrors = counters.CountersSubgroup->GetSubgroup("format", "json_each_row")->GetCounter("ParsingErrors", true);
+        const auto groupErrors = counters.ReadGroupSubgroup->GetCounter("JsonParsingErrors", true);
+        const TVector<TMessages> expected = {
+            { { 42, 42, 44 }, {}, { PayloadRow("first", "kept"), PayloadRow("second"), PayloadRow("third", "") } },
+            { { 47 }, {}, { PayloadRow("last") } },
+        };
+        CheckSuccess(MakeClient({ { "payload", TPayloadCell::Type } }, "", "", BatchCheck(expected), ExpectedFilteredRows(expected)));
+
+        // A truncated message forces a retry by message. Count the rejected row only once.
+        ParseRecords({
+            GetRecord(42, R"({"payload":{"id":"first","note":"kept"}}{"payload":{"note":"stale","id":42}}{"payload":{"id":"second"}})"),
+            GetRecord(43, R"({"payload":{"id":"unfinished")"), GetRecord(44, R"({"payload":{"id":"third","note":""}})"),
+        });
+        UNIT_ASSERT_VALUES_EQUAL(partitionErrors->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(groupErrors->Val(), 2);
+
+        // The two fragments form a valid object only if message boundaries are lost.
+        // The fixture expects the client offset to advance even though neither produces a row.
+        ParseRecords({ GetRecord(45, R"({"payload":{"id":)"), GetRecord(46, R"("split"}})") });
+        UNIT_ASSERT_VALUES_EQUAL(partitionErrors->Val(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(groupErrors->Val(), 4);
+        ParseRecords({ GetRecord(47, R"({"payload":{"id":"last"}})") });
+    }
+
     Y_UNIT_TEST_F(ClientValidation, TFormatHandlerFixture) {
         const TVector<TSchemaColumn> columns = { { "data", "[DataType; String]" } };
 

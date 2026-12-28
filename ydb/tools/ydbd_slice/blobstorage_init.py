@@ -86,10 +86,7 @@ def run_blobstorage_config_init_with_retry(nodes, host, cmd):
         sys.exit(status_line)
 
 
-def _pending_disks(config, expected, *, interface_version=None):
-    # 26.3 predates TNode.Connected. Some newer controllers also use interface
-    # v3, so a single true value makes Connected authoritative for all nodes.
-    legacy = interface_version == 3 and not any(node.Connected for node in config.Node)
+def _pending_disks(config, expected):
     nodes = {node.NodeId: node for node in config.Node}
     pending = dict.fromkeys(expected, 'not registered')
     for disk in config.PDisk:
@@ -99,13 +96,7 @@ def _pending_disks(config, expected, *, interface_version=None):
         key = (node.HostKey.Fqdn, disk.Path)
         if key not in pending:
             continue
-        # On 26.3 the controller reports LastSeenTimestamp as the query time
-        # while connected. Only trust metrics from the current connection.
-        if not node.Connected and not (
-            legacy
-            and node.LastConnectTimestamp > node.LastDisconnectTimestamp
-            and node.LastConnectTimestamp <= disk.PDiskMetrics.UpdateTimestamp <= node.LastSeenTimestamp
-        ):
+        if not node.Connected:
             pending[key] = 'node disconnected'
         elif disk.DriveStatus != blobstorage_base3_pb2.ACTIVE:
             pending[key] = blobstorage_base3_pb2.EDriveStatus.Name(disk.DriveStatus)
@@ -126,7 +117,6 @@ def wait_pdisks_ready(endpoint, drives, timeout=60):
     query = request.Request.Command.add().QueryBaseConfig
     query.SuppressVSlots = True
     query.SuppressGroups = True
-    request.Request.Command.add().GetInterfaceVersion.SetInParent()
     start = time.monotonic()
     deadline = start + timeout
     ready = set()
@@ -138,8 +128,7 @@ def wait_pdisks_ready(endpoint, drives, timeout=60):
                 reply = stub.BlobStorageConfig(request, timeout=min(5, remaining))
                 statuses = reply.BlobStorageConfigResponse.Status
                 if reply.Status == 1 and statuses and statuses[0].Success:
-                    version = statuses[1].InterfaceVersion if len(statuses) > 1 and statuses[1].Success else None
-                    pending = _pending_disks(statuses[0].BaseConfig, expected, interface_version=version)
+                    pending = _pending_disks(statuses[0].BaseConfig, expected)
                     current = expected.difference(pending)
                     for host, path in sorted(current - ready):
                         logger.info('PDisk ready after %.3fs: %s %s', time.monotonic() - start, host, path)

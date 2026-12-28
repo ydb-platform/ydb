@@ -40,35 +40,56 @@ namespace {
 
 const ui64 MaxTaskSize = 48_MB;
 
+void PrepareStagePrograms(const TKqpTasksGraph& graph, const TVector<ui64>& taskIds, NKikimrKqp::TEvStartKqpTasksRequest& request) {
+    // The wire key is just the stage index. All tasks with that index in this
+    // request must belong to one physical transaction and use identical parameters.
+    struct TStageGroup {
+        ui64 TxId;
+        size_t Count = 0;
+        bool CanShare = true;
+    };
+    THashMap<ui32, TStageGroup> groups;
+    for (ui64 taskId : taskIds) {
+        const auto& task = graph.GetTask(taskId);
+        auto& group = groups.try_emplace(task.StageId.StageId, TStageGroup{task.StageId.TxId}).first->second;
+        ++group.Count;
+        if (group.TxId != task.StageId.TxId) {
+            group.CanShare = false;
+        }
+        if (group.CanShare && task.Meta.ShardId) {
+            const auto& meta = graph.GetStageInfo(task.StageId).Meta;
+            for (const auto& name : meta.GetStage(task.StageId).GetProgramParameters()) {
+                if (meta.Tx.Params->HasShardParam(task.Meta.ShardId, name)) {
+                    group.CanShare = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (const auto& [stageId, group] : groups) {
+        if (group.CanShare && group.Count > 1) {
+            (*request.MutableStagePrograms())[stageId];
+        }
+    }
+}
+
 std::unique_ptr<TEvKqp::TEvAbortExecution> CheckRequestSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext,
         ui64 nodeId, const TEvKqpNode::TEvStartKqpTasksRequest& request) {
-    // Count the shared program for each logical task, but only once in the wire size below.
+    // The task limit includes its program. The request limit counts the shared bytes just once.
     THashMap<ui32, size_t> programSizes;
     for (const auto& [stageId, program] : request.Record.GetStagePrograms()) {
         programSizes.emplace(stageId, program.ByteSizeLong());
     }
     for (const auto& task : request.Record.GetTasks()) {
-<<<<<<< HEAD
-        const auto size = task.ByteSizeLong();
-        if (size > MaxTaskSize) {
-            LOG_E("Abort execution. Task #" << task.GetId() << " size is too big: " << size << " > " << MaxTaskSize);
-            return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
-                TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << MaxTaskSize << ")");
-=======
         size_t size = task.ByteSizeLong();
         if (auto it = programSizes.find(task.GetStageId()); it != programSizes.end()) {
             size += it->second;
         }
-        if (size > GetMaxTaskSize()) {
-            YDB_LOG_ERROR("Abort execution: task size exceeds limit",
-                {"txId", TxId},
-                {"ctx", *UserRequestContext},
-                {"taskId", task.GetId()},
-                {"taskSize", size},
-                {"maxTaskSize", GetMaxTaskSize()});
-            return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
-                TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << GetMaxTaskSize() << ")");
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
+        if (size > MaxTaskSize) {
+            LOG_E("Abort execution. Task #" << task.GetId() << " size is too big: " << size << " > " << MaxTaskSize);
+            return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
+                TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << MaxTaskSize << ")");
         }
     }
 
@@ -279,27 +300,15 @@ std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeReque
         request.MutableRuntimeSettings()->SetTimeoutMs(timeout.MilliSeconds());
     }
 
-    // Only share within this request: a stage can have a single task on one node
-    // and many on another. Retries build their own self-contained dictionary.
-    // TODO(KIKIMR-27292): After rollout, drop the flag check. Singletons still use inline programs.
+    // Each node and each retry gets a self-contained request.
     if (requestData.TaskIds.size() > 1 && AppData()->FeatureFlags.GetEnableKqpStageProgramSharing()) {
-        THashSet<ui32> seen;
-        for (ui64 taskId : requestData.TaskIds) {
-            const ui32 stageId = TasksGraph.GetTask(taskId).StageId.StageId;
-            if (!seen.insert(stageId).second) {
-                (*request.MutableStagePrograms())[stageId];
-            }
-        }
+        PrepareStagePrograms(TasksGraph, requestData.TaskIds, request);
     }
     auto& programs = *request.MutableStagePrograms();
     for (ui64 taskId : requestData.TaskIds) {
         const auto& task = TasksGraph.GetTask(taskId);
-<<<<<<< HEAD
-        auto* serializedTask = TasksGraph.ArenaSerializeTaskToProto(task, true);
-=======
         auto it = programs.find(task.StageId.StageId);
-        auto* serializedTask = SerializeTaskForExecution(task, it == programs.end() ? nullptr : &it->second);
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
+        auto* serializedTask = TasksGraph.ArenaSerializeTaskToProto(task, true, it == programs.end() ? nullptr : &it->second);
         if (ArrayBufferMinFillPercentage) {
             serializedTask->SetArrayBufferMinFillPercentage(*ArrayBufferMinFillPercentage);
         }
@@ -551,17 +560,6 @@ const IKqpGateway::TKqpSnapshot& TKqpPlanner::GetSnapshot() const {
     return TasksGraph.GetMeta().Snapshot;
 }
 
-<<<<<<< HEAD
-=======
-NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram) {
-    auto* result = TasksGraph.ArenaSerializeTaskToProto(task, true, sharedProgram);
-    if (Trace) {
-        Trace->AnnotateTask({task.StageId.TxId, task.StageId.StageId}, *result);
-    }
-    return result;
-}
-
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
 // optimizeProtoForLocalExecution - if we want to execute compute actor locally and don't want to serialize & then deserialize proto message
 // instead we just give ptr to proto message and after that we swap/copy it
 TString TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize) {
@@ -594,11 +592,10 @@ TString TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize) 
         .LockTxId = TasksGraph.GetMeta().LockTxId,
         .LockNodeId = TasksGraph.GetMeta().LockNodeId,
         .LockMode = TasksGraph.GetMeta().LockMode,
-        .Task = taskDesc,
+        .Task = NDq::TDqTaskSettings(taskDesc, TasksGraph.GetMeta().GetArenaIntrusivePtr()),
         .TxInfo = TxInfo,
         .RuntimeSettings = settings,
         .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),
-        .Arena = TasksGraph.GetMeta().GetArenaIntrusivePtr(),
         .SerializedGUCSettings = SerializedGUCSettings,
         .NumberOfTasks = computeTasksSize,
         .OutputChunkMaxSize = OutputChunkMaxSize,
@@ -619,60 +616,9 @@ TString TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize) 
         return rmResult->GetFailReason();
     }
 
-<<<<<<< HEAD
     TActorId* actorId = std::get_if<TActorId>(&startResult);
     Y_ABORT_UNLESS(actorId);
     Y_ABORT_UNLESS(AcknowledgeCA(taskId, *actorId, nullptr));
-=======
-    TActorId actorId;
-    try {
-        actorId = CaFactory_->CreateKqpComputeActor({
-            .ExecuterId = ExecuterId,
-            .TxId = TxId,
-            .LockTxId = TasksGraph.GetMeta().LockTxId,
-            .LockNodeId = TasksGraph.GetMeta().LockNodeId,
-            .LockMode = TasksGraph.GetMeta().LockMode,
-            .Task = NDq::TDqTaskSettings(taskDesc, TasksGraph.GetMeta().GetArenaIntrusivePtr()),
-            .TxInfo = QueryQuotaManager->GetTx(),
-            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
-            .ChannelQuotaManager = nullptr,
-            .ReportStatsSettings = StatsReportingSettings.LocalReportStatsSettings,
-            .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),
-            .SerializedGUCSettings = SerializedGUCSettings,
-            .NumberOfTasks = computeTasksSize,
-            .OutputChunkMaxSize = OutputChunkMaxSize,
-            .WithSpilling = TasksGraph.GetMeta().AllowWithSpilling,
-            .StatsMode = GetDqStatsMode(StatsMode),
-            .WithProgressStats = StatsReportingSettings.WithProgressStats,
-            // Compute actor should not arm a timeout timer: in case of timeout it will receive
-            // TEvAbortExecution from the executer (driven by gRPC client deadline / cancel ->
-            // session actor -> executer). Matches the remote path in kqp_query_control_plane.cpp.
-            .Deadline = TInstant(),
-            .ShareMailbox = (computeTasksSize <= 1),
-            .RlPath = Nothing(),
-            .BlockTrackingMode = BlockTrackingMode,
-            .QueryQuotaManager = QueryQuotaManager,
-            .InitialMemoryLimit = initialMemoryLimit,
-            .ElasticMemory = elasticMemory,
-            .UserToken = UserToken,
-            .Database = Database,
-            .Query = Query,
-            .UseBatchPool = UserRequestContext->UseBatchPool,
-        });
-    } catch (...) {
-        const TString message = TStringBuilder() << "Failed to create compute actor for task " << taskId
-            << ": " << CurrentExceptionMessage();
-        YDB_LOG_ERROR("Compute actor creation failed",
-            {"txId", TxId},
-            {"ctx", *UserRequestContext},
-            {"taskId", taskId},
-            {"message", message});
-        QueryQuotaManager->FreeTasks(1, initialMemoryLimit, elasticMemory);
-        return MakeActorStartFailureError(ExecuterId, message, NYql::NDqProto::StatusIds::INTERNAL_ERROR);
-    }
-
-    Y_ABORT_UNLESS(AcknowledgeCA(taskId, actorId, nullptr));
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
 
     for (auto& output : task.Outputs) {
         for (auto channelId : output.Channels) {

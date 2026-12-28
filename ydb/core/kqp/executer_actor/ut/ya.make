@@ -4,6 +4,7 @@ SIZE(MEDIUM)
 
 SRCS(
     kqp_executer_ut.cpp
+    kqp_planner_ut.cpp
 )
 
 PEERDIR(

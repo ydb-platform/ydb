@@ -381,30 +381,8 @@ public:
         return GetProgramTask().GetParameters();
     }
 
-    // Task-specific overrides take precedence over stage defaults in both access paths.
-    const TString* FindTaskParam(std::string_view name) const {
-        const auto& params = Task_->GetTaskParams();
-        if (auto it = params.find(name); it != params.end()) {
-            return &it->second;
-        }
-        if (SharedProgram_) {
-            const auto& shared = SharedProgram_->GetTaskParams();
-            if (auto it = shared.find(name); it != shared.end()) {
-                return &it->second;
-            }
-        }
-        return nullptr;
-    }
-
-    void CopyTaskParamsTo(THashMap<TString, TString>& params) const {
-        if (SharedProgram_) {
-            for (const auto& [key, value] : SharedProgram_->GetTaskParams()) {
-                params[key] = value;
-            }
-        }
-        for (const auto& [key, value] : Task_->GetTaskParams()) {
-            params[key] = value;
-        }
+    const ::google::protobuf::Map<TProtoStringType, TProtoStringType>& GetTaskParams() const {
+        return Task_->GetTaskParams();
     }
 
     const ::google::protobuf::RepeatedPtrField<TString>& GetReadRanges() const {

@@ -1495,14 +1495,9 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
     }
 }
 
-<<<<<<< HEAD
-void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings) const {
-    auto& stageInfo = GetStageInfo(task.StageId);
-=======
 void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings,
     NYql::NDqProto::TDqTask* sharedProgram) const {
-    const auto& stageInfo = GetStageInfo(task.StageId);
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
+    auto& stageInfo = GetStageInfo(task.StageId);
     ActorIdToProto(task.Meta.ExecuterId, result->MutableExecuter()->MutableActorId());
     result->SetId(task.Id);
     result->SetStageId(stageInfo.Id.StageId);
@@ -1513,12 +1508,7 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     }
     bool enableMetering = false;
 
-    const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
     for (const auto& [paramName, paramValue] : task.Meta.TaskParams) {
-        // A task restored from a persisted graph can already contain the modules.
-        if (sharedProgram && stage.WasmUdfModulesSize() && paramName == NUdfStore::NWasm::WasmUdfModulesTaskParam) {
-            continue;
-        }
         (*result->MutableTaskParams())[paramName] = paramValue;
     }
 
@@ -1543,28 +1533,14 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
         FillOutputDesc(*result->AddOutputs(), output, outputIdx, enableSpilling, stageInfo);
     }
 
-<<<<<<< HEAD
-    const NKqpProto::TKqpPhyStage& stage = stageInfo.Meta.GetStage(stageInfo.Id);
-    result->MutableProgram()->CopyFrom(stage.GetProgram());
-
-    for (auto& paramName : stage.GetProgramParameters()) {
-        auto& dqParams = *result->MutableParameters();
-        if (task.Meta.ShardId) {
-            dqParams[paramName] = stageInfo.Meta.Tx.Params->GetShardParam(task.Meta.ShardId, paramName);
-        } else {
-            dqParams[paramName] = stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
-=======
-    auto* program = sharedProgram ? sharedProgram : result;
-    if (!program->HasProgram()) {
+    if (!sharedProgram || !sharedProgram->HasProgram()) {
+        auto* program = sharedProgram ? sharedProgram : result;
+        const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
         program->MutableProgram()->CopyFrom(stage.GetProgram());
-        if (stage.WasmUdfModulesSize() > 0) {
-            TVector<TString> modules = NUdfStore::NWasm::WasmUdfModulesFromRepeated(stage.GetWasmUdfModules());
-            (*program->MutableTaskParams())[TString(NUdfStore::NWasm::WasmUdfModulesTaskParam)] =
-                NUdfStore::NWasm::SerializeWasmUdfModulesTaskParam(modules);
-        }
         for (const auto& paramName : stage.GetProgramParameters()) {
-            (*program->MutableParameters())[paramName] = stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
+            (*program->MutableParameters())[paramName] = task.Meta.ShardId
+                ? stageInfo.Meta.Tx.Params->GetShardParam(task.Meta.ShardId, paramName)
+                : stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
         }
     }
 
@@ -1581,16 +1557,10 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     FillTaskMeta(stageInfo, task, *result);
 }
 
-<<<<<<< HEAD
-NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings) {
-    NYql::NDqProto::TDqTask* result = GetMeta().Allocate<NYql::NDqProto::TDqTask>();
-    SerializeTaskToProto(task, result, serializeAsyncIoSettings);
-=======
 NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings,
     NYql::NDqProto::TDqTask* sharedProgram) {
-    auto* result = GetMeta().Allocate<NYql::NDqProto::TDqTask>();
+    NYql::NDqProto::TDqTask* result = GetMeta().Allocate<NYql::NDqProto::TDqTask>();
     SerializeTaskToProto(task, result, serializeAsyncIoSettings, sharedProgram);
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
     return result;
 }
 

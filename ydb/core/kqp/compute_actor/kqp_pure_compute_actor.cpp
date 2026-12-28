@@ -45,26 +45,6 @@ TKqpComputeActor::TKqpComputeActor(
 void TKqpComputeActor::DoBootstrap() {
     const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
 
-<<<<<<< HEAD
-=======
-    if (const auto* modules = GetTask().FindTaskParam(NUdfStore::NWasm::WasmUdfModulesTaskParam)) {
-        try {
-            WasmQueryCompartment_.emplace(
-                NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(*modules),
-                GetAllocatorPtr());
-        } catch (const std::exception& e) {
-            ErrorFromIssue(TIssuesIds::DEFAULT_ERROR, TStringBuilder()
-                << "Failed to acquire WASM query compartment: " << e.what());
-            return;
-        }
-    }
-
-    std::optional<NUdfStore::NWasm::TCurrentQueryCompartmentGuard> wasmGuard;
-    if (WasmQueryCompartment_ && WasmQueryCompartment_->HasHandle()) {
-        wasmGuard.emplace(WasmQueryCompartment_->MakeTlsGuard());
-    }
-
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
     TLogFunc logger;
     if (IsDebugLogEnabled(actorSystem)) {
         logger = [actorSystem, txId = this->GetTxId(), taskId = GetTask().GetId()] (const TString& message) {
@@ -91,7 +71,9 @@ void TKqpComputeActor::DoBootstrap() {
     settings.OptLLVM = (GetTask().HasUseLlvm() && GetTask().GetUseLlvm()) ? "--compile-options=disable-opt" : "OFF";
     settings.UseCacheForLLVM = AppData()->FeatureFlags.GetEnableLLVMCache();
 
-    GetTask().CopyTaskParamsTo(settings.TaskParams);
+    for (const auto& [paramsName, paramsValue] : GetTask().GetTaskParams()) {
+        settings.TaskParams[paramsName] = paramsValue;
+    }
 
     for (const auto& [paramsName, paramsValue] : GetTask().GetSecureParams()) {
         settings.SecureParams[paramsName] = paramsValue;

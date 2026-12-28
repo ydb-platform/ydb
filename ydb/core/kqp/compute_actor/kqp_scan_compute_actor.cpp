@@ -26,22 +26,12 @@ static constexpr TDuration RL_MAX_BATCH_DELAY = TDuration::Seconds(50);
 
 } // anonymous namespace
 
-<<<<<<< HEAD
 TKqpScanComputeActor::TKqpScanComputeActor(NScheduler::TSchedulableActorOptions schedulableOptions, const TActorId& executerId, ui64 txId,
-    NDqProto::TDqTask* task, IDqAsyncIoFactory::TPtr asyncIoFactory,
-    const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits, NWilson::TTraceId traceId,
-    TIntrusivePtr<NActors::TProtoArenaHolder> arena, EBlockTrackingMode mode)
-    : TBase(std::move(schedulableOptions), executerId, txId, task, std::move(asyncIoFactory), AppData()->FunctionRegistry, settings,
-        memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /* taskCounters = */ nullptr, std::move(traceId), std::move(arena))
-=======
-TKqpScanComputeActor::TKqpScanComputeActor(NScheduler::TSchedulableOptions schedulableOptions, const TActorId& executerId, ui64 txId,
     TDqTaskSettings&& task, IDqAsyncIoFactory::TPtr asyncIoFactory,
     const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits, NWilson::TTraceId traceId,
-    EBlockTrackingMode mode,
-    TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& database)
+    EBlockTrackingMode mode)
     : TBase(std::move(schedulableOptions), executerId, txId, std::move(task), std::move(asyncIoFactory), AppData()->FunctionRegistry, settings,
         memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /* taskCounters = */ nullptr, std::move(traceId))
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
     , ComputeCtx(settings.StatsMode)
     , BlockTrackingMode(mode)
 {
@@ -260,30 +250,7 @@ void TKqpScanComputeActor::PollSources(ui64 prevFreeSpace) {
 }
 
 void TKqpScanComputeActor::DoBootstrap() {
-<<<<<<< HEAD
     CA_LOG_D("EVLOGKQP START");
-=======
-    YDB_LOG_DEBUG("Starting KQP scan compute actor bootstrap",
-        {"logPrefix", this->LogPrefix});
-
-    if (const auto* modules = GetTask().FindTaskParam(NUdfStore::NWasm::WasmUdfModulesTaskParam)) {
-        try {
-            WasmQueryCompartment_.emplace(
-                NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(*modules),
-                GetAllocatorPtr());
-        } catch (const std::exception& e) {
-            InternalError(NYql::NDqProto::StatusIds::INTERNAL_ERROR, NYql::TIssuesIds::DEFAULT_ERROR,
-                TStringBuilder() << "Failed to acquire WASM query compartment: " << e.what());
-            return;
-        }
-    }
-
-    std::optional<NUdfStore::NWasm::TCurrentQueryCompartmentGuard> wasmGuard;
-    if (WasmQueryCompartment_ && WasmQueryCompartment_->HasHandle()) {
-        wasmGuard.emplace(WasmQueryCompartment_->MakeTlsGuard());
-    }
-
->>>>>>> a60f40b875b ([KIKIMR-27292] Share stage programs and parameters across KQP compute tasks (#64282))
     NDq::TDqTaskRunnerContext execCtx;
     execCtx.FuncRegistry = TBase::FunctionRegistry;
     execCtx.ComputeCtx = &ComputeCtx;
@@ -302,7 +269,9 @@ void TKqpScanComputeActor::DoBootstrap() {
     settings.OptLLVM = (GetTask().HasUseLlvm() && GetTask().GetUseLlvm()) ? "--compile-options=disable-opt" : "OFF";
     settings.UseCacheForLLVM = AppData()->FeatureFlags.GetEnableLLVMCache();
 
-    GetTask().CopyTaskParamsTo(settings.TaskParams);
+    for (const auto& [paramsName, paramsValue] : GetTask().GetTaskParams()) {
+        settings.TaskParams[paramsName] = paramsValue;
+    }
 
     for (const auto& [paramsName, paramsValue] : GetTask().GetSecureParams()) {
         settings.SecureParams[paramsName] = paramsValue;

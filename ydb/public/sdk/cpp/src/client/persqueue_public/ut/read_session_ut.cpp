@@ -1691,9 +1691,11 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
 
     Y_UNIT_TEST(ReceivedMessagesComeFromThePartitionData) {
         using namespace NTopic::NTests;
-        TMockedTopicReader reader;
+        TMockedTopicReader reader([](NTopic::TReadSessionEvent::TDataReceivedEvent&) {});
         reader.StartPartition(1, "TestTopic", 0);
         reader.Respond(TMockedTopicReader::MakeReadResponse({2, 3}));
+        reader.Destroy();
+        reader.RunHandlers();
         reader.StopExport();
 
         const auto received = reader.Registry->GetCounter(ReceivedMessagesMetric, MockedTopicLabels);

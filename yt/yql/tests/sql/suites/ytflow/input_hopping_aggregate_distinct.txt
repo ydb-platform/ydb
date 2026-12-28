@@ -1,0 +1,15 @@
+{"key"="foo";"ts"=110;"value"=1};
+{"key"="foo";"ts"=111;"value"=1};
+{"key"="foo";"ts"=114;"value"=2};
+{"key"="foo";"ts"=115;"value"=2};
+{"key"="foo";"ts"=116;"value"=3};
+{"key"="foo";"ts"=117;"value"=3};
+{"key"="foo";"ts"=118;"value"=#};
+{"key"="foo";"ts"=119;"value"=#};
+{"key"="foo";"ts"=121;"value"=3};
+{"key"="foo";"ts"=124;"value"=4};
+{"key"="bar";"ts"=111;"value"=1};
+{"key"="bar";"ts"=112;"value"=1};
+{"key"="bar";"ts"=116;"value"=1};
+{"key"="null";"ts"=111;"value"=#};
+{"key"="null";"ts"=112;"value"=#};

@@ -39,10 +39,10 @@ struct TEvMon {
     };
 
     struct TEvCleanupProxy : NActors::TEventLocal<TEvCleanupProxy, EvCleanupProxy> {
-        TString Address;
+        NActors::TActorId Requester;
 
-        TEvCleanupProxy(const TString& address)
-            : Address(address)
+        explicit TEvCleanupProxy(NActors::TActorId requester)
+            : Requester(requester)
         {}
     };
 

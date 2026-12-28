@@ -808,15 +808,13 @@ public:
     std::shared_ptr<NHttp::THttpEndpointInfo> Endpoint;
     TEvMon::TEvMonitoringRequest::TPtr Event;
     TActorId OwnerActorId;
-    TString Address;
     TActorId HttpProxyActorId;
     NHttp::TEvHttpProxy::TEvSubscribeForCancel::TPtr CancelSubscriber;
 
-    THttpMonServiceNodeRequest(std::shared_ptr<NHttp::THttpEndpointInfo> endpoint, TEvMon::TEvMonitoringRequest::TPtr event, TActorId ownerActorId, const TString& address, TActorId httpProxyActorId)
+    THttpMonServiceNodeRequest(std::shared_ptr<NHttp::THttpEndpointInfo> endpoint, TEvMon::TEvMonitoringRequest::TPtr event, TActorId ownerActorId, TActorId httpProxyActorId)
         : Endpoint(std::move(endpoint))
         , Event(std::move(event))
         , OwnerActorId(ownerActorId)
-        , Address(address)
         , HttpProxyActorId(httpProxyActorId)
     {}
 
@@ -936,7 +934,7 @@ public:
     }
 
     void PassAway() {
-        Send(OwnerActorId, new TEvMon::TEvCleanupProxy(Address));
+        Send(OwnerActorId, new TEvMon::TEvCleanupProxy(Event->Sender));
         TBase::PassAway();
     }
 
@@ -993,7 +991,7 @@ public:
     }
 
     void Bootstrap() {
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(Event->Get()->Request), IEventHandle::FlagTrackDelivery);
         TActorId monServiceNodeProxy = MakeNodeProxyId(NodeId);
         auto request = std::make_unique<TEvMon::TEvMonitoringRequest>();
         request->Record.SetHttpRequest(Event->Get()->Request->AsString());
@@ -1075,14 +1073,14 @@ public:
                 return PassAway();
             }
         } else if (ev->Get()->Record.HasError() && CurrentResponse) {
-            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk(ev->Get()->Record.GetError()), 0, Event->Cookie);
+            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk(ev->Get()->Record.GetError(), Event->Get()->Request), 0, Event->Cookie);
             return PassAway();
         }
     }
 
     void Disconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& /* ev */) {
         if (CurrentResponse) {
-            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk("NodeDisconnected"), 0, Event->Cookie);
+            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk("NodeDisconnected", Event->Get()->Request), 0, Event->Cookie);
         } else {
             Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(Event->Get()->Request->CreateResponseServiceUnavailable("NodeDisconnected")), 0, Event->Cookie);
         }
@@ -1136,26 +1134,23 @@ public:
         Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(ev->Get()->Request->CreateResponseBadRequest("bad request")), 0, ev->Cookie);
     }
 
-    static TString GetAddress(const NKikimrMonProto::TSockAddr& addr) {
-        return TStringBuilder() << addr.GetFamily() << "://" << addr.GetAddress() << ":" << addr.GetPort();
-    }
-
     void Handle(TEvMon::TEvMonitoringRequest::TPtr& ev) {
-        auto address = GetAddress(ev->Get()->Record.GetAddress());
-        auto actorId = Register(new THttpMonServiceNodeRequest(Endpoint, ev, SelfId(), address, HttpProxyActorId));
-        RequestProxies[address] = actorId;
+        const auto requester = ev->Sender;
+        RequestProxies[requester] = Register(new THttpMonServiceNodeRequest(Endpoint, std::move(ev), SelfId(), HttpProxyActorId));
     }
 
     void Handle(TEvMon::TEvMonitoringCancelRequest::TPtr& ev) {
-        auto address = GetAddress(ev->Get()->Record.GetAddress());
-        auto itProxy = RequestProxies.find(address);
+        auto itProxy = RequestProxies.find(ev->Sender);
         if (itProxy != RequestProxies.end()) {
             Send(itProxy->second, new NHttp::TEvHttpProxy::TEvRequestCancelled());
         }
     }
 
     void Handle(TEvMon::TEvCleanupProxy::TPtr& ev) {
-        RequestProxies.erase(ev->Get()->Address);
+        auto itProxy = RequestProxies.find(ev->Get()->Requester);
+        if (itProxy != RequestProxies.end() && itProxy->second == ev->Sender) {
+            RequestProxies.erase(itProxy);
+        }
     }
 
     STATEFN(StateWork) {
@@ -1171,7 +1166,7 @@ public:
 protected:
     TActorId HttpProxyActorId;
     std::shared_ptr<NHttp::THttpEndpointInfo> Endpoint;
-    std::unordered_map<TString, TActorId> RequestProxies;
+    THashMap<TActorId, TActorId> RequestProxies;
 };
 
 // initializes http and waits for the result
@@ -1237,7 +1232,7 @@ public:
     void Bootstrap() {
         InitMonHttpIncomingRequest(Event->Get());
         AuditCtx.InitAudit(Event);
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(Event->Get()->Request), IEventHandle::FlagTrackDelivery);
         if (Fields.AuthMode == TMon::EAuthMode::Disabled && Fields.ExtractDatabaseUserToken && !Event->Get()->Database.empty() &&
                 (CredentialsProvided() || !AppData()->DefaultUserSIDs.empty())) {
             Fields.AuthMode = TMon::EAuthMode::Relaxed;

@@ -211,13 +211,15 @@ struct TEvHttpProxy {
     struct TEvHttpOutgoingDataChunk : NActors::TEventLocal<TEvHttpOutgoingDataChunk, EvHttpOutgoingDataChunk> {
         THttpOutgoingDataChunkPtr DataChunk;
         TString Error;
+        THttpIncomingRequestPtr Request;
 
         TEvHttpOutgoingDataChunk(THttpOutgoingDataChunkPtr dataChunk)
             : DataChunk(std::move(dataChunk))
         {}
 
-        TEvHttpOutgoingDataChunk(const TString& error)
+        TEvHttpOutgoingDataChunk(const TString& error, THttpIncomingRequestPtr request = {})
             : Error(error)
+            , Request(std::move(request))
         {}
     };
 
@@ -336,7 +338,13 @@ struct TEvHttpProxy {
         {}
     };
 
-    struct TEvSubscribeForCancel : NActors::TEventLocal<TEvSubscribeForCancel, EvSubscribeForCancel> {};
+    struct TEvSubscribeForCancel : NActors::TEventLocal<TEvSubscribeForCancel, EvSubscribeForCancel> {
+        THttpIncomingRequestPtr Request;
+
+        explicit TEvSubscribeForCancel(THttpIncomingRequestPtr request = {})
+            : Request(std::move(request))
+        {}
+    };
     struct TEvRequestCancelled : NActors::TEventLocal<TEvRequestCancelled, EvRequestCancelled> {};
 };
 

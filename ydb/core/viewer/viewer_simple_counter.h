@@ -38,7 +38,7 @@ public:
             {"maxCounter", MaxCounter},
             {"period", Period},
             {"failChance", FailChance});
-        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(HttpEvent->Get()->Request), IEventHandle::FlagTrackDelivery);
         HttpResponse = HttpEvent->Get()->Request->CreateResponseString(Viewer->GetChunkedHTTPOK(GetRequest(), "text/plain"));
         Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(HttpResponse));
         Become(&TThis::StateWork, TDuration::MilliSeconds(Period), new TEvents::TEvWakeup());
@@ -49,7 +49,7 @@ public:
         if (FailChance > 0 && ((ui32)NPrivate::TRandom() % 100) < FailChance) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::VIEWER, "Simulate fail",
                 {"logPrefix", GetLogPrefix()});
-            Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk("failed"));
+            Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk("failed", HttpEvent->Get()->Request));
             return ReplyAndPassAway();
         }
         YDB_LOG_DEBUG_COMP(NKikimrServices::VIEWER, "Dump counter",

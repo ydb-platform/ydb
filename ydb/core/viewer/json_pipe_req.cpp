@@ -1490,7 +1490,7 @@ void TViewerPipeClient::RedirectToDatabase(const TString& database) {
 
 bool TViewerPipeClient::NeedToRedirect(bool checkDatabaseAuth) {
     if (HttpEvent) {
-        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(HttpEvent->Get()->Request), IEventHandle::FlagTrackDelivery);
     }
     auto request = GetRequest();
     CheckDatabase = checkDatabaseAuth;

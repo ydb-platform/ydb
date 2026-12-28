@@ -38,6 +38,10 @@ struct TStream {
     int32_t SendWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
     int32_t RecvWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
 
+    TString PendingData;
+    size_t PendingDataOffset = 0;
+    bool PendingEndStream = false;
+
     bool TryAdjustSendWindow(int32_t delta) {
         // A reduction of INITIAL_WINDOW_SIZE may leave a negative window (RFC 7540, 6.9.2).
         int64_t newSize = static_cast<int64_t>(SendWindowSize) + delta;
@@ -59,6 +63,8 @@ struct TSessionCallbacks {
     std::function<void(TString data)> OnSend;
     // Called on error
     std::function<void(TString error)> OnError;
+    // Called when an active stream is reset by either peer.
+    std::function<void(uint32_t streamId)> OnStreamReset;
     // Called when GOAWAY is received
     std::function<void(uint32_t lastStreamId, EErrorCode errorCode)> OnGoaway;
 };
@@ -80,6 +86,9 @@ public:
     // For server: send response on a stream
     // If endStream is false, the stream remains open for subsequent DATA frames (streaming)
     void SendResponse(uint32_t streamId, TStringBuf status, const TVector<std::pair<TString, TString>>& headers, TStringBuf body, bool endStream = true);
+
+    void SendData(uint32_t streamId, TStringBuf data, bool endStream);
+    void ResetStream(uint32_t streamId, EErrorCode errorCode);
 
     // For client: send request
     uint32_t SendRequest(TStringBuf method, TStringBuf path, TStringBuf authority, TStringBuf scheme,
@@ -156,7 +165,10 @@ private:
     void SendSettings();
     void SendSettingsAck();
     void SendWindowUpdate(uint32_t streamId, uint32_t increment);
-    void SendRstStream(uint32_t streamId, EErrorCode errorCode);
+    void FlushPendingData();
+    void FlushPendingData(TStream& stream);
+    void FinishSending(TStream& stream);
+    void NotifyOutput();
 
     TStream& GetOrCreateStream(uint32_t streamId);
     TStream* FindStream(uint32_t streamId);
@@ -174,7 +186,7 @@ private:
     void ProcessContinuationFrame(const TFrameHeader& header, TStringBuf payload);
 
     void CompleteHeaderBlock(uint32_t streamId, TStream& stream, bool endStream);
-    void CloseStream(uint32_t streamId, EErrorCode errorCode = EErrorCode::NO_ERROR_CODE);
+    void CloseResetStream(uint32_t streamId);
 
     void ConnectionError(EErrorCode errorCode, TStringBuf message = {});
 };

@@ -7,6 +7,8 @@
 #include <openssl/x509.h>
 #include <openssl/pem.h>
 
+#include <util/string/cast.h>
+
 #include <type_traits>
 
 #define YDB_LOG_THIS_FILE_COMPONENT HttpLog
@@ -54,10 +56,9 @@ public:
 
         struct TStreamState {
             THttpIncomingRequestPtr Request;
-            uint32_t StreamId = 0;
+            TVector<TEvHttpProxy::TEvSubscribeForCancel::TPtr> CancelSubscribers;
         };
         THashMap<uint32_t, TStreamState> StreamStates;
-        TVector<TEvHttpProxy::TEvSubscribeForCancel::TPtr> CancelSubscribers;
 
         TString OutputBuffer;
         size_t OutputOffset = 0;
@@ -124,10 +125,11 @@ public:
                 H2->Session->SendGoaway();
                 FlushHttp2Output(); // best-effort, may fail silently
             }
-            for (auto& subscriber : H2->CancelSubscribers) {
-                Send(subscriber->Sender, new TEvHttpProxy::TEvRequestCancelled(), 0, subscriber->Cookie);
+            for (const auto& [streamId, state] : H2->StreamStates) {
+                for (const auto& subscriber : state.CancelSubscribers) {
+                    NotifyCancelled(subscriber);
+                }
             }
-            H2->CancelSubscribers.clear();
             H2->StreamStates.clear();
         }
         Send(Endpoint->Owner, new TEvHttpProxy::TEvHttpIncomingConnectionClosed(SelfId(), std::move(RecycledRequests)));
@@ -282,7 +284,9 @@ protected:
         std::memcpy(CurrentRequest->Pos(), DetectionBuffer, DetectionSize);
         CurrentRequest->Advance(DetectionSize);
         Become(&TIncomingConnectionActor::StateConnected);
-        Send(SelfId(), new TEvPollerReady(nullptr, true, true));
+        if (!CurrentRequest->IsDone() || DispatchHttp1Request()) {
+            Send(SelfId(), new TEvPollerReady(nullptr, true, true));
+        }
     }
 
     void SwitchToHttp2() {
@@ -338,18 +342,7 @@ protected:
         // Stream 1 is implicitly half-closed (remote) since the request is complete
         const uint32_t upgradeStreamId = 1;
         H2->Session->RegisterUpgradeStream(savedRequest->URL, savedRequest->Host);
-        typename THttp2State::TStreamState state;
-        state.Request = savedRequest;
-        state.StreamId = upgradeStreamId;
-        H2->StreamStates[upgradeStreamId] = std::move(state);
-
-        YDB_LOG_DEBUG("HTTP/2 stream -> (upgrade)",
-            {"socket", TSocketImpl::GetRawSocket()},
-            {"address", Address},
-            {"upgradeStreamId", upgradeStreamId},
-            {"method", savedRequest->Method},
-            {"url", savedRequest->URL});
-        Send(Endpoint->Proxy, new TEvHttpProxy::TEvHttpIncomingRequest(savedRequest));
+        DispatchHttp2Request(upgradeStreamId, savedRequest);
 
         Become(&TIncomingConnectionActor::StateConnectedHttp2);
         Send(SelfId(), new TEvPollerReady(nullptr, true, true));
@@ -361,6 +354,9 @@ protected:
         NHttp2::TSessionCallbacks callbacks;
         callbacks.OnRequest = [this](uint32_t streamId, NHttp2::TStream& stream) {
             OnHttp2Request(streamId, stream);
+        };
+        callbacks.OnStreamReset = [this](uint32_t streamId) {
+            CancelHttp2Request(streamId);
         };
         callbacks.OnSend = [this](TString data) {
             H2->OutputBuffer.append(data);
@@ -387,11 +383,10 @@ protected:
         THttpIncomingRequestPtr request = NHttp2::StreamToIncomingRequest(stream, Endpoint, Address);
         request->MTlsClientCertificate = MTlsClientCertificate;
 
-        typename THttp2State::TStreamState state;
-        state.Request = request;
-        state.StreamId = streamId;
-        H2->StreamStates[streamId] = std::move(state);
+        DispatchHttp2Request(streamId, request);
+    }
 
+    void DispatchHttp2Request(uint32_t streamId, const THttpIncomingRequestPtr& request) {
         if (Endpoint->RateLimiter.Check(TActivationContext::Now())) {
             YDB_LOG_DEBUG("HTTP/2 stream ->",
                 {"socket", TSocketImpl::GetRawSocket()},
@@ -399,11 +394,10 @@ protected:
                 {"streamId", streamId},
                 {"method", request->Method},
                 {"url", request->URL});
+            H2->StreamStates[streamId].Request = request;
             Send(Endpoint->Proxy, new TEvHttpProxy::TEvHttpIncomingRequest(request));
         } else {
-            auto response = request->CreateResponseTooManyRequests();
-            SendHttp2Response(streamId, response);
-            H2->StreamStates.erase(streamId);
+            SendHttp2Response(streamId, request->CreateResponseTooManyRequests());
         }
     }
 
@@ -551,23 +545,36 @@ protected:
         PollerToken->Request(true, true);
     }
 
-    void HandleHttp2(TEvHttpProxy::TEvHttpOutgoingResponse::TPtr& event) {
-        auto response = event->Get()->Response;
-        THttpIncomingRequestPtr request = response->GetRequest();
-
-        uint32_t streamId = 0;
-        for (auto& [sid, state] : H2->StreamStates) {
+    uint32_t FindHttp2Stream(const THttpIncomingRequestPtr& request) const {
+        for (const auto& [streamId, state] : H2->StreamStates) {
             if (state.Request == request) {
-                streamId = sid;
-                break;
+                return streamId;
             }
         }
+        return 0;
+    }
 
-        if (streamId == 0) {
-            YDB_LOG_ERROR("HTTP/2 response for unknown request",
-                {"socket", TSocketImpl::GetRawSocket()},
-                {"address", Address});
+    void NotifyCancelled(const TEvHttpProxy::TEvSubscribeForCancel::TPtr& subscriber) {
+        Send(subscriber->Sender, new TEvHttpProxy::TEvRequestCancelled(), 0, subscriber->Cookie);
+    }
+
+    void CancelHttp2Request(uint32_t streamId) {
+        auto it = H2->StreamStates.find(streamId);
+        if (it == H2->StreamStates.end()) {
             return;
+        }
+        for (const auto& subscriber : it->second.CancelSubscribers) {
+            NotifyCancelled(subscriber);
+        }
+        H2->StreamStates.erase(it);
+    }
+
+    void HandleHttp2(TEvHttpProxy::TEvHttpOutgoingResponse::TPtr& event) {
+        auto response = event->Get()->Response;
+        auto request = response->GetRequest();
+        const uint32_t streamId = FindHttp2Stream(request);
+        if (!streamId) {
+            return; // the peer may have reset this stream
         }
 
         YDB_LOG_DEBUG("HTTP/2 stream <-",
@@ -591,49 +598,56 @@ protected:
         }
     }
 
+    static bool DecodeChunkPayload(TStringBuf wire, TString& payload) {
+        while (!wire.empty()) {
+            const size_t headerEnd = wire.find("\r\n");
+            size_t size = 0;
+            if (headerEnd == TStringBuf::npos || !TryIntFromString<16>(wire.Head(headerEnd), size)) {
+                return false;
+            }
+            wire.Skip(headerEnd + 2);
+            if (size > wire.size() || !wire.SubStr(size).StartsWith("\r\n")) {
+                return false;
+            }
+            payload.append(wire.Head(size));
+            wire.Skip(size + 2);
+        }
+        return true;
+    }
+
     void HandleHttp2(TEvHttpProxy::TEvHttpOutgoingDataChunk::TPtr& event) {
-        if (event->Get()->Error) {
-            YDB_LOG_ERROR("HTTP/2 DataChunk",
-                {"socket", TSocketImpl::GetRawSocket()},
-                {"address", Address},
-                {"error", event->Get()->Error});
-            return PassAway();
+        const auto* message = event->Get();
+        const auto& chunk = message->DataChunk;
+        const uint32_t streamId = FindHttp2Stream(chunk ? chunk->GetRequest() : message->Request);
+        if (!streamId) {
+            return; // the peer may have reset this stream
         }
 
-        auto dataChunk = event->Get()->DataChunk;
-        THttpIncomingRequestPtr request = dataChunk->GetRequest();
-
-        uint32_t streamId = 0;
-        for (auto& [sid, state] : H2->StreamStates) {
-            if (state.Request == request) {
-                streamId = sid;
-                break;
+        TString payload;
+        if (message->Error || !chunk || !DecodeChunkPayload(TStringBuf(chunk->Data(), chunk->Size()), payload)) {
+            YDB_LOG_ERROR("HTTP/2 data chunk failed",
+                {"socket", TSocketImpl::GetRawSocket()},
+                {"streamId", streamId},
+                {"error", message->Error});
+            H2->Session->ResetStream(streamId, NHttp2::EErrorCode::INTERNAL_ERROR);
+        } else {
+            H2->Session->SendData(streamId, payload, chunk->IsEndOfData());
+            if (chunk->IsEndOfData()) {
+                H2->StreamStates.erase(streamId);
             }
         }
-
-        if (streamId == 0) {
-            YDB_LOG_ERROR("HTTP/2 data chunk for unknown stream",
-                {"socket", TSocketImpl::GetRawSocket()},
-                {"address", Address});
-            return;
-        }
-
-        uint8_t flags = dataChunk->IsEndOfData() ? NHttp2::NFrameFlag::END_STREAM : NHttp2::NFrameFlag::NONE;
-        TStringBuf data(dataChunk->Data(), dataChunk->Size());
-        if (!data.empty() || dataChunk->IsEndOfData()) {
-            H2->OutputBuffer.append(NHttp2::TFrameBuilder::BuildData(streamId, flags, data));
-            if (!FlushHttp2Output()) {
-                return PassAway();
-            }
-        }
-
-        if (dataChunk->IsEndOfData()) {
-            H2->StreamStates.erase(streamId);
+        if (!FlushHttp2Output()) {
+            PassAway();
         }
     }
 
     void HandleHttp2(TEvHttpProxy::TEvSubscribeForCancel::TPtr& event) {
-        H2->CancelSubscribers.push_back(std::move(event));
+        const uint32_t streamId = FindHttp2Stream(event->Get()->Request);
+        if (streamId) {
+            H2->StreamStates.at(streamId).CancelSubscribers.push_back(std::move(event));
+        } else {
+            NotifyCancelled(event);
+        }
     }
 
     void HandleAccepting(TEvPollerRegisterResult::TPtr& ev) {
@@ -654,6 +668,44 @@ protected:
             }
         }
         return text;
+    }
+
+    bool DispatchHttp1Request() {
+        Requests.emplace_back(CurrentRequest);
+        CurrentRequest->Timer.Reset();
+
+        if (CurrentRequest->IsReady()) {
+            if (TryUpgradeToHttp2(CurrentRequest)) {
+                return false;
+            }
+            if (Endpoint->RateLimiter.Check(TActivationContext::Now())) {
+                YDB_LOG_DEBUG("->",
+                    {"socket", TSocketImpl::GetRawSocket()},
+                    {"address", Address},
+                    {"requestDebugText", GetRequestDebugText()});
+                YDB_LOG_TRACE("Request:\n",
+                    {"socket", TSocketImpl::GetRawSocket()},
+                    {"address", Address},
+                    {"obfuscatedData", CurrentRequest->GetObfuscatedData()});
+                Send(Endpoint->Proxy, new TEvHttpProxy::TEvHttpIncomingRequest(CurrentRequest));
+                CurrentRequest = nullptr;
+            } else {
+                if (!Respond({.Response = CurrentRequest->CreateResponseTooManyRequests()})) {
+                    return false;
+                }
+                CleanupRequest(CurrentRequest);
+            }
+        } else if (CurrentRequest->IsError()) {
+            YDB_LOG_DEBUG("-!",
+                {"socket", TSocketImpl::GetRawSocket()},
+                {"address", Address},
+                {"requestDebugText", GetRequestDebugText()});
+            if (!Respond({.Response = CurrentRequest->CreateResponseBadRequest()})) {
+                return false;
+            }
+            CleanupRequest(CurrentRequest);
+        }
+        return true;
     }
 
     void HandleConnected(TEvPollerReady::TPtr& event) {
@@ -682,46 +734,8 @@ protected:
                 if (res > 0) {
                     InactivityTimer.Reset();
                     CurrentRequest->Advance(res);
-                    if (CurrentRequest->IsDone()) {
-                        Requests.emplace_back(CurrentRequest);
-                        CurrentRequest->Timer.Reset();
-                        if (CurrentRequest->IsReady()) {
-                            if (TryUpgradeToHttp2(CurrentRequest)) {
-                                return;
-                            }
-                            if (Endpoint->RateLimiter.Check(TActivationContext::Now())) {
-                                YDB_LOG_DEBUG("->",
-                                    {"socket", TSocketImpl::GetRawSocket()},
-                                    {"address", Address},
-                                    {"requestDebugText", GetRequestDebugText()});
-                                YDB_LOG_TRACE("Request:\n",
-                                    {"socket", TSocketImpl::GetRawSocket()},
-                                    {"address", Address},
-                                    {"obfuscatedData", CurrentRequest->GetObfuscatedData()});
-                                Send(Endpoint->Proxy, new TEvHttpProxy::TEvHttpIncomingRequest(CurrentRequest));
-                                CurrentRequest = nullptr;
-                            } else {
-                                bool success = Respond({
-                                    .Response = CurrentRequest->CreateResponseTooManyRequests()
-                                });
-                                if (!success) {
-                                    return;
-                                }
-                                CleanupRequest(CurrentRequest);
-                            }
-                        } else if (CurrentRequest->IsError()) {
-                            YDB_LOG_DEBUG("-!",
-                                {"socket", TSocketImpl::GetRawSocket()},
-                                {"address", Address},
-                                {"requestDebugText", GetRequestDebugText()});
-                            bool success = Respond({
-                                .Response = CurrentRequest->CreateResponseBadRequest()
-                            });
-                            if (!success) {
-                                return;
-                            }
-                            CleanupRequest(CurrentRequest);
-                        }
+                    if (CurrentRequest->IsDone() && !DispatchHttp1Request()) {
+                        return;
                     }
                 } else if (-res == EAGAIN || -res == EWOULDBLOCK) {
                     if (PollerToken) {

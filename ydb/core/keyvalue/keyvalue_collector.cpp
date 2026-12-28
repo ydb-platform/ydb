@@ -3,7 +3,6 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/util/backoff.h>
-#include <ydb/core/util/stlog.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT KEYVALUE_GC
 
@@ -128,7 +127,7 @@ public:
         Requests.emplace(chunk.RequestCookie, TRequestInfo{key, chunkIndex});
 
         // Every chunk carries the same PerGenerationCounter: only the barrier-bearing command is sequence-checked.
-        auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(TabletInfo->TabletID, RecordGeneration,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(TabletInfo->TabletID, RecordGeneration,
             PerGenerationCounter, channel, advanceBarrier, CollectOperation->Header.CollectGeneration,
             CollectOperation->Header.CollectStep, MakeChunk(info.Keep, keepOffset, keepCount),
             MakeChunk(info.DoNotKeep, doNotKeepOffset, doNotKeepCount), TInstant::Max(), true,
@@ -205,7 +204,7 @@ public:
         YDB_LOG_DEBUG("Collector send CompleteGC",
             {"marker", "KVC19"},
             {"tabletId", TabletInfo->TabletID});
-        Send(KeyValueActorId, new TEvKeyValue::TEvCompleteGC(false));
+        Send(KeyValueActorId, NActors::NewEvent<TEvKeyValue::TEvCompleteGC>(false));
         PassAway();
     }
 

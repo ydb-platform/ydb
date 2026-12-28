@@ -283,6 +283,8 @@ struct TWriteQueue {
                 WaitingAckFromFRW = false;
                 WriteQueue.clear();
                 Y_ABORT_UNLESS(ev->Get()->Record.GetStatusCode() != NYql::NDqProto::StatusIds::SUCCESS);
+                // The executor ignores forwarded failures once it has sent SUCCESS.
+                FullResultWriterFailure = ev->Get()->Record;
                 TBase::Send(ExecuterID, ev->Release().Release());
             }
         }
@@ -378,6 +380,10 @@ struct TWriteQueue {
             if (!Issues.Empty()) {
                 NYql::IssuesToMessage(Issues, result.MutableIssues());
             }
+            if (result.GetStatusCode() == NDqProto::StatusIds::SUCCESS && FullResultWriterFailure.IssuesSize()) {
+                result.SetStatusCode(FullResultWriterFailure.GetStatusCode());
+                result.MutableIssues()->MergeFrom(FullResultWriterFailure.GetIssues());
+            }
             result.SetTruncated(Truncated);
 
             TBase::Send(ExecuterID, new TEvQueryResponse(std::move(result)));
@@ -431,6 +437,7 @@ struct TWriteQueue {
         ui64 Rows;
         bool Truncated;
         NActors::TActorId FullResultWriterID;
+        NDqProto::TDqFailure FullResultWriterFailure;
         THolder<TProtoBuilder> ResultBuilder;
         ui64 ResultSampleDataSize;
         TVector<NDqProto::TData> ResultSampleData;

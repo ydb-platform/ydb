@@ -84,6 +84,8 @@ private:
     // TODO(prime@): Create HTTP endpoint for discovery that works without authentication.
     TAtomicObject<std::string> DiscoveryToken_;
 
+    bool IsKnownProxyAddress(TStringBuf address) const;
+
     std::vector<std::string> DiscoverProxiesViaHttp();
     std::vector<std::string> DiscoverProxiesViaServiceDiscovery();
 

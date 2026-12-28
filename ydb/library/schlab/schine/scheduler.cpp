@@ -1,4 +1,5 @@
 #include "scheduler.h"
+#include <algorithm>
 
 #include <library/cpp/lwtrace/all.h>
 
@@ -43,6 +44,7 @@ TCbs* TScheduler::GetCbs(ui8 ownerIdx, ui8 gateIdx) {
 }
 
 void TScheduler::AddCbs(ui8 ownerIdx, ui8 gateIdx, TCbs newCbs, ui64 timeNs) {
+    Y_ABORT_UNLESS(newCbs.IsEmpty() && newCbs.State == CbsStateIdle);
     if (!IsProbeRegistrationDone) {
         NLwTraceMonPage::ProbeRegistry().AddProbesList(LWTRACE_GET_PROBES(SCHLAB_PROVIDER));
         IsProbeRegistrationDone = true;
@@ -64,7 +66,8 @@ void TScheduler::AddCbs(ui8 ownerIdx, ui8 gateIdx, TCbs newCbs, ui64 timeNs) {
     Y_ABORT_UNLESS(!cbs->IsPresent(), "CbsIdx# %" PRIu32 " ownerId# %" PRIu32 " gateIdx# %" PRIu32 " Marker# SCH02",
         (ui32)cbsIdx, (ui32)ownerIdx, (ui32)gateIdx);
 
-    *cbs = newCbs;
+    *cbs = std::move(newCbs);
+    ActiveRunningCount += IsActiveRunning(cbs->State);
     cbs->CbsIdx = cbsIdx;
     gate.CbsIdx = cbsIdx;
 
@@ -112,13 +115,13 @@ ui32 TScheduler::NewCbs() {
         }
     }
     Cbs.emplace_back();
+    NonEmptyCbs.reserve(Cbs.capacity());
     FirstEmptyCbs = Max<ui32>();
     return (Cbs.size() - 1);
 }
 
 TIntrusivePtr<TJob> TScheduler::CreateJob() {
-    TIntrusivePtr<NSchLab::TJob> job = new NSchLab::TJob;
-    return job;
+    return JobPool->Acquire();
 }
 
 void TScheduler::AddJob(TCbs *cbs, TIntrusivePtr<TJob> &job, ui8 ownerIdx, ui8 gateIdx, ui64 timeNs) {
@@ -133,6 +136,10 @@ void TScheduler::AddJob(TCbs *cbs, TIntrusivePtr<TJob> &job, ui8 ownerIdx, ui8 g
     }
 
     cbs->PushJob(job);
+    if (wasEmpty) {
+        const ui32 idx = cbs->CbsIdx;
+        NonEmptyCbs.insert(std::lower_bound(NonEmptyCbs.begin(), NonEmptyCbs.end(), idx), idx);
+    }
     HasAtLeastOneJob = true;
 
     LWPROBE(AddJob, (ui32)ownerIdx * 1000 + (ui32)gateIdx, timeNs, cbs->JobsSize, cbs->JobsCost);
@@ -182,7 +189,7 @@ void TScheduler::OnJobCostChange(TCbs *cbs, TIntrusivePtr<TJob> &job, ui64 timeN
     }
 }
 
-TIntrusivePtr<TJob> TScheduler::SelectJob(ui64 timeNs) {
+TJob* TScheduler::SelectJob(ui64 timeNs) {
     AddSchLogFrame(timeNs);
     // EDF
     bool doLog = IsBinLogEnabled;
@@ -191,21 +198,19 @@ TIntrusivePtr<TJob> TScheduler::SelectJob(ui64 timeNs) {
         log.Write((ui64)FrameTypeSelectJob); // FrameType
         log.Write(timeNs); // TimeStamp
     }
-    TIntrusivePtr<TJob> bestJob = nullptr;
+    TJob* bestJob = nullptr;
     double totalWeightedCost = 0.0;
 
     bool foundAtLeastOneJob = false;
 
     if (HasAtLeastOneJob) {
-        const size_t cbsSize = Cbs.size();
-
-        for (ui32 idx = 0; idx < cbsSize; ++idx) {
+        for (ui32 idx : NonEmptyCbs) {
             TCbs &cbs = Cbs[idx];
 
             if (cbs.IsPresent() && !cbs.IsEmpty()) {
                 foundAtLeastOneJob = true;
 
-                totalWeightedCost += (double)cbs.Weight / (double)cbs.PeekJob()->Cost;
+                totalWeightedCost += (double)cbs.Weight / (double)cbs.PeekJobBorrowed()->Cost;
                 if (cbs.State == CbsStateDepleted || cbs.State == CbsStateDepletedGrub) {
                     EvaluateNextJob(idx, timeNs, doLog);
                     if (cbs.State == CbsStateDepleted || cbs.State == CbsStateDepletedGrub) {
@@ -219,9 +224,9 @@ TIntrusivePtr<TJob> TScheduler::SelectJob(ui64 timeNs) {
                     log.Write(cbs.CurBudget); // CbsCurBudget
                 }
                 if (!bestJob) {
-                    bestJob = cbs.PeekJob();
-                } else if (cbs.PeekJob()->Deadline < bestJob->Deadline) {
-                    bestJob = cbs.PeekJob();
+                    bestJob = cbs.PeekJobBorrowed();
+                } else if (cbs.PeekJobBorrowed()->Deadline < bestJob->Deadline) {
+                    bestJob = cbs.PeekJobBorrowed();
                 }
             }
         }
@@ -252,29 +257,27 @@ TIntrusivePtr<TJob> TScheduler::SelectJob(ui64 timeNs) {
 
     if (bestJob) {
         bestJob->State = JobStateRunning;
-        Cbs[bestJob->CbsIdx].State = CbsStateRunning;
+        SetCbsState(Cbs[bestJob->CbsIdx], CbsStateRunning);
         accountCbsIdx = bestJob->CbsIdx;
     } else {
         double threshold = double(Rng() % (1ull << 23)) / double(1ull << 23) * totalWeightedCost;
         double acc = 0;
-        TIntrusivePtr<TJob> job = nullptr;
+        TJob* job = nullptr;
         
-        const size_t cbsSize = Cbs.size();
-
-        for (ui32 idx = 0; idx < cbsSize; ++idx) {
+        for (ui32 idx : NonEmptyCbs) {
             TCbs &cbs = Cbs[idx];
             if (cbs.IsPresent() && !cbs.IsEmpty()) {
                 if (!bestJob) {
-                    job = cbs.PeekJob();
+                    job = cbs.PeekJobBorrowed();
                     acc += job->WeightedInverseCost;
                     if (acc > threshold) {
                         bestJob = job;
                     }
                 }
                 //if (!bestJob) {
-                //    bestJob = cbs.PeekJob();
-                //} else if (cbs.PeekJob()->Deadline < bestJob->Deadline) {
-                //    bestJob = cbs.PeekJob();
+                //    bestJob = cbs.PeekJobBorrowed();
+                //} else if (cbs.PeekJobBorrowed()->Deadline < bestJob->Deadline) {
+                //    bestJob = cbs.PeekJobBorrowed();
                 //}
             }
             if (cbs.State == CbsStateDepletedGrub) {
@@ -306,13 +309,37 @@ TIntrusivePtr<TJob> TScheduler::SelectJob(ui64 timeNs) {
     return bestJob;
 }
 
-void TScheduler::UpdateTotalWeight() {
+static ui64 CalculateDeadline(ui64 start, const TCbs& cbs, ui64 totalWeight) {
+    // Keep the common case on the native division path. Clamp only the final deadline.
+    using TWide = unsigned __int128;
+    const TWide scaledCost = static_cast<TWide>(cbs.DeadlineCost) * totalWeight;
+    const TWide jobPeriod = scaledCost <= Max<ui64>()
+        ? static_cast<ui64>(scaledCost) / cbs.Weight
+        : scaledCost / cbs.Weight;
+    return static_cast<ui64>(Min<TWide>(start + jobPeriod, Max<ui64>()));
+}
+
+void TScheduler::UpdateTotalWeight(ui64 timeNs) {
     ui64 prevTotalWeight = TotalWeight;
     TotalWeight = 0;
     for (ui32 idx = 0; idx < Cbs.size(); ++idx) {
         TCbs &cbs = Cbs[idx];
         if (cbs.IsPresent()) {
             TotalWeight += cbs.Weight;
+        }
+    }
+    // A weight change can shorten the period of any gate, even an idle one.
+    // Limit the remaining wait to one new period without postponing earlier deadlines.
+    for (TCbs& cbs : Cbs) {
+        if (!cbs.IsPresent() || cbs.CbsDeadline <= timeNs || !cbs.DeadlineCost) {
+            continue;
+        }
+        const ui64 deadline = CalculateDeadline(timeNs, cbs, TotalWeight);
+        if (deadline < cbs.CbsDeadline) {
+            cbs.CbsDeadline = deadline;
+            if (!cbs.IsEmpty()) {
+                cbs.PeekJobBorrowed()->Deadline = deadline;
+            }
         }
     }
     double prevUact = Uact;
@@ -322,8 +349,9 @@ void TScheduler::UpdateTotalWeight() {
 void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) {
     auto &log = SchLog.Bin;
     TCbs &cbs = Cbs[cbsIdx];
-    TIntrusivePtr<TJob> job = cbs.PeekJob();
-    i64 jobCost = job->Cost;
+    TJob* job = cbs.PeekJobBorrowed();
+    const i64 jobCost = job->Cost;
+    using TWide = unsigned __int128;
 
     // XXX - a reference to Resource Reservations for General Purpose Applications article (feb. 2009, IEEE)
     //       pages 15 and 16 (IV. HGRUB Algorithm)
@@ -334,7 +362,7 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
     // and the budget is recharged to Qi (hard enforcement rule)
 
     if (cbs.CurBudget >= jobCost
-            && cbs.CbsDeadline > timeNs + jobCost
+            && cbs.CbsDeadline > static_cast<TWide>(timeNs) + jobCost
             && cbs.State != CbsStateDepleted
             && cbs.State != CbsStateDepletedGrub) {
         // XXX Ti task is activated (bullet 2)
@@ -342,7 +370,7 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
         // leave Uact unchanged because it already accounts for the fraction of Disk Time currently used by the task
         job->Deadline = cbs.CbsDeadline;
         if (cbs.State != CbsStateActive) {
-            cbs.State = CbsStateActive;
+            SetCbsState(cbs, CbsStateActive);
         }
     } else {
         if (timeNs >= cbs.CbsDeadline) {
@@ -351,10 +379,10 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
             // Uact has be updated by the rule Uact = Uact + Qi/Ti to take into account the additional fraction
             // of Disk Time used by the task.
             // The condition to check if a new deadilne has to be generated is qi > (di - t)*Ui
-            ui64 jobPeriod = jobCost * TotalWeight / cbs.Weight;
-            cbs.CbsDeadline += jobPeriod;
+            cbs.DeadlineCost = jobCost;
+            cbs.CbsDeadline = CalculateDeadline(cbs.CbsDeadline, cbs, TotalWeight);
             double prevUact = Uact;
-            if (timeNs >= cbs.CbsDeadline + MaxDelay) {
+            if (timeNs >= static_cast<TWide>(cbs.CbsDeadline) + MaxDelay) {
                 cbs.CbsDeadline = timeNs - MaxDelay;
             }
             if (cbs.State == CbsStateDepleted || cbs.State == CbsStateDepletedGrub || cbs.State == CbsStateIdle) {
@@ -365,26 +393,14 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
             }
             cbs.CurBudget = cbs.MaxBudget > jobCost ? cbs.MaxBudget : jobCost;
             job->Deadline = cbs.CbsDeadline;
-            cbs.State = CbsStateActive;
+            SetCbsState(cbs, CbsStateActive);
             LWPROBE(ActivateTask, (ui32)cbs.OwnerIdx * 1000 + cbs.GateIdx,
                     timeNs, prevUact, Uact, jobCost, cbs.CurBudget, cbs.Weight, TotalWeight);
         } else {
             // When budget is exhausted (qi = 0), the server is said to be depleted and the served task is not scheduled
             // until time t = di.
-            ui64 jobPeriod = jobCost * TotalWeight / cbs.Weight;
-            if (timeNs >= cbs.CbsDeadline) {
-                cbs.CbsDeadline = timeNs;
-                cbs.CbsDeadline += jobPeriod;
-            }
             job->Deadline = cbs.CbsDeadline;
-            bool isTheLast = true;
-            for (ui32 idx = 0; idx < Cbs.size(); ++idx) {
-                if (Cbs[idx].State == CbsStateActive ||
-                        Cbs[idx].State == CbsStateRunning) {
-                    isTheLast = false;
-                    break;
-                }
-            }
+            const bool isTheLast = ActiveRunningCount == 0;
             ECbsState state;
             if (!isTheLast) {
                 state = CbsStateDepleted;
@@ -392,7 +408,7 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
                 state = CbsStateDepletedGrub;
             }
             if (state != cbs.State) {
-                cbs.State = state;
+                SetCbsState(cbs, state);
             }
         }
     }
@@ -405,12 +421,12 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
     }
 }
 
-void TScheduler::CompleteJob(ui64 timeNs, TIntrusivePtr<TJob> &job) {
+void TScheduler::CompleteJob(ui64 timeNs, TJob* job) {
     Y_ABORT_UNLESS(job);
     Y_ABORT_UNLESS(job->CbsIdx != TCbs::InvalidIdx);
     Y_ABORT_UNLESS(job->CbsIdx < Cbs.size());
     Y_ABORT_UNLESS(!Cbs[job->CbsIdx].IsEmpty());
-    Y_ABORT_UNLESS(Cbs[job->CbsIdx].PeekJob() == job.Get());
+    Y_ABORT_UNLESS(Cbs[job->CbsIdx].PeekJobBorrowed() == job);
 
 
     AddSchLogFrame(timeNs);
@@ -454,7 +470,7 @@ void TScheduler::CompleteJob(ui64 timeNs, TIntrusivePtr<TJob> &job) {
             if (Uact < 0.0) {
                 Uact = 0.0;
             }
-            account.State = CbsStateDepleted;
+            SetCbsState(account, CbsStateDepleted);
         }
         LWPROBE(CompleteJobInDepletedCbs, (ui32)cbs.OwnerIdx * 1000 + cbs.GateIdx,
                 timeNs, prevUact, Uact, job->Cost, dqi, account.CurBudget, account.Weight, TotalWeight);
@@ -478,10 +494,14 @@ void TScheduler::CompleteJob(ui64 timeNs, TIntrusivePtr<TJob> &job) {
         log.Write((ui64)job->State); // JobState
     }
 
-    cbs.PopJob();
+    // Transfer the queue reference; retain job through the remaining accesses.
+    auto completed = cbs.PopJob();
     LWPROBE(PopJob, (ui32)cbs.OwnerIdx * 1000 + cbs.GateIdx, timeNs, cbs.JobsSize, cbs.JobsCost);
     if (cbs.IsEmpty()) {
-        cbs.State = CbsStateIdle;
+        SetCbsState(cbs, CbsStateIdle);
+        auto it = std::lower_bound(NonEmptyCbs.begin(), NonEmptyCbs.end(), cbs.CbsIdx);
+        Y_ABORT_UNLESS(it != NonEmptyCbs.end() && *it == cbs.CbsIdx);
+        NonEmptyCbs.erase(it);
     } else {
         EvaluateNextJob(job->CbsIdx, timeNs, false);
     }
@@ -516,9 +536,9 @@ void TScheduler::AddSchLogFrame(ui64 timeNs) {
 
 void TScheduler::SchLogCbsKeyframeRecord(const TCbs &cbs) {
     // Record CbsKeyframe fromat (7+ items):
-    // 7 + 5 * cbs.Jobs.size() + 1 + 1
+    // 7 + 5 * cbs.JobsSize + 1 + 1
     auto &log = SchLog.Bin;
-    if (!log.HasSpace(7 + 5 * cbs.Jobs.size() + 1 + 1)) {
+    if (!log.HasSpace(7 + 5 * cbs.JobsSize + 1 + 1)) {
         SchLog.IsFull = true;
         return;
     }
@@ -530,7 +550,7 @@ void TScheduler::SchLogCbsKeyframeRecord(const TCbs &cbs) {
     log.Write(cbs.CbsDeadline); // Deadline
     log.Write((ui64)cbs.State); // State
     for (auto jobIt = cbs.Jobs.begin(); jobIt != cbs.Jobs.end(); ++jobIt) {
-        TJob &job = **jobIt;
+        const TJob &job = *jobIt;
         // Record JobKeyframe format (5 items):
         log.Write(job.Id); // Id
         log.Write(job.Cost); // Cost
@@ -550,7 +570,7 @@ void TScheduler::SchLogKeyframe(ui64 timeNs) {
     }
     log.Write((ui64)FrameTypeKey); // FrameType (1+ items)
     // Frame Keyframe format (3+ items):
-    // 3 + ?*(7 + 5 * cbs.Jobs.size() + 1) + 1
+    // 3 + ?*(7 + 5 * cbs.JobsSize + 1) + 1
     log.Write(timeNs); // TimeStamp
     log.Write((ui64)0); //EpochTime
     log.Write(Uact); // Uact

@@ -76,7 +76,7 @@ void SubmitAstTile(TRBOContext& ctx, optimizer_trace::Trace::Stage& stage, const
     AddAstInfoTabs(
         tile,
         astTrace.LinkGraph,
-        ToStdString(KqpExprToPrettyString(*ast, ctx.ExprCtx)));
+        ToStdString(KqpExprToPrettyString(*ast, ctx.ExprCtx, ctx.KqpCtx.Config->GetEnableCompilerOptimizations())));
     ctx.TraceLog.Submit(tile);
 }
 

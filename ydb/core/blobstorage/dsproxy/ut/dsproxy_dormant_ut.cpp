@@ -1,6 +1,8 @@
 #include "defs.h"
 #include "dsproxy_env_mock_ut.h"
+#include "dsproxy_test_state_ut.h"
 
+#include <ydb/core/blobstorage/dsproxy/dsproxy_monactor.h>
 #include <ydb/core/blobstorage/nodewarden/group_stat_aggregator.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 
@@ -30,8 +32,8 @@ public:
 };
 
 TProxyState QueryProxyState(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
-    runtime.Send(new IEventHandle(env.RealProxyActorId, env.FakeProxyActorId,
-        new TEvRequestProxySessionsState));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+        NActors::NewEvent<TEvRequestProxySessionsState>()));
     TAutoPtr<IEventHandle> handle;
     auto response = runtime.GrabEdgeEventRethrow<TEvProxySessionsState>(handle);
     UNIT_ASSERT(response);
@@ -87,13 +89,13 @@ void DisableQueueSchedules(TTestActorRuntime& runtime, const TIntrusivePtr<TGrou
 }
 
 void SendGetBlock(TTestActorRuntime& runtime, const TDSProxyEnv& env, TInstant deadline = TInstant::Max()) {
-    runtime.Send(new IEventHandle(env.RealProxyActorId, env.FakeProxyActorId,
-        new TEvBlobStorage::TEvGetBlock(12345, deadline)));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+        NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(12345, deadline)));
 }
 
 void SendInvalidPut(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
-    runtime.Send(new IEventHandle(env.RealProxyActorId, env.FakeProxyActorId,
-        new TEvBlobStorage::TEvPut(TLogoBlobID(1, 1, 1, 0, 0, 0), TString(), TInstant::Max())));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+        NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 0, 0, 0), TString(), TInstant::Max())));
 }
 
 void RegisterGroupStatSinks(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
@@ -188,6 +190,47 @@ Y_UNIT_TEST_SUITE(TDSProxyDormantTest) {
 
         AdvancePastOneMinute(runtime);
         UNIT_ASSERT(QueryProxyState(runtime, env).IsDormant);
+    }
+
+    Y_UNIT_TEST(FirstPutAfterWakePublishesThroughput) {
+        TTestBasicRuntime runtime(1, false);
+        runtime.SetDispatchTimeout(TDuration::Seconds(1));
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType(TErasureType::ErasureNone), 0, 0,
+            TBlobStorageGroupInfo::EEM_NONE, TControlWrapper(1, 0, 1'000'000), true);
+        DisableQueueSchedules(runtime, env.GroupQueues);
+        RegisterGroupStatSinks(runtime, env);
+        TTestState state(runtime, env.Info);
+
+        const auto throughput = GetServiceCounters(runtime.GetAppData(env.NodeIdx).Counters, "dsproxy_percentile")
+            ->GetSubgroup("blobstorageproxy", Sprintf("%09" PRIu64, env.GroupId))
+            ->GetSubgroup("subsystem", "throughput");
+        auto p100 = [&](const char* event) {
+            return throughput->GetSubgroup("event", event)->GetSubgroup("sensor", "bytes per second")
+                ->GetNamedCounter("percentile", "100.0")->Val();
+        };
+
+        AdvancePastOneMinute(runtime);
+        UNIT_ASSERT(QueryProxyState(runtime, env).IsDormant);
+        UNIT_ASSERT_VALUES_EQUAL(p100("putTabletLog"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(p100("any"), 0);
+
+        auto wakeObserver = runtime.AddObserver<TEvSetProxyDormant>([](TEvSetProxyDormant::TPtr& ev) {
+            if (!ev->Get()->IsDormant) {
+                // The immediate publication samples a real 10 ms window, independently of simulated time.
+                Sleep(TDuration::MilliSeconds(20));
+            }
+        });
+        const TLogoBlobID id(1, 1, 1, 0, state.BlobSize, 0);
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(id, state.BlobData, TInstant::Max(), NKikimrBlobStorage::TabletLog)));
+        state.HandleVPutsWithMock(1);
+        state.ReceivePutResults(1, {{id, NKikimrProto::OK}});
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+
+        UNIT_ASSERT_GT(p100("putTabletLog"), 0);
+        UNIT_ASSERT_GT(p100("any"), 0);
     }
 
     Y_UNIT_TEST(DisablingDormancyDoesNotWakeDormantProxy) {

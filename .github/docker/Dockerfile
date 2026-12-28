@@ -10,7 +10,7 @@ RUN apt-get update \
 
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
-RUN ./ya make -r -T -DFORCE_VCS_INFO_UPDATE \
+RUN ./ya make --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
     && /ydbwork/out/ydb/apps/ydbd/ydbd -V \
@@ -18,19 +18,9 @@ RUN ./ya make -r -T -DFORCE_VCS_INFO_UPDATE \
     && strip /ydbwork/out/ydb/apps/ydbd/ydbd \
     && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
 
-COPY cli/ /ydbwork/cli/
-WORKDIR /ydbwork/cli/
-RUN ./ya make -r -T \
-      -C ydb/apps/ydb/ydb \
-      -o /ydbwork/out/ \
-    && /ydbwork/out/cli/apps/ydb/ydb version \
-    && tree /ydbwork/out/ \
-    && strip /ydbwork/out/ydb/apps/ydb/ydb \
-    && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
-
 COPY local_ydb/ /ydbwork/local_ydb/
 WORKDIR /ydbwork/local_ydb/
-RUN ./ya make -r -T \
+RUN ./ya make --build=minsizerel -T -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
       -C ydb/public/tools/local_ydb/local_ydb \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \
@@ -47,16 +37,12 @@ RUN mkdir -p /ydb_data/cluster/kikimr_configs \
     && touch /ydb_data/cluster/kikimr_configs/config.yaml
 
 COPY main/.github/docker/files/ /
-RUN chmod +x /health_check /initialize_local_ydb
+RUN chmod +x /health_check /initialize_local_ydb /ydb \
+    && ln -s /ydb /usr/local/bin/ydb
 COPY --from=builder \
     /ydbwork/out/ydb/apps/ydbd/ydbd \
-    /ydbwork/out/ydb/apps/ydb/ydb \
     /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
     /
-
-# Persist the setting in the image so it also applies when /ydb is used
-# as an overridden entrypoint.
-RUN /ydb version --disable-checks
 
 # pass envs to container runtime
 ENV GRPC_PORT=2136

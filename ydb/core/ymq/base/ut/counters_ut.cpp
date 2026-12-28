@@ -58,6 +58,25 @@ void AssertCounterValues(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& c
     }
 }
 
+void AssertCounterAbsent(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters, const TString& path) {
+    const auto pathComponents = ParseCounterPath(path);
+    UNIT_ASSERT_GT(pathComponents.size(), 0);
+    TIntrusivePtr<::NMonitoring::TDynamicCounters> parent = counters;
+    for (size_t i = 0; i < pathComponents.size() - 1; ++i) {
+        parent = parent->FindSubgroup(pathComponents[i].first, pathComponents[i].second);
+        if (!parent) {
+            return;
+        }
+    }
+    UNIT_ASSERT_C(!parent->FindNamedCounter(pathComponents.back().first, pathComponents.back().second) && !parent->FindNamedHistogram(pathComponents.back().first, pathComponents.back().second), "Counter \"" << path << "\" exists\nCounters string:\n" << CountersString(counters));
+}
+
+void AssertCountersAbsent(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters, TConstArrayRef<TString> paths) {
+    for (const auto& path : paths) {
+        AssertCounterAbsent(counters, path);
+    }
+}
+
 Y_UNIT_TEST_SUITE(LazyCounterTest) {
     Y_UNIT_TEST(LazyCounterTest) {
         TIntrusivePtr<::NMonitoring::TDynamicCounters> root = new ::NMonitoring::TDynamicCounters();
@@ -68,6 +87,20 @@ Y_UNIT_TEST_SUITE(LazyCounterTest) {
         ++*counter;
         ++*counter2;
         UNIT_ASSERT_STRINGS_EQUAL(CountersString(root), "sensor=A: 1\nsensor=B: 0\n");
+    }
+
+    Y_UNIT_TEST(AssignmentKeepsOtherWritersContribution) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> root = new ::NMonitoring::TDynamicCounters();
+        TLazyCachedCounter counter;
+        counter.Init(root, ELifetime::Persistent, EValueType::Absolute, "A", ELaziness::OnDemand);
+        *root->GetNamedCounter(DEFAULT_COUNTER_NAME, "A") += 7;
+
+        *counter = 5;
+        AssertCounterValue(root, "A", 12);
+        *counter = 3;
+        AssertCounterValue(root, "A", 10);
+        *counter = 0;
+        AssertCounterValue(root, "A", 7);
     }
 
     void AggregationTest(ELaziness lazy) {
@@ -220,8 +253,8 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
         cfg.SetCreateLazyCounters(false);
         TIntrusivePtr<::NMonitoring::TDynamicCounters> core = new ::NMonitoring::TDynamicCounters();
         TIntrusivePtr<::NMonitoring::TDynamicCounters> ymqCounters = new ::NMonitoring::TDynamicCounters();
-        TIntrusivePtr<TUserCounters> user1 = new TUserCounters(cfg, core, ymqCounters, nullptr, "user1", nullptr);
-        TIntrusivePtr<TUserCounters> user2 = new TUserCounters(cfg, core, ymqCounters, nullptr, "user2", nullptr);
+        TIntrusivePtr<TUserCounters> user1 = new TUserCounters(cfg, core, ymqCounters, "user1", nullptr);
+        TIntrusivePtr<TUserCounters> user2 = new TUserCounters(cfg, core, ymqCounters, "user2", nullptr);
         ASSERT_USER_PRESENT("user1");
         ASSERT_USER_PRESENT("user2");
 
@@ -241,8 +274,8 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
         ASSERT_USER_ABSENT("user1");
         ASSERT_USER_PRESENT("user2");
 
-        *user1->RequestTimeouts = 1;
-        *user2->RequestTimeouts = 2;
+        *user1->RequestTimeouts += 1;
+        *user2->RequestTimeouts += 2;
 
         // return back
         user1->DisableCounters(false);
@@ -256,7 +289,7 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
         ASSERT_FIRST_OF_COUPLE_CONTAINS(sqsCntrText, ymqCntrText, "RequestTimeouts: 0");
 
         // again
-        *user1->RequestTimeouts = 3;
+        *user1->RequestTimeouts += 3;
 
         user1->DisableCounters(false);
         sqsCntrText = CountersString(core);
@@ -273,7 +306,7 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
         TIntrusivePtr<::NMonitoring::TDynamicCounters> core = new ::NMonitoring::TDynamicCounters();
         TIntrusivePtr<::NMonitoring::TDynamicCounters> ymqCounters = new ::NMonitoring::TDynamicCounters();
 
-        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, nullptr, "my_user", nullptr);
+        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, "my_user", nullptr);
         ASSERT_USER_PRESENT("my_user");
 
         user->RemoveCounters();
@@ -285,9 +318,9 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
         cfg.SetCreateLazyCounters(false);
         TIntrusivePtr<::NMonitoring::TDynamicCounters> core = new ::NMonitoring::TDynamicCounters();
         TIntrusivePtr<::NMonitoring::TDynamicCounters> ymqCounters = new ::NMonitoring::TDynamicCounters();
-        TIntrusivePtr<TUserCounters> total = new TUserCounters(cfg, core, ymqCounters, nullptr, TOTAL_COUNTER_LABEL, nullptr);
+        TIntrusivePtr<TUserCounters> total = new TUserCounters(cfg, core, ymqCounters, TOTAL_COUNTER_LABEL, nullptr);
         total->ShowDetailedCounters(TInstant::Max());
-        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, nullptr, "my_user", total);
+        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, "my_user", total);
         UNIT_ASSERT_STRING_CONTAINS(CountersString(core), "user=my_user");
         UNIT_ASSERT_STRING_CONTAINS(CountersString(core), "user=total");
 
@@ -306,7 +339,7 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
         user->GetDetailedCounters()->APIStatuses.AddError("AccessDeniedException", 2);
         user->GetDetailedCounters()->APIStatuses.AddError("AccessDeniedException1", 4); // unknown
         ++*user->GetTransactionCounters()->TransactionsCount;
-        ++*user->GetTransactionCounters()->QueryTypeCounters[EQueryId::WRITE_MESSAGE_ID].TransactionsFailed;
+        ++*user->GetTransactionCounters()->QueryTypeCounters[EQueryId::SET_QUEUE_ATTRIBUTES_ID].TransactionsFailed;
 
         ++*user->YmqActionCounters[EAction::CreateQueue].Errors;
 
@@ -316,8 +349,6 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
                                 { "user=my_user/RequestTimeouts", 1 },
                                 { "user=total/CreateQueue_Errors", 1 },
                                 { "user=my_user/CreateQueue_Errors", 1 },
-                                { "user=total/queue=total/SendMessage_Count", 0 },
-                                { "user=my_user/queue=total/SendMessage_Count", 0 },
                                 { "user=total/CreateAccountOnTheFly_Success", 1 },
                                 { "user=my_user/CreateAccountOnTheFly_Success", 1 },
                                 { "user=total/StatusesByType/status_code=OK", 3 },
@@ -328,11 +359,16 @@ Y_UNIT_TEST_SUITE(UserCountersTest) {
                                 { "user=my_user/StatusesByType/status_code=Unknown", 4 },
                                 { "user=total/queue=total/TransactionsCount", 1 },
                                 { "user=my_user/queue=total/TransactionsCount", 1 },
-                                { "user=total/queue=total/TransactionsFailedByType/query_type=WRITE_MESSAGE_ID", 1 },
-                                { "user=my_user/queue=total/TransactionsFailedByType/query_type=WRITE_MESSAGE_ID", 1 },
+                                { "user=total/queue=total/TransactionsFailedByType/query_type=SET_QUEUE_ATTRIBUTES_ID", 1 },
+                                { "user=my_user/queue=total/TransactionsFailedByType/query_type=SET_QUEUE_ATTRIBUTES_ID", 1 },
                             });
-
-//    auto queue = user->CreateQueueCounters("my_queue", "folder", true);
+        AssertCountersAbsent(core,
+                             {
+                                 "user=total/queue=total/SendMessage_Count",
+                                 "user=my_user/queue=total/SendMessage_Count",
+                                 "user=total/queue=total/MessagesPurged",
+                                 "user=my_user/queue=total/MessagesPurged",
+                             });
 
         AssertCounterValues(ymqCounters,
                             {
@@ -348,7 +384,7 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
         cfg.SetCreateLazyCounters(false);
         TIntrusivePtr<::NMonitoring::TDynamicCounters> core = new ::NMonitoring::TDynamicCounters();
         TIntrusivePtr<::NMonitoring::TDynamicCounters> ymqCounters = new ::NMonitoring::TDynamicCounters();
-        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, nullptr, "my_user", nullptr);
+        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, "my_user", nullptr);
         ASSERT_USER_PRESENT("my_user");
 
         auto queue = user->CreateQueueCounters("my_queue", "folder", false);
@@ -372,34 +408,52 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
         ASSERT_STR_COUPLE_CONTAINS(CountersString(core), CountersString(ymqCounters), "my_queue");
     }
 
-    void RemoveQueueCountersTest(bool leader, const TString& folderId) {
+    Y_UNIT_TEST(InsertCountersKeepsGauges) {
+        NKikimrConfig::TSqsConfig cfg;
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> core = new ::NMonitoring::TDynamicCounters();
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> ymqCounters = new ::NMonitoring::TDynamicCounters();
+        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, "my_user", nullptr);
+        auto queue = user->CreateQueueCounters("my_queue", "", false);
+        auto serving = queue->GetCountersForServingNode();
+
+        SET_COUNTER_COUPLE(serving, MessagesCount, stored_count, 5);
+        queue->InsertCounters();
+        AssertCounterValue(core, "user=my_user/queue=my_queue/MessagesCount", 5);
+        AssertCounterValue(ymqCounters, "cloud=my_user/queue=my_queue/name=queue.messages.stored_count", 5);
+
+        SET_COUNTER_COUPLE(serving, MessagesCount, stored_count, 3);
+        AssertCounterValue(core, "user=my_user/queue=my_queue/MessagesCount", 3);
+        AssertCounterValue(ymqCounters, "cloud=my_user/queue=my_queue/name=queue.messages.stored_count", 3);
+    }
+
+    void RemoveQueueCountersTest(bool serving, const TString& folderId) {
         NKikimrConfig::TSqsConfig cfg;
         cfg.SetCreateLazyCounters(false);
         TIntrusivePtr<::NMonitoring::TDynamicCounters> core = new ::NMonitoring::TDynamicCounters();
         TIntrusivePtr<::NMonitoring::TDynamicCounters> ymqCounters = new ::NMonitoring::TDynamicCounters();
-        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, nullptr, "my_user", nullptr);
+        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, "my_user", nullptr);
         TIntrusivePtr<TQueueCounters> queue = user->CreateQueueCounters("my_queue", folderId, true);
-        if (leader) {
-            queue = queue->GetCountersForLeaderNode();
+        if (serving) {
+            queue = queue->GetCountersForServingNode();
         }
         ASSERT_STR_COUPLE_CONTAINS(CountersString(core), CountersString(ymqCounters), "queue=my_queue");
         queue->RemoveCounters();
         ASSERT_STR_COUPLE_DONT_CONTAIN(CountersString(core), CountersString(ymqCounters), "queue=my_queue");
     }
 
-    Y_UNIT_TEST(RemoveQueueCountersNonLeaderWithoutFolderTest) {
+    Y_UNIT_TEST(RemoveQueueCountersNotServingWithoutFolderTest) {
         RemoveQueueCountersTest(false, "");
     }
 
-    Y_UNIT_TEST(RemoveQueueCountersLeaderWithoutFolderTest) {
+    Y_UNIT_TEST(RemoveQueueCountersServingWithoutFolderTest) {
         RemoveQueueCountersTest(true, "");
     }
 
-    Y_UNIT_TEST(RemoveQueueCountersNonLeaderWithFolderTest) {
+    Y_UNIT_TEST(RemoveQueueCountersNotServingWithFolderTest) {
         RemoveQueueCountersTest(false, "my_folder");
     }
 
-    Y_UNIT_TEST(RemoveQueueCountersLeaderWithFolderTest) {
+    Y_UNIT_TEST(RemoveQueueCountersServingWithFolderTest) {
         RemoveQueueCountersTest(true, "my_folder");
     }
 
@@ -409,10 +463,10 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
         cfg.SetCreateLazyCounters(false);
         TIntrusivePtr<::NMonitoring::TDynamicCounters> core = new ::NMonitoring::TDynamicCounters();
         TIntrusivePtr<::NMonitoring::TDynamicCounters> ymqCounters = new ::NMonitoring::TDynamicCounters();
-        TIntrusivePtr<TUserCounters> total = new TUserCounters(cfg, core, ymqCounters, nullptr, TOTAL_COUNTER_LABEL, nullptr);
+        TIntrusivePtr<TUserCounters> total = new TUserCounters(cfg, core, ymqCounters, TOTAL_COUNTER_LABEL, nullptr);
         total->ShowDetailedCounters(TInstant::Max());
-        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, nullptr, "my_user", total);
-        TIntrusivePtr<TQueueCounters> queue = user->CreateQueueCounters("my_queue", cloudMode ? "my_folder" : "", true)->GetCountersForLeaderNode();
+        TIntrusivePtr<TUserCounters> user = new TUserCounters(cfg, core, ymqCounters, "my_user", total);
+        TIntrusivePtr<TQueueCounters> queue = user->CreateQueueCounters("my_queue", cloudMode ? "my_folder" : "", true)->GetCountersForServingNode();
         UNIT_ASSERT_STRING_CONTAINS(CountersString(core), "queue=my_queue");
 
         queue->ShowDetailedCounters(TInstant::Max());
@@ -420,11 +474,12 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
         // Try different types of member counters: detailed/usual/arrays/api statuses.
         ++*queue->MessagesPurged;
         ++*queue->purged_count_per_second;
+        SET_COUNTER_COUPLE(queue, MessagesCount, stored_count, 5);
         ++*queue->SqsActionCounters[EAction::SendMessageBatch].Errors;
         ++*queue->YmqActionCounters[EAction::SendMessageBatch].Errors;
         ++*queue->GetDetailedCounters()->ReceiveMessage_KeysInvalidated;
         ++*queue->GetTransactionCounters()->TransactionRetryTimeouts;
-        ++*queue->GetTransactionCounters()->QueryTypeCounters[EQueryId::DELETE_MESSAGE_ID].TransactionsCount;
+        ++*queue->GetTransactionCounters()->QueryTypeCounters[EQueryId::LIST_QUEUES_ID].TransactionsCount;
 
         // path fixer
         auto x = [cloudMode](const TString& path) -> TString {
@@ -439,12 +494,8 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
 
         AssertCounterValues(core,
                             {
-                                { x("user=total/queue=total/MessagesPurged"), 1 },
-                                { x("user=my_user/queue=total/MessagesPurged"), 1 },
                                 { x("user=my_user/queue=my_queue/MessagesPurged"), 1 },
-
-                                { x("user=total/queue=total/SendMessage_Errors"), 1 },
-                                { x("user=my_user/queue=total/SendMessage_Errors"), 1 },
+                                { x("user=my_user/queue=my_queue/MessagesCount"), 5 },
                                 { x("user=my_user/queue=my_queue/SendMessage_Errors"), 1 },
 
                                 { x("user=total/queue=total/ReceiveMessage_KeysInvalidated"), 1 },
@@ -455,10 +506,21 @@ Y_UNIT_TEST_SUITE(QueueCountersTest) {
                                 { x("user=my_user/queue=total/TransactionRetryTimeouts"), 1 },
                                 { x("user=my_user/queue=my_queue/TransactionRetryTimeouts"), 1 },
 
-                                { x("user=total/queue=total/TransactionsByType/query_type=DELETE_MESSAGE_ID"), 1 },
-                                { x("user=my_user/queue=total/TransactionsByType/query_type=DELETE_MESSAGE_ID"), 1 },
-                                { x("user=my_user/queue=my_queue/TransactionsByType/query_type=DELETE_MESSAGE_ID"), 1 },
+                                { x("user=total/queue=total/TransactionsByType/query_type=LIST_QUEUES_ID"), 1 },
+                                { x("user=my_user/queue=total/TransactionsByType/query_type=LIST_QUEUES_ID"), 1 },
+                                { x("user=my_user/queue=my_queue/TransactionsByType/query_type=LIST_QUEUES_ID"), 1 },
                             });
+        AssertCountersAbsent(core,
+                             {
+                                 x("user=total/queue=total/MessagesPurged"),
+                                 x("user=my_user/queue=total/MessagesPurged"),
+                                 x("user=total/queue=total/MessagesCount"),
+                                 x("user=my_user/queue=total/MessagesCount"),
+                                 x("user=total/queue=total/SendMessage_Errors"),
+                                 x("user=my_user/queue=total/SendMessage_Errors"),
+                                 x("user=total/queue=total/MessagesMovedToDLQ"),
+                                 x("user=my_user/queue=total/MessagesMovedToDLQ"),
+                             });
 
         AssertCounterValues(ymqCounters,
                             {

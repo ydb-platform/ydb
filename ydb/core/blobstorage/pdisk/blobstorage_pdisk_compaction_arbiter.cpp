@@ -285,7 +285,7 @@ namespace NKikimr::NPDisk {
 
     void TCompactionArbiter::Send(TOutbox& out, const TActorId& recipient, TEvCompactionArbiter::EKind kind,
             bool pressure, ui64 roundId) {
-        out.push_back({recipient, std::make_unique<TEvCompactionArbiter>(kind, pressure, roundId)});
+        out.push_back({recipient, NActors::MakeEventUnique<TEvCompactionArbiter>(kind, pressure, roundId)});
     }
 
 } // NKikimr::NPDisk

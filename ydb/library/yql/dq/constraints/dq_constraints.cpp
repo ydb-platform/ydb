@@ -189,30 +189,23 @@ TStatus ConstraintDqPhyGraceJoin(const TExprNode::TPtr& input, TExprContext& ctx
     return ConstraintDqJoin(input, ctx);
 }
 
-TStatus ConstraintDqBlockHashJoin(const TExprNode::TPtr& input, TExprContext& ctx) {
+TStatus ConstraintDqPhyHashJoin(const TExprNode::TPtr& input, TExprContext& ctx) {
     const auto join = TDqJoinBase(input);
     if (join.LeftInput().Ref().GetConstraint<TStreamingConstraintNode>() || join.RightInput().Ref().GetConstraint<TStreamingConstraintNode>()) {
-        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Streaming inputs are not supported for BlockHashJoin"));
+        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), TStringBuilder() << "Streaming inputs are not supported for " << input->Content()));
         return TStatus::Error;
+    }
+    if (TDqPhyScalarHashJoin::Match(input.Get())) {
+        return ConstraintDqJoin(input, ctx);
     }
     return TStatus::Ok;
 }
 
-TStatus ConstraintDqBlockHashJoinCore(const TExprNode::TPtr& input, TExprContext& ctx) {
+TStatus ConstraintDqHashJoinCore(const TExprNode::TPtr& input, TExprContext& ctx) {
     if (const auto status = UpdateAllChildLambdasConstraints(*input); status != TStatus::Ok) {
         return status;
     }
 
-    const auto& leftInputNode = *input->Child(0);
-    const auto& rightInputNode = *input->Child(1);
-    if (leftInputNode.GetConstraint<TStreamingConstraintNode>() || rightInputNode.GetConstraint<TStreamingConstraintNode>()) {
-        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Streaming inputs are not supported for BlockHashJoinCore"));
-        return TStatus::Error;
-    }
-    return TStatus::Ok;
-}
-
-TStatus ConstraintDqScalarHashJoin(const TExprNode::TPtr& input, TExprContext& ctx) {
     const auto& leftInputNode = *input->Child(0);
     const auto& rightInputNode = *input->Child(1);
     if (leftInputNode.GetConstraint<TStreamingConstraintNode>() || rightInputNode.GetConstraint<TStreamingConstraintNode>()) {
@@ -325,12 +318,12 @@ public:
         AddHandler({
             TDqPhyBlockHashJoin::CallableName(),
             TDqPhyHashJoin::CallableName(),
-        }, Hndl(&ConstraintDqBlockHashJoin));
-        AddHandler({TDqBlockHashJoinCore::CallableName()}, Hndl(&ConstraintDqBlockHashJoinCore));
-        AddHandler({
             TDqPhyScalarHashJoin::CallableName(),
+        }, Hndl(&ConstraintDqPhyHashJoin));
+        AddHandler({
+            TDqBlockHashJoinCore::CallableName(),
             TDqScalarHashJoinCore::CallableName(),
-        }, Hndl(&ConstraintDqScalarHashJoin));
+        }, Hndl(&ConstraintDqHashJoinCore));
         AddHandler({
             TDqPrecompute::CallableName(),
             TDqPhyPrecompute::CallableName(),
@@ -381,7 +374,7 @@ TStatus ConstraintDqStage(const TExprNode::TPtr& input, TExprContext& ctx, bool 
             continue;
         }
 
-        const auto renamed = RenameConstraints<TStreamingConstraintNode, TPartOfStreamingConstraintNode>(
+        const auto renamed = RenameConstraints<TSortedConstraintNode, TStreamingConstraintNode, TPartOfStreamingConstraintNode>(
             stageInput.Ref().GetConstraintSet(), ctx, MakeStructToMultiPathRename(*structType, ctx));
         constraints[i] = renamed.GetAllConstraints();
     }
@@ -395,16 +388,15 @@ TStatus ConstraintDqStage(const TExprNode::TPtr& input, TExprContext& ctx, bool 
     const auto* structType = stageType->GetSize() == 1U
         ? GetWideChannelStructType(*stage.Program().Ref().GetTypeAnn(), *stageType->GetItems().front())
         : nullptr;
-    if (structType) {
-        const auto renamed = RenameConstraints<TStreamingConstraintNode, TPartOfStreamingConstraintNode>(
-            stage.Program().Ref().GetConstraintSet(), ctx, MakeMultiToStructPathRename(*structType));
-        TCopyConstraints::Do<TStreamingConstraintNode, TPartOfStreamingConstraintNode>(renamed, stage.MutableRef());
-    } else {
-        TCopyConstraints::Do<TStreamingConstraintNode, TPartOfStreamingConstraintNode>(stage.Program().Ref(), stage.MutableRef());
-    }
+    const auto& programConstraints = stage.Program().Ref().GetConstraintSet();
+    const auto outputConstraints = structType
+        ? RenameConstraints<TSortedConstraintNode, TStreamingConstraintNode, TPartOfStreamingConstraintNode>(
+              programConstraints, ctx, MakeMultiToStructPathRename(*structType))
+        : programConstraints;
+    TCopyConstraints::Do<TStreamingConstraintNode, TPartOfStreamingConstraintNode>(outputConstraints, stage.MutableRef());
 
     if (processSortConstraint) {
-        TCopyConstraints::Do<TSortedConstraintNode>(stage.Program().Ref(), stage.MutableRef());
+        TCopyConstraints::Do<TSortedConstraintNode>(outputConstraints, stage.MutableRef());
 
         if (TDqStageSettings::Parse(stage).PartitionMode == TDqStageSettings::EPartitionMode::Single
             || AnyOf(inputs, [](const TExprBase& stageInput) { return stageInput.Maybe<TDqCnUnionAll>() || stageInput.Maybe<TDqCnMerge>(); }))
@@ -417,8 +409,6 @@ TStatus ConstraintDqStage(const TExprNode::TPtr& input, TExprContext& ctx, bool 
 }
 
 TStatus ConstraintDqOutput(const TExprNode::TPtr& input, TExprContext& ctx, bool processSortConstraint) {
-    Y_UNUSED(ctx);
-
     const TDqOutput output(input);
     const auto& programBody = output.Stage().Program().Body().Ref();
     if (const auto* multi = programBody.GetConstraint<TMultiConstraintNode>()) {
@@ -426,8 +416,14 @@ TStatus ConstraintDqOutput(const TExprNode::TPtr& input, TExprContext& ctx, bool
             output.MutableRef().SetConstraints(*constraints);
         }
     } else {
-        output.MutableRef().SetConstraints(OverlayConstraints<TStreamingConstraintNode, TPartOfStreamingConstraintNode>(
-            programBody.GetConstraintSet(), output.Stage().Ref().GetConstraintSet()));
+        auto constraints = OverlayConstraints<TStreamingConstraintNode, TPartOfStreamingConstraintNode>(
+            programBody.GetConstraintSet(), output.Stage().Ref().GetConstraintSet());
+        if (processSortConstraint) {
+            constraints = OverlayConstraints<TSortedConstraintNode>(std::move(constraints), output.Stage().Ref().GetConstraintSet());
+        } else if (const auto* structType = GetWideChannelStructType(*programBody.GetTypeAnn(), *input->GetTypeAnn())) {
+            constraints = RenameConstraints<TSortedConstraintNode>(std::move(constraints), ctx, MakeMultiToStructPathRename(*structType));
+        }
+        output.MutableRef().SetConstraints(constraints);
     }
     if (processSortConstraint) {
         TCopyConstraints::Do<TDqConsolidateConstraintNode>(output.Stage().Ref(), *input);

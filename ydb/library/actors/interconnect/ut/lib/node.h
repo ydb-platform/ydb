@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/library/actors/core/actorsystem.h>
+#include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/executor_pool_basic.h>
 #include <ydb/library/actors/core/executor_pool_io.h>
 #include <ydb/library/actors/core/scheduler_basic.h>
@@ -32,6 +33,9 @@ class TNode {
 
 public:
     using TLogBackendFactory = std::function<TAutoPtr<TLogBackend>()>;
+    // Location of every node in the nameserver table; the node's own entry also gives Common->LocalDataCenter,
+    // the way the production startup code derives it from the static node table.
+    using TLocationProvider = std::function<TNodeLocation(ui32)>;
 
     static constexpr ui32 DefaultInflight() { return 512 * 1024; }
     TNode(ui32 nodeId, ui32 numNodes, const THashMap<ui32, ui16>& nodeToPort, const TString& address,
@@ -45,7 +49,8 @@ public:
           bool withRdma = true,
           std::function<void(ui32, TInterconnectSettings&)> settingsCustomizer = {},
           TLogBackendFactory logBackendFactory = {},
-          TVector<ui32> interconnectSessionPoolIds = {0}) {
+          TVector<ui32> interconnectSessionPoolIds = {0},
+          TLocationProvider locationProvider = {}) {
         TActorSystemSetup setup;
         setup.NodeId = nodeId;
         setup.ExecutorsCount = 2;
@@ -74,6 +79,9 @@ public:
         common->Settings.TCPSocketBufferSize = 2048 * 1024;
         common->Settings.SocketSendOptimization = sendOpt;
         common->OutgoingHandshakeInflightLimit = 3;
+        if (locationProvider) {
+            common->LocalDataCenter = locationProvider(nodeId).GetDataCenter();
+        }
         if (settingsCustomizer) {
             settingsCustomizer(nodeId, common->Settings);
         }
@@ -172,7 +180,11 @@ public:
         // register nameserver table
         auto names = MakeIntrusive<TTableNameserverSetup>();
         for (ui32 i = 1; i <= numNodes; ++i) {
-            names->StaticNodeTable[i] = TTableNameserverSetup::TNodeInfo(address, address, nodeToPort.at(i));
+            TTableNameserverSetup::TNodeInfo info(address, address, nodeToPort.at(i));
+            if (locationProvider) {
+                info.Location = locationProvider(i);
+            }
+            names->StaticNodeTable[i] = info;
         }
         setup.LocalServices.emplace_back(
             NDnsResolver::MakeDnsResolverActorId(),

@@ -773,9 +773,11 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
         }
     }
 
-    Y_UNIT_TEST(FullJoinFallbackToGraceJoin) {
+    Y_UNIT_TEST_TWIN(FullJoin, UseBlockHashJoin) {
         TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(UseBlockHashJoin);
         TKikimrRunner kikimr(settings);
 
         auto queryClient = kikimr.GetQueryClient();
@@ -828,7 +830,6 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
                         Bytes(R # 10e11)
                     ';
             )";
-            TString blocks = "PRAGMA ydb.UseBlockHashJoin = \"true\";\n\n";
             TString select = R"(
                 SELECT L.id AS left_id, L.data AS left_data, R.id AS right_id, R.data AS right_data
                 FROM `left_table` AS L
@@ -837,7 +838,7 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
                 ORDER BY left_id, right_id;
             )";
 
-            TString joinQuery = TStringBuilder() << hints << blocks << select;
+            TString joinQuery = hints + select;
 
             auto status = queryClient.ExecuteQuery(joinQuery, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
 
@@ -886,13 +887,9 @@ Y_UNIT_TEST_SUITE(KqpBlockHashJoin) {
 
             auto astOpt = explainResult.GetStats()->GetAst();
             UNIT_ASSERT(astOpt.has_value());
-            TString ast = TString(*astOpt);
-            Cout << "AST (FULL JOIN with UseBlockHashJoin=true): " << ast << Endl;
-
-            UNIT_ASSERT_C(ast.Contains("GraceJoin"),
-                TStringBuilder() << "FULL JOIN should fall back to GraceJoin. Actual AST: " << ast);
-            UNIT_ASSERT_C(!ast.Contains("BlockHashJoin") && !ast.Contains("DqBlockHashJoin"),
-                TStringBuilder() << "FULL JOIN should NOT use BlockHashJoin. Actual AST: " << ast);
+            const TString ast(*astOpt);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("BlockHashJoinCore"), UseBlockHashJoin, ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("GraceJoinCore"), !UseBlockHashJoin, ast);
         }
     }
 

@@ -128,11 +128,32 @@ Y_UNIT_TEST_SUITE(IniConfigBasicTests) {
         const TString ini = R"ini(
             [service.local]
             port = 1234
+            connect_timeout = 1.5
+            use_ssl = false
+
+            [service.remote]
+            host = db.example.org
         )ini";
 
         TConfig cfg = TConfig::ReadIni(ini);
         UNIT_ASSERT(cfg["service"]["local"].Has("port"));
         UNIT_ASSERT_EQUAL(cfg["service"]["local"]["port"].As<int>(), 1234);
+        const auto& local = cfg.At("service").At("local");
+        UNIT_ASSERT_VALUES_EQUAL(local.At("port").As<ui16>(), 1234);
+        UNIT_ASSERT_VALUES_EQUAL(local.At("connect_timeout").As<double>(), 1.5);
+        UNIT_ASSERT(!local["use_ssl"].As<bool>(true));
+
+        // Fill missing connection parameters from typed defaults. An explicit
+        // false from the file takes precedence over the same default.
+        const auto& remote = cfg.At("service").At("remote");
+        const TConfig port = remote["port"].Or(ConstructValue(2135u));
+        const TConfig timeout = remote["connect_timeout"].Or(ConstructValue(2.5));
+        const TConfig ssl = ConstructValue(true);
+        UNIT_ASSERT_VALUES_EQUAL(remote["host"].As<TString>() + ":" + port.As<TString>(), "db.example.org:2135");
+        UNIT_ASSERT_VALUES_EQUAL(port.As<ui16>(), 2135);
+        UNIT_ASSERT_VALUES_EQUAL(timeout.As<double>(), 2.5);
+        UNIT_ASSERT_VALUES_EQUAL(remote["use_ssl"].Or(ssl).As<TString>(), "true");
+        UNIT_ASSERT(!local["use_ssl"].Or(ssl).As<bool>());
     }
 
     Y_UNIT_TEST(SectionBeforeAndAfterRootKeys) {
@@ -180,7 +201,7 @@ Y_UNIT_TEST_SUITE(IniConfigBasicTests) {
         UNIT_ASSERT(cfg["arr"].IsA<TDict>());
         const auto& arrDict = cfg["arr"].Get<TDict>();
 
-        TVector<TConfig> arr;
+        TArray arr;
         for (size_t i = 0; i < arrDict.size(); ++i) {
             TString k = ToString(i);
             UNIT_ASSERT(arrDict.find(k) != arrDict.end());
@@ -190,6 +211,14 @@ Y_UNIT_TEST_SUITE(IniConfigBasicTests) {
         UNIT_ASSERT_EQUAL(arr.size(), 2);
         UNIT_ASSERT_EQUAL(arr[0].As<TString>(), "first");
         UNIT_ASSERT_EQUAL(arr[1].As<TString>(), "second");
+
+        // Optional indexing permits a fallback. Required indexing must report a missing entry.
+        const TConfig ordered = ConstructValue(arr);
+        UNIT_ASSERT_VALUES_EQUAL(ordered.GetArraySize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(ordered[size_t{1}].As<TString>(), "second");
+        UNIT_ASSERT_VALUES_EQUAL(ordered[size_t{2}].As<TString>("fallback"), "fallback");
+        UNIT_ASSERT_VALUES_EQUAL(ordered.Get<TArray>().At(0).As<TString>(), "first");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ordered.Get<TArray>().At(2), yexception, "index 2 is out of bounds");
     }
 
     Y_UNIT_TEST(TypeMismatchThrows) {
@@ -203,6 +232,8 @@ Y_UNIT_TEST_SUITE(IniConfigBasicTests) {
 
         UNIT_ASSERT_EXCEPTION_CONTAINS(cfg["str"].Get<TDict>(), TTypeMismatch, "string");
         UNIT_ASSERT_EXCEPTION_CONTAINS(cfg["dict"].Get<TString>(), TTypeMismatch, "dict");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(cfg["dict"].As<TString>(), TTypeMismatch, "dict");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(cfg.At("dict").As<int>(), TTypeMismatch, "int");
     }
 
 }

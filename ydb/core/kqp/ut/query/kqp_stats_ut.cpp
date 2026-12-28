@@ -7,6 +7,8 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
+#include <ydb/core/kqp/ut/common/kqp_stream_lookup_ut_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -102,8 +104,9 @@ Y_UNIT_TEST_SUITE(KqpStats) {
 
 // A miss is reported once per query lookup, before the request is queued.
 // Recompile and SPLIT requests are not lookups.
-Y_UNIT_TEST(CompilationCacheHitMissCounters) {
+Y_UNIT_TEST_TWIN(CompilationCacheHitMissCounters, CompileCacheV2) {
     auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false).SetDisablePgCompatibility(true);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
     auto* config = settings.AppConfig.MutableTableServiceConfig();
     config->SetEnableCreateTableAs(true);
     config->SetEnableDataShardCreateTableAs(true);
@@ -136,7 +139,7 @@ Y_UNIT_TEST(CompilationCacheHitMissCounters) {
                     bool split = false, TInstant deadline = TInstant::Max()) {
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin", text,
             TKqpQuerySettings(type), nullptr, *gucSettings);
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
             token, "", Nothing(), std::move(query), true, false, deadline, nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context, NLWTrace::TOrbit(), tempTables, false, split)));
     };
@@ -165,7 +168,7 @@ Y_UNIT_TEST(CompilationCacheHitMissCounters) {
 
     // Recompile bypasses the cache and is neither a hit nor a miss.
     auto recompile = [&](const TMaybe<TKqpQueryId>& query, bool disablePgCompatibility) {
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(token, "", uid, query, false,
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(token, "", uid, query, false,
             TInstant::Max(), nullptr, gucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), context,
             NLWTrace::TOrbit(), nullptr, false, nullptr, nullptr, false, false, disablePgCompatibility)));
         auto response = receive();
@@ -173,7 +176,7 @@ Y_UNIT_TEST(CompilationCacheHitMissCounters) {
         UNIT_ASSERT(!response->Get()->Stats.FromCache);
         UNIT_ASSERT_VALUES_EQUAL(result.Uid, uid);
         UNIT_ASSERT(result.Query);
-        UNIT_ASSERT_VALUES_EQUAL(result.Query->DisablePgCompatibility, disablePgCompatibility);
+        UNIT_ASSERT_VALUES_EQUAL(result.Query->DisablePgCompatibility(), disablePgCompatibility);
         check(0, 0);
     };
     recompile(Nothing(), true);
@@ -188,11 +191,11 @@ Y_UNIT_TEST(CompilationCacheHitMissCounters) {
 
     TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin", text,
         TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *gucSettings);
-    query->DisablePgCompatibility = true;
+    query->SetDisablePgCompatibility(true);
     flags.SetDisablePgCompatibility(true);
     appData.UpdateRuntimeFlags(flags);
     auto sendByUid = [&](const TString& cachedUid) {
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(token, "", cachedUid, Nothing(), true, false,
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", cachedUid, Nothing(), true, false,
             TInstant::Max(), nullptr, gucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
     {
@@ -254,9 +257,10 @@ Y_UNIT_TEST(CompilationCacheHitMissCounters) {
 namespace {
 
 class TPreparedCompileCacheTest {
-    static TKikimrSettings MakeSettings(ui32 cacheSize) {
+    static TKikimrSettings MakeSettings(ui32 cacheSize, bool compileCacheV2) {
         TKikimrSettings settings;
         settings.SetUseRealThreads(false).SetWithSampleTables(false).SetDisablePgCompatibility(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(compileCacheV2);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetCompileQueryCacheSize(cacheSize);
         config->SetCompileMaxActiveRequests(2);
@@ -266,8 +270,8 @@ class TPreparedCompileCacheTest {
     TKikimrRunner Kikimr;
 
 public:
-    explicit TPreparedCompileCacheTest(ui32 cacheSize)
-        : Kikimr(MakeSettings(cacheSize))
+    TPreparedCompileCacheTest(ui32 cacheSize, bool compileCacheV2)
+        : Kikimr(MakeSettings(cacheSize, compileCacheV2))
         , Runtime(*Kikimr.GetTestServer().GetRuntime())
         , Service(MakeKqpCompileServiceID(Runtime.GetNodeId()))
         , Edge(Runtime.AllocateEdgeActor())
@@ -285,22 +289,22 @@ public:
     void Prepare(const TActorId& sender, const TString& text) {
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin", text,
             TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *GucSettings);
-        Send(sender, new TEvKqp::TEvCompileRequest(Token, "", Nothing(), std::move(query), true, true,
+        Send(sender, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token, "", Nothing(), std::move(query), true, true,
             TInstant::Max(), nullptr, GucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), Context));
     }
 
     void CompileByUid(const TString& uid) {
-        Send(Edge, new TEvKqp::TEvCompileRequest(Token, "", uid, Nothing(), true, false,
+        Send(Edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token, "", uid, Nothing(), true, false,
             TInstant::Max(), nullptr, GucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), Context));
     }
 
     void Recompile(const TActorId& sender, const TString& uid) {
-        Send(sender, new TEvKqp::TEvRecompileRequest(Token, "", uid, Nothing(), false,
+        Send(sender, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(Token, "", uid, Nothing(), false,
             TInstant::Max(), nullptr, GucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), Context));
     }
 
     void Invalidate(const TKqpCompileResult::TConstPtr& plan) {
-        Send(Edge, new TEvKqp::TEvCompileInvalidateRequest(plan, nullptr));
+        Send(Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(plan->Uid, plan, nullptr));
     }
 
     TEvKqp::TEvCompileResponse::TPtr Receive(const TActorId& recipient, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
@@ -317,7 +321,7 @@ public:
 
 private:
     void Send(const TActorId& sender, NActors::IEventBase* event) {
-        Runtime.Send(new IEventHandle(Service, sender, event));
+        Runtime.Send(IEventHandle::Create(Service, sender, event));
     }
 
     TIntrusiveConstPtr<NACLib::TUserToken> Token = new NACLib::TUserToken("root@builtin", {});
@@ -327,8 +331,8 @@ private:
 
 } // anonymous namespace
 
-Y_UNIT_TEST(QueuedPrepareAfterRevalidationTargetEvicted) {
-    TPreparedCompileCacheTest cache(1);
+Y_UNIT_TEST_TWIN(QueuedPrepareAfterRevalidationTargetEvicted, CompileCacheV2) {
+    TPreparedCompileCacheTest cache(1, CompileCacheV2);
     const TString text = "SELECT 42 AS prepared_cache;";
     cache.Prepare(cache.Edge, text);
     const TString oldUid = cache.Receive(cache.Edge)->Get()->CompileResult->Uid;
@@ -356,8 +360,8 @@ Y_UNIT_TEST(QueuedPrepareAfterRevalidationTargetEvicted) {
     UNIT_ASSERT(cache.Receive(cache.Edge)->Get()->Stats.FromCache);
 }
 
-Y_UNIT_TEST(ConcurrentRecompilesPreservePreparedUids) {
-    TPreparedCompileCacheTest cache(4);
+Y_UNIT_TEST_TWIN(ConcurrentRecompilesPreservePreparedUids, CompileCacheV2) {
+    TPreparedCompileCacheTest cache(4, CompileCacheV2);
     const TString text = "SELECT 42 AS prepared_cache;";
     cache.Prepare(cache.Edge, text);
     const TString firstUid = cache.Receive(cache.Edge)->Get()->CompileResult->Uid;
@@ -397,8 +401,8 @@ Y_UNIT_TEST(ConcurrentRecompilesPreservePreparedUids) {
     }
 }
 
-Y_UNIT_TEST(LateInvalidationPreservesReplacementPreparedPlan) {
-    TPreparedCompileCacheTest cache(1);
+Y_UNIT_TEST_TWIN(LateInvalidationPreservesReplacementPreparedPlan, CompileCacheV2) {
+    TPreparedCompileCacheTest cache(1, CompileCacheV2);
     cache.Prepare(cache.Edge, "SELECT 42 AS prepared_cache;");
     const auto oldPlan = cache.Receive(cache.Edge)->Get()->CompileResult;
 
@@ -419,8 +423,9 @@ Y_UNIT_TEST(LateInvalidationPreservesReplacementPreparedPlan) {
     cache.Receive(cache.Edge, Ydb::StatusIds::NOT_FOUND);
 }
 
-Y_UNIT_TEST(PathAliasesInvalidateCompilationCache) {
+Y_UNIT_TEST_TWIN(PathAliasesInvalidateCompilationCache, CompileCacheV2) {
     auto settings = TKikimrSettings().SetUseRealThreads(false);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
     auto* config = settings.AppConfig.MutableTableServiceConfig();
     auto* rule = settings.AppConfig.MutableResourcePathPrefixMapping()->AddRules();
     rule->SetSrc("/Alias");
@@ -436,7 +441,7 @@ Y_UNIT_TEST(PathAliasesInvalidateCompilationCache) {
     auto compile = [&](const TString& expectedPath, bool fromCache) {
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             "SELECT Key FROM `/Alias/KeyValue`;", TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *gucSettings);
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
             token, "", Nothing(), std::move(query), true, false, TInstant::Max(), nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
         auto response = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
@@ -477,8 +482,9 @@ Y_UNIT_TEST(PathAliasesInvalidateCompilationCache) {
 
 // A compilation that was in flight during a cache-invalidating config change
 // must not land in the cleared cache: its result is compiled with the old config.
-Y_UNIT_TEST(InFlightCompileResultDroppedFromCacheOnConfigChange) {
+Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCacheV2) {
     auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
     TKikimrRunner kikimr(settings);
     UNIT_ASSERT(kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync().IsSuccess(); }));
     auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -494,14 +500,14 @@ Y_UNIT_TEST(InFlightCompileResultDroppedFromCacheOnConfigChange) {
         return TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             text, TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *gucSettings);
     };
-    auto send = [&](const TString& text) {
+    auto send = [&](const TString& text, bool prepare = false, TInstant deadline = TInstant::Max()) {
         TMaybe<TKqpQueryId> query = makeQuery(text);
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
-            token, "", Nothing(), std::move(query), true, false, TInstant::Max(), nullptr, gucSettings,
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
+            token, "", Nothing(), std::move(query), true, prepare, deadline, nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
     auto recompile = [&](const TString& uid) {
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(
             token, "", uid, Nothing(), /*isQueryActionPrepare=*/false, TInstant::Max(), nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
@@ -585,6 +591,38 @@ Y_UNIT_TEST(InFlightCompileResultDroppedFromCacheOnConfigChange) {
     receive(false);
     send(q3);
     receive(true);
+
+    // The active cold PREPARE crosses a generation change before its UID is published.
+    send("SELECT 44 AS stale_prepare;", true);
+    holdCompile();
+    invalidateCache();
+    runtime.Send(blockedCompile.Release());
+    const TString preparedUid = receive(false)->Get()->CompileResult->Uid;
+    runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
+        token, "", preparedUid, Nothing(), true, false, TInstant::Max(), nullptr, gucSettings,
+        Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
+    auto execute = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+    UNIT_ASSERT(execute && execute->Get()->CompileResult);
+    UNIT_ASSERT_VALUES_EQUAL(execute->Get()->CompileResult->Status, CompileCacheV2 ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::NOT_FOUND);
+
+    if (CompileCacheV2) {
+        const auto deadline = runtime.GetCurrentTime() + TDuration::Minutes(5);
+        send("SELECT 45 AS expired_prepare;", true, deadline);
+        holdCompile();
+        invalidateCache();
+        runtime.UpdateCurrentTime(deadline + TDuration::MicroSeconds(1));
+
+        const auto counters = runtime.GetAppData().Counters->FindSubgroup("counters", "ydb");
+        UNIT_ASSERT(counters);
+        const auto started = counters->FindNamedCounter("name", "table.query.compilation.count");
+        UNIT_ASSERT(started);
+        const auto beforeRetry = started->Val();
+        runtime.Send(blockedCompile.Release());
+        auto expired = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+        UNIT_ASSERT(expired && expired->Get()->CompileResult);
+        UNIT_ASSERT_VALUES_EQUAL(expired->Get()->CompileResult->Status, Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(started->Val(), beforeRetry);
+    }
 }
 
 auto GetYqlStreamIterator(
@@ -670,8 +708,9 @@ Y_UNIT_TEST(JoinNoStatsScan) {
 
 template <typename Iterator>
 TCollectedStreamResult JoinStatsBasic(
-        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getIter, bool StreamLookupJoin = false) {
-    TKikimrSettings settings;
+        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getIter,
+        bool StreamLookupJoin = false, const NKikimrConfig::TAppConfig& appConfig = {}) {
+    TKikimrSettings settings(appConfig);
     settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookupJoin);
     settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
     TKikimrRunner kikimr(settings);
@@ -703,10 +742,14 @@ Y_UNIT_TEST_TWIN(JoinStatsBasicYql, StreamLookupJoin) {
     }
 }
 
-Y_UNIT_TEST(JoinStatsBasicScan) {
-    auto res = JoinStatsBasic<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator);
+Y_UNIT_TEST_TWIN(JoinStatsBasicScan, NewRbo) {
+    auto res = JoinStatsBasic<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator,
+        /*StreamLookupJoin=*/false, RowTablePlanConfig(NewRbo));
 
-    UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases().size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases().size(), NewRbo ? 1 : 2);
+    UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases(0).table_access().size(), 2);
+    AssertTableStats(*res.QueryStats, "/Root/EightShard", {.ExpectedReads = 24});
+    AssertTableStats(*res.QueryStats, "/Root/KeyValue", {.ExpectedReads = 2});
     if (res.QueryStats->query_phases(0).table_access(0).name() == "/Root/KeyValue") {
         UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases(0).table_access(0).name(), "/Root/KeyValue");
         UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases(0).table_access(0).partitions_count(), 1);
@@ -724,8 +767,8 @@ Y_UNIT_TEST(JoinStatsBasicScan) {
 
 template <typename Iterator>
 void MultiTxStatsFull(
-        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getResult) {
-    auto app = NKikimrConfig::TAppConfig();
+        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getResult,
+        const TString& sortStage, NKikimrConfig::TAppConfig app = {}) {
     app.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
     app.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimization(true);
     app.MutableTableServiceConfig()->SetExtractPredicateParameterListSizeLimit(10000);
@@ -751,16 +794,19 @@ void MultiTxStatsFull(
     NJson::TJsonValue plan;
     NJson::ReadJsonTree(*res.PlanJson, &plan, true);
     Cerr << plan << Endl;
-    auto node = FindPlanNodeByKv(plan, "Node Type", "TopSort");
+    auto node = FindPlanNodeByKv(plan, "Node Type", sortStage);
+    UNIT_ASSERT_C(node.IsDefined(), *res.PlanJson);
     UNIT_ASSERT_EQUAL(node.GetMap().at("Stats").GetMapSafe().at("Tasks").GetIntegerSafe(), 1);
 }
 
 Y_UNIT_TEST(MultiTxStatsFullYql) {
-    MultiTxStatsFull<NYdb::NScripting::TYqlResultPartIterator>(GetYqlStreamIterator);
+    MultiTxStatsFull<NYdb::NScripting::TYqlResultPartIterator>(GetYqlStreamIterator, "TopSort");
 }
 
-Y_UNIT_TEST(MultiTxStatsFullScan) {
-    MultiTxStatsFull<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator);
+Y_UNIT_TEST_TWIN(MultiTxStatsFullScan, NewRbo) {
+    // The scan and its local TopSort share the same stage in new RBO.
+    MultiTxStatsFull<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator,
+        NewRbo ? "TopSort-TableRangeScan" : "TopSort", RowTablePlanConfig(NewRbo));
 }
 
 Y_UNIT_TEST(DeferredEffects) {
@@ -848,8 +894,11 @@ Y_UNIT_TEST(DataQueryWithEffects) {
     UNIT_ASSERT_EQUAL(node.GetMap().at("Stats").GetMapSafe().at("Tasks").GetIntegerSafe(), 1);
 }
 
-Y_UNIT_TEST(DataQueryMulti) {
-    auto kikimr = DefaultKikimrRunner();
+Y_UNIT_TEST_TWIN(DataQueryMulti, NewRbo) {
+    // Keep all four statements on the selected optimizer even when multi-statement fallback is enabled by default.
+    auto app = RowTablePlanConfig(NewRbo);
+    app.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false));
     auto db = kikimr.GetTableClient();
     auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -867,7 +916,13 @@ Y_UNIT_TEST(DataQueryMulti) {
 
     NJson::TJsonValue plan;
     NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
-    UNIT_ASSERT_EQUAL_C(plan.GetMapSafe().at("Plan").GetMapSafe().at("Plans").GetArraySafe().size(), 0, result.GetQueryPlan());
+    // Legacy literal execution has no stages; NewRBO executes these expressions in stages.
+    const auto& phases = plan.GetMapSafe().at("Plan").GetMapSafe().at("Plans").GetArraySafe();
+    UNIT_ASSERT_VALUES_EQUAL_C(phases.empty(), !NewRbo, result.GetQueryPlan());
+    UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 4);
+    for (ui32 i = 0; i < 4; ++i) {
+        CompareYson(FormatResultSetYson(result.GetResultSet(i)), TStringBuilder() << "[[" << i + 1 << "]]");
+    }
 }
 
 Y_UNIT_TEST(TxIdInFullStatsPlan) {
@@ -930,6 +985,8 @@ Y_UNIT_TEST(NoTxIdWhenFeatureFlagDisabled) {
 
 Y_UNIT_TEST(NoTxIdForLiteralOnlyQuery) {
     NKikimrConfig::TAppConfig app;
+    // Only the legacy literal executer guarantees execution without a transaction ID.
+    app.MutableTableServiceConfig()->SetEnableNewRBO(false);
     app.MutableFeatureFlags()->SetEnableTxIdInStats(true);
     TKikimrRunner kikimr(app);
     auto db = kikimr.GetTableClient();
@@ -1450,6 +1507,9 @@ Y_UNIT_TEST(StageNodesFull) {
         if (node.IsMap()) {
             if (auto* stats = node.GetMapSafe().FindPtr("Stats"); stats && stats->IsMap() && stats->Has("Nodes")) {
                 ++stagesWithNodes;
+                UNIT_ASSERT_C(stats->GetValueByPath("MemoryUsageMB.History"), plan);
+                UNIT_ASSERT_C(stats->GetValueByPath("MaxMemoryUsage.Sum"), plan);
+                UNIT_ASSERT_C(!stats->GetValueByPath("MaxMemoryUsage.History"), plan);
                 ui64 tasks = 0;
                 ui64 finished = 0;
                 ui64 lastNodeId = 0;
@@ -1500,7 +1560,13 @@ Y_UNIT_TEST(StatsProfile) {
     NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
 
     auto node1 = FindPlanNodeByKv(plan, "Node Type", "ResultSet");
-    UNIT_ASSERT_GE(node1.GetMap().at("Nodes").GetArraySafe().size(), 1);
+    const auto& nodes = node1.GetMap().at("Nodes").GetArraySafe();
+    UNIT_ASSERT_GE(nodes.size(), 1);
+    for (const auto& node : nodes) {
+        UNIT_ASSERT_C(node.GetValueByPath("MemoryUsageMB.History"), plan);
+        UNIT_ASSERT_C(node.GetValueByPath("MaxMemoryUsage.Sum"), plan);
+        UNIT_ASSERT_C(!node.GetValueByPath("MaxMemoryUsage.History"), plan);
+    }
 }
 
 // The per node memory history of a profiled query carries what the query holds on the node (Memory + ExternalMemory
@@ -1550,13 +1616,10 @@ Y_UNIT_TEST_TWIN(NodeMemQueryAllocatedProfile, EnableComputeSchedulerMemory) {
     UNIT_ASSERT_GT_C(histories, 0, *res.PlanJson);
 }
 
-Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
-    NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookupJoin);
-
-    TKikimrRunner kikimr{ TKikimrSettings(app) };
-    auto db = kikimr.GetTableClient();
-    auto session = db.CreateSession().GetValueSync().GetSession();
+void CheckStreamLookupStats(bool streamLookupJoin, bool newRbo) {
+    TKikimrRunner kikimr(StreamLookupSettings(streamLookupJoin, newRbo));
+    auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+    CreateStreamLookupTables(session);
 
     TExecDataQuerySettings settings;
     settings.CollectQueryStats(ECollectQueryStatsMode::Full);
@@ -1567,22 +1630,25 @@ Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
     )", TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
-    Cerr << result.GetQueryPlan() << Endl;
+    CompareYsonUnordered(R"([[[1u];["One"];[-1]];[[2u];["Two"];[0]]])", FormatResultSetYson(result.GetResultSet(0)));
 
     NJson::TJsonValue plan;
     NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
-    auto streamLookup = FindPlanNodeByKv(plan, "Node Type", "TableLookup");
-    UNIT_ASSERT(streamLookup.IsDefined());
+    // The simplified plan keeps the lookup separate from the implicit result limit.
+    FindRequiredPlanNodeByKv(plan.GetMapSafe().at("SimplifiedPlan"), "Node Type", "TableLookup");
 
     auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
 
-    if (StreamLookupJoin) {
+    if (streamLookupJoin) {
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).affected_shards(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).partitions_count(), 1);
     } else {
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/KeyValue");
+        UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).reads().rows(), 2);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).affected_shards(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/TwoShard");
@@ -1592,6 +1658,14 @@ Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
     AssertTableStats(result, "/Root/TwoShard", {
         .ExpectedReads = 2,
     });
+}
+
+Y_UNIT_TEST_TWIN(StreamLookupStats, StreamLookupJoin) {
+    CheckStreamLookupStats(StreamLookupJoin, /*newRbo=*/false);
+}
+
+Y_UNIT_TEST_TWIN(StreamLookupStatsNewRbo, StreamLookupJoin) {
+    CheckStreamLookupStats(StreamLookupJoin, /*newRbo=*/true);
 }
 
 Y_UNIT_TEST(SelfJoin) {

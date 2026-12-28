@@ -108,6 +108,7 @@ class TPerCpuSummary
 {
 public:
     void Record(T value) override;
+    void RecordBatch(i64 count, T sum, T min, T max, T last) override;
 
     TSummarySnapshot<T> GetSummary() override;
     TSummarySnapshot<T> GetSummaryAndReset() override;

@@ -24,7 +24,7 @@ class ShimTest(unittest.TestCase):
             json.dump({"mock-pile1-1": "127.0.0.1:22100"}, f)
         self.fake = os.path.join(self.run_dir, "fake_ydb.sh")
         with open(self.fake, "w") as f:
-            f.write('#!/bin/sh\necho "fake-ydb $@"\n')
+            f.write("#!/bin/sh\nprintf '%s\\000' fake-ydb \"$@\"\n")
         os.chmod(self.fake, os.stat(self.fake).st_mode | stat.S_IXUSR)
 
     def shim(self, *argv):
@@ -63,8 +63,11 @@ class ShimTest(unittest.TestCase):
                 self.assertNotIn("fake-ydb", out)
 
     def test_the_bridge_update_command_is_not_the_cli_updater(self):
-        code, out, err = self.shim(*self.EP, "admin", "cluster", "bridge", "update", "--set", "pile2=DISCONNECTED")
+        command = ["admin", "cluster", "bridge", "update", "--set", "pile2=DISCONNECTED"]
+        code, out, err = self.shim(*self.EP, *command)
         self.assertEqual(code, 0, err)
+        expected = ["fake-ydb", "-e", "grpc://127.0.0.1:22100", *command]
+        self.assertEqual(out, "\0".join(expected) + "\0")
 
     def test_foreign_endpoints_are_refused(self):
         code, _, _ = self.shim("-e", "grpc://example.com:2135", "monitoring", "healthcheck")

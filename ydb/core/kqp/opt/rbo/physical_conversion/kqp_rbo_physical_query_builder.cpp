@@ -3,6 +3,7 @@
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/peephole/kqp_opt_peephole.h>
+#include <ydb/core/kqp/opt/physical/kqp_opt_phy_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 #include <ydb/core/kqp/opt/rbo/physical_conversion/kqp_rbo_physical_convertion_utils.h>
@@ -28,6 +29,132 @@ using namespace NYql::NNodes;
 using namespace NKikimr;
 
 namespace {
+
+// The old optimizer folds a projection into the filter's FlatMap. Only a
+// filter that returns its input row unchanged rules out the broad optimization.
+bool HasReadProjection(const TOpRoot& root, const IOperator& op) {
+    if (op.Kind == EOperator::Filter && GetLiveIn(&op, 0) != GetLiveOut(&op)) {
+        return true;
+    }
+    if (root.GetInput().Get() == &op) {
+        // Result aliases are applied when the final stage is narrowed.
+        for (const auto& [id, label] : root.GetColumns().Items()) {
+            if (root.PlanProps.InfoUnitRegistry.Get(id).GetColumnName() != label) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (op.Parents.size() != 1) {
+        return false;
+    }
+    const auto* parent = op.Parents.front().first;
+    return parent && parent->Kind == EOperator::Map && parent->Props.StageId == op.Props.StageId;
+}
+
+THashSet<TStageId> GetSinglePartitionReadStages(TOpRoot& root, const TKikimrConfiguration& config) {
+    THashSet<TStageId> stages;
+    const bool broad = config.GetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms();
+    if (!broad && !config.GetEnableSimpleProgramsSinglePartitionOptimization()) {
+        return stages;
+    }
+
+    // Use the original operators because the physical program renames columns even for a bare read.
+    // Inputs precede consumers, so a later operator can disqualify its own read stage.
+    for (const auto& item : root) {
+        const auto& op = *item.Current;
+        const auto id = *op.Props.StageId;
+        if (op.Kind == EOperator::Source) {
+            const auto& read = CastOperator<TOpRead>(op);
+            if (read.GetTableStorageType() == NYql::EStorageType::RowStorage && read.SortDir == ESortDir::None &&
+                (broad || !HasReadProjection(root, op))) {
+                stages.insert(id);
+            }
+            continue;
+        }
+        if (!stages.contains(id)) {
+            continue;
+        }
+        if (!broad || op.Kind == EOperator::Aggregate || (op.Kind == EOperator::Filter && !HasReadProjection(root, op))) {
+            stages.erase(id);
+        }
+    }
+    return stages;
+}
+
+// The scan fetcher supplies a wide flow to a table operation inside the program.
+// Expose the same stream of storage columns that the row source argument provides.
+TExprNode::TPtr BuildScanRead(const TKqpReadRangesSourceSettings& read, const TExprNode::TPtr& ranges,
+        const TExprNode::TPtr& settings, TExprContext& ctx) {
+    TExprNode::TPtr flow;
+    // clang-format off
+    if (TKqlKeyRange::Match(ranges.Get())) {
+        flow = Build<TKqpWideReadTable>(ctx, read.Pos())
+            .Table(read.Table())
+            .Range(ranges)
+            .Columns(read.Columns())
+            .Settings(settings)
+        .Done().Ptr();
+    } else {
+        flow = Build<TKqpWideReadTableRanges>(ctx, read.Pos())
+            .Table(read.Table())
+            .Ranges(ranges)
+            .Columns(read.Columns())
+            .Settings(settings)
+            .ExplainPrompt(read.ExplainPrompt().Cast())
+        .Done().Ptr();
+    }
+    // clang-format on
+
+    // TPhysicalSourceBuilder lists storage columns in struct field order.
+    TVector<TString> columns;
+    columns.reserve(read.Columns().Size());
+    for (const auto& column : read.Columns()) {
+        columns.push_back(column.StringValue());
+    }
+    return NPhysicalConvertionUtils::TStageBody::Wide(std::move(flow), std::move(columns)).AsNarrow(ctx);
+}
+
+// Without channels a Compute transaction goes to the literal executor. A row source
+// still needs the data executor even when it produces the result directly.
+bool HasRowReadWithoutChannels(const TVector<TExprNode::TPtr>& stages) {
+    bool hasRowRead = false;
+    for (const auto& stage : stages) {
+        for (const auto& input : TDqPhyStage(stage).Inputs()) {
+            if (input.Maybe<TDqConnection>()) {
+                return false;
+            }
+            if (const auto source = input.Maybe<TDqSource>(); source && source.Cast().Settings().Maybe<TKqpReadRangesSourceSettings>()) {
+                hasRowRead = true;
+            }
+        }
+    }
+    return hasRowRead;
+}
+
+// A computed Take(0) or Skip(UINT64_MAX) can fold after the logical empty-result rule.
+// MiniKQL's EmptyIterator only produces narrow rows. Expand an empty tuple flow to
+// preserve the column types and width expected by the rest of the physical stage.
+TExprNode::TPtr ExpandEmptyWideIterator(const TExprNode& node, TExprContext& ctx) {
+    const auto pos = node.Pos();
+    const auto& type = *node.GetTypeAnn();
+    const auto& columns = GetWideFlowOrStreamComponents(type)->GetItems();
+    const auto* flow = ctx.MakeType<TFlowExprType>(ctx.MakeType<TTupleExprType>(columns));
+    auto empty = ctx.NewCallable(pos, "EmptyIterator", {ExpandType(pos, *flow, ctx)});
+
+    auto row = ctx.NewArgument(pos, "row");
+    TExprNode::TListType items;
+    items.reserve(columns.size());
+    for (ui32 i = 0; i < columns.size(); ++i) {
+        items.push_back(ctx.NewCallable(pos, "Nth", {row, ctx.NewAtom(pos, i)}));
+    }
+    auto expand = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), std::move(items));
+    auto wide = ctx.NewCallable(pos, "ExpandMap", {std::move(empty), std::move(expand)});
+    if (type.GetKind() == ETypeAnnotationKind::Stream) {
+        return ctx.NewCallable(pos, "FromFlow", {std::move(wide)});
+    }
+    return wide;
+}
 
 std::string TraceRootId(const std::string& title) {
     std::string id = "physical-ast";
@@ -115,7 +242,7 @@ void SubmitPhysicalExprTrace(TRBOContext& rboCtx, const std::string& title, cons
 } // anonymous namespace
 
 TPhysicalQueryBuilder::TPhysicalQueryBuilder(const TVector<TIntrusivePtr<TOpRoot>>& roots,
-    TVector<TStageGraph>&& graphs, TVector<THashMap<ui32, TExprNode::TPtr>>&& stages, 
+    TVector<TStageGraph>&& graphs, TVector<THashMap<ui32, TExprNode::TPtr>>&& stages,
     TVector<THashMap<ui32, TVector<TExprNode::TPtr>>>&& stageArgs, TVector<THashMap<ui32, TExprNode::TPtr>>&& stageSources,
     TVector<THashMap<ui32, TPositionHandle>>&& stagePos, TVector<TPhysicalNames>&& names, TRBOContext& rboCtx)
     : Roots(roots)
@@ -142,17 +269,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery() {
     for (size_t i=0; i<Roots.size(); i++) {
         auto phyStages = traced("Build stage graph", [&] { return BuildPhysicalStageGraph(i); });
         SubmitPhysicalStagesTrace(RBOCtx, "After physical stage graph build", phyStages);
-        const bool fullPeephole = RBOCtx.KqpCtx.Config->GetEnableNewRBOPhysicalStagePeephole();
-        phyStages = traced("Prepare physical stages", [&] { return PreparePhysicalStages(std::move(phyStages), fullPeephole); });
-        SubmitPhysicalStagesTrace(RBOCtx, "After physical stage preparation", phyStages);
-        if (!fullPeephole) {
-            phyStages = traced("Lower incompatible callables", [&] { return LowerPhysicalStageCompatibility(std::move(phyStages)); });
-            SubmitPhysicalStagesTrace(RBOCtx, "After compatibility lowering", phyStages);
-        } else {
-            phyStages = traced("Peephole physical stages", [&] { return PeepHoleOptimizePhysicalStages(std::move(phyStages)); });
-            SubmitPhysicalStagesTrace(RBOCtx, "After physical peephole", phyStages);
-        }
-        allPhyStages.push_back(std::move(phyStages));
+        allPhyStages.push_back(OptimizePhysicalStages(std::move(phyStages)));
     }
     auto physicalQuery = traced("Build physical query", [&] { return BuildPhysicalQuery(std::move(allPhyStages)); });
     TypeAnnotate(physicalQuery);
@@ -161,6 +278,24 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery() {
     Y_ENSURE(UpdateCompletness(physicalQuery, physicalQuery, RBOCtx.ExprCtx) == IGraphTransformer::TStatus::Ok);
     SubmitPhysicalExprTrace(RBOCtx, "Final physical query", physicalQuery);
     return physicalQuery;
+}
+
+TVector<TExprNode::TPtr> TPhysicalQueryBuilder::OptimizePhysicalStages(TVector<TExprNode::TPtr>&& phyStages) {
+    const auto traced = [&](const char* name, auto&& func) {
+        TCompileTraceScope traceScope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Step, name);
+        return func();
+    };
+    const bool fullPeephole = RBOCtx.KqpCtx.Config->GetEnableNewRBOPhysicalStagePeephole();
+    phyStages = traced("Prepare physical stages", [&] { return PreparePhysicalStages(std::move(phyStages), fullPeephole); });
+    SubmitPhysicalStagesTrace(RBOCtx, "After physical stage preparation", phyStages);
+    if (!fullPeephole) {
+        phyStages = traced("Lower incompatible callables", [&] { return LowerPhysicalStageCompatibility(std::move(phyStages)); });
+        SubmitPhysicalStagesTrace(RBOCtx, "After compatibility lowering", phyStages);
+    } else {
+        phyStages = traced("Peephole physical stages", [&] { return PeepHoleOptimizePhysicalStages(std::move(phyStages)); });
+        SubmitPhysicalStagesTrace(RBOCtx, "After physical peephole", phyStages);
+    }
+    return std::move(phyStages);
 }
 
 TVector<TExprNode::TPtr> TPhysicalQueryBuilder::LowerPhysicalStageCompatibility(TVector<TExprNode::TPtr>&& physicalStages) {
@@ -172,17 +307,27 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::LowerPhysicalStageCompatibility(
 
     TOptimizeExprSettings settings(&RBOCtx.TypeCtx);
     settings.CustomInstantTypeTransformer = RBOCtx.TypeCtx.CustomInstantTypeTransformer.Get();
+    // Revisit newly built nodes on later passes, while keeping unchanged,
+    // already typed subgraphs out of the rewrite traversal.
+    TProcessedNodesSet processedNodes;
+    if (RBOCtx.KqpCtx.Config->GetEnableCompilerOptimizations()) {
+        settings.ProcessedNodes = &processedNodes;
+    }
     constexpr size_t MaxPasses = 64;
     for (size_t pass = 0; pass < MaxPasses && NeedsRboCompatibilityLowering(root); ++pass) {
         TExprNode::TPtr output;
-        const auto status = OptimizeExpr(
-            root,
-            output,
-            [&](const TExprNode::TPtr& node, TExprContext& ctx) {
-                return RewriteRboCompatibilityNode(node, ctx, RBOCtx.TypeCtx);
-            },
-            RBOCtx.ExprCtx,
-            settings);
+        const auto status = [&] {
+            TCompileTraceScope scope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Step,
+                "Rewrite incompatible callables");
+            return OptimizeExpr(
+                root,
+                output,
+                [&](const TExprNode::TPtr& node, TExprContext& ctx) {
+                    return RewriteRboCompatibilityNode(node, ctx, RBOCtx.TypeCtx);
+                },
+                RBOCtx.ExprCtx,
+                settings);
+        }();
         YQL_ENSURE(status != IGraphTransformer::TStatus::Error,
             "Failed to lower execution-incompatible callables in new RBO physical stages");
         if (status == IGraphTransformer::TStatus::Ok) {
@@ -201,100 +346,156 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::LowerPhysicalStageCompatibility(
     return stagesTopSorted;
 }
 
+TExprNode::TPtr TPhysicalQueryBuilder::BuildRowReadStage(int rootIdx, const TStage& stage, bool singlePartition) {
+    auto& ctx = RBOCtx.ExprCtx;
+    const auto id = stage.Id();
+    const auto pos = StagePos[rootIdx].at(id);
+    auto stageSettings = NDq::TDqStageSettings::New(stage.Guid());
+    auto source = StageSources[rootIdx].at(id);
+    const auto& args = StageArgs[rootIdx].at(id);
+    auto program = Stages[rootIdx].at(id);
+
+    // Both readers accept literal bounds directly and computed ranges as a parameter.
+    const auto materializeRanges = [&](const TExprBase& ranges) {
+        if (ranges.Maybe<TCoVoid>() || ranges.Maybe<TKqlKeyRange>()) {
+            return ranges.Ptr();
+        }
+        return BuildMaterialize(rootIdx, ranges.Ptr());
+    };
+
+    // System views keep their own source. Only DataShard reads can use the scan fetcher.
+    if (auto row = TDqSource(source).Settings().Maybe<TKqpReadRangesSourceSettings>()) {
+        const auto read = row.Cast();
+        auto ranges = materializeRanges(read.RangesExpr());
+        auto settings = MaterializeReadLimit(rootIdx, read.Settings());
+        const auto& kqpCtx = RBOCtx.KqpCtx;
+        const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Table().Path());
+        if (!NOpt::UseSource(kqpCtx, table)) {
+            Y_ENSURE(args.size() == 1, "A row read stage must have exactly one source argument");
+            program = ctx.ReplaceNode(std::move(program), *args.front(), BuildScanRead(read, ranges, settings, ctx));
+            return BuildDqPhyStage({}, {}, std::move(program), stageSettings.BuildNode(ctx, pos), ctx, pos);
+        }
+
+        if (stage.IsSingleKeyRead() || singlePartition) {
+            stageSettings.SetPartitionMode(NDq::TDqStageSettings::EPartitionMode::Single);
+        }
+        if (ranges != read.RangesExpr().Ptr() || settings != read.Settings().Ptr()) {
+            // clang-format off
+            const auto updated = Build<TKqpReadRangesSourceSettings>(ctx, read.Pos())
+                .Table(read.Table())
+                .Columns(read.Columns())
+                .Settings(settings)
+                .RangesExpr(ranges)
+                .ExplainPrompt(read.ExplainPrompt())
+            .Done().Ptr();
+            // clang-format on
+            source = ctx.ReplaceNode(std::move(source), read.Ref(), updated);
+        }
+    } else if (auto view = TDqSource(source).Settings().Maybe<TKqpReadSysViewSourceSettings>()) {
+        const auto ranges = view.Cast().RangesExpr();
+        auto materialized = materializeRanges(ranges);
+        if (materialized != ranges.Ptr()) {
+            source = ctx.ReplaceNode(std::move(source), ranges.Ref(), std::move(materialized));
+        }
+    }
+
+    return BuildDqPhyStage({source}, args, std::move(program), stageSettings.BuildNode(ctx, pos), ctx, pos);
+}
+
 TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int rootIdx) {
     TVector<TExprNode::TPtr> phyStages;
     auto& graph = Graphs[rootIdx];
     const auto stages = graph.TopologicalOrder();
     auto& ctx = RBOCtx.ExprCtx;
 
+    const auto singlePartitionReads = GetSinglePartitionReadStages(*Roots[rootIdx], *RBOCtx.KqpCtx.Config);
+    THashMap<TStageId, TVector<TExprNode::TPtr>> materializedRows;
     THashMap<ui32, TExprNode::TPtr> finalizedStages;
+    auto readMaterializedRows = [&](const TStageEdge& edge) {
+        const auto& producer = edge.Producer();
+        auto& outputs = materializedRows[producer.Id()];
+        if (outputs.empty()) {
+            outputs = MaterializeRows(rootIdx, producer, finalizedStages.at(producer.Id()));
+        }
+        const auto& rows = outputs.at(edge.OutputIndex());
+        return Build<TCoIterator>(ctx, rows->Pos()).List(rows).Done().Ptr();
+    };
+
     for (const auto* graphStage : stages) {
         const auto id = graphStage->Id();
         YQL_CLOG(TRACE, CoreDq) << "Finalizing stage " << id;
 
+        bool readsMaterializedRows = false;
         TVector<TExprNode::TPtr> inputConnections;
         for (const auto* edge : graph.IncomingEdges(*graphStage)) {
             const auto inputStageId = edge->Producer().Id();
             const auto& connection = edge->Connection();
-            auto dqConnection = connection.BuildConnection(finalizedStages.at(inputStageId),
-                StagePos[rootIdx].at(inputStageId), ctx, Names[rootIdx]);
+            if (const auto* materialize = dynamic_cast<const TMaterializeConnection*>(&connection)) {
+                // Replace this stage argument with an iterator over the bound rows. The remaining
+                // arguments still correspond, in order, to the actual input connections.
+                auto& program = Stages[rootIdx].at(id);
+                auto& args = StageArgs[rootIdx].at(id);
+                const auto index = inputConnections.size();
+                const auto rows = materialize->InlineProjection ? Stages[rootIdx].at(inputStageId) : readMaterializedRows(*edge);
+                program = ctx.ReplaceNode(std::move(program), *args.at(index), rows);
+                args.erase(args.begin() + index);
+                readsMaterializedRows = true;
+                continue;
+            }
+
+            auto inputStage = finalizedStages.at(inputStageId);
+            if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(&connection); lookup && lookup->MaterializeKeys) {
+                const auto pos = inputStage->Pos();
+                auto settings = NDq::TDqStageSettings::New().SetPartitionMode(NDq::TDqStageSettings::EPartitionMode::Single);
+                inputStage = BuildDqPhyStage({}, {}, readMaterializedRows(*edge), settings.BuildNode(ctx, pos), ctx, pos);
+            }
+            auto dqConnection = connection.BuildConnection(inputStage, StagePos[rootIdx].at(inputStageId), ctx, Names[rootIdx]);
             inputConnections.push_back(dqConnection);
         }
 
         TExprNode::TPtr stage;
-        if ((graphStage->StorageType() == NYql::EStorageType::RowStorage)) {
-            auto source = StageSources[rootIdx].at(id);
-            // Computed ranges are materialized in a separate transaction. A literal range is taken by the source as is.
-            auto rowSettingsPtr = FindNode(source, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpReadRangesSourceSettings>(node); });
-            if (rowSettingsPtr) {
-                auto rowSettings = TExprBase(rowSettingsPtr).Cast<TKqpReadRangesSourceSettings>();
-                if (!rowSettings.RangesExpr().Maybe<TCoVoid>() && !rowSettings.RangesExpr().Maybe<TKqlKeyRange>()) {
-                    const auto materializeResult = BuildMaterialize(rootIdx, rowSettings.RangesExpr().Ptr());
-                    // clang-fomrat off
-                    const auto newRowSettings = Build<TKqpReadRangesSourceSettings>(ctx, rowSettingsPtr->Pos())
-                        .Table(rowSettings.Table())
-                        .Columns(rowSettings.Columns())
-                        .Settings(rowSettings.Settings())
-                        .RangesExpr(materializeResult)
-                        .ExplainPrompt(rowSettings.ExplainPrompt())
-                    .Done().Ptr();
-                    // clang-format on
-                    source = ctx.ReplaceNode(std::move(source), rowSettings.Ref(), newRowSettings);
-                }
-            }
-            // The program of the stage runs the operators over the read, as in the stage of a column read.
-            stage = BuildDqPhyStage({source}, StageArgs[rootIdx].at(id), Stages[rootIdx].at(id),
-                NYql::NDq::TDqStageSettings().New(graphStage->Guid()).BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
+        if (graphStage->StorageType() == NYql::EStorageType::RowStorage) {
+            stage = BuildRowReadStage(rootIdx, *graphStage, singlePartitionReads.contains(id));
         } else {
-            TVector<TExprNode::TPtr> stageInputConnections;
-            TVector<TExprNode::TPtr> stageInputArgs;
-            if ((graphStage->StorageType() != NYql::EStorageType::ColumnStorage)) {
-                stageInputConnections = inputConnections;
-                stageInputArgs = StageArgs[rootIdx].at(id);
-            }
-
+            // A column scan fused with a join still needs the other input.
+            const auto& stageInputArgs = StageArgs[rootIdx].at(id);
             auto stageGUID = graphStage->Guid();
             if (graphStage->IsSink()) {
-                stage = BuildDqPhySinkStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
+                stage = BuildDqPhySinkStage(inputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
                                     graphStage->SinkSettings(), CastOperator<TOpTableEffect>(*Roots[rootIdx]->GetInput()), ctx, StagePos[rootIdx].at(id));
             }
             else {
-                stage = BuildDqPhyStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
-                                    ctx, StagePos[rootIdx].at(id));
+                auto settings = NDq::TDqStageSettings::New(stageGUID);
+                if (graphStage->IsFusedRead()) {
+                    settings.SetShuffleEliminated();
+                }
+                if (readsMaterializedRows) {
+                    settings.SetPartitionMode(NDq::TDqStageSettings::EPartitionMode::Single);
+                }
+                stage = BuildDqPhyStage(inputConnections, stageInputArgs, Stages[rootIdx].at(id),
+                    settings.BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
             }
             phyStages.emplace_back(stage);
             YQL_CLOG(TRACE, CoreDq) << "Added stage " << stage->UniqueId();
         }
 
-        if ((graphStage->StorageType() == NYql::EStorageType::ColumnStorage)) {
-            auto readPtr = FindNode(stage, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpBlockReadOlapTableRanges>(node); });
+        if (graphStage->StorageType() == NYql::EStorageType::ColumnStorage) {
+            // Search only this program. Its input connections may contain other scans.
+            auto readPtr = FindNode(Stages[rootIdx].at(id), [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpBlockReadOlapTableRanges>(node); });
             if (readPtr) {
                 auto read = TExprBase(readPtr).Cast<TKqpBlockReadOlapTableRanges>();
-                auto settings = TKqpReadTableSettings::Parse(read.Settings());
-                // Column shards take the limit as a literal or as a parameter, so compute any other limit.
-                const bool computeLimit = settings.ItemsLimit && !TCoUint64::Match(settings.ItemsLimit.Get())
-                    && !TCoParameter::Match(settings.ItemsLimit.Get());
-                if (!read.Ranges().Maybe<TCoVoid>() || computeLimit) {
-                    auto ranges = read.Ranges().Ptr();
-                    if (!read.Ranges().Maybe<TCoVoid>()) {
-                        ranges = BuildMaterialize(rootIdx, std::move(ranges));
-                    }
-                    if (computeLimit) {
-                        TypeAnnotate(settings.ItemsLimit);
-                        settings.SetItemsLimit(BuildMaterialize(rootIdx, settings.ItemsLimit, /*asTuple=*/false));
-                    }
-                    auto newSettings = settings.BuildNode(ctx, readPtr->Pos()).Ptr();
-                    // TKqpReadTableSettings does not keep the compute sharding keys, so carry them over.
-                    const auto& oldSettings = read.Settings().Ref();
-                    if (const auto groupBy = NYql::GetSetting(oldSettings, TKqpReadTableSettings::GroupByFieldNames)) {
-                        newSettings = NYql::AddSetting(*newSettings, groupBy, ctx);
-                    }
+                auto ranges = read.Ranges().Ptr();
+                if (!read.Ranges().Maybe<TCoVoid>()) {
+                    ranges = BuildMaterialize(rootIdx, std::move(ranges));
+                }
+                auto settings = MaterializeReadLimit(rootIdx, read.Settings());
+                if (ranges != read.Ranges().Ptr() || settings != read.Settings().Ptr()) {
                     // clang-format off
                     const auto newRead = Build<TKqpBlockReadOlapTableRanges>(ctx, readPtr->Pos())
                         .Table(read.Table())
                         .Ranges(ranges)
                         .Columns(read.Columns())
-                        .Settings(newSettings)
+                        .Settings(settings)
                         .ExplainPrompt(read.ExplainPrompt())
                         .Process(read.Process())
                     .Done().Ptr();
@@ -339,15 +540,33 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
     const auto finalStage = GetFinalStage(maybeFinalStage);
     const bool needFinalNarrowing = NeedFinalNarrowing(rootIdx);
     const auto finalResultStage = needFinalNarrowing ? BuildFinalNarrowStage(rootIdx, finalStage) : finalStage;
-    if (finalStage.Get() != maybeFinalStage.Get()) {
+    // A single-partition row read can produce the result directly and has no entry in phyStages yet.
+    if (finalStage != maybeFinalStage || phyStages.empty()) {
         phyStages.push_back(finalResultStage);
     } else if (needFinalNarrowing) {
-        Y_ENSURE(!phyStages.empty());
-        Y_ENSURE(phyStages.back().Get() == finalStage.Get());
+        Y_ENSURE(phyStages.back() == finalStage);
         phyStages.back() = finalResultStage;
     }
 
+    // The materialized producers now belong to the preceding transaction.
+    if (!materializedRows.empty()) {
+        phyStages.clear();
+        TopologicalSort(TDqPhyStage(finalResultStage), phyStages);
+    }
     return phyStages;
+}
+
+// Row and column sources accept a literal or a parameter. Compute other counts alongside any computed ranges.
+TExprNode::TPtr TPhysicalQueryBuilder::MaterializeReadLimit(int rootIdx, const TCoNameValueTupleList& settings) {
+    const auto limit = NYql::GetSetting(settings.Ref(), TKqpReadTableSettings::ItemsLimitSettingName);
+    if (!limit || TCoUint64::Match(&limit->Tail()) || TCoParameter::Match(&limit->Tail())) {
+        return settings.Ptr();
+    }
+
+    auto count = limit->TailPtr();
+    TypeAnnotate(count);
+    auto param = BuildMaterialize(rootIdx, std::move(count), /*asTuple=*/false);
+    return RBOCtx.ExprCtx.ReplaceNode(settings.Ptr(), limit->Tail(), std::move(param));
 }
 
 TExprNode::TPtr TPhysicalQueryBuilder::BuildMaterialize(int rootIdx, TExprNode::TPtr node, bool asTuple) {
@@ -381,19 +600,58 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildMaterialize(int rootIdx, TExprNode::
     .Done().Ptr();
     // clang-format on
 
+    return BindMaterializedResult(rootIdx, std::move(result));
+}
+
+TVector<TExprNode::TPtr> TPhysicalQueryBuilder::MaterializeRows(int rootIdx, const TStage& stage, const TExprNode::TPtr& producer) {
+    auto& ctx = RBOCtx.ExprCtx;
+
+    // Optimize a shared scan once. Each output then gathers just its projected rows
+    // into a separate result of the same transaction.
+    const bool shared = stage.OutputCount() > 1;
+    TVector<TExprNode::TPtr> stages;
+    TopologicalSort(TDqPhyStage(shared ? producer : GetFinalStage(producer)), stages);
+    stages = OptimizePhysicalStages(std::move(stages));
+
+    TVector<TExprNode::TPtr> outputs;
+    for (ui32 i = 0; i < stage.OutputCount(); ++i) {
+        const TStageOutput output{stage.Id(), i};
+        const auto finalStage = shared
+            ? GatherStage(stages.back(), i, Roots[rootIdx]->PlanProps.MaterializedCtes.at(output).GatherStageGuid)
+            : stages.back();
+        auto result = Build<TDqCnResult>(ctx, producer->Pos())
+            .Output().Stage(finalStage).Index().Build("0").Build()
+            .ColumnHints().Build().Done().Ptr();
+        outputs.push_back(BindMaterializedResult(rootIdx, std::move(result), output));
+    }
+    return outputs;
+}
+
+TExprNode::TPtr TPhysicalQueryBuilder::BindMaterializedResult(int rootIdx, TExprNode::TPtr result, std::optional<TStageOutput> output) {
+    auto& ctx = RBOCtx.ExprCtx;
     TypeAnnotate(result);
     Y_ENSURE(result->GetTypeAnn());
 
     // clang-format off
-    auto param = Build<TCoParameter>(ctx, node->Pos())
+    auto param = Build<TCoParameter>(ctx, result->Pos())
         .Name<TCoAtom>()
             .Value(ParamBindingName + ToString(UniqueParamsId++))
         .Build()
-        .Type(ExpandType(node->Pos(), *result->GetTypeAnn(), ctx))
+        .Type(ExpandType(result->Pos(), *result->GetTypeAnn(), ctx))
     .Done().Ptr();
     // clang-format on
 
-    Materialize[rootIdx].push_back({param, result});
+    // The final producer includes pushed-down ranges and limits. Bind their computed
+    // values before the read, leaving independent results in the same transaction.
+    if (output && !Materialize[rootIdx].empty()) {
+        const auto inputs = FindNodes(result, [](const TExprNode::TPtr& node) {
+            return TCoParameter::Match(node.Get()) && node->Head().Content().StartsWith(ParamBindingName);
+        });
+        for (const auto& input : inputs) {
+            ReadInputNames.emplace(input->Head().Content());
+        }
+    }
+    Materialize[rootIdx].push_back({rootIdx, param, result, output});
     return param;
 }
 
@@ -418,48 +676,30 @@ bool TPhysicalQueryBuilder::NeedFinalNarrowing(int rootIdx) {
 }
 
 TExprNode::TPtr TPhysicalQueryBuilder::GetFinalStage(const TExprNode::TPtr& stage) const {
+    const auto physicalStage = TDqPhyStage(stage);
+    if (NYql::NDq::TDqStageSettings::Parse(physicalStage).PartitionMode == NYql::NDq::TDqStageSettings::EPartitionMode::Single) {
+        return stage;
+    }
+    // A result must be produced by a single task.
+    const auto inputs = physicalStage.Inputs();
+    if (inputs.Empty() || AnyOf(inputs, [&](const auto& input) { return !IsSingleTaskConnection(input); })) {
+        return GatherStage(stage, 0);
+    }
+    return stage;
+}
+
+TExprNode::TPtr TPhysicalQueryBuilder::GatherStage(const TExprNode::TPtr& stage, ui32 outputIndex, const TString& guid) const {
+    const auto settings = guid.empty() ? NDq::TDqStageSettings::New() : NDq::TDqStageSettings::New(guid);
     auto& ctx = RBOCtx.ExprCtx;
-    TExprNode::TPtr finalStage;
-    bool needFinalUnionStage = false;
-
-    const auto inputs = TDqPhyStage(stage).Inputs();
-    // If no inputs - need a final stage.
-    if (inputs.Empty()) {
-        needFinalUnionStage = true;
-    } else {
-        // Final stage, which is input for DqCnResult, should have only one 1 task.
-        for (const auto& input : TDqPhyStage(stage).Inputs()) {
-            if (!IsSingleTaskConnection(input)) {
-                needFinalUnionStage = true;
-                break;
-            }
-        }
-    }
-
-    if (needFinalUnionStage) {
-        // clang-format off
-        auto input = Build<TDqCnUnionAll>(ctx, stage->Pos())
-            .Output()
-                .Stage(stage)
-                .Index().Build("0")
-                .Build()
-            .Done().Ptr();
-
-        finalStage = Build<TDqPhyStage>(ctx, stage->Pos())
-            .Inputs()
-                .Add({input})
-            .Build()
-            .Program<TCoLambda>()
-                .Args({"arg"})
-                .Body("arg")
-            .Build()
-            .Settings(NYql::NDq::TDqStageSettings().New().BuildNode(ctx, stage->Pos()))
+    auto input = Build<TDqCnUnionAll>(ctx, stage->Pos())
+        .Output().Stage(stage).Index().Build(ToString(outputIndex)).Build()
         .Done().Ptr();
-    // clang-format on
-    } else {
-        finalStage = stage;
-    }
-    return finalStage;
+
+    return Build<TDqPhyStage>(ctx, stage->Pos())
+        .Inputs().Add({input}).Build()
+        .Program<TCoLambda>().Args({"arg"}).Body("arg").Build()
+        .Settings(settings.BuildNode(ctx, stage->Pos()))
+        .Done().Ptr();
 }
 
 TExprNode::TPtr TPhysicalQueryBuilder::BuildFinalNarrowStage(int rootIdx, const TExprNode::TPtr& stage) const {
@@ -511,6 +751,75 @@ TVector<TKqpParamBinding> TPhysicalQueryBuilder::CollectParamBindings(int rootId
     return paramBindings;
 }
 
+TVector<TKqpParamBinding> TPhysicalQueryBuilder::AppendMaterializationTx(const TMaterializationBatch& batch,
+    TVector<TKqpParamBinding> inputs, TVector<TExprNode::TPtr>& transactions) {
+    if (batch.empty()) {
+        return inputs;
+    }
+
+    auto& ctx = RBOCtx.ExprCtx;
+    const auto pos = Roots[batch.front().RootIdx]->Pos;
+    const auto txIndex = ToString(transactions.size());
+    bool materializesRows = false;
+    TVector<TKqpParamBinding> bindings;
+    TVector<TExprNode::TPtr> stages;
+    TVector<TExprNode::TPtr> results;
+    THashSet<TString> names;
+    THashSet<const TExprNode*> visited;
+    for (const auto& item : batch) {
+        auto& root = *Roots[item.RootIdx];
+        auto stage = TDqConnection(item.Result).Output().Stage().Cast<TDqPhyStage>();
+        for (const auto& parameter : CollectParamBindings(item.RootIdx, stage.Ptr())) {
+            if (names.insert(parameter.Name().StringValue()).second) {
+                inputs.push_back(parameter);
+            }
+        }
+
+        const auto resultIndex = ToString(results.size());
+        if (item.Output) {
+            materializesRows = true;
+            TopologicalSort(stage, stages, visited);
+            if (auto* cte = root.PlanProps.MaterializedCtes.FindPtr(*item.Output)) {
+                cte->BindingName = TStringBuilder() << "precompute_" << txIndex << "_" << resultIndex;
+            }
+        } else {
+            stages.push_back(stage.Ptr());
+        }
+        results.push_back(item.Result);
+
+        auto binding = Build<TKqpTxResultBinding>(ctx, pos)
+            .Type(ExpandType(pos, *item.Result->GetTypeAnn(), ctx))
+            .TxIndex().Build(txIndex)
+            .ResultIndex().Build(resultIndex)
+            .Done();
+        bindings.push_back(Build<TKqpParamBinding>(ctx, pos)
+            .Name(TCoParameter(item.Parameter).Name()).Binding(binding.Ptr()).Done());
+    }
+    TKqpPhyTxSettings settings;
+    settings.Type = materializesRows ? GetPhysicalTxSettings(/*withEffects=*/false, stages).Type : EPhysicalTxType::Compute;
+    transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
+        .Stages().Add(stages).Build()
+        .Results().Add(results).Build()
+        .ParamBindings().Add(inputs).Build()
+        .Settings(settings.BuildNode(ctx, pos)).Done().Ptr());
+    return bindings;
+}
+
+TVector<TKqpParamBinding> TPhysicalQueryBuilder::BuildMaterializationTransactions(size_t begin, size_t end,
+                                                                                 TVector<TExprNode::TPtr>& transactions) {
+    TMaterializationBatch readInputs;
+    TMaterializationBatch materializations;
+    for (size_t i = begin; i < end; ++i) {
+        for (auto& item : Materialize[i]) {
+            const auto name = TCoParameter(item.Parameter).Name().StringValue();
+            auto& batch = ReadInputNames.contains(name) ? readInputs : materializations;
+            batch.push_back(std::move(item));
+        }
+    }
+    auto inputs = AppendMaterializationTx(readInputs, {}, transactions);
+    return AppendMaterializationTx(materializations, std::move(inputs), transactions);
+}
+
 TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprNode::TPtr>>&& physicalStages) {
     Y_ENSURE(physicalStages.size() == Roots.size() && !Roots.empty());
     auto& ctx = RBOCtx.ExprCtx;
@@ -527,54 +836,23 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
         while (end < Roots.size() && Roots[end]->PlanProps.PhysicalTxGroup == Roots[begin]->PlanProps.PhysicalTxGroup) {
             ++end;
         }
-        TVector<TKqpParamBinding> paramBindings;
+        auto paramBindings = BuildMaterializationTransactions(begin, end, transactions);
         THashSet<TString> paramNames;
-        TVector<TExprNode::TPtr> materializeStages;
-        TVector<TExprNode::TPtr> materializeResults;
-        TVector<TKqpParamBinding> materializeParams;
-        THashSet<TString> materializeParamNames;
         for (size_t i = begin; i < end; ++i) {
             for (const auto& parameter : CollectParamBindings(i, physicalStages[i].back())) {
                 if (paramNames.insert(parameter.Name().StringValue()).second) {
                     paramBindings.push_back(parameter);
                 }
             }
-            for (const auto& [paramNode, resultNode] : Materialize[i]) {
-                const auto param = TCoParameter(paramNode);
-                const auto result = TDqCnValue(resultNode);
-                auto binding = Build<TKqpTxResultBinding>(ctx, pos)
-                    .Type(ExpandType(pos, *resultNode->GetTypeAnn(), ctx))
-                    .TxIndex().Build(ToString(transactions.size()))
-                    .ResultIndex().Build(ToString(materializeResults.size()))
-                    .Done();
-                paramBindings.push_back(Build<TKqpParamBinding>(ctx, pos)
-                    .Name(param.Name()).Binding(binding.Ptr()).Done());
-                for (const auto& parameter : CollectParamBindings(i, result.Output().Stage().Ptr())) {
-                    if (materializeParamNames.insert(parameter.Name().StringValue()).second) {
-                        materializeParams.push_back(parameter);
-                    }
-                }
-                materializeStages.push_back(result.Output().Stage().Ptr());
-                materializeResults.push_back(resultNode);
-            }
-        }
-        if (!materializeResults.empty()) {
-            TKqpPhyTxSettings settings;
-            settings.Type = EPhysicalTxType::Compute;
-            transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
-                .Stages().Add(materializeStages).Build()
-                .Results().Add(materializeResults).Build()
-                .ParamBindings().Add(materializeParams).Build()
-                .Settings(settings.BuildNode(ctx, pos)).Done().Ptr());
         }
 
         TVector<TExprNode::TPtr> stages;
         TVector<TExprNode::TPtr> results;
-        const auto settings = GetPhysicalTxSettings(begin);
+        const bool withEffects = Roots[begin]->PlanProps.WithEffects;
         for (size_t i = begin; i < end; ++i) {
-            Y_ENSURE(Roots[i]->PlanProps.WithEffects == settings.WithEffects);
+            Y_ENSURE(Roots[i]->PlanProps.WithEffects == withEffects);
             stages.insert(stages.end(), physicalStages[i].begin(), physicalStages[i].end());
-            if (settings.WithEffects && !Roots[i]->PlanProps.WithReturning) {
+            if (withEffects && !Roots[i]->PlanProps.WithReturning) {
                 continue;
             }
             TVector<TCoAtom> columns;
@@ -595,6 +873,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
                     .ResultIndex().Build(ToString(results.size())).Done().Ptr());
             results.push_back(result);
         }
+        const auto settings = GetPhysicalTxSettings(withEffects, stages);
         transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
             .Stages().Add(stages).Build()
             .Results().Add(results).Build()
@@ -636,15 +915,14 @@ TKqpPhyQuerySettings TPhysicalQueryBuilder::GetPhysicalQuerySettings() const {
     return querySettings;
 }
 
-TKqpPhyTxSettings TPhysicalQueryBuilder::GetPhysicalTxSettings(size_t rootIdx) const {
+TKqpPhyTxSettings TPhysicalQueryBuilder::GetPhysicalTxSettings(bool withEffects, const TVector<TExprNode::TPtr>& stages) const {
     auto& kqpCtx = RBOCtx.KqpCtx;
     TKqpPhyTxSettings txSettings;
-    const bool withEffects = Roots[rootIdx]->PlanProps.WithEffects;
     txSettings.WithEffects = withEffects;
 
     switch (kqpCtx.QueryCtx->Type) {
         case EKikimrQueryType::Dml: {
-            txSettings.Type = withEffects ? EPhysicalTxType::Data : EPhysicalTxType::Compute;
+            txSettings.Type = withEffects || HasRowReadWithoutChannels(stages) ? EPhysicalTxType::Data : EPhysicalTxType::Compute;
             break;
         }
         case EKikimrQueryType::Query: {
@@ -776,6 +1054,14 @@ void TPhysicalQueryBuilder::KeepTypeAnnotationForStageAndFirstLevelChilds(TDqPhy
 TVector<TExprNode::TPtr> TPhysicalQueryBuilder::PreparePhysicalStages(TVector<TExprNode::TPtr>&& physicalStages, bool enableWideChannels) {
     Y_ENSURE(physicalStages.size());
     auto root = physicalStages.back();
+    if (RBOCtx.KqpCtx.Config->GetEnableCompilerOptimizations() && !enableWideChannels) {
+        // The graph already connects the finalized stages. Only widening
+        // changes those connections and requires rebuilding the consumers.
+        TypeAnnotate(root);
+        TVector<TExprNode::TPtr> stagesTopSorted;
+        TopologicalSort(TDqPhyStage(root), stagesTopSorted);
+        return stagesTopSorted;
+    }
     if (!root->GetTypeAnn() && enableWideChannels) {
         TypeAnnotate(root);
     }
@@ -899,6 +1185,18 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::PeepHoleOptimizePhysicalStages(T
             traceScope.SetSuccess(newProgram != nullptr);
         }
         Y_ENSURE(newProgram);
+
+        TNodeOnNodeOwnedMap replacements;
+        VisitExpr(newProgram, [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable("EmptyIterator") && IsWideFlowOrStreamType(*node->GetTypeAnn())) {
+                replacements.emplace(node.Get(), ExpandEmptyWideIterator(*node, ctx));
+            }
+            return true;
+        });
+        if (!replacements.empty()) {
+            newProgram = TypeAnnotateProgram(ctx.ReplaceNodes(std::move(newProgram), replacements), argsType);
+        }
+
         // Collect program after peephole.
         programsMap[program.Raw()] = newProgram;
     }
@@ -929,6 +1227,20 @@ bool TPhysicalQueryBuilder::IsSuitableToPropagateWideBlocksThroughHashShuffleCon
 }
 
 bool TPhysicalQueryBuilder::IsCompatibleWithBlocks(const TStructExprType& type, TPositionHandle pos) const {
+    // KQP channels use the V0 value packer. Variant blocks need explicit offsets,
+    // including variants nested inside an optional, struct or tuple.
+    struct TVariantVisitor final : TDefaultTypeAnnotationVisitor {
+        void Visit(const TVariantExprType&) override {
+            Found = true;
+        }
+
+        bool Found = false;
+    } visitor;
+    type.Accept(visitor);
+    if (visitor.Found) {
+        return false;
+    }
+
     TVector<const TTypeAnnotationNode*> types;
     for (const auto& item : type.GetItems()) {
         types.emplace_back(item->GetItemType());
@@ -1002,7 +1314,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::PeepHoleOptimize(TExprNode::TPtr input, c
 }
 
 void TPhysicalQueryBuilder::TypeAnnotate(TExprNode::TPtr& input) {
-    TCompileTraceScope traceScope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Detail,
+    TCompileTraceScope traceScope(RBOCtx.GetCompileTrace(), TCompileTraceLevels::Step,
         "Annotate physical stage");
     RBOCtx.TypeAnnTransformer.Rewind();
     TExprNode::TPtr output;

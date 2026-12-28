@@ -3,10 +3,13 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>  // for IsAllowedKeyType
 
 #include <util/generic/algorithm.h>
@@ -27,10 +30,28 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
     schema.ClearKeyColumnIds();
 }
 
-bool CheckColumnTypesConstraints(NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
+bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
     THashSet<TString> keyColumns(desc.GetKeyColumnNames().begin(), desc.GetKeyColumnNames().end());
+    THashSet<TString> sequenceColumns;
+    for (const auto& column : desc.GetColumns()) {
+        if (column.HasDefaultFromSequence()) {
+            sequenceColumns.insert(column.GetName());
+        }
+    }
 
     for (const auto& column : desc.GetColumns()) {
+        if (const auto& expression = column.GetDefaultFromExpression();
+            column.HasDefaultFromExpression() && expression.GetStored() && !expression.GetWritable())
+        {
+            for (const auto& dependency : expression.GetDependencyColumnNames()) {
+                if (sequenceColumns.contains(dependency)) {
+                    errMsg = TStringBuilder() << "STORED generated column '" << column.GetName()
+                        << "' cannot depend on Serial column '" << dependency << "'";
+                    return false;
+                }
+            }
+        }
+
         const auto& type = column.GetType();
         if (type == "Uuid") {
             if (!AppData()->FeatureFlags.GetEnableUuidAsPrimaryKey() && keyColumns.contains(column.GetName())) {
@@ -191,6 +212,35 @@ std::optional<TString> InferDefaultPoolKind(const TStoragePools& storagePools, c
     return result;
 }
 
+void FillInitialHnswCentroid(const TSchemeShard& ss, TPathId tableId, TTxId txId,
+        NKikimrTxDataShard::TFlatSchemeTransaction& tx)
+{
+    const auto& path = ss.PathsById.at(tableId);
+    if (path->Name != NTableIndex::NKMeans::LevelTable) {
+        return;
+    }
+    const auto indexIt = ss.Indexes.find(path->ParentPathId);
+    if (indexIt == ss.Indexes.end()) {
+        return;
+    }
+    const auto& indexPath = ss.PathsById.at(path->ParentPathId);
+    const auto& basePath = ss.PathsById.at(indexPath->ParentPathId);
+    if (indexPath->CreateTxId != txId || basePath->CreateTxId != txId) {
+        // Online index builds populate their own level table.
+        return;
+    }
+    const auto index = indexIt->second->AlterData ? indexIt->second->AlterData : indexIt->second;
+    if (index->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw || index->IndexKeys.size() != 1) {
+        return;
+    }
+    const auto& hnsw = std::get<NKikimrSchemeOp::THnswIndexDescription>(index->SpecializedIndexDescription);
+    TString error;
+    auto clusters = NKikimr::NKMeans::CreateClusters(
+        NKikimr::NKMeans::MakeDistanceSettings(hnsw.GetSettings().settings()), 0, error);
+    Y_ENSURE(clusters, error);
+    tx.SetInitialHnswCentroid(clusters->GetEmptyRow());
+}
+
 class TConfigureParts: public TSubOperationState {
     virtual const char* Name() const override final { return "TConfigureParts"; }
 
@@ -221,6 +271,7 @@ public:
 
         NKikimrTxDataShard::TFlatSchemeTransaction txTemplate;
         context.SS->FillAsyncIndexInfo(txState->TargetPathId, txTemplate);
+        FillInitialHnswCentroid(*context.SS, txState->TargetPathId, OperationId.GetTxId(), txTemplate);
 
         txState->ClearShardsInProgress();
 
@@ -592,7 +643,7 @@ public:
 
         TString errStr;
 
-        if (!CheckColumnTypesConstraints(schema, errStr)) {
+        if (!CheckColumnConstraints(schema, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }
@@ -600,8 +651,22 @@ public:
         const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
+        const bool physicalBloomFilters = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+        if (physicalBloomFilters) {
+            for (const auto& prefix : schema.GetPartitionConfig().GetByKeyFilterPrefixes()) {
+                if (prefix.GetPrefixLength() > static_cast<ui32>(schema.KeyColumnNamesSize())) {
+                    result->SetError(NKikimrScheme::StatusInvalidParameter,
+                        TStringBuilder() << "Invalid bloom filter prefix length " << prefix.GetPrefixLength()
+                            << " for primary key with " << schema.KeyColumnNamesSize() << " columns");
+                    return result;
+                }
+            }
+        }
+
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
-        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind), schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
+        const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
+        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
+                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr, physicalBloomFilters)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
@@ -628,6 +693,8 @@ public:
             .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
             .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
             .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
+            .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
+            .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
         };
         TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
             nullptr,
@@ -637,7 +704,7 @@ public:
             *domainInfo,
             featureFlags,
             errStr,
-            LocalSequences);
+            LocalSequences, false, tieringPolicySpecified);
 
         if (!alterData.Get()) {
             result->SetError(NKikimrScheme::StatusSchemeError, errStr);

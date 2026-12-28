@@ -1001,6 +1001,9 @@ TStatus AnnotateUpsertRows(const TExprNode::TPtr& node, TExprContext& ctx, const
             }
 
             if ((meta.NotNull || meta.SetNotNullInProgress) && !rowType->FindItem(name)) {
+                if (table.second->Metadata->IsOlap() && meta.IsDefaultFromLiteral() && !meta.SetNotNullInProgress) {
+                    continue;
+                }
                 if (meta.SetNotNullInProgress) {
                     ctx.AddError(YqlIssue(ctx.GetPosition(node->Pos()), TIssuesIds::KIKIMR_NO_COLUMN_DEFAULT_VALUE, TStringBuilder()
                         << "Missing column in input: " << name
@@ -1090,6 +1093,9 @@ TStatus AnnotateInsertRows(const TExprNode::TPtr& node, TExprContext& ctx, const
         }
 
         if ((meta.NotNull || meta.SetNotNullInProgress) && !rowType->FindItem(name)) {
+            if (table.second->Metadata->IsOlap() && meta.IsDefaultFromLiteral() && !meta.SetNotNullInProgress) {
+                continue;
+            }
             if (meta.SetNotNullInProgress) {
                 ctx.AddError(YqlIssue(ctx.GetPosition(node->Pos()), TIssuesIds::KIKIMR_NO_COLUMN_DEFAULT_VALUE, TStringBuilder()
                     << "Missing column in input: " << name
@@ -2276,6 +2282,17 @@ TStatus AnnotateKqpStreamEnumerate(const TExprNode::TPtr& node, TExprContext& ct
     return TStatus::Ok;
 }
 
+TStatus AnnotateFulltextOptionsError(const TExprNode::TPtr& node, TExprContext& ctx) {
+    if (!EnsureArgsCount(*node, 3, ctx)
+        || !EnsureStringOrUtf8Type(*node->Child(TKqpFulltextOptionsError::idx_DefaultOperator), ctx)
+        || !EnsureStringOrUtf8Type(*node->Child(TKqpFulltextOptionsError::idx_MinimumShouldMatch), ctx)
+        || !EnsureSpecificDataType(*node->Child(TKqpFulltextOptionsError::idx_HasTerms), EDataSlot::Bool, ctx)) {
+        return TStatus::Error;
+    }
+    node->SetTypeAnn(ctx.MakeType<TOptionalExprType>(ctx.MakeType<TDataExprType>(EDataSlot::Utf8)));
+    return TStatus::Ok;
+}
+
 TStatus AnnotateFulltextAnalyze(const TExprNode::TPtr& node, TExprContext& ctx) {
     if (node->ChildrenSize() != 3 && node->ChildrenSize() != 5) {
         ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), "FulltextAnalyze requires 3 or 5 arguments"));
@@ -2343,7 +2360,7 @@ TStatus AnnotateFulltextAnalyze(const TExprNode::TPtr& node, TExprContext& ctx) 
         }
         const auto mode = patternMode->Content();
         if (mode != "LIKE" && mode != "ILIKE" && mode != "EXACT" && mode != "STARTS_WITH"
-            && mode != "ENDS_WITH" && mode != "CONTAINS")
+            && mode != "ENDS_WITH" && mode != "CONTAINS" && mode != "REGEX" && mode != "REGEX_EXACT")
         {
             ctx.AddError(TIssue(ctx.GetPosition(patternMode->Pos()), "Unknown string pattern mode"));
             return TStatus::Error;
@@ -2588,7 +2605,7 @@ TStatus AnnotateVectorResolveConnection(const TExprNode::TPtr& node, TExprContex
             TStringBuilder() << "Index does not exist"));
         return TStatus::Error;
     }
-    if (indexDesc->Type != TIndexDescription::EType::GlobalSyncVectorKMeansTree) {
+    if (!TIndexDescription::IsVectorIndex(indexDesc->Type)) {
         ctx.AddError(TIssue(ctx.GetPosition(node->Child(TKqpCnVectorResolve::idx_Index)->Pos()),
             TStringBuilder() << "Index is not a vector index"));
         return TStatus::Error;
@@ -2654,6 +2671,19 @@ TStatus AnnotateVectorResolveConnection(const TExprNode::TPtr& node, TExprContex
     }
 
     if (node->Child(TKqpCnVectorResolve::idx_WithData)->Content() == "true") {
+        const auto& embeddingColumn = indexDesc->KeyColumns.back();
+        if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+                && !outputColSet.contains(embeddingColumn)) {
+            auto type = tableDesc->GetColumnType(embeddingColumn);
+            YQL_ENSURE(type, "No embedding column: " << embeddingColumn);
+            auto itemType = ctx.MakeType<TItemExprType>(embeddingColumn, type);
+            if (!itemType->Validate(node->Pos(), ctx)) {
+                return TStatus::Error;
+            }
+            rowItems.push_back(itemType);
+            outputColSet.insert(embeddingColumn);
+        }
+
         // Then index data columns which are not also part of the PK
         for (const auto& dataColumn : indexDesc->DataColumns) {
             YQL_ENSURE(inputColSet.contains(dataColumn), "No data column in input: " << dataColumn);
@@ -2682,13 +2712,41 @@ TStatus AnnotateVectorResolveConnection(const TExprNode::TPtr& node, TExprContex
     return TStatus::Ok;
 }
 
+const TTypeAnnotationNode* GetVectorSearchRowType(TExprContext& ctx, const TKikimrTablesData& tablesData,
+    const TString& cluster, const TString& table, TCoAtomList columns, TMaybeNode<TCoAtom> scoreColumn, bool withSystemColumns)
+{
+    if (!scoreColumn.IsValid()) {
+        return GetReadTableRowType(ctx, tablesData, cluster, table, columns, withSystemColumns);
+    }
+    TVector<TCoAtom> realColumns;
+    bool hasScore = false;
+    for (const auto& column : columns) {
+        if (column.Value() == scoreColumn.Cast().Value()) {
+            hasScore = true;
+        } else {
+            realColumns.push_back(column);
+        }
+    }
+    const auto real = Build<TCoAtomList>(ctx, columns.Pos()).Add(realColumns).Done();
+    const auto* row = GetReadTableRowType(ctx, tablesData, cluster, table, real, withSystemColumns);
+    if (!row) {
+        return nullptr;
+    }
+    TVector<const TItemExprType*> items(row->Cast<TStructExprType>()->GetItems().begin(), row->Cast<TStructExprType>()->GetItems().end());
+    if (hasScore) {
+        items.push_back(ctx.MakeType<TItemExprType>(TString(scoreColumn.Cast().Value()),
+            ctx.MakeType<TOptionalExprType>(ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Float))));
+    }
+    return ctx.MakeType<TStructExprType>(items);
+}
+
 // Logical node TKqlReadTableVectorIndex: reads the top-K rows of the main table
 // nearest to the target vector. Output type is a list of the requested main-table columns.
 TStatus AnnotateReadTableVectorIndex(const TExprNode::TPtr& node, TExprContext& ctx, const TString& cluster,
     const TKikimrTablesData& tablesData, bool withSystemColumns)
 {
     // PrefixRows (the per-prefix-group root cluster rows) is an optional last child.
-    if (!EnsureMinMaxArgsCount(*node, 5, 6, ctx)) {
+    if (!EnsureMinMaxArgsCount(*node, 5, 7, ctx)) {
         return TStatus::Error;
     }
 
@@ -2706,7 +2764,8 @@ TStatus AnnotateReadTableVectorIndex(const TExprNode::TPtr& node, TExprContext& 
     }
     TCoAtomList columns{node->ChildPtr(TKqlReadTableVectorIndex::idx_Columns)};
 
-    if (node->ChildrenSize() > TKqlReadTableVectorIndex::idx_PrefixRows) {
+    if (node->ChildrenSize() > TKqlReadTableVectorIndex::idx_PrefixRows
+            && !TCoVoid::Match(node->Child(TKqlReadTableVectorIndex::idx_PrefixRows))) {
         // Prefixed index: the prefix-table rows carry the root __ydb_parent id per group.
         const TTypeAnnotationNode* prefixType = node->Child(TKqlReadTableVectorIndex::idx_PrefixRows)->GetTypeAnn();
         const TTypeAnnotationNode* prefixItemType = nullptr;
@@ -2725,7 +2784,7 @@ TStatus AnnotateReadTableVectorIndex(const TExprNode::TPtr& node, TExprContext& 
         }
     }
 
-    auto rowType = GetReadTableRowType(ctx, tablesData, cluster, table.first, columns, withSystemColumns);
+    auto rowType = GetVectorSearchRowType(ctx, tablesData, cluster, table.first, columns, TKqlReadTableVectorIndex{node}.ScoreColumn(), withSystemColumns);
     if (!rowType) {
         return TStatus::Error;
     }
@@ -2741,7 +2800,7 @@ TStatus AnnotateVectorSearchConnection(const TExprNode::TPtr& node, TExprContext
     const TKikimrTablesData& tablesData, bool withSystemColumns)
 {
     // HasPrefix is an optional last child (prefixed index).
-    if (!EnsureMinMaxArgsCount(*node, 6, 7, ctx)) {
+    if (!EnsureMinMaxArgsCount(*node, 6, 8, ctx)) {
         return TStatus::Error;
     }
 
@@ -2772,7 +2831,7 @@ TStatus AnnotateVectorSearchConnection(const TExprNode::TPtr& node, TExprContext
     }
     TCoAtomList columns{node->ChildPtr(TKqpCnVectorSearch::idx_Columns)};
 
-    auto rowType = GetReadTableRowType(ctx, tablesData, cluster, table.first, columns, withSystemColumns);
+    auto rowType = GetVectorSearchRowType(ctx, tablesData, cluster, table.first, columns, TKqpCnVectorSearch{node}.ScoreColumn(), withSystemColumns);
     if (!rowType) {
         return TStatus::Error;
     }
@@ -4192,6 +4251,7 @@ public:
         AddHandler({TKqpEnsure::CallableName()}, Hndl(&AnnotateKqpEnsure));
         AddHandler({TKqpLockAndCheck::CallableName()}, HndlInt(&AnnotateKqpLockAndCheck));
         AddHandler({TFulltextAnalyze::CallableName()}, Hndl(&AnnotateFulltextAnalyze));
+        AddHandler({TKqpFulltextOptionsError::CallableName()}, Hndl(&AnnotateFulltextOptionsError));
         AddHandler({TKqpStreamEnumerate::CallableName()}, Hndl(&AnnotateKqpStreamEnumerate));
         AddHandler({TKqpStreamingAggregation::CallableName()}, Hndl(&TKiTypeAnnotationTransformer::HandleStreamingAggregation));
         AddHandler({TKqpReadTableFullTextIndexSourceSettings::CallableName()}, HndlInt(&AnnotateReadTableFullTextIndexSourceSettings));

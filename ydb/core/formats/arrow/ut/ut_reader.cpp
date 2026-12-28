@@ -1,3 +1,4 @@
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/reader/merger.h>
@@ -158,9 +159,121 @@ private:
     arrow::Int32Builder Bversion;
 };
 
+class TFailingPayloadAccessor: public NAccessor::TTrivialChunkedArray {
+protected:
+    TLocalDataAddress DoGetLocalData(const std::optional<TCommonChunkAddress>& current, const ui64 position) const override {
+        if (position >= 2) {
+            ythrow NConclusion::TVerifyFailedException() << "injected payload lookup failure";
+        }
+        return TTrivialChunkedArray::DoGetLocalData(current, position);
+    }
+
+public:
+    using TTrivialChunkedArray::TTrivialChunkedArray;
+};
+
+std::shared_ptr<TGeneralContainer> MakeChunkedSeekData(const bool failingPayload = false) {
+    const auto table = TDataRowTableBuilder::Build({{1, 10, 0}, {2, 20, 0}, {3, 30, 0}, {4, 40, 0}, {5, 50, 0}});
+    const auto payload = table->column(1)->chunk(0);
+    const auto chunks = std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{payload->Slice(0, 2), payload->Slice(2)});
+    std::shared_ptr<NAccessor::IChunkedArray> payloadAccessor;
+    if (failingPayload) {
+        payloadAccessor = std::make_shared<TFailingPayloadAccessor>(chunks);
+    } else {
+        payloadAccessor = std::make_shared<NAccessor::TTrivialChunkedArray>(chunks);
+    }
+    return std::make_shared<TGeneralContainer>(table->schema()->fields(),
+        std::vector<std::shared_ptr<NAccessor::IChunkedArray>>{
+            std::make_shared<NAccessor::TTrivialChunkedArray>(table->column(0)), payloadAccessor,
+            std::make_shared<NAccessor::TTrivialChunkedArray>(table->column(2))});
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(SortableBatchPosition) {
+    Y_UNIT_TEST(SplitPropagatesBorderIteratorFailure) {
+        class TFailingBordersIterator: public NMerger::TRWSortableBatchPosition::TIntervalPointsIterator {
+            using TBase = NMerger::TRWSortableBatchPosition::TIntervalPointsIterator;
+            const bool FailOnSkip;
+
+        public:
+            TFailingBordersIterator(const NMerger::TIntervalPositions& borders, const bool failOnSkip)
+                : TBase(borders)
+                , FailOnSkip(failOnSkip)
+            {
+            }
+
+            void SkipToUpper(const NMerger::TSortableBatchPosition& position) {
+                if (FailOnSkip) {
+                    ythrow NConclusion::TVerifyFailedException() << "injected border search failure";
+                }
+                TBase::SkipToUpper(position);
+            }
+
+            void Next() {
+                ythrow NConclusion::TVerifyFailedException() << "injected border iteration failure";
+            }
+        };
+
+        const auto batch = TDataRowTableBuilder::buildBatch({{1, 10}, {2, 20}, {3, 30}}, 0);
+        NMerger::TIntervalPositions borders;
+        borders.AddPosition(NMerger::TSortableBatchPosition(batch, 1, {"id1"}, {}, false), false);
+        for (const bool failOnSkip : {true, false}) {
+            TFailingBordersIterator it(borders, failOnSkip);
+            const auto result = NMerger::TRWSortableBatchPosition::SplitByBorders(batch, {"id1"}, it);
+            UNIT_ASSERT(result.IsFail());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorMessage(),
+                failOnSkip ? "injected border search failure" : "injected border iteration failure");
+        }
+    }
+
+    Y_UNIT_TEST(SplitByIntervalBorders) {
+        const auto batch = TDataRowTableBuilder::buildBatch({{1, 10}, {2, 20}, {3, 30}}, 0);
+        NMerger::TIntervalPositions borders;
+        borders.AddPosition(NMerger::TSortableBatchPosition(batch, 1, {"id1"}, {}, false), false);
+        const auto result = NMerger::TRWSortableBatchPosition::SplitByBordersInIntervalPositions(batch, {"id1"}, borders);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
+        UNIT_ASSERT_VALUES_EQUAL(result->size(), 2);
+        UNIT_ASSERT((*result)[0]->Equals(*batch->Slice(0, 1)));
+        UNIT_ASSERT((*result)[1]->Equals(*batch->Slice(1)));
+    }
+
+    Y_UNIT_TEST(FindPositionSynchronizesPayload) {
+        const auto data = MakeChunkedSeekData();
+        for (const bool reverse : {false, true}) {
+            for (const i32 key : {0, 2, 4, 6}) {
+                NMerger::TRWSortableBatchPosition position(data, 0, {"id1"}, {"value"}, reverse);
+                const auto search = TDataRowTableBuilder::buildBatch({{key, 0}}, 0);
+                NMerger::TSortableBatchPosition bound(search, 0, {"id1"}, {}, reverse);
+                const auto result = NMerger::TSortableBatchPosition::FindBound(
+                    position, reverse ? 4 : 0, reverse ? 0 : 4, bound, false);
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
+                const auto& address = position.GetData().GetPositionAddress(0);
+                UNIT_ASSERT(address.GetAddress().Contains(position.GetPosition()));
+                const auto values = std::static_pointer_cast<arrow::Int32Array>(address.GetArray());
+                UNIT_ASSERT_VALUES_EQUAL(values->Value(address.GetAddress().GetLocalIndex(position.GetPosition())),
+                    10 * (position.GetPosition() + 1));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SeekPropagatesPayloadFailure) {
+        const auto data = MakeChunkedSeekData(true);
+        const auto search = TDataRowTableBuilder::buildBatch({{4, 0}}, 0);
+        NMerger::TSortableBatchPosition bound(search, 0, {"id1"}, {}, false);
+        NMerger::TRWSortableBatchPosition position(data, 0, {"id1"}, {"value"}, false);
+        const auto found = NMerger::TSortableBatchPosition::FindBound(position, 0, 4, bound, false);
+        UNIT_ASSERT(found.IsFail());
+        UNIT_ASSERT_STRING_CONTAINS(found.GetErrorMessage(), "injected payload lookup failure");
+
+        NMerger::TMergePartialStream merger(TDataRow::MakeSortingSchema(), TDataRow::MakeDataSchema(), false,
+            TDataRow::GetVersionColumns(), std::nullopt, std::nullopt);
+        merger.AddSource(data, nullptr, NMerger::TIterationOrder::Forward(0));
+        const auto skipped = merger.SkipToBound(bound, true);
+        UNIT_ASSERT(skipped.IsFail());
+        UNIT_ASSERT_STRING_CONTAINS(skipped.GetErrorMessage(), "injected payload lookup failure");
+    }
+
     Y_UNIT_TEST(FindPosition) {
         std::shared_ptr<arrow::RecordBatch> data;
         std::shared_ptr<arrow::Schema> schema =
@@ -199,26 +312,30 @@ Y_UNIT_TEST_SUITE(SortableBatchPosition) {
         NMerger::TSortableBatchPosition searchPosition(search, 0, false);
         {
             auto findPosition = NMerger::TSortableBatchPosition::FindBound(data, searchPosition, false, std::nullopt);
-            UNIT_ASSERT(!!findPosition);
-            UNIT_ASSERT_VALUES_EQUAL(findPosition->GetPosition(), 2);
+            UNIT_ASSERT_C(findPosition.IsSuccess(), findPosition.GetErrorMessage());
+            UNIT_ASSERT(*findPosition);
+            UNIT_ASSERT_VALUES_EQUAL((*findPosition)->GetPosition(), 2);
         }
 
         {
             auto findPosition = NMerger::TSortableBatchPosition::FindBound(data, searchPosition, true, std::nullopt);
-            UNIT_ASSERT(!!findPosition);
-            UNIT_ASSERT_VALUES_EQUAL(findPosition->GetPosition(), 4);
+            UNIT_ASSERT_C(findPosition.IsSuccess(), findPosition.GetErrorMessage());
+            UNIT_ASSERT(*findPosition);
+            UNIT_ASSERT_VALUES_EQUAL((*findPosition)->GetPosition(), 4);
         }
 
         NMerger::TSortableBatchPosition searchPositionReverse(search, 0, true);
         {
             auto findPosition = NMerger::TSortableBatchPosition::FindBound(data, searchPositionReverse, false, std::nullopt);
-            UNIT_ASSERT(!!findPosition);
-            UNIT_ASSERT_VALUES_EQUAL(findPosition->GetPosition(), 3);
+            UNIT_ASSERT_C(findPosition.IsSuccess(), findPosition.GetErrorMessage());
+            UNIT_ASSERT(*findPosition);
+            UNIT_ASSERT_VALUES_EQUAL((*findPosition)->GetPosition(), 3);
         }
         {
             auto findPosition = NMerger::TSortableBatchPosition::FindBound(data, searchPositionReverse, true, std::nullopt);
-            UNIT_ASSERT(!!findPosition);
-            UNIT_ASSERT_VALUES_EQUAL(findPosition->GetPosition(), 1);
+            UNIT_ASSERT_C(findPosition.IsSuccess(), findPosition.GetErrorMessage());
+            UNIT_ASSERT(*findPosition);
+            UNIT_ASSERT_VALUES_EQUAL((*findPosition)->GetPosition(), 1);
         }
     }
 
@@ -254,7 +371,8 @@ Y_UNIT_TEST_SUITE(SortableBatchPosition) {
         NArrow::NMerger::TSortableBatchPosition finishPoint(batch1, 0, sColumns, {}, isReverse);
 
         merger->PutControlPoint(finishPoint, deepCopy);
-        merger->SkipToBound(startingPoint, includeStart);
+        const auto skipped = merger->SkipToBound(startingPoint, includeStart);
+        UNIT_ASSERT_C(skipped.IsSuccess(), skipped.GetErrorMessage());
 
         NArrow::NMerger::TRecordBatchBuilder builder(TDataRow::MakeDataSchema()->fields());
         std::optional<NArrow::NMerger::TCursor> lastResultPosition;
@@ -320,7 +438,8 @@ Y_UNIT_TEST_SUITE(SortableBatchPosition) {
         NArrow::NMerger::TSortableBatchPosition finishPoint(isReverse ? p2sp : p3sp, 0, sColumns, {}, isReverse);
 
         merger->PutControlPoint(finishPoint, deepCopy);
-        merger->SkipToBound(startingPoint, includeStart);
+        const auto skipped = merger->SkipToBound(startingPoint, includeStart);
+        UNIT_ASSERT_C(skipped.IsSuccess(), skipped.GetErrorMessage());
 
         NArrow::NMerger::TRecordBatchBuilder builder(TDataRow::MakeDataSchema()->fields());
         std::optional<NArrow::NMerger::TCursor> lastResultPosition;

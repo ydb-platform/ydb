@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListFromRange(start_value, end_value, step_value)) AS value
+FROM
+    Input
+;

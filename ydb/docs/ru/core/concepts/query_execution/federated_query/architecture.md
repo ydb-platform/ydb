@@ -21,7 +21,7 @@
 * Организация сетевых соединений с источниками данных.
 * Конвертация данных, извлечённых из внешних источников, в колоночное представление в формате [Arrow IPC Stream](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc), поддерживаемом {{ ydb-short-name }}.
 
-![Архитектура YDB Federated Query](_assets/architecture.png "Архитектура YDB Federated Query" =640x)
+![Архитектура YDB Federated Query](_assets/architecture.png "Архитектура YDB Federated Query"){width=640}
 
 Таким образом, благодаря коннекторам формируется слой абстракции, скрывающий от {{ ydb-short-name }} специфику внешних источников данных. Лаконичность интерфейса коннектора позволяет легко расширять перечень поддерживаемых источников, внося минимальные изменения в код {{ ydb-short-name }}.
 

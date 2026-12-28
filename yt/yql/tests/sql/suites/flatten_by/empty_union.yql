@@ -1,0 +1,9 @@
+USE plato;
+
+$rows = SELECT key, ListCreate(String) AS a, ListCreate(String) AS b FROM Input;
+
+SELECT key FROM $rows;
+
+SELECT item FROM $rows FLATTEN LIST BY a AS item
+UNION ALL
+SELECT item FROM $rows FLATTEN LIST BY b AS item;

@@ -7,6 +7,8 @@
 #include <ydb/core/tx/tx_proxy/erase_rows.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <algorithm>
+
 namespace NKikimr::NDataShard {
 using namespace NTableIndex;
 
@@ -187,6 +189,14 @@ public:
         StartUploadInternal();
     }
 
+    bool TryFlushRows(TBufferData& buffer) {
+        return TryFlush(buffer, &TDestination::Buffer);
+    }
+
+    bool TryFlushKeys(TEraseBuffer& buffer) {
+        return TryFlush(buffer, &TDestination::EraseBuffer);
+    }
+
     bool CanFinish() {
         if (Uploading) {
             return false;
@@ -272,7 +282,7 @@ public:
     // Returns the latest source-table key K such that, for every destination
     // buffer, all entries this destination would produce for source rows
     // <= K are durably persisted via the upload pipeline. Returns nullopt
-    // while any destination has not yet completed a successful upload — in
+    // while any destination has not yet completed a pending upload — in
     // that case there is no cross-destination safe checkpoint and the caller
     // must NOT advance LastKeyAck on the scan-level response.
     //
@@ -287,13 +297,22 @@ public:
         const TDestination* minDst = nullptr;
         for (const auto& [_, dst] : Destinations) {
             if (!dst.HasFlushedOnce) {
-                return std::nullopt;
+                // Nothing to upload == everything is uploaded, too.
+                const bool inFlight = bool(Uploading)
+                    && Uploading.Table == dst.Table
+                    && Uploading.Kind == dst.Kind;
+                if (dst || inFlight) {
+                    return std::nullopt;
+                }
+                continue;
             }
             if (!minDst || dst.FlushedSeqNo < minDst->FlushedSeqNo) {
                 minDst = &dst;
             }
         }
-        return minDst->FlushedKey;
+        return minDst
+            ? std::optional<TSerializedCellVec>(minDst->FlushedKey)
+            : std::nullopt;
     }
 
     TString Debug() const {
@@ -314,6 +333,18 @@ public:
     }
 
 private:
+    template <typename TBuffer>
+    bool TryFlush(TBuffer& buffer, TBuffer TDestination::* member) {
+        if (Uploading) {
+            return false;
+        }
+        auto it = std::find_if(Destinations.begin(), Destinations.end(), [&](const auto& entry) {
+            return &(entry.second.*member) == &buffer;
+        });
+        Y_ENSURE(it != Destinations.end());
+        return TryUpload(it->second, false /* by limit */);
+    }
+
     bool HandleResponse(EDestinationKind kind, const TActorId& sender,
         Ydb::StatusIds::StatusCode statusCode, const NYql::TIssues& issues)
     {

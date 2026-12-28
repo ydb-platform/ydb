@@ -92,7 +92,7 @@ public:
 private:
     // In a postorder of the plan DAG every operator follows its inputs and
     // subplans precede their callers. Reversed, all consumers of an operator,
-    // including every Replicate port, run before it: one visit sees all demand.
+    // including every Replicate output, run before it: one visit sees all demand.
     void Propagate(const TOpTraversal& traversal, IOperator& root, const TUnorderedIUs& output) {
         Initialize(traversal);
         // A subplan root may itself be a Map/Read with protected keys.
@@ -116,7 +116,6 @@ private:
             // Only Map/Read protect metadata keys.
             // Seed before propagation so retained definitions keep their inputs.
             if (!PruneKeyColumns && (op.Kind == EOperator::Map || op.Kind == EOperator::Source)) {
-                Y_ENSURE(op.Props.Metadata, "Key-preserving liveness requires metadata");
                 live = op.Props.Metadata->KeyColumns.Unordered();
             }
         }
@@ -219,8 +218,8 @@ void TOpMap::PropagateLiveness(ILivenessContext& ctx) {
 }
 
 void TOpAddDependencies::PropagateLiveness(ILivenessContext& ctx) {
-    // Captures are never pruned: every captured outer source stays live
-    // while the subplan is evaluated.
+    // Keep captured outer sources live during analysis. An unused IN lookup
+    // capture can be pruned later, with its source still live for the comparison.
     ctx.AddCaptureDeps(Dependencies.MappedIUs());
     IUnaryOperator::PropagateLiveness(ctx);
 }
@@ -235,6 +234,8 @@ void TOpJoin::PropagateLiveness(ILivenessContext& ctx) {
     auto required = ctx.GetLiveOut(this);
     required.UnionWith(JoinKeys.Left());
     required.UnionWith(JoinKeys.Right());
+    required.UnionWith(MarkKeys.Left());
+    required.UnionWith(MarkKeys.Right());
     for (const auto& filter : JoinFilters) {
         ctx.AddExpressionDeps(filter, required);
     }

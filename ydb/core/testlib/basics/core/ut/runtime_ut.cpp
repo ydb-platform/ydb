@@ -38,8 +38,8 @@ void CheckMockRuntime(bool realThreads) {
             UNIT_ASSERT(!system->LookupLocalService(MakeBlobStorageNodeWardenID(runtime.GetNodeId(node))));
             UNIT_ASSERT(system->LookupLocalService(GetNameserviceActorId()));
             const auto edge = runtime.AllocateEdgeActor(node);
-            runtime.Send(new IEventHandle(MakeBlobStorageProxyID(model->GetGroupId()), edge,
-                new TEvBlobStorage::TEvStatus(TInstant::Max())), node);
+            runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(model->GetGroupId()), edge,
+                NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max())), node);
             const auto reply = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvStatusResult>(edge);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
         }

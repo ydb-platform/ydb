@@ -8,6 +8,37 @@
 namespace NKikimr {
 namespace NHive {
 
+bool TReassignOperation::FilterChannels(const TTabletStorageInfo& storage) {
+    if (!SourceGroupId && !SourceStoragePool) {
+        return true;
+    }
+    TVector<ui32> channels;
+    TVector<ui32> groups;
+    for (size_t i = 0; i < TabletChannels.size(); ++i) {
+        const auto channelId = TabletChannels[i];
+        const auto channel = FindIf(storage.Channels, [channelId](const auto& channel) {
+            return channel.Channel == channelId;
+        });
+        if (channel == storage.Channels.end()) {
+            continue;
+        }
+        if (SourceStoragePool && channel->StoragePool != SourceStoragePool) {
+            continue;
+        }
+        const auto* latest = channel->LatestEntry();
+        if (!latest || (SourceGroupId && latest->GroupID != SourceGroupId)) {
+            continue;
+        }
+        channels.push_back(channelId);
+        if (!ForcedGroups.empty()) {
+            groups.push_back(ForcedGroups[i]);
+        }
+    }
+    TabletChannels = std::move(channels);
+    ForcedGroups = std::move(groups);
+    return !TabletChannels.empty();
+}
+
 TString ETabletStateName(ETabletState value) {
     switch (value) {
     case ETabletState::Unknown: return "Unknown";
@@ -43,6 +74,7 @@ TString EBalancerTypeName(EBalancerType value) {
         case EBalancerType::Manual: return "Manual";
         case EBalancerType::Storage: return "Storage";
         case EBalancerType::ScatterNamed: return "Named";
+        case EBalancerType::ScatterDataCenter: return "DataCenter";
     }
 }
 
@@ -130,6 +162,10 @@ bool TNodeFilter::IsAllowedDataCenter(TDataCenterId dc) const {
 }
 
 bool TNodeFilter::IsAllowedPile(TBridgePileId pile) const {
+    if (BackupPileId) {
+        const auto* pileInfo = Hive->FindBackupPile(BackupPileId, BackupPileAddedGeneration);
+        return pile == BackupPileId && pileInfo && NBridge::PileStateTraits(pileInfo->State).AllowsConnection;
+    }
     if (MustBePrimaryPile && Hive->GetBridgeTabletPlacement() == NKikimrConfig::THiveConfig::PRIMARY_PILE_ONLY) {
         return Hive->IsPrimaryPile(pile);
     }
@@ -226,7 +262,6 @@ const std::unordered_map<TTabletTypes::EType, TString> TABLET_TYPE_SHORT_NAMES =
                                                                                   {TTabletTypes::BlockStoreDiskRegistry, "BDR"},
                                                                                   {TTabletTypes::BackupController, "BCT"},
                                                                                   {TTabletTypes::WasmCompileController, "WCC"},
-                                                                                  {TTabletTypes::CdcAggregator, "CA"},
                                                                                  };
 
 const std::unordered_map<TString, TTabletTypes::EType> TABLET_TYPE_BY_SHORT_NAME = MakeReverseMap(TABLET_TYPE_SHORT_NAMES);

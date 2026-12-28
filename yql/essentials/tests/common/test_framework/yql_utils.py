@@ -21,12 +21,14 @@ from threading import Lock
 import pytest
 import yatest.common
 import cyson
-from library.python import resource
+from library.python.func import memoize
 
 import logging
 import getpass
 
 logger = logging.getLogger(__name__)
+
+UDF_LIBRARY_SUFFIX = {'darwin': '.dylib', 'win32': '.dll'}.get(sys.platform, '.so')
 
 KSV_ATTR = '''{_yql_row_spec={
     Type=[StructType;
@@ -38,9 +40,6 @@ UNDEFINED_SANITIZER_IGNORE_STRINGS = [
     "Failed to find UDF function",
     "Module not loaded for script type"
 ]
-
-FEATURES = json.loads(resource.find('yql/essentials/data/language/features.json'))
-LANGVER = json.loads(resource.find('yql/essentials/data/language/langver.json'))
 
 
 def get_param(name, default=None):
@@ -369,6 +368,7 @@ def normalize_yson(y):
 
 
 volatile_attrs = {'DataSize', 'ModifyTime', 'Id', 'Revision'}
+_volatile_attr_keys = volatile_attrs | {attr.encode('ascii') for attr in volatile_attrs}
 current_user = getpass.getuser()
 
 
@@ -376,7 +376,7 @@ def _replace_vals_impl(y):
     if isinstance(y, list):
         return [_replace_vals_impl(i) for i in y]
     if isinstance(y, dict):
-        return {_replace_vals_impl(k): _replace_vals_impl(v) for k, v in six.iteritems(y) if k not in volatile_attrs}
+        return {_replace_vals_impl(k): _replace_vals_impl(v) for k, v in six.iteritems(y) if k not in _volatile_attr_keys}
     if isinstance(y, bytes):
         s = y.replace(b'tmp/yql/' + current_user.encode('ascii') + b'/', b'tmp/')
         s = re.sub(b'tmp/[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+', b'tmp/<temp_table_guid>', s)
@@ -574,26 +574,35 @@ def is_xfail(cfg, filename=''):
     )
 
 
-def get_langver(cfg):
-    def decode(langver):
-        if langver == 'max':
-            return LANGVER['max']
-        if langver == 'unknown':
-            return None
-        return langver
+@memoize()
+def _load_langver_data(name):
+    path = 'yql/essentials/data/language/' + name
+    try:
+        with open(yatest.common.source_path(path)) as stream:
+            return json.load(stream)
+    except IOError as error:
+        raise RuntimeError('langver in .cfg requires DATA(arcadia/{}) in the test ya.make: {}'.format(path, error))
 
-    def resolve(alias):
-        if alias in FEATURES:
-            return FEATURES[alias]["min_langver"]
-        if alias[0].isdigit():
-            return alias
+
+def get_langver(cfg):
+    alias = next((item[1] for item in cfg if item[0] == 'langver'), None)
+    if alias is None:
+        return None
+
+    versions = _load_langver_data('langver.json')
+    if alias and alias[0].isdigit():
+        return alias
+
+    features = _load_langver_data('features.json')
+    if alias not in features:
         raise ValueError('Bad alias ' + alias)
 
-    return next((
-        decode(resolve(item[1]))
-        for item in cfg
-        if item[0] == 'langver'
-    ), None)
+    langver = features[alias]['min_langver']
+    if langver == 'max':
+        return versions['max']
+    if langver == 'unknown':
+        return None
+    return langver
 
 
 def get_envs(cfg):
@@ -648,13 +657,6 @@ def get_gateway_cfg_patch(cfg):
         if item[0] == 'gateway_cfg_patch':
             return item[1]
     return None
-
-
-def is_with_final_result_issues(cfg):
-    for item in cfg:
-        if item[0] == 'with_final_result_issues':
-            return True
-    return False
 
 
 def skip_test_if_required(cfg):
@@ -953,7 +955,7 @@ def get_udfs_path(extra_paths=None):
             if _udfs_path:
                 for dirpath, dnames, fnames in os.walk(_udfs_path):
                     for f in fnames:
-                        if f.endswith('.so'):
+                        if f.endswith(UDF_LIBRARY_SUFFIX):
                             f = os.path.join(dirpath, f)
                             if not os.path.exists(f) and os.path.lexists(f):  # seems like broken symlink
                                 try:
@@ -1176,17 +1178,24 @@ def is_sorted_table(table):
     return False
 
 
+def is_unordered_result_bytes(res_bytes):
+    if not res_bytes:
+        return False
+    for r in cyson.loads(res_bytes):
+        if b'Unordered' in r:
+            return True
+        for data in r[b'Write']:
+            if b'Unordered' in data:
+                return True
+    return False
+
+
 def is_unordered_result(res):
     path = res.results_file
     assert os.path.exists(path)
     with open(path, 'rb') as f:
         res = f.read()
-    res = cyson.loads(res)
-    for r in res:
-        for data in r[b'Write']:
-            if b'Unordered' in data:
-                return True
-    return False
+    return is_unordered_result_bytes(res)
 
 
 def stable_write(writer, node):

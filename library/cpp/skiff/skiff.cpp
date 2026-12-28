@@ -6,7 +6,10 @@
 
 #include <library/cpp/yt/exception/exception.h>
 
+#include <util/charset/utf8.h>
+
 #include <util/stream/buffered.h>
+
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
 
@@ -205,6 +208,15 @@ void ValidateStringLength(EWireType wireType, i64 length)
     }
 }
 
+void ValidateUtf8(TStringBuf value)
+{
+    if (!IsUtf<StrictUTF8::Yes>(value)) {
+        ythrow TSkiffException()
+            << "Value of wire type \"" << ToString(EWireType::Utf8Var)
+            << "\" contains an invalid UTF-8 sequence";
+    }
+}
+
 } // namespace
 
 template <typename TFunction>
@@ -224,6 +236,11 @@ TStringBuf TUncheckedSkiffParser::ParseString32()
 TStringBuf TUncheckedSkiffParser::ParseStringVar()
 {
     return ParseString(EWireType::StringVar, &TUncheckedSkiffParser::ParseVarInt64);
+}
+
+TStringBuf TUncheckedSkiffParser::ParseUtf8Var()
+{
+    return ParseString(EWireType::Utf8Var, &TUncheckedSkiffParser::ParseVarInt64);
 }
 
 TStringBuf TUncheckedSkiffParser::ParseYson32()
@@ -464,6 +481,14 @@ TStringBuf TCheckedSkiffParser::ParseStringVar()
     return Parser_.ParseStringVar();
 }
 
+TStringBuf TCheckedSkiffParser::ParseUtf8Var()
+{
+    Validator_->OnSimpleType(EWireType::Utf8Var);
+    auto value = Parser_.ParseUtf8Var();
+    ValidateUtf8(value);
+    return value;
+}
+
 TStringBuf TCheckedSkiffParser::ParseStringFixed(i64 size)
 {
     Validator_->OnStringFixed(size);
@@ -658,6 +683,11 @@ void TUncheckedSkiffWriter::WriteStringVar(TStringBuf value)
 {
     WriteVarInt64(std::ssize(value));
     CurrentOutputWriter_->Write(value.data(), value.size());
+}
+
+void TUncheckedSkiffWriter::WriteUtf8Var(TStringBuf value)
+{
+    WriteStringVar(value);
 }
 
 void TUncheckedSkiffWriter::WriteYson32(TStringBuf value)
@@ -879,6 +909,14 @@ void TCheckedSkiffWriter::WriteStringVar(TStringBuf value)
     Validator_->OnSimpleType(EWireType::StringVar);
     ValidateStringLength(EWireType::StringVar, std::ssize(value));
     Writer_.WriteStringVar(value);
+}
+
+void TCheckedSkiffWriter::WriteUtf8Var(TStringBuf value)
+{
+    Validator_->OnSimpleType(EWireType::Utf8Var);
+    ValidateStringLength(EWireType::Utf8Var, std::ssize(value));
+    ValidateUtf8(value);
+    Writer_.WriteUtf8Var(value);
 }
 
 void TCheckedSkiffWriter::WriteYson32(TStringBuf value)

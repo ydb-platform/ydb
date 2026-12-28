@@ -1,9 +1,11 @@
 #include "common.h"
 
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/common/utils.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/object.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
@@ -22,7 +24,6 @@
 #include <ydb/library/table_creator/table_creator.h>
 #include <ydb/library/testlib/pq_helpers/mock_pq_gateway.h>
 #include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/services/metadata/abstract/events.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -30,7 +31,6 @@
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <util/string/cast.h>
 #include <util/string/subst.h>
-#include <util/system/env.h>
 
 namespace NKikimr::NKqp {
 
@@ -42,7 +42,7 @@ using NMetadata::NProvider::TEvTrackOperationCompletion;
 using NMetadata::NProvider::TEvTrackOperationFinished;
 
 THolder<TEvTrackOperationCompletion> CopyTracking(const TEvTrackOperationCompletion& request) {
-    auto result = MakeHolder<TEvTrackOperationCompletion>();
+    auto result = THolder(NActors::NewEvent<TEvTrackOperationCompletion>());
     result->SetDatabase(request.GetDatabase());
     result->SetDatabaseId(request.GetDatabaseId());
     result->SetTypeId(request.GetTypeId());
@@ -69,6 +69,8 @@ struct TOwnerCrash final: TActorRunnableItem::TImpl<TOwnerCrash> {
 struct TContinuationTest {
     static constexpr TStringBuf QueryName = "ContinuedQuery";
     static constexpr TStringBuf QueryPath = "/Root/ContinuedQuery";
+    static constexpr TStringBuf QueryBody =
+        " AS DO BEGIN INSERT INTO OutputTopic SELECT value FROM InputTopic WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
 
     static std::shared_ptr<TKikimrRunner> CreateRunner(const TIntrusivePtr<NTestUtils::IMockPqGateway>& gateway, ui32 nodeCount) {
         NKikimrConfig::TAppConfig config;
@@ -83,9 +85,6 @@ struct TContinuationTest {
                 .UseRealThreads = false,
             });
     }
-
-    const TString InputTopic = MakeExternalName("input");
-    const TString OutputTopic = MakeExternalName("output");
 
     TIntrusivePtr<NTestUtils::IMockPqGateway> Gateway = NTestUtils::CreateMockPqGateway();
     std::shared_ptr<TKikimrRunner> Runner;
@@ -120,22 +119,12 @@ struct TContinuationTest {
             }
         });
 
-        const auto endpoint = GetEnv("YDB_ENDPOINT");
-        const auto database = "/" + GetEnv("YDB_DATABASE");
-        TDriver externalDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(database));
-        NTopic::TTopicClient topics(externalDriver);
-        for (const auto& name : { InputTopic, OutputTopic }) {
-            auto status = topics.CreateTopic(name, NTopic::TCreateTopicSettings().PartitioningSettings(1, 1)).GetValueSync();
-            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-        }
-        Exec(TStringBuilder() << "CREATE EXTERNAL DATA SOURCE Source WITH (SOURCE_TYPE = 'Ydb', LOCATION = '" << endpoint
-                              << "', DATABASE_NAME = '" << database << "', AUTH_METHOD = 'NONE');");
+        // Local topics keep schema lookup in simulated time. External YDB sources use an asynchronous SDK DescribePath.
+        Exec("CREATE TOPIC InputTopic; CREATE TOPIC OutputTopic;");
+
         if (initializeMetadata) {
             // Initialize metadata independently of the operation being interrupted.
-            Exec(TStringBuilder() << "CREATE STREAMING QUERY Warmup WITH (RUN = FALSE) AS DO BEGIN "
-                                     "INSERT INTO Source.`"
-                                  << OutputTopic << "` SELECT value FROM Source.`" << InputTopic
-                                  << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+            Exec(TStringBuilder() << "CREATE STREAMING QUERY Warmup WITH (RUN = FALSE)" << QueryBody);
             Exec("DROP STREAMING QUERY Warmup;");
         }
     }
@@ -161,7 +150,7 @@ struct TContinuationTest {
 
     TActorId StartOnNode(const TString& query, ui32 node) {
         const auto edge = Runtime.AllocateEdgeActor(node);
-        auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         ActorIdToProto(edge, request->Record.MutableRequestActorId());
         request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
@@ -170,7 +159,7 @@ struct TContinuationTest {
         NACLib::TUserToken token(BUILTIN_ACL_ROOT, TVector<NACLib::TSID>{});
         token.SaveSerializationInfo();
         request->Record.SetUserToken(token.GetSerializedToken());
-        Runtime.Send(new IEventHandle(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.Release()), node);
+        Runtime.Send(IEventHandle::Create(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.release()), node);
         return edge;
     }
 
@@ -187,10 +176,7 @@ struct TContinuationTest {
     }
 
     TString CreateQuery() const {
-        return TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE) AS DO BEGIN "
-                                   "INSERT INTO Source.`"
-                                << OutputTopic << "` SELECT value FROM Source.`" << InputTopic
-                                << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
+        return TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE)" << QueryBody;
     }
 
     void Replay(const TEvTrackOperationCompletion& request, ui32 node = 0) {
@@ -451,10 +437,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.CheckSettled();
         f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE);");
         f.CheckSettled();
-        f.Exec(TStringBuilder() << "CREATE OR REPLACE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE) AS DO BEGIN "
-                                   "INSERT INTO Source.`"
-                                << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-                                << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+        f.Exec(TStringBuilder() << "CREATE OR REPLACE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE)" << TContinuationTest::QueryBody);
         f.CheckSettled();
         f.Exec("DROP STREAMING QUERY ContinuedQuery;");
         f.CheckDropped();
@@ -2122,10 +2105,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TBlockEvents<TEvTrackOperationCompletion> tracking(f.Runtime);
         TBlockEvents<TEvKqp::TEvQueryRequest> locking(f.Runtime, IsLockRequest);
         TBlockEvents<TEvKqp::TEvScriptRequest> starting(f.Runtime);
-        f.Start(TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery AS DO BEGIN "
-                                    "INSERT INTO Source.`"
-                                 << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-                                 << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+        f.Start(TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery" << TContinuationTest::QueryBody);
         f.WaitFor("operation awaiting row lock", [&] {
             return !tracking.empty() && !locking.empty();
         });
@@ -2154,9 +2134,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         });
         auto request = std::move(starting.front());
         starting.pop_front();
-        f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient,
-            new TEvKqp::TEvScriptResponse(Ydb::StatusIds::UNAVAILABLE, { NYql::TIssue("Injected transient script creation failure") }), 0,
-            request->Cookie));
+        f.Runtime.Send(IEventHandle::Create(request->Sender, request->Recipient,
+            NActors::NewEvent<TEvKqp::TEvScriptResponse>(
+                Ydb::StatusIds::UNAVAILABLE, NYql::TIssues{ NYql::TIssue("Injected transient script creation failure") }), 0, request->Cookie));
         f.WaitFinished(1);
         UNIT_ASSERT(starting.empty());
         starting.Stop();
@@ -2171,14 +2151,174 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.CheckDropped();
     }
 
+    Y_UNIT_TEST(RecoversAfterLosingAccessToStreamingScriptExecution) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Runtime.SetFastSimulatedTime(false);
+        f.Exec(f.CreateQuery());
+        auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
+            f.Runtime.Send(IEventHandle::Create(
+                ev->Sender, ev->Recipient, NActors::NewEvent<TEvGetScriptExecutionOperationResponse>(Ydb::StatusIds::UNAUTHORIZED,
+                                               NYql::TIssues{ NYql::TIssue("Script lookup denied") }), /* flags */ 0, ev->Cookie));
+            ev.Reset();
+        });
+        const auto result = f.Runtime.WaitFuture(f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)"), TDuration::Seconds(60));
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Script lookup denied");
+        denied.Remove();
+
+        const auto state = f.CheckRow();
+        UNIT_ASSERT_C(state.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_STARTING, state.DebugString());
+        UNIT_ASSERT(state.HasCurrentExecutionId());
+        f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE)");
+        const auto stopped = f.CheckRow();
+        UNIT_ASSERT(!stopped.HasCurrentExecutionId());
+        UNIT_ASSERT_VALUES_EQUAL(stopped.PreviousExecutionIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stopped.GetPreviousExecutionIds(0), state.GetCurrentExecutionId());
+        f.Exec("DROP STREAMING QUERY ContinuedQuery");
+        f.CheckDropped();
+    }
+
+    Y_UNIT_TEST(ClearsMissingStreamingScriptExecution) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Runtime.SetFastSimulatedTime(false);
+        f.Exec(f.CreateQuery());
+        auto acknowledgeWithoutCreating = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
+            const auto& id = ev->Get()->ExecutionId.value();
+            f.Runtime.Send(IEventHandle::Create(
+                ev->Sender, ev->Recipient, NActors::NewEvent<TEvKqp::TEvScriptResponse>(ScriptExecutionOperationFromExecutionId(id), id,
+                                               Ydb::Query::EXEC_STATUS_STARTING, Ydb::Query::EXEC_MODE_EXECUTE), /* flags */ 0, ev->Cookie));
+            ev.Reset();
+        });
+        const auto result = f.Runtime.WaitFuture(f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)"), TDuration::Seconds(60));
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Script execution operation not found");
+        acknowledgeWithoutCreating.Remove();
+
+        const auto state = f.CheckRow();
+        UNIT_ASSERT_C(state.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_STOPPED, state.DebugString());
+        UNIT_ASSERT(!state.HasCurrentExecutionId());
+        f.Exec("DROP STREAMING QUERY ContinuedQuery");
+        f.CheckDropped();
+    }
+
+    Y_UNIT_TEST(AlterDuringRetryableScriptFinalization) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Runtime.SetFastSimulatedTime(false);
+        f.Exec(f.CreateQuery());
+
+        TActorId session;
+        const auto proxy = f.Runtime.GetLocalServiceId(MakeKqpProxyID(f.Runtime.GetNodeId()));
+        auto sessionObserver = f.Runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](const auto& ev) {
+            const auto context = ev->Get()->GetUserRequestContext();
+            if (ev->Sender == proxy && context && context->StreamingQueryPath == TContinuationTest::QueryPath) {
+                session = ev->GetRecipientRewrite();
+            }
+        });
+        f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)");
+        sessionObserver.Remove();
+        UNIT_ASSERT(session);
+
+        const auto initial = f.CheckRow();
+        UNIT_ASSERT_C(initial.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_RUNNING, initial.DebugString());
+        const auto executionId = initial.GetCurrentExecutionId();
+        UNIT_ASSERT(executionId);
+
+        TBlockEvents<TEvScriptFinalizeRequest> finalization(f.Runtime, [&](const auto& ev) {
+            return ev->Get()->Description.ExecutionId == executionId;
+        });
+        f.Runtime.Send(new IEventHandle(session, f.Runtime.AllocateEdgeActor(),
+            new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::OVERLOADED, "Injected memory limit error")));
+        f.WaitFor("retryable script finalization requested", [&] {
+            return !finalization.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(finalization.front()->Get()->Description.OperationStatus, Ydb::StatusIds::OVERLOADED);
+        UNIT_ASSERT(!finalization.front()->Get()->Description.CancelledByUser);
+        const auto runScriptActor = finalization.front()->Sender;
+
+        TBlockEvents<TEvKqp::TEvCancelScriptExecutionRequest> cancellation(f.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == runScriptActor;
+        });
+        auto alter = f.Start(
+            "ALTER STREAMING QUERY ContinuedQuery SET (FORCE = TRUE) AS DO BEGIN "
+            "INSERT INTO OutputTopic SELECT value || '!' FROM InputTopic WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+        f.WaitFor("ALTER submitted cancellation to the finalizing script", [&] {
+            return !cancellation.empty();
+        });
+        cancellation.Stop().Unblock();
+
+        // Wait until the old runner has processed the cancel before releasing its original finalization request.
+        const auto edge = f.Runtime.AllocateEdgeActor();
+        f.Runtime.Send(new IEventHandle(runScriptActor, edge, new TEvCheckAliveRequest()));
+        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<TEvCheckAliveResponse>(edge, TDuration::Seconds(10)));
+        finalization.Stop().Unblock();
+
+        const auto result = f.Runtime.WaitFuture(alter, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto updated = f.CheckRow();
+        UNIT_ASSERT_C(updated.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_RUNNING, updated.DebugString());
+        UNIT_ASSERT(updated.GetCurrentExecutionId());
+        UNIT_ASSERT_VALUES_UNEQUAL(updated.GetCurrentExecutionId(), executionId);
+        UNIT_ASSERT_VALUES_EQUAL(updated.PreviousExecutionIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetPreviousExecutionIds(0), executionId);
+
+        const auto leases = f.ExecMetadata("SELECT execution_id FROM `.metadata/script_execution_leases`;");
+        TResultSetParser rows(leases.GetResultSet(0));
+        while (rows.TryNextRow()) {
+            UNIT_ASSERT_VALUES_UNEQUAL_C(rows.ColumnParser("execution_id").GetOptionalUtf8().value(), executionId,
+                "Previous execution still has a lease after successful ALTER");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), 1);
+    }
+
+    Y_UNIT_TEST(StopsExistingStreamingQueryDuringSecureScriptMigration) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Runtime.SetFastSimulatedTime(false);
+        const auto setSecure = [&](bool secure) {
+            f.Runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(secure);
+            f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());
+        };
+        setSecure(false);
+        f.Exec(f.CreateQuery());
+        f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)");
+        const auto executionId = f.CheckRow().GetCurrentExecutionId();
+        UNIT_ASSERT(executionId);
+
+        TBlockEvents<TEvTxUserProxy::TEvProposeTransaction> migration(f.Runtime, [](const auto& ev) {
+            const auto& scheme = ev->Get()->Record.GetTransaction().GetModifyScheme();
+            return scheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpModifyACL && scheme.GetModifyACL().GetName() == "script_executions";
+        });
+        setSecure(true);
+        f.WaitFor("script table ACL update in flight", [&] {
+            return !migration.empty();
+        });
+
+        bool cancelRequested = false;
+        auto cancelObserver = f.Runtime.AddObserver<TEvCancelScriptExecutionOperation>([&](const auto&) {
+            cancelRequested = true;
+        });
+        auto stop = f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE)");
+        f.WaitFor("cancellation submitted during migration", [&] {
+            return cancelRequested;
+        });
+        UNIT_ASSERT(!stop.HasValue());
+        migration.Unblock().Stop();
+
+        const auto result = f.Runtime.WaitFuture(stop, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto state = f.CheckRow();
+        UNIT_ASSERT_C(state.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_STOPPED, state.DebugString());
+        UNIT_ASSERT(!state.HasCurrentExecutionId());
+        UNIT_ASSERT_VALUES_EQUAL(state.PreviousExecutionIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(state.GetPreviousExecutionIds(0), executionId);
+        f.Exec("DROP STREAMING QUERY ContinuedQuery");
+        f.CheckDropped();
+    }
+
     Y_UNIT_TEST_QUAD(ContinuesPartiallyStartedStreamingExecution, ScriptError, RemoteOwner) {
         TContinuationTest f(true, RemoteOwner ? 2 : 1);
         TBlockEvents<TEvTrackOperationCompletion> tracking(f.Runtime);
         TBlockEvents<TEvKqp::TEvScriptRequest> starting(f.Runtime);
-        const TString query = TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery AS DO BEGIN "
-                                                  "INSERT INTO Source.`"
-                                               << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-                                               << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
+        const TString query = TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery" << TContinuationTest::QueryBody;
         if constexpr (RemoteOwner) {
             f.StartOnNode(query, f.RemoteOwnerNode());
         } else {
@@ -2197,9 +2337,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TTestActorRuntime::TEventObserverHolder failure;
         if constexpr (ScriptError) {
             failure = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvKqp::TEvScriptResponse(Ydb::StatusIds::BAD_REQUEST, { NYql::TIssue("Injected script creation failure") }), 0,
-                    ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(
+                    ev->Sender, ev->Recipient, NActors::NewEvent<TEvKqp::TEvScriptResponse>(Ydb::StatusIds::BAD_REQUEST,
+                                                   NYql::TIssues{ NYql::TIssue("Injected script creation failure") }), 0, ev->Cookie));
                 ev.Reset();
             });
         }

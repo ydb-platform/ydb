@@ -80,8 +80,16 @@ struct THealthState {
     // role establishment still permits an in-flight startup reply's send time.
     std::optional<TMonotonic> RolesChangedAt;
     std::map<TString, TCleanWindow> CleanSince;
-    // The mode of each endpoint's latest fresh reply.
-    std::map<TString, ESelfCheckMode> EndpointModes;
+    // A non-clean observation blocks older replies from seeding a new window.
+    std::map<TString, TMonotonic> CleanEvidenceFrom;
+    struct TObservedSelfCheck {
+        ESelfCheckMode Mode;
+        TMonotonic SentAt;
+    };
+    // Remember which fresh reply each endpoint has already contributed.
+    std::map<TString, TObservedSelfCheck> EndpointSelfChecks;
+    // A cached non-host fallback can become the only evidence on generation lag.
+    bool FallbackOnly = false;
     // SelfCheck has no generation. The fallback-failure rule admits only sends
     // started after observing the current generation, including at startup.
     std::optional<ui64> Generation;

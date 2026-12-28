@@ -66,7 +66,7 @@ async function manual(browser) {
   await until(async () => !(await byId(page, 'review-execute').isDisabled()) &&
     (await dialog.innerText()).includes('DISCONNECTED'), 'complete failover review displayed');
   assert.match(await dialog.innerText(), /DISCONNECTED/);
-  assert.match(await dialog.innerText(), /Zero data loss/i);
+  assert.match(await dialog.innerText(), /Verify application availability/i);
   assert.match(await dialog.innerText(), /grpc:\/\//);
   const generation = (await state(page)).view.generation;
   const exact = JSON.parse(await dialog.locator('details').filter({ has: page.locator('summary').filter({ hasText: /^Exact update \/ Copy CLI$/ }) }).locator('pre').first().textContent());
@@ -74,6 +74,14 @@ async function manual(browser) {
   await byId(page, 'review-cancel').click();
   assert.equal(await review.evaluate(element => element === document.activeElement), true, 'Cancel restores opener focus');
   await review.click();
+  const risk = page.locator('#acknowledge-database-risk');
+  await risk.waitFor();
+  const riskPanel = dialog.getByRole('region', {name: /Databases may become unavailable|Database availability could not be verified/});
+  assert.equal(await riskPanel.locator('#acknowledge-database-risk').count(), 1);
+  assert.equal(await risk.isChecked(), false);
+  await byId(page, 'review-execute').click();
+  assert.match(await page.locator('#review-status').innerText(), /Confirm the database availability risk/);
+  await risk.check();
   await byId(page, 'review-execute').click();
   await until(async () => {
     const current = await state(page);
@@ -187,10 +195,14 @@ function fixtures(original, count, expired = false) {
   data.decision = { kind: 'BLOCKED', reason: 'Fixture pending observation', blocker: 'NO_VIEW', plan: null, cli_command: null };
   data.decision_text = 'Actions blocked: Fixture pending observation';
   data.failover_action = { label: 'Review failover', available: false, reason: 'No Ready failover plan' };
+  const ageMs = expired ? 630000 : 3000;
+  const ttlMs = 30000;
+  const sampleAt = Date.parse(data.now) - ageMs;
+  const timestamp = ms => new Date(ms).toISOString().replace('.000Z', 'Z');
   data.cards = Array.from({ length: count }, (_, index) => {
     const name = `pile-${String(index + 1).padStart(2, '0')}`;
-    const evidence = { age_ms: expired ? 630000 : 3000, ttl_ms: 30000, expired,
-      expired_for_ms: expired ? 600000 : 0, sample_at: '2026-11-01T06:30:00Z', expires_at: '2026-11-01T06:30:30Z' };
+    const evidence = { age_ms: ageMs, ttl_ms: ttlMs, expired: ageMs >= ttlMs,
+      expired_for_ms: Math.max(0, ageMs - ttlMs), sample_at: timestamp(sampleAt), expires_at: timestamp(sampleAt + ttlMs) };
     const metadata = { verdict: index === 0 ? 'FAILED' : 'HEALTHY', reasons: ['Fixture evidence'],
       fallback_red: false, self_quorum: true, evidence: { ...evidence, source: 'controller_assessment' },
       assessment: expired ? 'expired' : 'available', down_since: null, confirmed: index === 0 };
@@ -210,10 +222,10 @@ function fixtures(original, count, expired = false) {
   data.last_known_piles = [];
   data.endpoints = [];
   data.view = { ...data.view, piles: data.cards.map(card => ({ name: card.name, state: card.state })) };
-  data.history = { rows: [{ id: 'fixture:1', at, type: 'view', generation: '42', origin: 'baseline',
+  data.history = { rows: [{ cursor: 'fixture:1', at, type: 'view', generation: '42', origin: 'baseline',
     summary: 'Observation baseline', origin_label: 'Baseline' },
-    { id: 'fixture:2', at: '2026-11-01T06:30:00Z', type: 'view', generation: '43', origin: 'external',
-      summary: 'Observed pile state transition', origin_label: 'External/unknown' }], coverage_gap: true, next_cursor: 'fixture:1' };
+    { cursor: 'fixture:2', at: '2026-11-01T06:30:00Z', type: 'view', generation: '43', origin: 'external',
+      summary: 'Observed pile state transition', origin_label: 'External/unknown' }], coverage_gap: true, next_cursor: 'fixture:2' };
   data.logs = { boot_id: 'fixture', rows: [{ id: 'fixture:1', at, level: 'info', message: 'Retained fixture log' }],
     coverage_gap: true, next_cursor: 'fixture:1', capture_level: 'info' };
   return data;
@@ -263,8 +275,17 @@ async function presentation(browser) {
       if (count > columns) assert.equal(boxes[columns].x, boxes[0].x, 'incomplete rows align left');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'no page horizontal overflow');
       assert.equal(await cards.first().evaluate(element => getComputedStyle(element).borderTopWidth), '2px');
-      await cards.last().scrollIntoViewIfNeeded();
-      assert.ok((await cards.last().boundingBox()).height > 0, 'last card reachable by vertical scroll');
+      const lastCard = cards.last();
+      await lastCard.scrollIntoViewIfNeeded();
+      const inView = await lastCard.evaluate(element => new Promise(resolve => {
+        const observer = new IntersectionObserver(([entry]) => {
+          observer.disconnect();
+          const { width, height } = entry.intersectionRect;
+          resolve(width > 0 && height > 0);
+        });
+        observer.observe(element);
+      }));
+      assert.ok(inView, 'last card reachable by vertical scroll');
       await byId(page, 'theme-select').selectOption('dark');
       const dark = await byId(page, 'logs-tail').evaluate(element => getComputedStyle(element).backgroundColor);
       await byId(page, 'theme-select').selectOption('light');
@@ -278,16 +299,18 @@ async function presentation(browser) {
   data.cards[2].name = data.cards[2].display_name = 'exact pile with <tags> & "quotes" ' + 'long-name-'.repeat(20);
   const { context, page } = await fixturePage(browser, data, { viewport: { width: 640, height: 800 } });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  await byId(page, 'pile-card').first().locator('.more summary').click();
+  const more = byId(page, 'pile-card').first().locator('.more summary');
+  await more.click();
   const disabled = byId(page, 'pile-card').first().locator('[data-action="switchover"]').first();
   assert.equal(await disabled.isDisabled(), true);
   const reasonId = await disabled.getAttribute('aria-describedby');
   assert.ok(reasonId, 'disabled action is linked to a reason');
   assert.match(await page.locator('#' + reasonId).innerText(), /Enable Manual/);
   const wrapper = disabled.locator('..');
-  await wrapper.focus();
-  assert.equal(await wrapper.getAttribute('tabindex'), '0', 'disabled reason is reachable by keyboard');
-  await byId(page, 'pile-card').first().locator('.more summary').click();
+  assert.equal(await wrapper.getAttribute('tabindex'), '0');
+  await more.press('Tab');
+  assert.equal(await wrapper.evaluate(element => element === document.activeElement), true, 'disabled reason is reachable by keyboard');
+  await more.click();
   const details = page.locator('[data-details]').first();
   await details.focus();
   await page.keyboard.press('Enter');
@@ -776,8 +799,18 @@ async function defaultInfoDebug(browser) {
     'captured Debug remains available for an explicit filter');
   await page.locator('#log-level').selectOption('debug');
   await until(async () => (await visibleLogRecords(page)).some(row => row.level === 'debug'), 'explicit Debug filter reveals captured records');
+  const infoReply = page.waitForResponse(response => {
+    const target = new URL(response.url());
+    return target.pathname === '/api/logs' && target.searchParams.get('level') === 'info' && !target.searchParams.get('after');
+  });
   await page.locator('#log-level').selectOption('info');
-  await until(async () => (await visibleLogRecords(page)).every(row => !['debug', 'trace'].includes(row.level)), 'Info filter hides previously loaded Debug rows');
+  const info = await (await infoReply).json();
+  const expectedCursor = info.rows.at(-1)?.cursor;
+  assert.ok(expectedCursor, 'Info+ response contains a retained record');
+  await until(async () => {
+    const rows = await visibleLogRecords(page);
+    return rows.some(row => row.cursor === expectedCursor) && rows.every(row => !['debug', 'trace'].includes(row.level));
+  }, 'Info filter restores retained records and hides previously loaded Debug rows');
   const retained = await (await page.request.get(url + '/api/logs?level=debug')).json();
   assert.ok(retained.rows.some(row => row.level === 'debug'), 'display filtering never deletes retained Debug records');
   await screenshot(page, 'debug-capture-info-hydrated');
@@ -801,6 +834,7 @@ async function canonicalPresentation(browser) {
   });
   const expected = {
     mode: snapshot.mode_text, decision: snapshot.decision_text, operation: snapshot.operation_details,
+    databases: snapshot.database_status.summary,
     cards: snapshot.cards.map(card => ({
       name: card.name, health: card.health_text, evidence: card.evidence_age_text, action: card.context_action
     }))
@@ -816,6 +850,7 @@ async function canonicalPresentation(browser) {
     await page.route('**/api/logs*', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot.logs) }));
     await page.goto(url);
     const actual = {
+      databases: await page.locator('#database-summary').textContent(),
       mode: await page.locator('#effective-mode').textContent(),
       decision: await page.locator('#decision-title').textContent(),
       operation: JSON.parse(await page.locator('#operation-json').textContent()),
@@ -856,9 +891,93 @@ async function canonicalLabels(browser) {
   const detail = JSON.parse(await canonicalRow.locator('pre').textContent());
   assert.equal(detail.message, data.logs.rows[0].message,
     'expanded log detail retains the original structured message');
+  await databaseRefresh(page, data);
   await context.close();
   await canonicalHistoryCoverage(browser);
   await compactDrawerReferences(browser);
+}
+
+async function databaseRefresh(page, data) {
+  data.database_revision = 'updated-copies';
+  data.database_expires_in_ms = 60000;
+  data.database_status = { summary: 'Updated database copies', databases: [{
+    path: '/Root/test', storage_owner: '/Root/shared', copies: [
+      { owner: '/Root/shared', pile: 'a', mode: 'BRIDGED', sync: 'SYNCED' },
+      { owner: '/Root/shared', pile: 'b', mode: 'BRIDGED', sync: 'PENDING' }
+    ]
+  }] };
+  const stateUrl = '**/api/state';
+  const serveReport = route => {
+    const { database_status, ...response } = data;
+    if (route.request().headers()['x-skipper-database-revision'] !== data.database_revision) {
+      response.database_status = database_status;
+    }
+    return route.fulfill({ json: response });
+  };
+  await page.route(stateUrl, serveReport);
+  const table = page.getByRole('table', { name: 'Databases' });
+  const database = table.getByRole('rowheader', { name: '/Root/test', exact: true });
+  await database.waitFor();
+  assert.equal(await database.getAttribute('rowspan'), '2');
+  assert.deepEqual(await table.locator('tbody tr').evaluateAll(rows =>
+    rows.map(row => Array.from(row.cells, cell => cell.textContent))), [
+    ['/Root/test', '/Root/shared', 'Bridge', 'a', 'Synchronised'],
+    ['/Root/shared', 'Bridge', 'b', 'Pending']
+  ]);
+  const stale = page.locator('#database-stale');
+  assert.equal(await stale.isVisible(), false);
+  await database.evaluate(cell => {
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  const stamp = '2026-11-01T05:30:00Z';
+  data.database_status.observed_at = stamp;
+  data.database_revision = 'new-observation';
+  await page.locator('#database-observed time[datetime="' + stamp + '"]').waitFor();
+  assert.equal(await page.evaluate(() => getSelection().toString()), '/Root/test',
+    'a healthy refresh preserves the selected path');
+
+  const kept = await table.getByRole('cell', { name: 'b', exact: true }).elementHandle();
+  const db = data.database_status.databases[0];
+  db.copies.shift();
+  db.copies[0].sync = 'SYNCED';
+  db.incomplete = true;
+  data.database_revision = 'removed-copy';
+  await table.getByText('/Root/test · Incomplete storage information').waitFor();
+  assert.equal(await database.getAttribute('rowspan'), '1');
+  assert.equal(await table.getByRole('cell', { name: 'a', exact: true }).count(), 0);
+  assert.equal(await kept.evaluate(cell => cell.isConnected && cell.nextElementSibling.textContent === 'Synchronised'), true,
+    'remaining copy retains its cells and displays its new status');
+
+  data.database_expires_in_ms = 1000;
+  const conditional = await page.waitForResponse(async response => response.url().endsWith('/api/state') &&
+    (await response.json()).database_expires_in_ms === 1000);
+  assert.equal(conditional.request().headers()['x-skipper-database-revision'], 'removed-copy');
+  assert.equal(Object.hasOwn(await conditional.json(), 'database_status'), false);
+  const failStatePoll = route => route.abort('failed');
+  await page.route('**/api/state', failStatePoll);
+  await stale.waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await database.isVisible(), true, 'last known rows remain visible after expiry');
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.locator('#copy-snapshot').click();
+  await until(async () => {
+    const text = await page.evaluate(() => navigator.clipboard.readText());
+    if (!text) return false;
+    const snapshot = JSON.parse(text);
+    if (snapshot.database_revision !== data.database_revision) return false;
+    assert.deepEqual(snapshot.database_status, data.database_status);
+    return true;
+  }, 'copied snapshot includes the database report after a conditional refresh');
+  data.database_revision = 'empty-directory';
+  data.database_expires_in_ms = null;
+  data.database_status = { summary: 'Empty database directory', databases: [] };
+  await page.unroute('**/api/state', failStatePoll);
+  await until(async () => await table.locator('tbody tr').count() === 0, 'old database copies disappear on refresh');
+  assert.equal(await stale.isVisible(), false, 'a current response clears the local warning');
+  await page.unroute(stateUrl, serveReport);
 }
 
 async function compactDrawerReferences(browser) {
@@ -1383,6 +1502,7 @@ async function freshEvidenceExpiresOnClock(browser) {
   const data = fixtures(await (await fetch(url + '/api/state')).json(), 2);
   const card = data.cards[1];
   card.evidence = { ...card.evidence, age_ms: 29500, ttl_ms: 30000, expired: false, expired_for_ms: 0 };
+  card.state_evidence = { ...card.evidence, age_ms: 1000 };
   card.assessment = 'available';
   card.verdict = 'HEALTHY';
   card.health_text = 'Healthy';
@@ -1405,6 +1525,8 @@ async function freshEvidenceExpiresOnClock(browser) {
   await page.clock.runFor(1000);
   assert.match(await target.locator('.health').textContent(), /Health unknown.*Expired just now/);
   assert.equal(await target.locator('[data-action="switchover"]').first().isDisabled(), true);
+  assert.equal(await target.locator('[data-action="switchover"]').first().locator('..')
+    .locator('.action-reason').textContent(), 'Fresh target assessment required');
   await page.clock.fastForward(60000);
   assert.match(await target.locator('.health').textContent(), /Health unknown.*expired 1 min ago/);
   await context.close();
@@ -1414,7 +1536,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
   const original = await (await fetch(url + '/api/state')).json();
   const html = await (await fetch(url)).text();
   for (const expiring of ['state_evidence', 'participation_evidence']) {
-    const data = fixtures(original, 4);
+    const data = fixtures(original, 5);
     data.incident = { active: false, piles: [] };
     const primary = data.cards[0];
     primary.verdict = primary.last_known_verdict = 'HEALTHY';
@@ -1428,7 +1550,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
     data.view.age_ms = stateEvidence.age_ms;
     data.view.evidence = structuredClone(stateEvidence);
     primary.state_evidence = structuredClone(stateEvidence);
-    for (const [index, state] of [[1, 'NOT_SYNCHRONIZED'], [2, 'DISCONNECTED'], [3, 'INACTIVE']]) {
+    for (const [index, state] of [[1, 'NOT_SYNCHRONIZED'], [2, 'NOT_SYNCHRONIZED'], [3, 'DISCONNECTED'], [4, 'INACTIVE']]) {
       const card = data.cards[index];
       card.state = state;
       card.state_current = true;
@@ -1442,8 +1564,9 @@ async function stage1ExclusionExpiresOnClock(browser) {
       card.evidence = { ...evidence(40000), source: 'controller_assessment' };
       card.last_known_assessment = { ...card.last_known_assessment, verdict: 'FAILED',
         assessment: 'expired', evidence: structuredClone(card.evidence), confirmed: false };
-      card.state_evidence = structuredClone(stateEvidence);
-      card.participation_evidence = { ...evidence(index === 1 && expiring !== 'participation_evidence' ? 1000 : 29500),
+      const localAge = index === 1 ? 28500 : 29500;
+      card.state_evidence = evidence(expiring === 'state_evidence' ? localAge : 1000);
+      card.participation_evidence = { ...evidence(expiring === 'participation_evidence' ? localAge : 1000),
         source: 'controller_participation' };
       card.context_action = state === 'DISCONNECTED' ? 'rejoin' : null;
     }
@@ -1463,7 +1586,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
     await page.route('**/api/state', route => route.abort());
     await page.route('**/api/logs*', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(data.logs) }));
     await page.goto(url);
-    const target = byId(page, 'pile-card').nth(1);
+    const target = byId(page, 'pile-card').nth(2);
     assert.equal(await target.locator('.health').textContent(), 'Not assessed');
     assert.equal(await target.evaluate(card => card.classList.contains('failed')), false);
     assert.equal(await target.locator('.alert-icon').isVisible(), false);
@@ -1475,7 +1598,7 @@ async function stage1ExclusionExpiresOnClock(browser) {
     assert.equal(await byId(page, 'pile-card').first().locator('.last-known').textContent(),
       expiring === 'state_evidence' ? 'Last known: HEALTHY' : '',
       'state expiry retains the last known health');
-    for (const index of [2, 3]) {
+    for (const index of [3, 4]) {
       const excluded = byId(page, 'pile-card').nth(index);
       assert.equal(await excluded.locator('.health').textContent(), 'Not assessed', 'lifecycle exclusion survives local TTL');
       assert.equal(await excluded.evaluate(card => card.classList.contains('failed')), false);
@@ -1485,7 +1608,15 @@ async function stage1ExclusionExpiresOnClock(browser) {
     assert.equal(await target.evaluate(card => card.classList.contains('failed')), true, 'retained failure restores the incident border');
     assert.equal(await target.locator('.alert-icon').isVisible(), true, 'retained failure restores the incident icon');
     assert.equal(await page.locator('#incident-strip').evaluate(strip => strip.classList.contains('incident')), true);
-    assert.equal(await page.locator('#incident-piles').textContent(), 'Affected piles: ' + data.cards[1].name);
+    const incidentPiles = page.locator('#incident-piles');
+    assert.equal(await incidentPiles.textContent(), 'Affected piles: ' + data.cards[2].name);
+    await page.clock.runFor(999);
+    assert.equal(await incidentPiles.textContent(), 'Affected piles: ' + data.cards[2].name);
+    await page.locator('#view-evidence').dispatchEvent('click');
+    assert.equal(await page.locator('#evidence-content h2').textContent(), data.cards[2].name,
+      'the drawer follows the displayed pile until the next banner refresh');
+    await page.clock.runFor(1);
+    assert.equal(await incidentPiles.textContent(), 'Affected piles: ' + data.cards[1].name + ', ' + data.cards[2].name);
     await context.close();
   }
 }
@@ -1628,14 +1759,14 @@ async function reviewRace(browser) {
     };
     const { context, page } = await fixturePage(browser, data, { viewport: { width: 1280, height: 800 } });
     const held = deferred();
-    const requested = deferred();
+    let requested = false;
     const executions = [];
     await page.route('**/api/plans', async route => {
       const request = route.request().postDataJSON();
       const target = request.target_pile;
       assert.ok(['pile-02', 'pile-03'].includes(target));
       if (target === 'pile-02') {
-        requested.resolve();
+        requested = true;
         await held.promise;
       }
       const before = Object.fromEntries(data.cards.map(card => [card.name, card.state]));
@@ -1651,19 +1782,23 @@ async function reviewRace(browser) {
       executions.push(route.request().postDataJSON().plan_id);
       return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ operation_id: 'fixture-operation' }) });
     });
-    await page.locator('[data-action="switchover"][data-pile-name="pile-02"]').first().click();
-    await requested.promise;
-    await byId(page, 'review-cancel').click();
-    if (replacement === 'another-plan') {
-      await page.locator('[data-action="switchover"][data-pile-name="pile-03"]').first().click();
-      await until(async () => (await page.locator('#review-body').innerText()).includes('Fixture switchover pile-03'), 'replacement plan B displayed');
-    } else {
-      await byId(page, 'auto-mode').click();
-      await until(async () => await page.locator('#review-title').innerText() === 'Enable Auto mode', 'replacement Auto review');
+    let oldResponse;
+    try {
+      await page.locator('[data-action="switchover"][data-pile-name="pile-02"]').first().click();
+      await until(() => requested, 'review race ' + replacement + ': POST /api/plans for pile-02');
+      await byId(page, 'review-cancel').click();
+      if (replacement === 'another-plan') {
+        await page.locator('[data-action="switchover"][data-pile-name="pile-03"]').first().click();
+        await until(async () => (await page.locator('#review-body').innerText()).includes('Fixture switchover pile-03'), 'replacement plan B displayed');
+      } else {
+        await byId(page, 'auto-mode').click();
+        await until(async () => await page.locator('#review-title').innerText() === 'Enable Auto mode', 'replacement Auto review');
+      }
+      oldResponse = page.waitForResponse(response => response.url().endsWith('/api/plans') &&
+        response.request().postDataJSON().target_pile === 'pile-02');
+    } finally {
+      held.resolve();
     }
-    const oldResponse = page.waitForResponse(response => response.url().endsWith('/api/plans') &&
-      response.request().postDataJSON().target_pile === 'pile-02');
-    held.resolve();
     await (await oldResponse).finished();
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     if (replacement === 'another-plan') {
@@ -1701,8 +1836,8 @@ async function reviewAlternates(browser) {
   await card.locator('[data-action="take_offline"]').click();
   const offline = await (await offlineResponse).json();
   await until(async () => !(await byId(page, 'review-execute').isDisabled()), 'take offline review ready');
-  assert.match(await dialog.innerText(), /Zero data loss\. Application availability is not guaranteed\./,
-    'the durability statement explicitly distinguishes application availability');
+  assert.match(await dialog.innerText(), /Verify application availability/,
+    'the review asks the operator to verify application availability');
   assert.match(await dialog.innerText(), /After this change: no alternate synchronized pile remains for failover\./);
   assert.deepEqual(offline.alternate_synchronized_pile_names, []);
   assert.equal(offline.alternate_synchronized_piles, 0);
@@ -1745,6 +1880,8 @@ async function time(browser) {
   const original = await (await fetch(url + '/api/state')).json();
   for (const timezoneId of ['Europe/Belgrade', 'America/New_York', 'UTC']) {
     const data = fixtures(original, 2, true);
+    data.database_revision = 'timezone-fixture';
+    data.database_status.observed_at = '2026-11-01T05:30:00Z';
     const { context, page } = await fixturePage(browser, data, { timezoneId, locale: 'en-GB', viewport: { width: 1280, height: 800 } });
     assert.match(await page.locator('body').innerText(), /expired 10 min ago/i);
     assert.match(await page.locator('body').innerText(), new RegExp(timezoneId.replace('/', '\\/')));
@@ -1752,6 +1889,9 @@ async function time(browser) {
     assert.ok(raw.every(value => /Z$/.test(value)), 'UTC remains canonical in datetime attributes');
     const first = await page.locator('time[datetime="2026-11-01T05:30:00Z"]').first().innerText();
     const second = await page.locator('time[datetime="2026-11-01T06:30:00Z"]').first().innerText();
+    const observed = page.locator('#database-observed time');
+    assert.equal(await observed.getAttribute('datetime'), data.database_status.observed_at);
+    assert.equal(await observed.textContent(), first);
     if (timezoneId === 'America/New_York') {
       assert.match(first, /01:30:00.*GMT-4/);
       assert.match(second, /01:30:00.*GMT-5/);

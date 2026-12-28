@@ -29,7 +29,6 @@
 
 #include <ydb/public/api/grpc/draft/ydb_ymq_v1.pb.h>
 
-#include <ydb/core/client/server/grpc_base.h>
 #include <ydb/core/grpc_services/rpc_calls.h>
 
 #include <ydb/library/grpc/server/grpc_server.h>
@@ -61,7 +60,7 @@ namespace NKikimr::NSqsTopic::V1 {
         TMaybe<TString> MessageGroupId;
         TMaybe<TString> MessageDeduplicationId;
         std::unordered_multimap<TString, TString> Attributes;
-        int DelaySeconds{};
+        std::optional<TDuration> Delay;
         TString BatchId;
 
         size_t BatchIndex{};
@@ -143,7 +142,7 @@ namespace NKikimr::NSqsTopic::V1 {
                             ? toOptional(std::move(item.MessageDeduplicationId))
                             : std::nullopt,
                         .Attributes = std::move(item.Attributes),
-                        .Delay = TDuration::Seconds(item.DelaySeconds),
+                        .Delay = item.Delay,
                     });
                 }
             }
@@ -400,7 +399,9 @@ namespace NKikimr::NSqsTopic::V1 {
             item.Attributes = std::move(attributes);
             item.MD5OfMessageAttributes = std::move(md5);
         }
-        item.DelaySeconds = request.delay_seconds();
+        if (request.has_delay_seconds()) {
+            item.Delay = TDuration::Seconds(request.delay_seconds());
+        }
         item.BatchIndex = 0;
         item.BatchId = GetBatchId(request);
         return item;

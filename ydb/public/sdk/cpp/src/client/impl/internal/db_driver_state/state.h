@@ -8,6 +8,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/common_client/ssl_credentials.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/core_facility/core_facility.h>
 
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 
@@ -39,8 +40,11 @@ public:
     );
 
     NThreading::TFuture<void> DiscoveryCompleted() const;
+    void RefreshDiscovery();
 
-    void SignalDiscoveryCompleted();
+    NThreading::TFuture<TPlainStatus> RequestDiscovery(bool force = false);
+    void StartDiscovery();
+    void StopDiscovery();
     void InitCredentials(std::shared_ptr<ICredentialsProviderFactory> credentialsProviderFactory);
     std::shared_ptr<ICredentialsProvider> GetCredentialsProvider() const;
 
@@ -73,6 +77,17 @@ public:
     NThreading::TPromise<void> DiscoveryCompletedPromise;
 
 private:
+    void RunDiscovery(const NYdbGrpc::IQueueClientContextPtr& lifetime);
+    void WakeDiscovery();
+    TListEndpointsResult ApplyDiscovery(TListEndpointsResult snapshot);
+
+    std::mutex DiscoveryMutex_;
+    std::condition_variable DiscoveryWake_;
+    std::weak_ptr<NYdbGrpc::IQueueClientContext> DiscoveryContext_;
+    NThreading::TPromise<TPlainStatus> DiscoveryRequest_;
+    bool ExplicitDiscoveryInFlight_ = false;
+    TDeadline::TimePoint NextDemandAt_ = TDeadline::TimePoint::min();
+
     struct TCredentials {
         std::shared_ptr<ICredentialsProvider> Provider;
     };
@@ -100,7 +115,7 @@ class TDbDriverStateTracker {
         }
     };
 public:
-    TDbDriverStateTracker(IInternalClient* client);
+    explicit TDbDriverStateTracker(IInternalClient* client);
     using TNotificationCbRunner = std::function<NThreading::TFuture<void>(TDbDriverState::TCb& cb)>;
 
     TDbDriverState::TPtr GetDriverState(

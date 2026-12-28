@@ -70,7 +70,7 @@ TExprNode::TPtr ApplyPeephole(TExprNode::TPtr input, TExprNode::TPtr lambdaArg, 
     .Done();
     // clang-format on
 
-    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO OLAP FILTER] Before peephole: " << KqpExprToPrettyString(olapPredicateClosure, ctx.ExprCtx);
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO OLAP FILTER] Before peephole: " << KqpExprToPrettyString(olapPredicateClosure, ctx.ExprCtx, ctx.KqpCtx.Config->GetEnableCompilerOptimizations());
 
     TPeepholeSettings peepholeSettings;
     peepholeSettings.WithFinalStageRules = false;
@@ -83,7 +83,7 @@ TExprNode::TPtr ApplyPeephole(TExprNode::TPtr input, TExprNode::TPtr lambdaArg, 
         Y_ENSURE(false, "Peephole failed.");
     }
     Y_ENSURE(afterPeephole);
-    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO OLAP FILTER] After peephole: " << KqpExprToPrettyString(TExprBase(afterPeephole), ctx.ExprCtx);
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO OLAP FILTER] After peephole: " << KqpExprToPrettyString(TExprBase(afterPeephole), ctx.ExprCtx, ctx.KqpCtx.Config->GetEnableCompilerOptimizations());
     return TExprBase(afterPeephole).Cast<TKqpPredicateClosure>().Lambda().Ptr();
 }
 
@@ -239,6 +239,12 @@ TIntrusivePtr<IOperator> TPushOlapFilterRule::SimpleMatchAndApply(const TIntrusi
 
             YQL_ENSURE(predicateTree.IsValid(), "Collected OLAP predicates are invalid");
             auto [pushable, remaining] = SplitForPartialPushdown(predicateTree, true);
+            if (!remaining.empty()) {
+                // Peephole can split one predicate into several conjuncts. Keep the original predicate
+                // unless the whole rewritten expression can be pushed, without appending its fragments.
+                remainingAfterApply.push_back(predicateExprHolder);
+                continue;
+            }
             for (const auto& predicate : pushable) {
                 if (predicate.CanBePushed) {
                     auto pred = PredicatePushdown(TExprBase(predicate.ExprNode), lArg.Ref(), ctx.ExprCtx, input->Pos, applyPushdownOptions);
@@ -248,11 +254,6 @@ TIntrusivePtr<IOperator> TPushOlapFilterRule::SimpleMatchAndApply(const TIntrusi
                     TFilterOpsLevels pred(expr);
                     pushedPredicates.emplace_back(pred);
                 }
-            }
-            if (remaining.size()) {
-                Y_ENSURE(remaining.size() == 1);
-                // Use an original expr node if we cannot push to cs.
-                remainingAfterApply.push_back(predicateExprHolder);
             }
         }
         remaining = std::move(remainingAfterApply);
@@ -298,7 +299,7 @@ TIntrusivePtr<IOperator> TPushOlapFilterRule::SimpleMatchAndApply(const TIntrusi
             .Build()
         .Done();
     // clang-format on
-    YQL_CLOG(TRACE, ProviderKqp) << "Pushed OLAP lambda: " << KqpExprToPrettyString(newOlapFilterLambda, ctx.ExprCtx);
+    YQL_CLOG(TRACE, ProviderKqp) << "Pushed OLAP lambda: " << KqpExprToPrettyString(newOlapFilterLambda, ctx.ExprCtx, ctx.KqpCtx.Config->GetEnableCompilerOptimizations());
 
     // Preserve the original ID-bound predicate for statistics.
     auto originalPredicate = read->OriginalPredicate;

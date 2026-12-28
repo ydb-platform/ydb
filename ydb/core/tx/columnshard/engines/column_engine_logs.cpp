@@ -12,6 +12,7 @@
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/common/limits.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
+#include <ydb/core/tx/columnshard/counters/tablet_counters.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
 #include <ydb/core/tx/columnshard/engines/reader/common/description.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/probes.h>
@@ -116,7 +117,7 @@ private:
             }
 
             // nonconflicting: visible in the snapshot or own portions
-            auto nonconflicting = portion->IsVisible(Snapshot, true) || (OwnPortions.has_value() && OwnPortions->contains(writeId));
+            auto nonconflicting = portion->IsVisible(Snapshot) || (OwnPortions.has_value() && OwnPortions->contains(writeId));
             auto conflicting = !nonconflicting;
 
             if (nonconflicting && !WithNonconflicting || conflicting && !WithConflicting) {
@@ -147,7 +148,7 @@ private:
                 continue;
             }
 
-            auto nonconflicting = portion->IsVisible(Snapshot, true);
+            auto nonconflicting = portion->IsVisible(Snapshot);
             auto conflicting = !nonconflicting;
 
             // take compacted portions only if all the records are visible in the snapshot
@@ -188,7 +189,7 @@ private:
                 return true;
             }
 
-            auto nonconflicting = portion->IsVisible(Snapshot, true);
+            auto nonconflicting = portion->IsVisible(Snapshot);
             auto conflicting = !nonconflicting;
 
             // take compacted portions only if all the records are visible in the snapshot
@@ -245,14 +246,14 @@ private:
 TColumnEngineForLogs::TColumnEngineForLogs(const ui64 tabletId, const std::shared_ptr<TSchemaObjectsCache>& schemaCache,
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
     const std::shared_ptr<IStoragesManager>& storagesManager, const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema,
-    const std::shared_ptr<NColumnShard::TPortionIndexStats>& counters)
-    : GranulesStorage(std::make_shared<TGranulesStorage>(SignalCounters, dataAccessorsManager, storagesManager))
+    const std::shared_ptr<NColumnShard::TShardDataStats>& dataStats)
+    : GranulesStorage(std::make_shared<TGranulesStorage>(SignalCounters, dataAccessorsManager, storagesManager, dataStats))
     , DataAccessorsManager(dataAccessorsManager)
     , StoragesManager(storagesManager)
     , SchemaObjectsCache(schemaCache)
     , VersionedSchemas(presetId, StoragesManager, schemaCache)
     , TabletId(tabletId)
-    , Counters(counters)
+    , DataStats(dataStats)
     , LastPortion(0)
     , LastGranule(0)
 {
@@ -263,14 +264,14 @@ TColumnEngineForLogs::TColumnEngineForLogs(const ui64 tabletId, const std::share
 TColumnEngineForLogs::TColumnEngineForLogs(const ui64 tabletId, const std::shared_ptr<TSchemaObjectsCache>& schemaCache,
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
     const std::shared_ptr<IStoragesManager>& storagesManager, const TSnapshot& snapshot, TIndexInfo&& schema,
-    const std::shared_ptr<NColumnShard::TPortionIndexStats>& counters)
-    : GranulesStorage(std::make_shared<TGranulesStorage>(SignalCounters, dataAccessorsManager, storagesManager))
+    const std::shared_ptr<NColumnShard::TShardDataStats>& dataStats)
+    : GranulesStorage(std::make_shared<TGranulesStorage>(SignalCounters, dataAccessorsManager, storagesManager, dataStats))
     , DataAccessorsManager(dataAccessorsManager)
     , StoragesManager(storagesManager)
     , SchemaObjectsCache(schemaCache)
     , VersionedSchemas(schema.GetPresetId(), StoragesManager, schemaCache)
     , TabletId(tabletId)
-    , Counters(counters)
+    , DataStats(dataStats)
     , LastPortion(0)
     , LastGranule(0)
 {
@@ -281,7 +282,6 @@ TColumnEngineForLogs::TColumnEngineForLogs(const ui64 tabletId, const std::share
 void TColumnEngineForLogs::InitDerivedState() {
     YDB_LOG_VERIFY(SchemaObjectsCache);
     ActualizationController = std::make_shared<NActualizer::TController>();
-    Counters->SetSmallBlobThresholdBytes(StoragesManager->GetDefaultOperator()->GetSmallBlobThresholdBytes());
 }
 
 void TColumnEngineForLogs::RegisterSchemaVersion(
@@ -420,48 +420,49 @@ void TColumnEngineForLogs::RegisterOldSchemaVersion(const TSnapshot& snapshot, c
 }
 
 std::shared_ptr<ITxReader> TColumnEngineForLogs::BuildLoader(
-    const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, std::vector<TPortionAddress>&& uncommittedPortions) {
+    const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, std::vector<TPortionAddress>&& uncommittedPortions, const bool loadPortions) {
     auto result = std::make_shared<TTxCompositeReader>("column_engines");
     result->AddChildren(std::make_shared<NEngineLoading::TEngineCountersReader>("counters", this, dsGroupSelector));
     result->AddChildren(std::make_shared<NEngineLoading::TEngineShardingInfoReader>("sharding_info", this, dsGroupSelector));
     result->AddChildren(std::make_shared<NEngineLoading::TEngineUncommittedPortionsReader>(
         "uncommitted_portions", this, dsGroupSelector, std::move(uncommittedPortions)));
-    if (GranulesStorage->GetTables().size()) {
+    if (loadPortions && GranulesStorage->GetTables().size()) {
         auto granules = std::make_shared<TTxCompositeReader>("granules");
         for (auto&& i : GranulesStorage->GetTables()) {
-            granules->AddChildren(i.second->BuildLoader(dsGroupSelector, GetVersionedIndex()));
+            granules->AddChildren(i.second->BuildLoader(dsGroupSelector, *this));
         }
         result->AddChildren(granules);
     }
-    result->AddChildren(std::make_shared<NEngineLoading::TEngineLoadingFinish>("finish", this));
+    result->AddChildren(std::make_shared<NEngineLoading::TEngineLoadingFinish>("finish", this, loadPortions));
     return result;
 }
 
-bool TColumnEngineForLogs::FinishLoading() {
-    for (const auto& [pathId, spg] : GranulesStorage->GetTables()) {
-        for (const auto& [_, portionInfo] : spg->GetPortions()) {
-            Counters->AddPortion(*portionInfo);
-            if (portionInfo->HasRemoveSnapshot()) {
-                AddCleanupPortion(portionInfo);
-            }
-        }
-        spg->SetLoadedKeyRanges(TLoadedKeyRanges::BuildEverything());
-
-        for (const auto& [_, portion] : spg->GetPortions()) {
-            if (portion->GetPortionType() == EPortionType::Written) {
-                LastInsertWriteId =
-                    std::max(LastInsertWriteId, (ui64)std::static_pointer_cast<TWrittenPortionInfo>(portion)->GetInsertWriteId());
-            }
-        }
-        for (const auto& [insertWriteId, _] : spg->GetInsertedPortions()) {
-            LastInsertWriteId = std::max(LastInsertWriteId, (ui64)insertWriteId);
+bool TColumnEngineForLogs::FinishLoading(const bool portionsLoaded) {
+    if (portionsLoaded) {
+        for (const auto& [_, granule] : GranulesStorage->GetTables()) {
+            granule->SetLoadedKeyRanges(TLoadedKeyRanges::BuildEverything());
         }
     }
+    AllPortionsLoaded = portionsLoaded || GranulesStorage->GetTables().empty();
 
     Y_ABORT_UNLESS(!(LastPortion >> 63), "near to int overflow");
     Y_ABORT_UNLESS(!(LastGranule >> 63), "near to int overflow");
     Y_ABORT_UNLESS(!(LastInsertWriteId >> 63), "near to int overflow");
     return true;
+}
+
+void TColumnEngineForLogs::AddPortionLoadedOnStart(TGranuleMeta& granule, const TPortionInfo::TPtr& portion) {
+    granule.UpsertPortionOnLoad(portion);
+    if (portion->IsCommitted()) {
+        RegisterPortion(portion);
+    }
+}
+
+void TColumnEngineForLogs::AddPortionsLoadedInBatch(
+    const TInternalPathId pathId, const std::vector<TPortionInfo::TPtr>& portions, TLoadedKeyRanges&& loadedKeyRanges) {
+    for (const auto& portion : GetGranulePtrVerified(pathId)->AddPortionsLoadedInBatch(portions, std::move(loadedKeyRanges))) {
+        RegisterPortion(portion);
+    }
 }
 
 void TColumnEngineForLogs::PrefetchPortionsMetadata() {
@@ -584,14 +585,38 @@ std::shared_ptr<TCleanupTablesColumnEngineChanges> TColumnEngineForLogs::StartCl
     return changes;
 }
 
+std::vector<std::pair<TInternalPathId, TSnapshot>> TColumnEngineForLogs::CollectTruncateMarkersForCleanup(
+    const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const {
+    constexpr ui32 maxTruncatesCount = 1000;
+    std::vector<std::pair<TInternalPathId, TSnapshot>> result;
+    for (const auto& [pathId, granule] : GetTables()) {
+        if (granule->GetTruncates().empty() || !granule->GetLoadedKeyRanges().CoversAll()) {
+            continue;
+        }
+        for (const auto& truncate : granule->GetTruncates()) {
+            if (truncate > lastCompletedTx || snapshotHolders.CouldUseTruncate(pathId, truncate)) {
+                break;
+            }
+            if (CleanupPortions.contains(truncate.GetPlanInstant())) {
+                continue;
+            }
+            result.emplace_back(pathId, truncate);
+            if (result.size() == maxTruncatesCount) {
+                return result;
+            }
+        }
+    }
+    return result;
+}
+
 std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::StartCleanupPortions(const ISnapshotHolders& snapshotHolders,
-    const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept {
+    const TSnapshot& lastCompletedTx, const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
+    const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept {
     YDB_LOG_VERIFY(dataLocksManager);
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
         {"event", "StartCleanup"},
         {"portionsCount", CleanupPortions.size()});
     std::shared_ptr<TCleanupPortionsColumnEngineChanges> changes = std::make_shared<TCleanupPortionsColumnEngineChanges>(StoragesManager);
-    // Add all portions from dropped paths
     ui64 portionsCount = 0;
     ui64 chunksCount = 0;
     ui32 skipLocked = 0;
@@ -602,6 +627,7 @@ std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::Start
     const auto minSnapshotForNewReads = snapshotHolders.GetMinSnapshotForNewReads();
     const TInstant minPlanStepForNewReads = minSnapshotForNewReads.GetPlanInstant();
     changes->SetMinSnapshotForNewReads(minSnapshotForNewReads);
+    changes->SetTruncateMarkersToDrop(CollectTruncateMarkersForCleanup(snapshotHolders, lastCompletedTx));
     for (auto it = CleanupPortions.begin(); !limitExceeded && it != CleanupPortions.end();) {
         auto& [removePlanStep, portions] = *it;
         if (minPlanStepForNewReads < removePlanStep) {
@@ -703,11 +729,17 @@ std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::Start
             skipLocked, portionsCount, chunksCount, limitExceeded, maxPortionsCount, maxChunksCount);
     }
 
-    if (changes->GetPortionsToAccess().empty()) {
+    if (changes->GetPortionsToAccess().empty() && changes->GetTruncateMarkersToDrop().empty()) {
         return nullptr;
     }
 
     return changes;
+}
+
+NActualizer::TTieringProcessContext TColumnEngineForLogs::CreateActualizationContext(
+    const std::shared_ptr<NDataLocks::TManager>& locks, ui64 memoryLimit) const {
+    return NActualizer::TTieringProcessContext(
+        memoryLimit, TSaverContext(StoragesManager), locks, GetVersionedIndex(), SignalCounters, ActualizationController);
 }
 
 std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::StartTtl(const THashMap<TInternalPathId, TTiering>& pathEviction,
@@ -734,7 +766,9 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::Star
     }
 
     if (ActualizationStarted) {
-        NActors::TLogContextGuard logGuard = TLogContextBuilder::Build()("queue", "ttl")("external_count", pathEviction.size());
+        YDB_LOG_CREATE_CONTEXT(
+            {"queue", "ttl"},
+            {"externalCount", pathEviction.size()});
         for (auto&& i : GranulesStorage->GetTables()) {
             if (pathEviction.contains(i.first)) {
                 continue;
@@ -763,19 +797,15 @@ std::vector<std::shared_ptr<TTTLColumnEngineChanges>> TColumnEngineForLogs::Star
     return result;
 }
 
-bool TColumnEngineForLogs::ApplyChangesOnTxCreate(std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept {
-    TFinalizationContext context(LastGranule, LastPortion, snapshot);
+bool TColumnEngineForLogs::ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges,
+    const TSnapshot& commitSnapshot, const TSnapshot& lastPlannedSnapshot) noexcept {
+    TFinalizationContext context(LastGranule, LastPortion, commitSnapshot);
     indexChanges->Compile(context);
-    return true;
-}
-
-bool TColumnEngineForLogs::ApplyChangesOnExecute(
-    IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> /*indexChanges*/, const TSnapshot& snapshot) noexcept {
     db.WriteCounter(LAST_PORTION, LastPortion);
     db.WriteCounter(LAST_GRANULE, LastGranule);
 
-    if (LastSnapshot < snapshot) {
-        LastSnapshot = snapshot;
+    if (LastSnapshot < lastPlannedSnapshot) {
+        LastSnapshot = lastPlannedSnapshot;
         db.WriteCounter(LAST_PLAN_STEP, LastSnapshot.GetPlanStep());
         db.WriteCounter(LAST_TX_ID, LastSnapshot.GetTxId());
     }
@@ -787,27 +817,35 @@ void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionInfo>& po
     YDB_LOG_VERIFY(portionInfo);
     auto granule = GetGranulePtrVerified(portionInfo->GetPathId());
     YDB_LOG_VERIFY(!granule->GetPortionOptional(portionInfo->GetPortionId()));
-    Counters->AddPortion(*portionInfo);
     granule->AppendPortion(portionInfo);
-    if (portionInfo->HasRemoveSnapshot()) {
-        AddCleanupPortion(portionInfo);
-    }
+    RegisterPortion(portionInfo);
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));
+    OnPortionAdded(portionInfo->GetPortionId());
 }
 
 void TColumnEngineForLogs::AppendPortion(const std::shared_ptr<TPortionDataAccessor>& portionInfo) {
     TInstant appendPortionStart = TAppData::TimeProvider->Now();
     auto granule = GetGranulePtrVerified(portionInfo->GetPortionInfo().GetPathId());
     YDB_LOG_VERIFY(!granule->GetPortionOptional(portionInfo->GetPortionInfo().GetPortionId()));
-    Counters->AddPortion(portionInfo->GetPortionInfo());
     granule->AppendPortion(portionInfo);
-    if (portionInfo->GetPortionInfo().HasRemoveSnapshot()) {
-        AddCleanupPortion(portionInfo->GetPortionInfoPtr());
-    }
+    RegisterPortion(portionInfo->GetPortionInfoPtr());
     SignalCounters.OnPortionAdded((TAppData::TimeProvider->Now() - appendPortionStart));
 }
 
-bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo, bool updateStats) {
+void TColumnEngineForLogs::DeactivatePortionOnComplete(
+    const TPortionInfo::TConstPtr& portion, const TSnapshot& snapshot, const NColumnShard::TTabletCountersHandle* counters) {
+    if (counters) {
+        counters->IncCounter(NColumnShard::COUNTER_PORTIONS_DEACTIVATED);
+        counters->IncCounter(NColumnShard::COUNTER_BYTES_DEACTIVATED, portion->GetTotalBlobBytes());
+        counters->IncCounter(NColumnShard::COUNTER_RAW_BYTES_DEACTIVATED, portion->GetTotalRawBytes());
+    }
+    ModifyPortionOnComplete(portion, [&](const TPortionInfo::TPtr& info) {
+        info->SetRemoveSnapshot(snapshot);
+    });
+    AddCleanupPortion(portion);
+}
+
+bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
     const ui64 portion = portionInfo.GetPortionId();
     auto& spg = MutableGranuleVerified(portionInfo.GetPathId());
     auto p = spg.GetPortionOptional(portion);
@@ -818,10 +856,7 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo, bool up
             {"tabletId", TabletId});
         return false;
     } else {
-        if (updateStats) {
-            Counters->RemovePortion(*p);
-        }
-        Y_ABORT_UNLESS(spg.ErasePortion(portion));
+        Y_ABORT_UNLESS(spg.ErasePortionOnComplete(portion));
         return true;
     }
 }
@@ -853,9 +888,7 @@ bool TColumnEngineForLogs::AreAllPortionsLoaded(const std::optional<TInternalPat
         const auto granule = GetGranuleOptional(*pathId);
         return !granule || granule->GetLoadedKeyRanges().CoversAll();
     }
-    return std::all_of(GetTables().begin(), GetTables().end(), [](const auto& table) {
-        return table.second->GetLoadedKeyRanges().CoversAll();
-    });
+    return AllPortionsLoaded;
 }
 
 bool TColumnEngineForLogs::StartActualization(const THashMap<TInternalPathId, TTiering>& specialPathEviction) {
@@ -917,27 +950,6 @@ void TColumnEngineForLogs::DoRegisterTable(const TInternalPathId pathId, TLoaded
         g->StartActualizationIndex();
         g->RefreshScheme();
     }
-}
-
-bool TColumnEngineForLogs::TestingLoad(IDbWrapper& db) {
-    {
-        TMemoryProfileGuard g("TTxInit/LoadShardingInfo");
-        if (!MutableVersionedIndex().LoadShardingInfo(db)) {
-            return false;
-        }
-    }
-
-    {
-        auto guard = GranulesStorage->GetStats()->StartPackModification();
-        for (auto&& [_, i] : GranulesStorage->GetTables()) {
-            i->TestingLoad(db, MutableVersionedIndex());
-        }
-        if (!LoadCounters(db)) {
-            return false;
-        }
-        FinishLoading();
-    }
-    return true;
 }
 
 bool TColumnEngineForLogs::LoadCounters(IDbWrapper& db) {

@@ -41,6 +41,8 @@ private:
     }
 
 public:
+    static constexpr ui32 MinBitSize = BitsInItem;
+
     TArrayPower2BitsStorage(ui32 bitSize)
         : DataSize(bitSize / BitsInItem)
         , Data(new ui64[DataSize])
@@ -78,6 +80,10 @@ public:
     }
 
     TArrayPower2BitsStorage Fold(ui32 times) const;
+    double EstimateFalsePositiveProbability(ui32 hashesCount) const;
 };
+
+TArrayPower2BitsStorage TrimBloomBitsStorageForFalsePositiveProbability(
+    TArrayPower2BitsStorage storage, ui64 requestedBits, ui32 hashesCount, double falsePositiveProbability);
 
 }   // namespace NKikimr::NOlap::NIndexes

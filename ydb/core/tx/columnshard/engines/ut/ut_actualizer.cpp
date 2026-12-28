@@ -1,9 +1,14 @@
+#include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
 #include <ydb/core/tx/columnshard/engines/changes/actualization/construction/context.h>
+#include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/versioned_index.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/scheme/scheme.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/tiering/tiering.h>
+#include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 #include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -22,16 +27,20 @@ const TString Tier2 = NColumnShard::NTiers::TExternalStorageId("/Root/tier2").Ge
 const TDuration Tier1EvictAfter = TDuration::Hours(1);
 const TDuration Tier2EvictAfter = TDuration::Hours(2);
 
-TIndexInfo MakeTestIndexInfo(const std::shared_ptr<TSchemaObjectsCache>& cache, const ui64 version, const bool schemeNeedActualization,
-    const bool tieringNeedActualization = false) {
+NKikimrSchemeOp::TColumnTableSchema MakeTestSchema(const ui64 version, const bool schemeNeedActualization, const bool tieringNeedActualization) {
     NKikimrSchemeOp::TColumnTableSchema proto;
     *proto.MutableColumns()->Add() = NArrow::NTest::TTestColumn("pk", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)).CreateColumn(PkColumnId);
     proto.AddKeyColumnNames("pk");
     proto.SetVersion(version);
     proto.MutableOptions()->SetSchemeNeedActualization(schemeNeedActualization);
     proto.MutableOptions()->SetTieringNeedActualization(tieringNeedActualization);
+    return proto;
+}
 
-    auto result = TIndexInfo::BuildFromProto(version, proto, TTestStoragesManager::GetInstance(), cache);
+TIndexInfo MakeTestIndexInfo(const std::shared_ptr<TSchemaObjectsCache>& cache, const ui64 version, const bool schemeNeedActualization,
+    const bool tieringNeedActualization = false) {
+    auto result = TIndexInfo::BuildFromProto(
+        version, MakeTestSchema(version, schemeNeedActualization, tieringNeedActualization), TTestStoragesManager::GetInstance(), cache);
     UNIT_ASSERT(result);
     return std::move(*result);
 }
@@ -53,6 +62,7 @@ private:
     TVersionedIndex VersionedIndex;
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
     std::optional<TTieringActualizer> Actualizer;
+    const NColumnShard::TEngineLogsCounters Counters;
 
     YDB_READONLY_DEF(std::shared_ptr<TController>, Controller);
 
@@ -62,6 +72,14 @@ public:
     {
         VersionedIndex.AddIndex(TSnapshot(1, 1), Cache->GetOrInsertIndexInfo(MakeTestIndexInfo(Cache, 1, false)));
         Actualizer.emplace(TestPathId, VersionedIndex, Storages);
+    }
+
+    const NColumnShard::TEngineLogsCounters& GetCounters() const {
+        return Counters;
+    }
+
+    const std::shared_ptr<NDataLocks::TManager>& GetDataLocksManager() const {
+        return DataLocksManager;
     }
 
     TRWAddress MakeAddress(const TString& targetTier) const {
@@ -89,8 +107,7 @@ public:
     // Builds the context the way StartTtl does: a fresh one per round, sharing the tablet-wide controller.
     TTieringProcessContext MakeProcessContext() const {
         TSaverContext saverContext(Storages);
-        return TTieringProcessContext(
-            MemoryLimit, saverContext, DataLocksManager, VersionedIndex, NColumnShard::TEngineLogsCounters(), Controller);
+        return TTieringProcessContext(MemoryLimit, saverContext, DataLocksManager, VersionedIndex, Counters, Controller);
     }
 
     // Queues a portion at T - insertedAgo, with its pk holding T - insertedAgo - ageOnInsert. The queue key is
@@ -134,6 +151,7 @@ private:
     const std::shared_ptr<IStoragesManager> Storages = TTestStoragesManager::GetInstance();
     const std::shared_ptr<NDataLocks::TManager> DataLocksManager = std::make_shared<NDataLocks::TManager>();
     const std::shared_ptr<TController> Controller = std::make_shared<TController>();
+    const NColumnShard::TEngineLogsCounters Counters;
     TVersionedIndex VersionedIndex;
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
     std::optional<TSchemeActualizer> Actualizer;
@@ -145,10 +163,25 @@ public:
         Actualizer.emplace(TestPathId, VersionedIndex);
     }
 
-    // Queues a portion written under schema v1 (below the threshold v2).
-    void QueuePortion() {
-        Portions.emplace(TestPortionId, NTest::MakeTestCompactedPortion(TestPathId, TestPortionId, 10, 19, 10, TSnapshot(1, 1), std::nullopt));
+    // Queues portions written under schema v1 (below the threshold v2).
+    void QueuePortions(const ui64 count) {
+        for (ui64 portionId = 1; portionId <= count; ++portionId) {
+            Portions.emplace(portionId, NTest::MakeTestCompactedPortion(TestPathId, portionId, 10, 19, 10, TSnapshot(1, 1), std::nullopt));
+        }
         Actualizer->Refresh(TAddExternalContext(TInstant::Now(), Portions));
+    }
+
+    // Samples in the histograms of the TTL lag of a portion that did not fit the current task. A schema rewrite has no
+    // such lag.
+    ui64 GetSkipLagSamples() const {
+        ui64 result = 0;
+        for (const TString name : { "Ttl/PortionToEvict/Skip/ProcessMemory/Lag/Duration", "Ttl/PortionToEvict/Skip/TxLimit/Lag/Duration" }) {
+            const auto snapshot = Counters.GetHistogram(name, NMonitoring::ExponentialHistogram(18, 2, 5))->Snapshot();
+            for (ui32 i = 0; i < snapshot->Count(); ++i) {
+                result += snapshot->Value(i);
+            }
+        }
+        return result;
     }
 
     // Drops schema v1 (EnableCSSchemasCollapsing): a portion written under it resolves to v2 from now on, but still
@@ -157,10 +190,9 @@ public:
         VersionedIndex.EraseVersion(1);
     }
 
-    THashMap<TRWAddress, std::vector<TTaskConstructor>> ExtractTasks() {
+    THashMap<TRWAddress, std::vector<TTaskConstructor>> ExtractTasks(const ui64 memoryLimit = MemoryLimit) {
         TSaverContext saverContext(Storages);
-        TTieringProcessContext context(
-            MemoryLimit, saverContext, DataLocksManager, VersionedIndex, NColumnShard::TEngineLogsCounters(), Controller);
+        TTieringProcessContext context(memoryLimit, saverContext, DataLocksManager, VersionedIndex, Counters, Controller);
         TInternalTasksContext internalContext;
         Actualizer->ExtractTasks(context, TExternalTasksContext(Portions), internalContext);
         return context.GetTasks();
@@ -168,6 +200,45 @@ public:
 };
 
 }   // namespace
+
+Y_UNIT_TEST_SUITE(TActualizationTruncate) {
+    bool ShouldCancelEviction(const std::optional<TSnapshot>& secondTableTruncate) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto tabletActor = runtime.AllocateEdgeActor();
+        return runtime.RunCall([&] {
+            const auto cache = std::make_shared<TSchemaObjectsCache>();
+            const auto storages = TTestStoragesManager::GetInstance();
+            TColumnEngineForLogs engine(1, cache, std::make_shared<NDataAccessorControl::TActorAccessorsManager>(tabletActor), storages,
+                TSnapshot(1, 1), MakeTestIndexInfo(cache, 1, false), std::make_shared<NColumnShard::TShardDataStats>(storages, 1));
+            const auto secondPathId = TInternalPathId::FromRawValue(2);
+            engine.RegisterTable(TestPathId);
+            engine.RegisterTable(secondPathId);
+
+            TTestEnv env;
+            TTTLColumnEngineChanges task(env.MakeAddress(Tier2), TSaverContext(storages));
+            task.AddPortionToEvict(NTest::MakeTestWrittenPortion(TestPathId, 1, 10, TSnapshot(10, 1)), env.MakeEvictionFeatures(Tier2));
+            task.AddPortionToEvict(
+                NTest::MakeTestCompactedPortion(secondPathId, 2, 1, 10, 10, TSnapshot(10, 3), std::nullopt), env.MakeEvictionFeatures(Tier2));
+            if (secondTableTruncate) {
+                engine.MutableGranuleVerified(secondPathId).AddTruncate(*secondTableTruncate);
+            }
+            return task.ShouldCancel(engine);
+        });
+    }
+
+    Y_UNIT_TEST(NoTruncateAllowsEviction) {
+        UNIT_ASSERT(!ShouldCancelEviction(std::nullopt));
+    }
+
+    Y_UNIT_TEST(OlderInputFromAnotherTableDoesNotCancelEviction) {
+        UNIT_ASSERT(!ShouldCancelEviction(TSnapshot(10, 2)));
+    }
+
+    Y_UNIT_TEST(InputAtTruncateCancelsWholeEviction) {
+        UNIT_ASSERT(ShouldCancelEviction(TSnapshot(10, 3)));
+    }
+}
 
 Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
     Y_UNIT_TEST(FirstTaskIsBuiltForFreeAddress) {
@@ -177,6 +248,47 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
             TTieringProcessContext::EAddPortionResult::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(context.GetTasks().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(context.GetTasks().begin()->first, env.MakeAddress(Tier2));
+    }
+
+    Y_UNIT_TEST(EvictionCanRecordAnInputRemovedAfterSelection) {
+        TTestEnv env;
+        auto portion = env.MakePortion(TDuration::Zero());
+        auto context = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(
+            context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()), TTieringProcessContext::EAddPortionResult::SUCCESS);
+        const auto& task = context.GetTasks().begin()->second.front().GetTask();
+
+        portion->SetRemoveSnapshot(TSnapshot(2, 1));
+        task->AddPortionToRemove(portion, /*addIntoDataAccessRequest=*/false);
+        UNIT_ASSERT(task->GetPortionsToRemove().GetPortions().contains(portion->GetAddress()));
+    }
+
+    Y_UNIT_TEST(RWProgressCountsDataLocksOnly) {
+        TTestEnv env;
+        const auto skipped = env.GetCounters().GetDeriviative("Actualization/Skip/RWProgress/Count");
+        const auto before = skipped->Val();
+        auto portion = env.MakePortion(TDuration::Zero());
+        auto guard = env.GetDataLocksManager()->RegisterLock(std::make_shared<NDataLocks::TListPortionsLock>(
+            "test_compaction", std::vector<std::shared_ptr<TPortionInfo>>{ portion }, NDataLocks::ELockCategory::Compaction));
+
+        auto context = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
+            TTieringProcessContext::EAddPortionResult::PORTION_LOCKED);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
+        UNIT_ASSERT(context.GetTasks().empty());
+
+        // Reconsidering a portion in the same pass does not encounter the lock again.
+        UNIT_ASSERT_EQUAL(context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
+            TTieringProcessContext::EAddPortionResult::PORTION_LOCKED);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
+        UNIT_ASSERT(context.GetTasks().empty());
+
+        guard->Release(*env.GetDataLocksManager());
+        auto nextContext = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(nextContext.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
+            TTieringProcessContext::EAddPortionResult::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(nextContext.GetTasks().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
     }
 
     Y_UNIT_TEST(FirstTaskIsNotBuiltForAddressAtLimit) {
@@ -195,6 +307,32 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
 // ends up under are computed at different instants and need not match. That is why the caller's per-queue check
 // cannot stand in for the check above.
 Y_UNIT_TEST_SUITE(TTieringActualizerTests) {
+    Y_UNIT_TEST(DeferredBatchQueuesCompactedPortionForEviction) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.AdvanceCurrentTime(TDuration::Hours(3));
+        const auto tabletActor = runtime.AllocateEdgeActor();
+        const auto tasks = runtime.RunCall([&] {
+            NKikimrTxColumnShard::TSchemaPresetVersionInfo version;
+            version.SetId(1);
+            *version.MutableSchema() = MakeTestSchema(1, false, false);
+            auto* planner = version.MutableSchema()->MutableOptions()->MutableCompactionPlannerConstructor();
+            planner->SetClassName("lc-buckets");
+            planner->MutableLCBuckets()->AddLevels()->SetClassName("Zero");
+
+            const auto storages = TTestStoragesManager::GetInstance();
+            TColumnEngineForLogs engine(1, std::make_shared<TSchemaObjectsCache>(),
+                std::make_shared<NDataAccessorControl::TActorAccessorsManager>(tabletActor), storages, TSnapshot(1, 1), 1,
+                IColumnEngine::TSchemaVersionView(version), std::make_shared<NColumnShard::TShardDataStats>(storages, 1));
+            engine.RegisterTableToLoad(TestPathId);
+            engine.OnTieringModified(MakeTestTiering(), TestPathId);
+            auto portion = NTest::MakeTestCompactedPortion(TestPathId, TestPortionId, 1, 10, 10, TSnapshot(1, 1), std::nullopt);
+            engine.AddPortionsLoadedInBatch(TestPathId, { portion }, TLoadedKeyRanges::BuildEverything());
+            return engine.StartTtl({}, std::make_shared<NDataLocks::TManager>(), MemoryLimit).size();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(tasks, 1);
+    }
+
     Y_UNIT_TEST(PrefixChangesMoveExistingPortionsWhenActualizationEnabled) {
         using NColumnShard::NTiers::TExternalStorageId;
         const std::vector<std::optional<TString>> prefixes = { std::nullopt, TString(), TString("old/data"), TString("new/data") };
@@ -363,13 +501,41 @@ Y_UNIT_TEST_SUITE(TTieringActualizerTests) {
 Y_UNIT_TEST_SUITE(TSchemeActualizerTests) {
     Y_UNIT_TEST(CollapsedSchemaPortionIsStillRewritten) {
         TSchemeTestEnv env;
-        env.QueuePortion();
+        env.QueuePortions(1);
         // once v1 collapses onto v2 the lookup of the portion's version gives v2, but the version it stores is still
         // below the threshold: the portion is rewritten (an index v2 added would be built), not dropped as current
         env.CollapseSchemaOntoTarget();
         const auto tasks = env.ExtractTasks();
         UNIT_ASSERT_VALUES_EQUAL(tasks.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(tasks.begin()->second.size(), 1);
+    }
+
+    // The scheme actualizer has no TTL lag to pass with a portion. Opening the next task for a portion that does not fit
+    // the current one must not report that lag.
+    Y_UNIT_TEST(RewriteSplitByPortionsCount) {
+        TSchemeTestEnv env;
+        // a task takes 999 portions
+        env.QueuePortions(1000);
+        const auto tasks = env.ExtractTasks();
+        UNIT_ASSERT_VALUES_EQUAL(tasks.size(), 1);
+        const auto& addressTasks = tasks.begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(addressTasks.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(addressTasks[0].GetPortionsCount(), 999);
+        UNIT_ASSERT_VALUES_EQUAL(addressTasks[1].GetPortionsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetSkipLagSamples(), 0);
+    }
+
+    Y_UNIT_TEST(RewriteSplitByMemoryLimit) {
+        TSchemeTestEnv env;
+        env.QueuePortions(2);
+        // the first portion alone exceeds the limit, so the second one goes to another task
+        const auto tasks = env.ExtractTasks(1);
+        UNIT_ASSERT_VALUES_EQUAL(tasks.size(), 1);
+        const auto& addressTasks = tasks.begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(addressTasks.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(addressTasks[0].GetPortionsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(addressTasks[1].GetPortionsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetSkipLagSamples(), 0);
     }
 }
 

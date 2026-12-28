@@ -386,6 +386,7 @@ struct TSkiffFormatConfig
     : public NYTree::TYsonStruct
 {
     NYTree::IMapNodePtr SkiffSchemaRegistry;
+    NYTree::IMapNodePtr AvroSchemaRegistry;
     NYTree::IListNodePtr TableSkiffSchemas;
 
     // This is temporary configuration until we support schema on mapreduce operations fully.
@@ -408,6 +409,9 @@ struct TArrowFormatConfig
 
     //! Write YSON-encoded complex types as Arrow types.
     bool EnableComplexTypes;
+
+    //! Produce columnar batches when parsing Arrow input.
+    bool UseColumnarBatch;
 
     REGISTER_YSON_STRUCT(TArrowFormatConfig);
 

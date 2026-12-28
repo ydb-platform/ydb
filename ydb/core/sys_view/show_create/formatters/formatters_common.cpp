@@ -1,11 +1,13 @@
 #include "formatters_common.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
+
 #include <yql/essentials/ast/yql_ast_escaping.h>
 
 namespace NKikimr::NSysView {
 
 void EscapeName(const TString& str, TStringStream& stream) {
-    NYql::EscapeArbitraryAtom(str, '`', &stream);
+    stream << QuoteYqlIdentifier(str);
 }
 
 void EscapeString(const TString& str, TStringStream& stream) {

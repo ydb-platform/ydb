@@ -12,6 +12,7 @@ TRBOContext::TRBOContext(NOpt::TKqpOptimizeContext& kqpCtx, NYql::TExprContext& 
     , TypeCtx(typeCtx)
     , TypeAnnTransformer(typeAnnTransformer)
     , FuncRegistry(funcRegistry)
+    , UdfDeterminism(&typeCtx, &funcRegistry)
     , CBOCtx(kqpCtx, 
         kqpCtx.Config->CostBasedOptimizationLevel.Get().GetOrElse(kqpCtx.Config->GetDefaultCostBasedOptimizationLevel()), 
         kqpCtx.Config->UseBlockHashJoin.Get().GetOrElse(false))

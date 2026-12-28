@@ -39,7 +39,8 @@ This section contains graphs showing the status of cluster and database componen
 | --- | --- |
 | Nodes count | Number of running YDB nodes, pcs. |
 | Nodes uptime | Uptime of each node since startup; helps detect restarts and unstable nodes, in seconds. |
-| VDisks count | Number of available VDisks in the cluster, pcs. |
+| VDisks count | Total number of reporting VDisks, including those recovering or in an error state. The database filter does not apply. |
+| VDisks in OK state | Number of VDisks whose current state is OK, per the `vdisks_VDiskState_*` counters. |
 
 ### Saturation section {#ydbessentials-saturation}
 

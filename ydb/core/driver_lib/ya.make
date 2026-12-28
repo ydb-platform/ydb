@@ -2,6 +2,13 @@ RECURSE(
     cli_base
     cli_config_base
     cli_utils
+    columnshard
+    federated_query
+    http_proxy
+    kqp
+    long_tx_service
     run
+    service_initializer
     version
+    workload_manager
 )

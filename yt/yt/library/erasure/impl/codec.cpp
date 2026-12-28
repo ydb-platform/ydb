@@ -29,6 +29,8 @@ ECodec GetEffectiveCodecId(ECodec id)
         case ECodec::IsaReedSolomon_3_3:
         case ECodec::IsaReedSolomon_4_6:
         case ECodec::IsaReedSolomon_5_5:
+        case ECodec::Xor_2_1:
+        case ECodec::EvenOdd_4_2:
             effectiveCodecId = id;
             break;
 

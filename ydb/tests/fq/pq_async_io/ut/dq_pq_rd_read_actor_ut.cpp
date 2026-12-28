@@ -126,9 +126,9 @@ public:
 
     void MockCoordinatorChanged(NActors::TActorId coordinatorId, NActors::TActorId readActorId = {}) const {
         CaSetup->Execute([&](TFakeActor& actor) {
-            auto event = new NFq::TEvRowDispatcher::TEvCoordinatorChanged(coordinatorId, 0);
+            auto event = NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(coordinatorId, 0);
             CaSetup->Runtime->Send(
-                new NActors::IEventHandle(readActorId ? readActorId : *actor.DqAsyncInputActorId, LocalRowDispatcherId, event));
+                NActors::IEventHandle::Create(readActorId ? readActorId : *actor.DqAsyncInputActorId, LocalRowDispatcherId, event));
         });
     }
 
@@ -314,15 +314,15 @@ public:
 
     void MockDisconnected(NActors::TActorId rowDispatcherId) const {
         CaSetup->Execute([&](TFakeActor& actor) {
-            auto event = new NActors::TEvInterconnect::TEvNodeDisconnected(CaSetup->Runtime->GetNodeId(0));
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event));
+            auto event = NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(CaSetup->Runtime->GetNodeId(0));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event));
         });
     }
 
     void MockConnected(NActors::TActorId rowDispatcherId) const {
         CaSetup->Execute([&](TFakeActor& actor) {
-            auto event = new NActors::TEvInterconnect::TEvNodeConnected(CaSetup->Runtime->GetNodeId(0));
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event));
+            auto event = NActors::NewEvent<NActors::TEvInterconnect::TEvNodeConnected>(CaSetup->Runtime->GetNodeId(0));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event));
         });
     }
 
@@ -1062,14 +1062,22 @@ Y_UNIT_TEST_SUITE(TDqPqRdReadActorTests) {
 
     Y_UNIT_TEST_F(MetadataFields, TFixture) {
         TReadValueParser<TMessage> metadataUVParser = [](const NUdf::TUnboxedValue& item) -> std::vector<TMessage> {
-            UNIT_ASSERT_VALUES_EQUAL(item.GetListLength(), 3);
-            auto stringElement = item.GetElement(2);
-            return { { item.GetElement(1).Get<ui64>(), TString(stringElement.AsStringRef()) } };
+            UNIT_ASSERT_VALUES_EQUAL(item.GetListLength(), 4);
+            // FIXME validate current status: SystemMetadata is unimplemented
+            UNIT_ASSERT(item.GetElement(0).IsEmbedded());
+            UNIT_ASSERT_EQUAL(item.GetElement(0).Get<ui64>(), 0);
+            UNIT_ASSERT(item.GetElement(1).IsBoxed());
+            UNIT_ASSERT_VALUES_EQUAL(item.GetElement(1).GetDictLength(), 0);
+            auto stringElement = item.GetElement(3);
+            return { { item.GetElement(2).Get<ui64>(), TString(stringElement.AsStringRef()) } };
         };
 
         auto source = Settings;
         source.AddMetadataFields("_yql_sys_create_time");
-        source.SetRowType("[StructType; [[_yql_sys_create_time; [DataType; Uint32]]; [dt; [DataType; Uint64]]; [value; [DataType; String]]]]");
+        source.AddMetadataFields("_yql_sys_user_attributes");
+        source.SetRowType(
+            "[StructType; [[_yql_sys_create_time; [DataType; Uint32]]; [_yql_sys_user_attributes; [DictType; [DataType; String]; [DataType; "
+            "String]]]; [dt; [DataType; Uint64]]; [value; [DataType; String]]]]");
         StartSession(source);
 
         auto messages = std::vector{ Message1 };

@@ -6,23 +6,19 @@ namespace NKikimr {
 namespace NTable {
 
     /**
-     * Placement of part pages over page collections, stored in TLayout of each part
-     *
-     * By default all the descriptor pages (root, bloom filters, frames, globs, stats)
-     * and indexes of all groups share the page collection with data pages of the main group.
-     * A separate descriptor page collection lets data and indexes live in other channels
-     * while the descriptor pages stay in the channel of the main group family.
+     * Placement of descriptor, data and index pages, stored in TLayout of each part
      */
     struct TPartLayout {
+        // A dedicated descriptor occupies slot 0 ahead of the data collections.
         bool SeparateDescriptorCollection = false;
 
-        // Keep the main group index in the descriptor collection, otherwise with the group data
-        // (only with a separate descriptor collection)
-        bool KeyIndexInDescriptor = true;
+        // True selects the descriptor, false selects the leading group's data collection.
+        bool KeyIndexInDescriptor = false;
+        bool GroupIndexesInDescriptor = false;
 
-        // Keep indexes of other groups in the descriptor collection, otherwise with the group data
-        // (only with a separate descriptor collection)
-        bool GroupIndexesInDescriptor = true;
+        // In-memory compatibility state for pre-33 parts: indexes outside a separate
+        // descriptor use their own group's data collection. Not stored in TLayout.
+        bool LegacyGroupIndexPlacement = false;
 
         bool operator==(const TPartLayout&) const = default;
     };
@@ -77,7 +73,8 @@ namespace NTable {
                 return 0;
             }
             const bool inDescriptor = groupId.Index == 0 ? Layout.KeyIndexInDescriptor : Layout.GroupIndexesInDescriptor;
-            return inDescriptor ? DescriptorSlot() : DataSlot(groupId);
+            return inDescriptor ? DescriptorSlot()
+                : DataSlot(Layout.LegacyGroupIndexPlacement ? groupId : NPage::TGroupId(0));
         }
 
         /**

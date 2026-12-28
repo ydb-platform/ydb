@@ -10,6 +10,7 @@
 #include "dsproxy_strategy_get_bold.h"
 #include "dsproxy_strategy_get_min_iops_block.h"
 #include "dsproxy_strategy_get_min_iops_mirror.h"
+#include "dsproxy_strategy_get_replication.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_checksum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
@@ -37,23 +38,9 @@ bool ValidateVDiskGetResponseChecksum(NKikimrProto::EReplyStatus replyStatus,
 
 } // namespace NDsProxyGetImpl
 
-bool TGetImpl::CheckVDiskReadFailure(const TVDiskID& vdisk, NKikimrProto::EReplyStatus status) {
-    if (Info->Type.GetErasure() != TErasureType::ErasureMirror3dc || PhantomCheck) {
-        return true;
-    }
-    if (status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE) {
-        FailedReadDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-        return TMirror3dcWriteQuorumChecker::CheckFailModelForGroup(*Info, FailedReadDisks);
-    }
-    if (status == NKikimrProto::OK && FailedReadDisks) {
-        FailedReadDisks -= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
-    }
-    return true;
-}
-
 void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReason, TLogContext &logCtx,
         TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
-    outGetResult.Reset(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
+    outGetResult.Reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(status, QuerySize, Info->GroupID));
     ReplyBytes = 0;
     outGetResult->BlockedGeneration = BlockedGeneration;
     outGetResult->ErrorReason = errorReason;
@@ -79,14 +66,26 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
             const TBlobState &blobState = Blackboard.GetState(query.Id, 0xff, "PrepareReply");
             outResponse.Id = query.Id;
             outResponse.PartMap = blobState.PartMap;
+            if (ReplicationTarget) {
+                const auto& data = blobState.Parts[query.Id.PartId() - 1].Data;
+                outResponse.Shift = query.Shift;
+                outResponse.RequestedSize = query.Size;
+                outResponse.Status = data ? NKikimrProto::OK : NKikimrProto::ERROR;
+                if (data) {
+                    outResponse.Buffer = data.Read(0, Info->Type.PartSize(query.Id));
+                    ReplyBytes += outResponse.Buffer.size();
+                }
+                continue;
+            }
             outResponse.LooksLikePhantom = PhantomCheck
                 ? std::make_optional(blobState.LooksLikePhantom.value_or(
                     blobState.WholeSituation == TBlobState::ESituation::Absent))
                 : std::nullopt;
 
-            // fill in keep/doNotKeep flags
-            const auto it = BlobFlags.find(query.Id);
-            std::tie(outResponse.Keep, outResponse.DoNotKeep) = it != BlobFlags.end() ? it->second : std::make_tuple(false, false);
+            if (const auto it = BlobFlags.find(query.Id); it != BlobFlags.end()) {
+                const auto& [keep, doNotKeep] = it->second;
+                outResponse.MergeKeepFlags(keep, doNotKeep);
+            }
 
             if (blobState.WholeSituation == TBlobState::ESituation::Absent) {
                 bool okay = true;
@@ -131,17 +130,17 @@ void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReas
 
                                 case TBlobState::ESituation::Absent:
                                 case TBlobState::ESituation::Lost:
-                                    // sure we don't have this part
+                                    if (PhantomCheckUnfencedDisks >> disk.OrderNumber & 1) {
+                                        // a delayed write of this part may still succeed
+                                        possiblyPresent.AddItem(idxInSubgroup, partIdx, Info->Type);
+                                    }
                                     break;
                             }
                         }
                     }
 
                     const TBlobStorageGroupInfo::TSubgroupVDisks zero(&Info->GetTopology());
-                    const auto mirror3dcChecker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, query.Id.Hash());
-                    const auto state = mirror3dcChecker
-                        ? mirror3dcChecker->GetBlobState(possiblyPresent, zero)
-                        : Info->GetQuorumChecker().GetBlobState(possiblyPresent, zero);
+                    const auto state = Info->GetBlobState(query.Id.Hash(), possiblyPresent, zero);
                     const bool canBeRestored = state != TBlobStorageGroupInfo::EBS_UNRECOVERABLE_FRAGMENTARY;
                     if (canBeRestored) {
                         okay = false; // there is a slight chance that we can restore that blob
@@ -265,7 +264,8 @@ TString TGetImpl::DumpFullState() const {
     return str.Str();
 }
 
-void TGetImpl::GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets) {
+TAutoPtr<TEvBlobStorage::TEvGetResult> TGetImpl::GenerateInitialRequests(TLogContext &logCtx,
+        TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets) {
     Y_ABORT_UNLESS(QuerySize != 0, "internal consistency error");
 
     // TODO(cthulhu): query politics
@@ -278,15 +278,19 @@ void TGetImpl::GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_p
         DSP_LOG_DEBUG_SX(logCtx, "BPG56", "query.Id# " << query.Id.ToString()
             << " shift# " << query.Shift
             << " size# " << query.Size);
-        Blackboard.AddNeeded(query.Id, query.Shift, query.Size);
+        if (ReplicationTarget) {
+            Blackboard[query.Id.FullID()].NeededPartsMask |= 1u << (query.Id.PartId() - 1);
+        } else {
+            Blackboard.AddNeeded(query.Id, query.Shift, query.Size);
+        }
     }
 
     TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
     TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> outVPuts;
     bool workDone = Step(logCtx, outVGets, outVPuts, getResult);
     Y_ABORT_UNLESS(outVPuts.empty());
-    Y_ABORT_UNLESS(getResult.Get() == nullptr);
-    Y_ABORT_UNLESS(workDone);
+    Y_ABORT_UNLESS(workDone || (ReplicationTarget && getResult));
+    return getResult;
 }
 
 void TGetImpl::PrepareRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets) {
@@ -322,7 +326,7 @@ void TGetImpl::PrepareRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBl
                 auto vgetItem = History.CreateVGet(vget->Record.ExtremeQueriesSize(), orderNumber);
                 for (const auto& query : vget->Record.GetExtremeQueries()) {
                     TLogoBlobID blobId = LogoBlobIDFromLogoBlobID(query.GetId());
-                    vgetItem.AddSubrequest(blobId, query.GetShift(), query.GetSize());
+                    vgetItem.AddSubrequest(blobId, query.GetShift(), query.GetSize(), query.GetCookie());
                 }
                 History.AddVGetToWaitingList(std::move(vgetItem));
             } else {
@@ -361,12 +365,17 @@ EStrategyOutcome TGetImpl::RunBoldStrategy(TLogContext &logCtx) {
     if (MustRestoreFirst) {
         strategies.push_back(&s2);
     }
-    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams);
+    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams, nullptr, GetExpiredVDiskSet(),
+        TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
+    if (!PhantomCheck && FailedReadDisks && !Info->CheckFailureModelForGroup(FailedReadDisks)) {
+        return EStrategyOutcome::Error("Mirror-3-dc read exceeds the group failure model");
+    }
     return Blackboard.RunStrategy(logCtx,
-        TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams);
+        TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams, nullptr,
+        GetExpiredVDiskSet(), TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {
@@ -377,10 +386,14 @@ EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {
     if (MustRestoreFirst) {
         strategies.push_back(&s2);
     }
-    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams);
+    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams, nullptr, GetExpiredVDiskSet(),
+        TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunStrategies(TLogContext &logCtx) {
+    if (ReplicationTarget) {
+        return Blackboard.RunStrategy(logCtx, TReplicationGetStrategy(*ReplicationTarget), AccelerationParams);
+    }
     if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
         return RunMirror3dcStrategy(logCtx);
     } else if (Info->Type.GetErasure() == TErasureType::ErasureMirror3of4) {
@@ -396,17 +409,85 @@ EStrategyOutcome TGetImpl::RunStrategies(TLogContext &logCtx) {
     }
 }
 
+void TGetImpl::ValidateVGetResult(TLogContext& logCtx, TEvBlobStorage::TEvVGetResult& ev,
+        const THistory::TVGetEntry& request) {
+    auto& record = ev.Record;
+    const auto& queries = request.Subrequests;
+    const auto status = record.GetStatus();
+    const bool badReply = !record.HasStatus() || (status != NKikimrProto::OK && status != NKikimrProto::ERROR &&
+        status != NKikimrProto::VDISK_ERROR_STATE) || record.ResultSize() != queries.size();
+    if (badReply) {
+        record.SetStatus(NKikimrProto::ERROR);
+        record.SetErrorReason("Invalid TEvVGetResult status or item count");
+        record.ClearBlockedGeneration();
+        record.ClearResult();
+    }
+
+    // Extreme data queries request one particular part per item, in request order.
+    for (ui32 i = 0; i < queries.size(); ++i) {
+        const auto& query = queries[i];
+        auto* item = badReply ? record.AddResult() : record.MutableResult(i);
+        const auto valid = [&] {
+            if (!item->HasStatus() || !item->HasBlobID() || LogoBlobIDFromLogoBlobID(item->GetBlobID()) != query.BlobId ||
+                    (ReportDetailedPartMap && (!item->HasCookie() || item->GetCookie() != query.Cookie)) ||
+                    !ev.IsPayloadIdValid(*item)) {
+                return false;
+            }
+            switch (item->GetStatus()) {
+                case NKikimrProto::OK: {
+                    const ui32 partSize = Info->Type.PartSize(query.BlobId);
+                    if (status != NKikimrProto::OK || item->GetShift() != query.Shift ||
+                            (partSize ? query.Shift >= partSize : query.Shift != 0)) {
+                        return false;
+                    }
+                    const ui32 remaining = partSize - query.Shift;
+                    return ev.GetBlobSize(*item) == (query.Size ? Min(query.Size, remaining) : remaining);
+                }
+                case NKikimrProto::NODATA:
+                case NKikimrProto::NOT_YET:
+                    return status == NKikimrProto::OK;
+                case NKikimrProto::ERROR:
+                case NKikimrProto::VDISK_ERROR_STATE:
+                case NKikimrProto::CORRUPTED:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        if (badReply || !valid()) {
+            if (!badReply || !i) {
+                DSP_LOG_ERROR_SX(logCtx, "BPG77", "Invalid TEvVGetResult from " << Info->GetVDiskId(request.OrderNumber)
+                    << " item# " << i << " expected# " << query.BlobId << " shift# " << query.Shift << " size# " << query.Size);
+            }
+            item->Clear();
+            item->SetStatus(NKikimrProto::ERROR);
+            LogoBlobIDFromLogoBlobID(query.BlobId, item->MutableBlobID());
+            if (ReportDetailedPartMap) {
+                item->SetCookie(query.Cookie);
+            }
+        }
+    }
+}
+
 void TGetImpl::OnVPutResult(TLogContext &logCtx, TEvBlobStorage::TEvVPutResult &ev,
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets, TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts,
-        TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
-    const NKikimrBlobStorage::TEvVPutResult &record = ev.Record;
-    Y_ABORT_UNLESS(record.HasVDiskID());
-    TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
-    TVDiskIdShort shortId(vdisk);
-    ui32 orderNumber = GetOrderNumber(shortId);
-    const TLogoBlobID blob = LogoBlobIDFromLogoBlobID(record.GetBlobID());
-
-    const NKikimrProto::EReplyStatus status = record.GetStatus();
+        TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult, const THistory::TVPutEntry* request) {
+    const auto& record = ev.Record;
+    const auto vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+    if (!request) {
+        request = History.TakeRequest<THistory::TVPutEntry>(vdisk, std::nullopt);
+    }
+    if (!request) {
+        return PrepareReply(NKikimrProto::ERROR, "Unexpected TEvVPutResult", logCtx, outGetResult);
+    }
+    const ui32 orderNumber = request->OrderNumber;
+    const auto blob = request->Subrequests.front().BlobId;
+    auto status = record.GetStatus();
+    if (!record.HasStatus() || !record.HasBlobID() || LogoBlobIDFromLogoBlobID(record.GetBlobID()) != blob ||
+            !TPutImpl::IsValidPutStatus(status)) {
+        DSP_LOG_ERROR_SX(logCtx, "BPG76", "Invalid restore TEvVPutResult from " << vdisk << " for " << blob);
+        status = NKikimrProto::ERROR;
+    }
     ++VPutResponses;
     switch (status) {
         case NKikimrProto::ERROR:

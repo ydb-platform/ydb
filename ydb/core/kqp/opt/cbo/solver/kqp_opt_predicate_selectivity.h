@@ -4,6 +4,8 @@
 
 namespace NKikimr::NKqp {
 
+bool IsEqWidthHistogramPointEstimateType(const TString& columnType);
+
 // Estimates predicate selectivity on the predicate tree built by TPredicateTreeBuilder.
 class TPredicateSelectivityComputer {
 public:
@@ -15,8 +17,18 @@ public:
         bool collectMemberEqualities = false,
         bool collectConstantMembers = false
     )
+        : TPredicateSelectivityComputer({}, std::move(stats), collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
+    {}
+
+    TPredicateSelectivityComputer(
+        TUdfFoldingCheck canFoldUdfs,
+        std::shared_ptr<TOptimizerStatistics> stats,
+        bool collectColumnsStatUsedMembers = false,
+        bool collectMemberEqualities = false,
+        bool collectConstantMembers = false
+    )
         : Stats(std::move(stats))
-        , Builder(Stats, collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
+        , Builder(std::move(canFoldUdfs), Stats, collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
     {}
 
     // TPredicateTreeBuilder::Build, TPredicateTreeBuilder::Normalize, then ComputeSelectivity
@@ -59,7 +71,8 @@ protected:
 
     double ReComputeEstimation(
         const TString& attributeName,
-        const TPredicateRange& mergedRange
+        const TPredicateRange& mergedRange,
+        bool distinctPreserved = true
     );
 
 private:

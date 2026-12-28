@@ -1,8 +1,10 @@
 #pragma once
+
 #include "columns_set.h"
 #include "script_counters.h"
 
 #include <ydb/core/formats/arrow/program/abstract.h>
+#include <ydb/core/tx/columnshard/counters/scan.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/context.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
 
@@ -22,6 +24,13 @@ public:
 };
 
 class IFetchingStep: public TNonCopyable {
+public:
+    virtual void BuildStatisticsDetails(NColumnShard::TStep&, const TSpecialReadContext*) const {
+    }
+
+private:
+    YDB_READONLY_DEF(NColumnShard::EMetastepKind, MetastepKind);
+
 private:
     YDB_READONLY_DEF(TString, Name);
     TAtomicCounter SumDuration;
@@ -60,8 +69,9 @@ public:
         return 0;
     }
 
-    IFetchingStep(const TString& name)
-        : Name(name)
+    IFetchingStep(const TString& name, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : MetastepKind(kind)
+        , Name(name)
         , Signals(TFetchingStepsSignalsCollection::GetSignals(name))
     {
     }
@@ -197,14 +207,15 @@ private:
     }
 
 private:
-    void AddAllocation(const std::set<ui32>& entityIds, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage, const EMemType mType);
+    void AddAllocation(const std::set<ui32>& entityIds, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage, const EMemType mType,
+        NColumnShard::EMetastepKind kind);
 
     template <class T, typename... Args>
-    std::shared_ptr<T> InsertStep(const ui32 index, Args... args) {
+    std::shared_ptr<T> InsertStep(const ui32 index, NColumnShard::EMetastepKind kind, Args... args) {
         YDB_LOG_VERIFY(index <= Steps.size(),
             {"index", index},
             {"size", Steps.size()});
-        auto result = std::make_shared<T>(args...);
+        auto result = std::make_shared<T>(args..., kind);
         Steps.insert(Steps.begin() + index, result);
         return result;
     }
@@ -221,9 +232,10 @@ public:
         Steps.emplace_back(step);
     }
 
-    void AddFetchingStep(const TColumnsSetIds& columns, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage);
+    void AddFetchingStep(const TColumnsSetIds& columns, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage,
+        NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED);
     void AddAssembleStep(const TColumnsSetIds& columns, const TString& purposeId, const NArrow::NSSA::IMemoryCalculationPolicy::EStage stage,
-        const bool sequential);
+        const bool sequential, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED);
 
     static TFetchingScriptBuilder MakeForTests(ISnapshotSchema::TPtr schema, std::shared_ptr<TColumnsSetIds> guaranteeNotOptional = nullptr) {
         return TFetchingScriptBuilder(schema, guaranteeNotOptional ? guaranteeNotOptional : std::make_shared<TColumnsSetIds>());

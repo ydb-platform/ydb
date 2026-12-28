@@ -6,6 +6,7 @@
 #include "kqp_rbo_statistics.h"
 
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <ranges>
@@ -130,11 +131,6 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO decision for this join's input edges.
-    // std::nullopt means there was no explicit decision.
-    // Empty vector means shuffle is eliminated.
-    std::optional<TOrderedIUs<>> LeftShuffleBy;
-    std::optional<TOrderedIUs<>> RightShuffleBy;
     // Cached output information units
     std::optional<TUnorderedIUs> OutputIUs;
 
@@ -153,8 +149,6 @@ private:
         JoinAlgo = other.JoinAlgo;
         UseBlockHashJoin = other.UseBlockHashJoin;
         Cost = other.Cost;
-        LeftShuffleBy = other.LeftShuffleBy;
-        RightShuffleBy = other.RightShuffleBy;
         // OutputIUs depends on both the operator and its current inputs. Props
         // are frequently copied into a newly constructed, rewritten operator,
         // so carrying this cache across the copy can make lazy reads stale.
@@ -308,7 +302,7 @@ public:
     TIntrusivePtr<IOperator> Copy(TPlanProps& props, TSubstitutions& renames) const;
 
     // Rebuild only this operator, using the supplied children and their already
-    // recorded substitutions. Replicate ports require graph-level handling.
+    // recorded substitutions. Replicate outputs require graph-level handling.
     TIntrusivePtr<IOperator> CopyWithInputs(TVector<TIntrusivePtr<IOperator>> inputs,
         TInfoUnitRegistry& registry, TSubstitutions& renames) const;
 
@@ -319,6 +313,8 @@ public:
      */
     virtual void RenameUsedIUs(const TSubstitutions& substitutions);
 
+    // Called bottom up. Each operator must populate Props.Metadata even when
+    // individual properties such as the output partitioning are unknown.
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void PropagateLiveness(ILivenessContext& ctx);
@@ -474,32 +470,40 @@ public:
 
 class TOpReplicate;
 
-// Shared binding, not an operator or materialization. All ports expose this
+// Shared binding, not an operator or materialization. All outputs expose this
 // same input slot, so rewriting the producer updates every consumer.
 class TReplicate final: public TSimpleRefCount<TReplicate> {
 public:
-    // The plan's registry must outlive this Replicate and all its output ports.
+    // The plan's registry must outlive this Replicate and all its outputs.
     static TIntrusivePtr<TReplicate> Create(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry);
     TReplicate(const TReplicate&) = delete;
     TReplicate& operator=(const TReplicate&) = delete;
 
-    TIntrusivePtr<TOpReplicate> AddOutput();
+    // When replacing an existing branch, reuse its IDs for the corresponding input columns.
+    TIntrusivePtr<TOpReplicate> AddOutput(TSubstitutions rebindings = {});
     TIntrusivePtr<IOperator>& GetInput() Y_LIFETIME_BOUND { return Input_; }
     const TIntrusivePtr<IOperator>& GetInput() const Y_LIFETIME_BOUND { return Input_; }
     void SetInput(TIntrusivePtr<IOperator> input) {
         Y_ENSURE(input);
         Input_ = std::move(input);
     }
-    // Reachable ports, rebuilt together with parent edges. Independent of local
+    // Reachable outputs, rebuilt together with parent edges. Independent of local
     // references and of producer replacements during the ensuing rewrite.
     const TVector<TOpReplicate*>& GetOutputs() const { return Outputs_; }
 
+    enum class EMode {
+        Channels,         // Send each Switch output to its consumer.
+        MaterializeInput, // Each output iterates over the same transaction result.
+        CollectOutputs,   // Collect each Switch output separately in one transaction.
+    };
+    EMode Mode = EMode::Channels;
     const TPositionHandle Pos;
 
 private:
     friend class TOpReplicate;
     friend class TOpRoot;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TReplicate(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry);
     TIntrusivePtr<IOperator> Input_;
@@ -509,8 +513,8 @@ private:
 };
 
 // One row schema per consumer, so ordinary operators retain one output set/type.
-// Only AddOutput can create a port; its ordinal and existing bindings never move
-// when another port disappears or the producer's output set changes.
+// AddOutput creates each Replicate output. Its ordinal and existing bindings stay
+// stable when another output disappears or the producer's column set changes.
 class TOpReplicate final: public IUnaryOperator {
 public:
     TOpReplicate(const TOpReplicate&) = delete;
@@ -536,14 +540,14 @@ public:
     bool IsPrimary() const { return Index_ == 0; }
 
     const TUnorderedIUs& GetOutputIUs() override;
-    // Source -> port IDs. Empty for the identity port. May include sources absent
+    // Source -> output IDs. Empty for the identity output. May include sources absent
     // from the current input; enumerate GetInput()->GetOutputIUs() for the schema.
     const TMappedIUs<TInfoUnitId>& GetRebindings() Y_LIFETIME_BOUND;
     TUnorderedIUs MapToInput(const TUnorderedIUs& outputIUs);
 
     // Simultaneously rekey the stored source -> local correspondence. Fresh
     // sources retain their local IDs; coalesced sources return local substitutions.
-    // The primary port needs no local substitutions. Do not refresh output sets
+    // The primary output needs no local substitutions. Do not refresh output sets
     // until both producer and consumers have been rewritten.
     TSubstitutions RebindInputs(const TSubstitutions& substitutions);
 
@@ -556,6 +560,7 @@ public:
 private:
     friend class TReplicate;
     friend class TLogicalCopyContext;
+    friend class TPlanSnapshotAccess;
 
     TOpReplicate(TIntrusivePtr<TReplicate> input, ui32 index);
     void RefreshBindings();
@@ -566,8 +571,16 @@ private:
     TUnorderedIUs InputIUs_;
 };
 
-// Follow same-stage unary inputs to a Replicate port, or return nullopt.
-// Its physical index is its rank among the hub's reachable logical port ordinals.
+// A separate consumer stage gathers a replicated read through UnionAll.
+bool IsReplicatedRead(const IOperator& op);
+
+inline bool IsMaterializedReplicateOutput(const IOperator& op) {
+    return op.Kind == EOperator::Replicate
+        && CastOperator<TOpReplicate>(op).GetReplicate().Mode == TReplicate::EMode::MaterializeInput;
+}
+
+// Follow same-stage unary inputs to a Replicate output, or return nullopt.
+// Its physical index is its rank among the hub's reachable logical output ordinals.
 std::optional<ui32> GetReplicateOutputIndex(const IOperator& op);
 
 class TOpEmptySource: public IOperator {
@@ -604,12 +617,46 @@ public:
     // extractor settings).
     // Leading key columns of a table pinned by the read predicate to a set of points. A lookup join
     // uses the points as a constant prefix of its lookup keys.
+    // The points are built on demand by the range extractor, so that only the table a lookup join picks pays for it.
     struct TPointPrefix {
-        TString Table;                // path of the main table or of an index implementation table
-        TExprNode::TPtr Points;
+        struct TPoints {
+            TExprNode::TPtr List;
+            const TStructExprType* ItemType = nullptr;
+            TMaybe<size_t> ExpectedMaxPoints;
+        };
+
+        // Nullopt if the extractor does not pin the prefix columns.
+        using TPointsBuilder = std::function<std::optional<TPoints>(TExprContext&, NYql::TTypeAnnotationContext&)>;
+        struct TLazyPoints {
+            TPointsBuilder Builder;
+            std::optional<std::optional<TPoints>> Result;
+        };
+
+        TString Table;                      // path of the main table or of an index implementation table
+        TExprNode::TPtr Points;             // set when the points are built eagerly, otherwise see GetPoints
         const TStructExprType* PointsItemType = nullptr;
-        TVector<TString> Columns;     // physical key columns pinned by the points
-        TMaybe<size_t> ExpectedMaxPoints;
+        TVector<TString> Columns;           // physical key columns pinned by the points
+        TMaybe<size_t> ExpectedMaxPoints;   // Predicted from the read predicate while the points are not built
+        TMaybe<double> Selectivity;         // Share of the table's rows under the prefix, when the read is chosen by cost
+        std::shared_ptr<TLazyPoints> Lazy;  // Shared by copies of the prefix, so the points are built once
+        TExprNode::TPtr Predicate;          // The predicate the lazy points are built from
+
+        bool HasPoints() const {
+            return (Points && PointsItemType) || Lazy;
+        }
+
+        std::optional<TPoints> GetPoints(TExprContext& ctx, NYql::TTypeAnnotationContext& typeCtx) const {
+            if (Points) {
+                return TPoints{Points, PointsItemType, ExpectedMaxPoints};
+            }
+            if (!Lazy) {
+                return std::nullopt;
+            }
+            if (!Lazy->Result) {
+                Lazy->Result = Lazy->Builder(ctx, typeCtx);
+            }
+            return *Lazy->Result;
+        }
     };
 
     struct TRangeInfo {
@@ -652,9 +699,20 @@ public:
 
     const TUnorderedIUs& GetColumns() const Y_LIFETIME_BOUND { return Columns_; }
     TUnorderedIUs& GetColumns() Y_LIFETIME_BOUND { return Columns_; }
+    // OriginalPredicate keeps range keys available for lookup rewrites. Once the range is final,
+    // a row source only returns columns used by the remaining plan. Diagnostic plans may lack liveness.
+    const TUnorderedIUs& GetSourceColumns() const Y_LIFETIME_BOUND {
+        if (StorageType == NYql::EStorageType::RowStorage && HasRanges() && Props.Analysis.LiveOut) {
+            return *Props.Analysis.LiveOut;
+        }
+        return Columns_;
+    }
     // Columns needed by embedded programs, independently of consumer liveness.
     // Inspect the OLAP program; never rewrite it as part of column pruning.
     TUnorderedIUs GetRequiredColumns(TExprContext& ctx) const;
+    // Outputs the OLAP program computes instead of fetching: the columns its projections add to the program row,
+    // which no operation reads. The other columns are stored ones.
+    TUnorderedIUs GetComputedColumns() const;
 
     // The column set is also the output set; there is no second cache.
     const TUnorderedIUs& GetOutputIUs() override { return Columns_; }
@@ -663,7 +721,7 @@ public:
     bool PruneOutputs(const TUnorderedIUs& liveOut, TExprContext& ctx) override;
     // Names are resolved from the current registry only for presentation.
     TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
-    virtual TString GetExplainName() const override { return RangeInfo.has_value() ? "TableRangeScan" : "TableFullScan"; }
+    virtual TString GetExplainName() const override { return HasRanges() ? "TableRangeScan" : "TableFullScan"; }
     NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
 
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
@@ -671,6 +729,10 @@ public:
     NYql::EStorageType GetTableStorageType() const;
 
     TExprNode::TPtr GetRanges() const { return RangeInfo ? RangeInfo->ComputeNode : nullptr; }
+    // RangeInfo with no range carries only point prefixes for a lookup join: the read itself is a full scan.
+    bool HasRanges() const {
+        return RangeInfo && (RangeInfo->ComputeNode || RangeInfo->LiteralRange || RangeInfo->ExpectedMaxRanges);
+    }
     TExprNode::TPtr GetLiteralRange() const { return RangeInfo ? RangeInfo->LiteralRange : nullptr; }
     TExprNode::TPtr GetTable() const { return TableCallable; }
 
@@ -688,6 +750,14 @@ public:
     std::optional<TExpression> OriginalPredicate;
     ESortDir SortDir{ESortDir::None};
     bool RequireSortedRead = false;
+    // VIEW PRIMARY KEY, or automatic index selection disabled: the read stays on the main table, rules do not
+    // redirect it to an index. Indexes are chosen before other rules rebuild the read, so the import, the copy and
+    // the range pushdown keep it.
+    bool ForcePrimary = false;
+    // The index named by VIEW: the read reads this index, and rules do not choose another table for it. The read stays
+    // on the main table until the range pushdown, a lookup join or the expansion of index reads reads the index, and
+    // the read redirected to the index keeps it.
+    TString ForceIndex;
     std::optional<TRangeInfo> RangeInfo;
 
 protected:
@@ -1082,6 +1152,22 @@ public:
     TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TString joinKind,
             TJoinIUs joinKeys, const TVector<TExpression>& joinFilters);
 
+    // A LeftMark join keeps every left row and adds markOutput, the three-valued result of IN as an Optional<Bool>:
+    // true when a right row of the group matches on the mark keys, null when none matches but a null in a mark
+    // key leaves a match unknown, false otherwise. The join keys only group the rows. They alone shuffle the
+    // inputs, since the mark of a row depends on every right row of its group.
+    TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TJoinIUs joinKeys,
+            TJoinIUs markKeys, TInfoUnitId markOutput);
+
+    // This join over other inputs and keys, with the same kind, filters and mark, to replace it in the plan.
+    TIntrusivePtr<TOpJoin> WithInputs(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TJoinIUs joinKeys) const;
+
+    bool IsMarkJoin() const { return MarkOutput.has_value(); }
+    bool HasShuffleRequests() const { return LeftShuffleBy || RightShuffleBy; }
+
+    // The join keys, then the mark keys: the key order of the physical join.
+    TJoinIUs::TPairs GetAllKeys() const;
+
     const TUnorderedIUs& GetUniqueRawInputIUs() const override;
     virtual TUnorderedIUs GetUsedIUs(TPlanProps& props) override;
     virtual TVector<std::reference_wrapper<const TExpression>> GetExpressions() const override;
@@ -1101,6 +1187,25 @@ public:
     TString JoinKind;
     TJoinIUs JoinKeys;
     TVector<TExpression> JoinFilters;
+    // Set only for a LeftMark join.
+    TJoinIUs MarkKeys;
+    std::optional<TInfoUnitId> MarkOutput;
+
+    // Partitioning enforcers for the join inputs, usually set together by CBO.
+    // A nonempty list requires hashing on those columns in that order. An empty
+    // list asks to reuse the input's partitioning when possible. With both unset,
+    // the join derives compatible partitionings from its keys and input metadata.
+    //
+    // ComputeMetadata treats the enforcers as already applied. It derives the
+    // output partitioning without changing the requests or rewriting the plan.
+    // We enforce the requirements when creating stages, comparing each input's
+    // ShuffledByColumns with the required keys to decide which shuffles to insert.
+    //
+    // Rewrites that reorder inputs or change join keys must rebind or clear
+    // both requests before recomputing metadata. Stale requests can pair the
+    // wrong keys across the two inputs.
+    std::optional<TOrderedIUs<>> LeftShuffleBy;
+    std::optional<TOrderedIUs<>> RightShuffleBy;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1251,6 +1356,9 @@ public:
     TString GetExplainName() const override { return IsTopSort() ? "TopSort" : "Sort"; }
 
     std::optional<TExpression> LimitCond;
+    // The input yields the rows in the sort order within each task (an ordered index lookup stream). Once a merge
+    // connection orders the tasks, each task only has to apply the limit.
+    bool InputOrdered = false;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1263,6 +1371,8 @@ private:
 enum class ELookupStrategy : ui32 {
     LookupRows,
     LookupJoinRows,
+    // Bind the list of distinct keys from an earlier transaction before looking up rows.
+    LookupRowsWithMaterializedKeys,
 };
 
 class TOpTableLookup: public IUnaryOperator {
@@ -1275,6 +1385,8 @@ public:
         const TStructExprType* PointsItemType = nullptr;
         TVector<TString> Columns; // Storage fields of the points tuple.
         TLookupKeys Equalities;
+        TMaybe<size_t> ExpectedMaxPoints;
+        TMaybe<double> Selectivity; // Share of the table's rows under the prefix
     };
 
     TOpTableLookup(TIntrusivePtr<IOperator> input, TPositionHandle pos, const TExprNode::TPtr& table,
@@ -1309,6 +1421,10 @@ public:
     // Lookup keys can be null: they are key columns of rows found in another table, e.g. the primary key
     // of rows found in an index, and the primary key can have nulls.
     bool AllowNullKeys = false;
+    // The join lookup emits its rows in the order of its input: a plan above it relies on that order.
+    bool KeepRowsOrder = false;
+    // Input rows per fetch, so a limit above the ordered stream can stop it after a few fetches.
+    std::optional<ui64> MaxRowsProcessing;
     // The input is a lookup in join mode too, and the rows it fetches are the lookup keys of this one:
     // e.g. this lookup fetches main table rows by the primary key found in an index. Both lookups share
     // the left rows, so a single lookup join consumes the result of the chain.
@@ -1324,6 +1440,8 @@ public:
     struct TSourceRead {
         TExpression Predicate;
         TVector<TOpRead::TPointPrefix> PointPrefixes;
+        // The index named by VIEW, which a lookup join probes instead of choosing a table.
+        TString ForceIndex;
     };
     std::optional<TSourceRead> SourceRead;
 
@@ -1349,6 +1467,7 @@ public:
     virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "IndexLookupJoin"; }
+    void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) override;
 
     TOpTableLookup& GetTableLookup() Y_LIFETIME_BOUND;
     const TOpTableLookup& GetTableLookup() const Y_LIFETIME_BOUND;
@@ -1356,6 +1475,7 @@ public:
 
     TString JoinKind;
     TJoinIUs JoinKeys;
+    const IOperator* SatisfiesTopSort = nullptr;
 };
 
 /***
@@ -1466,7 +1586,7 @@ public:
     void RenameUsedIUs(const TSubstitutions& substitutions) override;
     void PropagateLiveness(ILivenessContext& ctx) override;
     TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
-    TExprNode::TPtr BuildSettings(TExprContext& ctx, ui64 priority);
+    TExprNode::TPtr BuildSettings(TRBOContext& rboCtx, TPlanProps& props, ui64 priority);
     void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;
 
     TExprNode::TPtr Table;
@@ -1547,8 +1667,8 @@ private:
         bool Emitted = false;
     };
 
-    // Only the range factories construct iterators
     friend class TOpRange;
+    friend class TOpRoot;
 
     TOpIterator(IOperator* op, TPlanProps* props, bool followSubplans, ETraversalOrder order);
 
@@ -1750,6 +1870,25 @@ public:
     // Lazy traversal of the whole plan, following subplan references
     TOpRange Iterate(ETraversalOrder order) {
         return TOpRange(GetInput().Get(), &PlanProps, true, order);
+    }
+
+    // Visit inputs and referenced subplans before their consumers, including detached registry entries.
+    template <typename TVisitor>
+    void VisitAllOperators(TVisitor&& visit) {
+        auto it = Iterate(ETraversalOrder::PostOrder).begin();
+        const auto visitRemaining = [&] {
+            for (; it != TOpEnd{}; ++it) {
+                visit(*it->Current);
+            }
+        };
+        visitRemaining();
+        for (const auto& [binding, entry] : PlanProps.Subplans) {
+            // Keep the visited set when continuing from a detached subplan that shares inputs.
+            if (it.PushFrame(entry.Plan.Get(), nullptr, 0, binding)) {
+                it.Advance();
+                visitRemaining();
+            }
+        }
     }
 
     // Default root traversal preserves the historical dependency-first order.

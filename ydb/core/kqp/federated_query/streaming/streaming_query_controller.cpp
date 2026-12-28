@@ -1,6 +1,5 @@
 #include "physical_graph_rescaling.h"
 #include "pq_topic_resolver.h"
-#include "streaming_helper.h"
 #include "streaming_query_controller.h"
 
 #include <ydb/core/base/appdata.h>
@@ -26,8 +25,6 @@ namespace NKikimr::NKqp {
 namespace {
 
 using TSettings = IKqpStreamingQueryControllerFactory::TSettings;
-
-constexpr TDuration StreamingQueryUpdateCountersPeriod = TDuration::Seconds(1);
 
 FederatedQuery::StreamingDisposition MakeStreamingDisposition(
     const TUserRequestContext& context, NFq::TCheckpointCoordinatorSettings& settings) {
@@ -79,29 +76,9 @@ public:
                PqGatewayFactory;
     }
 
-    void StartPrepare(TVector<std::shared_ptr<const TKqpPhyTxHolder>> transactions, THashMap<TString, TString> secureParams) override {
-        auto sources = CollectPqSources(transactions, Settings.Database);
+    void StartPrepare(TVector<TPqTopicResolverSource> sources, THashMap<TString, TString> secureParams) override {
         TActivationContext::RegisterWithSameMailbox(CreateKqpPqTopicResolver(Settings.ExecuterId, Settings.TxId, std::move(sources),
                                                         std::move(secureParams), PqGatewayFactory, MutableGraph()), Settings.ExecuterId);
-    }
-
-    bool NeedsCountersUpdate(TInstant now) override {
-        const auto& context = Settings.UserRequestContext;
-        if (!AppData()->FeatureFlags.GetEnableStreamingQueriesCounters() || !context || context->StreamingQueryPath.empty()) {
-            return false;
-        }
-        if (!StreamingQueryCounters) {
-            StreamingQueryCounters = MakeStreamingQueryCounters(Settings.KqpCounters, context->StreamingQueryPath);
-        }
-        if (!LastStreamingQueryUpdateCounters) {
-            LastStreamingQueryUpdateCounters = now + TDuration::Seconds(10);
-        }
-        return LastStreamingQueryUpdateCounters + StreamingQueryUpdateCountersPeriod <= now;
-    }
-
-    void UpdateCounters(const TAggExecStat& stats, TInstant now) override {
-        StreamingQueryCounters->Update(stats);
-        LastStreamingQueryUpdateCounters = now;
     }
 
     std::shared_ptr<const NKikimrKqp::TQueryPhysicalGraph> GetGraphToRestore(
@@ -179,7 +156,7 @@ public:
 
     void OnComputeActorsStarted(TVector<TTaskInfo> tasks, bool checkpointsEnabled) override {
         auto makeEvent = [&tasks]() {
-            auto event = std::make_unique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
+            auto event = NActors::MakeEventUnique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
             event->Tasks.reserve(tasks.size());
             for (const auto& task : tasks) {
                 event->Tasks.push_back({
@@ -216,7 +193,7 @@ public:
         switch (ev->GetTypeRewrite()) {
             case NFq::TEvCheckpointCoordinator::TEvZeroCheckpointDone::EventType: {
                 YDB_LOG_DEBUG("Coordinator saved zero checkpoint", {"txId", Settings.TxId});
-                Send(Actors.CheckpointCoordinator, new NFq::TEvCheckpointCoordinator::TEvRunGraph());
+                Send(Actors.CheckpointCoordinator, NActors::NewEvent<NFq::TEvCheckpointCoordinator::TEvRunGraph>());
                 if (const auto& context = Settings.UserRequestContext) {
                     TActivationContext::Send(ev->Forward(context->RunScriptActorId));
                 }
@@ -261,7 +238,7 @@ private:
     }
 
     void Send(const NActors::TActorId& recipient, NActors::IEventBase* ev) const {
-        TActivationContext::Send(new NActors::IEventHandle(recipient, Settings.ExecuterId, ev));
+        TActivationContext::Send(NActors::IEventHandle::Create(recipient, Settings.ExecuterId, ev));
     }
 
     NFq::NProto::TGraphParams MakeGraphParams(const NKikimrKqp::TQueryPhysicalGraph& graph, const TKqpTasksGraph& tasksGraph) const {
@@ -315,8 +292,6 @@ private:
     std::shared_ptr<NKikimrKqp::TQueryPhysicalGraph> PatchedGraph;
     bool RescalingChangedTaskCount = false;
     TStartedActors Actors;
-    TInstant LastStreamingQueryUpdateCounters;
-    TIntrusivePtr<IStreamingQueryCounters> StreamingQueryCounters;
 };
 
 class TStreamingQueryControllerFactory: public IKqpStreamingQueryControllerFactory {

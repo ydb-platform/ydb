@@ -70,7 +70,7 @@ namespace NLongTxService {
 
         void SimulateSleep(TTestActorRuntime& runtime, TDuration duration) {
             auto sender = runtime.AllocateEdgeActor();
-            runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+            runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
         }
 
@@ -120,8 +120,8 @@ namespace NLongTxService {
                 }
             });
 
-            runtime.Send(new IEventHandle(
-                             service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1"), 0, 123), 0, true);
+            runtime.Send(IEventHandle::Create(
+                             service, sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1"), 0, 123), 0, true);
             const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
             const auto& result = *response->Get();
             UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::SUCCESS, result.Issues.ToString());
@@ -270,7 +270,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
                     if (node1 != node2) {
                         auto proxy = runtime.GetInterconnectProxy(0, 1);
                         runtime.Send(
-                            new IEventHandle(proxy, {}, new TEvInterconnect::TEvDisconnect()),
+                            IEventHandle::Create(proxy, {}, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()),
                             0, true);
                         return TTestBasicRuntime::EEventAction::DROP;
                     }
@@ -320,8 +320,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Send an acquire read snapshot for node 1
         {
             runtime.Send(
-                new IEventHandle(service1, sender1,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1")),
+                IEventHandle::Create(service1, sender1,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1")),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender1);
             const auto* msg = ev->Get();
@@ -455,7 +455,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
                         ++disconnectCount;
                         auto proxy = runtime.GetInterconnectProxy(0, 1);
                         runtime.Send(
-                            new IEventHandle(proxy, {}, new TEvInterconnect::TEvDisconnect()),
+                            IEventHandle::Create(proxy, {}, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()),
                             0, true);
                         // Advance time on each disconnect, so timeout happens faster
                         runtime.AdvanceCurrentTime(TDuration::Seconds(5));
@@ -533,10 +533,10 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         });
 
         // Both public APIs must wait for the same fresh coordinator version.
-        runtime.Send(new IEventHandle(service, sender,
-                         new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", { table }), 0, 11), 0, true);
-        runtime.Send(new IEventHandle(service, otherSender,
-                         new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", { otherTable }), 0, 12), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender,
+                         NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{ table }), 0, 11), 0, true);
+        runtime.Send(IEventHandle::Create(service, otherSender,
+                         NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{ otherTable }), 0, 12), 0, true);
         runtime.Send(new IEventHandle(service, beginSender,
                          new TEvLongTxService::TEvBeginTx("/dc-1", Writable
                                  ? NKikimrLongTxService::TEvBeginTx::MODE_READ_WRITE
@@ -655,8 +655,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             ev->Get()->Record.SetStep(runtime.GetCurrentTime().MilliSeconds() - 5001);
         });
 
-        runtime.Send(new IEventHandle(service, sender,
-                         new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", { table }), 0, 123), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender,
+                         NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{ table }), 0, 123), 0, true);
         const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 123);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, Ydb::StatusIds::UNAVAILABLE);
@@ -677,8 +677,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         auto freshReply = runtime.AddObserver<TEvTxProxy::TEvAcquireReadStepResult>([&](auto& ev) {
             ev->Get()->Record.SetStep(runtime.GetCurrentTime().MilliSeconds());
         });
-        runtime.Send(new IEventHandle(service, sender,
-                         new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", { table }), 0, 124), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender,
+                         NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{ table }), 0, 124), 0, true);
         const auto acquired = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(acquired->Cookie, 124);
         UNIT_ASSERT_VALUES_EQUAL_C(acquired->Get()->Status, Ydb::StatusIds::SUCCESS, acquired->Get()->Issues.ToString());
@@ -715,7 +715,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
                 }
             });
             runtime.Send(
-                new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1")), 0, true);
+                IEventHandle::Create(service, sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1")), 0, true);
             const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
             const auto& result = *response->Get();
             UNIT_ASSERT_VALUES_EQUAL_C(result.Status, test.Status, result.Issues.ToString());
@@ -729,8 +729,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         }
         for (const TRowVersion version : { TRowVersion(0, 1), TRowVersion(Max<ui64>(), 1) }) {
             const auto sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(service, sender,
-                             new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {}, version)), 0, true);
+            runtime.Send(IEventHandle::Create(service, sender,
+                             NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{}, version)), 0, true);
             const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status, Ydb::StatusIds::BAD_REQUEST);
             UNIT_ASSERT(!response->Get()->SnapshotHandle);
@@ -746,15 +746,15 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         const auto service = MakeLongTxServiceID(runtime.GetNodeId(0));
         const auto sender = runtime.AllocateEdgeActor();
         const TRowVersion version(runtime.GetCurrentTime().MilliSeconds(), 123);
-        runtime.Send(new IEventHandle(
-                         service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {}, version)), 0, true);
+        runtime.Send(IEventHandle::Create(
+                         service, sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{}, version)), 0, true);
         const auto rejected = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Status, Ydb::StatusIds::UNSUPPORTED);
         UNIT_ASSERT_STRING_CONTAINS(rejected->Get()->Issues.ToString(), "requires snapshots locking");
         UNIT_ASSERT(!rejected->Get()->SnapshotHandle);
 
         // Ordinary acquisition retains its existing locking-disabled behavior.
-        runtime.Send(new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1")), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1")), 0, true);
         const auto acquired = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(acquired->Get()->Status, Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT(!acquired->Get()->SnapshotHandle);
@@ -771,11 +771,11 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         const auto otherSender = runtime.AllocateEdgeActor();
         // Queue all requests before dispatch so they acquire the same version.
         runtime.Send(
-            new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1"), 0, 11), 0, true);
+            IEventHandle::Create(service, sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1"), 0, 11), 0, true);
         runtime.Send(
-            new IEventHandle(service, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1"), 0, 12), 0, true);
-        runtime.Send(new IEventHandle(
-                         service, otherSender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1"), 0, 13), 0, true);
+            IEventHandle::Create(service, sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1"), 0, 12), 0, true);
+        runtime.Send(IEventHandle::Create(
+                         service, otherSender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1"), 0, 13), 0, true);
 
         auto acquired = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
         auto rejected = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
@@ -874,13 +874,13 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         for (ui32 i = 0; i < snapshotsCount; ++i) {
             const TActorId sender = runtime.AllocateEdgeActor(0);
             snapshotSenders.emplace_back(sender);
-            auto request = MakeHolder<TEvLongTxService::TEvAcquireReadSnapshot>(
-                "/dc-1", hasTable ? TVector<::NKikimr::TTableId>{ table } : TVector<::NKikimr::TTableId>{});
+            auto request = THolder(NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>(
+                "/dc-1", hasTable ? TVector<::NKikimr::TTableId>{ table } : TVector<::NKikimr::TTableId>{}));
             const TRowVersion requestedVersion(runtime.GetCurrentTime().MilliSeconds(), 123);
             if (explicitVersion) {
                 request->Snapshot = requestedVersion;
             }
-            runtime.Send(new IEventHandle(service1, sender, request.Release()), 0, true);
+            runtime.Send(IEventHandle::Create(service1, sender, request.Release()), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
             auto* msg = ev->Get();
             UNIT_ASSERT_VALUES_EQUAL(msg->Status, Ydb::StatusIds::SUCCESS);
@@ -889,8 +889,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             if (explicitVersion) {
                 UNIT_ASSERT_VALUES_EQUAL(msg->Snapshot, requestedVersion);
                 // A duplicate must not hand out an unregistered handle or release the existing one
-                runtime.Send(new IEventHandle(service1, sender, new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1",
-                                                                    { table }, requestedVersion)), 0, true);
+                runtime.Send(IEventHandle::Create(service1, sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1",
+                                                                    TVector<NKikimr::TTableId>{ table }, requestedVersion)), 0, true);
                 const auto duplicate =
                     runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(duplicate->Get()->Status, Ydb::StatusIds::BAD_REQUEST);
@@ -1036,16 +1036,16 @@ Y_UNIT_TEST_SUITE(LongTxService) {
 
                 if (dropCounter == 0 && ev->Sender.NodeId() == rootNode && ev->Recipient.NodeId() != ev->Sender.NodeId()) {
                     ++dropCounter;
-                    auto disconnectEv = new TEvInterconnect::TEvNodeDisconnected(ev->Recipient.NodeId());
-                    runtime.Send(new IEventHandle(ev->Sender, TActorId(), disconnectEv), indexByNodeId.at(ev->Sender.NodeId()), true);
+                    auto disconnectEv = NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(ev->Recipient.NodeId());
+                    runtime.Send(IEventHandle::Create(ev->Sender, TActorId(), disconnectEv), indexByNodeId.at(ev->Sender.NodeId()), true);
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
                 if (splitNetwork && ev->Recipient.NodeId() != ev->Sender.NodeId()) {
                     if ((indexByNodeId.at(ev->Recipient.NodeId()) < (nodeCount / 2)) != (indexByNodeId.at(ev->Sender.NodeId()) < (nodeCount / 2))) {
                         ++dropCounter;
-                        auto disconnectEv = new TEvInterconnect::TEvNodeDisconnected(ev->Recipient.NodeId());
-                        runtime.Send(new IEventHandle(ev->Sender, TActorId(), disconnectEv), indexByNodeId.at(ev->Sender.NodeId()), true);
+                        auto disconnectEv = NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(ev->Recipient.NodeId());
+                        runtime.Send(IEventHandle::Create(ev->Sender, TActorId(), disconnectEv), indexByNodeId.at(ev->Sender.NodeId()), true);
                         return TTestActorRuntime::EEventAction::DROP;
                     }
                 }
@@ -1065,8 +1065,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             auto sender1 = runtime.AllocateEdgeActor(0);
             auto service1 = MakeLongTxServiceID(runtime.GetNodeId(0));
             runtime.Send(
-                new IEventHandle(service1, sender1,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {table})),
+                IEventHandle::Create(service1, sender1,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{table})),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender1);
             auto* msg = ev->Get();
@@ -1091,8 +1091,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             auto sender2 = runtime.AllocateEdgeActor(indexByNodeId.at(rootNode));
             auto service2 = MakeLongTxServiceID(rootNode);
             runtime.Send(
-                new IEventHandle(service2, sender2,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {table})),
+                IEventHandle::Create(service2, sender2,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{table})),
                 indexByNodeId.at(rootNode), true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender2);
             auto* msg = ev->Get();
@@ -1141,8 +1141,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         
         for (size_t i = 0; i < 10; ++i) {
             runtime.Send(
-                new IEventHandle(service1, sender1,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {table})),
+                IEventHandle::Create(service1, sender1,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{table})),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender1);
             auto* msg = ev->Get();
@@ -1198,8 +1198,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         TRowVersion snapshot1;
         {
             runtime.Send(
-                new IEventHandle(service0, sender0,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {table})),
+                IEventHandle::Create(service0, sender0,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{table})),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender0);
             auto* msg = ev->Get();
@@ -1223,8 +1223,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         TRowVersion snapshot2;
         {
             runtime.Send(
-                new IEventHandle(service0, sender0,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {table})),
+                IEventHandle::Create(service0, sender0,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{table})),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender0);
             auto* msg = ev->Get();
@@ -1321,8 +1321,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         TRowVersion snapshot2;
         {
             runtime.Send(
-                new IEventHandle(service0, sender0,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {table})),
+                IEventHandle::Create(service0, sender0,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{table})),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender0);
             auto* msg = ev->Get();
@@ -1452,8 +1452,8 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             const auto sender = runtime.AllocateEdgeActor(nodeIdx);
             const auto service = MakeLongTxServiceID(runtime.GetNodeId(nodeIdx));
             runtime.Send(
-                new IEventHandle(service, sender,
-                    new TEvLongTxService::TEvAcquireReadSnapshot("/dc-1", {tableId})),
+                IEventHandle::Create(service, sender,
+                    NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{tableId})),
                 nodeIdx, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
             auto* msg = ev->Get();
@@ -1520,7 +1520,8 @@ Y_UNIT_TEST_SUITE(SnapshotsMonPage) {
         TLocalSnapshotsStorage localStorage;
         {
             // Promoted (below cutoff) and below border: must be listed as registry input.
-            localStorage.Insert(TLocalSnapshotInfo(TRowVersion(8'000'000, 1), localSessionActor, tables));
+            localStorage.Insert(TLocalSnapshotInfo(TRowVersion(8'000'000, 1), localSessionActor, tables,
+                "ydb://session/3?node_id=1&id=abc"));
             // Too fresh for promotion: must not be listed.
             localStorage.Insert(TLocalSnapshotInfo(TRowVersion(9'999'000, 2), localSessionActor, tables));
             // Dead alive flag: must not be listed.
@@ -1565,6 +1566,18 @@ Y_UNIT_TEST_SUITE(SnapshotsMonPage) {
             UNIT_ASSERT_STRING_CONTAINS(page, "[remote]");
             UNIT_ASSERT_STRING_CONTAINS(page, "Registry input on the next maintenance (promoted local + all remote snapshots below border)");
             UNIT_ASSERT_STRING_CONTAINS(page, "Total: 2");
+
+            // Only the two local entries (storage and registry input) carry the query session.
+            size_t sessionCount = 0;
+            TStringBuf rest(page), line;
+            while (rest.NextTok('\n', line)) {
+                if (line.Contains(" SessionId ")) {
+                    UNIT_ASSERT_STRING_CONTAINS(line, "Snapshot [Step 8000000, TxId 1]");
+                    UNIT_ASSERT_STRING_CONTAINS(line, " SessionId ydb://session/3?node_id=1&amp;id=abc");
+                    ++sessionCount;
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(sessionCount, 2u);
         }
 
         {
@@ -1651,7 +1664,7 @@ Y_UNIT_TEST_SUITE(LockWaitGraph) {
 
             const ui64 reqId = ++LastRequestId;
             Y_ENSURE(WaitGraph[awaiter].emplace(reqId, blocker).second);
-            SendToLongTx(new TEvLongTxService::TEvWaitingLockAdd(reqId, awaiter, blocker));
+            SendToLongTx(NActors::NewEvent<TEvLongTxService::TEvWaitingLockAdd>(reqId, awaiter, blocker));
             return reqId;
         }
 
@@ -1660,7 +1673,7 @@ Y_UNIT_TEST_SUITE(LockWaitGraph) {
             auto& edges = WaitGraph[awaiter];
             Y_ENSURE(edges.contains(reqId));
             edges.erase(reqId);
-            SendToLongTx(new TEvLongTxService::TEvWaitingLockRemove(reqId));
+            SendToLongTx(NActors::NewEvent<TEvLongTxService::TEvWaitingLockRemove>(reqId));
         }
 
         template<class TEvent>
@@ -1671,7 +1684,7 @@ Y_UNIT_TEST_SUITE(LockWaitGraph) {
         ~TMockDatashard() {
             for (const auto& [lock, edges] : WaitGraph) {
                 for (const auto& [reqId, blocker] : edges) {
-                    SendToLongTx(new TEvLongTxService::TEvWaitingLockRemove(reqId));
+                    SendToLongTx(NActors::NewEvent<TEvLongTxService::TEvWaitingLockRemove>(reqId));
                 }
             }
         }

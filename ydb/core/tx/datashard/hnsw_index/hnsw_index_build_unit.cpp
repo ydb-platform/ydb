@@ -27,7 +27,8 @@ bool IsHnswPostingTablePublication(const NKikimrTxDataShard::TFlatSchemeTransact
         return false;
     }
     const auto& alter = schemeTx.GetAlterTable();
-    return alter.GetPartitionConfig().HasShadowData()
+    return !alter.GetHnswInitialBuildId()
+        && alter.GetPartitionConfig().HasShadowData()
         && !alter.GetPartitionConfig().GetShadowData();
 }
 

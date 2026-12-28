@@ -76,7 +76,7 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
 #if 0
         void SimulateSleep(TTestActorRuntime& runtime, TDuration duration) {
             auto sender = runtime.AllocateEdgeActor();
-            runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+            runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
         }
 #endif
@@ -158,13 +158,13 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
         }
 
         void SendNextValRequest(TTestActorRuntime& runtime, const TActorId& sender, const TString& path) {
-            auto request = MakeHolder<TEvSequenceProxy::TEvNextVal>(path);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender,
+                NActors::NewEvent<TEvSequenceProxy::TEvNextVal>(path)));
         }
 
         void SendGetSequenceRequest(TTestActorRuntime& runtime, const TActorId& sender, const TPathId& pathId) {
-            auto request = MakeHolder<TEvSequenceProxy::TEvGetSequence>(pathId);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender,
+                NActors::NewEvent<TEvSequenceProxy::TEvGetSequence>(pathId)));
         }
 
         i64 WaitNextValResult(TTestActorRuntime& runtime, const TActorId& sender, Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS) {
@@ -213,14 +213,14 @@ Y_UNIT_TEST_SUITE(SequenceProxy) {
 
         void SendAdvanceRequest(TTestActorRuntime& runtime, const TActorId& sender, const TString& path,
                 i64 observedMin, i64 observedMax) {
-            auto request = MakeHolder<TEvSequenceProxy::TEvAdvanceSequence>(DOMAIN1_NAME, path, observedMin, observedMax);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender,
+                NActors::NewEvent<TEvSequenceProxy::TEvAdvanceSequence>(DOMAIN1_NAME, path, observedMin, observedMax)));
         }
 
         void SendAdvanceRequest(TTestActorRuntime& runtime, const TActorId& sender, const TPathId& pathId,
                 i64 observedMin, i64 observedMax) {
-            auto request = MakeHolder<TEvSequenceProxy::TEvAdvanceSequence>(DOMAIN1_NAME, pathId, observedMin, observedMax);
-            runtime.Send(new IEventHandle(MakeSequenceProxyServiceID(), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeSequenceProxyServiceID(), sender,
+                NActors::NewEvent<TEvSequenceProxy::TEvAdvanceSequence>(DOMAIN1_NAME, pathId, observedMin, observedMax)));
         }
 
         TAdvanceResult WaitAdvanceResult(TTestActorRuntime& runtime, const TActorId& sender) {

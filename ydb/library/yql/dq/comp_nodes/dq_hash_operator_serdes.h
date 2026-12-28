@@ -65,10 +65,12 @@ namespace NDqHashOperatorParams
         FinishKeyArgs = 8,
         FinishStateArgs = 9,
         Finish = 10,
+        NativeDescriptors = 11,
     };
 
     enum : ui32 {
         CombineParamMemLimit = 0,
+        NativeDescriptorVersion = 1,
     };
 
     enum : ui32 {

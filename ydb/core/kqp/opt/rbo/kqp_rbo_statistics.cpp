@@ -6,7 +6,7 @@ namespace NKikimr {
 namespace NKqp {
 
 const TColumnLineageEntry* FindSourceStatistics(const IOperator& op, TInfoUnitId id, const TColumnLineage& lineage) {
-    return op.Props.Metadata && op.Props.Metadata->SourceStatsColumns.Contains(id) ? lineage.Find(id) : nullptr;
+    return op.Props.Metadata->SourceStatsColumns.Contains(id) ? lineage.Find(id) : nullptr;
 }
 
 TOptimizerStatistics BuildOptimizerStatistics(IOperator& op, const TColumnLineage& lineage, bool withStatsAndCosts, const NYql::TTypeAnnotationContext& typeCtx) {

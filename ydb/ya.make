@@ -12,6 +12,7 @@ RECURSE(
 
 IF(NOT EXPORT_CMAKE)
   RECURSE(
+    ci
     tests
   )
 ENDIF()

@@ -67,12 +67,13 @@ def download_binary_from_s3(version, working_dir):
 
 
 class LocalCluster:
-    def __init__(self, working_dir, binary_path=None, enable_nbs=False, port_offset=0):
+    def __init__(self, working_dir, binary_path=None, enable_nbs=False, port_offset=0, grpc_host=None):
         self.cluster = None
         self.working_dir = working_dir
         self.binary_path = binary_path
         self.enable_nbs = enable_nbs
         self.port_offset = port_offset
+        self.grpc_host = grpc_host
 
     def start(self):
         """Starts local YDB cluster with MIRROR_3DC configuration on default ports."""
@@ -95,6 +96,8 @@ class LocalCluster:
             enable_nbs=self.enable_nbs,
             nbs_database_name=nbs_database_name,
         )
+        if self.grpc_host is not None:
+            configurator.yaml_config["grpc_config"]["host"] = self.grpc_host
 
         self.cluster = kikimr_runner.KiKiMR(
             configurator=configurator,
@@ -220,6 +223,12 @@ def main():
         help='Enable NBS (Network Block Storage) configuration and dynamic nodes'
     )
     parser.add_argument(
+        '--grpc-host',
+        type=str,
+        default=None,
+        help='gRPC listen address for storage nodes and dynamic slots (default: harness setting)'
+    )
+    parser.add_argument(
         '--port-offset',
         type=int,
         default=0,
@@ -247,7 +256,8 @@ def main():
         working_dir=working_dir,
         binary_path=binary_path,
         enable_nbs=args.enable_nbs,
-        port_offset=args.port_offset
+        port_offset=args.port_offset,
+        grpc_host=args.grpc_host
     )
 
     try:

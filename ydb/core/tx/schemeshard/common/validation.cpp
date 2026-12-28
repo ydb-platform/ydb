@@ -81,9 +81,42 @@ bool TTTLValidator::ValidateTiers(const google::protobuf::RepeatedPtrField<NKiki
                 break;
             case NKikimrSchemeOp::TTTLSettings_TTier::kEvictToExternalStorage:
                 break;
+            case NKikimrSchemeOp::TTTLSettings_TTier::kMoveToTier:
+                if (tier.GetMoveToTier().GetTierName().empty()) {
+                    errStr = TStringBuilder() << "Tier " << i << ": missing target tier name";
+                    return false;
+                }
+                break;
             case NKikimrSchemeOp::TTTLSettings_TTier::ACTION_NOT_SET:
                 errStr = TStringBuilder() << "Tier " << i << ": missing Action";
                 return false;
+        }
+    }
+    return true;
+}
+
+bool IsValidTableKey(TConstArrayRef<TCell> cells, TConstArrayRef<NScheme::TTypeInfo> keyTypes) {
+    if (cells.size() != keyTypes.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < keyTypes.size(); ++i) {
+        const auto& cell = cells[i];
+        const auto& type = keyTypes[i];
+        if (cell.IsNull()) {
+            continue;
+        }
+        if (NScheme::HasUnexpectedValueSize(cell, type)) {
+            return false;
+        }
+        if (type.GetTypeId() == NScheme::NTypeIds::Bool
+            && cell.AsValue<ui8>() > 1)
+        {
+            return false;
+        }
+        if (type.GetTypeId() == NScheme::NTypeIds::Pg
+            && NPg::PgNativeBinaryValidate(cell.AsBuf(), type.GetPgTypeDesc()))
+        {
+            return false;
         }
     }
     return true;

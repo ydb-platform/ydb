@@ -49,13 +49,13 @@ Y_UNIT_TEST_SUITE(HiveMetastoreFetcher) {
         {
             auto fetcher = bootstrap.Runtime->Register(CreateHiveMetastoreFetcherActor(host, port).release());
 
-            auto request = std::make_unique<TEvHiveMetastore::TEvGetTable>();
+            auto request = NActors::MakeEventUnique<TEvHiveMetastore::TEvGetTable>();
             request->DatbaseName = "hive";
             request->TableName = "request_logs";
             NThreading::TPromise<TEvHiveMetastore::TTable> promise = NThreading::NewPromise<TEvHiveMetastore::TTable>();
             request->Promise = promise;
 
-            bootstrap.Runtime->Send(new IEventHandle(fetcher, TActorId{}, request.release()));
+            bootstrap.Runtime->Send(IEventHandle::Create(fetcher, TActorId{}, request.release()));
             auto future = promise.GetFuture();
             while (!future.HasException() && !future.HasValue()) {
                 bootstrap.Runtime->DispatchEvents({}, TDuration::Seconds(1));
@@ -88,14 +88,14 @@ Y_UNIT_TEST_SUITE(HiveMetastoreFetcher) {
         {
             auto fetcher = bootstrap.Runtime->Register(CreateHiveMetastoreFetcherActor(host, port).release());
 
-            auto request = std::make_unique<TEvHiveMetastore::TEvGetStatistics>();
+            auto request = NActors::MakeEventUnique<TEvHiveMetastore::TEvGetStatistics>();
             request->DatbaseName = "hive";
             request->TableName = "request_logs";
             NThreading::TPromise<TEvHiveMetastore::TStatistics> promise = NThreading::NewPromise<TEvHiveMetastore::TStatistics>();
             request->Promise = promise;
 
             auto now = TInstant::Now();
-            bootstrap.Runtime->Send(new IEventHandle(fetcher, TActorId{}, request.release()));
+            bootstrap.Runtime->Send(IEventHandle::Create(fetcher, TActorId{}, request.release()));
             auto future = promise.GetFuture();
             while (!future.HasException() && !future.HasValue()) {
                 bootstrap.Runtime->DispatchEvents({}, TDuration::Seconds(1));
@@ -113,14 +113,14 @@ Y_UNIT_TEST_SUITE(HiveMetastoreFetcher) {
         {
             auto fetcher = bootstrap.Runtime->Register(CreateHiveMetastoreFetcherActor(host, port).release());
 
-            auto request = std::make_unique<TEvHiveMetastore::TEvGetPartitions>();
+            auto request = NActors::MakeEventUnique<TEvHiveMetastore::TEvGetPartitions>();
             request->DatbaseName = "hive";
             request->TableName = "request_logs";
             NThreading::TPromise<TEvHiveMetastore::TPartitions> promise = NThreading::NewPromise<TEvHiveMetastore::TPartitions>();
             request->Promise = promise;
 
             auto now = TInstant::Now();
-            bootstrap.Runtime->Send(new IEventHandle(fetcher, TActorId{}, request.release()));
+            bootstrap.Runtime->Send(IEventHandle::Create(fetcher, TActorId{}, request.release()));
             auto future = promise.GetFuture();
             while (!future.HasException() && !future.HasValue()) {
                 bootstrap.Runtime->DispatchEvents({}, TDuration::Seconds(1));

@@ -18,6 +18,7 @@ namespace NConsoleClient {
 class TCommandWorkload : public TClientCommandTree {
 public:
     TCommandWorkload();
+    void Validate(TConfig& config) override;
 };
 
 class TWorkloadCommand : public TYdbCommand {
@@ -35,7 +36,7 @@ protected:
 
     int RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloadGen, const int type);
     void WorkerFn(int taskId, NYdbWorkload::IWorkloadQueryGenerator& workloadGen, const int type);
-    void PrintWindowStats(int windowIt);
+    void PrintWindowStats(ui32 windowIt, double seconds);
 
     std::unique_ptr<TScopedDriver> Driver;
     std::unique_ptr<NTable::TTableClient> TableClient;

@@ -3,7 +3,7 @@
 #include <util/generic/singleton.h>
 #include <util/system/yassert.h>
 
-#include <yql/essentials/utils/exception_utils.h>
+#include <yql/essentials/public/exception_utils/exception_utils.h>
 
 namespace NKikimr {
 

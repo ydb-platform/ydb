@@ -146,11 +146,11 @@ THolder<NEvents::TDataEvents::TEvLockRows> TKqpStreamLockWorker::BuildLockReques
     return lockRequest;
 }
 
-void TKqpStreamLockWorker::BuildLockRequests(
+std::vector<ui64> TKqpStreamLockWorker::BuildLockRequests(
     const TPartitionInfo& partitioning, ui64& requestId)
 {
     if (!partitioning || InputRows.empty()) {
-        return;
+        return {};
     }
 
     const size_t keyColumnCount = KeyColumnTypes.size();
@@ -182,6 +182,8 @@ void TKqpStreamLockWorker::BuildLockRequests(
         keysByShard[shardId].push_back({rowIndex, std::move(keyCells)});
     }
 
+    std::vector<ui64> shardIds;
+    shardIds.reserve(keysByShard.size());
     for (auto& [shardId, keys] : keysByShard) {
         YDB_LOG_ENSURE(!keys.empty());
 
@@ -210,9 +212,11 @@ void TKqpStreamLockWorker::BuildLockRequests(
         BatchesByRequestId[currentRequestId] = std::move(batchInfo);
 
         PendingLockRequests.emplace_back(shardId, std::move(lockRequest));
+        shardIds.push_back(shardId);
     }
 
     InputRows.clear();
+    return shardIds;
 }
 
 size_t TKqpStreamLockWorker::EstimateKeyBytes(const TOwnedCellVec& key) {

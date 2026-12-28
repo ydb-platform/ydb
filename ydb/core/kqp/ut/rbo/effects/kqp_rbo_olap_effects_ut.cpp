@@ -10,6 +10,42 @@ using namespace NYdb::NQuery;
 // Ported from ut/olap/kqp_olap_ut.cpp.
 Y_UNIT_TEST_SUITE(KqpRboOlapEffects) {
 
+    Y_UNIT_TEST_TWIN(BufferedRowSinkStartsAfterDirectOlapSink, NewRbo) {
+        auto settings = TKikimrSettings(NewRboAppConfig())
+            .SetWithSampleTables(false)
+            .SetEnableForceImmediateEffectsExecution(true);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableHtapTx(true);
+        config->SetEnableOlapSink(true);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+
+        auto create = session.ExecuteQuery(R"(
+            CREATE TABLE RowTarget (Key Uint64 NOT NULL, PRIMARY KEY (Key));
+            CREATE TABLE ColumnTarget (Key Uint64 NOT NULL, PRIMARY KEY (Key))
+                PARTITION BY HASH (Key) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )", TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        // The next executor numbers its buffered sinks from zero even when the direct OLAP sink comes first.
+        auto first = session.ExecuteQuery("UPSERT INTO RowTarget (Key) VALUES (1ul)",
+            TTxControl::BeginTx(TTxSettings::SerializableRW())).ExtractValueSync();
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx);
+
+        auto mixed = session.ExecuteQuery(R"(
+            UPSERT INTO ColumnTarget (Key) VALUES (1ul);
+            UPSERT INTO RowTarget (Key) VALUES (2ul);
+        )", TTxControl::Tx(*tx)).ExtractValueSync();
+        UNIT_ASSERT_C(mixed.IsSuccess(), mixed.GetIssues().ToString());
+        auto commit = tx->Commit().ExtractValueSync();
+        UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST_TWIN(MultiInsertWithSinks, NewRbo) {
         auto settings = TKikimrSettings(NewRboAppConfig()).SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);

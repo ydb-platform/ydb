@@ -36,7 +36,7 @@ i32 GetDataChunkCodec(const NKikimrPQClient::TDataChunk& proto) {
 }
 
 void SetKafkaBatchBaseOffsetIfNeeded(NKikimrPQClient::TDataChunk& proto, ui64 offset) {
-    if (GetDataChunkCodec(proto) == Ydb::Topic::CODEC_KAFKA_BATCH) {
+    if (GetDataChunkCodec(proto) == Ydb::Topic::CODEC_BATCH_KAFKA) {
         NKafka::SetKafkaBatchBaseOffset(*proto.MutableData(), offset);
     }
 }
@@ -835,7 +835,7 @@ private:
                 // If write time and source id are the same, the rest fields will be the same too.
                 currentBatch = partitionData->add_batches();
                 i64 write_ts = static_cast<i64>(r.GetWriteTimestampMS());
-                AFL_ENSURE(write_ts >= 0);
+                YDB_LOG_ENSURE(write_ts >= 0);
                 *currentBatch->mutable_written_at() = ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(write_ts);
                 // Use shared helper to properly encode non-UTF-8 source IDs
                 NGRpcProxy::V1::SetBatchSourceId(currentBatch, std::move(sourceId));
@@ -869,19 +869,7 @@ private:
                 }
             }
 
-            auto* message = currentBatch->add_message_data();
-
-            message->set_seq_no(r.GetSeqNo());
-            message->set_offset(r.GetOffset());
-            message->set_data(proto.GetData());
-            message->set_uncompressed_size(r.GetUncompressedSize());
-
-            *message->mutable_created_at() =
-                ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(r.GetCreateTimestampMS());
-
-            message->set_message_group_id(currentBatch->producer_id());
-            auto* msgMeta = message->mutable_metadata_items();
-            *msgMeta = (proto.GetMessageMeta());
+            AddTopicReadResult(currentBatch, r, proto);
         }
     }
 

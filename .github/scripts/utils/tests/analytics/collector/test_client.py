@@ -1,17 +1,12 @@
-#!/usr/bin/env python3
 """Collector: no GitHub / CI context required."""
 
 from __future__ import annotations
-
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
 
 import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -529,7 +524,3 @@ class BufferIntegrityTest(unittest.TestCase):
                 names.add(json.loads(line)["name"])
             expected = {f"w{i}-{s}" for i in range(3) for s in range(10)}
             self.assertTrue(expected <= names, f"lost appends: {sorted(expected - names)}")
-
-
-if __name__ == "__main__":
-    unittest.main()

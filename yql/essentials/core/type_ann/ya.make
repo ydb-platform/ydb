@@ -19,11 +19,15 @@ SRCS(
     type_ann_yql.cpp
     type_ann_yql_aggregation.cpp
     type_ann_yql_flatten.cpp
+    type_ann_yql_group_by.cpp
+    type_ann_yql_projection.cpp
+    type_ann_yql_without.cpp
     type_ann_match_recognize.cpp
     type_ann_impl.cpp
 )
 
 PEERDIR(
+    contrib/libs/re2
     yql/essentials/ast
     yql/essentials/minikql
     yql/essentials/utils
@@ -31,6 +35,7 @@ PEERDIR(
     yql/essentials/core
     yql/essentials/core/expr_nodes
     yql/essentials/core/issue
+    yql/essentials/public/exception_utils
     yql/essentials/public/issue/protos
     yql/essentials/core/sql_types
     yql/essentials/core/poly_args

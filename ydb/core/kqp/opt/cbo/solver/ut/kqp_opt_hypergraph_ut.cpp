@@ -612,6 +612,35 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         }
     }
 
+    Y_UNIT_TEST(DisplacedEqualityFiltersTheSelectedAnyRow) {
+        for (auto kind : {EJoinKind::LeftJoin, EJoinKind::InnerJoin}) {
+            auto ab = Join("A", "B", "A.id=B.a", kind);
+            std::static_pointer_cast<TJoinOptimizerNode>(ab)->RightAny = true;
+            auto original = Join(ab, "C", "A.id=C.a,B.x=C.x");
+            for (bool shuffle : {false, true}) {
+                auto result = std::static_pointer_cast<TJoinOptimizerNode>(Enumerate(original,
+                    TOptimizerHints::Parse("JoinOrder((A C) B)"), shuffle));
+                UNIT_ASSERT(result->RightAny);
+                UNIT_ASSERT_VALUES_EQUAL(result->JoinType, kind);
+                UNIT_ASSERT_VALUES_EQUAL(result->RightJoinKeys.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(result->PostJoinConditions.size(), 1);
+                UNIT_ASSERT(HasAllConditions(result, original));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(InnerAnyUsesTheWholeMatchKey) {
+        auto join = Join(Join("A", "B", "A.id=B.id"), "C", "A.x=C.x,B.y=C.y");
+        std::static_pointer_cast<TJoinOptimizerNode>(join)->RightAny = true;
+        auto graph = MakeJoinHypergraph<TNodeSet64>(join);
+        const auto a = graph.GetNodesByRelNames({"A"});
+        const auto b = graph.GetNodesByRelNames({"B"});
+        const auto c = graph.GetNodesByRelNames({"C"});
+        UNIT_ASSERT(!graph.FindEdgeBetween(a, c));
+        UNIT_ASSERT(!graph.FindEdgeBetween(b, c));
+        UNIT_ASSERT_VALUES_EQUAL(graph.FindEdgeBetween(a | b, c)->RightJoinKeys.size(), 2);
+    }
+
     Y_UNIT_TEST(OnlyOrdinaryInnerPredicatesCanBecomeFilters) {
         for (bool any : {false, true}) {
             auto original = Join(LeftJoin("A", "B", "A.id=B.a"), "C", "A.c=C.a,B.x=C.x");

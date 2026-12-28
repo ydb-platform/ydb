@@ -42,7 +42,7 @@ struct TWaitResourcesSettings {
     TString Database;
 };
 
-using TProgressCallback = std::function<void(ui64 queryId, const NKikimrKqp::TEvExecuterProgress& executerProgress)>;
+using TProgressCallback = std::function<void(const NKikimrKqp::TEvExecuterProgress& executerProgress)>;
 
 NActors::IActor* CreateRunScriptActorMock(
     TQueryRequest request, NThreading::TPromise<TQueryResponse> promise, TProgressCallback progressCallback);

@@ -17,6 +17,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/impl/internal/plain_status
     ydb/public/sdk/cpp/src/client/impl/internal/rpc_request_settings
     ydb/public/sdk/cpp/src/client/impl/internal/sdk_runtime
+    ydb/public/sdk/cpp/src/client/impl/observability
     ydb/public/sdk/cpp/src/client/impl/stats
     ydb/public/sdk/cpp/src/client/resources
     ydb/public/sdk/cpp/src/client/types/exceptions

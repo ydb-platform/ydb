@@ -52,7 +52,7 @@ struct TSetup {
     NYql::TRuntimeSettings::TConstPtr RuntimeSettings;
     TFunctionTypeInfoBuilder FunctionTypeInfoBuilder;
     TProgramBuilder PgmBuilder;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     THolderFactory HolderFactory;
     TDefaultValueBuilder ValueBuilder;
 };

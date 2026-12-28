@@ -2,6 +2,7 @@
 #include <ydb/core/base/request_types.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/statistics/aggregator/analyze_actor.h>
+#include <ydb/core/statistics/aggregator/analyze_scan_budget.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/core/kqp/common/events/events.h>
@@ -63,7 +64,8 @@ Y_UNIT_TEST_TWIN(AnalyzeScansWithNewRboWithoutFallback, PerShard) {
     config.ColumnTableWholeTableScanMaxBytes = PerShard ? 0 : (1ULL << 30);
     config.TableBytesSize = 1; // The fixture fits in the whole-table threshold.
     const auto edge = runtime.AllocateEdgeActor(1);
-    runtime.Register(new TAnalyzeActor(edge, "newRbo", "/Root/Database", table.PathId, {}, config), 1);
+    const auto budget = runtime.Register(CreateAnalyzeScanBudget(100, 1), 1);
+    runtime.Register(new TAnalyzeActor(edge, "newRbo", "/Root/Database", table.PathId, {}, config, budget), 1);
     bool haveSummary = false;
     bool haveSketch = false;
     bool haveHistogram = false;
@@ -98,8 +100,9 @@ Y_UNIT_TEST_TWIN(AnalyzeScansWithNewRboWithoutFallback, PerShard) {
     UNIT_ASSERT_VALUES_EQUAL(FailedNewRboCompilations(runtime), failedBefore);
 }
 
-Y_UNIT_TEST_TWIN(AnalyzeOptimizerCache, AnalyzeFirst) {
+Y_UNIT_TEST_QUAD(AnalyzeOptimizerCache, AnalyzeFirst, CompileCacheV2) {
     NKikimrConfig::TAppConfig appConfig;
+    appConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     TKikimrRunner kikimr{TKikimrSettings(appConfig).SetWithSampleTables(false)};
@@ -115,7 +118,7 @@ Y_UNIT_TEST_TWIN(AnalyzeOptimizerCache, AnalyzeFirst) {
     const auto failures = counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Failed");
 
     const auto execute = [&](bool internalCall, bool analyzeRequest) {
-        auto request = std::make_unique<TEvKqp::TEvQueryRequest>();
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         request->Record.SetUserToken(token->GetSerializedToken());
         if (analyzeRequest) {
             request->Record.SetRequestType(TString(NRequestTypes::Analyze));
@@ -132,7 +135,7 @@ Y_UNIT_TEST_TWIN(AnalyzeOptimizerCache, AnalyzeFirst) {
         query.MutableTxControl()->set_commit_tx(true);
         query.MutableQueryCachePolicy()->set_keep_in_cache(true);
         query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC);
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), edge, request.release()));
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), edge, request.release()));
         auto response = runtime.GrabEdgeEvent<TEvKqp::TEvQueryResponse>(edge, TDuration::Seconds(30));
         UNIT_ASSERT(response);
         const auto& record = response->Get()->Record;
@@ -167,7 +170,7 @@ Y_UNIT_TEST_TWIN(AnalyzeOptimizerCache, AnalyzeFirst) {
             // optimizer selection without reconstructing IsAnalyze in the test.
             for (bool analyzeRequest : {false, true}) {
                 const auto before = successes->Val();
-                runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(
+                runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(
                     token, "", uids[analyzeRequest], Nothing(), /*isQueryActionPrepare=*/false,
                     TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
                     std::make_shared<std::atomic<bool>>(true), context)));
@@ -177,7 +180,7 @@ Y_UNIT_TEST_TWIN(AnalyzeOptimizerCache, AnalyzeFirst) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Status, Ydb::StatusIds::SUCCESS, result->Issues.ToString());
                 UNIT_ASSERT(!response->Get()->Stats.FromCache);
                 UNIT_ASSERT(result->Query);
-                UNIT_ASSERT_VALUES_EQUAL(result->Query->Settings.IsAnalyze, analyzeRequest);
+                UNIT_ASSERT_VALUES_EQUAL(result->Query->Settings().IsAnalyze, analyzeRequest);
                 UNIT_ASSERT_VALUES_EQUAL(successes->Val() - before, analyzeRequest ? 0 : 1);
             }
         }
@@ -191,6 +194,7 @@ Y_UNIT_TEST_TWIN(AnalyzeTable, ColumnStore) {
         auto* tableService = settings.AppConfig->MutableTableServiceConfig();
         tableService->SetEnableNewRBO(true);
         tableService->SetEnableFallbackOnDML(false);
+        tableService->SetEnableFallbackOnRowTables(false);
         tableService->SetEnableFallbackToYqlOptimizer(false);
     });
 
@@ -252,6 +256,38 @@ Y_UNIT_TEST_TWIN(AnalyzeTable, ColumnStore) {
         {.Tag = 2, .Probes = {{{"Hello,world!", 1500}}}},
     });
     CheckEqHeightHistogram(runtime, pathId, {1}, 1500, 1);
+}
+
+Y_UNIT_TEST_TWIN(ConcurrentAnalyzeStatements, ColumnStore) {
+    TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
+        settings.AppConfig->MutableStatisticsConfig()->SetAnalyzeMaxTablesInFlight(2);
+    });
+    auto& runtime = *env.GetServer().GetRuntime();
+    CreateDatabase(env, "Database");
+    const auto first = CreateEmptyTable(env, "Database", "First", ColumnStore);
+    const auto second = CreateEmptyTable(env, "Database", "Second", ColumnStore);
+    WaitForSchemeShardStatsUpdate(runtime, first.PathId.OwnerId, true);
+    TTableClient client(env.GetDriver());
+    auto firstSession = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
+    auto secondSession = env.RunInThreadPool([&] { return client.CreateSession().GetValueSync().GetSession(); });
+
+    TActorId heldActor;
+    TBlockEvents<TEvStatistics::TEvAnalyzeActorResult> holdFirst(runtime, [&](const auto& ev) {
+        if (!heldActor) {
+            heldActor = ev->Sender;
+        }
+        return ev->Sender == heldActor;
+    });
+    auto firstResult = firstSession.ExecuteSchemeQuery(TStringBuilder() << "ANALYZE `" << first.Path << "`");
+    runtime.WaitFor("first statistics result", [&] { return !holdFirst.empty(); });
+    auto secondResult = env.RunInThreadPool([&] {
+        return secondSession.ExecuteSchemeQuery(TStringBuilder() << "ANALYZE `" << second.Path << "`").GetValueSync();
+    });
+    UNIT_ASSERT_C(secondResult.IsSuccess(), secondResult.GetIssues().ToString());
+    UNIT_ASSERT(!firstResult.HasValue());
+    holdFirst.Stop().Unblock();
+    auto result = runtime.WaitFuture(firstResult);
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
 Y_UNIT_TEST_TWIN(AnalyzeServerlessTable, ColumnStore) {
@@ -468,8 +504,8 @@ Y_UNIT_TEST_TWIN(RetryPreservesSampleRate, ColumnShard) {
         const auto gateway = ev->Sender;
         const auto cache = ev->GetRecipientRewrite();
         ev.Reset();
-        runtime.Send(new IEventHandle(gateway, cache,
-            new TEvPipeCache::TEvDeliveryProblem(table.SaTabletId, true)),
+        runtime.Send(IEventHandle::Create(gateway, cache,
+            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(table.SaTabletId, true)),
             gateway.NodeId() - runtime.GetFirstNodeId(), true);
     });
     auto requests = runtime.AddObserver<TEvStatistics::TEvAnalyze>([](auto& ev) {

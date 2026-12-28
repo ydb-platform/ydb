@@ -23,9 +23,6 @@ public:
 private:
     static inline auto Registrator = TFactory::TRegistrator<TConstructor>(GetClassNameStatic());
 
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& /*item*/) const override {
-        return true;
-    }
     virtual TConclusion<std::shared_ptr<IChunkedArray>> DoConstruct(
         const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const override;
 
@@ -79,6 +76,9 @@ public:
         }
         si.Read(&protoSize, sizeof(protoSize));
         ui32 currentIndex = sizeof(protoSize);
+        if (blob.size() - currentIndex < protoSize) {
+            return TConclusionStatus::Fail("incomplete header proto");
+        }
         NKikimrArrowAccessorProto::TSubColumnsAccessor proto;
         if (!proto.ParseFromArray(blob.data() + currentIndex, protoSize)) {
             return TConclusionStatus::Fail("cannot parse proto");

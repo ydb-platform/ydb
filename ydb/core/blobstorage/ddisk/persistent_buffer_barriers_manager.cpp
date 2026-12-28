@@ -1,7 +1,6 @@
 #include "ddisk.h"
 #include "persistent_buffer_barriers_manager.h"
 
-#include <ydb/core/util/stlog.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_DDISK
 
@@ -185,14 +184,18 @@ namespace NKikimr::NDDisk {
         return {oldChunkIdx, oldSectorIdx, barrier};
     }
 
-    void TPersistentBufferBarriersManager::RestoreBarriers(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator) {
+    void TPersistentBufferBarriersManager::RestoreBarriers(TPersistentBufferSpaceAllocator& allocator) {
         for (ui32 pos = 0; pos < PersistentBufferBarriers.size(); pos++) {
             auto& b = PersistentBufferBarriers[pos];
             const TPersistentBufferSectorInfo barrierSector{.ChunkIdx = b.ChunkIdx, .SectorIdx = b.SectorIdx};
             allocator.MarkOccupied(std::span<const TPersistentBufferSectorInfo>(&barrierSector, 1));
             ui32 endPosition = TPersistentBufferBarriers::MaxBarriersPerHeader;
-            while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
-                --endPosition;
+            // Only the last header's free tail is reachable through FreeBarrierPosition.
+            // An index with no recovered header contributes no reusable slots.
+            if (pos + 1 == PersistentBufferBarriers.size() || !b.Header.Header.RecordLsn) {
+                while (endPosition && !b.Header.Barriers[endPosition - 1].TabletId) {
+                    --endPosition;
+                }
             }
             for (FreeBarrierPosition = 0; FreeBarrierPosition < endPosition; FreeBarrierPosition++) {
                 auto& barrier = b.Header.Barriers[FreeBarrierPosition];
@@ -201,33 +204,6 @@ namespace NKikimr::NDDisk {
                     continue;
                 }
                 const TTabletKey key{barrier.TabletId, barrier.DirectBlockGroupIndex};
-                // Persistent buffers for this (tabletId, directBlockGroupIndex) can be scattered
-                // across the map (ordering is TabletId, then Generation, then
-                // DirectBlockGroupIndex), so we scan every entry with a matching TabletId and
-                // filter by DirectBlockGroupIndex rather than relying on a contiguous range.
-                for (auto it = persistentBuffers.lower_bound({barrier.TabletId, 0});
-                        it != persistentBuffers.end() && it->first.TabletId == barrier.TabletId; ) {
-                    if (it->first.DirectBlockGroupIndex != barrier.DirectBlockGroupIndex) {
-                        ++it;
-                        continue;
-                    }
-                    if (it->first.Generation < barrier.Generation) {
-                        it = persistentBuffers.erase(it);
-                        continue;
-                    }
-                    TPersistentBuffer& buffer = it->second;
-                    auto recordIt = buffer.Records.begin();
-                    while (it->first.Generation == barrier.Generation
-                            && recordIt != buffer.Records.end() && recordIt->first <= barrier.Lsn) {
-                        auto eraseIt = recordIt++;
-                        buffer.Records.erase(eraseIt);
-                    }
-                    if (buffer.Records.empty()) {
-                        it = persistentBuffers.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
                 // Barriers are durable state even when this namespace has no live records.
                 auto locationIt = PersistentBufferBarriersLocation.find(key);
                 if (locationIt == PersistentBufferBarriersLocation.end()) {
@@ -439,13 +415,9 @@ namespace NKikimr::NDDisk {
         return true;
     }
 
-    void TPersistentBufferBarriersManager::RestoreErases(std::map<TPersistentBufferId, TPersistentBuffer> &persistentBuffers, TPersistentBufferSpaceAllocator& allocator) {
-        for (auto it = Erases.begin(); it != Erases.end();) {
-            auto& [key, erase] = *it;
-            const auto tid = key.TabletId;
-            const auto dbg = key.DirectBlockGroupIndex;
-
-            const auto barrier = GetBarrier(tid, dbg);
+    void TPersistentBufferBarriersManager::RestoreErases(TPersistentBufferSpaceAllocator& allocator) {
+        for (auto& [key, erase] : Erases) {
+            const auto barrier = GetBarrier(key.TabletId, key.DirectBlockGroupIndex);
             auto itErase = std::upper_bound(erase.Lsns.begin(), erase.Lsns.end(), barrier.Lsn);
             erase.Lsns = std::vector<ui64>(itErase, erase.Lsns.end());
 
@@ -454,30 +426,17 @@ namespace NKikimr::NDDisk {
             // still present on disk can win during the next recovery.
             const TPersistentBufferSectorInfo eraseSector{.ChunkIdx = erase.ChunkIdx, .SectorIdx = erase.SectorIdx};
             allocator.MarkOccupied(std::span<const TPersistentBufferSectorInfo>(&eraseSector, 1));
-
-            auto pbIt = persistentBuffers.find({tid, erase.Generation, dbg});
-            if (pbIt == persistentBuffers.end()) {
-                ++it;
-                continue;
-            }
-
-            TPersistentBuffer& buffer = pbIt->second;
-            for (ui64 lsn : erase.Lsns) {
-                YDB_LOG_DEBUG("TPersistentBufferBarriersManager::RestoreErases tablet erase record found",
-                    {"marker", "BSDD30"},
-                    {"tabletId", tid},
-                    {"directBlockGroupIndex", dbg},
-                    {"lsn", lsn});
-                buffer.Records.erase(lsn);
-            }
-            if (buffer.Records.empty()) {
-                auto eraseIt = pbIt++;
-                persistentBuffers.erase(eraseIt);
-            } else {
-                ++pbIt;
-            }
-            ++it;
         }
+    }
+
+    bool TPersistentBufferBarriersManager::IsErased(const TPersistentBufferRecordId& id) const {
+        const auto barrier = GetBarrier(id.TabletId, id.DirectBlockGroupIndex);
+        if (barrier.Covers(id.Generation, id.Lsn)) {
+            return true;
+        }
+        const auto it = Erases.find({id.TabletId, id.DirectBlockGroupIndex});
+        return it != Erases.end() && it->second.Generation == id.Generation
+            && std::binary_search(it->second.Lsns.begin(), it->second.Lsns.end(), id.Lsn);
     }
 
     ui32 TPersistentBufferBarriersManager::GetErasesCount(ui64 tabletId, ui8 directBlockGroupIndex) {

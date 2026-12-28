@@ -1,0 +1,6 @@
+SELECT
+    AsList(AsTuple(index), AsTuple(index + 1L)) AS items,
+    AsSet(index + 1L) AS dictionary
+FROM
+    Input
+;

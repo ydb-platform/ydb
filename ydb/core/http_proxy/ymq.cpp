@@ -15,6 +15,7 @@
 #include <ydb/library/http_proxy/error/error.h>
 #include <ydb/public/sdk/cpp/adapters/issue/issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/errors.h>
+#include <ydb/services/sqs_topic/utils.h>
 #include <ydb/services/ymq/grpc_service.h>
 #include <ydb/services/ymq/rpc_params.h>
 #include <ydb/services/ymq/utils.h>
@@ -101,6 +102,7 @@ namespace NKikimr::NHttpProxy {
                     {NYmq::V1::FOLDER_ID, FolderId},
                     {NYmq::V1::CLOUD_ID, CloudId ? CloudId : HttpContext.UserName },
                     {NYmq::V1::USER_SID, UserSid},
+                    {NYmq::V1::SANITIZED_TOKEN, SanitizedToken},
                     {NYmq::V1::REQUEST_ID, HttpContext.RequestId},
                     {NYmq::V1::SECURITY_TOKEN, HttpContext.SecurityToken},
                     {NYmq::V1::SOURCE_ADDRESS, HttpContext.SourceAddress},
@@ -236,8 +238,17 @@ namespace NKikimr::NHttpProxy {
                 const TActorContext& ctx = TlsActivationContext->AsActorContext();
 
                 DoMetering(data, std::move(queueTags), ctx);
+                LogHttpRequestResponse(ctx, data.HttpCode, data.HttpCode == 200 ? TStringBuf() : TStringBuf(data.Message));
 
                 HttpContext.DoReply(std::move(data));
+            }
+
+            void LogHttpRequestResponse(const TActorContext& ctx, int httpCode, TStringBuf errorText) {
+                const bool isServerError = IsServerError(httpCode);
+                auto priority = isServerError ? NActors::NLog::PRI_WARN : NActors::NLog::PRI_INFO;
+                YDB_LOG_CTX_COMP_SAMPLED_BY(ctx, priority, NKikimrServices::SQS, NSqsTopic::SampleIdFromRequestId(HttpContext.RequestId),
+                    LogHttpRequestResponseCommonInfoString(HttpContext, StartTime, "Ymq", ResourceId, Method, UserSid, httpCode, errorText),
+                    {"requestId", HttpContext.RequestId});
             }
 
             void HandleGrpcResponse(TEvServerlessProxy::TEvGrpcRequestResult::TPtr ev,
@@ -308,6 +319,7 @@ namespace NKikimr::NHttpProxy {
                     HttpContext.FolderId = FolderId = ev->Get()->FolderId;
                     HttpContext.CloudId = CloudId = ev->Get()->CloudId;
                     UserSid = ev->Get()->Sid;
+                    SanitizedToken = ev->Get()->SanitizedToken;
                     IamAuthenticated = true;
                     SendGrpcRequestNoDriver(ctx);
                 } else {
@@ -375,7 +387,6 @@ namespace NKikimr::NHttpProxy {
                     NKikimr::NSQS::TAuthActorData data {
                         .SQSRequest = std::move(requestHolder),
                         .UserSidCallback = [](const TString& userSid) { Y_UNUSED(userSid); },
-                        .EnableQueueLeader = true,
                         .Action = action,
                         .ExecutorPoolID = PoolId,
                         .CloudID = CloudId,
@@ -418,6 +429,7 @@ namespace NKikimr::NHttpProxy {
             TString CloudId;
             TString ResourceId;
             TString UserSid;
+            TString SanitizedToken;
             bool IsFifo = false;
         };
 

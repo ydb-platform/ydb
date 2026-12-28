@@ -71,9 +71,6 @@ namespace NMonitoring {
             using TBucketData = std::pair<TBucketBound, TBucketValue>;
             constexpr static TBucketData ZERO_BUCKET = { -std::numeric_limits<TBucketBound>::max(), 0 };
         public:
-            THistogramBuilder(TPrometheusDecodeSettings settings)
-                : Settings_(settings) {
-            }
             TStringBuf GetName() const noexcept {
                 return Name_;
             }
@@ -152,7 +149,6 @@ namespace NMonitoring {
             TBucketBounds Bounds_;
             TBucketValues Values_;
             TBucketData PrevBucket_ = ZERO_BUCKET;
-            TPrometheusDecodeSettings Settings_;
         };
 
         ///////////////////////////////////////////////////////////////////////
@@ -171,12 +167,13 @@ namespace NMonitoring {
         ///////////////////////////////////////////////////////////////////////
         class TPrometheusReader {
         public:
-            TPrometheusReader(TStringBuf data, IMetricConsumer* c, TStringBuf metricNameLabel, const TPrometheusDecodeSettings& settings = TPrometheusDecodeSettings{})
+            TPrometheusReader(TStringBuf data, IMetricConsumer* c, TStringBuf metricNameLabel, const TPrometheusDecodeSettings& settings)
                 : Data_(data)
                 , Consumer_(c)
                 , MetricNameLabel_(metricNameLabel)
-                , Settings_(settings)
-                , HistogramBuilder_(settings)
+                , Mode_(settings.Mode)
+                , NameMangler_(settings.NameMangler)
+                , CommonStartTimeMetricName_(settings.CommonStartTimeMetricName)
             {
             }
 
@@ -214,6 +211,9 @@ namespace NMonitoring {
                     }
                 }
 
+                if (CommonStartTimeSeconds_) {
+                    Consumer_->OnCommonStartTimeSeconds(*CommonStartTimeSeconds_);
+                }
                 Consumer_->OnStreamEnd();
             }
 
@@ -306,7 +306,13 @@ namespace NMonitoring {
                 TStringBuf baseName = name;
                 EPrometheusMetricType type = EPrometheusMetricType::UNTYPED;
 
-                if (Settings_.Mode != EPrometheusDecodeMode::RAW) {
+                if (Mode_ != EPrometheusDecodeMode::RAW) {
+                    if (CommonStartTimeMetricName_ && name == *CommonStartTimeMetricName_
+                        && value >= 0 && value < Max<ui32>() + 1.0) {
+                        const auto seconds = static_cast<ui32>(value);
+                        CommonStartTimeSeconds_ = Min(CommonStartTimeSeconds_.GetOrElse(seconds), seconds);
+                    }
+
                     if (auto* seenType = SeenTypes_.FindPtr(name)) {
                         type = *seenType;
                     } else {
@@ -347,7 +353,7 @@ namespace NMonitoring {
                         } else if (NPrometheus::IsSum(name)) {
                             // translate x_sum metric as GAUGE metric
                             ConsumeGauge(name, labels, time, value);
-                        } else if (labels.contains("quantile")) {
+                        } else if (labels.contains(NPrometheus::QUANTILE_LABEL)) {
                             auto quantileName = TStringBuilder() << name << ".quantile";
                             ConsumeGauge(quantileName, labels, time, value);
                         } else {
@@ -565,7 +571,7 @@ namespace NMonitoring {
 
             void ConsumeLabels(TStringBuf name, const TLabelsMap& labels) {
                 auto it = labels.find(MetricNameLabel_);
-                if(it != labels.end() && !Settings_.NameMangler) {
+                if(it != labels.end() && !NameMangler_) {
                     Y_PARSER_ENSURE(false,
                         "label name '" << MetricNameLabel_ <<
                         "' is reserved, but is used with metric: " << name << LabelsToStr(labels));
@@ -576,7 +582,7 @@ namespace NMonitoring {
                 Consumer_->OnLabel(MetricNameLabel_, TString(name)); // TODO: remove this string allocation
                 for (const auto& [k, v]: labels) {
                     if(labelClashPresent && k == MetricNameLabel_) {
-                        auto newKey = Settings_.NameMangler(k);
+                        auto newKey = NameMangler_(k);
                             Y_PARSER_ENSURE(!labels.contains(newKey),
                                 "after mangling label name: " << MetricNameLabel_ <<
                                 " the resulting label is: " << newKey <<
@@ -643,9 +649,12 @@ namespace NMonitoring {
             TStringBuf Data_;
             IMetricConsumer* Consumer_;
             TStringBuf MetricNameLabel_;
-            TPrometheusDecodeSettings Settings_;
+            EPrometheusDecodeMode Mode_;
+            std::function<TString(TStringBuf)> NameMangler_;
+            TMaybe<TStringBuf> CommonStartTimeMetricName_;
             THashMap<TString, EPrometheusMetricType> SeenTypes_;
             THistogramBuilder HistogramBuilder_;
+            TMaybe<ui32> CommonStartTimeSeconds_;
 
             ui32 CurrentLine_ = 1;
             ui32 CurrentPos_ = 0;

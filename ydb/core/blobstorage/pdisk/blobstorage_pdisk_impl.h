@@ -386,7 +386,7 @@ public:
     void DeleteChunk(ui32 chunkIdx, TOwner owner);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Log reading
-    void ProcessReadLogRecord(TLogRecordHeader &header, TString &data, TOwner owner, ui64 nonce,
+    bool ProcessReadLogRecord(TLogRecordHeader &header, TString &data, TOwner owner, ui64 nonce,
         TEvReadLogResult* result, TMap<ui32, TChunkState> *outChunkOwnerMap, bool isInitial,
         bool parseCommitMessage);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -469,6 +469,9 @@ public:
     std::unique_ptr<TCompactionArbiter> CompactionArbiter; // set when the feature is enabled
     struct TCompactionArbiterSpace;
     std::optional<NKikimrBlobStorage::TPDiskSpaceColor::E> CompactionArbiterForcedColor;
+    // what the arbiter last saw, to tell it only about changes
+    ui32 CompactionArbiterFreeChunks = 0;
+    NKikimrBlobStorage::TPDiskSpaceColor::E CompactionArbiterColor = NKikimrBlobStorage::TPDiskSpaceColor::GREEN;
     i64 CompactionAdmissionColorCached = 0;
     void ProcessCompactionBidder(TCompactionBidder& req);
     void UpdateCompactionArbiter(); // Called by the PDisk worker
@@ -481,7 +484,7 @@ public:
 
     // Scheduler weight configuration
     void ConfigureCbs(ui32 ownerId, EGate gate, ui64 weight);
-    void SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId);
+    std::optional<TString> SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId);
     void SendCutLog(TAskForCutLog &reqest);
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Free space check
@@ -515,16 +518,16 @@ public:
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Metadata processing
     void InitFormattedMetadata();
+    void RescanFormattedMetadata();
     void ReadFormattedMetadataIfNeeded();
     void ProcessInitialReadMetadataResult(TInitialReadMetadataResult& request);
     void FinishReadingFormattedMetadata();
 
     void ProcessPushUnformattedMetadataSector(TPushUnformattedMetadataSector& request);
 
-    void ProcessMetadataRequestQueue();
-    void ProcessReadMetadata(std::unique_ptr<TRequestBase> req);
+    void ProcessMetadataRequestQueue(bool justScanned = false);
+    void EnqueueMetadataRequest(std::unique_ptr<TRequestBase> req);
     void HandleNextReadMetadata();
-    void ProcessWriteMetadata(std::unique_ptr<TRequestBase> req);
     void HandleNextWriteMetadata();
     void ProcessWriteMetadataResult(TWriteMetadataResult& request);
 
@@ -557,11 +560,16 @@ public:
     void InitiateReadSysLog(const TActorId &pDiskActor); // Called by actor
     void ProcessReadLogResult(const TEvReadLogResult &evReadLogResult, const TActorId &pDiskActor);
 
-    NKikimrProto::EReplyStatus ValidateRequest(TLogWrite *logWrite, TStringStream& outErrorReason);
+    NKikimrProto::EReplyStatus ValidateRequest(const TLogWrite *logWrite) const;
+    // Describe why ValidateRequest has refused the request
+    void PrintValidationError(const TLogWrite *logWrite, IOutputStream& outErrorReason) const;
     void PrepareLogError(TLogWrite *logWrite, TStringStream& errorReason, NKikimrProto::EReplyStatus status);
     template<typename T>
     bool PreprocessRequestImpl(T *req); // const;
-    NKikimrProto::EReplyStatus CheckOwnerAndRound(TRequestBase* req, TStringStream& err);
+    NKikimrProto::EReplyStatus CheckOwnerAndRound(const TRequestBase* req) const;
+    // Describe why CheckOwnerAndRound has refused the request
+    void PrintOwnerAndRoundError(const TRequestBase* req, IOutputStream& err) const;
+    NKikimrProto::EReplyStatus CheckOwnerAndRound(const TRequestBase* req, IOutputStream& err) const;
     bool PreprocessRequest(TRequestBase *request);
     void PushRequestToScheduler(TRequestBase *request);
     void AddJobToScheduler(TRequestBase *request, NSchLab::EJobKind jobKind);

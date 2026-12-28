@@ -1,14 +1,20 @@
 #pragma once
 
+#include <library/cpp/time_provider/monotonic_provider.h>
+
 #include <util/datetime/base.h>
 #include <util/generic/hash.h>
 #include <util/generic/ptr.h>
 #include <util/stream/output.h>
 
+#include <atomic>
 #include <list>
 #include <memory>
+#include <variant>
 
 namespace NKikimr::NKqp::NScheduler {
+
+    using TTimeProviderPtr = TIntrusivePtr<NMonotonic::IMonotonicTimeProvider>;
 
     namespace NHdrf {
         using TQueryId = ui64;
@@ -40,9 +46,11 @@ namespace NKikimr::NKqp::NScheduler {
 
         namespace NDynamic {
             struct TTreeElement;
+            struct TMemoryDemandLeaf;
 
             class TQuery;
             class TPool;
+            class TDefaultPool;
             class TDatabase;
             class TRoot;
 
@@ -76,6 +84,9 @@ namespace NKikimr::NKqp::NScheduler {
     using TSchedulableReadPtr = std::shared_ptr<TSchedulableRead>;
     using TSchedulableReadFactoryPtr = std::unique_ptr<TSchedulableReadFactory>;
 
+    class TSchedulableMemory;
+    using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;
+
     // These params are used when calculating delay for schedulable task, but are taken from the scheduler configuration.
     struct TDelayParams {
         const TDuration MaxDelay;
@@ -88,6 +99,7 @@ namespace NKikimr::NKqp::NScheduler {
         bool Enabled = true;
         TDelayParams DelayParams;
         bool MemoryEnabled = true; // TODO: remove later when FeatureFlags.EnableComputeSchedulerMemory=true always.
+        TTimeProviderPtr TimeProvider = {};
     };
 
 } // namespace NKikimr::NKqp::NScheduler

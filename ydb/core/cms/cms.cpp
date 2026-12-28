@@ -132,7 +132,7 @@ void TCms::OnActivateExecutor(const TActorContext &ctx)
     State->CmsTabletId = TabletID();
     State->CmsActorId = SelfId();
 
-    ctx.Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), new TEvNodeWardenQueryStorageConfig(true));
+    ctx.Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
 
     SubscribeForConfig(ctx);
 
@@ -740,7 +740,24 @@ bool TCms::CheckEvictVDisks(const TAction &action, TErrorInfo &error) const {
     }
 
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-        if (!node->VDisks.empty()) {
+        if (!node->HasCompleteVDiskState()) {
+            error.Code = TStatus::DISALLOW_TEMP;
+            error.Reason = TStringBuilder() << "Waiting for VDisk status from host " << action.GetHost() << " to confirm donor release";
+            return false;
+        }
+        if (!node->DonorVDisks.empty()) {
+            error.Code = TStatus::DISALLOW_TEMP;
+            error.Reason = TStringBuilder() << "Donor VDisks release from host " << action.GetHost() << " has not yet been completed";
+            return false;
+        }
+        for (const auto &vdiskId : node->VDisks) {
+            if (State->Config.HostDrainAllowStaticToRemain
+                    && ClusterInfo->GetSupportsStaticGroupDonorReporting()
+                    && TClusterInfo::IsStaticGroupVDisk(vdiskId))
+            {
+                continue;
+            }
+
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TStringBuilder() << "VDisks eviction from host " << action.GetHost() << " has not yet been completed";
             return false;
@@ -1328,7 +1345,7 @@ void TCms::AcceptPermissions(TPermissionResponse &resp, const TString &requestId
 void TCms::ScheduleUpdateClusterInfo(const TActorContext &ctx, bool now)
 {
     ctx.Schedule(now ? TDuration::Zero() : TDuration::Minutes(1),
-                 new TEvPrivate::TEvUpdateClusterInfo());
+                 NActors::NewEvent<TEvPrivate::TEvUpdateClusterInfo>());
 }
 
 void TCms::ScheduleCleanup(TInstant time, const TActorContext &ctx)
@@ -1345,7 +1362,7 @@ void TCms::ScheduleCleanup(TInstant time, const TActorContext &ctx)
         {"time", time});
 
     ScheduledCleanups.push(time);
-    ctx.Schedule(time - now, new TEvPrivate::TEvCleanupExpired);
+    ctx.Schedule(time - now, NActors::NewEvent<TEvPrivate::TEvCleanupExpired>());
 
 }
 
@@ -1392,7 +1409,7 @@ void TCms::ScheduleLogCleanup(const TActorContext &ctx)
 {
     LogCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(10),
-                    new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvCleanupLog),
+                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
                     AppData(ctx)->SystemPoolId,
                     LogCleanupTimerCookieHolder.Get());
 }
@@ -1472,7 +1489,7 @@ void TCms::CleanupWalleTasks(const TActorContext &ctx)
 
     WalleCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, State->Config.DefaultWalleCleanupPeriod,
-                    new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvCleanupWalle),
+                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupWalle>()),
                     AppData(ctx)->SystemPoolId,
                     WalleCleanupTimerCookieHolder.Get());
 }
@@ -1914,7 +1931,7 @@ bool TCms::RemoveNotification(const TString &id, const TString &user, bool remov
 void TCms::EnqueueRequest(TAutoPtr<IEventHandle> ev, const TActorContext &ctx)
 {
     if (Queue.empty() && NextQueue.empty()) {
-        ctx.Schedule(TDuration::MilliSeconds(100), new TEvPrivate::TEvStartCollecting);
+        ctx.Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvPrivate::TEvStartCollecting>());
     }
 
     NextQueue.emplace(ev, ctx.Now());
@@ -2087,7 +2104,7 @@ TVector<TCms::THostMarkers> TCms::ResetHostMarkers(const TString &host, TTransac
 
 void TCms::SentinelUpdateHostMarkers(TVector<TCms::THostMarkers> &&updateMarkers, const TActorContext &ctx) {
     if (updateMarkers) {
-        ctx.Send(State->Sentinel, new TEvSentinel::TEvUpdateHostMarkers(std::move(updateMarkers)));
+        ctx.Send(State->Sentinel, NActors::NewEvent<TEvSentinel::TEvUpdateHostMarkers>(std::move(updateMarkers)));
     }
 }
 
@@ -2104,7 +2121,7 @@ void TCms::ProcessQueue()
     }
 
     if (!Queue.empty()) {
-        Send(SelfId(), new TEvPrivate::TEvProcessQueue);
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProcessQueue>());
     } else if (!NextQueue.empty()) {
         // Process events received while collecting and processing queue
         StartCollecting();
@@ -2145,7 +2162,7 @@ void TCms::OnBSCPipeDestroyed(const TActorContext &ctx)
     }
 
     if (State->Sentinel)
-        ctx.Send(State->Sentinel, new TEvSentinel::TEvBSCPipeDisconnected);
+        ctx.Send(State->Sentinel, NActors::NewEvent<TEvSentinel::TEvBSCPipeDisconnected>());
 
     // Recreate the pipe here as well as on CMS activation. Otherwise a transient
     // BSC restart leaves DDisk synchronization without a pipe forever. The
@@ -2222,6 +2239,41 @@ void FillDDiskMetadata(auto& disk, const TClusterInfo& cluster, const NKikimrBlo
     disk.SetPersistentBufferId(MakeBlobStoragePersistentBufferId(nodeId, pdiskId, slotId).ToString());
 }
 
+struct TResolvedPDiskState {
+    std::optional<EPDiskState> RawState = std::nullopt;
+    const char* NodeFailure = nullptr;
+
+    bool IsAvailable() const {
+        return !NodeFailure && (!RawState || IsPDiskStateUp(*RawState));
+    }
+
+    TString GetName() const {
+        if (RawState) {
+            return NKikimrBlobStorage::TPDiskState::E_Name(*RawState);
+        }
+        return NodeFailure ? NodeFailure : "Unknown";
+    }
+};
+
+TResolvedPDiskState ResolvePDiskState(const TClusterInfo& cluster, const NKikimrBlobStorage::NDDisk::TDDiskId& id) {
+    const auto pdisk = cluster.AllPDisks().FindPtr(TPDiskID(id.GetNodeId(), id.GetPDiskId()));
+    if (!pdisk) {
+        return {};
+    }
+    // A disconnected node can retain a stale PDisk report until it reconnects.
+    if (const auto node = cluster.AllNodes().FindPtr(id.GetNodeId())) {
+        switch ((*node)->State) {
+            case NKikimrCms::DOWN:
+                return {.NodeFailure = "NodeDown"};
+            case NKikimrCms::RESTART:
+                return {.NodeFailure = "NodeRestarting"};
+            default:
+                break;
+        }
+    }
+    return {.RawState = (*pdisk)->RawState};
+}
+
 std::optional<TDDiskComponentStatus> GetComponentStatus(const TDDiskSample* sample, bool pdiskAvailable, bool buffer) {
     if (!pdiskAvailable) {
         return TDDiskSample::Broken;
@@ -2282,12 +2334,13 @@ void TCms::Handle(TEvCms::TEvDDiskInfoGetRequest::TPtr& ev, const TActorContext&
                     disk.SetPDiskId(pdiskId);
                     disk.SetDDiskSlotId(slotId);
                     FillDDiskMetadata(disk, *ClusterInfo, id);
-                    if (!IsDDiskAvailable(id)) {
-                        const auto pdiskFailure = GetDDiskStateName(id);
+                    const auto pdisk = ResolvePDiskState(*ClusterInfo, id);
+                    disk.SetPDiskState(pdisk.GetName());
+                    if (!pdisk.IsAvailable()) {
                         disk.SetDDiskStatus(TDDiskSample::Broken);
                         disk.SetPersistentBufferStatus(TDDiskSample::Broken);
-                        disk.SetDDiskStatusReason(pdiskFailure);
-                        disk.SetPersistentBufferStatusReason(pdiskFailure);
+                        disk.SetDDiskStatusReason(disk.GetPDiskState());
+                        disk.SetPersistentBufferStatusReason(disk.GetPDiskState());
                     }
                 }
             };
@@ -2300,79 +2353,13 @@ void TCms::Handle(TEvCms::TEvDDiskInfoGetRequest::TPtr& ev, const TActorContext&
     ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
 }
 
-bool TCms::IsDDiskAvailable(const NKikimrBlobStorage::NDDisk::TDDiskId& id) const {
-    // We treat a DDisk as available unless the underlying PDisk is known to
-    // CMS and is definitely in a state that indicates the disk or its node is
-    // genuinely unreachable/broken (see IsPDiskStateUp() for the exact split;
-    // notably, the initial-startup states are still considered available). If
-    // CMS has no information about this PDisk, or it is registered but its
-    // state has never actually been reported by Whiteboard (e.g. because this
-    // PDisk id isn't covered by Whiteboard PDisk state collection at all), we
-    // conservatively assume it's available to avoid false-positive "problem"
-    // reports.
-    if (!ClusterInfo) {
-        return true;
-    }
-    const TPDiskID pdiskId(id.GetNodeId(), id.GetPDiskId());
-    if (!ClusterInfo->HasPDisk(pdiskId)) {
-        return true;
-    }
-    // The PDisk's own reported state (RawState) is only updated while its
-    // node is actually connected and reporting Whiteboard data; once a node
-    // disconnects, TClusterInfo::ClearNode() marks the node itself DOWN but
-    // leaves any previously reported PDisk state untouched (it may be stale,
-    // e.g. still "Initial" from before the node went down). So a disk on a
-    // known-down/restarting node must be treated as unavailable regardless of
-    // its last reported RawState.
-    if (ClusterInfo->HasNode(id.GetNodeId())) {
-        const auto& node = ClusterInfo->Node(id.GetNodeId());
-        if (node.State == NKikimrCms::DOWN || node.State == NKikimrCms::RESTART) {
-            return false;
-        }
-    }
-    const auto& pdisk = ClusterInfo->PDisk(pdiskId);
-    if (!pdisk.RawState) {
-        return true;
-    }
-    return IsPDiskStateUp(*pdisk.RawState);
-}
-
-TString TCms::GetDDiskStateName(const NKikimrBlobStorage::NDDisk::TDDiskId& id) const {
-    // Returns the full underlying PDisk state name, as opposed to the coarse
-    // available/unavailable flag from IsDDiskAvailable(). Mirrors the same
-    // node-reachability and "unknown state means available/no info" logic so
-    // the reported name is consistent with IsDDiskAvailable()'s verdict.
-    if (!ClusterInfo) {
-        return "Unknown";
-    }
-    const TPDiskID pdiskId(id.GetNodeId(), id.GetPDiskId());
-    if (!ClusterInfo->HasPDisk(pdiskId)) {
-        return "Unknown";
-    }
-    if (ClusterInfo->HasNode(id.GetNodeId())) {
-        const auto& node = ClusterInfo->Node(id.GetNodeId());
-        if (node.State == NKikimrCms::DOWN) {
-            return "NodeDown";
-        }
-        if (node.State == NKikimrCms::RESTART) {
-            return "NodeRestarting";
-        }
-    }
-    const auto& pdisk = ClusterInfo->PDisk(pdiskId);
-    if (!pdisk.RawState) {
-        return "Unknown";
-    }
-    return NKikimrBlobStorage::TPDiskState::E_Name(*pdisk.RawState);
-}
-
 void TCms::Handle(TEvCms::TEvDDiskTabletListRequest::TPtr& ev, const TActorContext& ctx) {
     // This request is routed through EnqueueRequest (see StateWork's
     // FFunc(EvDDiskTabletListRequest, EnqueueRequest)), which triggers a
     // fresh ClusterInfo collection before ProcessRequest() calls this
     // handler -- consistent with how TEvClusterStateRequest/TEvPermissionRequest
-    // ensure up-to-date PDisk/node state for IsDDiskAvailable()/
-    // GetDDiskStateName(). If collection failed, bail out instead of
-    // reporting availability computed from stale/missing ClusterInfo.
+    // ensure up-to-date PDisk/node state. If collection failed, bail out
+    // instead of reporting availability computed from stale/missing ClusterInfo.
     if (ClusterInfo->IsOutdated()) {
         return ReplyWithError<TEvCms::TEvDDiskTabletListResponse>(
             ev, TStatus::ERROR_TEMP, "Cannot collect cluster state", ctx);
@@ -2414,7 +2401,7 @@ void TCms::Handle(TEvCms::TEvDDiskTabletListRequest::TPtr& ev, const TActorConte
                     }
                     const auto* sample = ClusterInfo->FindDDiskState(
                         id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId());
-                    const bool pdiskAvailable = IsDDiskAvailable(id);
+                    const bool pdiskAvailable = ResolvePDiskState(*ClusterInfo, id).IsAvailable();
                     const auto status = GetComponentStatus(sample, pdiskAvailable, buffer);
                     if (status && *status != TDDiskSample::Ready) {
                         ++unavailable;
@@ -2582,6 +2569,7 @@ void TCms::Handle(TEvCms::TEvDDiskDiskListRequest::TPtr& ev, const TActorContext
     const bool sortDescending = request.GetSortDescending();
     const bool onlyProblems = request.GetOnlyProblems();
     const bool inventory = request.GetInventory();
+    const bool includeComponentProblems = inventory || request.GetIncludeComponentProblems();
     const bool groupsOnly = request.GetGroupsOnly();
     const bool includeTabletIds = request.GetIncludeTabletIds() && !groupsOnly;
     const bool groupByState = request.GetGroupBy() == NKikimrCms::DDISK_DISK_GROUP_BY_STATE;
@@ -2700,18 +2688,20 @@ void TCms::Handle(TEvCms::TEvDDiskDiskListRequest::TPtr& ev, const TActorContext
                 << ":" << id.GetDDiskSlotId()).Contains(diskFilter)) {
             continue;
         }
-        usage.Available = IsDDiskAvailable(id);
+        const auto pdisk = ResolvePDiskState(*ClusterInfo, id);
+        usage.Available = pdisk.IsAvailable();
         usage.Sample = ClusterInfo->FindDDiskState(id.GetNodeId(), id.GetPDiskId(), id.GetDDiskSlotId());
         usage.DDiskStatus = GetComponentStatus(usage.Sample, usage.Available, false);
         usage.PersistentBufferStatus = GetComponentStatus(usage.Sample, usage.Available, true);
         const auto knownUnavailable = [](std::optional<TDDiskComponentStatus> status) {
             return status && status != TDDiskSample::Ready;
         };
-        const bool unavailableRole = knownUnavailable(usage.DDiskStatus) || knownUnavailable(usage.PersistentBufferStatus);
-        if (onlyProblems && usage.Available && !(inventory && unavailableRole)) {
+        const bool unavailableRole = ((inventory || usage.DDisk.Count) && knownUnavailable(usage.DDiskStatus))
+            || ((inventory || usage.PersistentBuffer.Count) && knownUnavailable(usage.PersistentBufferStatus));
+        if (onlyProblems && usage.Available && !(includeComponentProblems && unavailableRole)) {
             continue;
         }
-        usage.State = GetDDiskStateName(id);
+        usage.State = pdisk.GetName();
         if (groupByState) {
             ++groupCounts[usage.State];
             if (request.HasFilterGroup() && request.GetFilterGroup() != usage.State) {
@@ -2865,9 +2855,9 @@ void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult::TPtr& e
     SendQueuedDDiskInfoRequests(ctx);
 
     if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
-        auto persist = MakeHolder<TEvPrivate::TEvPersistDDiskInfo>();
+        auto persist = NActors::MakeEventUnique<TEvPrivate::TEvPersistDDiskInfo>();
         persist->Record.CopyFrom(ev->Get()->Record);
-        ctx.Send(SelfId(), persist.Release());
+        ctx.Send(SelfId(), persist.release());
     }
 }
 
@@ -2884,7 +2874,7 @@ void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoTabletRevisionChanged::T
 }
 
 void TCms::Handle(TEvCms::TEvGetClusterInfoRequest::TPtr &ev, const TActorContext &ctx) {
-    TAutoPtr<TEvCms::TEvGetClusterInfoResponse> resp = new TEvCms::TEvGetClusterInfoResponse;
+    TAutoPtr<TEvCms::TEvGetClusterInfoResponse> resp = NActors::NewEvent<TEvCms::TEvGetClusterInfoResponse>();
     resp->Info = ClusterInfo;
 
     ctx.Send(ev->Sender, resp.Release());
@@ -3135,6 +3125,11 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
     } else {
         State->NextRequestId++;
         resp->Record.SetRequestId(reqId);
+
+        // Only pending actions or a granted permission need the eviction marker.
+        if (!scheduled.Request.ActionsSize() && !resp->Record.PermissionsSize()) {
+            scheduled.Request.ClearEvictVDisks();
+        }
 
         TAutoPtr<TRequestInfo> copy;
         if (scheduled.Request.ActionsSize() || scheduled.Request.GetEvictVDisks()) {
@@ -3459,18 +3454,18 @@ void TCms::Handle(TEvCms::TEvStoreWalleTask::TPtr &ev, const TActorContext &ctx)
 {
     auto event = ev->Get();
 
-    auto handle = new IEventHandle(ev->Sender, SelfId(), new TEvCms::TEvWalleTaskStored(event->Task.TaskId), 0, ev->Cookie);
+    auto handle = IEventHandle::Create(ev->Sender, SelfId(), NActors::NewEvent<TEvCms::TEvWalleTaskStored>(event->Task.TaskId), 0, ev->Cookie);
     Execute(CreateTxStoreWalleTask(event->Task, std::move(ev->Release()), handle), ctx);
 }
 
 void TCms::Handle(TEvCms::TEvRemoveWalleTask::TPtr &ev, const TActorContext &ctx)
 {
     TString id = ev->Get()->TaskId;
-    TAutoPtr<TEvCms::TEvWalleTaskRemoved> resp = new TEvCms::TEvWalleTaskRemoved(id);
+    TAutoPtr<TEvCms::TEvWalleTaskRemoved> resp = NActors::NewEvent<TEvCms::TEvWalleTaskRemoved>(id);
 
     if (State->WalleTasks.contains(id)) {
         auto &task = State->WalleTasks.find(id)->second;
-        auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
+        auto handle = IEventHandle::Create(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
         auto request = State->ScheduledRequests.find(task.RequestId);
         if (request != State->ScheduledRequests.end() && request->second.Request.ActionsSize()) {
             Execute(CreateTxRemoveRequest(task.RequestId, std::move(ev->Release()), handle), ctx);

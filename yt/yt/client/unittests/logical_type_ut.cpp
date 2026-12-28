@@ -327,8 +327,9 @@ TString CanonizeYsonString(TStringBuf input)
 
     TStringStream out;
     {
-        TYsonWriter writer(&out, EYsonFormat::Pretty);
+        TBufferedYsonWriter writer(&out, EYsonFormat::Pretty);
         ParseYsonStringBuffer(binaryYson.AsStringBuf(), EYsonType::Node, &writer);
+        writer.Flush();
     }
     return out.Str();
 }

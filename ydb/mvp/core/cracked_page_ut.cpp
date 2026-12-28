@@ -88,7 +88,7 @@ Y_UNIT_TEST_SUITE(TCrackedPage) {
     }
 
     Y_UNIT_TEST(ExplicitPortRulesMatchWholePort) {
-        const std::vector<TString> allowedHosts = {"*.host.net:443"};
+        const std::vector<TAllowedProxyHost> allowedHosts = {"*.host.net:443"};
         UNIT_ASSERT(TCrackedPage("https://service.host.net:443/api").IsRequestedHostAllowed(allowedHosts));
         UNIT_ASSERT(TCrackedPage("https://service.host.net:443/api").IsRequestedHostAllowed({"service.host.net:443"}));
         UNIT_ASSERT(!TCrackedPage("https://service.host.net:4430/api").IsRequestedHostAllowed(allowedHosts));

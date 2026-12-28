@@ -27,6 +27,18 @@ bool HasExplicitPort(TStringBuf address) {
 
 } // namespace
 
+TAllowedProxyHost::TAllowedProxyHost(TString pattern)
+    : Pattern(std::move(pattern))
+    , HasPort(HasExplicitPort(Pattern))
+{
+    ui16 port = 0;
+    NHttp::CrackAddress(Pattern, Hostname, port);
+}
+
+TAllowedProxyHost::TAllowedProxyHost(const char* pattern)
+    : TAllowedProxyHost(TString(pattern))
+{}
+
 TCrackedPage::ESchemeKind TCrackedPage::ParseScheme(TStringBuf scheme) {
     const TString normalized = to_lower(TString(scheme));
     if (normalized.empty()) {
@@ -97,7 +109,7 @@ bool TCrackedPage::IsHttpSchemeAllowed() const {
     return SchemeKind == ESchemeKind::Empty || SchemeKind == ESchemeKind::Http || SchemeKind == ESchemeKind::Https;
 }
 
-bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedProxyHosts) const {
+bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TAllowedProxyHost>& allowedProxyHosts) const {
     if (!IsParsed()) {
         return false;
     }
@@ -106,15 +118,12 @@ bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedPro
     ui16 port = 0;
     NHttp::CrackAddress(Host, hostname, port);
 
-    for (const TString& pattern : allowedProxyHosts) {
-        TString allowedHostname;
-        ui16 allowedPort = 0;
-        NHttp::CrackAddress(pattern, allowedHostname, allowedPort);
-        if (!NKikimr::IsMatchesWildcard(hostname, allowedHostname, /*fullMatch*/ true)) {
+    for (const TAllowedProxyHost& allowedHost : allowedProxyHosts) {
+        if (!NKikimr::IsMatchesWildcard(hostname, allowedHost.Hostname, /*fullMatch*/ true)) {
             continue;
         }
         // Host-only rules allow any port. Rules with a port must also match it.
-        if (HasExplicitPort(pattern) && !NKikimr::IsMatchesWildcard(Host, pattern, /*fullMatch*/ true)) {
+        if (allowedHost.HasPort && !NKikimr::IsMatchesWildcard(Host, allowedHost.Pattern, /*fullMatch*/ true)) {
             continue;
         }
         return true;

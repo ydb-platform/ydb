@@ -32,7 +32,7 @@ Y_UNIT_TEST_SUITE(VDiskSectorPreparation) {
                 const TString data = FastGenDataForLZ4(size, step);
                 const TLogoBlobID id(1, 1, step, 0, data.size(), 0);
                 env.Runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvPut(id, TRope(data), TInstant::Max()));
+                    SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, TRope(data), TInstant::Max()));
                 });
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvPutResult>> res =
                     env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
@@ -46,7 +46,7 @@ Y_UNIT_TEST_SUITE(VDiskSectorPreparation) {
                 const TActorId actorId = info->GetActorId(i);
                 const TActorId sender = env.Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
                 std::unique_ptr<IEventHandle> ev =
-                    std::make_unique<IEventHandle>(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+                    IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
                 ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
                 env.Runtime->Send(ev.release(), actorId.NodeId());
                 env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);
@@ -56,7 +56,7 @@ Y_UNIT_TEST_SUITE(VDiskSectorPreparation) {
         auto readAll = [&] {
             for (const TLogoBlobID& id : blobs) {
                 env.Runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+                    SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                         NKikimrBlobStorage::FastRead));
                 });
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvGetResult>> res =

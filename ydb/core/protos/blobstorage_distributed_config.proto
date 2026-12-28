@@ -98,6 +98,7 @@ message TEvNodeConfigReversePush {
     TCacheUpdate CacheUpdate = 5;
     reserved 6;
     optional bool SupportsDirectRootQueries = 7; // QueryWorkingRoot bypasses the root operation queue
+    optional fixed64 RecoveryTaskId = 8; // only forward along bindings that answered this capability check
 }
 
 // Remove node from bound list.
@@ -108,12 +109,14 @@ message TEvNodeConfigUnbind {
 message TEvNodeConfigScatter {
     message TCollectConfigs {
         bool MetadataOnly = 1;
+        TStorageConfigMeta RequestedPublishedConfig = 2; // also return a matching in-memory commit during pile recovery
     }
 
     message TProposeStorageConfig {
         TStorageConfig Config = 1;
         bool Commit = 2;
         TConfigBallot Ballot = 3;
+        bool SupportsDataCenterQuorum = 4;
     }
 
     message TDemandRetroTrace {
@@ -144,6 +147,7 @@ message TEvNodeConfigGather {
         message TNode {
             repeated TNodeIdentifier NodeIds = 1; // nodes with the same config
             TStorageConfig BaseConfig = 2; // config from config.yaml
+            bool SupportsDataCenterQuorum = 3;
         }
         message TDiskIdentifier {
             TNodeIdentifier NodeId = 1;
@@ -161,6 +165,7 @@ message TEvNodeConfigGather {
         repeated TDiskIdentifier NoMetadata = 4;
         repeated TDiskIdentifier Errors = 5;
         bool MetadataOnly = 6;
+        TStorageConfig PublishedConfig = 7; // independent of disk votes and checkpoint completion
     }
 
     message TProposeStorageConfig {
@@ -193,6 +198,7 @@ message TEvNodeConfigGather {
                 uint64 RemainingUs = 3;
             }
             repeated TPileLeaseHorizon PileLeaseHorizons = 7;
+            bool SupportsDataCenterQuorum = 8;
         }
         repeated TStatus Status = 1;
         TConfigBallot Ballot = 2;
@@ -343,8 +349,9 @@ message TEvNodeConfigInvokeOnRoot {
         optional uint32 ReplicasSpecificVolume = 7;
     }
 
-    message TAdvanceGeneration
-    {}
+    message TAdvanceGeneration {
+        TStorageConfigMeta RestoreVoterBase = 1;
+    }
 
     message TFetchStorageConfig {
         reserved 1;
@@ -379,6 +386,13 @@ message TEvNodeConfigInvokeOnRoot {
         // when set, apply only if the current cluster state generation equals this value;
         // NewClusterState.Generation must then be ExpectedGeneration + 1
         optional uint64 ExpectedGeneration = 3;
+    }
+
+    message TChangeDataCenterState {
+        // Fence the failed DC externally before exclusion. Keep excluded DCs from making
+        // independent changes until they rejoin. Send a 2-to-1 change to the surviving DC.
+        string Name = 1;
+        optional bool Failed = 2;
     }
 
     message TNotifyBridgeSyncFinished {
@@ -489,7 +503,7 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryPileConnectivity QueryPileConnectivity = 31;
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
-        TDataCenterStates ApplyDataCenterStates = 34;
+        TChangeDataCenterState ChangeDataCenterState = 34;
     }
 }
 
@@ -513,6 +527,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TStorageConfig Config = 1;
         // Confirms that this root honored RequireFresh.
         bool Fresh = 2;
+        TConfigBallot Ballot = 3;
     }
 
     message TFetchStorageConfig {
@@ -574,7 +589,7 @@ message TEvNodeConfigInvokeOnRootResult {
         TValidateTargetedProposition ValidateTargetedProposition = 14;
         TPileConnectivity PileConnectivity = 15;
         TBridgeRollbackStatus BridgeRollbackStatus = 16;
-        TDataCenterStates AppliedDataCenterStates = 17; // DC policy acknowledged by BSC
+        TDataCenterStates CommittedDataCenterStates = 17; // Confirmed by Distconf. BSC reconciles asynchronously.
     }
 }
 

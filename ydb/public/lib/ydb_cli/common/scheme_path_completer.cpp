@@ -1,7 +1,10 @@
 #include "scheme_path_completer.h"
 
 #include <library/cpp/getopt/small/last_getopt_opt.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
+
+#include <util/generic/set.h>
 
 namespace NYdb::NConsoleClient {
 
@@ -20,6 +23,8 @@ constexpr TSchemeCompleterNameMapping SchemeCompleterNames[] = {
     {"SchemePathCompleterTopic", ESchemePathKind::Topics},
     {"SchemePathCompleterDir",   ESchemePathKind::Dir},
     {"SchemePathCompleterAll",   ESchemePathKind::All},
+    {"DatabasePathCompleter",    ESchemePathKind::Database},
+    {"DatabaseParentCompleter",  ESchemePathKind::DatabaseParent},
 };
 
 bool IsDirectoryLike(NScheme::ESchemeEntryType type) {
@@ -37,6 +42,8 @@ bool IsAllowedType(NScheme::ESchemeEntryType type, ESchemePathKind kind) {
         case ESchemePathKind::Topics:
             return type == NScheme::ESchemeEntryType::Topic;
         case ESchemePathKind::Dir:
+        case ESchemePathKind::Database:
+        case ESchemePathKind::DatabaseParent:
             return false;
         case ESchemePathKind::All:
             return !IsDirectoryLike(type);
@@ -79,6 +86,12 @@ static NLastGetopt::NComp::TCustomCompleter::TReg RegDir(&SchemePathCompleterDir
 
 static TSchemePathCompleter SchemePathCompleterAllInst("SchemePathCompleterAll");
 static NLastGetopt::NComp::TCustomCompleter::TReg RegAll(&SchemePathCompleterAllInst);
+
+static TSchemePathCompleter DatabasePathCompleterInst("DatabasePathCompleter");
+static NLastGetopt::NComp::TCustomCompleter::TReg RegDatabase(&DatabasePathCompleterInst);
+
+static TSchemePathCompleter DatabaseParentCompleterInst("DatabaseParentCompleter");
+static NLastGetopt::NComp::TCustomCompleter::TReg RegDatabaseParent(&DatabaseParentCompleterInst);
 
 class TSchemePathLaunchSelfCompleter : public NLastGetopt::NComp::ICompleter {
 public:
@@ -148,6 +161,14 @@ NLastGetopt::NComp::ICompleterPtr SchemePathCompleterForAll() {
     return MakeSimpleShared<TSchemePathLaunchSelfCompleter>(&SchemePathCompleterAllInst);
 }
 
+NLastGetopt::NComp::ICompleterPtr DatabasePathCompleter() {
+    return MakeSimpleShared<TSchemePathLaunchSelfCompleter>(&DatabasePathCompleterInst);
+}
+
+NLastGetopt::NComp::ICompleterPtr DatabaseParentCompleter() {
+    return MakeSimpleShared<TSchemePathLaunchSelfCompleter>(&DatabaseParentCompleterInst);
+}
+
 std::optional<TSchemeCompletionContext> DetectSchemeCompletion(int& argc, const char** argv) {
     for (int i = 1; i < argc - 4; ++i) {
         if (SpecialFlag != argv[i]) {
@@ -195,6 +216,29 @@ void RunSchemeCompletion(
         Cout << Endl;
     }
     Cout << "/" << Endl;
+
+    if (ctx.Kind == ESchemePathKind::Database || ctx.Kind == ESchemePathKind::DatabaseParent) {
+        const bool parents = ctx.Kind == ESchemePathKind::DatabaseParent;
+        TSet<TString> paths;
+        if (parents && database.StartsWith('/') && database.size() > 1) {
+            paths.insert(database.substr(0, database.find('/', 1)) + "/");
+        }
+        NCms::TCmsClient client(driver);
+        const auto result = client.ListDatabases(NCms::TListDatabasesSettings().ClientTimeout(CompletionTimeout)).GetValueSync();
+        if (result.IsSuccess()) {
+            for (const auto& path : result.GetPaths()) {
+                if (!path.empty() && path.front() == '/') {
+                    paths.insert(TString(parents ? path.substr(0, path.rfind('/') + 1) : path));
+                }
+            }
+        }
+        for (const auto& path : paths) {
+            if (path.StartsWith(prefix)) {
+                Cout << path << Endl;
+            }
+        }
+        return;
+    }
 
     NScheme::TSchemeClient client(driver);
 

@@ -350,7 +350,7 @@ Y_UNIT_TEST_SUITE(BSCReadOnlyPDisk) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         for (auto& pdisk : env.PDiskActors) {
             env.Runtime->WrapInActorContext(sender, [&] () {
-                env.Runtime->Send(new IEventHandle(EvBecomeError, 0, pdisk, sender, nullptr, 0));
+                env.Runtime->Send(IEventHandle::Create(EvBecomeError, 0, pdisk, sender, nullptr, 0));
             });
         }
 
@@ -397,7 +397,7 @@ Y_UNIT_TEST_SUITE(BSCReadOnlyPDisk) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         for (size_t i = 0; i < env.PDiskActors.size() - 1; i++) {
             env.Runtime->WrapInActorContext(sender, [&] () {
-                env.Runtime->Send(new IEventHandle(EvBecomeError, 0, env.PDiskActors[i], sender, nullptr, 0));
+                env.Runtime->Send(IEventHandle::Create(EvBecomeError, 0, env.PDiskActors[i], sender, nullptr, 0));
             });
         }
 
@@ -440,7 +440,7 @@ Y_UNIT_TEST_SUITE(BSCReadOnlyPDisk) {
             const TString buffer = TStringBuilder() << "blob number " << i;
             TLogoBlobID id(1, 1, 1, 0, buffer.size(), 0);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);

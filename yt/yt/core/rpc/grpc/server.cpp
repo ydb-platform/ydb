@@ -32,6 +32,10 @@
 #include <contrib/libs/grpc/include/grpc/grpc.h>
 #include <contrib/libs/grpc/include/grpc/grpc_security.h>
 
+#include <contrib/libs/grpc/include/grpc/impl/channel_arg_names.h>
+
+#include <contrib/libs/grpc/src/core/lib/experiments/experiments.h>
+
 #include <array>
 
 namespace NYT::NRpc::NGrpc {
@@ -124,7 +128,15 @@ private:
 
     void DoStart() override
     {
-        TGrpcChannelArgs args(Config_->GrpcArguments);
+        auto grpcArguments = Config_->GrpcArguments;
+        if (Config_->EnableGrpcDeadlineTracker.has_value()) {
+            bool enableDeadlineTracker = *Config_->EnableGrpcDeadlineTracker;
+            if (!enableDeadlineTracker && grpc_core::IsPromiseBasedServerCallEnabled()) {
+                THROW_ERROR_EXCEPTION("Cannot disable gRPC deadline checks with \"promise_based_server_call\" enabled");
+            }
+            grpcArguments[GRPC_ARG_ENABLE_DEADLINE_CHECKS] = ConvertToNode(static_cast<int>(enableDeadlineTracker));
+        }
+        TGrpcChannelArgs args(grpcArguments);
 
         Native_ = TGrpcServerPtr(grpc_server_create(
             args.Unwrap(),

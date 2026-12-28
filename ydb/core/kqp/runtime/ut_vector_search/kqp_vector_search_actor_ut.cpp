@@ -88,8 +88,7 @@ namespace NKikimr::NKqp {
         // Rejected by IClusters::IsExpectedFormat: 0xff is not a valid format byte.
         const TString BrokenVec = "\xff\xff\xff";
 
-        // One cell of a fake read row: Uint64 keys, String embeddings, or a null embedding.
-        using TFakeCell = std::variant<ui64, TString, std::monostate>;
+        using TFakeCell = std::variant<ui64, TString, float, double, std::monostate>;
         using TFakeRow = TVector<TFakeCell>;
 
         // A null cell: an unranked row, which AddCandidate scores as distance = max().
@@ -98,6 +97,12 @@ namespace NKikimr::NKqp {
         NUdf::TUnboxedValuePod MakeCellValue(const TFakeCell& cell) {
             if (const ui64* number = std::get_if<ui64>(&cell)) {
                 return NUdf::TUnboxedValuePod(*number);
+            }
+            if (const float* score = std::get_if<float>(&cell)) {
+                return NUdf::TUnboxedValuePod(*score);
+            }
+            if (const double* distance = std::get_if<double>(&cell)) {
+                return NUdf::TUnboxedValuePod(*distance);
             }
             if (const TString* text = std::get_if<TString>(&cell)) {
                 return MakeString(*text);
@@ -132,7 +137,7 @@ namespace NKikimr::NKqp {
 
         TIntrusivePtr<TVectorIndexLevelsCache> MakeLevelsCache() {
             auto cache = MakeIntrusive<TVectorIndexLevelsCache>();
-            // UseLevelCache is off until the cache has a non-zero byte cap.
+            cache->SetEnabled(true);
             cache->SetMaxBytes(1 << 20);
             return cache;
         }
@@ -748,6 +753,8 @@ namespace NKikimr::NKqp {
                             NUdf::TUnboxedValue element = row.GetElement(i);
                             if (OutputTypes[i].GetTypeId() == NScheme::NTypeIds::String) {
                                 decoded.push_back(TString(element.AsStringRef()));
+                            } else if (OutputTypes[i].GetTypeId() == NScheme::NTypeIds::Float) {
+                                decoded.push_back(ToString(element.Get<float>()));
                             } else {
                                 decoded.push_back(ToString(element.Get<ui64>()));
                             }
@@ -1132,6 +1139,54 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[0][1].AsBuf()), FarVec);
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[1][1].AsBuf()), WeakVec);
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[2][1].AsBuf()), NearVec);
+        }
+
+        Y_UNIT_TEST(PutSkipsEntryLargerThanCache) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const auto hugeKey = ParentCacheKey(0);
+            TString hugeCentroid(2 << 20, 'x');
+
+            {
+                auto huge = CachedChildren({{10, hugeCentroid}});
+                UNIT_ASSERT_C(EstimateCachedDataBytes(*huge) > cache->MaxBytes(),
+                    "Test entry should be larger than the cache");
+                cache->Put(tableId, hugeKey, std::move(huge));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0u);
+            UNIT_ASSERT(!cache->Get(tableId, hugeKey));
+
+            const auto smallKey = ParentCacheKey(1);
+            cache->Put(tableId, smallKey, CachedChildren({{20, NearVec}}));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+
+            {
+                auto huge = CachedChildren({{30, hugeCentroid}});
+                cache->Put(tableId, hugeKey, std::move(huge));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+            UNIT_ASSERT(cache->Get(tableId, smallKey));
+            UNIT_ASSERT(!cache->Get(tableId, hugeKey));
+        }
+
+        Y_UNIT_TEST(PutRemembersRejectedEntryUntilRoomAvailable) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const auto hugeKey = ParentCacheKey(2);
+            TString hugeCentroid(2 << 20, 'x');
+            auto huge = CachedChildren({{10, hugeCentroid}});
+            const size_t hugeBytes = EstimateCachedDataBytes(*huge);
+            UNIT_ASSERT_C(hugeBytes > cache->MaxBytes(), "Test entry should be larger than the cache");
+
+            cache->Put(tableId, hugeKey, std::move(huge));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(cache->HasPut(), true);
+
+            cache->SetMaxBytes(hugeBytes);
+            cache->Put(tableId, hugeKey, CachedChildren({{10, hugeCentroid}}));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+            UNIT_ASSERT(cache->Get(tableId, hugeKey));
         }
 
         Y_UNIT_TEST(PutKeepsAlreadySortedRows) {
@@ -1657,6 +1712,137 @@ namespace NKikimr::NKqp {
         }
 
         // ---- posting and main ----
+
+        Y_UNIT_TEST(CoveredScoresPreserveProjectedEmbedding) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().EuclideanMetric().TopK(2).Build();
+            settings.SetScoreColumnIndex(2);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetReturnScores());
+            UNIT_ASSERT(!env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetOmitVectorPayload());
+            // Deliberately contradict the vectors: the merge must use the score
+            // calculated on the shard, while returning projected vectors intact.
+            posting.Push({{ui64(7), NearVec, 5.0f}, {ui64(8), FarVec, 1.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"8", "7"}));
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0][1], FarVec);
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0][2], "1");
+        }
+
+        Y_UNIT_TEST(CoveredScoresOmitUnprojectedEmbedding) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().EuclideanMetric().TopK(2).Build();
+            settings.MutableOutputColumns()->RemoveLast();
+            settings.MutablePostingOutputColumnIds()->RemoveLast();
+            settings.SetScoreColumnIndex(1);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetOmitVectorPayload());
+            UNIT_ASSERT_VALUES_EQUAL(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetColumn(), 1);
+            posting.Push({{ui64(7), NullCell, 5.0f}, {ui64(8), NullCell, 1.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT_VALUES_EQUAL(env.RowKeys(), (TVector<TString>{"8", "7"}));
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0].size(), 2);
+        }
+
+        Y_UNIT_TEST(InnerProductScoresBoundCandidatesAcrossBatches) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().InnerProductMetric().TopK(2).Build();
+            settings.MutableOutputColumns()->RemoveLast();
+            settings.MutablePostingOutputColumnIds()->RemoveLast();
+            settings.SetScoreColumnIndex(1);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            UNIT_ASSERT(env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK().GetOmitVectorPayload());
+            // Scores are SQL similarities. Later batches must evict worse
+            // negative similarities even when the bounded heap is already full.
+            posting.Push({{ui64(1), NullCell, -4.0f}, {ui64(2), NullCell, -1.0f}}, false);
+            env.Wake(posting);
+            posting.Push({{ui64(3), NullCell, 3.0f}, {ui64(4), NullCell, 2.0f}}, false);
+            env.Wake(posting);
+            posting.Push({{ui64(5), NullCell, 2.0f}, {ui64(6), NullCell, 0.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+            const auto keys = env.RowKeys();
+            UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(keys[0], "3");
+            UNIT_ASSERT(keys[1] == "4" || keys[1] == "5");
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0][1], "3");
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[1][1], "2");
+        }
+
+        Y_UNIT_TEST(InvalidScoreColumnSettingsRejected) {
+            for (bool covered : {false, true}) {
+                TSettingsBuilder builder;
+                builder.UnprefixedHnsw();
+                if (covered) {
+                    builder.Covered();
+                }
+                auto settings = builder.Build();
+                settings.SetScoreColumnIndex(covered ? settings.OutputColumnsSize() : 0);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(TSearchEnv{settings}, yexception,
+                    "Vector score column requires a covered posting read and a valid output position");
+            }
+        }
+
+        Y_UNIT_TEST(CosineScoresPreserveCanonicalRanking) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build();
+            settings.MutableOutputColumns()->RemoveLast();
+            settings.MutablePostingOutputColumnIds()->RemoveLast();
+            settings.SetScoreColumnIndex(1);
+            FillColumn(*settings.AddOutputColumns(), 0, "score", NScheme::NTypeIds::Float);
+            settings.AddPostingOutputColumnIds(0);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+
+            const auto& top = env.ObservedRead(EReadKind::Posting)->Settings.GetVectorTopK();
+            UNIT_ASSERT(top.GetReturnCosineSimilarity());
+            UNIT_ASSERT(!top.GetReturnScores());
+            UNIT_ASSERT(top.GetOmitVectorPayload());
+            auto& posting = env.Read(EReadKind::Posting);
+            // SQL can round distinct cosine similarities to the same float.
+            posting.Push({{ui64(7), NullCell, 1.0f, 1e-8}, {ui64(8), NullCell, 1.0f, 1e-9},
+                {ui64(9), NullCell, 1.0f, std::numeric_limits<double>::quiet_NaN()}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT(env.Finished());
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0], (TVector<TString>{"8", "1"}));
+        }
+
+        Y_UNIT_TEST(CoveredScoreFirstUsesCanonicalOutputPositions) {
+            auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().EuclideanMetric().TopK(2).Build();
+            settings.ClearOutputColumns();
+            settings.ClearPostingOutputColumnIds();
+            settings.SetScoreColumnIndex(0);
+            FillColumn(*settings.AddOutputColumns(), 0, "__ydb_vector_score", NScheme::NTypeIds::Float);
+            FillColumn(*settings.AddOutputColumns(), MainPkColumnId, "pk", NScheme::NTypeIds::Uint64);
+            settings.AddPostingOutputColumnIds(0);
+            settings.AddPostingOutputColumnIds(PostingPkColumnId);
+            settings.SetPostingEmbeddingColumnId(PostingEmbColumnId);
+            FillColumn(*settings.MutableEmbeddingColumn(), MainEmbColumnId, "emb", NScheme::NTypeIds::String);
+            TSearchEnv env(settings);
+            RunSingleLevel(env);
+            auto& posting = env.Read(EReadKind::Posting);
+            posting.Push({{ui64(7), NullCell, 5.0f}, {ui64(8), NullCell, 1.0f}}, true);
+            env.Wake(posting);
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[0], (TVector<TString>{"1", "8"}));
+            UNIT_ASSERT_VALUES_EQUAL(env.Rows()[1], (TVector<TString>{"5", "7"}));
+        }
 
         Y_UNIT_TEST(CoveredIndexSkipsMainRead) {
             TSearchEnv env(TSettingsBuilder().Covered().Build());

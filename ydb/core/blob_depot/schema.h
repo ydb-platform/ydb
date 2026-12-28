@@ -24,6 +24,7 @@ namespace NKikimr::NBlobDepot {
             struct NumPutWatches : Column<6, NScheme::NTypeIds::Uint64> {};
             struct NextOrphanScan : Column<7, NScheme::NTypeIds::Uint64> { using Type = TInstant; };
             struct OrphanScanMarker : Column<8, NScheme::NTypeIds::String> {};
+            struct RecommissionedGeneration : Column<9, NScheme::NTypeIds::Uint32> {};
 
             using TKey = TableKey<Key>;
             using TColumns = TableColumns<
@@ -34,7 +35,8 @@ namespace NKikimr::NBlobDepot {
                 PerGenerationCounter,
                 NumPutWatches,
                 NextOrphanScan,
-                OrphanScanMarker
+                OrphanScanMarker,
+                RecommissionedGeneration
             >;
         };
 
@@ -159,6 +161,14 @@ namespace NKikimr::NBlobDepot {
             using Precharge = NoAutoPrecharge;
         };
 
+        // An absent Data row may have had a Keep flag in the destination.
+        struct RecommissionChanges : Table<10> {
+            struct BlobId : Column<1, NScheme::NTypeIds::String> {};
+
+            using TKey = TableKey<BlobId>;
+            using TColumns = TableColumns<BlobId>;
+        };
+
         using TTables = SchemaTables<
             Config,
             Blocks,
@@ -168,7 +178,8 @@ namespace NKikimr::NBlobDepot {
             GC,
             TrashS3,
             CoolingS3Puts,
-            S3PutWatches
+            S3PutWatches,
+            RecommissionChanges
         >;
 
         using TSettings = SchemaSettings<

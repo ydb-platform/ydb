@@ -1,6 +1,7 @@
 #include <cmath>
 #include <functional>
 
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/kqp_olap_plan_helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -69,12 +70,36 @@ void CreateSampleTables(TKikimrRunner& kikimr) {
     session.Close();
 }
 
+void CheckCountJoinPlan(const NJson::TJsonValue& plan, bool newRbo) {
+    auto join = FindPlanNodeByKv(plan, "Node Type",
+        newRbo ? "Aggregate-Map-Join" : "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter");
+    UNIT_ASSERT_C(join.IsDefined(), plan);
+    if (newRbo) {
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(join, "Name", "InnerJoin (BlockHash)"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(join, "Node Type", "HashShuffle"), 2);
+    }
+    auto left = FindPlanNodeByKv(join, "Table", "EightShard");
+    UNIT_ASSERT(left.IsDefined());
+    auto right = FindPlanNodeByKv(join, "Table", "KeyValue");
+    UNIT_ASSERT(right.IsDefined());
+}
+
+void CheckSharedKeyValueScan(const NJson::TJsonValue& plan, ui32 references) {
+    // The first consumer embeds the scan. The remaining consumers refer to it by name.
+    UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "Path", "/Root/KeyValue"), 1);
+    const auto names = FindPlanNodes(plan["Plan"], "Subplan Name");
+    UNIT_ASSERT_VALUES_EQUAL(names.size(), 1);
+    const auto& name = names.front().GetStringSafe();
+    UNIT_ASSERT_C(name.StartsWith("CTE "), name);
+    UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "CTE Name", name.substr(4)), references);
+}
+
 }
 
 Y_UNIT_TEST_SUITE(KqpExplain) {
 
-    Y_UNIT_TEST(Explain) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(Explain, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
@@ -93,16 +118,11 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter");
-        UNIT_ASSERT(join.IsDefined());
-        auto left = FindPlanNodeByKv(join, "Table", "EightShard");
-        UNIT_ASSERT(left.IsDefined());
-        auto right = FindPlanNodeByKv(join, "Table", "KeyValue");
-        UNIT_ASSERT(right.IsDefined());
+        CheckCountJoinPlan(plan, NewRbo);
     }
 
-    Y_UNIT_TEST(ExplainStream) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ExplainStream, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
@@ -121,12 +141,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter");
-        UNIT_ASSERT(join.IsDefined());
-        auto left = FindPlanNodeByKv(join, "Table", "EightShard");
-        UNIT_ASSERT(left.IsDefined());
-        auto right = FindPlanNodeByKv(join, "Table", "KeyValue");
-        UNIT_ASSERT(right.IsDefined());
+        CheckCountJoinPlan(plan, NewRbo);
     }
 
     Y_UNIT_TEST(ExplainScanQueryWithParams) {
@@ -145,8 +160,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(AggGroupLimit) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(AggGroupLimit, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
@@ -166,16 +181,38 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
 
         auto read = FindPlanNodeByKv(plan, "Node Type", "Aggregate-Filter-TableFullScan");
         UNIT_ASSERT(read.IsDefined());
-        auto tables = read.GetMapSafe().at("Tables").GetArraySafe();
-        UNIT_ASSERT(tables[0].GetStringSafe() == "Logs");
+        if (NewRbo) {
+            auto scan = FindPlanNodeByKv(read, "Name", "TableFullScan");
+            UNIT_ASSERT_VALUES_EQUAL(scan["Table"].GetStringSafe(), "Logs");
+        } else {
+            auto tables = read.GetMapSafe().at("Tables").GetArraySafe();
+            UNIT_ASSERT(tables[0].GetStringSafe() == "Logs");
+        }
         auto shuffle = FindPlanNodeByKv(plan, "Node Type", "HashShuffle");
         UNIT_ASSERT(shuffle.IsDefined());
         auto& columns = shuffle.GetMapSafe().at("KeyColumns").GetArraySafe();
-        UNIT_ASSERT(!columns.empty() && columns[0] == "App");
+        UNIT_ASSERT(!columns.empty());
+        UNIT_ASSERT_VALUES_EQUAL(columns[0].GetStringSafe(), NewRbo ? "/Root/Logs.App" : "App");
         auto aggregate = FindPlanNodeByKv(read, "Name", "Aggregate");
         UNIT_ASSERT(aggregate.IsDefined());
-        UNIT_ASSERT(aggregate.GetMapSafe().at("GroupBy").GetStringSafe() == "item.App");
-        UNIT_ASSERT(aggregate.GetMapSafe().at("Aggregation").GetStringSafe() == "{MAX(item.Message),MIN(item.Message)}");
+        if (NewRbo) {
+            const auto& groupBy = aggregate["GroupBy"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(groupBy.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(groupBy[0].GetStringSafe(), "/Root/Logs.App");
+            const auto& functions = aggregate["Aggregation"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(functions.size(), 2);
+            THashSet<TString> names;
+            for (const auto& function : functions) {
+                names.insert(function["Function"].GetStringSafe());
+                const auto& args = function["Arguments"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(args.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(args[0].GetStringSafe(), "/Root/Logs.Message");
+            }
+            UNIT_ASSERT(names.contains("min") && names.contains("max"));
+        } else {
+            UNIT_ASSERT(aggregate.GetMapSafe().at("GroupBy").GetStringSafe() == "item.App");
+            UNIT_ASSERT(aggregate.GetMapSafe().at("Aggregation").GetStringSafe() == "{MAX(item.Message),MIN(item.Message)}");
+        }
     }
 
     Y_UNIT_TEST_TWIN(LegacyAggregationEstimates, ColumnStore) {
@@ -335,8 +372,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         }
     }
 
-    Y_UNIT_TEST(CompoundKeyRange) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(CompoundKeyRange, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
@@ -367,7 +404,14 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
 
         auto& rangeRead = operators[lookupMember].GetMapSafe();
         UNIT_ASSERT(rangeRead.at("Name") == "TableRangeScan");
-        UNIT_ASSERT_VALUES_EQUAL(rangeRead.at("ReadRange").GetArraySafe()[0], "App (new_app_1)");
+        if (NewRbo) {
+            const auto& ranges = rangeRead.at("ReadRanges").GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(ranges[0].GetStringSafe(),
+                R"range(({App: "new_app_1", Ts: 49, Host: NULL}, {App: "new_app_1", Ts: 49, Host: "xyz"}))range");
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(rangeRead.at("ReadRange").GetArraySafe()[0], "App (new_app_1)");
+        }
     }
 
     Y_UNIT_TEST(SortStage) {
@@ -421,8 +465,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(offset.IsDefined());
     }
 
-    Y_UNIT_TEST(SelfJoin3xSameLabels) {
-        auto app = NKikimrConfig::TAppConfig();
+    Y_UNIT_TEST_TWIN(SelfJoin3xSameLabels, NewRbo) {
+        auto app = RowTablePlanConfig(NewRbo);
         app.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
 
         TKikimrRunner kikimr(app);
@@ -453,6 +497,14 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+        if (NewRbo) {
+            CheckSharedKeyValueScan(plan, 2);
+            UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "Name", "InnerJoin (BlockHash)"), 2);
+            UNIT_ASSERT(FindPlanNodeByKv(plan, "Node Type", "Sort-Join").IsDefined());
+            UNIT_ASSERT(FindPlanNodeByKv(plan, "Node Type", "Aggregate-Join").IsDefined());
+            return;
+        }
 
         auto join1 = FindPlanNodeByKv(plan, "Node Type", "Sort-InnerJoin (ScalarHash)-Filter-Filter");
         UNIT_ASSERT(join1.IsDefined());
@@ -486,8 +538,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(constExpr.IsDefined());
     }
 
-    Y_UNIT_TEST(MultiUsedStage) {
-        NKikimrConfig::TAppConfig appCfg;
+    Y_UNIT_TEST_TWIN(MultiUsedStage, NewRbo) {
+        auto appCfg = RowTablePlanConfig(NewRbo);
         auto* spilling = appCfg.MutableTableServiceConfig()->MutableSpillingServiceConfig()->MutableLocalFileConfig();
         spilling->SetEnable(true);
         spilling->SetRoot("./spilling/");
@@ -510,6 +562,12 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
+
+        if (NewRbo) {
+            CheckSharedKeyValueScan(plan, 1);
+            UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "Name", "InnerJoin (BlockHash)"), 1);
+            return;
+        }
 
         bool containCte = false;
         auto& plans = plan.GetMapSafe().at("Plan").GetMapSafe().at("Plans");
@@ -656,8 +714,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT_VALUES_EQUAL_C(result2.GetStatus(), EStatus::SUCCESS, result2.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(FullOuterJoin) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(FullOuterJoin, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         CreateSampleTables(kikimr);
 
         TStreamExecScanQuerySettings settings;
@@ -678,13 +736,12 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-        Cout << plan.GetStringRobust() << Endl;
-        auto join = FindPlanNodeByKv(plan, "Node Type", "FullJoin (Dict)");
-        UNIT_ASSERT(join.IsDefined());
-        auto left = FindPlanNodeByKv(join, "Table", "EightShard");
-        UNIT_ASSERT(left.IsDefined());
-        auto right = FindPlanNodeByKv(join, "Table", "FourShard");
-        UNIT_ASSERT(right.IsDefined());
+        auto join = FindPlanNodeByKv(plan, "Node Type", NewRbo ? "Join" : "FullJoin (Dict)");
+        UNIT_ASSERT_C(join.IsDefined(), plan);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(join, "Name", NewRbo ? "FullJoin (BlockHash)" : "FullJoin (Dict)"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(join, "Node Type", "HashShuffle"), 2);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(join, "Table", "EightShard"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(join, "Table", "FourShard"), 1);
     }
 
     Y_UNIT_TEST(ReadTableRangesFullScan) {
@@ -793,8 +850,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(count.IsDefined());
     }
 
-    Y_UNIT_TEST(Predicates) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(Predicates, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
 
@@ -824,22 +881,23 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         )", TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
+        const TString prefix = NewRbo ? "/Root/TwoKeys." : "item.";
         TVector<std::pair<TString, TString>> testData = {
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Value > 5 And Value <= 10",
-                "item.Value > 5 AND item.Value <= 10"
+                prefix + "Value > 5 AND " + prefix + "Value <= 10"
             },
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Key2 < 100 Or Value == 5",
-                "item.Key2 < 100 OR item.Value == 5"
+                prefix + "Key2 < 100 OR " + prefix + "Value == 5"
             },
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Key2 < 100 And Key2 >= 10 And Value != 5",
-                "item.Key2 < 100 AND item.Key2 >= 10 AND item.Value != 5"
+                prefix + "Key2 < 100 AND " + prefix + "Key2 >= 10 AND " + prefix + "Value != 5"
             },
             {
                 "SELECT * FROM `/Root/TwoKeys` WHERE Key2 < 10 Or Cast(Key2 As Int64) < Value",
-                "item.Key2 < 10 OR item.Key2 < item.Value"
+                prefix + "Key2 < 10 OR " + prefix + "Key2 < " + prefix + "Value"
             }
         };
 
@@ -863,8 +921,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         }
     }
 
-    Y_UNIT_TEST(MergeConnection) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(MergeConnection, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
 
@@ -892,7 +950,12 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT(merge.IsDefined());
         const auto& sortColumns = merge.GetMapSafe().at("SortColumns").GetArraySafe();
         UNIT_ASSERT(sortColumns.size() == 1);
-        UNIT_ASSERT(sortColumns.at(0) == "Key (Asc)");
+        if (NewRbo) {
+            UNIT_ASSERT_VALUES_EQUAL(sortColumns[0]["Column"].GetStringSafe(), "/Root/KeyValue.Key");
+            UNIT_ASSERT(sortColumns[0]["Ascending"].GetBooleanSafe());
+        } else {
+            UNIT_ASSERT(sortColumns.at(0) == "Key (Asc)");
+        }
     }
 
     Y_UNIT_TEST_TWIN(SsaProgramInJsonPlan, NewRbo) {
@@ -1700,8 +1763,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         UNIT_ASSERT_VALUES_EQUAL(plan.GetMapSafe().at("tables").GetArraySafe().size(), 1);
     }
 
-    Y_UNIT_TEST(ExplainQueryWithUndeclaredParams) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ExplainQueryWithUndeclaredParams, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetQueryClient();
 
         auto params = TParamsBuilder()
@@ -1731,8 +1794,10 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*plan, &planJson, true);
         UNIT_ASSERT(ValidatePlanNodeIds(planJson));
 
-        auto range = FindPlanNodeByKv(planJson, "ReadRange", "[\"Key [$min_key, $max_key]\"]");
-        UNIT_ASSERT_C(range.IsDefined(), "Expected ReadRange with parameter references in plan");
+        auto range = NewRbo
+            ? FindPlanNodeByKv(planJson, "ReadRanges", R"(["[{Key: $min_key}, {Key: $max_key}]"])")
+            : FindPlanNodeByKv(planJson, "ReadRange", R"(["Key [$min_key, $max_key]"])");
+        UNIT_ASSERT_C(range.IsDefined(), "Expected an inclusive range with both parameter references");
     }
 
     Y_UNIT_TEST(ExplainUpsertWithUndeclaredParamsNoSideEffects) {

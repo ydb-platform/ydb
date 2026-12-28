@@ -54,7 +54,7 @@ struct TMetadataActorFixture {
     }
 
     void Send(const TActorId& sender, TEvCommitVDiskMetadata* event, ui64 cookie = 0) {
-        Runtime.Send(new IEventHandle(MetadataActorId, sender, event, 0, cookie));
+        Runtime.Send(IEventHandle::Create(MetadataActorId, sender, event, 0, cookie));
     }
 
     NPDisk::TEvLog::TPtr GrabLog() {
@@ -66,7 +66,7 @@ struct TMetadataActorFixture {
     }
 
     void Complete(const NPDisk::TEvLog::TPtr& log) {
-        auto result = std::make_unique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, TString(), 0);
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, TString(), 0);
         result->Results.emplace_back(log->Get()->Lsn, log->Get()->Cookie);
         Runtime.Send(MetadataActorId, LoggerId, result.release());
     }
@@ -118,6 +118,154 @@ Y_UNIT_TEST(LegacyAndElectionRoundTrip) {
     UNIT_ASSERT_VALUES_EQUAL(election.GetVotedFor().GetVDisk(), 3);
 }
 
+TVDiskGroupConfig ConfigFor(EMirror3dcGroupState state, ui32 generation, ui64 guid = 123) {
+    const TBlobStorageGroupInfo base(TBlobStorageGroupType::ErasureMirror3dc, 1, 3, 3);
+    TBlobStorageGroupInfo::TDynamicInfo dynamic(base.GroupID, generation);
+    dynamic.ServiceIdForOrderNumber = base.GetDynamicInfo().ServiceIdForOrderNumber;
+    dynamic.Mirror3dcState = {state, *GetMirror3dcRealmStates(state)};
+    const TBlobStorageGroupInfo info(base.PickTopology(), std::move(dynamic), {}, {}, NPDisk::DEVICE_TYPE_UNKNOWN);
+    return MakeVDiskGroupConfig(info, guid);
+}
+
+Y_UNIT_TEST(OnlySurvivingSourcesUntilDurableSync) {
+    using G = NKikimrBlobStorage::TGroupState;
+    for (auto from : {G::DC_SOLO_RECOVERY_INV1, G::DC_SOLO_RECOVERY_INV2}) {
+        auto disk = ConfigFor(from, 10);
+        MarkMetadataSynced(disk);
+        for (ui32 generation : {11u, 11u, 12u, 13u, 13u}) {
+            TVDiskGroupConfig restored;
+            UNIT_ASSERT(restored.ParseFromString(disk.SerializeAsString()));
+            auto next = ConfigFor(G::DC_FAILURE_INV1, generation);
+            UNIT_ASSERT(CanStartWithGroupConfig(restored, next));
+            PrepareMetadataSync(restored, next);
+            UNIT_ASSERT_VALUES_EQUAL(next.GetPendingMetadataSourceRealms(), generation == 11 ? 0b001u : 0u);
+            UNIT_ASSERT_VALUES_EQUAL(NeedsMetadataSnapshot(next), generation > 11);
+            UNIT_ASSERT(CanConfirmLocalFinal(next, 0));
+            // The rejoined realm may confirm its GUID before inheriting metadata.
+            UNIT_ASSERT(CanConfirmLocalFinal(next, 1));
+            disk = std::move(next);
+        }
+        MarkMetadataSynced(disk);
+        auto restart = ConfigFor(G::DC_FAILURE_INV1, 13);
+        PrepareMetadataSync(disk, restart);
+        UNIT_ASSERT(!restart.HasPendingMetadataSourceRealms());
+        UNIT_ASSERT(!NeedsMetadataSnapshot(restart));
+        UNIT_ASSERT(CanConfirmLocalFinal(restart, 1));
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart, 2));
+    }
+}
+
+Y_UNIT_TEST(EveryTransitionUsesPhysicalIncludedIntersection) {
+    for (const auto& edge : Mirror3dcAllowedGroupTransitions) {
+        auto before = ConfigFor(edge.From, 7);
+        MarkMetadataSynced(before);
+        auto after = ConfigFor(edge.To, 8);
+        PrepareMetadataSync(before, after);
+        ui32 expected = 0;
+        for (ui32 realm = 0; realm < 3; ++realm) {
+            if (IsIncluded(before.GetCurrentGroup().GetRings(realm).GetState())
+                    && IsIncluded(after.GetCurrentGroup().GetRings(realm).GetState())) {
+                expected |= 1u << realm;
+            }
+        }
+        UNIT_ASSERT(expected);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPendingMetadataSourceRealms(), expected);
+        auto missed = ConfigFor(edge.To, 9);
+        PrepareMetadataSync(after, missed);
+        UNIT_ASSERT(NeedsMetadataSnapshot(missed));
+    }
+}
+
+Y_UNIT_TEST(IntactGapAllowsGuidConfirmationButStillRequiresSnapshot) {
+    using G = NKikimrBlobStorage::TGroupState;
+    auto before = ConfigFor(G::DC_FAILURE, 10);
+    MarkMetadataSynced(before);
+    auto check = [&](TVDiskGroupConfig next) {
+        PrepareMetadataSync(before, next);
+        UNIT_ASSERT(NeedsMetadataSnapshot(next));
+        UNIT_ASSERT(!CanConfirmLocalFinal(next, 0));
+        auto restart = next;
+        restart.SetIncarnationGuid(123);
+        PrepareMetadataSync(next, restart);
+        UNIT_ASSERT(!CanConfirmLocalFinal(restart, 0));
+    };
+    auto gap = ConfigFor(G::DC_FAILURE_INV1, 12);
+    PrepareMetadataSync(before, gap);
+    for (ui32 generation : {12u, 13u}) {
+        auto restarted = ConfigFor(G::DC_FAILURE_INV1, generation);
+        PrepareMetadataSync(gap, restarted);
+        UNIT_ASSERT(NeedsMetadataSnapshot(restarted));
+        UNIT_ASSERT(CanConfirmLocalFinal(restarted, 0));
+        gap = std::move(restarted);
+    }
+    check(ConfigFor(G::DC_FAILURE_INV1, 11, 456)); // new incarnation
+    auto moved = ConfigFor(G::DC_FAILURE_INV1, 11);
+    moved.MutableCurrentGroup()->MutableRings(0)->MutableFailDomains(0)->MutableVDiskLocations(0)->SetVDiskSlotID(7);
+    check(moved);
+    UNIT_ASSERT(!CanStartWithGroupConfig(before, ConfigFor(G::DC_FAILURE, 9)));
+    UNIT_ASSERT(!CanStartWithGroupConfig(before, ConfigFor(G::DC_FAILURE_INV1, 10)));
+    auto substituted = before;
+    substituted.MutableCurrentGroup()->MutableRings(0)->MutableFailDomains(0)->MutableVDiskLocations(0)->SetNodeID(55);
+    UNIT_ASSERT(!CanStartWithGroupConfig(before, substituted));
+    auto wipe = ConfigFor(G::DC_FAILURE_INV1, 11);
+    PrepareMetadataSync({}, wipe);
+    UNIT_ASSERT(NeedsMetadataSnapshot(wipe));
+    UNIT_ASSERT(!CanConfirmLocalFinal(wipe, 0));
+    auto first = ConfigFor(G::NORMAL, 1);
+    UNIT_ASSERT(!NeedsMetadataSnapshot(first));
+    UNIT_ASSERT_VALUES_EQUAL(first.GetPendingMetadataSourceRealms(), 0b111u);
+}
+
+Y_UNIT_TEST(LocalFinalSurvivesGapBeforeFirstMetadataCheckpoint) {
+    using G = NKikimrBlobStorage::TGroupState;
+    auto disk = ConfigFor(G::NORMAL, 1);
+    for (ui32 generation : {3u, 3u, 4u}) {
+        auto current = ConfigFor(G::DC_FAILURE_INV1, generation);
+        PrepareMetadataSync(disk, current);
+        UNIT_ASSERT(NeedsMetadataSnapshot(current));
+        UNIT_ASSERT(CanConfirmLocalFinal(current, 0));
+        UNIT_ASSERT(!CanConfirmLocalFinal(current, 2));
+        disk = std::move(current);
+    }
+}
+
+Y_UNIT_TEST(ElectionCommitPreservesMetadataCheckpoint) {
+    using G = NKikimrBlobStorage::TGroupState;
+    TMetadataActorFixture fixture(true);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+    auto previous = ConfigFor(G::DC_SOLO_RECOVERY_INV1, 10);
+    MarkMetadataSynced(previous);
+    auto* msg = NActors::NewEvent<TEvCommitVDiskMetadata>();
+    msg->GroupConfig = ConfigFor(G::DC_FAILURE_INV1, 11);
+    PrepareMetadataSync(previous, *msg->GroupConfig);
+    fixture.Send(sender, msg, 1);
+    auto first = fixture.GrabLog();
+    const auto pending = fixture.Decode(first).GetGroupConfig();
+    UNIT_ASSERT_VALUES_EQUAL(pending.GetPendingMetadataSourceRealms(), 1);
+    UNIT_ASSERT(pending.HasPendingMetadataSourceRealms());
+
+    auto* synced = NActors::NewEvent<TEvCommitVDiskMetadata>();
+    synced->GroupConfig = pending;
+    MarkMetadataSynced(*synced->GroupConfig);
+    fixture.Send(sender, synced, 2);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 3);
+    fixture.Complete(first);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 1);
+    auto second = fixture.GrabLog();
+    const auto committed = fixture.Decode(second).GetGroupConfig();
+    UNIT_ASSERT(!committed.HasPendingMetadataSourceRealms());
+    UNIT_ASSERT_VALUES_EQUAL(committed.GetIncarnationGuid(), 123);
+    UNIT_ASSERT_VALUES_EQUAL(committed.GetCurrentGroup().GetGroupGeneration(), 11);
+    fixture.Complete(second);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 2);
+    auto third = fixture.GrabLog();
+    const auto entry = fixture.Decode(third);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetElection().GetCurrentTerm(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(entry.GetGroupConfig().SerializeAsString(), committed.SerializeAsString());
+    fixture.Complete(third);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.GrabDone(sender)->Cookie, 3);
+}
+
 Y_UNIT_TEST(UpdatesAreCommittedFifo) {
     TMetadataEntryPoint initial;
     initial.SetHullCompLevel0MaxSstsAtOnce(7);
@@ -126,9 +274,9 @@ Y_UNIT_TEST(UpdatesAreCommittedFifo) {
     const auto firstSender = fixture.Runtime.AllocateEdgeActor();
     const auto secondSender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Send(firstSender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(firstSender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     auto firstLog = fixture.GrabLog();
-    fixture.Send(secondSender, new TEvCommitVDiskMetadata(MakeElectionState(6, 200)), 1002);
+    fixture.Send(secondSender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(6, 200)), 1002);
     fixture.AssertNoEvents(fixture.LoggerId);
     fixture.AssertNoEvents(firstSender);
     fixture.AssertNoEvents(secondSender);
@@ -163,12 +311,12 @@ Y_UNIT_TEST(CutOnlyWriteDoesNotAcknowledgeQueuedElection) {
     TMetadataActorFixture fixture(true);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Runtime.Send(new IEventHandle(fixture.MetadataActorId, fixture.LogCutterId,
-        new NPDisk::TEvCutLog(1, 0, 1, 0, 0, 0, 0)));
+    fixture.Runtime.Send(IEventHandle::Create(fixture.MetadataActorId, fixture.LogCutterId,
+        NActors::NewEvent<NPDisk::TEvCutLog>(1, 0, 1, 0, 0, 0, 0)));
     auto cutLog = fixture.GrabLog();
     UNIT_ASSERT(!fixture.Decode(cutLog).HasElection());
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     fixture.AssertNoEvents(sender);
     fixture.Complete(cutLog);
     fixture.AssertNoEvents(sender);
@@ -184,12 +332,12 @@ Y_UNIT_TEST(CutOnlyWriteDoesNotAcknowledgeQueuedElection) {
 Y_UNIT_TEST(CutDuringElectionWriteReachesRequestedLsn) {
     TMetadataActorFixture fixture(true);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
-    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     auto election = fixture.GrabLog();
     const ui64 lsn = election->Get()->Lsn;
     for (ui64 cut : {lsn + 1, lsn}) {
         fixture.Runtime.Send(fixture.MetadataActorId, fixture.LogCutterId,
-            new NPDisk::TEvCutLog(1, 0, cut, 0, 0, 0, 0));
+            NActors::NewEvent<NPDisk::TEvCutLog>(1, 0, cut, 0, 0, 0, 0));
     }
     fixture.AssertNoEvents(fixture.LoggerId);
 
@@ -215,7 +363,7 @@ Y_UNIT_TEST(EmptyStartupCommitKeepsExistingBehavior) {
     TMetadataActorFixture fixture(true, initial);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>());
     auto log = fixture.GrabLog();
     fixture.AssertNoEvents(sender);
     auto written = fixture.Decode(log);
@@ -233,12 +381,12 @@ Y_UNIT_TEST(DisabledWritesRejectElectionUpdate) {
     TMetadataActorFixture fixture(false);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>());
     auto startupDone = fixture.GrabDone(sender);
     UNIT_ASSERT_VALUES_EQUAL(startupDone->Get()->Status, NKikimrProto::OK);
     UNIT_ASSERT_VALUES_EQUAL(startupDone->Cookie, 0);
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     auto electionDone = fixture.GrabDone(sender);
     UNIT_ASSERT_VALUES_EQUAL(electionDone->Get()->Status, NKikimrProto::ERROR);
     UNIT_ASSERT_VALUES_EQUAL(electionDone->Cookie, 1001);

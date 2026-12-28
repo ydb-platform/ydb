@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
+#include <ydb/core/blobstorage/base/blobstorage_space_color.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
@@ -553,6 +554,8 @@ namespace NKikimr::NBsController {
             MakeStoragePoolGroupsBridged(id);
         } else {
             MakeStoragePoolGroupsOrdinary(id, cmd.GetRetainPileName());
+            // the pile may have been waiting only for the parts that don't need to be synced anymore
+            Callbacks.push_back([&self = Self] { self.CheckUnsyncedBridgePiles(); });
         }
         Callbacks.push_back([&self = Self] { self.CheckBridgeGroupModes(); });
     }
@@ -1530,6 +1533,8 @@ namespace NKikimr::NBsController {
             TMirror3dcGroupConfiguration previous = isNew
                 ? TMirror3dcGroupConfiguration{} : existing->second->GetMirror3dcConfiguration();
             TMirror3dcGroupConfiguration current = group->GetMirror3dcConfiguration();
+            // Direct DefineGroupState is a debug override for tests and manual repair.
+            // Only the group state actor waits for metadata readiness before proposing a change.
             if (parameters.FromGroupStateActor && previous != current) {
                 TGroupPolicyStepResult step = Self.GetGroupPolicyStep(*group, previous);
                 if (!step) {
@@ -1541,6 +1546,15 @@ namespace NKikimr::NBsController {
                 }
                 if (next != current) {
                     return std::unexpected<TString>("Group state proposal no longer matches the controller target");
+                }
+                // VStatus and pool metrics arrive independently. Retrying after the next poll
+                // keeps a lagging RED report from blocking database writes on promotion.
+                for (const TVSlotInfo* slot : group->VDisksInGroup) {
+                    if (IsRecovering(previous.Realms[slot->RingIdx]) && IsIncluded(current.Realms[slot->RingIdx])
+                            && StatusFlagToSpaceColor(slot->Metrics.GetStatusFlags()) >= NKikimrBlobStorage::TPDiskSpaceColor::RED) {
+                        return std::unexpected<TString>(TStringBuilder() << "Recovering VDisk still reports RED or worse: "
+                            << slot->GetVDiskId());
+                    }
                 }
             }
             if (previous.State != current.State) {
@@ -1563,7 +1577,8 @@ namespace NKikimr::NBsController {
                 if (!IsValidMirror3dcGroupConfiguration(current)) {
                     return std::unexpected<TString>(TStringBuilder() << "unsupported mirror-3-dc state for group# " << groupId);
                 }
-                if (!isNew && !parameters.FromGroupStateActor && RecoveringComplete(previous) == current) {
+                if (!isNew && !parameters.FromGroupStateActor
+                        && (RecoveringComplete(previous) == current || ChangesMirror3dcInvariant(previous, current))) {
                     return std::unexpected<TString>(TStringBuilder() << "group# " << groupId
                         << ": group state transition requires recovery confirmation");
                 }

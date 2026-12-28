@@ -195,6 +195,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     ui64 StatActiveBytes = 0;
     ui64 StatPassiveBytes = 0;
     ui64 StatLoadInFlyBytes = 0;
+    ui64 StatLoadInFlyPages = 0;
     ui64 StatMetadataBytes = 0;
 
     ui64 MemLimitBytes = 0;
@@ -359,16 +360,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         }
     }
 
-    ui64 GetActivePagesReservationBytes(ui64 cacheLimit) const {
-        if (cacheLimit == Max<ui64>()) {
-            return cacheLimit;
-        }
-        const auto bytes = static_cast<unsigned __int128>(cacheLimit)
-            * Config.GetActivePagesReservationPercent()
-            / 100;
-        return static_cast<ui64>(Min<unsigned __int128>(bytes, Max<ui64>()));
-    }
-
     bool CanEvictRegularForPreload(ui64 usageLimit, ui64 configActiveReservedBytes) const {
         // Plan preload eviction with all live metadata charged. Ordinary collection expiry
         // may release descriptors and make a later preload possible.
@@ -405,7 +396,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         const ui64 cacheLimit = Cache.GetLimit();
         ui64 evictedBytes = evictedInMemoryBytes;
         // TODO: get rid of active pages reservation
-        const ui64 configActiveReservedBytes = GetActivePagesReservationBytes(cacheLimit);
+        const ui64 configActiveReservedBytes = NMemory::GetActivePagesReservationBytes(
+            cacheLimit, Config.GetActivePagesReservationPercent());
 
         THashSet<TCollection*> recheck;
         // EvictNext selects regular pages first. Metadata occupies part of the active reservation.
@@ -2208,6 +2200,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
         ScanRequests.Limit = Config.GetScanQueueInFlyLimit();
     }
 
+    ui64 GetLoadInFlyBodyBytes() const {
+        return StatLoadInFlyBytes - sizeof(TPage) * StatLoadInFlyPages;
+    }
+
     ui64 GetStatAllBytes() const {
         const ui64 pages = StatActiveBytes + StatPassiveBytes + StatLoadInFlyBytes;
         return pages + Min(StatMetadataBytes, Max<ui64>() - pages);
@@ -2279,14 +2275,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     inline void AddInFlyPages(ui64 count, ui64 size) {
         ui64 totalBytes = size + sizeof(TPage) * count;
         StatLoadInFlyBytes += totalBytes;
+        StatLoadInFlyPages += count;
         Counters.LoadInFlyPages->Add(count);
         Counters.LoadInFlyBytes->Add(totalBytes);
     }
 
     inline void RemoveInFlyPages(ui64 count, ui64 size) {
         ui64 totalBytes = size + sizeof(TPage) * count;
-        Y_ENSURE(StatLoadInFlyBytes >= totalBytes);
+        Y_ENSURE(StatLoadInFlyPages >= count);
+        Y_ENSURE(GetLoadInFlyBodyBytes() >= size);
         StatLoadInFlyBytes -= totalBytes;
+        StatLoadInFlyPages -= count;
         Counters.LoadInFlyPages->Sub(count);
         Counters.LoadInFlyBytes->Sub(totalBytes);
     }
@@ -2383,6 +2382,10 @@ public:
                     .Used = usedBytes,
                     .Demand = usedBytes,
                     .Reclaimable = StatActiveBytes,
+                    .MetadataBytes = StatMetadataBytes,
+                    .ActivePagesReservationPercent = Config.GetActivePagesReservationPercent(),
+                    .LimitCap = Config.HasMemoryLimit() ? Config.GetMemoryLimit() : Max<ui64>(),
+                    .IntentBytes = GetLoadInFlyBodyBytes(),
                 });
         }
     }

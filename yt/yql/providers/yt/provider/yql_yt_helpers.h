@@ -10,6 +10,7 @@
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/providers/common/codec/type_flags/yql_codec_type_flags.h>
 
 #include <util/generic/string.h>
 #include <util/generic/strbuf.h>
@@ -20,6 +21,8 @@
 namespace NYql {
 
 constexpr TStringBuf YtUnspecifiedCluster = "$runtime";
+
+TString GetTypeV3String(const TTypeAnnotationNode& type, ui64 nativeTypeCompatibility = NTCF_ALL);
 
 bool ValidateNilePermissions(const TExprNode& node, const TYtState& state, TExprContext& ctx);
 
@@ -174,6 +177,8 @@ TMaybe<TVector<TString>> BuildLayersPaths(const TExprNode::TPtr& input, const TS
 bool CanReplaceParentOutputHash(const TExprNode& node);
 
 ui64 GetNativeYtTypeCompatibility(const TString& cluster, const TYtSettings& config);
+
+NYT::TNode MakeYtDqWriteOutputSpec(const TYqlRowSpecInfo& rowSpec, ui64 nativeTypeCompatibility);
 
 // Reports strict (non optional) Yson columns, which cannot be written with native YT types.
 // rowType is expected to have at least one such column

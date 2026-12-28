@@ -28,6 +28,8 @@ import getpass
 
 logger = logging.getLogger(__name__)
 
+UDF_LIBRARY_SUFFIX = {'darwin': '.dylib', 'win32': '.dll'}.get(sys.platform, '.so')
+
 KSV_ATTR = '''{_yql_row_spec={
     Type=[StructType;
         [[key;[DataType;String]];
@@ -657,13 +659,6 @@ def get_gateway_cfg_patch(cfg):
     return None
 
 
-def is_with_final_result_issues(cfg):
-    for item in cfg:
-        if item[0] == 'with_final_result_issues':
-            return True
-    return False
-
-
 def skip_test_if_required(cfg):
     for item in cfg:
         if item[0] == 'skip_test':
@@ -960,7 +955,7 @@ def get_udfs_path(extra_paths=None):
             if _udfs_path:
                 for dirpath, dnames, fnames in os.walk(_udfs_path):
                     for f in fnames:
-                        if f.endswith('.so'):
+                        if f.endswith(UDF_LIBRARY_SUFFIX):
                             f = os.path.join(dirpath, f)
                             if not os.path.exists(f) and os.path.lexists(f):  # seems like broken symlink
                                 try:

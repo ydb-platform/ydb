@@ -570,8 +570,8 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
             const TVDiskState& state = states.at(MakeVDiskKey(slot));
             const auto& vslotId = slot.GetVSlotId();
             const ui32 nodeId = vslotId.GetNodeId();
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), TActorId(),
-                new TEvStatusUpdate(nodeId, vslotId.GetPDiskId(), vslotId.GetVSlotId(), state.Status,
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), TActorId(),
+                NActors::NewEvent<TEvStatusUpdate>(nodeId, vslotId.GetPDiskId(), vslotId.GetVSlotId(), state.Status,
                     state.OnlyPhantomsRemain)), nodeId);
         }
         env.Sim();

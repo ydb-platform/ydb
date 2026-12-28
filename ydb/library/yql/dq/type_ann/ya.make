@@ -12,6 +12,7 @@ PEERDIR(
 )
 
 SRCS(
+    dq_native_aggregation.cpp
     dq_type_ann.cpp
 )
 

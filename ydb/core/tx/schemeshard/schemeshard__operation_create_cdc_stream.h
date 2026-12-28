@@ -2,6 +2,7 @@
 
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
@@ -23,7 +24,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal = false,
+    const TCdcStreamAccess& access = {},
     bool isAsyncReplication = false);
 
 void DoCreateStreamImpl(
@@ -33,7 +34,7 @@ void DoCreateStreamImpl(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TCdcStreamAccess& access = {});
 
 void DoCreateStream(
     TVector<ISubOperation::TPtr>& result,
@@ -43,10 +44,12 @@ void DoCreateStream(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TCdcStreamAccess& access = {});
 
 std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
+    ui64 tablePartitionCount,
+    ui64 maxShardsInPath,
     const TFeatureFlags& featureFlags);
 
 struct TCdcPqPartParams {
@@ -56,6 +59,9 @@ struct TCdcPqPartParams {
     bool KeyRangeAutoPartitioning = false;
     ui32 MinPartitionCount = 0;
     ui32 MaxPartitionCount = 0;
+
+    // PQ tablets and the PQ balancer
+    ui64 ShardsToCreate() const;
 };
 
 // Decides the changefeed topic shape from the source table size.

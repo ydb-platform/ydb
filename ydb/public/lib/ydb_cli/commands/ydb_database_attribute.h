@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ydb_command.h"
+#include "ydb_database.h"
 
 #include <util/generic/set.h>
 #include <util/generic/map.h>
@@ -14,15 +14,14 @@ public:
     TCommandDatabaseAttribute();
 };
 
-class TCommandDatabaseAttributeGet : public TYdbReadOnlyCommand {
+class TCommandDatabaseAttributeGet : public TDatabaseCommand {
 public:
     TCommandDatabaseAttributeGet();
-    void Config(TConfig& config) override;
-    void Parse(TConfig& config) override;
+    bool Prompt(TConfig&) override { return true; }
     int Run(TConfig& config) override;
 };
 
-class TCommandDatabaseAttributeSet : public TYdbCommand {
+class TCommandDatabaseAttributeSet : public TDatabaseCommand {
 public:
     TCommandDatabaseAttributeSet();
     void Config(TConfig& config) override;
@@ -33,7 +32,7 @@ private:
     TMap<TString, TString> Attributes;
 };
 
-class TCommandDatabaseAttributeDel : public TYdbCommand {
+class TCommandDatabaseAttributeDel : public TDatabaseCommand {
 public:
     TCommandDatabaseAttributeDel();
     void Config(TConfig& config) override;

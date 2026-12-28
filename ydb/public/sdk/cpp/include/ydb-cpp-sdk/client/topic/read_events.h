@@ -118,6 +118,7 @@ struct TReadSessionEvent {
             uint64_t UncompressedSize;
             std::string MessageGroupId;
             uint64_t LogicalMessageCount;
+            std::optional<uint64_t> CommitOffset;
         };
 
         class TMessageBase: public TPrintable<TMessageBase> {
@@ -133,6 +134,9 @@ struct TReadSessionEvent {
 
             //! Message offset.
             uint64_t GetOffset() const;
+
+            //! First offset to commit, which may be inside an encoded batch.
+            uint64_t GetCommitOffset() const;
 
             //! Number of logical messages covered by this message.
             uint64_t GetLogicalMessageCount() const;

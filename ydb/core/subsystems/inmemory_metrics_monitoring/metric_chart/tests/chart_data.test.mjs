@@ -120,3 +120,63 @@ test('open step histories continue and empty closed histories remain empty',()=>
  assert.equal(chartPointAt(empty,100),null);
  assert.deepEqual(seriesStats(empty,0,100),{last:null,min:null,max:null,avg:null,count:0});
 });
+
+for(const [a,b,crossing] of [[2,-2,30],[-2,2,30],[3,-1,40],[-1,3,20]]){
+ test(`sampled area ${a} to ${b} meets both stacks at zero`,()=>{
+  const data=prepareChartKitSeries([
+   line('lower',[[10,a],[50,b]],{type:'area'}),
+   line('upper',[[10,1],[50,1]],{type:'area'}),
+  ],0,60);
+  assert.deepEqual(data.timeline,[0,0,10,10,crossing,crossing,50,50,60,60]);
+  const [positive,,negative,,upper,base]=data.graphs;
+  assert.deepEqual(positive.data,[null,null,a>0?a:null,a>0?a:null,0,0,b>0?b:null,b>0?b:null,null,null]);
+  assert.deepEqual(negative.data,[null,null,a<0?a:null,a<0?a:null,0,0,b<0?b:null,b<0?b:null,null,null]);
+  assert.deepEqual(base.data.slice(3,7),[Math.max(0,a),0,0,Math.max(0,b)]);
+  assert.deepEqual(upper.data.slice(4,6),[1,1]);
+ });
+}
+
+test('a zero in an upper area joins positive and negative layers at their own bases',()=>{
+ const data=prepareChartKitSeries([
+  line('plus',[[10,4],[50,4]],{type:'area'}),
+  line('minus',[[10,-3],[50,-3]],{type:'area'}),
+  line('upper',[[10,2],[30,0],[50,-2]],{type:'area'}),
+ ],10,50);
+ assert.deepEqual(data.graphs.slice(4).map(g=>g.data[2]),[4,4,-3,-3]);
+});
+
+test('a fractional crossing inside a zoomed window is a shared zero, not a retained sample',()=>{
+ const start=1700000000000;
+ const s=line('raw',[[start,1],[start+1000,-2]],{type:'area'});
+ const data=prepareChartKitSeries([s],start+100,start+900);
+ assert.equal(data.timeline[2],start+1000/3);
+ for(const graph of data.graphs)assert.deepEqual(graph.data.slice(2,4),[0,0]);
+ assert.equal(s.points.length,2);
+ assert.equal(prepareChartKitSeries([s],start+400,start+900).timeline.length,4);
+});
+
+test('no synthetic transitions across gaps, steps or ordinary lines',()=>{
+ const gap=line('gap',[[10,2],[25,null],[50,-2]],{type:'area'});
+ const data=prepareChartKitSeries([gap],0,60);
+ assert.deepEqual(data.timeline,[0,0,10,10,25,25,50,50,60,60]);
+ for(const graph of data.graphs)assert.deepEqual(graph.data.slice(4,6),[null,null]);
+ for(const options of [{type:'area',step:true},{type:'line',fill:true}]){
+  assert.deepEqual(prepareChartKitSeries([line('sample',[[10,2],[50,-2]],options)],0,60).timeline,[0,0,10,10,50,50,60,60]);
+ }
+});
+
+for(const [a,b] of [[1,-1e9],[-1e9,1],[-1,1e9],[1e9,-1]]){
+ test(`epoch rounding keeps the long side of the ${a} to ${b} crossing`,()=>{
+  const start=1700000000000,end=start+1000;
+  const s=line('raw',[[start,a],[end,b]],{type:'area'});
+  const {timeline,graphs}=prepareChartKitSeries([s],start,end);
+  const crossing=timeline[2];
+  assert.ok(crossing>start&&crossing<end);
+  assert.deepEqual(timeline,[start,start,crossing,crossing,end,end]);
+  const [left,right]=a>0?[graphs[0],graphs[2]]:[graphs[2],graphs[0]];
+  assert.deepEqual(left.data,[a,a,0,0,null,null]);
+  assert.deepEqual(right.data,[null,null,0,0,b,b]);
+  assert.ok((Math.abs(a)>Math.abs(b)?crossing-start:end-crossing)>999);
+  assert.deepEqual(s.points,[point(start,a),point(end,b)]);
+ });
+}

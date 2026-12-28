@@ -2,6 +2,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/ptr.h>
+
 #include <memory>
 
 using namespace NKikimr::NKqp;
@@ -22,17 +24,18 @@ struct TBytes {
     size_t operator()(const TSized& value) const { return value.Bytes; }
 };
 
-template <typename TPolicy = TUniformSizeProvider<TSized>>
-struct TTestCache : TKqpCache<TTestCache<TPolicy>, int, TSized, TPolicy> {
-    using TBase = TKqpCache<TTestCache<TPolicy>, int, TSized, TPolicy>;
+template <typename TPolicy = TUniformSizeProvider<TSized>, typename TKey = int>
+struct TTestCache : TKqpCache<TTestCache<TPolicy, TKey>, TKey, TSized, TPolicy> {
+    using TBase = TKqpCache<TTestCache<TPolicy, TKey>, TKey, TSized, TPolicy>;
     using TBase::TBase;
+    using TBase::Lock;
     using TEvicted = typename TBase::TEvicted;
 
     void OnDropped(const TEvicted&) { ++Dropped; }
     void OnCleared() { ++Cleared; }
     static TInstant Now() { return Clock; }
 
-    bool Has(int key) {
+    bool Has(const TKey& key) {
         return this->Find(key, false).Bytes != 0;
     }
 
@@ -44,6 +47,26 @@ struct TTestCache : TKqpCache<TTestCache<TPolicy>, int, TSized, TPolicy> {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpCache) {
+
+    Y_UNIT_TEST(ClearReleasesKeysOutsideLock) {
+        struct TKeyProbe {
+            TAdaptiveLock& Lock;
+            size_t& ReleasedOutsideLock;
+
+            ~TKeyProbe() {
+                if (TTryGuard<TAdaptiveLock> guard{Lock}; guard.WasAcquired()) {
+                    ++ReleasedOutsideLock;
+                }
+            }
+        };
+        size_t releasedOutsideLock = 0;
+        TTestCache<TBytes, TAtomicSharedPtr<TKeyProbe>> cache(10, TDuration::Zero());
+        for (size_t i = 0; i < 3; ++i) {
+            cache.Insert(MakeAtomicShared<TKeyProbe>(cache.Lock, releasedOutsideLock), Sized(1));
+        }
+        cache.Clear();
+        UNIT_ASSERT_VALUES_EQUAL(releasedOutsideLock, 3);
+    }
 
     Y_UNIT_TEST(WeightedEviction) {
         TTestCache<TBytes> cache(10, TDuration::Zero());

@@ -203,7 +203,9 @@ Y_UNIT_TEST_SUITE(AdminView) {
         auto report = Sees("b", {"a", "b", "c"});
         report.Report.BindingInProgress = true;
         UNIT_ASSERT(SeesSurvivors({report}, "b", "b", {"b", "c"}));
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, Failover(), {report}), "b");
+        const auto endpoint = SelectMutationEndpoint(view, endpoints, Failover(), {report});
+        UNIT_ASSERT_C(endpoint.has_value(), "Expected mutation endpoint b");
+        UNIT_ASSERT_VALUES_EQUAL(*endpoint, "b");
     }
 
     // A rejection of this invocation cannot resolve earlier ambiguous attempts.
@@ -254,7 +256,9 @@ Y_UNIT_TEST_SUITE(AdminMutation) {
             const auto reports = std::vector<TConnectivityReply>{
                 Sees("a", {}, isolated), Sees("a", {"a"}, capable)};
             const TExactUpdate update{{"b", EPileState::Disconnected}};
-            UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, update, reports), capable);
+            const auto endpoint = SelectMutationEndpoint(view, endpoints, update, reports);
+            UNIT_ASSERT_C(endpoint.has_value(), "Expected mutation endpoint " << capable);
+            UNIT_ASSERT_VALUES_EQUAL(*endpoint, capable);
             UNIT_ASSERT(!SelectMutationEndpoint(view, {Endpoint(isolated, "a")}, update, reports));
         }
     }
@@ -324,8 +328,12 @@ Y_UNIT_TEST_SUITE(AdminMutation) {
         auto endpoints = std::vector<TEndpointState>{Endpoint("a", "a"), Endpoint("c", "c"), Endpoint("b", "b")};
         const std::vector<TConnectivityReply> reports{Sees("a", {"a", "b", "c"}), Sees("b", {"a", "b", "c"}),
             Sees("c", {"a", "b", "c"})};
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, Failover(), reports), "b");
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, Failover(), reports, {"b"}), "c");
+        const auto endpoint = SelectMutationEndpoint(view, endpoints, Failover(), reports);
+        UNIT_ASSERT_C(endpoint.has_value(), "Expected mutation endpoint b");
+        UNIT_ASSERT_VALUES_EQUAL(*endpoint, "b");
+        const auto retryEndpoint = SelectMutationEndpoint(view, endpoints, Failover(), reports, {"b"});
+        UNIT_ASSERT_C(retryEndpoint.has_value(), "Expected mutation endpoint c");
+        UNIT_ASSERT_VALUES_EQUAL(*retryEndpoint, "c");
         UNIT_ASSERT(!SelectMutationEndpoint(view, endpoints, Failover(), reports, {"b", "c"}));
         endpoints[1].Identity = EEndpointIdentity::Mismatch;
         endpoints[2].Current = false;
@@ -343,7 +351,9 @@ Y_UNIT_TEST_SUITE(AdminMutation) {
         UNIT_ASSERT(!SeesSurvivors(reports, "b", "b", {"b", "c"}));
         UNIT_ASSERT(SeesSurvivors(reports, "c", "c", {"b", "c"}));
         UNIT_ASSERT(!SeesSurvivors(reports, "a", "a", {}));
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, Failover(), reports), "c");
+        const auto endpoint = SelectMutationEndpoint(view, endpoints, Failover(), reports);
+        UNIT_ASSERT_C(endpoint.has_value(), "Expected mutation endpoint c");
+        UNIT_ASSERT_VALUES_EQUAL(*endpoint, "c");
         UNIT_ASSERT(!SelectMutationEndpoint(view, endpoints, Failover(), reports, {"c"}));
     }
 
@@ -353,8 +363,12 @@ Y_UNIT_TEST_SUITE(AdminMutation) {
         const TExactUpdate update{{"c", EPileState::Disconnected}};
         const auto endpoints = std::vector<TEndpointState>{Endpoint("1:2135", "d"), Endpoint("2:2135", "b")};
         const std::vector<TConnectivityReply> reports{Sees("b", {"a", "b", "d"}, "2:2135"), Sees("d", {"a", "b", "d"}, "1:2135")};
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, update, reports), "2:2135");
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, update, reports, {"2:2135"}), "1:2135");
+        const auto endpoint = SelectMutationEndpoint(view, endpoints, update, reports);
+        UNIT_ASSERT_C(endpoint.has_value(), "Expected mutation endpoint 2:2135");
+        UNIT_ASSERT_VALUES_EQUAL(*endpoint, "2:2135");
+        const auto fallbackEndpoint = SelectMutationEndpoint(view, endpoints, update, reports, {"2:2135"});
+        UNIT_ASSERT_C(fallbackEndpoint.has_value(), "Expected mutation endpoint 1:2135");
+        UNIT_ASSERT_VALUES_EQUAL(*fallbackEndpoint, "1:2135");
     }
 
     Y_UNIT_TEST(StageTwoEndpointsRequireConnectivityAndExplicitResyncRemovesParticipation) {
@@ -364,7 +378,9 @@ Y_UNIT_TEST_SUITE(AdminMutation) {
         const TExactUpdate update{{"b", EPileState::Disconnected}};
         UNIT_ASSERT(!SelectMutationEndpoint(view, endpoints, update, {}));
         auto connectivity = Sees("d", {"a", "c", "d"});
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, update, {connectivity}), "d");
+        const auto endpoint = SelectMutationEndpoint(view, endpoints, update, {connectivity});
+        UNIT_ASSERT_C(endpoint.has_value(), "Expected mutation endpoint d");
+        UNIT_ASSERT_VALUES_EQUAL(*endpoint, "d");
         auto resync = update;
         resync["d"] = EPileState::NotSynchronized;
         UNIT_ASSERT(!SelectMutationEndpoint(view, endpoints, resync, {connectivity}));
@@ -382,7 +398,9 @@ Y_UNIT_TEST_SUITE(AdminMutation) {
         const TPileParticipation participation{{"c", {true, TMonotonic::Seconds(100)}}};
         UNIT_ASSERT(!SelectMutationEndpoint(view, endpoints, update, {connectivity}, {}, participation));
         connectivity.Report.Piles["c"].HasNodeQuorum = true;
-        UNIT_ASSERT_VALUES_EQUAL(*SelectMutationEndpoint(view, endpoints, update, {connectivity}, {}, participation), "a");
+        const auto endpoint = SelectMutationEndpoint(view, endpoints, update, {connectivity}, {}, participation);
+        UNIT_ASSERT_C(endpoint.has_value(), "Expected mutation endpoint a");
+        UNIT_ASSERT_VALUES_EQUAL(*endpoint, "a");
     }
 }
 

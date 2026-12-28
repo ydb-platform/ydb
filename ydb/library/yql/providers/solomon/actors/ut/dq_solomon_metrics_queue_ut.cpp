@@ -140,12 +140,12 @@ struct TFixture: public NUnitTest::TBaseFixture {
     }
 
     void Connect() {
-        Runtime.Send(new IEventHandle(QueueId, Consumer, new TEvInterconnect::TEvNodeConnected(Consumer.NodeId())));
+        Runtime.Send(IEventHandle::Create(QueueId, Consumer, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Consumer.NodeId())));
         Pump();
     }
 
     void Disconnect() {
-        Runtime.Send(new IEventHandle(QueueId, Consumer, new TEvInterconnect::TEvNodeDisconnected(Consumer.NodeId())));
+        Runtime.Send(IEventHandle::Create(QueueId, Consumer, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Consumer.NodeId())));
         Pump();
     }
 
@@ -157,7 +157,7 @@ struct TFixture: public NUnitTest::TBaseFixture {
     }
 
     void Reconnect() {
-        Runtime.Send(new IEventHandle(QueueId, Consumer, new TEvInterconnect::TEvNodeDisconnected(Consumer.NodeId())));
+        Runtime.Send(IEventHandle::Create(QueueId, Consumer, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Consumer.NodeId())));
         Pump();
         Connect();
     }
@@ -177,7 +177,7 @@ struct TFixture: public NUnitTest::TBaseFixture {
 
     void AssertStopped() {
         auto edge = Runtime.AllocateEdgeActor();
-        Runtime.Send(new IEventHandle(QueueId, edge, new TEvents::TEvWakeup(), IEventHandle::FlagTrackDelivery));
+        Runtime.Send(IEventHandle::Create(QueueId, edge, NActors::NewEvent<TEvents::TEvWakeup>(), IEventHandle::FlagTrackDelivery));
         auto event = Runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(event->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);

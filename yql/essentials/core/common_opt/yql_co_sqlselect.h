@@ -7,6 +7,14 @@
 
 namespace NYql {
 
+struct TSubLinkInput {
+    TExprNode::TPtr Rows;
+    TExprNode::TPtr Preserved = {};
+    bool CheckCrossJoinPresence = false;
+};
+
+using TSubLinkInputs = TVector<TSubLinkInput>;
+
 std::tuple<TNodeMap<ui32>, THashMap<ui32, const TExprNode*>> GatherSubLinksWithOriginal(
     const TExprNode::TPtr& root,
     const TExprNode::TPtr& originalRoot);
@@ -19,7 +27,7 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> RewriteSubLinksPartial(
     const TNodeMap<ui32>& subLinks,
     const THashMap<ui32, const TExprNode*>& originalSubLinks,
     const TVector<TString>& inputAliases,
-    const TExprNode::TListType& cleanedInputs,
+    const TSubLinkInputs& cleanedInputs,
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     bool isYql,
@@ -34,7 +42,7 @@ TExprNode::TPtr ExpandSqlSelectSublink(
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     ui32 subLinkId,
-    const TExprNode::TListType& outerInputs,
+    const TSubLinkInputs& outerInputs,
     const TVector<TString>& outerInputAliases);
 
 TExprNode::TPtr ExpandPositionalSelectOp(const TExprNode& input, const TVector<TColumnOrder>& columnOrders,

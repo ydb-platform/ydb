@@ -129,7 +129,7 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> RewriteYqlLambdaSubLinks(
 
     auto [sublinks, originalSublinks] = GatherSubLinksWithOriginal(body, originalBody);
     if (!sublinks.empty()) {
-        std::tie(body, list) = RewriteSubLinksPartial(pos, list, body, row, sublinks, originalSublinks, {inputAlias}, {list}, ctx, optCtx, /*isYql=*/true);
+        std::tie(body, list) = RewriteSubLinksPartial(pos, list, body, row, sublinks, originalSublinks, {inputAlias}, {{.Rows = list}}, ctx, optCtx, /*isYql=*/true);
     }
     return {ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), std::move(body)), std::move(list)};
 }

@@ -2,6 +2,7 @@
 
 #include "transaction.h"
 #include "deferred_publication_ack_tracker.h"
+#include "writer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/common.h>
@@ -31,6 +32,9 @@ public:
         TWaiter waiter;
         {
             std::lock_guard guard(Mutex);
+            if (Closed) {
+                return;
+            }
             Events.emplace(std::move(eventInfo));
             waiter = PopWaiterImpl();
         }
@@ -247,6 +251,9 @@ private:
         mutable std::vector<std::string_view> OriginalDataRefs;
         mutable std::vector<TInstant> CreatedAt;
         mutable std::vector<std::optional<std::string>> MessageKeys;
+        mutable std::vector<std::vector<std::pair<std::string, std::string>>> MessageMetadata;
+        mutable std::vector<uint64_t> MessageSeqNos;
+        mutable std::vector<std::string> PartitionKeysSample;
         mutable TBuffer Data;
         bool Compressed = false;
         mutable bool Valid = true;
@@ -266,6 +273,9 @@ private:
             OriginalDataRefs.swap(rhs.OriginalDataRefs);
             CreatedAt.swap(rhs.CreatedAt);
             MessageKeys.swap(rhs.MessageKeys);
+            MessageMetadata.swap(rhs.MessageMetadata);
+            MessageSeqNos.swap(rhs.MessageSeqNos);
+            PartitionKeysSample.swap(rhs.PartitionKeysSample);
             Data.Swap(rhs.Data);
             Compressed = rhs.Compressed;
 
@@ -273,6 +283,9 @@ private:
             rhs.OriginalDataRefs.clear();
             rhs.CreatedAt.clear();
             rhs.MessageKeys.clear();
+            rhs.MessageMetadata.clear();
+            rhs.MessageSeqNos.clear();
+            rhs.PartitionKeysSample.clear();
         }
     };
 
@@ -340,7 +353,6 @@ private:
         bool DoRestart = false;
         TDuration StartDelay = TDuration::Zero();
         bool DoStop = false;
-        bool DoSetSeqNo = false;
     };
     struct TProcessSrvMessageResult {
         THandleResult HandleResult;
@@ -480,7 +492,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
-    TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
+    [[nodiscard]] TCloseNotification PrepareCloseImpl(TSessionClosedEvent event);
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
@@ -489,7 +501,6 @@ private:
         RetryState = nullptr;
         KeepRetryStateUntilAck = false;
     }
-    void CheckHandleResultImpl(THandleResult& result);
     void ProcessHandleResult(THandleResult& result);
     void HandleWakeUpImpl();
     void UpdateTimedCountersImpl();
@@ -514,6 +525,9 @@ private:
     const bool CloseOnInactivePartition;
     std::shared_ptr<TTopicClient::TImpl> Client;
     std::shared_ptr<TGRpcConnectionsImpl> Connections;
+    // The lease refers to the registry in Connections and the name in Settings.
+    TWriterNameLease WriterNameLease;
+    std::shared_ptr<TWriterMetrics> WriterMetrics;
 
     std::shared_ptr<IWriteSessionConnectionProcessorFactory> ConnectionFactory;
     TDbDriverStatePtr DbDriverState;

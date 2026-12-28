@@ -136,14 +136,14 @@ public:
         }
 
         if (auto* object = Self->FindSchemaObject(*replication, *target);
-            object && object->State == ESchemaObjectState::Active
-            && replication->GetDesiredState() != TReplication::EState::Done)
+            replication->GetDesiredState() != TReplication::EState::Done
+            && (object ? object->State == ESchemaObjectState::Active : Self->AwaitsAdoption(*replication, *target)))
         {
             // The source table may be gone: a round decides before anything fails.
             YDB_LOG_NOTICE_CTX(ctx, "Worker error held for a schema sync round",
                 {"rid", WorkerId.ReplicationId()},
                 {"tid", WorkerId.TargetId()},
-                {"srcPath", object->SrcPath},
+                {"srcPath", object ? object->SrcPath : target->GetSrcPath()},
                 {"error", Error});
             if (!replication->IsTargetHeld(target->GetId())) {
                 replication->HoldTarget(target->GetId(), Error);
@@ -166,8 +166,7 @@ public:
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 
-        replication->SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target->GetId()
-            << ": " << target->GetIssue());
+        Self->SetReplicationError(*replication, *target);
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(
@@ -239,6 +238,7 @@ public:
 
         if (TargetFailed) {
             Self->StopIndexedTableWorkers({WorkerId.ReplicationId(), WorkerId.TargetId()});
+            Self->UpdateSchemaSyncCounters(WorkerId.ReplicationId());
         }
 
         if (RemoveStoppedWorker) {

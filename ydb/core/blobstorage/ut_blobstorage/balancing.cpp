@@ -77,7 +77,7 @@ struct TTestEnv {
         const TLogoBlobID id(1, 1, step, 0, data.size(), 0);
         Cerr << "SEND TEvPut with key " << id.ToString() << Endl;
         const TActorId sender = Env.Runtime->AllocateEdgeActor(GroupInfo->GetActorId(*RunningNodes.begin()).NodeId(), __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data, TInstant::Max());
         Env.Runtime->WrapInActorContext(sender, [&] {
             SendToBSProxy(sender, GroupInfo->GroupID, ev.release());
         });
@@ -93,7 +93,7 @@ struct TTestEnv {
     auto SendGet(ui32 step, ui32 dataSize, bool mustRestoreFirst=false) {
         const TLogoBlobID blobId(1, 1, step, 0, dataSize, 0);
         const TActorId sender = Env.Runtime->AllocateEdgeActor(GroupInfo->GetActorId(*RunningNodes.begin()).NodeId(), __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
             blobId,
             /* shift */ 0,
             /* size */ dataSize,
@@ -131,7 +131,7 @@ struct TTestEnv {
 
         auto queueId = GetQueue(vDiskId);
         Env.Runtime->WrapInActorContext(sender, [&] {
-            Env.Runtime->Send(new IEventHandle(queueId, sender, ev.release()));
+            Env.Runtime->Send(IEventHandle::Create(queueId, sender, ev.release()));
         });
         auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(sender, false);
         auto parts = res->Get()->Record.GetResult().at(0).GetParts();
@@ -191,7 +191,7 @@ struct TTestEnv {
         Env.StartNode(GroupInfo->GetActorId(position).NodeId());
         RunningNodes.insert(position);
         for (auto [_, queueId]: Queues) {
-            Env.Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
         }
         Queues.clear();
     }
@@ -1091,11 +1091,11 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
         // The probe takes and returns the token of this PDisk the way a VDisk does.
         probe = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         const auto sendToBroker = [&](IEventBase *ev) {
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), probe, ev), handoffNodeId);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), probe, ev), handoffNodeId);
         };
         if (requestPending) {
             // hold the token, so that the request of balancing waits in the queue
-            sendToBroker(new TEvQueryReplToken(pdiskId));
+            sendToBroker(NActors::NewEvent<TEvQueryReplToken>(pdiskId));
             env.Sim(TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(probeGrants, 1);
         }
@@ -1119,15 +1119,15 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
         env.Wipe(nodeId, pdiskId, vslotId, handoffVDiskId);
         env.Sim(TDuration::Minutes(1));
         if (requestPending) {
-            sendToBroker(new TEvReleaseReplToken);
+            sendToBroker(NActors::NewEvent<TEvReleaseReplToken>());
         }
 
         // The token of this PDisk must be available again.
         const ui32 grantsBefore = probeGrants;
-        sendToBroker(new TEvQueryReplToken(pdiskId));
+        sendToBroker(NActors::NewEvent<TEvQueryReplToken>(pdiskId));
         env.Sim(TDuration::Minutes(2));
         UNIT_ASSERT_C(probeGrants > grantsBefore, "the replication token of PDisk " << pdiskId << " was not returned");
-        sendToBroker(new TEvReleaseReplToken);
+        sendToBroker(NActors::NewEvent<TEvReleaseReplToken>());
         env.Runtime->FilterFunction = {};
     }
 

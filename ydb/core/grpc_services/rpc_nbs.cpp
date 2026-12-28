@@ -123,7 +123,17 @@ public:
             ? request->GetBlockSize()
             : NYdb::NBS::NBlockStore::DefaultBlockSize;
         const ui64 blocksCount = request->GetBlocksCount() ? request->GetBlocksCount() : 32768;
-        const ui32 storageMedia = request->GetStorageMedia();
+
+        const auto storageMedia = request->GetStorageMedia();
+        if (storageMedia != Ydb::Nbs::STORAGE_MEDIA_DEFAULT)
+        {
+            YDB_LOG_ERROR_CTX(
+                ctx,
+                "CreatePartition: unsupported storage media, using Direct",
+                {"diskId", DiskId},
+                {"storageMedia", static_cast<int>(storageMedia)});
+        }
+
         if (!NYdb::NBS::NBlockStore::IsSupportedBlockSize(blockSize)) {
             auto issue = NYql::TIssue(TStringBuilder()
                 << "Unsupported block size: " << blockSize
@@ -137,9 +147,6 @@ public:
 
         NKikimrBlockStore::TVolumeConfig volumeConfig;
         volumeConfig.SetBlockSize(blockSize);
-        if (storageMedia == Ydb::Nbs::StorageMediaKind::STORAGE_MEDIA_MEMORY) {
-            volumeConfig.SetStorageMediaKind(NYdb::NBS::NProto::EStorageMediaKind::STORAGE_MEDIA_MEMORY);
-        }
 
         auto* partition = volumeConfig.AddPartitions();
         partition->SetBlockCount(blocksCount);
@@ -154,7 +161,10 @@ public:
         volumeConfig.SetProjectId("testProjectId");
         // cloud Id, used for billing
         volumeConfig.SetCloudId("testCloudId");
-        volumeConfig.SetStorageMediaKind(NYdb::NBS::NProto::STORAGE_MEDIA_SSD);
+
+        // TODO: Support other disk types in CreatePartition.
+        volumeConfig.SetStorageMediaKind(
+            NYdb::NBS::NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP);
         volumeConfig.SetTabletVersion(3);
         volumeConfig.SetStoragePoolName(storagePoolName);
 
@@ -271,8 +281,7 @@ private:
         }
 
         const ui64 tabletId = pathDescription.GetBlockStoreVolumeDescription()
-            .GetPartitions(0)
-            .GetTabletId();
+            .GetVolumeTabletId();
         result.SetTabletId(ToString(tabletId));
         ReplyWithResult(CreateStatus, result, ctx);
     }
@@ -383,10 +392,9 @@ private:
         }
 
         DiskId = GetProtoRequest()->GetDiskId();
-        const auto& partition = volumeDescription.GetPartitions(0);
-        const ui64 tabletId = partition.GetTabletId();
+        const ui64 tabletId = volumeDescription.GetVolumeTabletId();
 
-        YDB_LOG_DEBUG_CTX(ctx, "DeletePartition: extracted partition tablet id, creating pipe",
+        YDB_LOG_DEBUG_CTX(ctx, "DeletePartition: extracted volume tablet id, creating pipe",
             {"tabletId", tabletId},
             {"diskId", DiskId});
 
@@ -789,10 +797,9 @@ private:
             return;
         }
 
-        const auto& partition = volumeDescription.GetPartitions(0);
-        ui64 tabletId = partition.GetTabletId();
+        const ui64 tabletId = volumeDescription.GetVolumeTabletId();
 
-        YDB_LOG_DEBUG_CTX(ctx, "GetLoadActorAdapterActorId: extracted partition tablet id, creating pipe",
+        YDB_LOG_DEBUG_CTX(ctx, "GetLoadActorAdapterActorId: extracted volume tablet id, creating pipe",
             {"tabletId", tabletId});
 
         Become(&TThis::StateWork);

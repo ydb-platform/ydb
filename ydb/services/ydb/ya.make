@@ -13,7 +13,6 @@ SRCS(
     ydb_secret.cpp
     ydb_scripting.cpp
     ydb_table.cpp
-    ydb_udf.cpp
     ydb_object_storage.cpp
 )
 
@@ -23,8 +22,6 @@ PEERDIR(
     ydb/core/grpc_services/base
     ydb/core/grpc_services/counters
     ydb/core/grpc_streaming
-    # UDF RPC implementations declared in core/grpc_services/service_udf.h.
-    ydb/core/udf_api
     ydb/library/actors/core
     ydb/library/grpc/server
     ydb/public/api/grpc
@@ -36,6 +33,7 @@ END()
 
 RECURSE_FOR_TESTS(
     backup_ut
+    discovery_ut
     table_checksum_ut
     table_split_ut
     ut

@@ -552,7 +552,6 @@ TMaybeNode<TExprBase> TYtPhysicalOptProposalTransformer::OptimizeAssumeConstrain
 
     if (needSeparateOp) {
         TYtOutTableInfo outTable(outItemType, GetNativeYtTypeCompatibility(*cluster, *State_->Configuration));
-        outTable.RowSpec->SetConstraints(constraints);
 
         if (auto maybeReadSettings = input.Maybe<TCoRight>().Input().Maybe<TYtReadTable>().Input().Item(0).Settings()) {
             if (NYql::HasSetting(maybeReadSettings.Ref(), EYtSettingType::SysColumns)) {
@@ -584,11 +583,14 @@ TMaybeNode<TExprBase> TYtPhysicalOptProposalTransformer::OptimizeAssumeConstrain
             }
         }
 
+        if (canMerge && sorted) {
+            outTable.RowSpec->CopySortness(ctx, *inputPaths.front()->Table->RowSpec, useNativeYtDefaultColumnOrder, TYqlRowSpecInfo::ECopySort::WithDesc);
+            outTable.RowSpec->ClearSortness(ctx, sorted->GetContent().size());
+        }
+        // ClearSortness rebuilds the constraint from physical keys, which may use a different alias.
+        outTable.RowSpec->SetConstraints(constraints);
+
         if (canMerge) {
-            if (sorted) {
-                outTable.RowSpec->CopySortness(ctx, *inputPaths.front()->Table->RowSpec, useNativeYtDefaultColumnOrder, TYqlRowSpecInfo::ECopySort::WithDesc);
-                outTable.RowSpec->ClearSortness(ctx, sorted->GetContent().size());
-            }
             outTable.SetUnique(constraints.GetConstraint<TDistinctConstraintNode>(), pos, ctx);
 
             if (firstNativeType) {
@@ -687,7 +689,7 @@ TMaybeNode<TExprBase> TYtPhysicalOptProposalTransformer::OptimizeAssumeConstrain
 
     if (maybeOp.Maybe<TYtDqProcessWrite>()) {
         TNodeOnNodeOwnedMap remaps;
-        if (builder && builder->NeedMap()) {
+        if (!equalSort && builder && builder->NeedMap()) {
             VisitExpr(maybeOp.Cast<TYtDqProcessWrite>().Input().Ptr(), [&builder, &remaps, &ctx](const TExprNode::TPtr& n) {
                 if (TYtOutput::Match(n.Get())) {
                     // Stop traversing dependent operations

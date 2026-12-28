@@ -5,6 +5,7 @@
 #include "dsproxy_test_helpers.h"
 
 #include <ydb/core/blobstorage/base/utility.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr {
 
@@ -237,12 +238,16 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     // node warden answers the request.
     template<typename TPtr>
     bool ResendToGroupService(TPtr& ev) {
-        if (!InlinePileBridgeProxyId || ev->Get()->ForceGroupGeneration) {
+        // Public requests can have reached us before node warden installed the agent. Its private requests
+        // are addressed directly to the proxy, including unpinned reads during forward decommission.
+        // PUT restarts arrive as a bunch with no recipient on the individual requests.
+        const bool publicRequest = IsBlobDepotProxy && (!ev->Recipient || ev->Recipient.IsService());
+        if ((!InlinePileBridgeProxyId && !publicRequest) || ev->Get()->ForceGroupGeneration) {
             return false;
         }
         const TActorId serviceId = MakeBlobStorageProxyID(GroupId);
         if (TActivationContext::ActorSystem()->LookupLocalService(serviceId) == SelfId()) {
-            Y_DEBUG_ABORT("DS proxy of the inline pile still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
+            Y_DEBUG_ABORT("Inner DS proxy still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
             return false; // it would come back to us
         }
         const TActorId sender = ev->Sender;
@@ -493,9 +498,26 @@ public:
         }
     }
 
+    template<bool Timeout, typename TPtr>
+    void HandleEstablishingSessions(TPtr& ev) {
+        if constexpr (std::is_same_v<TPtr, TEvBlobStorage::TEvGet::TPtr>) {
+            // A physical part can be reconstructed without a quorum of ordinary DSProxy queues.
+            // The scheduler admits the read on its own queues. We still need a configured group and a cost model.
+            if (ev->Get()->ReplicationQueues && Info && Sessions && Sessions->GroupQueues->CostModel &&
+                    Info->CheckQuorumForConfiguredGroup(~TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology()))) {
+                return HandleWork(ev);
+            }
+        }
+        if constexpr (Timeout) {
+            HandleError(ev);
+        } else {
+            HandleEnqueue(ev);
+        }
+    }
+
     STFUNC(StateEstablishingSessions) {
         switch (ev->GetTypeRewrite()) {
-            HANDLE_EVENTS(HandleEnqueue);
+            HANDLE_EVENTS(HandleEstablishingSessions<false>);
             hFunc(TEvEstablishingSessionTimeout, WakeupEstablishingSessions);
             default: return StateCommon(ev);
         }
@@ -503,7 +525,7 @@ public:
 
     STFUNC(StateEstablishingSessionsTimeout) {
         switch (ev->GetTypeRewrite()) {
-            HANDLE_EVENTS(HandleError);
+            HANDLE_EVENTS(HandleEstablishingSessions<true>);
             default: return StateEstablishingSessions(ev);
         }
     }
@@ -512,6 +534,13 @@ public:
     void HandleWork(TPtr& ev) {
         if (ResendToGroupService(ev)) {
             return;
+        }
+        if constexpr (requires { ev->Get()->WriteSource; }) {
+            if (const auto& msg = *ev->Get(); msg.WriteSource == TWriteSource::BlobDepotRestore &&
+                    (!msg.ForceGroupGeneration || Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING)) {
+                ErrorDescription = "restore requires a pinned recommissioning group";
+                return HandleError(ev);
+            }
         }
         HandleNormal(ev);
     }

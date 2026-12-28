@@ -1,0 +1,5 @@
+SELECT
+    Coalesce(left_value, right_value) AS value
+FROM
+    Input
+;

@@ -961,6 +961,7 @@ namespace NActors {
                 .SubnetPrefix = remoteQpPrepared.GetSubnetPrefix(),
                 .InterfaceId = remoteQpPrepared.GetInterfaceId(),
                 .MtuIndex = remoteQpPrepared.GetMtuIndex(),
+                .TrafficClass = Common->Settings.RdmaTrafficClass,
             };
             int err = Rdma.Qp->ToRtsState(hd);
             if (err) {
@@ -1891,6 +1892,7 @@ namespace NActors {
                     .SubnetPrefix = proto.GetSubnetPrefix(),
                     .InterfaceId = proto.GetInterfaceId(),
                     .MtuIndex = mtuIndex,
+                    .TrafficClass = Common->Settings.RdmaTrafficClass,
                 };
                 int err = Rdma.Qp->ToRtsState(hd);
                 if (err) {

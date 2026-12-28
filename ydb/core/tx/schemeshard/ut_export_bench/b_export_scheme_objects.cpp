@@ -1,5 +1,4 @@
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/mon_alloc/stats.h>
 #include <ydb/core/protos/sys_view_types.pb.h>
 #include <ydb/core/testlib/basics/runtime.h>
@@ -50,8 +49,6 @@ TVector<TString> CreateExportItems(NActors::TTestBasicRuntime& runtime, TTestEnv
         env.TestWaitNotification(runtime, txId);
     } else if (type == EPathTypeView) {
         runtime.GetAppData().FeatureFlags.SetEnableViewExport(true);
-    } else if (type == EPathTypeKesus) {
-        TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
     }
 
     TVector<TString> items(Reserve(count));

@@ -1,0 +1,15 @@
+dstool -e <endpoint> --mon-port <mon_port> cluster set --bridge-sync-vertical-slots 1
+Exit Status: 0
+===== stderr =====
+success
+
+===== grpc_calls =====
+=== Invoke BlobStorageConfig ===
+Domain: 1
+Request {
+  Command {
+    UpdateSettings {
+      BridgeSyncVerticalSlots: 1
+    }
+  }
+}

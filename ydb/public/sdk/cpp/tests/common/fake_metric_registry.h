@@ -131,11 +131,34 @@ private:
 
 class TFakeGauge : public NMetrics::IGauge {
 public:
-    void Add(double delta) override { Value_ += delta; }
-    void Set(double value) override { Value_ = value; }
-    double Get() const { return Value_; }
+    explicit TFakeGauge(std::shared_ptr<TFakeMetricUpdates> updates)
+        : Updates_(std::move(updates))
+    {}
+
+    void Add(double delta) override {
+        {
+            std::lock_guard lock(Mutex_);
+            Value_ += delta;
+        }
+        Updates_->Notify();
+    }
+
+    void Set(double value) override {
+        {
+            std::lock_guard lock(Mutex_);
+            Value_ = value;
+        }
+        Updates_->Notify();
+    }
+
+    double Get() const {
+        std::lock_guard lock(Mutex_);
+        return Value_;
+    }
 
 private:
+    const std::shared_ptr<TFakeMetricUpdates> Updates_;
+    mutable std::mutex Mutex_;
     double Value_ = 0.0;
 };
 
@@ -179,7 +202,7 @@ public:
         if (it != Gauges_.end()) {
             return it->second;
         }
-        auto gauge = std::make_shared<TFakeGauge>();
+        auto gauge = std::make_shared<TFakeGauge>(Updates_);
         Gauges_[key] = gauge;
         return gauge;
     }

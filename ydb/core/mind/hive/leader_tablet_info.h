@@ -153,6 +153,11 @@ public:
         return !SeizedByChild && State == ETabletState::ReadyToWork;
     }
 
+    bool CanParticipateInReassign() const {
+        return !SeizedByChild && (State == ETabletState::ReadyToWork
+            || State == ETabletState::BlockStorage || State == ETabletState::GroupAssignment);
+    }
+
     ui32 GetFollowersAliveOnDataCenter(TDataCenterId dataCenterId) const;
     ui32 GetFollowersAliveOnDataCenterExcludingFollower(TDataCenterId dataCenterId, const TTabletInfo& excludingFollower) const;
 
@@ -344,6 +349,7 @@ public:
     TString GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const;
     TString GetChannelStoragePoolName(ui32 channelId) const;
     TStoragePoolInfo& GetStoragePool(ui32 channelId) const;
+    void NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects);
     void RestoreDeletedHistory(TTransactionContext& txc);
 
     void SetType(TTabletTypes::EType type);

@@ -569,8 +569,15 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
             env['YDB_PASSWORD'] = default_user["password"]
 
         logger.debug("Executing command = {}".format(full_command))
+        # Standalone local_ydb has no yatest runtime to check stderr for sanitizer reports.
+        # Determine this before executing: a warning can follow an already committed BS change.
         try:
-            return yatest.common.execute(full_command, env=env)
+            check_sanitizer = yatest.common.build_path() is not None
+        except yatest.common.NoRuntimeFormed:
+            check_sanitizer = False
+
+        try:
+            return yatest.common.execute(full_command, env=env, check_sanitizer=check_sanitizer)
         except yatest.common.ExecutionError as e:
             logger.exception("KiKiMR command '{cmd}' failed with error: {e}\n\tstdout: {out}\n\tstderr: {err}".format(
                 cmd=" ".join(str(x) for x in full_command),
@@ -703,7 +710,7 @@ class KiKiMR(kikimr_cluster_interface.KiKiMRClusterInterface):
 
         if len(pools) > 0:
             logger.info("Binding storage pools to domain %s: %s", self.domain_name, pools)
-            self.client.bind_storage_pools(self.domain_name, pools, token=root_token)
+            self.client.bind_storage_pools(self.domain_name, pools, token=root_token, timeout_seconds=timeout_seconds)
             default_pool_name = list(pools.keys())[0]
         else:
             default_pool_name = ""

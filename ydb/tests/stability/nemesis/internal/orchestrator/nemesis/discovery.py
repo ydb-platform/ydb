@@ -299,22 +299,24 @@ class DiscoveredTabletRunner:
         self.tablet_type = tablet_type
 
     def inject_fault(self, payload=None):
-        import random
         from ydb.tests.library.clients.kikimr_client import kikimr_client_factory
+        from ydb.tests.stability.nemesis.internal.nemesis.runners.cluster_tablets import (
+            choose_tablet, list_active_tablets, restart_tablet,
+        )
+
         failures = []
         for address in self.discovery.grpc:
             parsed = urlsplit(address)
             client = kikimr_client_factory(parsed.hostname, parsed.port, retry_count=1)
             try:
-                tablets = client.tablet_state(self.tablet_type).TabletStateInfo
+                candidates = list_active_tablets(client, self.tablet_type)
             except Exception as error:
                 failures.append(str(error))
                 continue
-            if not tablets:
-                raise RuntimeError("No tablets found for requested type")
-            tablet = random.choice(tablets).TabletId
-            client.tablet_kill(tablet, assert_success=True)
-            logger.info("Killed tablet %s through %s", tablet, address)
+            # A successful response covers the whole cluster, even when empty.
+            tablet = choose_tablet(candidates, self.tablet_type)
+            # A failed restart may already have reached YDB. Only retry discovery.
+            restart_tablet(client, tablet)
             return
         raise RuntimeError("Cannot query tablets: " + "; ".join(failures))
 

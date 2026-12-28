@@ -9,7 +9,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
     void SendPut(const TTestInfo &test, const TLogoBlobID &blobId, const TString &data,
             NKikimrProto::EReplyStatus status)
     {
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
 
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -26,7 +26,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
     {
         TArrayHolder<TEvBlobStorage::TEvGet::TQuery> getQueries{new TEvBlobStorage::TEvGet::TQuery[1]};
         getQueries[0].Id = blobId;
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvGet>(getQueries, 1, TInstant::Max(),
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(getQueries, 1, TInstant::Max(),
                 NKikimrBlobStorage::AsyncRead);
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -47,7 +47,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
         for (ui32 idx = 0; idx < diffs.size(); ++idx) {
             diffArr[idx] = diffs[idx];
         }
-        std::unique_ptr<IEventBase> ev = std::make_unique<TEvBlobStorage::TEvPatch>(test.Info->GroupID.GetRawId(), originalBlobId, patchedBlobId,
+        std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPatch>(test.Info->GroupID.GetRawId(), originalBlobId, patchedBlobId,
                 mask, std::move(diffArr), diffs.size(), TInstant::Max());
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, ev.release());
@@ -198,7 +198,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
                 TLogoBlobID patchedBlobId(1, 1, diffIdx + 1, 0, size, 0);
                 std::unique_ptr<TEvBlobStorage::TEvVPatchDiff> ev = std::make_unique<TEvBlobStorage::TEvVPatchDiff>(
                         originalBlobId, patchedBlobId, info->GetVDiskId(0), 0, TInstant::Max(), 0);
-                runtime->Send(new IEventHandle(queueId, edge, ev.release()), queueId.NodeId());
+                runtime->Send(IEventHandle::Create(queueId, edge, ev.release()), queueId.NodeId());
             }
             for (ui32 diffIdx = 0; diffIdx < diffCount; ++diffIdx) {
                 auto r = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPatchResult>(edge, false);
@@ -307,7 +307,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
                 content[id] = dumpContent(data);
                 digest.emplace(id, Crc32c(data.data(), data.size()));
                 runtime->WrapInActorContext(sender, [&] {
-                    SendToBSProxy(sender, groups[0], new TEvBlobStorage::TEvPut(id, TRcBuf(data), TInstant::Max()));
+                    SendToBSProxy(sender, groups[0], NActors::NewEvent<TEvBlobStorage::TEvPut>(id, TRcBuf(data), TInstant::Max()));
                 });
             }
             for (ui32 n = 0; n < count; ++n) {
@@ -325,7 +325,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
             const TLogoBlobID blobId = putBlobs[RandomNumber(putBlobs.size())];
             const TActorId sender = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groups[0], new TEvBlobStorage::TEvGet(blobId, 0, 0, TInstant::Max(),
+                SendToBSProxy(sender, groups[0], NActors::NewEvent<TEvBlobStorage::TEvGet>(blobId, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead, true, true));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(sender);
@@ -352,7 +352,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
             {
                 const TActorId sender = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
                 runtime->WrapInActorContext(sender, [&] {
-                    SendToBSProxy(sender, groups[0], new TEvBlobStorage::TEvGet(originalId, 0, 0, TInstant::Max(),
+                    SendToBSProxy(sender, groups[0], NActors::NewEvent<TEvBlobStorage::TEvGet>(originalId, 0, 0, TInstant::Max(),
                         NKikimrBlobStorage::EGetHandleClass::FastRead));
                 });
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(sender);
@@ -381,7 +381,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
             runtime->WrapInActorContext(sender, [&] {
                 TArrayHolder<TDiff> ptr(new TDiff[diffs.size()]);
                 std::copy(diffs.begin(), diffs.end(), ptr.Get());
-                SendToBSProxy(sender, targetGroup, new TEvBlobStorage::TEvPatch(groups[0], originalId, patchedId,
+                SendToBSProxy(sender, targetGroup, NActors::NewEvent<TEvBlobStorage::TEvPatch>(groups[0], originalId, patchedId,
                     0xff, std::move(ptr), diffs.size(), TInstant::Max()));
             });
             auto res = sim(sender);
@@ -444,7 +444,7 @@ Y_UNIT_TEST_SUITE(BlobPatching) {
 
             for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
                 const TVDiskID& vdiskId = info->GetVDiskId(i);
-                runtime->Send(new IEventHandle(queues[i], sender, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId,
+                runtime->Send(IEventHandle::Create(queues[i], sender, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId,
                     TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead, TEvBlobStorage::TEvVGet::EFlags::None,
                     Nothing(), {{id}}).release()), sender.NodeId());
 

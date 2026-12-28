@@ -1,12 +1,28 @@
 #include "mkql_proto.h"
 
 #include <ydb/library/mkql_proto/ut/helpers/helpers.h>
+#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 
 using namespace std::string_view_literals;
 
 namespace NKikimr::NMiniKQL {
 
 Y_UNIT_TEST_SUITE(TMiniKQLProtoTest) {
+
+    Y_UNIT_TEST(InvalidIntervalMinInt64) {
+        TScopedAlloc alloc(__LOCATION__);
+        TTypeEnvironment env(alloc);
+        TMemoryUsageHolder memInfo("InvalidIntervalMinInt64");
+        THolderFactory factory(alloc.Ref(), memInfo);
+
+        Ydb::Value value;
+        value.set_int64_value(Min<i64>());
+        for (auto typeId : {Ydb::Type::INTERVAL, Ydb::Type::INTERVAL64}) {
+            Ydb::Type type;
+            type.set_type_id(typeId);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(ImportValueFromProto(type, value, env, factory), yexception, "Invalid Interval");
+        }
+    }
 
     Y_UNIT_TEST(TestCanExport) {
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());

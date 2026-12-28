@@ -28,6 +28,7 @@ struct TWorkloadManagerEvents {
         EvFetchDatabaseResponse,
         EvWmStateChanged,
         EvEnsurePoolSubscribed,
+        EvTrackPool,
     };
 };
 
@@ -72,6 +73,17 @@ struct TEvEnsurePoolSubscribed: public NActors::TEventLocal<TEvEnsurePoolSubscri
     const TString PoolId;
 };
 
+struct TEvTrackPool: public NActors::TEventLocal<TEvTrackPool, TWorkloadManagerEvents::EvTrackPool> {
+    TEvTrackPool(const TString& databaseId, const TString& poolId)
+        : DatabaseId(databaseId)
+        , PoolId(poolId)
+    {
+    }
+
+    const TString DatabaseId;
+    const TString PoolId;
+};
+
 struct TEvPlaceRequestIntoPool: public NActors::TEventLocal<TEvPlaceRequestIntoPool, TWorkloadManagerEvents::EvPlaceRequestIntoPool> {
     TEvPlaceRequestIntoPool(ui64 queryId, const TString& databaseId, const TString& sessionId, const TString& poolId,
         TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& requestText = "",
@@ -106,15 +118,14 @@ struct TEvContinueRequest: public NActors::TEventLocal<TEvContinueRequest, TWork
     {
     }
 
-    bool IsDiskFull() const {
-        if (Issues.Empty() || Issues.Size() > 1) {
-            return false;
-        }
-
-        const auto& issue = *Issues.begin();
-
+    static bool IsDiskFullIssue(const NYql::TIssue& issue) {
         return issue.GetCode() == NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED ||
+               issue.GetCode() == NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED ||
                issue.GetCode() == NYql::TIssuesIds::KIKIMR_DISK_GROUP_OUT_OF_SPACE;
+    }
+
+    bool IsDiskFull() const {
+        return Issues.Size() == 1 && IsDiskFullIssue(*Issues.begin());
     }
 
     enum class EAdmissionResult {
@@ -127,7 +138,7 @@ struct TEvContinueRequest: public NActors::TEventLocal<TEvContinueRequest, TWork
         if (Status == Ydb::StatusIds::UNSUPPORTED) {
             return EAdmissionResult::ContinueWithoutPool;
         }
-        // A WM bookkeeping write can fail on disk quota while the user query
+        // A WM bookkeeping write can run out of disk space while the user query
         // can still execute (for example, a read). Preserve its pool and issues.
         if (Status == Ydb::StatusIds::SUCCESS || IsDiskFull()) {
             return EAdmissionResult::ContinueInPool;

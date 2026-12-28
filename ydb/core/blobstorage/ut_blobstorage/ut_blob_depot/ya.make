@@ -6,11 +6,15 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
         SIZE(SMALL)
     ENDIF()
 
+    FORK_SUBTESTS()
+    SPLIT_FACTOR(3)
+
     SRCS(
         blob_depot.cpp
         blob_depot_move_data.cpp
         blob_depot_test_functions.cpp
         blob_depot_event_managers.cpp
+        recommission_routing.cpp
     )
 
     PEERDIR(

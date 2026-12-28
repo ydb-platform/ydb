@@ -160,6 +160,10 @@ bool INode::IsPlainColumn() const {
     return GetColumnName() != nullptr;
 }
 
+bool INode::CanBeType() const {
+    return false;
+}
+
 bool INode::IsTableRow() const {
     return false;
 }
@@ -436,12 +440,7 @@ void INode::DoAdd(TNodePtr node) {
 }
 
 bool Init(TContext& ctx, ISource* src, const TVector<TNodePtr>& nodes) {
-    for (const TNodePtr& node : nodes) {
-        if (!node->Init(ctx, src)) {
-            return false;
-        }
-    }
-    return true;
+    return Init<TNodePtr>(ctx, src, nodes);
 }
 
 TNodeResult Wrap(TNodePtr node) {
@@ -506,6 +505,10 @@ const TString* IProxyNode::GetColumnName() const {
 
 bool IProxyNode::IsPlainColumn() const {
     return Inner_->IsPlainColumn();
+}
+
+bool IProxyNode::CanBeType() const {
+    return Inner_->CanBeType();
 }
 
 bool IProxyNode::IsTableRow() const {
@@ -2680,6 +2683,10 @@ public:
 
     const TString* GetColumnName() const override {
         return ColumnOnly_ ? Ids_[0].Expr->GetColumnName() : nullptr;
+    }
+
+    bool CanBeType() const override {
+        return ColumnOnly_ && Ids_[0].Expr->CanBeType();
     }
 
     bool IsPlainColumn() const override {

@@ -27,6 +27,7 @@
 #include <util/charset/utf8.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -45,7 +46,7 @@ using namespace NPersQueue;
 using namespace NSchemeCache;
 
 bool IsKafkaBatchDataChunk(const NKikimrPQClient::TDataChunk& proto) {
-    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA);
 }
 
 #ifdef PQ_LOG_PREFIX
@@ -907,6 +908,8 @@ void TReadSessionActor::RegisterSession(const TActorId& pipe, const TString& top
 
 void TReadSessionActor::RegisterSessions(const TActorContext& ctx) {
     InitDone = true;
+
+    LogSession(ctx);
 
     for (auto& t : Topics) {
         auto& topic = t.first;
@@ -1950,8 +1953,28 @@ void TReadSessionActor::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const 
 }
 
 
+void TReadSessionActor::LogSession(const TActorContext& ctx) {
+    YDB_LOG_INFO_CTX(ctx, "Read session",
+        {PQ_LOG_PREFIX},
+        {"userAgent", UserAgent},
+        {"proto", "v0"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Database},
+        {"ipaddress", PeerName},
+        {"consumerName", ClientPath},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
+        {"topics", V1::FormatReadSessionTopics(Topics)},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
+
+    LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
+}
+
 void TReadSessionActor::HandleWakeup(const TActorContext& ctx) {
     ctx.Schedule(Min(CommitInterval, CHECK_ACL_DELAY), new TEvents::TEvWakeup());
+    if (ctx.Now() >= LogSessionDeadline) {
+        LogSession(ctx);
+    }
     MakeCommit(ctx);
     if (!AuthInflight && (ForceACLCheck || (ctx.Now() - LastACLCheckTimestamp > TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()) && RequestNotChecked))) {
         ForceACLCheck = false;
@@ -2298,7 +2321,9 @@ void TPartitionActor::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorCo
 
     if (ev->Get()->Record.HasErrorCode() && ev->Get()->Record.GetErrorCode() != NPersQueue::NErrorCode::OK) {
         const auto errorCode = ev->Get()->Record.GetErrorCode();
-        if (errorCode == NPersQueue::NErrorCode::WRONG_COOKIE || errorCode == NPersQueue::NErrorCode::BAD_REQUEST) {
+        if (errorCode == NPersQueue::NErrorCode::WRONG_COOKIE
+            || errorCode == NPersQueue::NErrorCode::BAD_REQUEST
+            || ev->Get()->Record.GetPartitionResponse().GetCloseSession()) {
             Counters.Errors.Inc();
             ctx.Send(ParentId, new TEvPQProxy::TEvCloseSession("status is not ok: " + ev->Get()->Record.GetErrorReason(), ev->Get()->Record.GetErrorCode()));
         } else {

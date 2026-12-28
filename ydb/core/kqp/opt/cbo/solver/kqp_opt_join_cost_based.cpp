@@ -147,6 +147,8 @@ TExprBase BuildPostJoinFilter(const TExprBase& input, const TJoinOptimizerNode& 
     auto predicate = conditions.size() == 1 ? conditions.front() : ctx.NewCallable(input.Pos(), "And", std::move(conditions));
     predicate = ctx.NewCallable(input.Pos(), "Coalesce", {predicate,
         ctx.NewCallable(input.Pos(), "Bool", {ctx.NewAtom(input.Pos(), "false")})});
+    // Pushing this filter back into ON would change the key used to select an ANY row.
+    predicate = ctx.WrapByCallableIf(join.LeftAny || join.RightAny, "NoPush", std::move(predicate));
     auto body = ctx.NewCallable(input.Pos(), "OptionalIf", {std::move(predicate), row});
     return TExprBase(ctx.NewCallable(input.Pos(), "FlatMap", {input.Ptr(),
         ctx.NewLambda(input.Pos(), ctx.NewArguments(input.Pos(), {row}), std::move(body))}));
@@ -420,7 +422,8 @@ private:
         if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverClassic<TNodeSet>>) {
             return TDPHypSolverClassic<TNodeSet>(hypergraph, this->Pctx, hardTimeout);
         } else if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverShuffleElimination<TNodeSet>>) {
-            return TDPHypSolverShuffleElimination<TNodeSet>(hypergraph, this->Pctx, *OrderingsFSM, hardTimeout);
+            return TDPHypSolverShuffleElimination<TNodeSet>(
+                hypergraph, this->Pctx, *OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides, hardTimeout);
         } else {
             static_assert(false, "No such DPHyp implementation");
         }
@@ -531,26 +534,7 @@ private:
             case EJoinAlgoType::GraceJoin:
             case EJoinAlgoType::ReverseBlockJoin:
             {
-                /* look at dphyp shuffle elimination EmitCsgCmp function. it has the same logic. */
-
-                bool lhsShuffled =
-                    left->Stats.LogicalOrderings.HasState() &&
-                    left->Stats.LogicalOrderings.ContainsShuffle(leftJoinKeysOrderingIdx) &&
-                    left->Stats.LogicalOrderings.GetShuffleHashFuncArgsCount() == static_cast<std::int64_t>(edge->LeftJoinKeys.size());
-
-                bool rhsShuffled =
-                    right->Stats.LogicalOrderings.HasState() &&
-                    right->Stats.LogicalOrderings.ContainsShuffle(rightJoinKeysOrderingIdx) &&
-                    right->Stats.LogicalOrderings.GetShuffleHashFuncArgsCount() == static_cast<std::int64_t>(edge->RightJoinKeys.size());
-
-                if (lhsShuffled && rhsShuffled /* we don't support not shuffling two inputs in the execution, so we must shuffle at least one*/) {
-                    if (left->Stats.ByteSize < right->Stats.ByteSize) {
-                        lhsShuffled = false;
-                    } else {
-                        rhsShuffled = false;
-                    }
-                }
-
+                const auto [lhsShuffled, rhsShuffled] = edge->GetShuffleReuse(left->Stats, right->Stats, OptimizerSettings_.ShuffleEliminationBothSides);
                 joinNode->ShuffleLeftSideByOrderingIdx = lhsShuffled
                     ? TJoinOptimizerNodeInternal::DontShuffle : leftJoinKeysOrderingIdx;
                 joinNode->ShuffleRightSideByOrderingIdx = rhsShuffled

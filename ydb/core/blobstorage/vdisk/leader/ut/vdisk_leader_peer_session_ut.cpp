@@ -121,7 +121,7 @@ struct TPeerSessionFixture {
 
     void StartSession() {
         ActiveSession = Runtime.Register(new TSessionForwarder(Target));
-        Runtime.SendAsync(new IEventHandle(Peer, ActiveSession, new TEvInterconnect::TEvNodeConnected(Target.NodeId())));
+        Runtime.SendAsync(IEventHandle::Create(Peer, ActiveSession, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Target.NodeId())));
         TDispatchOptions options;
         options.OnlyMailboxes.emplace_back(Peer.NodeId(), Peer.Hint());
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeConnected);
@@ -132,12 +132,12 @@ struct TPeerSessionFixture {
             const TActorId& sender = {}) {
         const TActorId replySession = session ? session : ActiveSession;
         const TActorId replySender = sender ? sender : Target;
-        auto handle = std::make_unique<IEventHandle>(Peer, replySender, event, 0, cookie);
+        auto handle = IEventHandle::CreateUnique(Peer, replySender, event, 0, cookie);
         if (replySession) {
             const ui32 type = handle->Type;
             const ui32 flags = handle->Flags;
             auto buffer = handle->ReleaseChainBuffer();
-            handle = std::make_unique<IEventHandle>(replySession, type, flags, Peer, replySender, std::move(buffer),
+            handle = IEventHandle::CreateUnique(replySession, type, flags, Peer, replySender, std::move(buffer),
                 cookie, TScopeId::LocallyGenerated, NWilson::TTraceId());
         }
         Runtime.Send(handle.release());
@@ -203,8 +203,8 @@ struct TPeerSessionFixture {
     }
 
     void Disconnect() {
-        Runtime.Send(new IEventHandle(Peer, ActiveSession,
-            new TEvInterconnect::TEvNodeDisconnected(Target.NodeId())));
+        Runtime.Send(IEventHandle::Create(Peer, ActiveSession,
+            NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Target.NodeId())));
     }
 };
 
@@ -239,7 +239,7 @@ Y_UNIT_TEST(ExactGenerationHelloConnectsAndCarriesState) {
     request->Record.SetCookie(55);
     request->Record.SetTerm(3);
     fixture.Runtime.Send(fixture.Peer, fixture.Parent,
-        new TEvVDiskLeaderPeerSend(std::unique_ptr<IEventBase>(request.release())));
+        NActors::NewEvent<TEvVDiskLeaderPeerSend>(std::unique_ptr<IEventBase>(request.release())));
     auto sent = fixture.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionRequestVote>(
         fixture.Target, WaitTimeout);
     UNIT_ASSERT(sent);
@@ -340,7 +340,7 @@ Y_UNIT_TEST(DisconnectReconnectHasOneEdgeAndDropsOldSession) {
 
     auto dropped = std::make_unique<TEvBlobStorage::TEvVDiskLeaderElectionRequestVote>();
     fixture.Runtime.Send(fixture.Peer, fixture.Parent,
-        new TEvVDiskLeaderPeerSend(std::unique_ptr<IEventBase>(dropped.release())));
+        NActors::NewEvent<TEvVDiskLeaderPeerSend>(std::unique_ptr<IEventBase>(dropped.release())));
     fixture.AdvanceTime();
     auto readiness = fixture.GrabReadiness();
     fixture.AssertNoEvents(fixture.Target);
@@ -379,14 +379,14 @@ Y_UNIT_TEST(NotReadyNonOkAndUndeliveredRequestsRetry) {
     UNIT_ASSERT_VALUES_EQUAL(readiness->Get()->Record.GetRecentGroup().GetGroupGeneration(), 1u);
     fixture.AssertNoEvents(fixture.Parent);
 
-    fixture.Runtime.Send(new IEventHandle(fixture.Peer, fixture.Target,
+    fixture.Runtime.Send(IEventHandle::Create(fixture.Peer, fixture.Target,
         new TEvents::TEvUndelivered(TEvBlobStorage::EvVCheckReadiness, TEvents::TEvUndelivered::Disconnected),
         0, readiness->Cookie));
     fixture.AdvanceTime();
     readiness = fixture.GrabReadiness();
     fixture.ReplyReadiness(readiness);
     auto hello = fixture.GrabHello();
-    fixture.Runtime.Send(new IEventHandle(fixture.Peer, fixture.Target,
+    fixture.Runtime.Send(IEventHandle::Create(fixture.Peer, fixture.Target,
         new TEvents::TEvUndelivered(TEvBlobStorage::EvVDiskLeaderElectionHello,
             TEvents::TEvUndelivered::ReasonActorUnknown), 0, hello->Cookie));
     fixture.AdvanceTime();
@@ -429,9 +429,9 @@ Y_UNIT_TEST(SameTargetGenerationChangeResetsAndUsesUpdatedState) {
     auto newInfo = MakeInfo(2, fixture.Target, fixture.Parent.NodeId());
     const TVDiskID newSelf = newInfo->GetVDiskId(0);
     fixture.Runtime.Send(fixture.Peer, fixture.Parent,
-        new TEvVDiskLeaderUpdateState(9, MakeState(NKikimrBlobStorage::EVDiskStatus::INIT_PENDING)));
-    fixture.Runtime.SendAsync(new IEventHandle(fixture.Peer, fixture.Parent,
-        new TEvVGenerationChange(newSelf, newInfo)));
+        NActors::NewEvent<TEvVDiskLeaderUpdateState>(9, MakeState(NKikimrBlobStorage::EVDiskStatus::INIT_PENDING)));
+    fixture.Runtime.SendAsync(IEventHandle::Create(fixture.Peer, fixture.Parent,
+        NActors::NewEvent<TEvVGenerationChange>(newSelf, newInfo)));
     auto disconnected = fixture.Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderVDiskDisconnected>(
         fixture.Parent, WaitTimeout);
     UNIT_ASSERT(disconnected);
@@ -462,7 +462,7 @@ Y_UNIT_TEST(SameTargetGenerationChangeResetsAndUsesUpdatedState) {
 Y_UNIT_TEST(TeardownDiesWithoutDisconnectNotification) {
     TPeerSessionFixture fixture;
     fixture.Connect();
-    fixture.Runtime.SendAsync(new IEventHandle(fixture.Peer, fixture.Parent, new TEvents::TEvPoisonPill));
+    fixture.Runtime.SendAsync(IEventHandle::Create(fixture.Peer, fixture.Parent, new TEvents::TEvPoisonPill));
     TDispatchOptions options;
     options.OnlyMailboxes.emplace_back(fixture.Peer.NodeId(), fixture.Peer.Hint());
     options.CustomFinalCondition = [&] { return !fixture.Runtime.FindActor(fixture.Peer); };

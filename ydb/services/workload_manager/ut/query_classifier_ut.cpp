@@ -48,6 +48,9 @@ private:
 
 class TTestGateway: public IGateway {
 public:
+    void TrackPool(const TString&, const TString&) override {
+    }
+
     IQueryClassifierPtr TryCreateQueryClassifier(const TString&, TClassifyContext) override {
         ++Calls;
         return std::make_shared<TestQueryClassifier>(PreResult, PostResult);
@@ -91,10 +94,10 @@ struct TQueryClassifierFixture: public NUnitTest::TBaseFixture {
     }
 
     NKqp::TEvKqp::TEvQueryResponse::TPtr Send(std::function<void(NKikimrKqp::TQueryRequest&)> fill) {
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
         ev->Record.MutableRequest()->SetTimeoutMs(30000);
         fill(*ev->Record.MutableRequest());
-        Runtime->Send(new IEventHandle(ProxyId, Sender, ev.Release()));
+        Runtime->Send(IEventHandle::Create(ProxyId, Sender, ev.release()));
         auto reply = Runtime->GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(Sender, TDuration::Seconds(30));
         UNIT_ASSERT(reply);
         return reply;

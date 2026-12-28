@@ -3315,6 +3315,8 @@ TStaticData::TStaticData()
           {TRule_id_table::GetDescriptor(), EScope::Identifier},
           {TRule_id_without::GetDescriptor(), EScope::Identifier},
           {TRule_id_hint::GetDescriptor(), EScope::Identifier},
+          {TRule_id_pattern::GetDescriptor(), EScope::Identifier},
+          {TRule_id_skip::GetDescriptor(), EScope::Identifier},
           {TRule_identifier::GetDescriptor(), EScope::Identifier},
           {TRule_id_table_or_type::GetDescriptor(), EScope::Identifier},
           {TRule_bind_parameter::GetDescriptor(), EScope::Identifier},

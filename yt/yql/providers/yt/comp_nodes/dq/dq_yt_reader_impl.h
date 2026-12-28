@@ -40,7 +40,7 @@ public:
         const TString& optLLVM)
         : TBaseComputation(ctx.Mutables, this, EValueRepresentation::Boxed, EValueRepresentation::Boxed)
         , Width(AS_TYPE(TStructType, itemType)->GetMembersCount())
-        , CodecCtx(ctx.Env, ctx.FunctionRegistry, &ctx.HolderFactory)
+        , CodecCtx(ctx.Env, &ctx.HolderFactory)
         , ClusterUrl(clusterUrl)
         , Token(token)
         , SamplingSpec(samplingSpec)

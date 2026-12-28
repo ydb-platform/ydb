@@ -547,6 +547,8 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
             UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_input_us"), inputUs);
             UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_output_us"), outputUs);
             UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_us"), inputUs + outputUs);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_input_us")->value().int_value(), inputUs);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_output_us")->value().int_value(), outputUs);
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_us")->value().int_value(), inputUs + outputUs);
             NKqpProto::TKqpExecutionExtraStats extra;
             UNIT_ASSERT(stats.GetExtra().UnpackTo(&extra));
@@ -585,6 +587,10 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
         UNIT_ASSERT_VALUES_EQUAL(std::ranges::distance(StageSpans(*uploader)), 1);
         const auto& event = *StageSpans(*uploader).begin();
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.reported_tasks")->value().int_value(), 10);
+        // All ten tasks contribute even though the ranked list retains only five.
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_input_us")->value().int_value(), 55);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_output_us")->value().int_value(), 110);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_us")->value().int_value(), 165);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.failed_tasks")->value().int_value(), 1);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.task_duration_min_us")->value().int_value(), 100);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.task_duration_avg_us")->value().int_value(), 550);

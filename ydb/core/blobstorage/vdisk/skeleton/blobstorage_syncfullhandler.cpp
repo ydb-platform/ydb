@@ -43,7 +43,8 @@ namespace NKikimr {
             ui64 Attempt;
             ui64 Cookie;
             ESessionState State;
-            TActorId Worker;
+            bool LostDataRecovery;
+            TActorId Worker = {};
             bool ReadAfter = false;
             TEvBlobStorage::TEvVSyncFull::TPtr LogWait = {};
             ui64 LastPageCookie = 0;
@@ -192,17 +193,22 @@ namespace NKikimr {
                 // Only UnorderedData offers a session. Accept honors that offer even if the control changed.
                 evInfo.Protocol = NKikimrBlobStorage::UnorderedData;
                 session->ReadAfter &= evInfo.Record.GetSupportsReadAfter();
+                session->LostDataRecovery |= evInfo.Record.GetLostDataRecovery();
                 session->State = ESessionState::Reserving;
             } else if (evInfo.Protocol == NKikimrBlobStorage::UnorderedData) {
                 session = &AddSession(evInfo, ESessionState::Reserving);
             }
             const ui64 cookie = session ? session->Cookie : ++LastCookie;
+            if (session ? session->LostDataRecovery : evInfo.Record.GetLostDataRecovery()) {
+                // Replies to the writes missing from this snapshot will carry another epoch.
+                HullCtx->VCtx->ChangeRecoveryEpoch();
+            }
             // Capture the cursor and Hull snapshot together on the skeleton mailbox.
             const ui32 orderNumber = HullCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(evInfo.SourceVDisk));
             const ui64 lsn = Db->LsnMngr->GetConfirmedLsnForSyncLog();
             PendingFullSyncs.emplace(cookie, TPendingFullSync{
                 std::move(evInfo), TSyncState(Db->GetVDiskIncarnationGuid(), lsn), Hull->GetIndexSnapshot()});
-            Send(SyncLogActorId, new NSyncLog::TEvSyncLogReserveFullSync(orderNumber, lsn), 0, cookie);
+            Send(SyncLogActorId, NActors::NewEvent<NSyncLog::TEvSyncLogReserveFullSync>(orderNumber, lsn), 0, cookie);
         }
 
         void StartWorker(const TEventInfo& evInfo, TSession& session, THullDsSnap&& snapshot) {
@@ -231,16 +237,17 @@ namespace NKikimr {
             DropOffers(evInfo.SessionKey);
             const TActorId transport = evInfo.Event->InterconnectSession;
             if (transport && SessionUsers[transport]++ == 0) {
-                Send(transport, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
+                Send(transport, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
             }
             return Sessions.emplace_back(TSession{evInfo.SessionKey, evInfo.Event->Sender, transport,
-                    evInfo.Record.GetSessionAttempt(), ++LastCookie, state, {}});
+                    evInfo.Record.GetSessionAttempt(), ++LastCookie, state,
+                    evInfo.Record.GetLostDataRecovery()});
         }
 
         auto DropSession(std::list<TSession>::iterator session) {
             if (session->LogWait) {
                 TEventInfo wait(std::move(session->LogWait), true);
-                Send(SyncLogActorId, new NSyncLog::TEvSyncLogWatch(wait.ClientSyncState.SyncedLsn, false), 0, session->Cookie);
+                Send(SyncLogActorId, NActors::NewEvent<NSyncLog::TEvSyncLogWatch>(wait.ClientSyncState.SyncedLsn, false), 0, session->Cookie);
                 RespondWithErroneousStatus(wait, wait.ClientSyncState, NKikimrProto::ERROR);
             }
             if (auto pending = PendingFullSyncs.find(session->Cookie); pending != PendingFullSyncs.end()) {
@@ -253,7 +260,7 @@ namespace NKikimr {
             if (const auto transport = session->InterconnectSession) {
                 auto it = SessionUsers.find(transport);
                 if (!--it->second) {
-                    Send(transport, new TEvents::TEvUnsubscribe);
+                    Send(transport, NActors::NewEvent<TEvents::TEvUnsubscribe>());
                     SessionUsers.erase(it);
                 }
             }
@@ -283,7 +290,7 @@ namespace NKikimr {
 
         void SendSessionResult(const TSession& session, ui32 channel, TEvBlobStorage::TEvVSyncFullResult* result,
                 ui32 flags = 0) {
-            auto reply = std::make_unique<IEventHandle>(session.Requester, SelfId(), result,
+            auto reply = IEventHandle::CreateUnique(session.Requester, SelfId(), result,
                     IEventHandle::MakeFlags(channel, flags), session.Cookie);
             if (session.InterconnectSession) {
                 reply->Rewrite(TEvInterconnect::EvForward, session.InterconnectSession);
@@ -331,6 +338,9 @@ namespace NKikimr {
                         evInfo.ClientSyncState == it->SyncState) {
                     // Older jobs can commit a partial scan on error. Replay the entire Hull scan
                     // at their next cookie and keep their original incremental position.
+                    if (it->LostDataRecovery) {
+                        HullCtx->VCtx->ChangeRecoveryEpoch();
+                    }
                     StartWorker(evInfo, *it, Hull->GetIndexSnapshot());
                     return;
                 }
@@ -453,7 +463,7 @@ namespace NKikimr {
                             (it->State == ESessionState::Scanning || it->State == ESessionState::Tail) &&
                             evInfo.ClientSyncState.SyncedLsn >= it->SyncState.SyncedLsn) {
                         it->LogWait = evInfo.Event;
-                        Send(SyncLogActorId, new NSyncLog::TEvSyncLogWatch(evInfo.ClientSyncState.SyncedLsn, true), 0, it->Cookie);
+                        Send(SyncLogActorId, NActors::NewEvent<NSyncLog::TEvSyncLogWatch>(evInfo.ClientSyncState.SyncedLsn, true), 0, it->Cookie);
                         return;
                     }
                     break;

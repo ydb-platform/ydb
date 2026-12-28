@@ -179,6 +179,8 @@ void TExecutionTrace::RecordDetailedTask(TStage& summary, TTask sample, Ydb::Sta
     summary.InputRows += sample.InputRows;
     summary.OutputRows += sample.OutputRows;
     summary.WaitUs += sample.WaitUs;
+    summary.WaitInputUs += sample.WaitInputUs;
+    summary.WaitOutputUs += sample.WaitOutputUs;
     summary.SpilledBytes += sample.SpilledBytes;
     if (summary.TasksByNode.contains(sample.Node)
             || summary.TasksByNode.size() < NQueryTraceSettings::MAX_NODES_PER_STAGE) {
@@ -235,6 +237,8 @@ void TExecutionTrace::FinishStage(TStage& stage, Ydb::StatusIds::StatusCode stat
         {"ydb.input_rows", static_cast<i64>(stage.InputRows)},
         {"ydb.output_rows", static_cast<i64>(stage.OutputRows)},
         {"ydb.wait_us", static_cast<i64>(stage.WaitUs)},
+        {"ydb.wait_input_us", static_cast<i64>(stage.WaitInputUs)},
+        {"ydb.wait_output_us", static_cast<i64>(stage.WaitOutputUs)},
         {"ydb.spilled_bytes_available", spilledBytesAvailable},
         {"ydb.spilled_bytes", static_cast<i64>(stage.SpilledBytes)},
         {"ydb.task_duration_min_us", static_cast<i64>(stage.MinDurationUs)},

@@ -99,7 +99,8 @@ void RebindConsumers(IOperator& oldRoot, const TSubstitutions& substitutions, TS
     for (size_t i = 0; i < pending.size(); ++i) {
         auto& op = *pending[i];
         Y_ENSURE(op.Kind != EOperator::CBOTree, "Consumer rebinding requires unpacked CBO trees");
-        Y_ENSURE(!op.Props.StageId && !op.Props.LeftShuffleBy && !op.Props.RightShuffleBy && !op.Props.OrderEnforcer,
+        Y_ENSURE(!op.Props.StageId && !op.Props.OrderEnforcer &&
+            (op.Kind != EOperator::Join || !CastOperator<TOpJoin>(op).HasShuffleRequests()),
             "Consumer rebinding must precede physical assignment");
         Y_ENSURE(!op.Parents.empty() || op.Kind == EOperator::Root || subplanRoots.contains(&op),
             "Consumer rebinding requires current parents and registered scope roots");

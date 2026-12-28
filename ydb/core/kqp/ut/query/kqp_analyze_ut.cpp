@@ -118,7 +118,7 @@ Y_UNIT_TEST_QUAD(AnalyzeOptimizerCache, AnalyzeFirst, CompileCacheV2) {
     const auto failures = counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Failed");
 
     const auto execute = [&](bool internalCall, bool analyzeRequest) {
-        auto request = std::make_unique<TEvKqp::TEvQueryRequest>();
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         request->Record.SetUserToken(token->GetSerializedToken());
         if (analyzeRequest) {
             request->Record.SetRequestType(TString(NRequestTypes::Analyze));
@@ -135,7 +135,7 @@ Y_UNIT_TEST_QUAD(AnalyzeOptimizerCache, AnalyzeFirst, CompileCacheV2) {
         query.MutableTxControl()->set_commit_tx(true);
         query.MutableQueryCachePolicy()->set_keep_in_cache(true);
         query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_BASIC);
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), edge, request.release()));
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), edge, request.release()));
         auto response = runtime.GrabEdgeEvent<TEvKqp::TEvQueryResponse>(edge, TDuration::Seconds(30));
         UNIT_ASSERT(response);
         const auto& record = response->Get()->Record;
@@ -170,7 +170,7 @@ Y_UNIT_TEST_QUAD(AnalyzeOptimizerCache, AnalyzeFirst, CompileCacheV2) {
             // optimizer selection without reconstructing IsAnalyze in the test.
             for (bool analyzeRequest : {false, true}) {
                 const auto before = successes->Val();
-                runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(
+                runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(
                     token, "", uids[analyzeRequest], Nothing(), /*isQueryActionPrepare=*/false,
                     TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
                     std::make_shared<std::atomic<bool>>(true), context)));
@@ -504,8 +504,8 @@ Y_UNIT_TEST_TWIN(RetryPreservesSampleRate, ColumnShard) {
         const auto gateway = ev->Sender;
         const auto cache = ev->GetRecipientRewrite();
         ev.Reset();
-        runtime.Send(new IEventHandle(gateway, cache,
-            new TEvPipeCache::TEvDeliveryProblem(table.SaTabletId, true)),
+        runtime.Send(IEventHandle::Create(gateway, cache,
+            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(table.SaTabletId, true)),
             gateway.NodeId() - runtime.GetFirstNodeId(), true);
     });
     auto requests = runtime.AddObserver<TEvStatistics::TEvAnalyze>([](auto& ev) {

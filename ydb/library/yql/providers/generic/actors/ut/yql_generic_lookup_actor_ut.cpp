@@ -68,8 +68,8 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
             std::tie(actor, Request) = LookupActorFactory(SelfId(), Alloc, *TypeEnv);
             LookupActorFactory = {};
             LookupActor = RegisterWithSameMailbox(actor);
-            auto ev = new NYql::NDq::IDqAsyncLookupSource::TEvLookupRequest(Request, FullscanLimit);
-            TActivationContext::ActorSystem()->Send(new NActors::IEventHandle(LookupActor, SelfId(), ev));
+            auto ev = NActors::NewEvent<NYql::NDq::IDqAsyncLookupSource::TEvLookupRequest>(Request, FullscanLimit);
+            TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(LookupActor, SelfId(), ev));
         }
 
     private:
@@ -89,7 +89,7 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
                 Callback = {};
             }
             Send(LookupActor, new NActors::TEvents::TEvPoison());
-            Send(Edge, new NActors::TEvents::TEvWakeup());
+            Send(Edge, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         }
 
         void Handle(NYql::NDq::IDqComputeActorAsyncInput::TEvAsyncInputError::TPtr& ev) {
@@ -97,7 +97,7 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
             UNIT_ASSERT_EQUAL_C(ev->Get()->FatalCode, *ExpectedError,
                 static_cast<ui64>(ev->Get()->FatalCode)
                     << " != " << static_cast<ui64>(*ExpectedError) << ", issues = " << ev->Get()->Issues.ToOneLineString());
-            Send(Edge, new NActors::TEvents::TEvWakeup());
+            Send(Edge, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         }
 
         void Free() {

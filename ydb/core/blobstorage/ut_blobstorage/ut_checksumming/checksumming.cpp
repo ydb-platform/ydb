@@ -48,7 +48,7 @@ struct TTetsEnvBase {
         static ui32 step = 0;
         Payload = TRcBuf(data);
         LastBlobId = TLogoBlobID(123 /*tablet id*/, 1, ++step, 0 /*channel*/, data.size(), 0 /*cookie=*/);
-        return std::make_unique<TEvBlobStorage::TEvPut>(LastBlobId, Payload, TInstant::Max());
+        return NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(LastBlobId, Payload, TInstant::Max());
     }
 
     TAutoPtr<TEventHandle<TEvBlobStorage::TEvPutResult>> WriteData(const TString& data) {
@@ -57,7 +57,7 @@ struct TTetsEnvBase {
     }
 
     TAutoPtr<TEventHandle<TEvBlobStorage::TEvGetResult>> ReadDataFromDsProxy(ui32 shift, ui32 size) {
-        SendToDsProxy(new TEvBlobStorage::TEvGet(LastBlobId, shift, size, TInstant::Max(),
+        SendToDsProxy(NActors::NewEvent<TEvBlobStorage::TEvGet>(LastBlobId, shift, size, TInstant::Max(),
             NKikimrBlobStorage::EGetHandleClass::FastRead));
         return Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(Sender, false);
     }
@@ -107,7 +107,7 @@ struct TTetsEnvBase {
 
         Env.WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::GetFastRead, [&](TActorId queueId) {
             const TActorId& edge = Env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Env.Runtime->Send(new IEventHandle(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId,
+            Env.Runtime->Send(IEventHandle::Create(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId,
                 TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead, TEvBlobStorage::TEvVGet::EFlags::None,
                 Nothing(), {TEvBlobStorage::TEvVGet::TExtremeQuery(LastBlobId, shift, size)}).release()), queueId.NodeId());
 
@@ -139,7 +139,7 @@ struct TTetsEnvBase {
         NKikimrBlobStorage::TEvVMultiPutResult result;
         Env.WithQueueId(GroupInfo->GetVDiskId(0), NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             const TActorId& edge = Env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Env.Runtime->Send(new IEventHandle(queueId, edge, event.release()), queueId.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(queueId, edge, event.release()), queueId.NodeId());
             auto response = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(edge, false);
             result = response->Get()->Record;
         });

@@ -32,7 +32,13 @@ class SkipperLauncherTest(unittest.TestCase):
         self.assertEqual(config["endpoints"], {
             pile.name: ["grpc://" + node.endpoint for node in pile.nodes]
             for pile in self.cluster.topology.piles})
-        self.assertTrue(argv[argv.index("--state-dir") + 1].endswith("/bridge_skipper/mock-session"))
+        self.assertEqual(argv[argv.index("--state-dir") + 1], self.cluster.path("bridge_skipper", "mock-session"))
+
+        Path(self.cluster.path("cluster.json")).write_text(json.dumps({"cluster_id": "second-session"}))
+        with mock.patch.object(supervisor.os, "execv") as execute:
+            supervisor.cmd_skipper(self.cluster, self.args())
+        argv = execute.call_args.args[1]
+        self.assertEqual(argv[argv.index("--state-dir") + 1], self.cluster.path("bridge_skipper", "second-session"))
 
     def test_ipv6_endpoints_are_written_to_the_map_and_skipper_config(self):
         source = self.cluster.path("ipv6.yaml")

@@ -76,6 +76,17 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! Path of topic to write.
     FLUENT_SETTING(std::string, Path);
 
+    //! Name of this writer in metrics. Empty (the default) disables writer metrics; with a driver metric
+    //! registry, a non-empty name enables them and must be unique among the named writers (write sessions and
+    //! producers) of that registry that are not closed. A write session whose name is taken closes with
+    //! BAD_REQUEST and exports nothing; CreateProducer with a taken name throws TContractViolation. The name is
+    //! free again when the write session or producer is closed or destroyed.
+    //! A producer counts its partition-inactive retries and its terminal stop in session errors, not the
+    //! retries of its internal sessions. Federated write sessions export no writer metrics.
+    //! A producer's message acknowledgement time ends when the producer completes the message in write order.
+    //! Producers export no message processing or compression durations.
+    FLUENT_SETTING(std::string, WriterName);
+
     //! ProducerId (aka SourceId) to use.
     FLUENT_SETTING(std::string, ProducerId);
 
@@ -105,7 +116,8 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     //! Sets the compression level passed to the selected codec.
     FLUENT_SETTING_DEFAULT(int32_t, CompressionLevel, 4);
 
-    //! Inner compression for Kafka record batch payload when Codec is KAFKA_BATCH.
+    //! Inner compression for batch payloads when Codec is a batch codec.
+    //! Also used as the message codec when a block contains a single message.
     //! Allowed values: not set (no inner compression), GZIP, ZSTD.
     FLUENT_SETTING_OPTIONAL(ECodec, BatchInnerCodec);
 
@@ -137,7 +149,7 @@ struct TWriteSessionSettings : public TRequestSettings<TWriteSessionSettings> {
     FLUENT_SETTING_OPTIONAL(uint64_t, BatchFlushSizeBytes);
 
     //! Max number of logical messages packed into a single write block.
-    //! Values greater than 1 are sent as a single batch block.
+    //! Values greater than 1 require a batch codec and are sent as a single batch block.
     FLUENT_SETTING_DEFAULT(uint32_t, BatchFlushMessageCount, 1);
 
     //! @fn TSelf& ConnectTimeout(const TDuration& value)
@@ -365,7 +377,7 @@ public:
         , Data(*DataHolder)
     {}
 
-    //! A message that is already compressed by codec. Codec from WriteSessionSettings does not apply to this message.
+    //! A message that is already compressed by a single-message codec. Codec from WriteSessionSettings does not apply to this message.
     //! Compression will not be performed in SDK for such messages.
     static TWriteMessage CompressedMessage(const std::string_view& data, ECodec codec, uint32_t originalSize) {
         TWriteMessage result{data};

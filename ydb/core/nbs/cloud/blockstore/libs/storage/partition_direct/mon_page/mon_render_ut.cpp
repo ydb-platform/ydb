@@ -641,12 +641,14 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
         UNIT_ASSERT_STRING_CONTAINS(html, "action=enable&node=10&dbg=1");
         UNIT_ASSERT_STRING_CONTAINS(html, "chaos-toggle-on");
         UNIT_ASSERT_STRING_CONTAINS(html, "chaos-toggle-off");
+        UNIT_ASSERT(!html.Contains("All DBGs</th>"));
+        // The node column has two labeled controls acting on all DBGs.
+        UNIT_ASSERT_STRING_CONTAINS(html, "action=disable&node=10&dbg=all");
+        UNIT_ASSERT_STRING_CONTAINS(html, ">disable</button>");
         UNIT_ASSERT_STRING_CONTAINS(
             html,
-            "title='Disable node 10 in all DBGs'");
-        UNIT_ASSERT(!html.Contains("All DBGs</th>"));
-        UNIT_ASSERT(!html.Contains(">Disable</button>"));
-        UNIT_ASSERT(!html.Contains(">Enable</button>"));
+            "action=lose_write_replies&node=10&dbg=all");
+        UNIT_ASSERT_STRING_CONTAINS(html, ">lose replies</button>");
         UNIT_ASSERT_STRING_CONTAINS(
             html,
             "<input type='hidden' name='dbg' value='all'/>");
@@ -684,8 +686,9 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
         UNIT_ASSERT_STRING_CONTAINS(html, "1 / 4.00 KiB");
         UNIT_ASSERT_STRING_CONTAINS(html, "8.00 KiB");
         UNIT_ASSERT_STRING_CONTAINS(html, "12.00 KiB");
-        // The add-host button lives on the detail page only.
+        // The add-host and remove-host buttons live on the detail page only.
         UNIT_ASSERT(!html.Contains("action=addhost"));
+        UNIT_ASSERT(!html.Contains("action=removehost"));
     }
 
     Y_UNIT_TEST(DbgDetailShowsHostsTable)
@@ -737,6 +740,43 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
         UNIT_ASSERT_STRING_CONTAINS(html, ">1:1000:18</a>");
         UNIT_ASSERT_STRING_CONTAINS(html, "Locked");
         UNIT_ASSERT_STRING_CONTAINS(html, "connected");
+    }
+
+    Y_UNIT_TEST(DbgDetailShowsRemoveHostButtons)
+    {
+        TDbgSnapshot dbg = MakeDbg(1);
+        dbg.Hosts[0].CanBeRemoved = true;
+        dbg.Hosts[1].RemoveRejectReason =
+            "the removed host's pbuffer is not drained";
+        const TMonPageData data{
+            .Page = EMonPage::Dbg,
+            .TabletInfo = {.TabletId = 42},
+            .Dbgs = {dbg},
+            .SelectedDbg = 1,
+        };
+
+        const TString html =
+            RenderMonPage(data, EmptyVChunkConfigs, EmptyTouchedProvider);
+        // A removable host gets a POST form with the host both in the URL
+        // and as a hidden field, like the add-host one.
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "page=dbg&dbg=1&action=removehost&host=0'");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "<input type='hidden' name='action' value='removehost'/>");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "<input type='hidden' name='host' value='0'/>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Remove H0 from DBG #1?");
+        // A host the DBG refuses to remove gets a disabled button with the
+        // reason in the tooltip.
+        UNIT_ASSERT(!html.Contains("action=removehost&host=1"));
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "<span title='the removed host&#39;s pbuffer is not drained'>"
+            "<button type='button' class='btn btn-default btn-xs' disabled>"
+            "Remove</button></span>");
     }
 
     Y_UNIT_TEST(DbgDetailShowsAllVChunksByHost)

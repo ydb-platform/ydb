@@ -155,7 +155,7 @@ namespace NKikimr::NBsController {
                     Color = Color ? Max(*Color, *color) : *color;
                 }
                 for (const TBlobStorageController::TVSlotInfo *slot : group.VDisksInGroup) {
-                    if (!StatusFlagToValidSpaceColor(slot->Metrics.GetStatusFlags())) {
+                    if (group.CountsTowardsGroupSpace(*slot) && !StatusFlagToValidSpaceColor(slot->Metrics.GetStatusFlags())) {
                         Complete = false;
                         break;
                     }

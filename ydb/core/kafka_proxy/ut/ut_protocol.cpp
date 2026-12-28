@@ -1137,7 +1137,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         AssertKafkaBatchPayload(fetchedBatch, "value-0", "value-1");
     }
 
-    Y_UNIT_TEST(ProduceAndFetchTwoRawKafkaBatchesRewritesSecondBaseOffset) {
+    Y_UNIT_TEST_TWIN(ProduceAndFetchTwoRawKafkaBatchesRewritesSecondBaseOffset, idempotent) {
         TInsecureTestServer testServer("2");
         EnableTopicMessagesBatching(testServer);
 
@@ -1148,15 +1148,39 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         TKafkaTestClient client(testServer.Port);
         client.PlainAuthenticateToKafka();
 
-        const TString firstBatchBytes = WriteKafkaRecordBatch(MakeKafkaBatch(ECompressionType::GZIP));
+        auto firstBatch = MakeKafkaBatch(ECompressionType::GZIP);
+        if (idempotent) {
+            const auto response = client.InitProducerId();
+            UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));
+            firstBatch.ProducerId = response->ProducerId;
+            firstBatch.ProducerEpoch = response->ProducerEpoch;
+            firstBatch.BaseSequence = 0;
+        }
+        const TString firstBatchBytes = WriteKafkaRecordBatch(firstBatch);
         const auto firstProduceResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(firstBatchBytes)));
         AssertProduceOk(firstProduceResponse, topicName);
         UNIT_ASSERT_VALUES_EQUAL(firstProduceResponse->Responses[0].PartitionResponses[0].BaseOffset, 0);
 
-        const TString secondBatchBytes = WriteKafkaRecordBatch(MakeKafkaBatch(ECompressionType::ZSTD));
+        auto secondBatch = MakeKafkaBatch(ECompressionType::ZSTD);
+        if (idempotent) {
+            secondBatch.ProducerId = firstBatch.ProducerId;
+            secondBatch.ProducerEpoch = firstBatch.ProducerEpoch;
+            secondBatch.BaseSequence = static_cast<TKafkaRecordBatch::BaseSequenceMeta::Type>(firstBatch.Records.size());
+        }
+        const TString secondBatchBytes = WriteKafkaRecordBatch(secondBatch);
         const auto secondProduceResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(secondBatchBytes)));
         AssertProduceOk(secondProduceResponse, topicName);
         UNIT_ASSERT_VALUES_EQUAL(secondProduceResponse->Responses[0].PartitionResponses[0].BaseOffset, 2);
+
+        if (idempotent) {
+            const auto duplicateFirstResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(firstBatchBytes)));
+            AssertProduceOk(duplicateFirstResponse, topicName);
+            UNIT_ASSERT_VALUES_EQUAL(duplicateFirstResponse->Responses[0].PartitionResponses[0].BaseOffset, 0);
+
+            const auto duplicateSecondResponse = client.Produce(topicName, 0, TKafkaBytes(ToRawBytes(secondBatchBytes)));
+            AssertProduceOk(duplicateSecondResponse, topicName);
+            UNIT_ASSERT_VALUES_EQUAL(duplicateSecondResponse->Responses[0].PartitionResponses[0].BaseOffset, 2);
+        }
 
         const auto fetchResponse = client.Fetch({{topicName, {0}}});
         UNIT_ASSERT_VALUES_EQUAL(fetchResponse->ErrorCode, static_cast<TKafkaInt16>(EKafkaErrors::NONE_ERROR));

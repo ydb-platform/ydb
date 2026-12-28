@@ -158,6 +158,17 @@ namespace NKikimr {
             bool CheckFragmentFormat(const TString& data);
             const TSyncState& GetCheckpoint() const { return TailCheckpoint ? *TailCheckpoint : OldSyncState; }
             bool HasCommittedBaseline() const { return TailCheckpoint.Defined(); }
+            bool MarkGenerationSynced(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied);
+            template <typename TRecord>
+            void HandleStatusFlags(const TRecord& record) {
+                Y_DEBUG_ABORT_UNLESS(record.GetStatus() == NKikimrProto::OK ||
+                    record.GetStatus() == NKikimrProto::ALREADY ||
+                    record.GetStatus() == NKikimrProto::NODATA ||
+                    record.GetStatus() == NKikimrProto::RESTART);
+                if (record.HasStatusFlags()) {
+                    UpdatePeerStatusFlags(VDiskIDFromVDiskID(record.GetVDiskID()), record.GetStatusFlags());
+                }
+            }
             void ConfirmTailCheckpoint(const TSyncState& checkpoint);
             TSjOutcome FinishTail(ESyncStatus status, const TSyncState& completed);
 
@@ -178,8 +189,7 @@ namespace NKikimr {
             ////////////////////////////////////////////////////////////////////////
             // Private functions
             ////////////////////////////////////////////////////////////////////////
-            template <typename TRecord>
-            void HandleStatusFlags(const TRecord &record);
+            void UpdatePeerStatusFlags(const TVDiskID& peer, ui32 flags);
             void PrepareToFullRecovery(const TSyncState &syncState);
             TSjOutcome ContinueInFullRecoveryMode();
             TSjOutcome ReplyAndDie(ESyncStatus status);

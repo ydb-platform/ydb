@@ -22,7 +22,7 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
             });
             vdisk.CommitReservedChunks();
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr), NKikimrProto::OK);
 
             TString sector(format.SectorSize, '\0');
             UNIT_ASSERT(testCtx.TestCtx.SectorMap->Read((ui8*)sector.Detach(), sector.size(), offset));
@@ -60,7 +60,7 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
             UNIT_ASSERT(testCtx.TestCtx.SectorMap->Write((const ui8*)sector.data(), sector.size(), offset));
 
             const auto result = testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, &testCtx.MainKey),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, &testCtx.MainKey),
                 NKikimrProto::CORRUPTED);
             UNIT_ASSERT_C(result->ErrorReason.Contains(expectedField), result->ErrorReason);
         }
@@ -176,7 +176,7 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
 
         TString data = PrepareData(4096);
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(std::move(data)), nullptr, false, NPriRead::HullOnlineOther),
                 NKikimrProto::CORRUPTED);
     }
@@ -211,12 +211,12 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
         TString data = PrepareData(4096);
         TString originalData = data;
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(std::move(data)), nullptr, false, NPriRead::HullOnlineOther),
                 NKikimrProto::OK);
 
         testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, 4096, NPriRead::HullOnlineOther, nullptr),
                 NKikimrProto::CORRUPTED);
     }
@@ -251,12 +251,12 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
         TString data = PrepareData(4096);
         TString originalData = data;
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(std::move(data)), nullptr, false, NPriRead::HullOnlineOther),
                 NKikimrProto::OK);
 
         auto res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, 4096, NPriRead::HullOnlineOther, nullptr),
                 NKikimrProto::OK);
 
@@ -314,7 +314,7 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
 
             auto& sectorMap = *testCtx.TestCtx.SectorMap;
             const ui64 errorsBefore = sectorMap.EmulatedWriteErrors.load();
-            testCtx.Send(new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(PrepareData(size)), nullptr, false,
                     NPriWrite::HullHugeUserData));
             const auto res = testCtx.Recv<NPDisk::TEvChunkWriteResult>();
@@ -379,7 +379,7 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
 
             auto& sectorMap = *testCtx.TestCtx.SectorMap;
             const ui64 errorsBefore = sectorMap.EmulatedWriteErrors.load();
-            testCtx.Send(new NPDisk::TEvLog(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0,
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvLog>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0,
                     TRcBuf(PrepareData(size)), vdisk.GetLsnSeg(), nullptr));
             const auto res = testCtx.Recv<NPDisk::TEvLogResult>();
             const ui64 failedDeviceWrites = sectorMap.EmulatedWriteErrors.load() - errorsBefore;
@@ -407,14 +407,14 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
         TString data1 = PrepareData(4096);
         TString originalData1 = data1;
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(std::move(data1)), nullptr, false, NPriRead::HullOnlineOther),
                 NKikimrProto::OK);
 
         TString data2 = PrepareData(4096);
         TString originalData2 = data2;
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(std::move(data2)), nullptr, false, NPriRead::HullOnlineOther),
                 NKikimrProto::OK);
 
@@ -435,7 +435,7 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
         }
 
         const auto& res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, 4096, NPriRead::HullOnlineOther, nullptr),
                 NKikimrProto::OK);
         UNIT_ASSERT_EQUAL(res->Data.ToString(), originalData1);
@@ -454,7 +454,7 @@ Y_UNIT_TEST_SUITE(TPDiskFailureInjection) {
         }
 
         const auto& res2 = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, 0, 4096, NPriRead::HullOnlineOther, nullptr),
                 NKikimrProto::OK);
         UNIT_ASSERT_EQUAL(res2->Data.ToString(), originalData2);

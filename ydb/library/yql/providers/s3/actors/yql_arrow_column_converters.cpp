@@ -644,7 +644,8 @@ TColumnConverter ArrowDecimalAsYqlDecimal(const std::string& columnName, i32 src
     };
 }
 
-TColumnConverter BuildCustomConverter(const std::string& columnName, const std::shared_ptr<arrow::DataType>& originalType, const std::shared_ptr<arrow::DataType>& targetType, TType* yqlType, const NDB::FormatSettings& formatSettings) {
+TColumnConverter BuildCustomConverter(const std::string& columnName, const std::shared_ptr<arrow::DataType>& originalType,
+    const std::shared_ptr<arrow::DataType>& targetType, TType* yqlType, const NDB::FormatSettings& formatSettings) {
     // TODO: support more than 1 optional level
     bool isOptional = false;
     auto unpackedYqlType = UnpackOptional(yqlType, isOptional);

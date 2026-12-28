@@ -27,6 +27,8 @@ using namespace NKikimr::NMiniKQL;
 
 namespace {
 
+enum class ENullability { Optional, Required };
+
 struct TTestFixture {
     TScopedAlloc Alloc{ __LOCATION__ };
     TTypeEnvironment Env{ Alloc };
@@ -53,13 +55,16 @@ struct TTestFixture {
         return ConvertArrowColumns(batch, ColumnConverters, MissingColumns);
     }
 
-    TType* DecimalType(ui8 precision, ui8 scale, bool optional = true) {
+    TType* DecimalType(ui8 precision, ui8 scale, ENullability nullability = ENullability::Optional) {
         auto type = TDataDecimalType::Create(precision, scale, Env);
-        return optional ? static_cast<TType*>(TOptionalType::Create(type, Env)) : type;
+        if (nullability == ENullability::Required) {
+            return type;
+        }
+        return TOptionalType::Create(type, Env);
     }
 
-    std::shared_ptr<arrow::Array> ConvertDecimal(const std::shared_ptr<arrow::Array>& input, ui8 precision, ui8 scale, bool optional = true) {
-        auto type = DecimalType(precision, scale, optional);
+    std::shared_ptr<arrow::Array> ConvertDecimal(const std::shared_ptr<arrow::Array>& input, ui8 precision, ui8 scale, ENullability nullability = ENullability::Optional) {
+        auto type = DecimalType(precision, scale, nullability);
         std::shared_ptr<arrow::DataType> targetType;
         UNIT_ASSERT(ConvertArrowType(type, targetType));
         auto converter = BuildColumnConverter("amount", input->type(), targetType, type, Settings);
@@ -368,7 +373,7 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
         UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input->Slice(1, 3), 10, 2), 10, 2),
             (std::vector<TString>{"2", "NULL", "-3"}));
         const auto required = MakeDecimalArray(10, 2, {"100", "-200", "300"})->Slice(2);
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(required, 10, 2, false), 10, 2),
+        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(required, 10, 2, ENullability::Required), 10, 2),
             (std::vector<TString>{"3"}));
     }
 

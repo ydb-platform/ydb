@@ -6651,6 +6651,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             , Session(CreateTableSession(Env, Client))
         {
             Execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'before');");
+            UNIT_ASSERT_C(WaitFor([&] {
+                const auto dst = Env.GetDescription("/Root/replica1");
+                return dst.GetSchemeStatus() == NKikimrScheme::StatusSuccess
+                    && dst.GetPathDescription().GetSelf().GetCreateFinished();
+            }, 600), "Destination table was not created: " << DescribeReplication(Env, Info)->Get()->Record.DebugString());
             WaitForRow("SELECT key FROM `/Root/replica1` WHERE key = 1;", "Destination did not receive the initial row");
             const auto description = DescribeReplication(Env, Info);
             for (const auto& target : description->Get()->Record.GetTargets()) {

@@ -57,7 +57,10 @@ public:
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
-            NYql::TIssues issues = GroupIssues(ev->Get()->Issues, TStringBuilder() << "Failed to resolve pool id " << Event->Get()->PoolId);
+            auto issues = std::move(ev->Get()->Issues);
+            if (ev->Get()->Status != Ydb::StatusIds::NOT_FOUND && ev->Get()->Status != Ydb::StatusIds::UNAUTHORIZED) {
+                issues = GroupIssues(issues, TStringBuilder() << "Failed to resolve pool id " << Event->Get()->PoolId);
+            }
             Reply(ev->Get()->Status, std::move(issues));
             return;
         }
@@ -173,12 +176,11 @@ public:
                 Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Invalid resource pool id " << PoolId);
                 return;
             case EStatus::AccessDenied:
-                Reply(Ydb::StatusIds::UNAUTHORIZED, TStringBuilder() << "You don't have access permissions for resource pool " << PoolId);
+                Reply(Ydb::StatusIds::UNAUTHORIZED, ResourcePoolAccessDeniedMessage(PoolId));
                 return;
             case EStatus::RootUnknown:
             case EStatus::PathErrorUnknown:
-                Reply(Ydb::StatusIds::NOT_FOUND, TStringBuilder()
-                                                     << "Resource pool " << PoolId << " not found or you don't have access permissions");
+                Reply(Ydb::StatusIds::NOT_FOUND, ResourcePoolNotFoundMessage(PoolId));
                 return;
             case EStatus::LookupError:
             case EStatus::TableCreationNotComplete:

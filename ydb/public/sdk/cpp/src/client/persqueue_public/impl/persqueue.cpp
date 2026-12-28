@@ -159,6 +159,8 @@ TDescribeTopicResult::TTopicSettings::TTopicSettings(const Ydb::PersQueue::V1::T
             AllowUnauthenticatedWrite_ = FromString<bool>(pair.second);
         } else if (pair.first == "_abc_id") {
             AbcId_ = FromString<ui32>(pair.second);
+        } else if (pair.first == "_id" && !pair.second.empty()) {
+            TopicId_ = FromString<ui64>(pair.second);
         } else if (pair.first == "_abc_slug") {
             AbcSlug_ = pair.second;
         } else if (pair.first == "_federation_account") {

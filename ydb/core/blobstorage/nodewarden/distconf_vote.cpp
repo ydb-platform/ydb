@@ -35,7 +35,7 @@ namespace NKikimr::NStorage {
         const bool accept = proposed && !commit;
         if (!SelfManagementEnabled || !LocalCommittedStorageConfig || !UsesConfigBallot(*LocalCommittedStorageConfig)
                 || (accept && proposed->GetPrevConfig().GetGeneration() <= LocalCommittedStorageConfig->GetGeneration()
-                    && TStorageConfigMeta(proposed->GetPrevConfig()) != TStorageConfigMeta(*LocalCommittedStorageConfig))) {
+                    && !MatchesConfigOrParent(*proposed, *LocalCommittedStorageConfig))) {
             return;
         }
 
@@ -60,14 +60,30 @@ namespace NKikimr::NStorage {
             }
             task.ConfigVote->PendingPaths.insert(path);
             ++task.AsyncOperationsPending;
-            auto request = std::make_unique<TEvNodeWardenWriteMetadata>(path, ballot, config, commit);
+            auto request = NActors::MakeEventUnique<TEvNodeWardenWriteMetadata>(path, ballot, config, commit);
             request->Vote->ExpectedGuid = disk.GetGuid();
             request->Vote->VotingCluster.emplace(LocalCommittedStorageConfig->GetSelfAssemblyUUID());
             Send(warden, request.release(), 0, cookie);
         }
     }
 
+    void TDistributedConfigKeeper::CheckVoterAfterRestart(const TString& path) {
+        if (!LocalCommittedStorageConfig || !UsesConfigBallot(*LocalCommittedStorageConfig) || !MetadataByPath.contains(path)) {
+            return;
+        }
+        const auto voters = GetConfigVoters(*LocalCommittedStorageConfig);
+        for (const auto& disk : voters.GetDisks()) {
+            if (disk.GetNodeId().GetNodeId() == SelfId().NodeId() && disk.GetPath() == path) {
+                PersistConfig({}, {path});
+                return;
+            }
+        }
+    }
+
     void TDistributedConfigKeeper::Handle(TEvNodeWardenWriteMetadataResult::TPtr ev) {
+        if (ev->Get()->EmptyVoter && !PersistQ.contains(ev->Get()->VotePath) && !PathsToRetry.contains(ev->Get()->VotePath)) {
+            CheckVoterAfterRestart(ev->Get()->VotePath);
+        }
         if (const auto& result = *ev->Get(); result.Outcome == NPDisk::EPDiskMetadataOutcome::OK && result.Record) {
             ObservePendingCommit(*result.Record);
         }
@@ -102,11 +118,10 @@ namespace NKikimr::NStorage {
             if (ok) {
                 const auto& record = *result.Record;
                 const TStorageConfigMeta value(proposal.GetConfig());
-                const bool matches = proposal.GetCommit()
-                    ? (TStorageConfigMeta(record.GetCommittedStorageConfig()) == value ||
-                        (TStorageConfigMeta(record.GetProposedStorageConfig()) == value && record.GetCommitPendingFingerprint() == value.GetFingerprint()))
-                    : (ConfigBallotOrder(record.GetAcceptedBallot()) == ConfigBallotOrder(ballot) &&
-                        TStorageConfigMeta(record.GetProposedStorageConfig()) == value);
+                const bool matches = TStorageConfigMeta(record.GetCommittedStorageConfig()) == value ||
+                    (TStorageConfigMeta(record.GetProposedStorageConfig()) == value && (proposal.GetCommit()
+                        ? record.GetCommitPendingFingerprint() == value.GetFingerprint()
+                        : ConfigBallotOrder(record.GetAcceptedBallot()) == ConfigBallotOrder(ballot)));
                 if (matches) {
                     SetDiskPathAndGuid(GetLocalProposeStatus(task)->AddSuccessfulDrives(), result.VotePath, result.Guid);
                 }

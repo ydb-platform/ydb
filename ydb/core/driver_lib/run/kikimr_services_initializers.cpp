@@ -1,5 +1,6 @@
 #include <ydb/core/subsystems/actor_system_monitoring/subsystem.h>
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/subsystem.h>
+#include <ydb/core/subsystems/inmemory_metrics_monitoring/counter_sampler.h>
 #include <ydb/core/subsystems/inmemory_metrics_monitoring/metric_chart/resources.h>
 #include <library/cpp/monlib/service/pages/resource_mon_page.h>
 #include "auto_config_initializer.h"
@@ -169,11 +170,7 @@
 #include <ydb/core/tracing/tablet_info.h>
 
 #include <ydb/core/tx/coordinator/coordinator.h>
-#include <ydb/core/tx/columnshard/blob_cache.h>
 #include <ydb/core/tx/datashard/datashard.h>
-#include <ydb/core/tx/columnshard/columnshard.h>
-#include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
-#include <ydb/core/tx/columnshard/flow_control_manager/flow_control_manager_service.h>
 #include <ydb/core/tx/mediator/mediator.h>
 #include <ydb/core/tx/replication/controller/controller.h>
 #include <ydb/core/tx/replication/service/service.h>
@@ -185,8 +182,6 @@
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/tx/tx_allocator/txallocator.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/tx/long_tx_service/public/events.h>
-#include <ydb/core/tx/long_tx_service/long_tx_service.h>
 
 #include <ydb/core/util/failure_injection.h>
 #include <ydb/core/util/memory_tracker.h>
@@ -203,31 +198,8 @@
 
 #include <ydb/core/fq/libs/logs/log.h>
 
-#include <ydb/library/folder_service/folder_service.h>
-#include <ydb/library/folder_service/proto/config.pb.h>
-
-
-#include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
-#include <yql/essentials/parser/pg_wrapper/interface/comp_factory.h>
-#include <ydb/library/yql/utils/actor_log/log.h>
-
 #include <ydb/services/metadata/ds_table/service.h>
 #include <ydb/services/metadata/service.h>
-
-#include <ydb/core/tx/conveyor_composite/service/service.h>
-#include <ydb/core/tx/conveyor_composite/common/config/config.h>
-#include <ydb/core/tx/conveyor_composite/usage/service.h>
-#include <ydb/core/tx/columnshard/data_accessor/cache_policy/consumers.h>
-#include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
-#include <ydb/core/tx/columnshard/column_fetching/cache_policy.h>
-#include <ydb/core/tx/general_cache/service/service.h>
-#include <ydb/core/tx/general_cache/usage/service.h>
-#include <ydb/core/tx/priorities/usage/config.h>
-#include <ydb/core/tx/priorities/service/service.h>
-#include <ydb/core/tx/priorities/usage/service.h>
-
-#include <ydb/core/tx/limiter/grouped_memory/usage/config.h>
-#include <ydb/core/tx/limiter/grouped_memory/usage/service.h>
 
 #include <ydb/core/backup/controller/tablet.h>
 
@@ -268,13 +240,11 @@
 #include <ydb/library/actors/interconnect/rdma/cq_actor/cq_actor.h>
 #include <ydb/library/actors/interconnect/rdma/mem_pool.h>
 #include <ydb/library/actors/interconnect/rdma/rdma.h>
+#include <ydb/library/actors/memory_log/memlog.h>
 #include <ydb/core/retro_tracing_impl/distributed_collector/distributed_retro_collector.h>
 #include <ydb/library/actors/retro_tracing/collector/retro_collector.h>
 #include <ydb/library/actors/util/affinity.h>
 #include <ydb/library/actors/wilson/wilson_uploader.h>
-#include <ydb/library/slide_limiter/service/service.h>
-#include <ydb/library/slide_limiter/usage/config.h>
-#include <ydb/library/slide_limiter/usage/service.h>
 
 #include <ydb/core/graph/api/service.h>
 #include <ydb/core/graph/api/shard.h>
@@ -291,6 +261,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 
+#include <util/system/env.h>
 #include <util/system/hostname.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
@@ -595,6 +566,8 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
     }
     result.RdmaAddress = config.GetRdmaAddress();
     result.RdmaInterface = config.GetRdmaInterface();
+    Y_ABORT_UNLESS(config.GetRdmaTrafficClass() <= 255, "RdmaTrafficClass must be in range [0, 255]");
+    result.RdmaTrafficClass = static_cast<ui8>(config.GetRdmaTrafficClass());
 
     if (config.HasCollectSubscriptionStackTrace()) {
         result.CollectSubscriptionStackTrace = config.GetCollectSubscriptionStackTrace();
@@ -654,11 +627,61 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
     const ui32 systemPoolId = appData->SystemPoolId;
     const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters = appData->Counters;
 
-    setup->RegisterSubSystem(NActors::MakeInMemoryMetricsRegistry({
-        .MemoryBytes = 8ull << 20,
+    NActors::TInMemoryMetricsConfig metricConfig{
+        .MemoryBytes = systemConfig.GetDefaultMetricPoolBytes(),
         .MaxLines = 4096,
-        .AllowedMetricPrefixes = {"ddisk.", "harmonizer.", "actor_system.", "inmemory_metrics."},
-    }));
+        .AllowedMetricPrefixes = {"ddisk.", "actor_system.", "inmemory_metrics.", TString(NInMemoryMetricsMonitoring::DynamicCountersPrefix)},
+    };
+    constexpr ui64 systemPoolBytes = 1ull << 20;
+    constexpr ui64 counterPoolBytes = 32ull << 20;
+    bool hasSystemStorageSetting = false;
+    for (const auto& source : systemConfig.GetInMemoryMetricPool()) {
+        NActors::TMetricPoolConfig& pool = metricConfig.Pools.emplace_back();
+        pool.Name = source.GetName();
+        pool.Prefixes.assign(source.GetPrefix().begin(), source.GetPrefix().end());
+        pool.MemoryBytes = source.GetMemoryBytes();
+        if (!source.HasMemoryBytes()) {
+            if (pool.Name == "system") {
+                pool.MemoryBytes = systemPoolBytes;
+            } else if (pool.Name == "dynamic_counters") {
+                pool.MemoryBytes = counterPoolBytes;
+            }
+        }
+        pool.ChunkSizeBytes = source.GetChunkSizeBytes();
+        pool.MaxLines = source.GetMaxLines();
+        hasSystemStorageSetting |= pool.Name == "system" && source.HasSharedMemoryPath();
+        if (!source.GetSharedMemoryPath().empty()) {
+            pool.SharedMemoryPath = TStringBuilder() << source.GetSharedMemoryPath() << "." << NodeId;
+        }
+    }
+    auto ensurePool = [&](TStringBuf name, ui64 bytes, std::initializer_list<TStringBuf> prefixes) {
+        auto& pools = metricConfig.Pools;
+        for (TStringBuf prefix : prefixes) {
+            if (AnyOf(pools, [&](const NActors::TMetricPoolConfig& pool) { return IsIn(pool.Prefixes, prefix); })) {
+                continue;
+            }
+            auto it = FindIf(pools, [&](const NActors::TMetricPoolConfig& pool) { return pool.Name == name; });
+            if (it == pools.end()) {
+                pools.push_back({.Name = TString(name), .MemoryBytes = bytes});
+                it = std::prev(pools.end());
+            }
+            it->Prefixes.emplace_back(prefix);
+        }
+    };
+    ensurePool("dynamic_counters", counterPoolBytes, {NInMemoryMetricsMonitoring::DynamicCountersPrefix});
+    ensurePool("system", systemPoolBytes, {"actor_system.", "inmemory_metrics."});
+    // A node-local path also works for dynamic nodes receiving centralized actor settings.
+    TString systemPath = GetEnv("YDB_SYSTEM_METRICS_SHMEM_PATH");
+    for (NActors::TMetricPoolConfig& pool : metricConfig.Pools) {
+        if (pool.Name == "system" && !hasSystemStorageSetting && systemPath) {
+            pool.SharedMemoryPath = TStringBuilder() << systemPath << "." << NodeId;
+        }
+    }
+    setup->RegisterSubSystem(NActors::MakeInMemoryMetricsRegistry(std::move(metricConfig)));
+
+    NInMemoryMetricsMonitoring::TConfig metricsViewer;
+    metricsViewer.Counters = counters;
+    metricsViewer.ExecutorPool = appData->BatchPoolId;
 
     if (auto* mon = appData->Mon) {
         auto monitoring = NActorSystemMonitoring::MakeConfig(
@@ -672,14 +695,12 @@ void TBasicServicesInitializer::InitializeServices(NActors::TActorSystemSetup* s
         NMetricChart::RegisterResources(mon);
         mon->Register(new NMonitoring::TResourceMonPage("static/inmemory-metrics/overview.js",
             "inmemory-metrics/overview.js", NMonitoring::TResourceMonPage::JAVASCRIPT));
-        NInMemoryMetricsMonitoring::TConfig metricsViewer;
-        metricsViewer.ExecutorPool = appData->BatchPoolId;
         metricsViewer.RegisterPage = [mon](NActors::TActorSystem& system, const NActors::TActorId& actor) {
             auto* actors = mon->RegisterIndexPage("actors", "Actors");
             mon->RegisterActorPage(actors, "metrics", "In-memory metrics", false, &system, actor, /*useAuth=*/true);
         };
-        setup->RegisterSubSystem(NInMemoryMetricsMonitoring::MakeInMemoryMetricsMonitoring(std::move(metricsViewer)));
     }
+    setup->RegisterSubSystem(NInMemoryMetricsMonitoring::MakeInMemoryMetricsMonitoring(std::move(metricsViewer)));
 
     setup->NodeId = NodeId;
     setup->CpuManager = CreateCpuManagerConfig(systemConfig, appData);
@@ -1378,9 +1399,6 @@ void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* se
 #endif
 
     nodeWardenConfig->StartupConfigYaml = Config.GetStartupConfigYaml();
-    nodeWardenConfig->StartupStorageYaml = Config.HasStartupStorageYaml()
-        ? std::make_optional(Config.GetStartupStorageYaml())
-        : std::nullopt;
 
     ObtainTenantKey(&nodeWardenConfig->TenantKey, Config.GetKeyConfig());
     ObtainStaticKey(&nodeWardenConfig->StaticKey);
@@ -1449,8 +1467,10 @@ void TStateStorageServiceInitializer::InitializeServices(NActors::TActorSystemSe
 
 // TLocalServiceInitializer
 
-TLocalServiceInitializer::TLocalServiceInitializer(const TKikimrRunConfig& runConfig)
+TLocalServiceInitializer::TLocalServiceInitializer(const TKikimrRunConfig& runConfig,
+    TServiceInitializersList& initializers)
     : IKikimrServicesInitializer(runConfig)
+    , Initializers(initializers)
 {}
 
 void TLocalServiceInitializer::InitializeServices(
@@ -1470,16 +1490,12 @@ void TLocalServiceInitializer::InitializeServices(
         tabletAvailabilities.emplace(availability.GetType(), availability);
     }
 
-    auto addToLocalConfig = [&localConfig, &tabletAvailabilities, tabletPool = appData->SystemPoolId](TTabletTypes::EType tabletType,
+    auto addToLocalConfig = [&localConfig, tabletPool = appData->SystemPoolId](TTabletTypes::EType tabletType,
                                                                                                       TTabletSetupInfo::TTabletCreationFunc op,
                                                                                                       NActors::TMailboxType::EType mailboxType,
                                                                                                       ui32 poolId) {
-        auto availIt = tabletAvailabilities.find(tabletType);
-        auto localIt = localConfig->TabletClassInfo.emplace(tabletType, new TTabletSetupInfo(op, mailboxType, poolId, TMailboxType::ReadAsFilled, tabletPool)).first;
-        if (availIt != tabletAvailabilities.end()) {
-            localIt->second.MaxCount = availIt->second.GetMaxCount();
-            localIt->second.Priority = availIt->second.GetPriority();
-        }
+        localConfig->TabletClassInfo.emplace(tabletType,
+            new TTabletSetupInfo(op, mailboxType, poolId, TMailboxType::ReadAsFilled, tabletPool));
     };
 
     addToLocalConfig(TTabletTypes::SchemeShard, &CreateFlatTxSchemeShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
@@ -1494,7 +1510,6 @@ void TLocalServiceInitializer::InitializeServices(
     addToLocalConfig(TTabletTypes::SysViewProcessor, &NSysView::CreateSysViewProcessor, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::TestShard, &NTestShard::CreateTestShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::NbsLoadTablet, &NKikimr::NNbsDbgLike::CreateNbsDbgLikeLoadTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::ColumnShard, &CreateColumnShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::SequenceShard, &NSequenceShard::CreateSequenceShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::ReplicationController, &NReplication::CreateController, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BlobDepot, &NBlobDepot::CreateBlobDepot, TMailboxType::ReadAsFilled, appData->UserPoolId);
@@ -1507,6 +1522,15 @@ void TLocalServiceInitializer::InitializeServices(
     addToLocalConfig(TTabletTypes::BlockStorePartitionDirect, &NYdb::NBS::NBlockStore::NStorage::NPartitionDirect::CreatePartitionTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::DbsController, &NYdb::NBS::NBlockStore::NStorage::NDbsController::CreateDbsControllerTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
 #endif
+
+    Initializers.RegisterTablets(localConfig.Get(), appData);
+    for (const auto& [tabletType, availability] : tabletAvailabilities) {
+        auto it = localConfig->TabletClassInfo.find(tabletType);
+        if (it != localConfig->TabletClassInfo.end()) {
+            it->second.MaxCount = availability.GetMaxCount();
+            it->second.Priority = availability.GetPriority();
+        }
+    }
 
     if (Config.GetShutdownConfig().HasDrainTimeoutSeconds()) {
         localConfig->DrainNodeTimeout = TDuration::Seconds(Config.GetShutdownConfig().GetDrainTimeoutSeconds());
@@ -1546,24 +1570,6 @@ void TSharedCacheInitializer::InitializeServices(
     auto* actor = NSharedCache::CreateSharedPageCache(config, appData->Counters);
     setup->LocalServices.emplace_back(NSharedCache::MakeSharedPageCacheId(0),
         TActorSetupCmd(actor, TMailboxType::ReadAsFilled, appData->UserPoolId));
-}
-
-// TBlobCacheInitializer
-
-TBlobCacheInitializer::TBlobCacheInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TBlobCacheInitializer::InitializeServices(
-        NActors::TActorSystemSetup* setup,
-        const NKikimr::TAppData* appData) {
-
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> blobCacheGroup = tabletGroup->GetSubgroup("type", "BLOB_CACHE");
-
-    const NBlobCache::TBlobCacheSettings settings = NBlobCache::TBlobCacheSettings::FromProto(Config.GetBlobCacheConfig());
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(NBlobCache::MakeBlobCacheServiceId(),
-        TActorSetupCmd(NBlobCache::CreateBlobCache(settings, blobCacheGroup), TMailboxType::ReadAsFilled, appData->UserPoolId)));
 }
 
 // TLoggerInitializer
@@ -2593,312 +2599,6 @@ void TQuoterServiceInitializer::InitializeServices(NActors::TActorSystemSetup* s
     );
 }
 
-TScanGroupedMemoryLimiterInitializer::TScanGroupedMemoryLimiterInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
-}
-
-void TScanGroupedMemoryLimiterInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    NOlap::NGroupedMemoryManager::TConfig serviceConfig;
-    if (Config.GetScanGroupedMemoryLimiterConfig().GetCountBuckets() == 0) {
-        Config.MutableScanGroupedMemoryLimiterConfig()->SetCountBuckets(10);
-    }
-    Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto(Config.GetScanGroupedMemoryLimiterConfig()),
-        "invalid ScanGroupedMemoryLimiterConfig: %s", Config.GetScanGroupedMemoryLimiterConfig().ShortDebugString().c_str());
-
-    if (serviceConfig.IsEnabled()) {
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_SCAN_GROUPED_MEMORY_LIMITER");
-
-        auto service = NOlap::NGroupedMemoryManager::TScanMemoryLimiterOperator::CreateService(serviceConfig, countersGroup);
-
-        setup->LocalServices.push_back(std::make_pair(
-            NOlap::NGroupedMemoryManager::TScanMemoryLimiterOperator::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-    }
-}
-
-TCompGroupedMemoryLimiterInitializer::TCompGroupedMemoryLimiterInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
-}
-
-void TCompGroupedMemoryLimiterInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    NOlap::NGroupedMemoryManager::TConfig serviceConfig;
-    if (Config.GetCompGroupedMemoryLimiterConfig().GetCountBuckets() == 0) {
-        Config.MutableCompGroupedMemoryLimiterConfig()->SetCountBuckets(1);
-    }
-    Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto(Config.GetCompGroupedMemoryLimiterConfig()),
-        "invalid CompGroupedMemoryLimiterConfig: %s", Config.GetCompGroupedMemoryLimiterConfig().ShortDebugString().c_str());
-
-    if (serviceConfig.IsEnabled()) {
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_COMP_GROUPED_MEMORY_LIMITER");
-
-        auto service = NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::CreateService(serviceConfig, countersGroup);
-
-        setup->LocalServices.push_back(std::make_pair(NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-    }
-}
-
-TDeduplicationGroupedMemoryLimiterInitializer::TDeduplicationGroupedMemoryLimiterInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{
-}
-
-void TDeduplicationGroupedMemoryLimiterInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    NOlap::NGroupedMemoryManager::TConfig serviceConfig;
-    if (Config.GetDeduplicationGroupedMemoryLimiterConfig().GetCountBuckets() == 0) {
-        Config.MutableDeduplicationGroupedMemoryLimiterConfig()->SetCountBuckets(1);
-    }
-    Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto(Config.GetDeduplicationGroupedMemoryLimiterConfig()),
-        "invalid DeduplicationGroupedMemoryLimiterConfig: %s", Config.GetDeduplicationGroupedMemoryLimiterConfig().ShortDebugString().c_str());
-
-    if (serviceConfig.IsEnabled()) {
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_DEDU_GROUPED_MEMORY_LIMITER");
-
-        auto service = NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::CreateService(serviceConfig, countersGroup);
-
-        setup->LocalServices.push_back(std::make_pair(NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-    }
-}
-
-TCompDiskLimiterInitializer::TCompDiskLimiterInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
-}
-
-void TCompDiskLimiterInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    NLimiter::TConfig serviceConfig;
-    Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto<NLimiter::TCompDiskLimiterPolicy>(Config.GetCompDiskLimiterConfig()));
-
-    if (serviceConfig.IsEnabled()) {
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_COMP_DISK_LIMITER");
-
-        auto service = NLimiter::CreateService<NLimiter::TCompDiskLimiterPolicy>(serviceConfig, countersGroup);
-
-        setup->LocalServices.push_back(std::make_pair(
-            NLimiter::TCompDiskOperator::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-    }
-}
-
-TCompPrioritiesInitializer::TCompPrioritiesInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
-}
-
-void TCompPrioritiesInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    NPrioritiesQueue::TConfig serviceConfig;
-    if (Config.HasCompPrioritiesConfig()) {
-        Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto(Config.GetCompPrioritiesConfig()));
-    }
-
-    if (serviceConfig.IsEnabled()) {
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorGroup = tabletGroup->GetSubgroup("type", "TX_COMP_PRIORITIES");
-
-        auto service = NPrioritiesQueue::CreateService<NPrioritiesQueue::TCompConveyorPolicy>(serviceConfig, conveyorGroup);
-
-        setup->LocalServices.push_back(std::make_pair(
-            NPrioritiesQueue::TCompServiceOperator::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-    }
-}
-
-TGeneralCachePortionsMetadataInitializer::TGeneralCachePortionsMetadataInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
-}
-
-void TGeneralCachePortionsMetadataInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    const auto serviceConfig = NOlap::NGeneralCache::BuildCacheConfig("portions metadata cache", Config.GetPortionsMetadataCache(),
-        appData->FeatureFlags.GetEnableCsGeneralCacheConsumerWeights(), true);
-
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorGroup = tabletGroup->GetSubgroup("type", "TX_GENERAL_CACHE_PORTIONS_METADATA");
-
-    auto service = NGeneralCache::CreateService<NOlap::NGeneralCache::TPortionsMetadataCachePolicy>(serviceConfig, conveyorGroup);
-
-    setup->LocalServices.push_back(
-        std::make_pair(NGeneralCache::TServiceOperator<NOlap::NGeneralCache::TPortionsMetadataCachePolicy>::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-TGeneralCacheColumnDataInitializer::TGeneralCacheColumnDataInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{
-}
-
-void TGeneralCacheColumnDataInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    const auto serviceConfig = NOlap::NGeneralCache::BuildCacheConfig("column data cache", Config.GetColumnDataCache(),
-        appData->FeatureFlags.GetEnableCsGeneralCacheConsumerWeights(), false);
-
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorGroup = tabletGroup->GetSubgroup("type", "TX_GENERAL_CACHE_COLUMN_DATA");
-
-    auto service = NGeneralCache::CreateService<NOlap::NGeneralCache::TColumnDataCachePolicy>(serviceConfig, conveyorGroup);
-
-    setup->LocalServices.push_back(
-        std::make_pair(NGeneralCache::TServiceOperator<NOlap::NGeneralCache::TColumnDataCachePolicy>::MakeServiceId(NodeId),
-            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-
-TCompositeConveyorInitializer::TCompositeConveyorInitializer(const TKikimrRunConfig& runConfig)
-	: IKikimrServicesInitializer(runConfig) {
-}
-
-void TCompositeConveyorInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    const NKikimrConfig::TCompositeConveyorConfig protoConfig = [&]() {
-        NKikimrConfig::TCompositeConveyorConfig result;
-        if (Config.HasCompConveyorConfig()) {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Compaction));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Compaction));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Compaction));
-            protoLink.SetWeight(1);
-            if (Config.GetCompConveyorConfig().HasWorkersCountDouble()) {
-                protoWorkersPool.SetWorkersCount(Config.GetCompConveyorConfig().GetWorkersCountDouble());
-            } else if (Config.GetCompConveyorConfig().HasWorkersCount()) {
-                protoWorkersPool.SetWorkersCount(Config.GetCompConveyorConfig().GetWorkersCount());
-            } else if (Config.GetCompConveyorConfig().HasDefaultFractionOfThreadsCount()) {
-                protoWorkersPool.SetDefaultFractionOfThreadsCount(Config.GetCompConveyorConfig().GetDefaultFractionOfThreadsCount());
-            } else {
-                protoWorkersPool.SetDefaultFractionOfThreadsCount(0.33);
-            }
-        } else {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Compaction));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Compaction));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Compaction));
-            protoLink.SetWeight(1);
-            protoWorkersPool.SetDefaultFractionOfThreadsCount(0.33);
-            protoWorkersPool.SetMaxBatchSize(1);
-        }
-
-        if (Config.HasInsertConveyorConfig()) {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Insert));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Insert));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Insert));
-            protoLink.SetWeight(1);
-            if (Config.GetInsertConveyorConfig().HasWorkersCountDouble()) {
-                protoWorkersPool.SetWorkersCount(Config.GetInsertConveyorConfig().GetWorkersCountDouble());
-            } else if (Config.GetInsertConveyorConfig().HasWorkersCount()) {
-                protoWorkersPool.SetWorkersCount(Config.GetInsertConveyorConfig().GetWorkersCount());
-            } else if (Config.GetInsertConveyorConfig().HasDefaultFractionOfThreadsCount()) {
-                protoWorkersPool.SetDefaultFractionOfThreadsCount(Config.GetInsertConveyorConfig().GetDefaultFractionOfThreadsCount());
-            } else {
-                protoWorkersPool.SetDefaultFractionOfThreadsCount(0.2);
-            }
-        } else {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Insert));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Insert));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Insert));
-            protoLink.SetWeight(1);
-            protoWorkersPool.SetDefaultFractionOfThreadsCount(0.2);
-            protoWorkersPool.SetMaxBatchSize(1);
-        }
-        if (Config.HasScanConveyorConfig()) {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Scan));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Scan));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Scan));
-            protoLink.SetWeight(1);
-            if (Config.GetScanConveyorConfig().HasWorkersCountDouble()) {
-                protoWorkersPool.SetWorkersCount(Config.GetScanConveyorConfig().GetWorkersCountDouble());
-            } else if (Config.GetScanConveyorConfig().HasWorkersCount()) {
-                protoWorkersPool.SetWorkersCount(Config.GetScanConveyorConfig().GetWorkersCount());
-            } else if (Config.GetScanConveyorConfig().HasDefaultFractionOfThreadsCount()) {
-                protoWorkersPool.SetDefaultFractionOfThreadsCount(Config.GetScanConveyorConfig().GetDefaultFractionOfThreadsCount());
-            } else {
-                protoWorkersPool.SetDefaultFractionOfThreadsCount(0.4);
-            }
-        } else {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Scan));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Scan));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Scan));
-            protoLink.SetWeight(1);
-            protoWorkersPool.SetDefaultFractionOfThreadsCount(0.4);
-        }
-
-        {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Deduplication));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Deduplication));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Deduplication));
-            protoLink.SetWeight(1);
-            protoWorkersPool.SetDefaultFractionOfThreadsCount(0.3);
-        }
-
-        {
-            NKikimrConfig::TCompositeConveyorConfig::TCategory& protoCategory = *result.AddCategories();
-            protoCategory.SetName(::ToString(NConveyorComposite::ESpecialTaskCategory::Normalizer));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkersPool& protoWorkersPool = *result.AddWorkerPools();
-            protoWorkersPool.SetName("WP::" + ::ToString(NConveyorComposite::ESpecialTaskCategory::Normalizer));
-            NKikimrConfig::TCompositeConveyorConfig::TWorkerPoolCategoryLink& protoLink = *protoWorkersPool.AddLinks();
-            protoLink.SetCategory(::ToString(NConveyorComposite::ESpecialTaskCategory::Normalizer));
-            protoLink.SetWeight(1);
-            protoWorkersPool.SetDefaultFractionOfThreadsCount(0.33);
-        }
-
-        if (!Config.HasCompositeConveyorConfig()) {
-            return result;
-        }
-        auto overlaid = NConveyorComposite::NConfig::TConfig::OverlayYamlOnDefaults(result, Config.GetCompositeConveyorConfig());
-        if (overlaid.IsFail()) {
-            YDB_LOG_ERROR("Cannot overlay composite conveyor config",
-                {"error", overlaid.GetErrorMessage()},
-                {"action", "keeping synthesized composite conveyor defaults"});
-            return result;
-        }
-        return overlaid.DetachResult();
-    }();
-
-    auto serviceConfig = NConveyorComposite::NConfig::TConfig::BuildFromProto(protoConfig);
-    if (serviceConfig.IsFail()) {
-        YDB_LOG_ERROR("",
-            {"error", "cannot parse composite conveyor config"},
-            {"action", "default_usage"},
-            {"serviceConfigError", serviceConfig.GetErrorMessage()},
-            {"default", NConveyorComposite::NConfig::TConfig::BuildDefault().DebugString()});
-        serviceConfig = NConveyorComposite::NConfig::TConfig::BuildDefault();
-    }
-    YDB_LOG_VERIFY(!serviceConfig.IsFail());
-
-    if (serviceConfig->IsEnabled()) {
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-        TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorGroup = tabletGroup->GetSubgroup("type", "TX_COMPOSITE_CONVEYOR");
-
-        const auto registerService = [&](const ui32 poolId, bool useBatchPool) {
-            auto poolConveyorGroup = conveyorGroup->GetSubgroup("actor_system_pool_id", ::ToString(poolId));
-            auto service = NConveyorComposite::CreateService(*serviceConfig, poolConveyorGroup);
-            setup->LocalServices.push_back(std::make_pair(
-                NConveyorComposite::TServiceOperator::MakeServiceId(NodeId, useBatchPool),
-                TActorSetupCmd(service, TMailboxType::HTSwap, poolId)));
-        };
-
-        registerService(appData->UserPoolId, false);
-        registerService(appData->BatchPoolId, true);
-    }
-}
-
 TMetadataProviderInitializer::TMetadataProviderInitializer(const TKikimrRunConfig& runConfig)
     : IKikimrServicesInitializer(runConfig) {
 }
@@ -2987,29 +2687,6 @@ void TTxProxyInitializer::InitializeServices(TActorSystemSetup *setup,
             TActorSetupCmd(CreateTxProxy(CollectAllAllocatorsFromAllDomains(appData)), TMailboxType::ReadAsFilled, appData->UserPoolId)));
 }
 
-TLongTxServiceInitializer::TLongTxServiceInitializer(const TKikimrRunConfig &runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{
-}
-
-void TLongTxServiceInitializer::InitializeServices(TActorSystemSetup *setup,
-                                                   const TAppData *appData)
-{
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> longTxGroup = tabletGroup->GetSubgroup("type", "LONG_TX");
-
-    auto counters = MakeIntrusive<NLongTxService::TLongTxServiceCounters>(longTxGroup);
-
-    NLongTxService::TLongTxServiceSettings settings{
-        .Counters = counters,
-    };
-
-    auto* actor = NLongTxService::CreateLongTxService(settings);
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
-            NLongTxService::MakeLongTxServiceID(NodeId),
-            TActorSetupCmd(actor, TMailboxType::ReadAsFilled, appData->UserPoolId)));
-}
-
 TSequenceProxyServiceInitializer::TSequenceProxyServiceInitializer(const TKikimrRunConfig &runConfig)
     : IKikimrServicesInitializer(runConfig)
 {
@@ -3066,18 +2743,6 @@ void TSqsServiceInitializer::InitializeServices(NActors::TActorSystemSetup* setu
         Factories->SqsAuthFactory->Initialize(
             setup->LocalServices, *appData, Config.GetSqsConfig());
     }
-}
-
-
-THttpProxyServiceInitializer::THttpProxyServiceInitializer(const TKikimrRunConfig& runConfig, const std::shared_ptr<TModuleFactories>& factories)
-    : IKikimrServicesInitializer(runConfig)
-    , Factories(factories)
-{
-}
-
-void THttpProxyServiceInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    Factories->DataStreamsAuthFactory->Initialize(
-        setup->LocalServices, *appData, Config.GetHttpProxyConfig(), Config.GetGRpcConfig());
 }
 
 
@@ -3421,30 +3086,6 @@ TAwsApiInitializer::TAwsApiInitializer(IGlobalObjectStorage& globalObjects)
 void TAwsApiInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
     Y_UNUSED(setup);
     GlobalObjects.AddGlobalObject(std::make_shared<TAwsApiGuard>(appData->AwsClientConfig));
-}
-
-TOverloadManagerInitializer::TOverloadManagerInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
-}
-
-void TOverloadManagerInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "CS_OVERLOAD_MANAGER");
-
-    setup->LocalServices.push_back(std::make_pair(NColumnShard::NOverload::TOverloadManagerServiceOperator::MakeServiceId(),
-        TActorSetupCmd(NColumnShard::NOverload::TOverloadManagerServiceOperator::CreateService(countersGroup), TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-TFlowControlManagerInitializer::TFlowControlManagerInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig) {
-}
-
-void TFlowControlManagerInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup =
-        NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::BuildCountersGroup(appData->Counters);
-
-    setup->LocalServices.push_back(std::make_pair(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::MakeServiceId(NodeId),
-        TActorSetupCmd(NColumnShard::NFlowControl::TFlowControlManagerServiceOperator::CreateService(countersGroup), TMailboxType::HTSwap, appData->UserPoolId)));
 }
 
 #if defined(YDB_EMBEDDED_NBS_ENABLED)

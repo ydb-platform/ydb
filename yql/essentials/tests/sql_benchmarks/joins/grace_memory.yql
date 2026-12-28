@@ -1,0 +1,14 @@
+$input = YQL::Self(AsAtom('0'));
+$flow = YQL::ExpandMap(YQL::ToFlow($input), ($row) -> ($row.key));
+
+$result = YQL::GraceSelfJoinCore(
+    $flow, AsAtom('Inner'), AsTuple(AsAtom('0')), AsTuple(AsAtom('0')),
+    AsTuple(AsAtom('0'), AsAtom('0')), AsTuple(),
+    AsTuple(), AsTuple(), AsTuple()
+);
+
+SELECT
+    *
+FROM
+    AS_TABLE(YQL::ForwardList(YQL::NarrowMap($result, ($left) -> (AsStruct($left AS value)))))
+;

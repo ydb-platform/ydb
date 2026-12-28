@@ -739,6 +739,18 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     if (opts.MaxStoredIndexBuilds_) {
         app.SchemeShardConfig.SetMaxStoredIndexBuilds(*opts.MaxStoredIndexBuilds_);
     }
+    if (opts.BuildIndexMaxBatchRows_) {
+        app.SchemeShardConfig.SetBuildIndexMaxBatchRows(*opts.BuildIndexMaxBatchRows_);
+    }
+    if (opts.BuildIndexMaxBatchBytes_) {
+        app.SchemeShardConfig.SetBuildIndexMaxBatchBytes(*opts.BuildIndexMaxBatchBytes_);
+    }
+    if (opts.BuildColumnsMaxBatchRows_) {
+        app.SchemeShardConfig.SetBuildColumnsMaxBatchRows(*opts.BuildColumnsMaxBatchRows_);
+    }
+    if (opts.BuildColumnsMaxBatchBytes_) {
+        app.SchemeShardConfig.SetBuildColumnsMaxBatchBytes(*opts.BuildColumnsMaxBatchBytes_);
+    }
 
     // graph settings
     if (opts.GraphBackendType_) {
@@ -1015,7 +1027,7 @@ void NSchemeShardUT_Private::TTestEnv::TestWaitTabletDeletion(NActors::TTestActo
 
     for (ui64 tabletId : tabletIds) {
         Cerr << "wait until " << tabletId << " is deleted" << Endl;
-        auto ev = new TEvFakeHive::TEvSubscribeToTabletDeletion(tabletId);
+        auto ev = NActors::NewEvent<TEvFakeHive::TEvSubscribeToTabletDeletion>(tabletId);
         ForwardToTablet(runtime, hive, sender, ev);
     }
 
@@ -1041,7 +1053,7 @@ void NSchemeShardUT_Private::TTestEnv::TestWaitShardDeletion(NActors::TTestActor
 
     for (auto shardIdx : shardIds) {
         Cerr << "Waiting until shard idx " << shardIdx << " is deleted" << Endl;
-        auto ev = new TEvPrivate::TEvSubscribeToShardDeletion(shardIdx);
+        auto ev = NActors::NewEvent<TEvPrivate::TEvSubscribeToShardDeletion>(shardIdx);
         ForwardToTablet(runtime, schemeShard, sender, ev);
     }
 
@@ -1102,7 +1114,7 @@ void NSchemeShardUT_Private::TTestEnv::WaitForExtSubdomainCleanup(NActors::TTest
 
 void NSchemeShardUT_Private::TTestEnv::SimulateSleep(NActors::TTestActorRuntime &runtime, TDuration duration) {
     auto sender = runtime.AllocateEdgeActor();
-    runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+    runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
     runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
 }
 
@@ -1137,8 +1149,7 @@ void NSchemeShardUT_Private::TTestEnv::TestServerlessComputeResourcesModeInHive(
     const TSubDomainKey subdomainKey(pathDescr.GetDomainDescription().GetDomainKey());
 
     const TActorId sender = runtime.AllocateEdgeActor();
-    auto ev = MakeHolder<TEvFakeHive::TEvRequestDomainInfo>(subdomainKey);
-    ForwardToTablet(runtime, hive, sender, ev.Release());
+    ForwardToTablet(runtime, hive, sender, NActors::NewEvent<TEvFakeHive::TEvRequestDomainInfo>(subdomainKey));
 
     const auto event = runtime.GrabEdgeEvent<TEvFakeHive::TEvRequestDomainInfoReply>(sender);
     UNIT_ASSERT(event);

@@ -110,6 +110,10 @@ struct TServerConfig
     std::vector<TServerAddressConfigPtr> Addresses;
     THashMap<std::string, NYTree::INodePtr> GrpcArguments;
 
+    //! Overrides native gRPC deadline checks on the server when set.
+    //! Set to false to let YT RPC enforce the server-side deadline.
+    std::optional<bool> EnableGrpcDeadlineTracker;
+
     REGISTER_YSON_STRUCT(TServerConfig);
 
     static void Register(TRegistrar registrar);

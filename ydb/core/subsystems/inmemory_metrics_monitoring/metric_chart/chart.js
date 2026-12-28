@@ -26,6 +26,14 @@ export function chartPointAt(series,time){
  if(series.step)return a?series.points[a-1]:null;
  const p=series.points[a-1],q=series.points[a];return !p?q:!q?p:time-p.time<=q.time-time?p:q;
 }
+function zeroCrossing(a,b){
+ if(a.time>=b.time||!((a.value>0&&b.value<0)||(a.value<0&&b.value>0)))return;
+ const duration=b.time-a.time,time=a.time+duration/(1-b.value/a.value);
+ if(time>a.time&&time<b.time)return time;
+ // A fractional millisecond can round to an epoch timestamp. Keep the zero inside the segment.
+ const inset=Math.min(duration/2,Math.max(1,Math.abs(time))*Number.EPSILON);
+ return time<=a.time?a.time+inset:b.time-inset;
+}
 // Interpolate sampled lines and preserve discontinuities of on-change lines.
 function sampleAt(series,time,before=false){
  const points=series.points;let a=0,b=points.length;
@@ -35,6 +43,8 @@ function sampleAt(series,time,before=false){
  if(next?.time===time)return next.value;
  if(previous?.time===time)return previous.value;
  if(!previous||!next||previous.value===null||next.value===null)return null;
+ // Recomputing a value at a fractional timestamp can leave a nonzero rounding residual.
+ if(series.type==='area'&&time===zeroCrossing(previous,next))return 0;
  return previous.value+(next.value-previous.value)*(time-previous.time)/(next.time-previous.time);
 }
 function stackBase(areas,index,time,value,before=false){
@@ -43,7 +53,17 @@ function stackBase(areas,index,time,value,before=false){
 // Yagr requires a shared timeline. Duplicate timestamps preserve both sides of
 // discontinuities in stacked layers, including explicit null gaps.
 export function prepareChartKitSeries(series,begin,end){
- const allTimes=[...new Set([begin,end,...series.flatMap(s=>s.points.filter(p=>p.time>=begin&&p.time<=end).map(p=>p.time))])].sort((a,b)=>a-b);
+ const grid=new Set([begin,end]);
+ for(const s of series){
+  for(const [i,p] of s.points.entries()){
+   if(p.time>=begin&&p.time<=end)grid.add(p.time);
+   if(i&&!s.step&&s.type==='area'){
+    const crossing=zeroCrossing(s.points[i-1],p);
+    if(crossing>=begin&&crossing<=end)grid.add(crossing);
+   }
+  }
+ }
+ const allTimes=[...grid].sort((a,b)=>a-b);
  // Bound aligned cells, not only source samples: unrelated timestamps would
  // otherwise multiply each retained history by every other history's length.
  const graphCount=series.reduce((count,s)=>count+(s.type==='area'?2*(Number(s.points.some(p=>p.value!==null&&p.value>=0))+Number(s.points.some(p=>p.value<0))):2),0);
@@ -59,12 +79,15 @@ export function prepareChartKitSeries(series,begin,end){
  for(const s of series){
   const common={id:s.key,name:s.display,color:s.color,spanGaps:false,interpolation:s.step?'left':'linear',showInLegend:false,showInTooltip:false};
   if(s.type==='area'){
-   const samples=align(s).map((value,i)=>{const stack=value<0?negativeBase:positive,base=stack[i];if(value!==null)stack[i]+=value;return {value,base,top:value===null?null:stack[i]};});
+   const values=align(s);
    for(const negative of [false,true]){
-    if(!samples.some(p=>p.value!==null&&(p.value<0)===negative))continue;
-    const top=graphs.length,sign=p=>p.value!==null&&(p.value<0)===negative;
-    graphs.push({...common,id:s.key+':'+negative+':top',color:s.width===undefined?'transparent':s.color,lineWidth:s.width??0,width:s.width??0,data:samples.map(p=>sign(p)?p.top:null)});
-    graphs.push({...common,id:s.key+':'+negative+':base',color:'transparent',data:samples.map(p=>sign(p)?p.base:null)});
+    if(!values.some(v=>v!==null&&(v<0)===negative))continue;
+    // A sampled zero closes both bands, each at its own stack base.
+    const stack=negative?negativeBase:positive,top=graphs.length;
+    const base=values.map((v,i)=>v!==null&&((v<0)===negative||(!s.step&&v===0))?stack[i]:null);
+    const data=base.map((v,i)=>v===null?null:stack[i]+=values[i]);
+    graphs.push({...common,id:s.key+':'+negative+':top',color:s.width===undefined?'transparent':s.color,lineWidth:s.width??0,width:s.width??0,data});
+    graphs.push({...common,id:s.key+':'+negative+':base',color:'transparent',data:base});
     pairs.push({top,base:top+1,negative,color:s.width!==undefined&&/^#[0-9a-f]{6}$/i.test(s.color)?s.color+'59':s.color});
    }
   }else{
@@ -85,7 +108,7 @@ export function seriesStats(s,begin,end){
   else if(valid.length)avg=valid.reduce((a,p)=>a+p.value,0)/valid.length;
   const valueAtEnd=s.step?chartPointAt(s,end):pts.at(-1);
   // Include the predecessor in step statistics only when it covers the selected interval.
-  let exact=valid.map(p=>p.raw);if(s.step&&withinStepHistory(s,begin)){const prev=s.points.filter(p=>p.time<begin).at(-1);if(prev&&prev.value!==null){exact.push(prev.raw);}}
+  let exact=valid.map(p=>p.raw);if(s.step&&withinStepHistory(s,begin)&&pts[0]?.time!==begin){const prev=s.points.filter(p=>p.time<begin).at(-1);if(prev&&prev.value!==null){exact.push(prev.raw);}}
   exact.sort((a,b)=>{if(/^-?\d+$/.test(a)&&/^-?\d+$/.test(b)){const x=BigInt(a),y=BigInt(b);return x<y?-1:x>y?1:0;}return Number(a)-Number(b);});
   return {last:valueAtEnd&&valueAtEnd.value!==null?valueAtEnd.raw:null,min:exact.length?exact[0]:null,max:exact.length?exact.at(-1):null,avg,count:pts.length};
  }
@@ -99,9 +122,20 @@ export function createMetricChartCursorGroup(){
   update(source,time){for(const chart of charts)if(chart!==source)chart.setCursor(time,{replacePinned:true});},
  };
 }
+// Milliseconds are shown when axis ticks are closer than one second; the tooltip follows the last tick step.
+const MILLISECOND_TICK_MS=1000;
+const timeOptions=ms=>ms?{hour:'numeric',minute:'numeric',second:'numeric',fractionalSecondDigits:3}:undefined;
+const tickStep=ticks=>ticks.length>1?Math.min(...ticks.slice(1).map((t,i)=>t-ticks[i])):Infinity;
+function formatAxisTime(time,step){const ms=step<MILLISECOND_TICK_MS;return new Date(ms?Math.round(time):Math.floor(time)).toLocaleTimeString(undefined,timeOptions(ms));}
+function formatTooltipTime(time,step){const ms=step<MILLISECOND_TICK_MS,options=timeOptions(ms);return new Date(ms?Math.round(time):Math.floor(time)).toLocaleString(undefined,options&&{year:'numeric',month:'numeric',day:'numeric',...options});}
 export function createMetricChart(chart,options={}){
  const hidden=new Set();
- if(!document.querySelector('link[data-metric-chartkit]')){const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./chartkit.css',import.meta.url).href;link.dataset.metricChartkit='';document.head.append(link);}
+ if(!document.querySelector('link[data-metric-chartkit]')){
+  const link=document.createElement('link');link.rel='stylesheet';link.href=new URL('./chartkit.css',import.meta.url).href;link.dataset.metricChartkit='';
+  // A failed link must not prevent a later chart from loading the stylesheet.
+  link.addEventListener('error',()=>link.remove(),{once:true});
+  document.head.append(link);
+ }
  let unmount=null,generation=0;
  let settings={...defaultChartSettings,...options.settings};
  const format=value=>formatMetricValue(value,settings);
@@ -117,6 +151,7 @@ export function createMetricChart(chart,options={}){
   tooltipLayer?.remove();tooltipLayer=null;drawCursor=()=>{};cursorPinned=false;releaseTooltip=()=>{};
   chart.replaceChildren();
   const {begin,end,title,emptyText}=data;
+  let lastTickStep=Infinity; // tooltip precision follows the ticks of this rendering
   const active=data.series.filter(s=>!hidden.has(s.key)).map(s=>({...s,type:s.type||settings.type,fill:s.fill??settings.fill,display:formatSeriesName(s,s.format??settings.format)}));
   const areas=active.filter(s=>s.type==='area'),prepared=prepareChartKitSeries(active,begin,end);
   if(!prepared.hasValues){chart.append(text('div',data.series.length&&!active.length?'No visible series. Select rows in the legend.':emptyText||'No retained numeric samples in this interval','ymc-empty'));renderLegend();return;}
@@ -133,7 +168,7 @@ export function createMetricChart(chart,options={}){
     libraryConfig:{
      chart:{size:{height:H,padding:[20,20,0,0]},timeMultiplier:1,select:{zoom:false}},
      scales:{x:{range:()=>[begin,end]},y:{range:()=>[lo,hi]}},
-     axes:{x:{font:'12px Arial',size:45,values:(_,ticks)=>ticks.map(t=>new Date(t).toLocaleTimeString())},y:{font:'12px Arial',size:axisWidth,values:(_,ticks)=>ticks.map(format)}},
+     axes:{x:{font:'12px Arial',size:45,values:(_,ticks)=>{lastTickStep=tickStep(ticks);return ticks.map(t=>formatAxisTime(t,lastTickStep));}},y:{font:'12px Arial',size:axisWidth,values:(_,ticks)=>ticks.map(format)}},
      bands:prepared.bands,legend:{show:false},tooltip:{show:false},markers:{show:false},cursor:{x:{visible:false},y:{visible:false},maxMarkers:0},
     },
    },widget=>{
@@ -159,7 +194,7 @@ export function createMetricChart(chart,options={}){
   const setPinned=value=>{pinned=value;cursorPinned=value;tip.classList.toggle('ymc-tooltip-pinned',value);if(value)options.onPin?.();const hint=tip.querySelector('footer');if(hint)hint.textContent=value?'Pinned. Click the chart again to move the tooltip.':'Click the chart to pin the tooltip.';};
   releaseTooltip=()=>{setPinned(false);tip.hidden=true;};
   function renderTooltip(){
-   const {time,rows,nearest}=tooltipData;tip.replaceChildren();const header=text('header',''),close=text('button','Close');close.type='button';close.setAttribute('aria-label','Close tooltip');close.addEventListener('click',()=>{setPinned(false);tip.hidden=true;cursorTime=null;drawCursor();publishCursor(null);});header.append(text('strong',new Date(time).toLocaleString()),close);tip.append(header);
+   const {time,rows,nearest}=tooltipData;tip.replaceChildren();const header=text('header',''),close=text('button','Close');close.type='button';close.setAttribute('aria-label','Close tooltip');close.addEventListener('click',()=>{setPinned(false);tip.hidden=true;cursorTime=null;drawCursor();publishCursor(null);});header.append(text('strong',formatTooltipTime(time,Number.isFinite(lastTickStep)?lastTickStep:(end-begin)/10)),close);tip.append(header);
    const table=document.createElement('table'),head=document.createElement('thead'),headRow=document.createElement('tr');for(const [key,title] of [['name','Series'],['value','Value']]){const cell=document.createElement('th'),button=text('button',title+(tooltipSort===key?(tooltipDirection<0?' \u2193':' \u2191'):''),'ymc-sort');button.type='button';button.addEventListener('click',()=>{tooltipDirection=tooltipSort===key?-tooltipDirection:key==='value'?-1:1;tooltipSort=key;renderTooltip();});cell.append(button);headRow.append(cell);}head.append(headRow);table.append(head);const body=document.createElement('tbody');
    const ordered=tooltipSort==='series'?rows:[...rows].sort((a,b)=>{if(tooltipSort==='name')return tooltipDirection*(a.series.display).localeCompare(b.series.display);const av=a.point&&a.point.value,bv=b.point&&b.point.value;return av===null?bv===null?0:1:bv===null?-1:tooltipDirection*(av-bv);});
    for(const row of ordered){const tr=document.createElement('tr');if(row.series.key===nearest)tr.className='ymc-tooltip-nearest';const label=text('td',row.series.display),dot=text('span','','ymc-dot');dot.style.background=row.series.color;label.prepend(dot);tr.append(label,text('td',row.point&&row.point.value!==null?format(row.point.raw):'\u2014'));body.append(tr);}table.append(body);

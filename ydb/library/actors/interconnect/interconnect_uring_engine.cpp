@@ -1267,8 +1267,8 @@ namespace NActors {
 
             void IssueMonRequest(ui64 conn, NMon::TEvHttpInfoRes::TPtr ev) {
                 // send this event serializable, otherwise we can get a race
-                SendImpl(conn, std::make_unique<IEventHandle>(TActorId(), TActorId(),
-                    new TEvUringMonRequest(std::move(ev))), nullptr, true);
+                SendImpl(conn, IEventHandle::CreateUnique(TActorId(), TActorId(),
+                    NActors::NewEvent<TEvUringMonRequest>(std::move(ev))), nullptr, true);
             }
 
         private:

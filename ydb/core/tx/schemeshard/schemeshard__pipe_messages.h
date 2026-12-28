@@ -3,6 +3,7 @@
 #include <util/generic/vector.h>
 #include <util/generic/string.h>
 
+#include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/library/actors/util/rc_buf.h>
 #include <ydb/library/actors/util/rope.h>
 
@@ -21,6 +22,21 @@ struct TPipeMessageFragments {
 inline TRcBuf MakePipeMessageFragment(TString&& data) {
     return TRcBuf(std::move(data));
 }
+
+// A staged datashard proposal plus its pipe routing (destination tablet and
+// shard): wire fragments composing one event, with the round-invariant parts
+// shared by refcount (see the lifecycle comment below). Produced by the
+// tablet-free staged-proposal builders (copy-table, split/merge) and bound via
+// the deferred BindMsgToPipe overload.
+struct TShardProposal {
+    TTabletId TabletId;
+    // Invalid for srcs: their bind cookie rides on the tablet id, so no
+    // shard idx is resolved (a migrated shard's owner must not be
+    // reconstructed). Dst idxs are always local - known without a lookup,
+    // needed for the per-shard partition config fill.
+    TShardIdx ShardIdx = InvalidShardIdx;
+    TPipeMessageFragments Fragments;
+};
 
 // TOperation::TPreSerializedMessage holds, until the first materialization,
 // only the fragment list.

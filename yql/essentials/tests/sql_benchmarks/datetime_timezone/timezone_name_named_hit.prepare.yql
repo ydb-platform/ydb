@@ -1,0 +1,5 @@
+SELECT
+    63us AS value
+FROM
+    Input
+;

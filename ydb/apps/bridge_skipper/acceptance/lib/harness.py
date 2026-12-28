@@ -39,9 +39,12 @@ async def wait(predicate, message, timeout=40):
         last = predicate()
         if asyncio.iscoroutine(last):
             last = await last
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         if last:
             return last
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(min(0.05, remaining))
     raise AssertionError("timed out waiting for %s; last=%r" % (message, last))
 
 
@@ -63,7 +66,7 @@ def http_request(url, method="GET", body=None, headers=None):
             body = json.loads(raw)
         except ValueError:
             body = raw
-        return response.status, body, dict(response.headers)
+        return response.status, body, response.headers
 
 
 class Controller:
@@ -166,18 +169,20 @@ class Controller:
                 error, self.last_state, self.log_path.read_text()[-16000:])) from error
 
     async def stop(self, timeout=8):
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                await asyncio.to_thread(self.process.wait, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                # Stalled-child regressions must never leave a writer behind.
-                self.process.kill()
-                await asyncio.to_thread(self.process.wait, timeout=5)
-                raise AssertionError("skipper failed to stop within %s seconds" % timeout)
-        if self.output:
-            self.output.close()
-            self.output = None
+        try:
+            if self.process is not None and self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    await asyncio.to_thread(self.process.wait, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    # Stalled-child regressions must never leave a writer behind.
+                    self.process.kill()
+                    await asyncio.to_thread(self.process.wait, timeout=5)
+                    raise AssertionError("skipper failed to stop within %s seconds" % timeout)
+        finally:
+            if self.output:
+                self.output.close()
+                self.output = None
 
     def persistent(self):
         return json.loads((self.state_dir / "state.json").read_text())
@@ -229,8 +234,10 @@ class Environment:
             try:
                 await self.controller.stop()
             finally:
-                (self.root / "requestlog.json").write_text(json.dumps(self.events(), indent=2))
-                await self.cluster.stop()
+                try:
+                    (self.root / "requestlog.json").write_text(json.dumps(self.events(), indent=2))
+                finally:
+                    await self.cluster.stop()
         finally:
             self.ports.release()
 
@@ -303,6 +310,10 @@ def assert_mutation(event, generation, update):
     assert event["method"] == BRIDGE_UPDATE, event
     match = re.fullmatch(r"updates=\[(.*)\] quorum=\[\] expected_generation=(\d+)", event["summary"])
     assert match, event
-    observed = dict(item.split("=", 1) for item in match[1].split(", "))
+    observed = {}
+    for item in match[1].split(", "):
+        pile, state = item.split("=", 1)
+        assert pile not in observed, ("duplicate pile update", pile, event)
+        observed[pile] = state
     assert observed == update, event
     assert int(match[2]) == generation, ("pre-send generation", generation, event)

@@ -884,12 +884,12 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto segRemoved = MakeSegment({5});
         auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
             .Ver({100, 1}).AddN(TString("hello"), 25_u64, 30_u64, false, segRemoved)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 10_u64, true, seg1)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 30_u64, true, seg2)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 10_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 30_u64, true, seg2)
             .Finish();
         auto seg3 = MakeSegment({11, 20});
         auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 20_u64, true, seg3)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 20_u64, true, seg3)
             .Finish();
 
         auto partial = TFulltextCompaction(false /* non-final */).Do(part1, {100, 1});
@@ -936,8 +936,8 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto part = NTest::TPartCook(lay, { false, 4096 })
             // non-mergeable update, so only gen==max keys are left for the merge
             .Ver({101, 1}).AddN(TString("hello"), 40_u64, 20_u64, true, segDelta)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 5_u64, true, seg1)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 30_u64, true, seg2)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 5_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 30_u64, true, seg2)
             .Finish();
 
         auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
@@ -972,7 +972,7 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto seg2 = MakeSegment({11, 20});
         auto part = NTest::TPartCook(lay, { false, 4096 })
             .Ver({100, 1}).AddN(TString("hello"), 30_u64, 20_u64, true, seg2)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 10_u64, true, seg1)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 10_u64, true, seg1)
             .Finish();
 
         auto result = TFulltextCompaction(false /* non-final */).Do(part, {100, 1});
@@ -1001,7 +1001,7 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto part1 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(1))
             .Ver({100, 1}).AddN(TString("hello"), 20_u64, 3000_u64, true, segAdded)
             .Ver({100, 1}).AddN(TString("hello"), 30_u64, 40_u64, false, segRemoved)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 40_u64, true, segBase)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 40_u64, true, segBase)
             .Finish();
 
         // MaxSegment = 3 mimics the production 10000-document split
@@ -1029,7 +1029,7 @@ Y_UNIT_TEST_SUITE(TFulltextCompaction) {
         auto segDelta = MakeSegment({40});
         auto part2 = NTest::TPartCook(lay, { false, 4096 }, {}, TEpoch::FromIndex(2))
             .Ver({100, 1}).AddN(TString("hello"), 10_u64, 40_u64, true, segDelta)
-            .Ver({100, 1}).AddN(TString("hello"), UINT64_MAX, 1500_u64, true, segLate)
+            .Ver({100, 1}).AddN(TString("hello"), Max<ui64>(), 1500_u64, true, segLate)
             .Finish();
 
         // After the import (KeepEraseMarkers is reset) a final compaction produces one consistent segment

@@ -60,6 +60,7 @@ class YdbCluster:
         def __init__(self, desc: dict, load_kafka_port: bool = False, *, headers=None):
             ss = desc.get('SystemState', {})
             self.host: str = ss.get('Host', '')
+            self.bridge_pile_name = desc.get('PileName', ss.get('Location', {}).get('BridgePileName'))
             ports = {}
             self.grpc_ports = {'grpc': set(), 'grpcs': set()}
             for endpoint in ss.get('Endpoints', []):

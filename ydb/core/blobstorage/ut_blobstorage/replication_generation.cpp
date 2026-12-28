@@ -138,8 +138,12 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     auto info = env.GetGroupInfo(groupId);
     const auto [recoveringNode, recoveringPDisk, recoveringVSlot] = DecomposeVDiskServiceId(info->GetActorId(0));
     Y_UNUSED(recoveringVSlot);
-    const TString data(128 * 1024, 'R');
+    const TString data = TString(32_KB, 'R') + TString(96_KB, 'S');
     const TLogoBlobID blob(1, 1, 1, 0, data.size(), 0);
+    const ui32 partIdx = info->GetIdxInSubgroup(info->GetVDiskId(0), blob.Hash());
+    UNIT_ASSERT(partIdx < info->Type.TotalPartCount());
+    const TLogoBlobID part(blob, partIdx + 1);
+    const ui32 plannedGeneration = info->GroupGeneration;
     env.PutBlob(groupId, blob, data);
     env.WaitForSync(info, blob);
 
@@ -170,7 +174,18 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
     bool waiterGranted = false;
     bool holdCurrentGenerationStatuses = false;
     TVector<std::unique_ptr<IEventHandle>> currentGenerationStatuses;
+    std::set<ui32> requestedGenerations;
+    bool generationMismatch = false;
+    bool usedReplQueue = false;
     env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGet && queues[replActor].contains(ev->Sender)) {
+            const auto& qos = ev->Get<TEvBlobStorage::TEvVGet>()->Record.GetMsgQoS();
+            const NBackpressure::TQueueClientId client(qos);
+            UNIT_ASSERT(client.IsRepl());
+            UNIT_ASSERT_VALUES_EQUAL(client.GetIdentifier(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(qos.GetExtQueueId(), NKikimrBlobStorage::GetAsyncRead);
+            usedReplQueue = true;
+        }
         if (nodeId != recoveringNode) {
             return true;
         }
@@ -184,7 +199,20 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             currentGenerationStatuses.push_back(std::move(ev));
             return false;
         }
-        if (ev->GetTypeRewrite() == TEvProxyQueueState::EventType) {
+        if (ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+            const auto* msg = ev->Get<TEvBlobStorage::TEvGet>();
+            if (msg->ReplicationTarget) {
+                UNIT_ASSERT_VALUES_EQUAL(*msg->ReplicationTarget, 0);
+                UNIT_ASSERT_VALUES_EQUAL(msg->GetHandleClass, NKikimrBlobStorage::AsyncRead);
+                UNIT_ASSERT_VALUES_EQUAL(msg->QuerySize, 1);
+                UNIT_ASSERT_VALUES_EQUAL(msg->Queries[0].Id, part);
+                UNIT_ASSERT(msg->ForceGroupGeneration);
+                requestedGenerations.insert(*msg->ForceGroupGeneration);
+            }
+        } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvGetResult) {
+            const auto* msg = ev->Get<TEvBlobStorage::TEvGetResult>();
+            generationMismatch |= msg->Status == NKikimrProto::RACE && msg->ResponseSz == 1 && msg->Responses[0].Id == part;
+        } else if (ev->GetTypeRewrite() == TEvProxyQueueState::EventType) {
             const auto* msg = ev->Get<TEvProxyQueueState>();
             queues[ev->Recipient][ev->Sender] = {msg->VDiskId, msg->IsConnected};
         } else if (ev->GetTypeRewrite() == TEvVGenerationChange::EventType && ev->Recipient == replActor) {
@@ -215,6 +243,18 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             env.Sim(TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT_C(predicate(), phase);
+    };
+    auto waitForRecovery = [&] {
+        for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
+            env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
+        }
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(requestedGenerations.contains(plannedGeneration));
+        UNIT_ASSERT(requestedGenerations.contains(info->GroupGeneration));
+        UNIT_ASSERT_C(usedReplQueue, "Peer reads must use the replication scheduler's queues");
+        TDataPartSet parts;
+        info->Type.SplitData(TErasureType::CrcModeNone, data, parts);
+        env.CheckBlob(info->GetActorId(0), info->GetVDiskId(0), part, parts.Parts[partIdx].OwnedString.ConvertToString());
     };
     auto connected = [&] {
         ui32 result = 0;
@@ -282,10 +322,8 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             waitUntil([&] { return tokenQueries == 1; },
                 "The first priority result of the current generation must admit the replication plan");
 
-            env.Runtime->FilterFunction = {};
-            for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
-                env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
-            }
+            waitForRecovery();
+            UNIT_ASSERT_C(generationMismatch, "DSProxy must reject the stale plan while peers are online");
             return;
         }
         waitUntil([&] { return connected() >= info->Type.DataParts(); },
@@ -307,24 +345,24 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
         UNIT_ASSERT_VALUES_EQUAL(resumes, 0);
         waiter = env.Runtime->AllocateEdgeActor(recoveringNode);
         const TActorId broker = MakeBlobStorageReplBrokerID();
-        env.Runtime->Send(new IEventHandle(broker, waiter,
-            new TEvQueryReplToken(recoveringPDisk, 0, false)), recoveringNode);
+        env.Runtime->Send(IEventHandle::Create(broker, waiter,
+            NActors::NewEvent<TEvQueryReplToken>(recoveringPDisk, 0, false)), recoveringNode);
 
         priorityEnabled = true;
         env.Runtime->GetNode(recoveringNode)->AppData->FeatureFlags.SetEnableReplTokenPriority(true);
-        env.Runtime->Send(new IEventHandle(replActor, waiter, new TEvFeatureFlags::TEvChanged), recoveringNode);
+        env.Runtime->Send(IEventHandle::Create(replActor, waiter, NActors::NewEvent<TEvFeatureFlags::TEvChanged>()), recoveringNode);
         // The broker can request a yield before the new status poll times out because all peers are offline.
         env.Sim(TDuration::Seconds(1));
         UNIT_ASSERT_C(waiterGranted, "The scheduler must yield before the first priority result");
         UNIT_ASSERT_VALUES_EQUAL_C(tokenQueries, 1, "Reacquisition must wait for a priority result");
 
-        env.Runtime->Send(new IEventHandle(broker, waiter, new TEvReleaseReplToken), recoveringNode);
+        env.Runtime->Send(IEventHandle::Create(broker, waiter, NActors::NewEvent<TEvReleaseReplToken>()), recoveringNode);
         waitUntil([&] { return tokensReceived == 2; },
             "The scheduler must reacquire the token after calculating its priority");
         UNIT_ASSERT_VALUES_EQUAL(tokenQueries, 2);
     } else if (priorityEnabled) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(recoveringNode);
-        env.Runtime->Send(new IEventHandle(replActor, sender, new TEvYieldReplToken), recoveringNode);
+        env.Runtime->Send(IEventHandle::Create(replActor, sender, NActors::NewEvent<TEvYieldReplToken>()), recoveringNode);
         waitUntil([&] { return tokensReceived >= 2; },
             "The replication scheduler must release and reacquire a yielded token");
     }
@@ -344,14 +382,11 @@ void CheckReplicationAfterGenerationChange(bool changeGeneration, bool checkAdmi
             env.StartNode(node);
         }
     }
-    env.Runtime->FilterFunction = {};
-    for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
-        env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
-    }
+    waitForRecovery();
     const TActorId edge = env.Runtime->AllocateEdgeActor(recoveringNode);
     auto checkData = [&] {
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(blob, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blob, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::FastRead));
         });
         auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
@@ -591,8 +626,8 @@ void CheckHigherPriorityReplicationPreemptsSamePDiskHolder() {
     auto sendQueryToBroker = [&](TInitialQuery& query, const TActorId& scheduler) {
         brokerRequests.insert(scheduler);
         query.Event.reset();
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), scheduler,
-            new TEvQueryReplToken(targetPDisk, query.Priority, true)), targetNode);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), scheduler,
+            NActors::NewEvent<TEvQueryReplToken>(targetPDisk, query.Priority, true)), targetNode);
     };
     sendQueryToBroker(initialQueries.at(regularScheduler), regularScheduler);
     waitUntil([&] { return bool(regularToken); }, "The regular scheduler must receive the token first");
@@ -641,7 +676,7 @@ void CheckHigherPriorityReplicationPreemptsSamePDiskHolder() {
     const TActorId edge = env.Runtime->AllocateEdgeActor(targetNode);
     auto checkData = [&](ui32 groupId, const TLogoBlobID& blob, const TString& data) {
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(blob, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blob, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::FastRead));
         });
         auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
@@ -770,8 +805,8 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
     UNIT_ASSERT_VALUES_EQUAL(tokenPreemptions->Val(), 0);
 
     waiter = env.Runtime->AllocateEdgeActor(targetNode);
-    env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
-        new TEvQueryReplToken(targetPDisk, 0, false)), targetNode);
+    env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), waiter,
+        NActors::NewEvent<TEvQueryReplToken>(targetPDisk, 0, false)), targetNode);
     waitUntil([&] { return yieldReceived; }, "A higher-priority waiter must request cooperative yield");
 
     env.Sim(TDuration::Seconds(1));
@@ -782,21 +817,21 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
 
     // A repeated request while the same yield is pending must not report another preemption.
     const TActorId duplicateYieldSender = env.Runtime->AllocateEdgeActor(targetNode);
-    env.Runtime->Send(new IEventHandle(scheduler, duplicateYieldSender, new TEvYieldReplToken), targetNode);
+    env.Runtime->Send(IEventHandle::Create(scheduler, duplicateYieldSender, NActors::NewEvent<TEvYieldReplToken>()), targetNode);
     env.Sim(TDuration::MilliSeconds(100));
     UNIT_ASSERT_VALUES_EQUAL(tokenPreemptions->Val(), 1);
 
     if (disablePriorityWhileYieldPending) {
         env.Runtime->GetNode(targetNode)->AppData->FeatureFlags.SetEnableReplTokenPriority(false);
         const TActorId flagSender = env.Runtime->AllocateEdgeActor(targetNode);
-        env.Runtime->Send(new IEventHandle(scheduler, flagSender, new TEvFeatureFlags::TEvChanged), targetNode);
+        env.Runtime->Send(IEventHandle::Create(scheduler, flagSender, NActors::NewEvent<TEvFeatureFlags::TEvChanged>()), targetNode);
         waitUntil([&] { return priorityDisabled; },
             "Disabling the runtime flag must update the active broker request");
         UNIT_ASSERT_VALUES_EQUAL(tokenPriority->Val(), DefaultReplTokenPriority);
 
         // The edge waiter represents another scheduler observing the same global flag update.
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
-            new TEvUpdateReplTokenPriority(DefaultReplTokenPriority, false)), targetNode);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), waiter,
+            NActors::NewEvent<TEvUpdateReplTokenPriority>(DefaultReplTokenPriority, false)), targetNode);
 
         detainNextQuantumStarted = true;
         detainQuantumFinished = false;
@@ -813,8 +848,8 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
             "The current holder must eventually release the token after finishing its replication pass");
         UNIT_ASSERT(waiterToken);
         waiterToken.reset();
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
-            new TEvReleaseReplToken), targetNode);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), waiter,
+            NActors::NewEvent<TEvReleaseReplToken>()), targetNode);
         runtimeFilter = {};
         for (ui32 i = 0; i != info->GetTotalVDisksNum(); ++i) {
             env.WaitForVDiskRepl(info->GetActorId(i), info->GetVDiskId(i));
@@ -832,12 +867,12 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
             "The urgent waiter must own the token before the next replication plan is admitted");
 
         const TActorId poisonSender = env.Runtime->AllocateEdgeActor(targetNode);
-        env.Runtime->Send(new IEventHandle(scheduler, poisonSender, new TEvents::TEvPoison), targetNode);
+        env.Runtime->Send(IEventHandle::Create(scheduler, poisonSender, new TEvents::TEvPoison), targetNode);
         env.Sim(TDuration::MilliSeconds(100));
         UNIT_ASSERT(waiterToken);
         waiterToken.reset();
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
-            new TEvReleaseReplToken), targetNode);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), waiter,
+            NActors::NewEvent<TEvReleaseReplToken>()), targetNode);
         runtimeFilter = {};
         return;
     }
@@ -846,8 +881,8 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
         "The scheduler must release the token at the quantum boundary and unblock the higher-priority waiter");
     UNIT_ASSERT(waiterToken);
     waiterToken.reset();
-    env.Runtime->Send(new IEventHandle(MakeBlobStorageReplBrokerID(), waiter,
-        new TEvReleaseReplToken), targetNode);
+    env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), waiter,
+        NActors::NewEvent<TEvReleaseReplToken>()), targetNode);
     waitUntil([&] { return schedulerGrants >= 2; },
         "The replication scheduler must reacquire the token after the higher-priority request releases it");
 
@@ -858,7 +893,7 @@ void CheckYieldWaitsForActiveQuantumBoundary(bool shutdownAfterYieldRelease = fa
 
     const TActorId edge = env.Runtime->AllocateEdgeActor(targetNode);
     env.Runtime->WrapInActorContext(edge, [&] {
-        SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(blobs.front(), 0, 0, TInstant::Max(),
+        SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blobs.front(), 0, 0, TInstant::Max(),
             NKikimrBlobStorage::FastRead));
     });
     auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);

@@ -291,7 +291,7 @@ void ValueUnRef(EValueRepresentation kind, Value* pointer, const TCodegenContext
 void ValueCleanup(EValueRepresentation kind, Value* pointer, const TCodegenContext& ctx, BasicBlock*& block);
 void ValueRelease(EValueRepresentation kind, Value* pointer, const TCodegenContext& ctx, BasicBlock*& block);
 
-std::pair<Value*, Value*> GetVariantParts(Value* variant, const TCodegenContext& ctx, BasicBlock*& block);
+std::pair<Value*, Value*> GetVariantParts(Value* variant, const TCodegenContext& ctx, BasicBlock*& block, BasicBlock* rejected = nullptr, TArrayRef<const ui32> acceptedIndices = {});
 Value* MakeVariant(Value* item, Value* variant, const TCodegenContext& ctx, BasicBlock*& block);
 
 Value* GetNodeValue(IComputationNode* node, const TCodegenContext& ctx, BasicBlock*& block);

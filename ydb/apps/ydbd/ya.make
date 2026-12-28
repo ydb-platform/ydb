@@ -1,5 +1,11 @@
 PROGRAM(ydbd)
 
+IF (OS_LINUX AND SANITIZER_TYPE == "address")
+    # A large fixed-address ydbd can overlap ASan shadow memory and abort before main().
+    # PIE lets the loader place the executable outside that range.
+    SET(PIE yes)
+ENDIF()
+
 IF (NOT SANITIZER_TYPE)  # for some reasons some tests with asan are failed, see comment in CPPCOM-32
     # Disabling export of dynamic symbols allows to significantly reduce size of the stripped binary,
     # however, to be able to use dynamic UDFs (the --udfs-dir flag of ydbd server),
@@ -40,11 +46,15 @@ ENDIF()
 PEERDIR(
     ydb/apps/version
     ydb/apps/ydbd/export
+    ydb/core/driver_lib/columnshard/init
     ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/federated_query/init
+    ydb/core/driver_lib/http_proxy/init
     ydb/core/driver_lib/kqp/init
+    ydb/core/driver_lib/long_tx_service/init
     ydb/core/driver_lib/run
     ydb/core/driver_lib/workload_manager/init
+    ydb/core/http_proxy
     ydb/core/protos
     ydb/core/security
     ydb/core/sys_view

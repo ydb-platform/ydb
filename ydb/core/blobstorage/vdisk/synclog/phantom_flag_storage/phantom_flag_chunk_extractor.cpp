@@ -39,7 +39,7 @@ public:
     {}
 
     void Bootstrap() {
-        Send(SlCtx->PDiskCtx->PDiskId, new NPDisk::TEvChunkRead(
+        Send(SlCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkRead>(
                 SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
                 Chunk.ChunkIdx, /*offset=*/0, Chunk.UsedPagesNum * AppendBlockSize,
                 NPriRead::SyncLog, nullptr));
@@ -86,7 +86,7 @@ private:
     }
 
     void Finish() {
-        Send(ProcessorId, new TEvPhantomFlagExtractedFromChunk(Chunk.ChunkIdx, std::move(Flags)));
+        Send(ProcessorId, NActors::NewEvent<TEvPhantomFlagExtractedFromChunk>(Chunk.ChunkIdx, std::move(Flags)));
         PassAway();
     }
 

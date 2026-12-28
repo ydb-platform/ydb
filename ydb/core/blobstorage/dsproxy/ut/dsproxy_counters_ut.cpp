@@ -86,15 +86,15 @@ Y_UNIT_TEST(MultiPutReportsPartialAndFinalLatencies) {
     runtime.AdvanceCurrentTime(TDuration::MilliSeconds(9900));
     const auto start = runtime.GetCurrentMonotonicTime();
     const TString data(256, 'x');
-    auto bunch = std::make_unique<TEvBlobStorage::TEvBunchOfEvents>();
+    auto bunch = NActors::MakeEventUnique<TEvBlobStorage::TEvBunchOfEvents>();
     TMap<TLogoBlobID, NKikimrProto::EReplyStatus> expected;
     for (ui32 step = 1; step <= 4; ++step) {
         const TLogoBlobID id(100500, 1, step, 0, data.size(), 0);
         expected[id] = step <= 2 ? NKikimrProto::BLOCKED : NKikimrProto::OK;
-        bunch->Bunch.emplace_back(new IEventHandle(env.RealProxyActorId, state.EdgeActor,
-            new TEvBlobStorage::TEvPut(id, data, TInstant::Max(), NKikimrBlobStorage::TabletLog)));
+        bunch->Bunch.emplace_back(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max(), NKikimrBlobStorage::TabletLog)));
     }
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, bunch.release()));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, bunch.release()));
     auto put = state.GrabEventPtr<TEvBlobStorage::TEvVMultiPut>();
     const auto& record = put->Get()->Record;
     TVector<NKikimrProto::EReplyStatus> statuses;
@@ -140,8 +140,8 @@ Y_UNIT_TEST(FastReadLatencyWithDeathNote) {
     });
 
     const TLogoBlobID id(100500, 1, 1, 0, state.BlobSize, 0);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor,
-        new TEvBlobStorage::TEvGet(id, 0, id.BlobSize(), TInstant::Max(), NKikimrBlobStorage::FastRead)));
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, id.BlobSize(), TInstant::Max(), NKikimrBlobStorage::FastRead)));
     state.HandleVGetsWithMock(1);
     auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);

@@ -74,13 +74,9 @@ Y_UNIT_TEST_SUITE(KqpEffectsNewRbo) {
                 session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
                 // Rejection must prevent the other effect from running too,
                 // and leave existing destination rows untouched.
-                auto state = session.ExecuteDataQuery(R"(
-                    SELECT Key, A, B FROM Checked ORDER BY Key;
-                    SELECT COUNT(*) FROM Audit;
-                )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-                UNIT_ASSERT_C(state.IsSuccess(), state.GetIssues().ToString());
-                CompareYson(R"([[1u;"10";"20"]])", FormatResultSetYson(state.GetResultSet(0)));
-                CompareYson("[[0u]]", FormatResultSetYson(state.GetResultSet(1)));
+                // Verify the stored PG values without compiling a PG SELECT in strict mode.
+                CompareYson(R"([[[1u];"10";"20"]])", ReadTableToYson(session, "/Root/Checked"));
+                CompareYson("[]", ReadTableToYson(session, "/Root/Audit"));
             }
         }
     }

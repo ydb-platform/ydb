@@ -1,11 +1,14 @@
 #include "distconf.h"
 #include "distconf_quorum.h"
+#include "distconf_statestorage_config_generator.h"
 
 #include <ydb/core/blobstorage/base/infer_pdisk_slot_count_settings.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/pdisk_config_validation.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
+
+#include <google/protobuf/util/message_differencer.h>
 
 namespace NKikimr::NStorage {
 
@@ -55,28 +58,50 @@ namespace NKikimr::NStorage {
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Inter-config validation
 
-    std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TNodeWardenServiceSet& current,
+    std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& base,
             const NKikimrBlobStorage::TNodeWardenServiceSet& proposed, const THashSet<ui32>& invalidatedNodeIds,
             const THashSet<TBridgePileId>& removedPileIds) {
-        THashMap<std::tuple<ui32, ui32>, std::tuple<TString, ui64>> pdisks;
+        const auto& current = base.GetBlobStorageConfig().GetServiceSet();
+        THashMap<std::tuple<ui32, ui32>, const NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk*> pdisks;
         for (const auto& pdisk : current.GetPDisks()) {
             if (const auto [_, inserted] = pdisks.try_emplace(std::tuple(pdisk.GetNodeID(), pdisk.GetPDiskID()),
-                    pdisk.GetPath(), pdisk.GetPDiskGuid()); !inserted) {
+                    &pdisk); !inserted) {
                 return "duplicate NodeID:PDiskID in current config";
             }
         }
         THashSet<std::tuple<ui32, ui32>> invalidatedPDiskIds;
         for (const auto& pdisk : proposed.GetPDisks()) {
-            if (invalidatedNodeIds.contains(pdisk.GetNodeID())) { // this node gets invalidated, skip it
-                continue;
-            }
-            if (const auto it = pdisks.find(std::make_tuple(pdisk.GetNodeID(), pdisk.GetPDiskID())); it != pdisks.end()) {
-                const auto& [path, pdiskGuid] = it->second;
-                if (path != pdisk.GetPath()) {
+            const auto it = pdisks.find(std::make_tuple(pdisk.GetNodeID(), pdisk.GetPDiskID()));
+            if (it != pdisks.end() && !invalidatedNodeIds.contains(pdisk.GetNodeID())) {
+                const auto& previous = *it->second;
+                if (previous.GetPath() != pdisk.GetPath()) {
                     invalidatedPDiskIds.insert(it->first);
-                } else if (pdiskGuid != pdisk.GetPDiskGuid()) {
+                } else if (previous.GetPDiskGuid() != pdisk.GetPDiskGuid()) {
                     return TStringBuilder() << "PDiskGuid gets changed for pdisk " << pdisk.GetNodeID() << ':'
                         << pdisk.GetPDiskID();
+                } else if (google::protobuf::util::MessageDifferencer::Equals(
+                        previous.GetPDiskConfig(), pdisk.GetPDiskConfig())) {
+                    // A committed configuration must remain recoverable even if its scheduler weights are invalid.
+                    continue;
+                }
+            }
+            if (pdisk.HasPDiskConfig()) {
+                const TString context = TStringBuilder() << "pdisk NodeID# " << pdisk.GetNodeID()
+                    << " PDiskID# " << pdisk.GetPDiskID();
+                if (auto error = ValidatePDiskSchedulerConfig(pdisk.GetPDiskConfig(), context)) {
+                    // Self-heal can assign a static VDisk to a drive with legacy weights.
+                    bool inherited = false;
+                    if (it == pdisks.end() && !invalidatedNodeIds.contains(pdisk.GetNodeID())) {
+                        EnumerateConfigDrives(base, pdisk.GetNodeID(), [&](const auto&, const auto& drive) {
+                            if (drive.GetPath() == pdisk.GetPath() && google::protobuf::util::MessageDifferencer::Equals(
+                                    drive.GetPDiskConfig(), pdisk.GetPDiskConfig())) {
+                                inherited = true;
+                            }
+                        }, nullptr, true);
+                    }
+                    if (!inherited) {
+                        return error;
+                    }
                 }
             }
         }
@@ -177,39 +202,28 @@ namespace NKikimr::NStorage {
         return {};
     }
 
-    std::optional<TString> ValidateConfigUpdate(const NKikimrConfig::TBlobStorageConfig& current,
-            const NKikimrConfig::TBlobStorageConfig& proposed, const THashSet<ui32>& invalidatedNodeIds,
-            const THashSet<TBridgePileId>& removedPileIds) {
-        if (current.HasServiceSet() && proposed.HasServiceSet()) {
-            if (auto error = ValidateConfigUpdate(current.GetServiceSet(), proposed.GetServiceSet(), invalidatedNodeIds,
-                    removedPileIds)) {
-                return error;
-            }
-        } else if (current.HasServiceSet()) {
-            return "ServiceSet section disappeared in proposed config";
-        }
-
-        return {};
-    }
-
     std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
         if (proposed.GetGeneration() <= current.GetGeneration()) {
             return TStringBuilder() << "invalid proposed config generation current# " << current.GetGeneration()
                 << " proposed# " << proposed.GetGeneration();
         }
-        if (IsVotingConfig(current) && !IsVotingConfig(proposed)) {
-            return "Disabling configuration voting or converting a voting cluster to bridge is not supported";
-        }
-        if (IsVotingConfig(proposed)) {
+        const bool voting = IsVotingConfig(current);
+        const bool nextVoting = IsVotingConfig(proposed);
+        if (voting || nextVoting) {
             if (!current.GetGeneration()) {
                 return "Enable configuration voting after bootstrapping the cluster";
             }
-            if (!IsVotingConfig(current) && !HasSameConfiguredDrives(current, proposed)) {
-                return "Enable configuration voting separately from changing the disk list";
+            if (!proposed.GetSelfManagementConfig().GetEnabled() || proposed.HasClusterState()) {
+                return "Disable configuration voting before disabling distconf or converting to bridge";
             }
-            if (!GetConfigVoters(proposed).DisksSize()) {
+            const auto voters = GetConfigVoters(proposed);
+            if (!voters.DisksSize()) {
                 return "Configuration voting requires one static group on configured disks";
+            }
+            if (voting != nextVoting && (!HasSameConfiguredDrives(current, proposed)
+                    || !SameConfigVoters(GetConfigVoters(current), voters))) {
+                return "Switch configuration voting separately from changing the disk list or static group";
             }
             if (current.GetSelfAssemblyUUID() != proposed.GetSelfAssemblyUUID() || current.GetClusterUUID() != proposed.GetClusterUUID()) {
                 return "Changing the cluster identity is not supported while using configuration voting";
@@ -218,6 +232,18 @@ namespace NKikimr::NStorage {
 
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
+        }
+        bool dcFailover = HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed);
+        if (dcFailover) {
+            if (ClassifyDataCenterTransition(current, proposed) == EDataCenterTransition::Invalid) {
+                return "Only one data center may change availability at a time";
+            }
+            using google::protobuf::util::MessageDifferencer;
+            if (!MessageDifferencer::Equals(current.GetStateStorageConfig(), proposed.GetStateStorageConfig())
+                    || !MessageDifferencer::Equals(current.GetStateStorageBoardConfig(), proposed.GetStateStorageBoardConfig())
+                    || !MessageDifferencer::Equals(current.GetSchemeBoardConfig(), proposed.GetSchemeBoardConfig())) {
+                return "Cannot replace State Storage rings during data center failover";
+            }
         }
         if (auto error = ValidateConfig(proposed)) {
             return TStringBuilder() << "proposed config validation failed: " << *error;
@@ -232,6 +258,33 @@ namespace NKikimr::NStorage {
                 return error;
             }
         }
+
+        // A direct UpdateConfig can change host settings before any static PDisk uses the drive.
+        THashMap<ui64, const NKikimrBlobStorage::TDefineHostConfig*> hosts;
+        for (const auto& host : current.GetBlobStorageConfig().GetDefineHostConfig()) {
+            hosts.emplace(host.GetHostConfigId(), &host);
+        }
+        for (const auto& host : proposed.GetBlobStorageConfig().GetDefineHostConfig()) {
+            const auto it = hosts.find(host.GetHostConfigId());
+            if (it != hosts.end() && google::protobuf::util::MessageDifferencer::Equals(*it->second, host)) {
+                continue;
+            }
+            const TString context = TStringBuilder() << "HostConfigId# " << host.GetHostConfigId();
+            if (host.HasDefaultHostPDiskConfig()) {
+                if (auto error = ValidatePDiskSchedulerConfig(host.GetDefaultHostPDiskConfig(), context)) {
+                    return error;
+                }
+            }
+            for (const auto& drive : host.GetDrive()) {
+                if (drive.HasPDiskConfig()) {
+                    if (auto error = ValidatePDiskSchedulerConfig(drive.GetPDiskConfig(),
+                            TStringBuilder() << context << " Path# " << drive.GetPath())) {
+                        return error;
+                    }
+                }
+            }
+        }
+
         const auto& currentDetails = current.GetClusterStateDetails();
         const bool clusterStateRemoved = NBridge::IsRollbackPending(currentDetails) && !proposed.HasClusterState();
         if (currentDetails.GetNonUniformStorageEnabled() && !proposed.GetClusterStateDetails().GetNonUniformStorageEnabled()
@@ -245,18 +298,23 @@ namespace NKikimr::NStorage {
             return "bridge feature level can't be lowered once local lease confirmation has been enabled";
         }
 
-        THashMap<ui32, std::tuple<TString, ui16>> currentNodeMap;
+        THashMap<ui32, const NKikimrBlobStorage::TNodeIdentifier*> currentNodeMap;
         for (const auto& node : current.GetAllNodes()) {
-            if (const auto [_, inserted] = currentNodeMap.try_emplace(node.GetNodeId(), node.GetHost(), node.GetPort()); !inserted) {
+            if (!currentNodeMap.try_emplace(node.GetNodeId(), &node).second) {
                 return "duplicate NodeId in current config";
             }
         }
 
         THashSet<ui32> invalidatedNodeIds;
         for (const auto& node : proposed.GetAllNodes()) {
-            if (const auto it = currentNodeMap.find(node.GetNodeId()); it != currentNodeMap.end() &&
-                    it->second != std::make_tuple(node.GetHost(), node.GetPort())) {
-                invalidatedNodeIds.insert(node.GetNodeId());
+            if (auto it = currentNodeMap.find(node.GetNodeId()); it != currentNodeMap.end()) {
+                const NKikimrBlobStorage::TNodeIdentifier& previous = *it->second;
+                if (dcFailover && previous.GetLocation().GetDataCenter() != node.GetLocation().GetDataCenter()) {
+                    return "Cannot move a node between data centers during data center failover";
+                }
+                if (previous.GetHost() != node.GetHost() || previous.GetPort() != node.GetPort()) {
+                    invalidatedNodeIds.insert(node.GetNodeId());
+                }
             }
         }
 
@@ -273,13 +331,13 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (current.HasBlobStorageConfig() && proposed.HasBlobStorageConfig()) {
-            if (auto error = ValidateConfigUpdate(current.GetBlobStorageConfig(), proposed.GetBlobStorageConfig(),
-                    invalidatedNodeIds, removedPileIds)) {
-                return error;
-            }
-        } else if (current.HasBlobStorageConfig()) {
+        if (proposed.GetBlobStorageConfig().HasServiceSet()) {
+            return ValidateConfigUpdate(current, proposed.GetBlobStorageConfig().GetServiceSet(), invalidatedNodeIds,
+                removedPileIds);
+        } else if (current.HasBlobStorageConfig() && !proposed.HasBlobStorageConfig()) {
             return "BlobStorageConfig section disappeared in proposed config";
+        } else if (current.GetBlobStorageConfig().HasServiceSet()) {
+            return "ServiceSet section disappeared in proposed config";
         }
 
         return {};
@@ -313,7 +371,7 @@ namespace NKikimr::NStorage {
             const ui32 pdiskId = pdisk.GetPDiskID();
             if (pdisk.HasPDiskConfig()) {
                 const TString context = TStringBuilder() << "pdisk NodeID# " << nodeId << " PDiskID# " << pdiskId;
-                if (auto error = ::NKikimr::ValidatePDiskConfig(pdisk.GetPDiskConfig(), context)) {
+                if (auto error = ::NKikimr::ValidatePDiskSlotConfig(pdisk.GetPDiskConfig(), context)) {
                     return error;
                 }
             }
@@ -558,17 +616,32 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
+        if (config.HasCompressedStorageYaml()) {
+            return UnsupportedStorageYaml;
+        }
         if (config.HasDataCenterStates()) {
-            if (auto states = ParseDataCenterStates(config.GetDataCenterStates()); !states) {
+            std::expected<TDataCenterStates, TString> states = ParseDataCenterStates(config.GetDataCenterStates());
+            if (!states) {
                 return states.error();
             }
             auto normalized = config;
             try {
-                if (ApplyStaticDataCenterStates(&normalized, config.GetDataCenterStates())) {
+                if (ApplyStaticDataCenterStates(&normalized, *states, *states)) {
                     return "Static group roles do not match authoritative DC states";
                 }
             } catch (const yexception& error) {
                 return error.what();
+            }
+        }
+        if (HasExcludedDataCenters(config)) {
+            if (!config.GetSelfManagementConfig().GetEnabled()) {
+                return "Cannot disable distconf self-management during data center failover";
+            }
+            if (config.HasClusterState()) {
+                return "Invalid data center quorum policy";
+            }
+            if (std::optional<TString> error = ValidateDataCenterStateStorage(config)) {
+                return error;
             }
         }
         if (config.HasClusterState()) {

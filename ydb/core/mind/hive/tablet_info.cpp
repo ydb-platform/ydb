@@ -761,9 +761,9 @@ bool TTabletInfo::RestartsOften() const {
     return Statistics.RestartTimestampSize() >= Hive.GetTabletRestartsMaxCount();
 }
 
-void TTabletInfo::NotifyOnRestart(const TString& status, TSideEffects& sideEffects) {
+void TTabletInfo::NotifyOnRestart(const TString& status, TSideEffects& sideEffects, TNodeId confirmedNodeId) {
     for (auto actorId : ActorsToNotifyOnRestart) {
-        sideEffects.Send(actorId, new TEvPrivate::TEvRestartComplete(GetFullTabletId(), status));
+        sideEffects.Send(actorId, new TEvPrivate::TEvRestartComplete(GetFullTabletId(), status, confirmedNodeId));
     }
     ActorsToNotifyOnRestart.clear();
 }

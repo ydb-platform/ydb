@@ -12,6 +12,7 @@ PEERDIR(
 
 SRCS(
     data_center_states_ut.cpp
+    database_space_ut.cpp
     pdisk_filter_ut.cpp
     storage_pool_pile_override_ut.cpp
     ydb/core/blobstorage/base/batched_vec_ut.cpp

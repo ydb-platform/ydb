@@ -1,0 +1,9 @@
+$padding = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+
+SELECT
+    Coalesce(index % 2 == 0, FALSE) AS predicate,
+    CAST(index AS String) || $padding AS left_value,
+    CAST(index + 1L AS String) || $padding AS right_value
+FROM
+    Input
+;

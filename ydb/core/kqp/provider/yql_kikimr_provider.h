@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/kqp/common/simple/table_bindings.h>
+
 #include "yql_kikimr_gateway.h"
 
 #include <ydb/core/kqp/common/simple/temp_tables.h>
@@ -53,6 +55,7 @@ namespace NKqp {
 struct TUserRequestContext;
 class TQueryData;
 class TCompileTrace;
+class TGenericPlanner;
 
 } // namespace NKqp
 
@@ -157,6 +160,7 @@ struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const TKikimrQueryContext&) = delete;
     TKikimrQueryContext& operator=(const TKikimrQueryContext&) = delete;
 
+    std::shared_ptr<NKikimr::NKqp::TGenericPlanner> GenericPlanner;
     bool PrepareOnly = false;
 
     /*
@@ -280,15 +284,54 @@ public:
 
     void Reset() {
         Tables.clear();
+        TableArguments.clear();
+        Bindings.reset();
+        BindingsDeclaredAt.Clear();
+    }
+
+    void ResetBindingPosition() {
+        BindingsDeclaredAt.Clear();
     }
 
     void SetTempTables(NKikimr::NKqp::TKqpTempTablesState::TConstPtr tempTablesState) {
         TempTablesState = std::move(tempTablesState);
     }
 
+    // Compilation keeps the SQL names. Physical identities belong to this execution only.
+    using TTableArguments = THashMap<TString, TKikimrTableMetadataPtr>;
+    const TTableArguments& GetTableArguments() const {
+        return TableArguments;
+    }
+
+    // The configuration transformer may visit the same pragma again; a second declaration is another position.
+    bool SetBindings(NKikimr::NKqp::TTableBindings::TPtr bindings, const TPosition& declaredAt) {
+        if (BindingsDeclaredAt && (BindingsDeclaredAt->first != declaredAt.Row || BindingsDeclaredAt->second != declaredAt.Column)) {
+            return false;
+        }
+        BindingsDeclaredAt = std::make_pair(declaredAt.Row, declaredAt.Column);
+        Bindings = std::move(bindings);
+        return true;
+    }
+    const NKikimr::NKqp::TTableBindings* GetBindings() const {
+        return Bindings.get();
+    }
+    bool HasTableArguments() const {
+        return !TableArguments.empty();
+    }
+    // True for a logical name or a path under it.
+    bool IsBoundPath(TStringBuf path) const {
+        return Bindings && Bindings->IsBound(path);
+    }
+    TKikimrTableMetadataPtr RegisterTableArgument(const TString& logicalPath, const TKikimrTableMetadataPtr& loaded);
+    // Query block dependencies follow storage identity, even when two parameters refer to the same table.
+    TString DependencyKey(const TString& cluster, const TString& table) const;
+
 private:
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
+    NKikimr::NKqp::TTableBindings::TPtr Bindings;
+    TMaybe<std::pair<ui32, ui32>> BindingsDeclaredAt; // row, column of the pragma
+    TTableArguments TableArguments;
 
     THashMap<TString, TString> IndexTableToMainTable;
 };

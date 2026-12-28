@@ -106,7 +106,7 @@ public:
         auto response = StatusCode == 200
             ? req->CreateResponseOK(Hostname, "text/plain")
             : req->CreateResponse(ToString(StatusCode), "Error", "text/plain", Hostname);
-        Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+        Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
         ++Replies;
     }
 };
@@ -284,11 +284,11 @@ ui16 PickFreePort() {
 TActorId RegisterBalancer(TTestActorRuntime& runtime, ui16 port, TFakeBalancer* balancer) {
     const auto proxy = runtime.Register(NHttp::CreateHttpProxy());
     const auto edge = runtime.AllocateEdgeActor();
-    runtime.Send(new IEventHandle(proxy, edge, new NHttp::TEvHttpProxy::TEvAddListeningPort(port)), 0, true);
+    runtime.Send(IEventHandle::Create(proxy, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
     TAutoPtr<IEventHandle> confirmation;
     runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(confirmation);
     const auto id = runtime.Register(balancer);
-    runtime.Send(new IEventHandle(proxy, id, new NHttp::TEvHttpProxy::TEvRegisterHandler("/", id)), 0, true);
+    runtime.Send(IEventHandle::Create(proxy, id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/", id)), 0, true);
     return id;
 }
 
@@ -355,8 +355,8 @@ void SendRouterGet(TTestActorRuntime& runtime, TActorId router, TActorId sender,
         TS3GetContext::ESource source = TS3GetContext::ESource::Agent) {
     auto context = std::make_shared<TS3GetContext>(runtime.GetCurrentMonotonicTime() + timeout, source);
     auto request = Aws::S3::Model::GetObjectRequest().WithBucket("test-bucket").WithKey(std::move(key)).WithRange("bytes=0-3");
-    runtime.Send(new IEventHandle(router, sender,
-        new NWrappers::NExternalStorage::TEvGetObjectRequest(request, std::move(context))), 0, true);
+    runtime.Send(IEventHandle::Create(router, sender,
+        NActors::NewEvent<NWrappers::NExternalStorage::TEvGetObjectRequest>(request, std::move(context))), 0, true);
 }
 
 void SendRouterPut(TTestActorRuntime& runtime, TActorId router, TActorId sender, TString key, TDuration timeout,
@@ -407,7 +407,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         const auto result = MakeIntrusive<TGetResult>();
         const auto collector = runtime.Register(new TGetCollector(result));
         auto request = Aws::S3::Model::GetObjectRequest().WithBucket("test-bucket").WithKey("value").WithRange("bytes=0-3");
-        runtime.Send(new IEventHandle(router, collector, new NWrappers::NExternalStorage::TEvGetObjectRequest(request)), 0, true);
+        runtime.Send(IEventHandle::Create(router, collector, NActors::NewEvent<NWrappers::NExternalStorage::TEvGetObjectRequest>(request)), 0, true);
         WaitReal(runtime, [&] { return result->Done.load(); });
         UNIT_ASSERT_C(result->Ok.load(), result->Error);
         UNIT_ASSERT_VALUES_EQUAL(storage.GetRequestsReceived(), 1);
@@ -481,7 +481,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         for (size_t i = 0; i < 255; ++i) {
             list(stopped);
         }
-        runtime.Send(new IEventHandle(router, stopped, new TEvents::TEvGone), 0, true);
+        runtime.Send(IEventHandle::Create(router, stopped, NActors::NewEvent<TEvents::TEvGone>()), 0, true);
         for (size_t i = 0; i < 256; ++i) {
             list(live);
         }
@@ -562,8 +562,8 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
             auto request = Aws::S3::Model::PutObjectRequest()
                 .WithBucket("test-bucket")
                 .WithKey(TStringBuilder() << "key-" << i);
-            runtime.Send(new IEventHandle(routerId, senderId,
-                new NWrappers::NExternalStorage::TEvPutObjectRequest(request, TString("data"))), 0, true);
+            runtime.Send(IEventHandle::Create(routerId, senderId,
+                NActors::NewEvent<NWrappers::NExternalStorage::TEvPutObjectRequest>(request, TString("data"))), 0, true);
         }
 
         // the pending queue holds maxPendingRequests requests, the one above that is answered right away
@@ -573,8 +573,8 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         UNIT_ASSERT(lastMessage.Contains("S3 endpoint is not resolved yet"));
 
         auto stale = Aws::S3::Model::PutObjectRequest().WithBucket("old-bucket").WithKey("key");
-        runtime.Send(new IEventHandle(routerId, senderId,
-            new NWrappers::NExternalStorage::TEvPutObjectRequest(stale, TString("data"))), 0, true);
+        runtime.Send(IEventHandle::Create(routerId, senderId,
+            NActors::NewEvent<NWrappers::NExternalStorage::TEvPutObjectRequest>(stale, TString("data"))), 0, true);
         runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(errorResponses, 2);
         UNIT_ASSERT_STRING_CONTAINS(lastMessage, "different bucket");
@@ -640,7 +640,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         UNIT_ASSERT(!live->Done.load());
         UNIT_ASSERT_VALUES_EQUAL(storage.GetRequestsReceived(), 0);
 
-        runtime.Send(new IEventHandle(balancerId, expired, new TEvReleaseHeldResponses(endpoint)), 0, true);
+        runtime.Send(IEventHandle::Create(balancerId, expired, NActors::NewEvent<TEvReleaseHeldResponses>(endpoint)), 0, true);
         WaitReal(runtime, [&] { return live->Done.load(); });
         UNIT_ASSERT_C(live->Ok.load(), live->Error);
         UNIT_ASSERT_VALUES_EQUAL(storage.GetRequestsReceived(), 1);
@@ -923,8 +923,8 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         request.SetBucket("test-bucket");
         request.SetKey("held-object");
         request.SetRange("bytes=0-4095");
-        runtime.Send(new IEventHandle(routerId, collectorId,
-            new NWrappers::NExternalStorage::TEvGetObjectRequest(request)), 0, true);
+        runtime.Send(IEventHandle::Create(routerId, collectorId,
+            NActors::NewEvent<NWrappers::NExternalStorage::TEvGetObjectRequest>(request)), 0, true);
 
         WaitReal(runtime, [&] { return s3Server.GetRequestsReceived() >= 1; });
 
@@ -968,8 +968,8 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         request.SetBucket("test-bucket");
         request.SetKey("held-object");
         request.SetRange("bytes=0-4095");
-        runtime.Send(new IEventHandle(routerId, collectorId,
-            new NWrappers::NExternalStorage::TEvGetObjectRequest(request)), 0, true);
+        runtime.Send(IEventHandle::Create(routerId, collectorId,
+            NActors::NewEvent<NWrappers::NExternalStorage::TEvGetObjectRequest>(request)), 0, true);
 
         WaitReal(runtime, [&] { return s3Server.GetRequestsReceived() >= 1; });
 

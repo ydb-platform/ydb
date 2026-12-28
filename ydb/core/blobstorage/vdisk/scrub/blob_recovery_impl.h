@@ -73,7 +73,7 @@ namespace NKikimr {
                 : RequestId(requestId)
                 , Sender(ev.Sender)
                 , Cookie(ev.Cookie)
-                , Result(std::make_unique<TEvRecoverBlobResult>())
+                , Result(NActors::MakeEventUnique<TEvRecoverBlobResult>())
             {}
 
             void SendResult(const TActorIdentity& self) {

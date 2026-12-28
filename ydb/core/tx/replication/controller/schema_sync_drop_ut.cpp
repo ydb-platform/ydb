@@ -88,9 +88,9 @@ ui32 TargetDstState(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
 
 void InjectDstDropFailure(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-        new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+        NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
     ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-        new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
+        NActors::NewEvent<TEvPrivate::TEvDropDstResult>(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
 }
 
 // Drops the source table and fails its destination drop until the target is left in Error.
@@ -152,7 +152,7 @@ void FailStreamDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     const auto deadline = TInstant::Now() + TDuration::Seconds(60);
     for (ui32 i = 0;; ++i) {
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+            NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
         if (i % 20 == 0 && TargetStreamState(env, rid, tid) == static_cast<ui32>(TReplication::EStreamState::Error)) {
             return;
         }
@@ -235,7 +235,7 @@ public:
             return true;
         }
         if (Held.empty()) {
-            ctx.Send(Notify, new TEvents::TEvWakeup());
+            ctx.Send(Notify, NActors::NewEvent<TEvents::TEvWakeup>());
         }
         Held.push_back(std::move(ev));
         return false;
@@ -275,9 +275,9 @@ void HoldSchemaRounds(TSchemaSyncEnv& env) {
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), gate.Release());
     }, installed));
-    auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TGateInstaller(std::move(installer));
-    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
     // A round timer or result is pending whenever no round applies: once one is held, none applies.
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(held, TDuration::Seconds(30)));
@@ -378,11 +378,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
     }
 
     Y_UNIT_TEST(RestartDuringDstCreateThenSourceDropDropsDestination) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        // Rounds slow enough that the old incarnation cannot see the drop twice before the restart.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT}, "/Root/src", {}, {}, "root@builtin", 0, 5);
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
         WaitReplicated(env, R"([[[1u];["a"]]])");
-        // Rounds slow enough that the old incarnation cannot see the drop twice before the restart.
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(5);
 
         // The state a restart leaves when CreateTable committed but its result was not persisted.
         const auto desc = env.Describe();
@@ -502,11 +501,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // No round runs under DONE: DONE itself retries the failed destination drop and waits for it.
     Y_UNIT_TEST(DoneRetriesFailedDstDrop) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         FailDstDrop(env, rid, tid);
         env.HoldAllocateTxId(false);
 
@@ -521,11 +519,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // From PAUSED no round timer is left: the DONE that restarts the removal must start its remover itself.
     Y_UNIT_TEST(DoneFromPausedRetriesFailedDstDrop) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         FailDstDrop(env, rid, tid);
 
         NKikimrSchemeOp::TReplicationDescription pause;
@@ -549,11 +546,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // A failed changefeed drop keeps the stream for the next round; the retry confirms it is gone with the table.
     Y_UNIT_TEST(FailedStreamDropIsRetried) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         // The real drop waits for permission: the injected failure answers first.
         env.SetDropStreamLimit(0);
 
@@ -561,7 +557,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         const auto deadline = TInstant::Now() + TDuration::Seconds(60);
         for (ui32 i = 0;; ++i) {
             ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
+                NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {})));
             if (i % 20 == 0 && TargetStreamState(env, rid, tid) == static_cast<ui32>(TReplication::EStreamState::Error)) {
                 break;
             }
@@ -630,6 +626,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         }
         UNIT_ASSERT(indexTid);
         // Source version changes do not walk: only the backoff check decides. A restart walks once to see the drop.
+        // No round may persist the object over the seed before the restart loads it.
+        HoldSchemaRounds(env);
         SetObjectColumn(env, "/Root/src/t", "RemovalRetryDelay", TDuration::Minutes(10).MicroSeconds());
         env.SetDropStreamLimit(0);
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
@@ -637,8 +635,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "removal");
 
         FailStreamDrop(env, rid, indexTid);
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Minutes(10).MicroSeconds());
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+            NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
         env.WaitFor([&] { return TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Done); },
             "table dropped and parked");
 
@@ -723,7 +722,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "retry");
 
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
-            new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+            NActors::NewEvent<TEvPrivate::TEvDropStreamResult>(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
         env.WaitFor([&] { return TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Done); },
             "table dropped and parked");
         UNIT_ASSERT(IsStreamRemoving(env, rid, indexTid));
@@ -791,11 +790,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // A replication DROP CASCADE does not wait for a round to retry a failed destination drop.
     Y_UNIT_TEST(DropCascadeAfterFailedDstDrop) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         FailDstDrop(env, rid, tid);
 
         auto& runtime = env.Destination.GetRuntime();
@@ -808,7 +806,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         const auto deadline = TInstant::Now() + TDuration::Seconds(60);
         for (ui32 i = 0;; ++i) {
             ForwardToTablet(runtime, env.ControllerId, env.Destination.GetSender(),
-                new TEvPrivate::TEvDropDstResult(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
+                NActors::NewEvent<TEvPrivate::TEvDropDstResult>(rid, tid, NKikimrScheme::StatusSchemeError, "injected"));
             if (i % 20 == 0 && !TargetExists(env, rid, tid)) {
                 break;
             }
@@ -824,9 +822,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
     }
 
     Y_UNIT_TEST(RemovalErasesBarrierBeforeDstDrop) {
+        // Rounds far enough apart that a round in flight at PAUSE is the last one.
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key)) WITH (UNIFORM_PARTITIONS = 2);",
-            CreateKeep});
+            CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
@@ -837,8 +836,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
             Sleep(TDuration::MilliSeconds(200));
             return CountBarrierWorkers(env, rid) == 2;
         }, "collecting barrier");
-        // Rounds far enough apart that a round in flight at PAUSE is the last one.
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
 
         FailDstDrop(env, rid, tid);
         UNIT_ASSERT(IsDropping(env));

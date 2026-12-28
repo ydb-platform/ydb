@@ -182,7 +182,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         }
 
         ui64 GetRegistrationToken(const NDDisk::TQueryCredentials& creds) {
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge,
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge,
                 new NDDisk::TEvGetPersistentBufferRegistrationToken(creds)), Edge.NodeId());
             auto result = Env.WaitForEdgeActorEvent<NDDisk::TEvGetPersistentBufferRegistrationTokenResult>(Edge, false);
             UNIT_ASSERT(result->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
@@ -193,7 +193,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             Creds.TabletId = 1;
             Creds.Generation = 1;
             {
-                Env.Runtime->Send(new IEventHandle(ServiceId, Edge, new NDDisk::TEvConnect(Creds)), Edge.NodeId());
+                Env.Runtime->Send(IEventHandle::Create(ServiceId, Edge, new NDDisk::TEvConnect(Creds)), Edge.NodeId());
                 auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvConnectResult>(Edge, false);
                 UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
                 Creds.DDiskInstanceGuid = res->Get()->Record.GetDDiskInstanceGuid();
@@ -204,19 +204,19 @@ Y_UNIT_TEST_SUITE(DDisk) {
             PBCreds.resize(10);
             for (ui32 i : xrange(10)) {
                 PBCreds[i] = NDDisk::TQueryCredentials::ToPersistentBuffer(i + 1, 1, std::nullopt, 0);
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvConnect(PBCreds[i])), Edge.NodeId());
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvConnect(PBCreds[i])), Edge.NodeId());
                 auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvConnectResult>(Edge, false);
                 UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
                 PBCreds[i].DDiskInstanceGuid = res->Get()->Record.GetDDiskInstanceGuid();
                 PBCreds[i].ConnectionToken.emplace(res->Get()->Record.GetConnectionToken());
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge,
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge,
                     new NDDisk::TEvRegisterPersistentBuffer(PBCreds[i], GetRegistrationToken(PBCreds[i]))), Edge.NodeId());
                 auto registration = Env.WaitForEdgeActorEvent<NDDisk::TEvRegisterPersistentBufferResult>(Edge, false);
                 const auto status = registration->Get()->Record.GetStatus();
                 UNIT_ASSERT_C(status == NKikimrBlobStorage::NDDisk::TReplyStatus::OK
                     || status == NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST,
                     registration->Get()->Record.DebugString());
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge,
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge,
                     new NDDisk::TEvListPersistentBuffer(PBCreds[i])), Edge.NodeId());
                 auto list = Env.WaitForEdgeActorEvent<NDDisk::TEvListPersistentBufferResult>(Edge, false);
                 UNIT_ASSERT_C(list->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK,
@@ -259,7 +259,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             std::unique_ptr<NDDisk::TEvWrite> ev(new NDDisk::TEvWrite(Creds,
                 {VChunkIndex, offset, size}, {0}));
             ev->AddPayloadThenChecksum(TRope(std::move(buf)));
-            Env.Runtime->Send(new IEventHandle(ServiceId, Edge, ev.release()), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(ServiceId, Edge, ev.release()), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvWriteResult>(Edge, false);
 
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
@@ -273,7 +273,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
 
             Cerr << "read offset# " << offset << " size# " << size << "\n";
 
-            Env.Runtime->Send(new IEventHandle(ServiceId, Edge, new NDDisk::TEvRead(Creds,
+            Env.Runtime->Send(IEventHandle::Create(ServiceId, Edge, new NDDisk::TEvRead(Creds,
                 {VChunkIndex, offset, size}, {true})), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvReadResult>(Edge, false);
 
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         }
 
         void ListPB() {
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvListPersistentBuffer(
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvListPersistentBuffer(
                 PBCreds[0])), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvListPersistentBufferResult>(Edge, false);
             const auto& rr = res->Get()->Record;
@@ -354,7 +354,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             std::unique_ptr<NDDisk::TEvWritePersistentBuffer> ev(new NDDisk::TEvWritePersistentBuffer(
                 PBCreds[tabletIdx], {VChunkIndex, offset, size}, lsn, {0}));
             ev->AddPayloadThenChecksum(TRope(std::move(update)));
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, ev.release()), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, ev.release()), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBufferResult>(Edge, false);
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
             return res->Get()->Record.GetFreeSpace();
@@ -368,8 +368,8 @@ Y_UNIT_TEST_SUITE(DDisk) {
         TAutoPtr<TEventHandle<NDDisk::TEvPersistentBufferInfo>> GetPBInfo(bool describeFreeSpace = false, bool describeTablets = false) {
             Cerr << "get persistent buffer info \n";
 
-            std::unique_ptr<NDDisk::TEvGetPersistentBufferInfo> ev(new NDDisk::TEvGetPersistentBufferInfo(describeFreeSpace, describeTablets));
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, ev.release()), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge,
+                NActors::NewEvent<NDDisk::TEvGetPersistentBufferInfo>(describeFreeSpace, describeTablets)), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvPersistentBufferInfo>(Edge, false);
             return res;
         }
@@ -390,7 +390,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             Cerr << "read persistent buffer offset# " << offsetInBytes << " size# " << size
                 << " lsn# " << lsn << "\n";
             for (ui32 _ : xrange(repeat)) {
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvReadPersistentBuffer(
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvReadPersistentBuffer(
                     PBCreds[0], {VChunkIndex, offsetInBytes, size}, lsn, PBCreds[0].Generation, {true})), Edge.NodeId());
                 auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvReadPersistentBufferResult>(Edge, false);
                 const auto& rr = res->Get()->Record;
@@ -405,7 +405,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         }
 
         void MoveBarrier(ui64 lsn = 0, ui32 tabletIdx = 0) {
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvErasePersistentBuffer(
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvErasePersistentBuffer(
                 PBCreds[tabletIdx], lsn)),
                 Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvErasePersistentBufferResult>(Edge, false);
@@ -416,7 +416,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         // After this call PBCreds[tabletIdx].Generation == newGeneration.
         void BumpGeneration(ui32 tabletIdx, ui32 newGeneration) {
             PBCreds[tabletIdx].Generation = newGeneration;
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvConnect(PBCreds[tabletIdx])), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvConnect(PBCreds[tabletIdx])), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvConnectResult>(Edge, false);
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
             PBCreds[tabletIdx].DDiskInstanceGuid = res->Get()->Record.GetDDiskInstanceGuid();
@@ -443,7 +443,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             std::unique_ptr<NDDisk::TEvWritePersistentBuffer> ev(new NDDisk::TEvWritePersistentBuffer(
                 creds, {VChunkIndex, offset, size}, lsn, {0}));
             ev->AddPayloadThenChecksum(TRope(std::move(update)));
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, ev.release()), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, ev.release()), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBufferResult>(Edge, false);
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
             return lsn;
@@ -453,7 +453,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         // erases is a list of (lsn, generation) pairs.
         double BatchEraseMultiGen(ui32 tabletIdx, const std::vector<std::tuple<ui64, ui32>>& erases) {
             Cerr << "batch erase multi-gen count# " << erases.size() << Endl;
-            Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvBatchErasePersistentBuffer(
+            Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvBatchErasePersistentBuffer(
                 PBCreds[tabletIdx], erases)), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvErasePersistentBufferResult>(Edge, false);
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
@@ -483,7 +483,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             auto testErase = [&](NKikimrBlobStorage::NDDisk::TReplyStatus::E status) {
                 Cerr << "erase persistent buffer lsn# " << lsn << "\n";
 
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvErasePersistentBuffer(
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvErasePersistentBuffer(
                     PBCreds[tabletIdx], lsn)),
                     Edge.NodeId());
                 auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvErasePersistentBufferResult>(Edge, false);
@@ -527,7 +527,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
                     Cerr << lsn << ", ";
                 }
                 Cerr << Endl;
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvBatchErasePersistentBuffer(
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvBatchErasePersistentBuffer(
                     PBCreds[0], erases)), Edge.NodeId());
                 auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvErasePersistentBufferResult>(Edge, false);
                 UNIT_ASSERT(res->Get()->Record.GetStatus() == status);
@@ -604,7 +604,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
                     PBCreds[0].Generation);
             }
 
-            Env.Runtime->Send(new IEventHandle(ServiceId, Edge, sync.release()), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(ServiceId, Edge, sync.release()), Edge.NodeId());
             auto syncRes = Env.WaitForEdgeActorEvent<NDDisk::TEvSyncResult>(Edge, false);
             const auto& syncRecord = syncRes->Get()->Record;
             UNIT_ASSERT(syncRecord.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
@@ -618,7 +618,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
                 const ui32 offsetInBytes = std::get<0>(record);
                 const ui32 size = std::get<1>(record);
                 const TString& buffer = std::get<2>(record);
-                Env.Runtime->Send(new IEventHandle(ServiceId, Edge, new NDDisk::TEvRead(Creds,
+                Env.Runtime->Send(IEventHandle::Create(ServiceId, Edge, new NDDisk::TEvRead(Creds,
                     {VChunkIndex, offsetInBytes, size}, {true})), Edge.NodeId());
                 auto readRes = Env.WaitForEdgeActorEvent<NDDisk::TEvReadResult>(Edge, false);
                 const auto& readRecord = readRes->Get()->Record;
@@ -635,7 +635,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             }
 
             for (ui64 lsn : selectedLsns) {
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvBatchErasePersistentBuffer(
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvBatchErasePersistentBuffer(
                     PBCreds[0], {{lsn, PBCreds[0].Generation}})),
                     Edge.NodeId());
                 auto eraseRes = Env.WaitForEdgeActorEvent<NDDisk::TEvErasePersistentBufferResult>(Edge, false);
@@ -651,14 +651,14 @@ Y_UNIT_TEST_SUITE(DDisk) {
             Edge = Env.Runtime->AllocateEdgeActor(Env.Settings.ControllerNodeId, __FILE__, __LINE__);
 
             // Reconnect to DDisk after restart
-            Env.Runtime->Send(new IEventHandle(ServiceId, Edge, new NDDisk::TEvConnect(Creds)), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(ServiceId, Edge, new NDDisk::TEvConnect(Creds)), Edge.NodeId());
             auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvConnectResult>(Edge, false);
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
             Creds.DDiskInstanceGuid = res->Get()->Record.GetDDiskInstanceGuid();
             Creds.ConnectionToken.emplace(res->Get()->Record.GetConnectionToken());
 
             for (auto& cred : PBCreds) {
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvConnect(cred)), Edge.NodeId());
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvConnect(cred)), Edge.NodeId());
                 res = Env.WaitForEdgeActorEvent<NDDisk::TEvConnectResult>(Edge, false);
                 UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
                 cred.DDiskInstanceGuid = res->Get()->Record.GetDDiskInstanceGuid();
@@ -696,7 +696,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
 
             TStringBuilder problems;
             for (const auto& [tabletIdx, lsns] : expectedLsnsByTablet) {
-                Env.Runtime->Send(new IEventHandle(PBServiceId, Edge, new NDDisk::TEvListPersistentBuffer(
+                Env.Runtime->Send(IEventHandle::Create(PBServiceId, Edge, new NDDisk::TEvListPersistentBuffer(
                     PBCreds[tabletIdx])), Edge.NodeId());
                 auto res = Env.WaitForEdgeActorEvent<NDDisk::TEvListPersistentBufferResult>(Edge, false);
                 const auto& rr = res->Get()->Record;
@@ -1085,7 +1085,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         memcpy(alignedPayload.GetDataMut(), payload.data(), payload.size());
         write->AddPayload(TRope(std::move(alignedPayload)));
         f.Env.Runtime->Send(
-            new IEventHandle(f.ServiceId, f.Edge, write.release()),
+            IEventHandle::Create(f.ServiceId, f.Edge, write.release()),
             f.Edge.NodeId());
         auto writeResult =
             f.Env.WaitForEdgeActorEvent<NDDisk::TEvWriteResult>(
@@ -1097,7 +1097,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             writeResult->Get()->Record.GetErrorReason());
 
         f.Env.Runtime->Send(
-            new IEventHandle(
+            IEventHandle::Create(
                 f.ServiceId,
                 f.Edge,
                 new NDDisk::TEvRead(f.Creds, selector, {true})),
@@ -1125,7 +1125,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
                 NDDisk::TWriteInstruction(0));
         pbWrite->AddPayload(TRope(payload));
         f.Env.Runtime->Send(
-            new IEventHandle(f.PBServiceId, f.Edge, pbWrite.release()),
+            IEventHandle::Create(f.PBServiceId, f.Edge, pbWrite.release()),
             f.Edge.NodeId());
         auto pbWriteResult =
             f.Env.WaitForEdgeActorEvent<
@@ -1137,7 +1137,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
 
         f.Env.Runtime->Send(
-            new IEventHandle(
+            IEventHandle::Create(
                 f.PBServiceId,
                 f.Edge,
                 new NDDisk::TEvReadPersistentBuffer(
@@ -1277,7 +1277,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         f.WritePB(0, 4, 1);
         const auto token = f.GetRegistrationToken(f.PBCreds[0]);
         const auto timestamp = f.Env.Runtime->GetClock();
-        f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
+        f.Env.Runtime->Send(IEventHandle::Create(f.PBServiceId, f.Edge,
             new NDDisk::TEvUnregisterPersistentBuffer(f.PBCreds[0])), f.Edge.NodeId());
         auto removed = f.Env.WaitForEdgeActorEvent<NDDisk::TEvUnregisterPersistentBufferResult>(f.Edge, false);
         UNIT_ASSERT(removed->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
@@ -1288,7 +1288,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
         // A delayed registration from before retirement must not recreate it. The retirement released the
         // connection, so the registration comes over a new one of the same generation.
         f.BumpGeneration(0, f.PBCreds[0].Generation);
-        f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
+        f.Env.Runtime->Send(IEventHandle::Create(f.PBServiceId, f.Edge,
             new NDDisk::TEvRegisterPersistentBuffer(f.PBCreds[0], token)), f.Edge.NodeId());
         auto stale = f.Env.WaitForEdgeActorEvent<NDDisk::TEvRegisterPersistentBufferResult>(f.Edge, false);
         UNIT_ASSERT(stale->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED);
@@ -1299,13 +1299,13 @@ Y_UNIT_TEST_SUITE(DDisk) {
         for (ui32 tabletIdx : {0u, 1u}) {
             auto credentials = NDDisk::TQueryCredentials::ToPersistentBuffer(
                 f.PBCreds[tabletIdx].TabletId, 1, std::nullopt, 0);
-            f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
+            f.Env.Runtime->Send(IEventHandle::Create(f.PBServiceId, f.Edge,
                 new NDDisk::TEvConnect(credentials)), f.Edge.NodeId());
             auto connected = f.Env.WaitForEdgeActorEvent<NDDisk::TEvConnectResult>(f.Edge, false);
             UNIT_ASSERT(connected->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
             credentials.ConnectionToken.emplace(connected->Get()->Record.GetConnectionToken());
             credentials.DDiskInstanceGuid = connected->Get()->Record.GetDDiskInstanceGuid();
-            f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
+            f.Env.Runtime->Send(IEventHandle::Create(f.PBServiceId, f.Edge,
                 new NDDisk::TEvListPersistentBuffer(credentials)), f.Edge.NodeId());
             auto list = f.Env.WaitForEdgeActorEvent<NDDisk::TEvListPersistentBufferResult>(f.Edge, false);
             const auto expected = tabletIdx == 0
@@ -1740,7 +1740,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             std::unique_ptr<NDDisk::TEvWritePersistentBuffer> ev(new NDDisk::TEvWritePersistentBuffer(
                 f.PBCreds[0], {f.VChunkIndex, offset, size}, lsn, {0}));
             ev->AddPayloadThenChecksum(TRope(makePayload()));
-            f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge, ev.release()), f.Edge.NodeId());
+            f.Env.Runtime->Send(IEventHandle::Create(f.PBServiceId, f.Edge, ev.release()), f.Edge.NodeId());
             auto res = f.Env.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBufferResult>(f.Edge, false);
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
         }
@@ -1760,7 +1760,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
             std::unique_ptr<NDDisk::TEvWritePersistentBuffer> ev(new NDDisk::TEvWritePersistentBuffer(
                 f.PBCreds[0], {f.VChunkIndex, offset, size}, lsn, {0}));
             ev->AddPayloadThenChecksum(TRope(makePayload()));
-            f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge, ev.release()), f.Edge.NodeId());
+            f.Env.Runtime->Send(IEventHandle::Create(f.PBServiceId, f.Edge, ev.release()), f.Edge.NodeId());
             auto res = f.Env.WaitForEdgeActorEvent<NDDisk::TEvWritePersistentBufferResult>(f.Edge, false);
             UNIT_ASSERT(res->Get()->Record.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED);
         }
@@ -1847,7 +1847,7 @@ Y_UNIT_TEST_SUITE(DDisk) {
 
         // Verify via ListPB: only gen-2 LSNs should be listed.
         {
-            f.Env.Runtime->Send(new IEventHandle(f.PBServiceId, f.Edge,
+            f.Env.Runtime->Send(IEventHandle::Create(f.PBServiceId, f.Edge,
                 new NDDisk::TEvListPersistentBuffer(f.PBCreds[tabletIdx])), f.Edge.NodeId());
             auto res = f.Env.WaitForEdgeActorEvent<NDDisk::TEvListPersistentBufferResult>(f.Edge, false);
             const auto& rr = res->Get()->Record;

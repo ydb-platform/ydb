@@ -139,8 +139,8 @@ namespace NKikimr {
             YDB_LOG_DEBUG(VDISKP(LogPrefix, "bootstrapping TRestoreCorruptedBlobActor"),
                 {"marker", "VDS09"},
                 {"selfId", SelfId()});
-            Send(SkeletonId, new TEvTakeHullSnapshot(false));
-            Become(&TThis::StateFunc, Deadline, new TEvents::TEvWakeup);
+            Send(SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
+            Become(&TThis::StateFunc, Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvTakeHullSnapshotResult::TPtr ev) {
@@ -175,7 +175,7 @@ namespace NKikimr {
                         {"location", cmd.Location},
                         {"blobId", cmd.Item->BlobId},
                         {"parts", cmd.Parts});
-                    auto msg = std::make_unique<NPDisk::TEvChunkRead>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
+                    auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
                         cmd.Location.ChunkIdx, cmd.Location.Offset, cmd.Location.Size, NPriRead::HullLow, &cmd);
                     msg->BlobId = cmd.HugeBlobId;
                     Send(PDiskCtx->PDiskId, msg.release());
@@ -229,7 +229,7 @@ namespace NKikimr {
                 const auto& item = Items[i];
                 if (item.Status == NKikimrProto::UNKNOWN) {
                     if (!ev) {
-                        ev.reset(new TEvRecoverBlob);
+                        ev.reset(NActors::NewEvent<TEvRecoverBlob>());
                         ev->Deadline = Deadline;
                     }
                     ev->Items.emplace_back(item.BlobId, TStackVec<TRope, 8>(item.Parts), item.PartsMask, item.Needed, TDiskPart(), i);
@@ -282,7 +282,7 @@ namespace NKikimr {
             }
             for (const auto& item : Items) {
                 if (item.Status == NKikimrProto::UNKNOWN) {
-                    return Schedule(TDuration::Seconds(5), new TEvIssueQuery);
+                    return Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvIssueQuery>());
                 }
             }
             IssueQuery();
@@ -353,11 +353,11 @@ namespace NKikimr {
                     }
                 }
                 if (!nonrestoredItems.empty()) {
-                    Send(SkeletonId, new TEvNonrestoredCorruptedBlobNotify(std::move(nonrestoredItems)));
+                    Send(SkeletonId, NActors::NewEvent<TEvNonrestoredCorruptedBlobNotify>(std::move(nonrestoredItems)));
                 }
             }
 
-            Send(Sender, new TEvRestoreCorruptedBlobResult(std::move(Items)), 0, Cookie);
+            Send(Sender, NActors::NewEvent<TEvRestoreCorruptedBlobResult>(std::move(Items)), 0, Cookie);
             TActorBootstrapped::PassAway();
         }
 

@@ -1,0 +1,5 @@
+SELECT
+    Variant(index, 'a', Variant<a: Int64, b: Int64>) AS item
+FROM
+    Input
+;

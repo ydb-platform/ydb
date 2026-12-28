@@ -22,10 +22,20 @@ namespace NKikimr {
     {
         const NKikimrProto::EReplyStatus Status;
         const ui64 DbBirthLsn;
+        bool IntactRestart;
 
-        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn)
+        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn, bool intactRestart)
             : Status(status)
             , DbBirthLsn(dbBirthLsn)
+            , IntactRestart(intactRestart)
+        {}
+    };
+
+    struct TEvPeerSyncedForGeneration : TEventLocal<TEvPeerSyncedForGeneration, TEvBlobStorage::EvPeerSyncedForGeneration> {
+        TVDiskID Peer;
+
+        explicit TEvPeerSyncedForGeneration(TVDiskID peer)
+            : Peer(peer)
         {}
     };
 
@@ -45,8 +55,11 @@ namespace NKikimr {
             ESyncStatus LastSyncStatus = TSyncStatusVal::Unknown;
             TSyncState SyncState = {};
             TInstant SchTime = {};
+            TMonotonic SchTimeMonotonic = {};
             TInstant LastTry = {};
             TInstant LastGood = {};
+            // Local to this Skeleton lifetime. A restart must collect fresh evidence.
+            std::optional<ui32> ReportedGeneration;
 
             TPeerSyncState();
             void Serialize(IOutputStream &s) const;
@@ -187,6 +200,8 @@ namespace NKikimr {
         void ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval);
     };
 

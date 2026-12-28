@@ -92,7 +92,7 @@ public:
         YDB_LOG_TRACE_COMP(::NKikimrServices::YQ_CONTROL_PLANE_PROXY, "Get quotas bootstrap. Cloud Actor",
             {"id", Event->Get()->CloudId},
             {"selfId", SelfId()});
-        Become(&TGetQuotaActor::StateFunc, TDuration::Seconds(10), new NActors::TEvents::TEvWakeup());
+        Become(&TGetQuotaActor::StateFunc, TDuration::Seconds(10), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         Counters->InFly->Inc();
         Send(MakeQuotaServiceActorId(SelfId().NodeId()), new TEvQuotaService::TQuotaGetRequest(SUBJECT_TYPE_CLOUD, Event->Get()->CloudId));
     }
@@ -179,13 +179,13 @@ public:
         YDB_LOG_TRACE_COMP(::NKikimrServices::YQ_CONTROL_PLANE_PROXY, "Resolve subject type bootstrap. Actor",
             {"token", MaskTicket(Token)},
             {"id", SelfId()});
-        Become(&TResolveSubjectTypeActor::StateFunc, Config.RequestTimeout, new NActors::TEvents::TEvWakeup());
+        Become(&TResolveSubjectTypeActor::StateFunc, Config.RequestTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         Counters->InFly->Inc();
         Send(AccessService, CreateRequest().release(), 0, 0);
     }
 
     std::unique_ptr<NCloud::TEvAccessService::TEvAuthenticateRequest> CreateRequest() {
-        auto request = std::make_unique<NCloud::TEvAccessService::TEvAuthenticateRequest>();
+        auto request = NActors::MakeEventUnique<NCloud::TEvAccessService::TEvAuthenticateRequest>();
         request->Request.set_iam_token(Token);
         return request;
     }
@@ -327,13 +327,13 @@ public:
         YDB_LOG_TRACE_COMP(::NKikimrServices::YQ_CONTROL_PLANE_PROXY, "Resolve folder bootstrap. Folder Actor",
             {"id", FolderId},
             {"selfId", SelfId()});
-        Become(&TResolveFolderActor::StateFunc, Config.RequestTimeout, new NActors::TEvents::TEvWakeup());
+        Become(&TResolveFolderActor::StateFunc, Config.RequestTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         Counters->InFly->Inc();
         Send(NKikimr::NFolderService::FolderServiceActorId(), CreateRequest().release(), 0, 0);
     }
 
     std::unique_ptr<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest> CreateRequest() {
-        auto request = std::make_unique<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest>();
+        auto request = NActors::MakeEventUnique<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest>();
         request->FolderId = FolderId;
         request->Token = Token;
         return request;
@@ -473,13 +473,13 @@ public:
             PassAway();
             return;
         }
-        Become(&TCreateComputeDatabaseActor::StateFunc, Config.RequestTimeout, new NActors::TEvents::TEvWakeup());
+        Become(&TCreateComputeDatabaseActor::StateFunc, Config.RequestTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         Counters->InFly->Inc();
         Send(::NFq::ComputeDatabaseControlPlaneServiceActorId(), CreateRequest().release(), 0, 0);
     }
 
     std::unique_ptr<TEvYdbCompute::TEvCreateDatabaseRequest> CreateRequest() {
-        return std::make_unique<TEvYdbCompute::TEvCreateDatabaseRequest>(CloudId, Scope);
+        return NActors::MakeEventUnique<TEvYdbCompute::TEvCreateDatabaseRequest>(CloudId, Scope);
     }
 
     STRICT_STFUNC(StateFunc,
@@ -699,7 +699,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvCreateQueryResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvCreateQueryResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -720,7 +720,7 @@ private:
             if (!AllowedStreamingFolderIds.contains(folderId)) {
                 NYql::TIssues accessIssues;
                 accessIssues.AddIssue(MakeErrorIssue(TIssuesIds::ACCESS_DENIED, "Creating streaming queries is disabled for this folder"));
-                Send(ev->Sender, new TEvControlPlaneProxy::TEvCreateQueryResponse(accessIssues, subjectType), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvCreateQueryResponse>(accessIssues, subjectType), 0, ev->Cookie);
                 requestCounters.IncError();
                 const TDuration delta = TInstant::Now() - startTime;
                 requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -776,7 +776,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvListQueriesResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvListQueriesResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -833,7 +833,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDescribeQueryResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDescribeQueryResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -891,7 +891,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvGetQueryStatusResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvGetQueryStatusResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -948,7 +948,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvModifyQueryResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvModifyQueryResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1013,7 +1013,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDeleteQueryResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDeleteQueryResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1069,7 +1069,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvControlQueryResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvControlQueryResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1129,7 +1129,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvGetResultDataResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvGetResultDataResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1185,7 +1185,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvListJobsResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvListJobsResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1240,7 +1240,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDescribeJobResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDescribeJobResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1302,7 +1302,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", SecureDebugString(request)},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvCreateConnectionResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvCreateConnectionResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1336,7 +1336,8 @@ private:
                     {"ticket", NKikimr::MaskTicket(token)},
                     {"request", SecureDebugString(request)},
                     {"error", requestValidationIssues});
-                Send(ev->Sender, new TEvControlPlaneProxy::TEvCreateConnectionResponse(requestValidationIssues, subjectType), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvCreateConnectionResponse>(requestValidationIssues, subjectType), 0,
+                    ev->Cookie);
                 requestCounters.IncError();
                 TDuration delta = TInstant::Now() - startTime;
                 requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1414,7 +1415,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvListConnectionsResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvListConnectionsResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1471,7 +1472,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDescribeConnectionResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDescribeConnectionResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1533,7 +1534,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", SecureDebugString(request)},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvModifyConnectionResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvModifyConnectionResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1568,7 +1569,8 @@ private:
                     {"ticket", NKikimr::MaskTicket(token)},
                     {"request", SecureDebugString(request)},
                     {"error", requestValidationIssues});
-                Send(ev->Sender, new TEvControlPlaneProxy::TEvModifyConnectionResponse(requestValidationIssues, subjectType), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvModifyConnectionResponse>(requestValidationIssues, subjectType), 0,
+                    ev->Cookie);
                 requestCounters.IncError();
                 TDuration delta = TInstant::Now() - startTime;
                 requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1654,7 +1656,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDeleteConnectionResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDeleteConnectionResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1751,7 +1753,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", SecureDebugString(request)},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvTestConnectionResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvTestConnectionResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1809,7 +1811,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvCreateBindingResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvCreateBindingResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1841,7 +1843,8 @@ private:
                     {"ticket", NKikimr::MaskTicket(token)},
                     {"request", request.DebugString()},
                     {"error", requestValidationIssues});
-                Send(ev->Sender, new TEvControlPlaneProxy::TEvCreateBindingResponse(requestValidationIssues, subjectType), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvCreateBindingResponse>(requestValidationIssues, subjectType), 0,
+                    ev->Cookie);
                 requestCounters.IncError();
                 TDuration delta = TInstant::Now() - startTime;
                 requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1926,7 +1929,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvListBindingsResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvListBindingsResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -1983,7 +1986,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDescribeBindingResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDescribeBindingResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -2040,7 +2043,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvModifyBindingResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvModifyBindingResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -2072,7 +2075,8 @@ private:
                     {"ticket", NKikimr::MaskTicket(token)},
                     {"request", request.DebugString()},
                     {"error", requestValidationIssues});
-                Send(ev->Sender, new TEvControlPlaneProxy::TEvModifyBindingResponse(requestValidationIssues, subjectType), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvModifyBindingResponse>(requestValidationIssues, subjectType), 0,
+                    ev->Cookie);
                 requestCounters.IncError();
                 TDuration delta = TInstant::Now() - startTime;
                 requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -2154,7 +2158,7 @@ private:
                 {"ticket", NKikimr::MaskTicket(token)},
                 {"request", request.DebugString()},
                 {"error", issues});
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDeleteBindingResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDeleteBindingResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -2243,7 +2247,7 @@ private:
         TRequestCounters requestCounters = Counters.GetCounters(cloudId, scope, RTS_DELETE_FOLDER_RESOURCES, RTC_DELETE_FOLDER_RESOURCES);
         NYql::TIssues issues = ValidatePermissions(ev, { "yq.bindings.delete@as", "yq.queries.delete@as", "yq.connections.delete@as" });
         if (issues) {
-            Send(ev->Sender, new TEvControlPlaneProxy::TEvDeleteFolderResourcesResponse(issues, subjectType), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvControlPlaneProxy::TEvDeleteFolderResourcesResponse>(issues, subjectType), 0, ev->Cookie);
             requestCounters.IncError();
             TDuration delta = TInstant::Now() - startTime;
             requestCounters.Common->LatencyMs->Collect(delta.MilliSeconds());
@@ -2269,7 +2273,7 @@ private:
                 str << Endl;
             }
         }
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
     }
 };
 

@@ -1,6 +1,7 @@
 RECURSE(
     abi_impl
     decimal
+    escaping
     exception_utils
     fastcheck
     fastcheck/abi/impl

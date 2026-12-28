@@ -1,6 +1,8 @@
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/blobstorage/base/blobstorage_database_space_events.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
 #include <ydb/public/lib/ut_helpers/ut_helpers_query.h>
@@ -333,7 +335,9 @@ Y_UNIT_TEST_SUITE(KqpWorkloadService) {
             result = ydb->ExecuteQuery(insertQuery, settings);
         } while (result.GetStatus() == NYdb::EStatus::SUCCESS);
 
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "database is out of disk space");
+        const auto issues = result.GetIssues();
+        UNIT_ASSERT_C(NKqp::HasIssue(issues, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Database disk space quota exceeded");
 
         result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
 
@@ -350,6 +354,37 @@ Y_UNIT_TEST_SUITE(KqpWorkloadService) {
 
     Y_UNIT_TEST(TestDiskIsFullRunOverQueryLimit) {
         TestWhenDiskSpaceIsExhausted(1, "delayed_requests");
+    }
+
+    Y_UNIT_TEST(TestStorageExhaustionAllowsReadInPool) {
+        auto ydb = TYdbSetupSettings().CreateSampleTenants(true).ConcurrentQueryLimit(10).Create();
+        const auto database = ydb->GetSettings().GetDedicatedTenantName();
+        ydb->CreateSamplePoolOn(database);
+        const auto& pool = ydb->GetSettings().PoolId_;
+        const auto settings = TQueryRunnerSettings().PoolId(pool).NodeIndex(ydb->GetDedicatedTenantInfo().NodeIdx).Database(database);
+        TSampleQueries::TSelect42::CheckResult(ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings));
+
+        auto& runtime = *ydb->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto navigation = NKqp::Navigate(runtime, sender, database, NSchemeCache::TSchemeCacheNavigate::OpPath);
+        UNIT_ASSERT(navigation && navigation->ResultSet.size() == 1 && navigation->ResultSet.front().DomainInfo);
+        const auto& domain = *navigation->ResultSet.front().DomainInfo;
+        ForwardToTablet(runtime, domain.ExtractSchemeShard(), sender,
+            new TEvBlobStorage::TEvControllerDatabaseSpaceState(domain.DomainKey, true, /*separateStorageSpaceErrors=*/true));
+
+        IYdbSetup::WaitFor(FUTURE_WAIT_TIMEOUT, "storage exhaustion in workload manager tables", [&](TString& diagnostic) {
+            const auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
+            TSampleQueries::TSelect42::CheckResult(result);
+            const auto issues = result.GetIssues();
+            diagnostic = issues.ToString();
+            if (!NKqp::HasIssue(issues, NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED)) {
+                return false;
+            }
+            UNIT_ASSERT_STRING_CONTAINS(diagnostic, "Database storage space exhausted");
+            UNIT_ASSERT_STRING_CONTAINS(diagnostic, "/.metadata/workload_manager/running_requests");
+            UNIT_ASSERT_VALUES_EQUAL(result.Response.GetResponse().GetEffectivePoolId(), pool);
+            return true;
+        });
     }
 
     //
@@ -660,8 +695,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
         });
 
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::NOT_FOUND, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder() << "Resource pool " << poolId << " not found");
+        TSampleQueries::CheckNotFound(result, poolId);
     }
 
     Y_UNIT_TEST(TestResourcePoolAcl) {
@@ -680,8 +714,9 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
         auto settings = TQueryRunnerSettings().PoolId(poolId).UserSID(userSID);
         auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNAUTHORIZED, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(
-            result.GetIssues().ToString(), TStringBuilder() << "You don't have access permissions for resource pool " << poolId);
+        const auto& issues = result.GetIssues();
+        UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(issues.begin()->GetMessage(), R"(You do not have permission to use resource pool "my_pool".)");
 
         ydb->ExecuteSchemeQuery(TStringBuilder() << R"(
             GRANT SELECT ROW ON `/Root/.metadata/workload_manager/pools/)"
@@ -2707,10 +2742,7 @@ Y_UNIT_TEST_SUITE(WorkloadManagerResourcePool) {
 
             const TString query = "SELECT Key, Value2 FROM TwoShard WHERE Value2 > 0 ORDER BY Key";
             auto result = db.ExecuteQuery(query, TTxControl::BeginTx().CommitTx(), settings).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::NOT_FOUND, result.GetIssues().ToOneLineString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Resource pool another_pool_id not found");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Failed to resolve pool id another_pool");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Query failed during adding/waiting in workload pool");
+            TSampleQueries::CheckNotFound(result, "another_pool_id");
         }
     }
 
@@ -2780,10 +2812,7 @@ Y_UNIT_TEST_SUITE(WorkloadManagerResourcePool) {
 
             auto readyOp = WaitScriptExecutionOperation(scripOp.Id(), kikimr.GetDriver());
             UNIT_ASSERT_EQUAL_C(readyOp.Metadata().ExecStatus, EExecStatus::Failed, readyOp.Status().GetIssues().ToOneLineString());
-            UNIT_ASSERT_EQUAL_C(readyOp.Status().GetStatus(), EStatus::NOT_FOUND, readyOp.Status().GetIssues().ToOneLineString());
-            UNIT_ASSERT_STRING_CONTAINS(readyOp.Status().GetIssues().ToString(), "Resource pool another_pool_id not found");
-            UNIT_ASSERT_STRING_CONTAINS(readyOp.Status().GetIssues().ToString(), "Failed to resolve pool id another_pool");
-            UNIT_ASSERT_STRING_CONTAINS(readyOp.Status().GetIssues().ToString(), "Query failed during adding/waiting in workload pool");
+            TSampleQueries::CheckNotFound(readyOp.Status(), "another_pool_id");
         }
     }
 }

@@ -9,6 +9,7 @@ namespace NKikimr::NBsController {
     class TBlobStorageController::TTxGroupMetricsExchange : public TTransactionBase<TBlobStorageController> {
         std::unique_ptr<TEventHandle<TEvBlobStorage::TEvControllerGroupMetricsExchange>> Ev;
         std::unique_ptr<TEvBlobStorage::TEvControllerGroupMetricsExchange> Response;
+        bool UpdateWhiteboard = false;
 
     public:
         TTxGroupMetricsExchange(TBlobStorageController *controller, TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev)
@@ -33,6 +34,14 @@ namespace NKikimr::NBsController {
                 TDatabaseSpaceTracker::TBatch batch(Self->DatabaseSpace);
                 for (NKikimrBlobStorage::TGroupMetrics& item : *record.MutableGroupMetrics()) {
                     if (TGroupInfo *group = Self->FindGroup(TGroupId::FromProto(&item, &NKikimrBlobStorage::TGroupMetrics::GetGroupId))) {
+                        if (record.HasWhiteboardUpdate()) {
+                            // Older depots include a whiteboard update but no tablet ID.
+                            const auto& wb = record.GetWhiteboardUpdate();
+                            if (!group->BlobDepotId || (wb.HasBlobDepotId() && group->BlobDepotId != wb.GetBlobDepotId())) {
+                                continue;
+                            }
+                            UpdateWhiteboard |= wb.GetGroupID() == item.GetGroupId();
+                        }
                         const auto& prev = group->GroupMetrics ? group->GroupMetrics->GetGroupParameters()
                             : NKikimrBlobStorage::TGroupMetrics::TGroupParameters::default_instance();
                         const auto& next = item.GetGroupParameters();
@@ -72,6 +81,11 @@ namespace NKikimr::NBsController {
         }
 
         void Complete(const TActorContext&) override {
+            if (UpdateWhiteboard) {
+                auto ev = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateUpdate>();
+                ev->Record.Swap(Ev->Get()->Record.MutableWhiteboardUpdate());
+                Self->Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(Self->SelfId().NodeId()), ev.release());
+            }
             if (Response) {
                 Self->Send(Ev->Sender, Response.release(), 0, Ev->Cookie);
             }
@@ -79,11 +93,6 @@ namespace NKikimr::NBsController {
     };
 
     void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr& ev) {
-        if (auto& record = ev->Get()->Record; record.HasWhiteboardUpdate()) {
-            auto ev = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvBSGroupStateUpdate>();
-            ev->Record.Swap(record.MutableWhiteboardUpdate());
-            Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()), ev.release());
-        }
         Execute(new TTxGroupMetricsExchange(this, ev));
     }
 

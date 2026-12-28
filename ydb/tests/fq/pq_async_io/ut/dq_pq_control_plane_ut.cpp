@@ -70,7 +70,7 @@ public:
     {
         UNIT_ASSERT(settings.IncludeStats);
         ++Calls;
-        TActivationContext::ActorSystem()->Send(Observer, new TEvDescribeCalled());
+        TActivationContext::ActorSystem()->Send(Observer, NActors::NewEvent<TEvDescribeCalled>());
         if (ThrowOnDescribe) {
             throw std::runtime_error("describe exception");
         }
@@ -92,7 +92,7 @@ public:
         const TString&, NFq::TMessageStreamPartitionId partitionId, const TString&, ui64 offset)
     {
         UNIT_ASSERT_C(CommitResult, "Unexpected CommitOffset");
-        TActivationContext::ActorSystem()->Send(Observer, new TEvCommitCalled());
+        TActivationContext::ActorSystem()->Send(Observer, NActors::NewEvent<TEvCommitCalled>());
         if (ThrowOnCommit) {
             throw std::runtime_error("rewind exception");
         }
@@ -312,7 +312,7 @@ private:
     }
 
     void OnConsumerOffsetsInitialized() override {
-        Send(ComputeActorId, new TEvents::TEvWakeup());
+        Send(ComputeActorId, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void CommitState(const NDqProto::TCheckpoint&) override {

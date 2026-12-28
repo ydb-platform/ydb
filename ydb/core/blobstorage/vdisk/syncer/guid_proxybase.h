@@ -35,7 +35,7 @@ namespace NKikimr {
             // unsubscribe on session when die
             auto nodeId = TargetServiceId.NodeId();
             ctx.Send(TActivationContext::InterconnectProxy(nodeId),
-                     new TEvents::TEvUnsubscribe);
+                     NActors::NewEvent<TEvents::TEvUnsubscribe>());
             TActor::Die(ctx);
         }
 
@@ -74,7 +74,7 @@ namespace NKikimr {
                 }
 
                 // retry in case of error
-                Become(&TThis::StateSleep, ctx, RetryPeriod, new TEvents::TEvWakeup());
+                Become(&TThis::StateSleep, ctx, RetryPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
                 return;
             }
 
@@ -84,7 +84,7 @@ namespace NKikimr {
                 // blobstorage group, or we restart or reconfigure with correct blobstorage group settings
                 YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::BS_SYNCER, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidProxyBase::Handle(TEvVSyncGuidResult): RACE: msg# %s", ev->Get()->ToString().data()));
 
-                Become(&TThis::StateSleep, ctx, RetryPeriod, new TEvents::TEvWakeup());
+                Become(&TThis::StateSleep, ctx, RetryPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
                 return;
             }
 
@@ -96,13 +96,13 @@ namespace NKikimr {
         void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr &ev, const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_SYNCER, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidProxyBase::Handle(TEvNodeDisconnected): msg# %s", ev->Get()->ToString().data()));
 
-            Become(&TThis::StateSleep, ctx, RetryPeriod, new TEvents::TEvWakeup());
+            Become(&TThis::StateSleep, ctx, RetryPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_SYNCER, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidProxyBase::Handle(TEvUndelivered): msg# %s", ev->Get()->ToString().data()));
 
-            Become(&TThis::StateSleep, ctx, RetryPeriod, new TEvents::TEvWakeup());
+            Become(&TThis::StateSleep, ctx, RetryPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void HandleWakeup(const TActorContext &ctx) {

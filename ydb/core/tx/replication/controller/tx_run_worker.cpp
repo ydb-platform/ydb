@@ -40,6 +40,10 @@ public:
         const auto& record = Event->Get()->Record;
         Id = TWorkerId::Parse(record.GetWorker());
         if (!Self->IsValidWorker(Id)) {
+            auto* target = Self->FindTarget(Id);
+            if (target && !Self->CanRunTargetWorkers(Id.ReplicationId(), Id.TargetId())) {
+                target->MarkWorkerRunRejected();
+            }
             return true;
         }
 
@@ -198,6 +202,7 @@ void TController::RunTxRemoveWorker(const TWorkerId& id, const TActorContext& ct
 class TController::TTxCompleteWorkerSet: public TTxBase {
     TEvPrivate::TEvCompleteWorkerSet::TPtr Event;
     bool Accepted = false;
+    bool RestartRegistration = false;
 
 public:
     TTxCompleteWorkerSet(TController* self, TEvPrivate::TEvCompleteWorkerSet::TPtr& ev)
@@ -209,11 +214,26 @@ public:
         return TXTYPE_COMPLETE_WORKER_SET;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         const auto replication = Self->Find(key.first);
         if (!replication || !replication->FindTarget(key.second)) {
             // A late registrar completion must not recreate a removed target.
+            return true;
+        }
+        auto* target = replication->FindTarget(key.second);
+        if (!target->IsExpectedWorkerRegistar(Event->Sender)) {
+            YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete worker registrar",
+                {"rid", key.first},
+                {"tid", key.second},
+                {"sender", Event->Sender});
+            return true;
+        }
+        const bool canRunWorkers = Self->CanRunTargetWorkers(key.first, key.second);
+        if (!canRunWorkers || target->IsWorkerRunRejected()) {
+            target->ResetWorkerRegistar();
+            RestartRegistration = canRunWorkers;
             return true;
         }
 
@@ -224,9 +244,23 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext&) override {
+    void Complete(const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         if (Accepted) {
             Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
+        }
+
+        if (!RestartRegistration) {
+            return;
+        }
+
+        YDB_LOG_NOTICE_CTX(ctx, "Restart worker registration instead of completing the worker set",
+            {"rid", Event->Get()->ReplicationId},
+            {"tid", Event->Get()->TargetId});
+        const auto replication = Self->Find(Event->Get()->ReplicationId);
+        auto* target = replication ? replication->FindTarget(Event->Get()->TargetId) : nullptr;
+        if (target) {
+            target->Progress(ctx);
         }
     }
 };

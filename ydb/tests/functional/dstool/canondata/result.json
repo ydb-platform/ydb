@@ -120,6 +120,9 @@
         },
         {
             "uri": "file://test_canonical_requests.Test.test_cluster_get_set/results.txt.17"
+        },
+        {
+            "uri": "file://test_canonical_requests.Test.test_cluster_get_set/results.txt.18"
         }
     ],
     "test_canonical_requests.Test.test_essential": [

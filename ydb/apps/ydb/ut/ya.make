@@ -20,12 +20,14 @@ SRCS(
     export.cpp
     import.cpp
     mock_env.cpp
+    operation.cpp
     read_table.cpp
     run_ydb.cpp
     sql_resource_pool.cpp
     supported_codecs.cpp
     supported_codecs_fixture.cpp
     relative_paths.cpp
+    topic_reset_offset.cpp
     workload-topic.cpp
     workload-transfer-topic-to-table.cpp
     ydb-dump.cpp

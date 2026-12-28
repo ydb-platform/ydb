@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(index % 100) - 50 AS integral_value
+FROM
+    Input
+;

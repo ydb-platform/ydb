@@ -26,6 +26,7 @@
 #include "loading/deferred_portion_loader.h"
 #include "local_db_backup/events.h"
 #include "maintenance/cut_history/find_empty_history_intervals.h"
+#include "maintenance/move_data/events.h"
 #include "mediator_time/mediator_time.h"
 #include "normalizer/abstract/abstract.h"
 #include "operations/events.h"
@@ -135,6 +136,7 @@ class TGeneralCompactColumnEngineChanges;
 
 namespace NKikimr::NColumnShard {
 
+class TMoveDataCoordinator;
 class TArrowData;
 class TEvWriteCommitPrimaryTransactionOperator;
 class TEvWriteCommitSecondaryTransactionOperator;
@@ -203,6 +205,7 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     friend class TEvWriteCommitSecondaryTransactionOperator;
     friend class TEvWriteCommitPrimaryTransactionOperator;
     friend class TTxInit;
+    friend class TMoveDataCoordinator;
     friend class TTxLoadPortionsBatch;
     friend class TTxRecalculateEssentialStats;
     friend class TTxCleanupSchemasWithnoData;
@@ -214,6 +217,10 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     friend class TTxPlanStep;
     friend class TTxWrite;
     friend class TTxBlobsWritingFinished;
+    friend class TWriteBase;
+    friend class TWriteWithLock;
+    friend class TNoTxWrite;
+    friend class TQueuedNoTxWrite;
     friend class TTxBlobsWritingFailed;
     friend class TTxReadBase;
     friend class TTxRead;
@@ -368,10 +375,12 @@ class TColumnShard: public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TCo
     void Handle(TEvDataShard::TEvCancelBackup::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvCancelRestore::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvTablet::TEvMoveData::TPtr& ev, const TActorContext& ctx);
+    virtual void MoveDataCompleted(const TActorContext& ctx) override;
 
     void Handle(TEvColumnShard::TEvOverloadUnsubscribe::TPtr& ev, const TActorContext& ctx);
     void Handle(NLongTxService::TEvLongTxService::TEvLockStatus::TPtr& ev, const TActorContext& ctx);
-    void SubscribeLockIfNotAlready(const ui64 lockId, const ui32 lockNodeId) const;
+    const TLockFeatures& RegisterLock(ui64 lockId, std::optional<ui32> lockNodeId);
     [[nodiscard]] bool ProposeTransaction(std::shared_ptr<TCommitOperation> op, const TActorId source, const ui64 cookie);
     void TransactionToAbort(const ui64 lockId);
     void AbortNotProposedTransactions();
@@ -429,12 +438,6 @@ public:
         return *Counters.GetTabletCounters();
     }
 
-    ui64 BuildEphemeralTxId() {
-        static TAtomicCounter Counter = 0;
-        static constexpr ui64 shift = (ui64)1 << 47;
-        return shift | Counter.Inc();
-    }
-
     using EOverloadStatus = EOverloadStatus;
     using TOverloadStatus = TOverloadStatus;
 
@@ -468,6 +471,7 @@ private:
     void DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup = false);
     void FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status, const TString& reason,
         const TActorContext& ctx);
+    void FinishFailedWrite(const TWriteOperation& operation);
     void OverloadWriteFail(const EOverloadStatus overloadReason, const NEvWrite::TWriteMeta& writeMeta, const ui64 writeSize, const ui64 cookie,
         std::unique_ptr<NActors::IEventBase>&& event, const TActorContext& ctx);
 
@@ -579,6 +583,8 @@ private:
     TActorId StatsReportPipe;
     std::unique_ptr<TEvDataShard::TEvPeriodicTableStats> LastStats;
 
+    std::unique_ptr<TMoveDataCoordinator> MoveDataCoordinator;
+
     // The held forced compaction request (ALTER TABLE ... COMPACT), at most one: the shard hosts a single standalone
     // table and a repeated request supersedes the held one. In memory only, the schemeshard re-sends the request after
     // a restart. Answered OK once nothing is left to compact and, for CASCADE, to rewrite.
@@ -593,6 +599,11 @@ private:
     // the forced compaction served (TEvCompactTable::TxId): the same id again is a retry, another one a new forced
     // compaction; nullopt also for an operation started without an id
     std::optional<ui64> ForcedCompactionTxId;
+    // the number of the forced compaction served and the shard's snapshot at its first request, for a planner with a
+    // forced mode (tiling-s): the same number again is a retry, and the planner compacts up to the snapshot; the
+    // snapshot is dropped with the answer, so that a late retry of an answered operation starts nothing
+    ui64 ForcedCompactionOperation = 0;
+    std::optional<NOlap::TSnapshot> ForcedCompactionSnapshot;
     bool ForcedCompactionActualizeSchema = false;   // its Cascade: the reply also waits for the rewrite
     void FinishForcedCompactionActualization();
     ui32 JitterIntervalMS = 200;
@@ -600,8 +611,11 @@ private:
     ui32 ExecutorStatsEvInflight = 0;
     void TryMakeMediatorTimeReady(const TActorContext& ctx);
     void OnMediatorTimeReady();
+    void OnPlanStepAdvanced(const TActorContext& ctx);
 
-    void WaitPlanStep(ui64 step);
+    void WaitForScanPlanStep(ui64 step);
+    [[nodiscard]] bool WaitForPlanStep(ui64 step, const TActorContext& ctx);
+
     void RescheduleWaitingReads();
     void PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const;
     NOlap::TSnapshot GetMinSnapshotForNewReads() const;
@@ -637,21 +651,26 @@ private:
     void RecheckForcedCompactions(const TActorContext& ctx);
     void StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
     void StartCompactionTasksUpToLimit();
+    void StartCompactionDataFetching(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges);
     void StartOneCompactionTask(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges,
         const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
 
+    void Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvMoveData::TEvCheckLocalDbVacuumCompletion::TPtr&, const TActorContext& ctx);
     void Handle(TEvFindEmptyHistoryIntervals::TEvScanFinished::TPtr& ev, const TActorContext& ctx);
     void SubmitMetadataRequest(const NOlap::TCSMetadataRequest& request);
     void SetupMetadata();
     bool SetupTtl();
+    void StartTtlChanges(std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>>&& indexChanges);
     void SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotHolders);
     void SetupCleanupTables(const NOlap::ISnapshotHolders& snapshotHolders);
+    void DispatchCleanup(const std::shared_ptr<NOlap::TColumnEngineChanges>& changes);
     void SetupCleanupSchemas();
     void SetupGC();
 
     void PublishShardCounters();
     void PublishTabletResourceUsage(const TActorContext& ctx);
-    ui64 MemoryUsage() const;
+    ui64 GetMemoryUsage() const override;
 
     void SendPeriodicStats(bool);
     void ScheduleBaseStatistics();

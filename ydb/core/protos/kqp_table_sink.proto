@@ -40,6 +40,8 @@ enum EInputRowFormat {
 // Unsafe truncate resolves the table and its synchronous indexes at execution time.
 message TKqpTableTruncateSettings {
     optional string TablePath = 1;
+    // Older saved graphs only have TablePath. Only bound plans can enter the cache.
+    optional NKqpProto.TKqpPhyTableId Table = 2;
 }
 
 message TKqpTableSinkSettings {

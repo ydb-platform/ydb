@@ -642,18 +642,25 @@ Y_UNIT_TEST_SUITE(ReadSessionMembership) {
 
     Y_UNIT_TEST(LeavingDatabaseDoesNotNotifySessionClosed) {
         TMembershipFixture fixture(__FUNCTION__, 2);
-        std::atomic<int> handlerCalls{0};
+        auto executor = std::make_shared<TManualExecutor>();
+        auto handlerCalls = std::make_shared<int>(0);
         TFederatedReadSessionSettings settings;
-        settings.FederatedEventHandlers_.SessionClosedHandler([&](const TSessionClosedEvent&) {
-            ++handlerCalls;
+        settings.EventHandlers_.HandlersExecutor(executor);
+        settings.FederatedEventHandlers_.SessionClosedHandler([handlerCalls](const TSessionClosedEvent&) {
+            ++*handlerCalls;
         });
         auto session = fixture.StartReader(std::move(settings));
         UNIT_ASSERT(fixture.WaitUntil(*session, [&] { return fixture.AllOn("dc1"); }));
 
         fixture.SetDatabases({TDbSpec{"dc2"}});
         UNIT_ASSERT(fixture.WaitUntil(*session, [&] { return fixture.AllOn("dc2"); }));
-        UNIT_ASSERT_VALUES_EQUAL(handlerCalls.load(), 0);
+        executor->Drain();
+        UNIT_ASSERT_VALUES_EQUAL(*handlerCalls, 0);
         UNIT_ASSERT_VALUES_EQUAL(fixture.SessionClosedEvents, 0);
+
+        UNIT_ASSERT(session->Close(TDuration::Seconds(5)));
+        executor->Drain();
+        UNIT_ASSERT_VALUES_EQUAL(*handlerCalls, 1);
     }
 
     Y_UNIT_TEST(ExplicitCloseStillNotifiesHandler) {

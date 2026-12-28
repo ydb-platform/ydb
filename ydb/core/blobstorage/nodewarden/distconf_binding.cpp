@@ -21,6 +21,7 @@ namespace NKikimr::NStorage {
         const std::weak_ptr<TLifetimeToken> Lifetime;
         const TBinding Binding;
         ui64 RequestCookie = 0;
+        ui32 PendingRoot = 0;
         ui32 Failures = 0;
         bool Waiting = false;
         bool DisconnectRequested = false;
@@ -33,24 +34,59 @@ namespace NKikimr::NStorage {
         void ScheduleProbe() {
             const auto jitter = TDuration::MilliSeconds(RandomNumber<ui32>(5000));
             TActivationContext::Schedule(ProbeInterval + jitter,
-                new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+        }
+
+        bool NeedsBridgeDiscovery() const {
+            if (!Keeper->IsBridged() || Keeper->Halted) {
+                return false;
+            }
+            const auto state = Keeper->BridgeInfo->SelfNodePile->State;
+            // A handshake with a dynamic node may have supplied only the applied config. A static
+            // peer can still supply the matching commit the rest of the tree needs.
+            return NBridge::PileStateTraits(state).AllowsConnection ||
+                (state == NKikimrBridge::TClusterState::DISCONNECTED && (!Keeper->LocalCommittedStorageConfig ||
+                    Keeper->LocalCommittedStorageConfig->GetGeneration() < Keeper->StorageConfig->GetGeneration()));
+        }
+
+        void FinishRootCheck(ui32 scepterNodeId) {
+            const ui32 root = std::exchange(PendingRoot, 0);
+            if (root == scepterNodeId || root != Keeper->GetRootNodeId() || !NeedsBridgeDiscovery()) {
+                return;
+            }
+            const auto now = TActivationContext::Monotonic();
+            TMonotonic next;
+            while (const auto peer = Keeper->OtherPilesBindQueue.Pick(now, &next)) {
+                const auto *pile = Keeper->BridgeInfo->GetPileForNode(*peer);
+                if (pile && NBridge::PileStateTraits(pile->State).AllowsConnection
+                        && !Keeper->SubscribedSessions.contains(*peer)) {
+                    // Even a rejected handshake exchanges configs. We need neither a binding nor
+                    // a lasting subscription to this peer.
+                    Keeper->SubscribeToPeerNode(*peer, {});
+                    Keeper->UnsubscribeInterconnect(*peer);
+                    break;
+                }
+            }
         }
 
         void Request() {
             auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableQueryWorkingRoot();
-            auto handle = std::make_unique<IEventHandle>(MakeBlobStorageNodeWardenID(Binding.NodeId), SelfId(),
+            auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(Binding.NodeId), SelfId(),
                 request.release(), 0, ++RequestCookie);
             handle->Rewrite(TEvInterconnect::EvForward, Binding.SessionId);
-            TActivationContext::Send(handle.release());
+            TActivationContext::Send(std::move(handle));
             Waiting = true;
             TActivationContext::Schedule(ProbeTimeout,
-                new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
         }
 
         void HandleWakeup(STATEFN_SIG) {
             if (ev->Cookie != RequestCookie || DisconnectRequested) {
                 return;
+            }
+            if (PendingRoot) {
+                FinishRootCheck(0); // direct path to the top timed out, the parent may still be healthy
             }
             if (Waiting && ++Failures == MaxFailures) {
                 DisconnectRequested = true;
@@ -67,15 +103,38 @@ namespace NKikimr::NStorage {
         }
 
         void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
-            if (!Waiting || DisconnectRequested || ev->Cookie != RequestCookie
-                || ev->Sender.NodeId() != Binding.NodeId || ev->InterconnectSession != Binding.SessionId
-                || ev->Get()->Record.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
+            const auto& record = ev->Get()->Record;
+            if (DisconnectRequested || ev->Cookie != RequestCookie) {
+                return;
+            }
+            if (!Waiting) {
+                // Older roots also report their scepter on an unsupported request.
+                if (ev->Sender.NodeId() == PendingRoot) {
+                    FinishRootCheck(record.GetScepter().GetNodeId());
+                }
+                return;
+            }
+            if (ev->Sender.NodeId() != Binding.NodeId || ev->InterconnectSession != Binding.SessionId
+                || record.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
                 return;
             }
             Waiting = false;
             Failures = 0;
             ++RequestCookie;
             ScheduleProbe();
+
+            // QueryWorkingRoot only reports the responder's own scepter. If the parent is
+            // an intermediate node, check the current top independently of parent liveness.
+            if (!record.HasScepter() && NeedsBridgeDiscovery()) {
+                PendingRoot = Keeper->GetRootNodeId();
+                if (PendingRoot == Binding.NodeId) {
+                    FinishRootCheck(0);
+                } else {
+                    auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
+                    request->Record.MutableQueryWorkingRoot();
+                    Send(MakeBlobStorageNodeWardenID(PendingRoot), request.release(), 0, RequestCookie);
+                }
+            }
         }
 
         STFUNC(StateFunc) {
@@ -152,13 +211,13 @@ namespace NKikimr::NStorage {
             Waiting = true;
             Send(Keeper->SelfId(), request.release(), 0, ++RequestCookie);
             TActivationContext::Schedule(TDuration::Seconds(30),
-                                         new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                                         IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
         }
 
         void Retry() {
             Waiting = false;
             TActivationContext::Schedule(TDuration::Seconds(1),
-                                         new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                                         IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
         }
 
         void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
@@ -511,7 +570,7 @@ namespace NKikimr::NStorage {
         if (closest != TMonotonic::Max() && !Scheduled) {
             YDB_LOG_DEBUG("Delaying bind",
                 {"marker", "NWDC30"});
-            TActivationContext::Schedule(closest, new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Schedule(closest, IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, 0));
             Scheduled = true;
         }
     }
@@ -521,7 +580,7 @@ namespace NKikimr::NStorage {
 
         Y_ABORT_UNLESS(nodeId != SelfId().NodeId());
         Binding.emplace(nodeId, ++BindingCookie);
-        TActivationContext::Schedule(BindRequestTimeout, new IEventHandle(TEvPrivate::EvBindingTimeout, 0,
+        TActivationContext::Schedule(BindRequestTimeout, IEventHandle::Create(TEvPrivate::EvBindingTimeout, 0,
                                                                           SelfId(), {}, nullptr, Binding->Cookie));
 
         const TActorId sessionId = SubscribeToPeerNode(Binding->NodeId, TActorId());
@@ -552,10 +611,10 @@ namespace NKikimr::NStorage {
         if (VotingLayout.DisksSize()) {
             *record.MutableVotingLayout() = VotingLayout;
         }
+        // Even a leaf with a current checkpoint needs the published commit to share it
+        // with a disconnected pile during an interconnect handshake.
         if (IsBridged() && StorageConfig->GetGeneration()
-            && ((!LocalCommittedStorageConfig
-                    || LocalCommittedStorageConfig->GetGeneration() < StorageConfig->GetGeneration())
-                || (!CommittedStorageConfig && !DirectBoundNodes.empty()))) {
+            && (!CommittedStorageConfig || CommittedStorageConfig->GetGeneration() < StorageConfig->GetGeneration())) {
             record.SetRequestedCommittedConfigGeneration(StorageConfig->GetGeneration());
         }
 
@@ -593,7 +652,7 @@ namespace NKikimr::NStorage {
         if (const TActorId sessionId = SubscribeToPeerNode(nodeId, {})) {
             SendRootProbe(sessionId);
         }
-        TActivationContext::Schedule(BindRequestTimeout, new IEventHandle(TEvPrivate::EvRootProbeTimeout, 0,
+        TActivationContext::Schedule(BindRequestTimeout, IEventHandle::Create(TEvPrivate::EvRootProbeTimeout, 0,
                                                                           SelfId(), {}, nullptr, RootProbe->Cookie));
     }
 
@@ -633,7 +692,8 @@ namespace NKikimr::NStorage {
         const auto& query = record.GetQueryConfig();
         const auto& other = query.GetConfig();
         const bool newer = UsesConfigBallot(*StorageConfig) && ConfigRecoveryRequired && query.HasConfig()
-            && other.GetGeneration() > StorageConfig->GetGeneration() && UsesConfigBallot(other)
+            && other.GetGeneration() > StorageConfig->GetGeneration() && other.GetSelfManagementConfig().GetEnabled()
+            && !other.HasClusterState()
             && other.GetClusterUUID() == StorageConfig->GetClusterUUID()
             && other.GetSelfAssemblyUUID() == StorageConfig->GetSelfAssemblyUUID();
         const bool join = record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK
@@ -673,7 +733,7 @@ namespace NKikimr::NStorage {
             // we are not going to subscribe with this subscription; check if we have any other pending subscriptions
             // for this node, and unsubscribe if not
             if (!SubscribedSessions.contains(nodeId)) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, ev->Sender, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, ev->Sender, SelfId(), nullptr, 0));
             }
             return;
         }
@@ -829,7 +889,7 @@ namespace NKikimr::NStorage {
                 Y_ABORT_UNLESS(jt->second == nodeId);
                 SubscriptionCookieMap.erase(jt);
                 if (isRemovedStaticNode) {
-                    TActivationContext::Send(new IEventHandle(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
                         TActivationContext::InterconnectProxy(nodeId), {}, nullptr, 0));
                 }
             } else {
@@ -838,7 +898,7 @@ namespace NKikimr::NStorage {
                 const ui32 event = isRemovedStaticNode
                     ? TEvents::TSystem::Poison
                     : TEvents::TSystem::Unsubscribe;
-                TActivationContext::Send(new IEventHandle(event, 0, subs.SessionId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(event, 0, subs.SessionId, SelfId(), nullptr, 0));
             }
             SubscribedSessions.erase(it);
         }
@@ -858,7 +918,7 @@ namespace NKikimr::NStorage {
             // start subscription; always subscribe to the proxy to get the latest working session actor
             subs.SubscriptionCookie = NextSubscribeCookie++;
             SubscriptionCookieMap.emplace(subs.SubscriptionCookie, nodeId);
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Subscribe, 0,
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Subscribe, 0,
                 TActivationContext::InterconnectProxy(nodeId), SelfId(), nullptr, subs.SubscriptionCookie));
         } else if (!sessionId) {
             // we don't have the actual session and and only want to establish new connection; however, we have already
@@ -975,7 +1035,9 @@ namespace NKikimr::NStorage {
 
         // update config if needed, or just fan-out binding changes
         if (record.HasCommittedStorageConfig()) {
-            if (DeferConfigRefill(record.GetCommittedStorageConfig())) {
+            if (record.HasRecoveryTaskId()) {
+                ApplyDisconnectedPileConfig(record.GetCommittedStorageConfig(), record.GetRecoveryTaskId());
+            } else if (DeferConfigRefill(record.GetCommittedStorageConfig())) {
                 FanOutReversePush(&*PendingConfigRefill);
             } else {
                 ApplyCommittedStorageConfig(record.GetCommittedStorageConfig());
@@ -1060,7 +1122,12 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (msg && prev != node.Configs.back()) { // update config for this node
+        const bool changed = prev != node.Configs.back();
+        if (IsBridged() && changed && (meta.GetGeneration() > StorageConfig->GetGeneration()
+                || BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED)) {
+            BridgeConfigCheckPending = true;
+        }
+        if (msg && changed) { // update config for this node
             auto *boundNode = msg->Record.AddBoundNodes();
             it->first.Serialize(boundNode->MutableNodeId());
             boundNode->MutableMeta()->CopyFrom(node.Configs.back());
@@ -1068,7 +1135,7 @@ namespace NKikimr::NStorage {
 
         if (Scepter && !IsBridged()) {
             const bool appliedConfigChanged = RememberAppliedConfig(meta);
-            if ((prev != node.Configs.back() || (refInserted && !meta.GetGeneration()))
+            if ((changed || (refInserted && !meta.GetGeneration()))
                 && (!meta.GetGeneration() || meta.GetGeneration() > StorageConfig->GetGeneration()
                     || (meta.GetGeneration() == StorageConfig->GetGeneration()
                         && meta != TStorageConfigMeta(*StorageConfig)))) {
@@ -1076,7 +1143,7 @@ namespace NKikimr::NStorage {
             }
         }
 
-        return prev != node.Configs.back();
+        return changed;
     }
 
     void TDistributedConfigKeeper::DeleteBound(ui32 refererNodeId, const TNodeIdentifier& nodeId, TEvNodeConfigPush *msg) {
@@ -1095,6 +1162,7 @@ namespace NKikimr::NStorage {
         const auto refIt = node.Refs.find(refererNodeId);
         node.Configs.erase(refIt->second);
         node.Refs.erase(refIt);
+        BridgeConfigCheckPending |= IsBridged();
 
         if (node.Refs.empty()) {
             AllBoundNodes.erase(it);
@@ -1271,9 +1339,17 @@ namespace NKikimr::NStorage {
         if (IsBridged() && record.GetRequestedCommittedConfigGeneration()) {
             const ui64 generation = record.GetRequestedCommittedConfigGeneration();
             if (CommittedStorageConfig && generation <= CommittedStorageConfig->GetGeneration()) {
-                auto response = std::make_unique<TEvNodeConfigReversePush>(GetRootNodeId());
-                response->Record.MutableCommittedStorageConfig()->CopyFrom(*CommittedStorageConfig);
-                SendEvent(senderNodeId, info, std::move(response));
+                // A refill also reaches descendants. Let the top check stale subtrees before sending a disconnect.
+                if (BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED &&
+                        std::ranges::any_of(info.BoundNodeIds, [&](const auto& id) {
+                            return *AllBoundNodes.at(id).Refs.at(senderNodeId) != TStorageConfigMeta(*CommittedStorageConfig);
+                        })) {
+                    BridgeConfigCheckPending = true;
+                } else {
+                    auto response = std::make_unique<TEvNodeConfigReversePush>(GetRootNodeId());
+                    response->Record.MutableCommittedStorageConfig()->CopyFrom(*CommittedStorageConfig);
+                    SendEvent(senderNodeId, info, std::move(response));
+                }
             } else if (auto *push = getPushEv()) {
                 push->Record.SetRequestedCommittedConfigGeneration(
                     Max(generation, push->Record.GetRequestedCommittedConfigGeneration()));

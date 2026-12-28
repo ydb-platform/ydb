@@ -279,6 +279,48 @@ Y_UNIT_TEST(JoinSearchYT24403) {
     }
 }
 
+Y_UNIT_TEST(ShuffleEliminationBothSides) {
+    TBaseProviderContext provider;
+    NYql::TExprContext ctx;
+    const TVector<TJoinColumn> leftKeys{TJoinColumn("a", "key")};
+    const TVector<TJoinColumn> rightKeys{TJoinColumn("b", "key")};
+    TFDStorage storage;
+    const auto lhs = storage.AddInterestingOrdering(leftKeys, TOrdering::EShuffle);
+    const auto rhs = storage.AddInterestingOrdering(rightKeys, TOrdering::EShuffle);
+    auto fsm = MakeSimpleShared<TOrderingsStateMachine>(std::move(storage), TOrdering::EShuffle);
+
+    const auto cost = [&](TCBOSettings settings, bool reversedInput = false) {
+        auto left = std::make_shared<TRelOptimizerNode>("a", TKqpOptimizerStatistics(KqpBaseTable, 100, 1, 800));
+        auto right = std::make_shared<TRelOptimizerNode>("b", TKqpOptimizerStatistics(KqpBaseTable, 10, 1, 80));
+        left->Stats.LogicalOrderings = fsm->CreateState(lhs);
+        right->Stats.LogicalOrderings = fsm->CreateState(rhs);
+        auto input = reversedInput
+            ? std::make_shared<TJoinOptimizerNode>(right, left, rightKeys, leftKeys, InnerJoin, TKqpJoinAlgoType::Undefined, false, false)
+            : std::make_shared<TJoinOptimizerNode>(left, right, leftKeys, rightKeys, EJoinKind::LeftJoin, TKqpJoinAlgoType::Undefined, false, false);
+        std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(provider, settings, ctx, true, fsm));
+        auto join = optimizer->JoinSearch(input, TOptimizerHints::Parse("JoinType(a b Shuffle)"));
+        UNIT_ASSERT_VALUES_EQUAL(join->JoinAlgo, TKqpJoinAlgoType::GraceJoin);
+        UNIT_ASSERT(join->ShuffleLeftSideBy.empty());
+        UNIT_ASSERT_VALUES_EQUAL(join->ShuffleRightSideBy.empty(), settings.ShuffleEliminationBothSides);
+        UNIT_ASSERT_VALUES_EQUAL(join->LeftJoinKeys.front().RelName, "a");
+        UNIT_ASSERT(join->Stats.LogicalOrderings.ContainsShuffle(lhs));
+        return join->Stats.Cost;
+    };
+
+    // The base provider charges one unit per shuffled row.
+    const double oneShuffle = cost({});
+    TCBOSettings settings{.ShuffleEliminationBothSides = true};
+    UNIT_ASSERT_DOUBLES_EQUAL(cost(settings), oneShuffle - 10, 1e-9);
+    // Costing swaps (b, a) to (a, b). Without an equivalence FD the output must still retain a's ordering.
+    cost(settings, /*reversedInput=*/true);
+
+    // Above the cutoff the same rule applies after join enumeration.
+    settings.ShuffleEliminationJoinNumCutoff = 1;
+    cost(settings);
+    settings.ShuffleEliminationBothSides = false;
+    cost(settings);
+}
+
 Y_UNIT_TEST(ReverseBlockJoinHint) {
     TBaseProviderContext pctx;
     NYql::TExprContext dummyCtx;

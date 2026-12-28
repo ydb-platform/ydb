@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kqp_opt_constant_expr.h"
+
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
 
@@ -130,11 +132,30 @@ public:
         bool collectMemberEqualities = false,
         bool collectConstantMembers = false
     )
+        : TPredicateTreeBuilder({}, std::move(stats), collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
+    {}
+
+    TPredicateTreeBuilder(
+        TUdfFoldingCheck canFoldUdfs,
+        std::shared_ptr<TOptimizerStatistics> stats,
+        bool collectColumnsStatUsedMembers = false,
+        bool collectMemberEqualities = false,
+        bool collectConstantMembers = false
+    )
         : Stats(std::move(stats))
+        , CanFoldUdfs(std::move(canFoldUdfs))
         , CollectColumnsStatUsedMembers(collectColumnsStatUsedMembers)
         , CollectMemberEqualities(collectMemberEqualities)
         , CollectConstantMembers(collectConstantMembers)
     {}
+
+    bool IsConstant(const TExprBase& expr) const {
+        return IsConstantExpr(expr.Ptr(), true, CanFoldUdfs);
+    }
+
+    bool IsConstantWithParams(const TExprBase& expr) const {
+        return IsConstantExprWithParams(expr.Ptr(), CanFoldUdfs);
+    }
 
     // Builds the predicate tree and collects members as configured.
     std::shared_ptr<TTreeNode> Build(const TExprBase& input);
@@ -223,6 +244,7 @@ protected:
 
 private:
     std::shared_ptr<TOptimizerStatistics> Stats;
+    TUdfFoldingCheck CanFoldUdfs;
 
     bool CollectColumnsStatUsedMembers = false;
     TColumnStatisticsUsedMembers ColumnStatsUsedMembers{};
@@ -244,6 +266,10 @@ struct TKeyRangeMatch {
 
     // The part of the predicate the ranges enforce, null if none
     std::shared_ptr<TTreeNode> Consumed;
+    // The part of the predicate pinning the first len key columns, for len up to PointPrefixLen.
+    // Also null where the conjuncts would misstate the rows of the points: several conjuncts intersected on a column,
+    // or disjuncts sharing points.
+    TVector<std::shared_ptr<TTreeNode>> PointConsumed;
     // The ranges as tuples over the used key prefix when every bound is a literal
     std::optional<TVector<TVector<TPredicateRange>>> Tuples;
     // Points of the point prefix; an upper bound when disjuncts overlap
@@ -251,6 +277,8 @@ struct TKeyRangeMatch {
 };
 
 TKeyRangeMatch MatchKey(const std::shared_ptr<TTreeNode>& node, const TVector<TString>& keyColumns, const TMaybe<size_t>& maxRanges);
+
+std::shared_ptr<TTreeNode> PointPrefixConsumed(const TKeyRangeMatch& match, size_t len);
 
 TString RangesToString(const TKeyRangeMatch& match);
 

@@ -6,8 +6,6 @@
 
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 
-#include <ydb/library/yaml_config/yaml_config.h>
-
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 namespace NKikimr {
@@ -110,6 +108,7 @@ public:
                     state.GetValue<T::DatabaseSpaceUnblockColor>());
                 Self->BridgeSyncTotalRate = state.GetValue<T::BridgeSyncTotalRate>();
                 Self->BridgeSyncMaxSyncers = state.GetValue<T::BridgeSyncMaxSyncers>();
+                Self->BridgeSyncVerticalSlots = state.GetValue<T::BridgeSyncVerticalSlots>();
                 if (state.HaveValue<T::AppliedPileOverrides>()) {
                     Self->AppliedPileOverrides = state.GetValue<T::AppliedPileOverrides>();
                 }
@@ -121,14 +120,6 @@ public:
                 if (state.HaveValue<T::YamlConfig>()) {
                     Self->YamlConfig = DecompressYamlConfig(state.GetValue<T::YamlConfig>());
                     Self->YamlConfigHash = GetSingleConfigHash(*Self->YamlConfig);
-                }
-                if (state.HaveValue<T::StorageYamlConfig>()) {
-                    Self->StorageYamlConfig = DecompressStorageYamlConfig(state.GetValue<T::StorageYamlConfig>());
-                    Self->StorageYamlConfigVersion = NYamlConfig::GetStorageMetadata(*Self->StorageYamlConfig).Version.value_or(0);
-                    Self->StorageYamlConfigHash = NYaml::GetConfigHash(*Self->StorageYamlConfig);
-                }
-                if (state.HaveValue<T::ExpectedStorageYamlConfigVersion>()) {
-                    Self->ExpectedStorageYamlConfigVersion = state.GetValue<T::ExpectedStorageYamlConfigVersion>();
                 }
                 if (state.HaveValue<T::ShredState>()) {
                     Self->ShredState.OnLoad(state.GetValue<T::ShredState>());

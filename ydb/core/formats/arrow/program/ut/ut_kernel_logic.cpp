@@ -32,7 +32,7 @@ public:
 
     std::shared_ptr<NAccessor::IChunkedArray> ExtractArray(
         const std::shared_ptr<NAccessor::IChunkedArray>& input, const std::string_view path) const {
-        return TGetJsonPath::ExtractArray(input, NAccessor::NSubColumns::ParseJsonPath(path).DetachResult());
+        return TGetJsonPath::ExtractArray(input, NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult());
     }
 };
 
@@ -201,7 +201,7 @@ Y_UNIT_TEST_SUITE(JsonValue) {
     Y_UNIT_TEST(UsesNativeStringBuffers) {
         auto input = BuildSubColumns({ R"({"s":"x"})", R"({"s":"yy"})", R"({"s":"zzz"})" }, BuildSettings(0, 1024));
         auto accessor = input->GetPathAccessor(
-            NAccessor::NSubColumns::ParseJsonPath("$.s").DetachResult(), input->GetRecordsCount()).DetachResult();
+            NAccessor::NSubColumns::ParseJsonPathAsSubcolumn("$.s").DetachResult(), input->GetRecordsCount()).DetachResult();
         const auto& source = accessor->GetChunkedArrayAccessor();
         UNIT_ASSERT(source->GetType() == NAccessor::IChunkedArray::EType::Array);
 
@@ -223,7 +223,7 @@ Y_UNIT_TEST_SUITE(JsonValue) {
         }
         auto dictionaryInput = BuildSubColumns(dictionaryDocs, BuildSettings(1, 1024));
         auto accessor = dictionaryInput->GetPathAccessor(
-            NAccessor::NSubColumns::ParseJsonPath("$.s").DetachResult(), dictionaryInput->GetRecordsCount()).DetachResult();
+            NAccessor::NSubColumns::ParseJsonPathAsSubcolumn("$.s").DetachResult(), dictionaryInput->GetRecordsCount()).DetachResult();
         const auto& source = accessor->GetChunkedArrayAccessor();
         UNIT_ASSERT(source->GetType() == NAccessor::IChunkedArray::EType::Dictionary);
         UNIT_ASSERT(source->GetDataType()->id() == arrow::Type::STRING);

@@ -3,7 +3,6 @@
 #include "test_table.h"
 
 #include <ydb/core/testlib/tx_helpers.h>
-#include <ydb/core/tx/replication/controller/private_events.h>
 
 #include <util/string/builder.h>
 #include <util/string/join.h>
@@ -234,12 +233,11 @@ void WaitForAppliedSchemaBarrier(TTestEnv& env, ui64 controllerId, const TWorker
     UNIT_ASSERT_C(applied, "Schema barrier did not reach Applied");
 }
 
-TWorkerId RegisterSecondWorkerAndCompleteSet(TTestEnv& env, ui64 controllerId, const TWorkerId& first) {
+TWorkerId RegisterSecondWorker(TTestEnv& env, ui64 controllerId, const TWorkerId& first) {
     const TWorkerId second(first.ReplicationId(), first.TargetId(), first.WorkerId() + 1);
     auto run = MakeHolder<TEvService::TEvRunWorker>();
     second.Serialize(*run->Record.MutableWorker());
     env.SendAsync(controllerId, run.Release());
-    env.SendAsync(controllerId, new NController::TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
     AttachWorkers(env, controllerId, {first, second});
     return second;
 }

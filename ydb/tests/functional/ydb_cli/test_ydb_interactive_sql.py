@@ -327,6 +327,16 @@ class TestInteractiveSetStats(BaseSqlInteractiveTest):
         assert "Statistics:" in result.stdout
         assert "Execution plan:" in result.stdout
 
+    def test_set_resource_pool_after_typo(self):
+        result = self.run_interactive_session(
+            ["SET resource_pool = default extra", "SET resource_pool = default", "SELECT 1200 + 34;", "exit"],
+            self.tmp_path,
+        )
+        assert result.exit_code == 0
+        assert '"SET resource_pool" special command should contain exactly one token' in result.stderr
+        assert result.stdout.count('Resource pool set to "default"') == 1
+        assert "1234" in result.stdout
+
     def test_set_stats_invalid_mode(self):
         """An unknown stats mode should print an error but not crash the session."""
         result = self._run("SET stats = garbage")
@@ -531,13 +541,18 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
     # Time so FTXUI can render between key events.
     FTXUI_SETTLE = 0.2
 
+    @pytest.fixture(autouse=True)
+    def _isolated_config(self, tmp_path, monkeypatch):
+        # The menu reads user themes and saves both settings and command history.
+        monkeypatch.setenv("HOME", str(tmp_path))
+
     # ------------------------------------------------------------------
     # FTXUI navigation helpers
     # ------------------------------------------------------------------
 
     def _open_config(self, child):
-        """Send /config without an extra \\r so FTXUI starts with clean stdin."""
-        self._send_query(child, "/config")
+        # In replxx, LF inserts a newline and CR submits the command.
+        child.send("/config\r")
         child.expect("Interactive Mode Settings", timeout=10)
         time.sleep(self.FTXUI_SETTLE)
 
@@ -597,8 +612,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
     # Enable/Disable hints  (item 0)
     # ------------------------------------------------------------------
 
-    def test_config_disable_hints_and_colors(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HOME", str(tmp_path))
+    def test_config_disable_hints_and_colors(self, tmp_path):
         child = self.spawn_interactive()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
@@ -696,6 +710,39 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
     # Clone color theme  (item 3)
     # ------------------------------------------------------------------
 
+    def test_config_recover_after_theme_removed(self, tmp_path):
+        config = tmp_path / ".config" / "ydb"
+        themes = config / "themes"
+        themes.mkdir(parents=True)
+        (config / "config.yaml").write_text("colors: {theme: obsolete}\n")
+        # A broken file and a conflicting built-in ID must not hide a valid user theme.
+        (themes / "broken.yaml").write_text("schema: [")
+        (themes / "monaco-dark.yaml").write_text("name: Another Monaco")
+        (themes / "Aurora.yml").write_text("variant: light\nschema: {keyword: green}\n")
+        child = self.spawn_interactive()
+        try:
+            child.expect("Welcome to YDB CLI", timeout=15)
+            self._wait_for_prompt(child)
+            self._open_config(child)
+            self._send_down(child)
+            self._send_down(child)
+            self._send_enter(child)
+            child.expect("Choose color theme", timeout=10)
+            child.expect("Aurora", timeout=5)
+            # With no current theme, selection starts at the first entry.
+            self._send_up(child)
+            self._send_down(child)
+            self._send_enter(child)
+            child.expect_exact("Theme changed to: Aurora (Aurora [Light])", timeout=10)
+            child.expect("Interactive Mode Settings", timeout=10)
+            self._send_escape(child)
+            self._wait_for_prompt(child)
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+        assert yaml.safe_load((config / "config.yaml").read_text())["colors"]["theme"] == "Aurora"
+
     def test_config_clone_theme_shows_source_picker(self):
         """'Clone color theme...' opens a source-theme picker."""
         child = self.spawn_interactive()
@@ -715,12 +762,17 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
         finally:
             self.close_interactive(child)
 
-    def test_config_clone_and_activate_custom_theme(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HOME", str(tmp_path))
+    def test_config_clone_and_activate_custom_theme(self, tmp_path):
         config = tmp_path / ".config" / "ydb"
         themes = config / "themes"
         themes.mkdir(parents=True)
-        palette = {"keyword": {"fg": "#9966cc", "bg": "black"}, "identifier": {"function": [1, 4, 3]}}
+        palette = {
+            "keyword": {"fg": "#9966cc", "bg": "black"},
+            "identifier": {"function": [1, 4, 3], "type": {"rgb666": [1, 2, 4]}},
+            "comment": 244,
+            "string": "#FFAAZZ",
+            "number": [9, 0, 0],
+        }
         (themes / "atlas.yaml").write_text(yaml.safe_dump({"name": "Atlas", "variant": "dark", "schema": palette}))
         child = self.spawn_interactive()
         try:
@@ -754,6 +806,10 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
         assert cloned["variant"] == "dark"
         assert cloned["schema"]["keyword"] == {"fg": [3, 2, 4], "bg": "black"}
         assert cloned["schema"]["identifier"]["function"] == [1, 4, 3]
+        # Cloning upgrades legacy colors and only falls back for the invalid entries.
+        assert cloned["schema"]["identifier"]["type"] == [1, 2, 4]
+        assert cloned["schema"]["comment"] == 244
+        assert cloned["schema"]["string"] == cloned["schema"]["number"] == "default"
         assert yaml.safe_load((config / "config.yaml").read_text())["colors"]["theme"] == "atlas_copy"
 
 
@@ -898,6 +954,27 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
             child.expect(table, timeout=self.COMPLETION_TIMEOUT)
         finally:
             self._discard_and_exit(child)
+
+    def test_tab_completes_column_of_aliased_table(self):
+        session = self.driver.table_client.session().create()
+        session.transaction().execute(
+            f'UPSERT INTO `{self.table_path}` (id, name) VALUES (61742u, "Depot"u);', commit_tx=True,
+        )
+        child = self.spawn_interactive()
+        try:
+            child.expect("Welcome to YDB CLI", timeout=15)
+            self._wait_for_prompt(child)
+            child.send(f"SELECT s.id FROM `{self.table_path}` AS s WHERE s.na")
+            child.send("\t")
+            child.expect("name", timeout=self.COMPLETION_TIMEOUT)
+            # Executing the predicate distinguishes insertion from a hint.
+            self._send_query(child, " IS NOT NULL;")
+            child.expect_exact("61742", timeout=15)
+            self._wait_for_prompt(child)
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
 
 
 # =============================================================================

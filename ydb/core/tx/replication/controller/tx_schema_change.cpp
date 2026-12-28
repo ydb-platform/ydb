@@ -10,6 +10,7 @@
 
 #include <contrib/libs/zstd/include/zstd.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -19,6 +20,14 @@ namespace NKikimr::NReplication::NController {
 namespace {
 
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
+
+THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, const NKikimrReplication::TSchemaChange& schema) {
+    THashSet<TString> retained;
+    for (const auto& index : schema.GetIndexes().GetItems()) {
+        retained.insert(CanonizePath(ChildPath(SplitPath(table.GetSrcPath()), index.GetName())));
+    }
+    return retained;
+}
 
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
@@ -328,6 +337,27 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             && barrier.AreAllWorkersCompleted();
     }
 
+    bool DropsCancellingIndex(const std::pair<ui64, ui64>& key, const NKikimrReplication::TSchemaChange& schema) const {
+        if (schema.HasChecksumCheckpoint()) {
+            return false;
+        }
+
+        const auto replication = Self->Find(key.first);
+        const auto* table = replication->FindTarget(key.second);
+        const auto retained = CollectRetainedIndexPaths(*table, schema);
+        for (const auto& [buildKey, build] : Self->IndexBuilds) {
+            const auto* index = buildKey.first == key.first ? replication->FindTarget(buildKey.second) : nullptr;
+            if (index && build.GetPhase() == NKikimrReplication::TIndexBuildState::CANCELLING
+                && replication->FindBaseTableTarget(*index) == table
+                && (!schema.HasIndexes() || !retained.contains(index->GetSrcIndexPath())))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     static bool HasExpectedOffset(const TSchemaBarrier& barrier, const TWorkerId& id, ui64 offset) {
         const auto it = barrier.WorkerOffsets.find(id);
         return it != barrier.WorkerOffsets.end() && it->second == offset;
@@ -352,11 +382,28 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return nullptr;
         }
         auto it = Self->SchemaBarriers.find(key);
+        const bool canReplace = it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema);
+        const auto replication = Self->Find(key.first);
+        if ((canReplace || it == Self->SchemaBarriers.end()) && Self->DeferredAlters.contains(key.first)
+            && replication && replication->GetDesiredState() == TReplication::EState::Done
+            && IsGlobalConsistency(*replication)
+            && !Self->HasWorkBeforeAlter(key.first))
+        {
+            YDB_LOG_NOTICE_CTX(ctx, "Ignore new schema report while DONE waits for GLOBAL commits",
+                {"worker", id});
+            return nullptr;
+        }
+        if ((canReplace || it == Self->SchemaBarriers.end()) && DropsCancellingIndex(key, schema)) {
+            YDB_LOG_NOTICE_CTX(ctx, "Defer schema report that drops an index until its build cancellation completes",
+                {"worker", id});
+            Self->TargetsWithDeferredSchemaReport.insert(key);
+            return canReplace ? &it->second : nullptr;
+        }
 
         // Keep the last completed data-plane barrier for idempotent retries;
         // replace it only when every worker has finished and a newer schema
         // record is reported.
-        if (it != Self->SchemaBarriers.end() && CanReplaceBarrier(it->second, schema)) {
+        if (canReplace) {
             for (const auto& workerId : it->second.ExpectedWorkers) {
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
@@ -365,6 +412,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
             Self->SchemaBarriers.erase(it);
             it = Self->SchemaBarriers.end();
@@ -401,10 +449,12 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString())
             );
 
             it = Self->SchemaBarriers.emplace(key, std::move(barrier)).first;
+            Self->TargetsWithDeferredSchemaReport.erase(key);
         }
 
         return &it->second;
@@ -429,8 +479,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         ProgressReplication = true;
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(TString(error));
-        replication->SetState(TReplication::EState::Error,
-            TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
+        Self->SetReplicationError(*replication, *target);
         db.Table<Schema::Replications>().Key(key.first).Update(
             NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()));
@@ -610,11 +659,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return;
         }
 
-        THashSet<TString> retained;
-        for (const auto& index : schema.GetIndexes().GetItems()) {
-            retained.insert(CanonizePath(ChildPath(SplitPath(table->GetSrcPath()), index.GetName())));
-        }
-
+        const auto retained = CollectRetainedIndexPaths(*table, schema);
         const auto tablePath = CanonizePath(table->GetSrcPath());
         for (auto* target : replication->GetTargets()) {
             const auto kind = target->GetKind();
@@ -751,10 +796,18 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             const bool pastCollection = phase != ESchemaBarrierPhase::Collecting && phase != ESchemaBarrierPhase::Error;
             const bool missingIndexes = !barrier.Schema.HasIndexes() && schema.HasIndexes();
             if (pastCollection && missingIndexes) {
+                if (DropsCancellingIndex(key, schema)) {
+                    YDB_LOG_NOTICE_CTX(ctx, "Defer index reconciliation that drops an index until its build cancellation completes",
+                        {"worker", id});
+                    Self->TargetsWithDeferredSchemaReport.insert(key);
+                    return;
+                }
+
                 // A barrier written by an older controller may already have
                 // left collection without the index snapshot. Reconcile it
                 // before accepting another report or releasing its workers.
                 barrier.Schema.MutableIndexes()->CopyFrom(schema.GetIndexes());
+                Self->TargetsWithDeferredSchemaReport.erase(key);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString())
                 );
@@ -768,11 +821,13 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 // its id so the replacement waits for its completion.
                 if (!oldAlterMayBeActive) {
                     barrier.DstAlterTxId = 0;
+                    barrier.DstAlterBuildIndex.clear();
                 }
 
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId)
+                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(barrier.DstAlterBuildIndex)
                 );
                 RestartAlter = true;
             }
@@ -953,6 +1008,16 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
+    THashSet<TString> cancelledIndexes;
+    for (const auto& [buildKey, build] : IndexBuilds) {
+        const auto* index = buildKey.first == key.first ? replication->FindTarget(buildKey.second) : nullptr;
+        if (index && IsCancelledIndexBuild(build) && index->GetDstState() != TReplication::EDstState::Removing
+            && replication->FindBaseTableTarget(*index) == target)
+        {
+            cancelledIndexes.insert(SplitPath(index->GetSrcIndexPath()).back());
+        }
+    }
+
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
@@ -960,6 +1025,10 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
+        .SchemaSync = IsSchemaSync(replication->GetConfig()),
+        .CancelledIndexes = std::move(cancelledIndexes),
+        .NotReplicatedIndexes = {target->GetNotReplicatedIndexes().begin(), target->GetNotReplicatedIndexes().end()},
+        .RecoveredBuildIndex = it->second.DstAlterBuildIndex,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1004,13 +1073,15 @@ public:
         }
 
         TxId = it->second.DstAlterTxId;
-        if (!TxId) {
+        if (!TxId || TxId == Event->Get()->ReplacedTxId) {
             TxId = Event->Get()->TxId;
             it->second.DstAlterTxId = TxId;
+            it->second.DstAlterBuildIndex = Event->Get()->BuildIndex;
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(it->second.Phase)),
-                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(TxId));
+                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(TxId),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(it->second.DstAlterBuildIndex));
         }
 
         return true;
@@ -1041,6 +1112,7 @@ void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, 
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
         NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+        NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
     if (const auto alterer = SchemaChangeDstAlterers.find(key); alterer != SchemaChangeDstAlterers.end()) {
         Send(alterer->second, new TEvents::TEvPoison());
@@ -1229,9 +1301,9 @@ public:
         if (replication && it->second.Schema.HasIndexes()) {
             auto* base = replication->FindTarget(key.second);
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
-                Self->SaveNotReplicatedIndexes(db, key.first, *base, Event->Get()->NotReplicatedIndexes, ctx);
+                Self->SaveNotReplicatedIndexes(db, key.first, *base, SrcPaths(Event->Get()->NotReplicatedIndexes), ctx);
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
-                    if (index.GetType() != "GlobalSync") {
+                    if (index.GetType() != "GlobalSync" || IsIn(SrcPaths(Event->Get()->NotReplicatedIndexes), index.GetName())) {
                         continue;
                     }
 

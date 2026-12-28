@@ -1026,8 +1026,11 @@ public:
         }
 
         auto param = NYT::TNode()("cluster", cluster)("server", res.Server)("path", res.Path)("refName", res.RefName)("codecSpec", res.CodecSpec)("tableAttrs", res.TableAttrs);
-        if (const auto useRpcWriter = config->UseRPCWriterInDQ.Get(cluster)) {
-            param("writer_options", NDqs::SerializeDqWriterOptions(*useRpcWriter));
+        const auto useRpcWriter = config->UseRPCWriterInDQ.Get(cluster);
+        const auto writerTimeout = config->DQRPCWriterTimeout.Get(cluster);
+        if (useRpcWriter || writerTimeout) {
+            const auto dqWriterOptions = NDqs::MakeDqWriterOptions(useRpcWriter.GetOrElse(DEFAULT_USE_RPC_WRITER_IN_DQ), writerTimeout);
+            param("writer_options", NYT::NodeToYsonString(dqWriterOptions));
         }
         if (res.RootTransactionId) {
             param("root_tx", *res.RootTransactionId);

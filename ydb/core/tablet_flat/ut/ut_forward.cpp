@@ -567,6 +567,96 @@ Y_UNIT_TEST_SUITE(NFwd_TBlobs) {
         UNIT_ASSERT(logo[1] == globs[5].Logo);
     }
 
+    struct TBlobQueue : IPageLoadingQueue {
+        TVector<TPageLocation> Pages;
+
+        ui64 AddToQueue(TPageOffset offset, EPage type, ui64 size, ui32 crc32) override
+        {
+            Pages.emplace_back(offset, size, type, crc32);
+            return size;
+        }
+    };
+
+    Y_UNIT_TEST(ForceMaterializeGroups)
+    {
+        TBlobQueue queue;
+        NPage::TFrameWriter writer(1);
+        writer.Put(10, 0, 250);
+        writer.Put(11, 0, 250);
+        const TIntrusiveConstPtr<NPage::TFrames> frames = new NPage::TFrames(writer.Make());
+
+        NPage::TExtBlobsWriter out;
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 0), 6 });
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 1), 5 });
+        const TIntrusiveConstPtr<NPage::TExtBlobs> blobs = new NPage::TExtBlobs(out.Make(), {});
+
+        const THashSet<ui32> groups{5};
+        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, &groups);
+
+        const auto keep = cache.Get(&queue, TPageOffset::FromPageIndex(0), EPage::Opaque, 999);
+        UNIT_ASSERT(!keep.Need && !keep.Page);
+        cache.Forward(&queue, 999);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.front().Offset.AsPageIndex(), 1u);
+
+        NPageCollection::TLoadedPage loaded(queue.Pages.front(), TSharedData::Copy(TString(250, 'x')));
+        cache.Fill(loaded, {}, EPage::Opaque);
+        const auto move = cache.Get(&queue, TPageOffset::FromPageIndex(1), EPage::Opaque, 999);
+        UNIT_ASSERT(move.Need && move.Page);
+
+        const auto retained = cache.Traced();
+        UNIT_ASSERT_VALUES_EQUAL(retained.size(), 1u);
+        UNIT_ASSERT(retained.front() == TScreen::THole(0, 1));
+
+        // A tier-aware pass rewrites even current-group blobs. Keep their
+        // source IDs so the destination can share them across versions.
+        TBlobs tiered(frames, TSlices::All(), {Max<ui32>()}, true, blobs, &groups);
+        UNIT_ASSERT(tiered.Get(&queue, TPageOffset::FromPageIndex(0), EPage::Opaque, 0).Need);
+        UNIT_ASSERT(tiered.GetRelocation(0) == EBlobRelocation::Repack);
+    }
+
+    Y_UNIT_TEST(KeepSharedBlobAcrossVersionFrames)
+    {
+        NPage::TFrameWriter writer(1);
+        writer.Put(10, 0, 250);
+        writer.FlushRow();
+        writer.Put(10, 0, 250);
+        const TIntrusiveConstPtr<NPage::TFrames> frames = new NPage::TFrames(writer.Make());
+
+        NPage::TExtBlobsWriter out;
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 0), 5 });
+        out.Put({ TLogoBlobID(1, 2, 3, 1, 250, 1), 6 });
+        const TIntrusiveConstPtr<NPage::TExtBlobs> blobs = new NPage::TExtBlobs(out.Make(), {});
+
+        TBlobQueue queue;
+        const THashSet<ui32> groups{5};
+        TBlobs cache(frames, TSlices::All(), {200}, true, blobs, &groups);
+        auto get = [&](ui32 ref) {
+            return cache.Get(&queue, TPageOffset::FromPageIndex(ref), EPage::Opaque, 0);
+        };
+        // Enter through a later frame, then materialize a blob from the requested group.
+        const auto keep = get(1);
+        UNIT_ASSERT(!keep.Need && !keep.Page);
+        const auto need = get(0);
+        UNIT_ASSERT(need.Need && !need.Page);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.front().Offset.AsPageIndex(), 0u);
+        NPageCollection::TLoadedPage loaded(queue.Pages.front(), TSharedData::Copy(TString(250, 'x')));
+        cache.Fill(loaded, {}, EPage::Opaque);
+        UNIT_ASSERT(get(0).Page);
+        UNIT_ASSERT(cache.GetRelocation(0) == EBlobRelocation::KeepExternal);
+
+        // Older versions must still reuse the current-group blob by reference.
+        const auto shared = get(1);
+        UNIT_ASSERT(!shared.Need && !shared.Page);
+        UNIT_ASSERT_VALUES_EQUAL(queue.Pages.size(), 1u);
+        cache.ReleaseRowHistory();
+        UNIT_ASSERT_VALUES_EQUAL(cache.Stat.Usage, 250u);
+        const auto trace = cache.Traced();
+        UNIT_ASSERT_VALUES_EQUAL(trace.size(), 1u);
+        UNIT_ASSERT(trace.front() == TScreen::THole(1, 2));
+    }
+
     Y_UNIT_TEST(Basics)
     {
         /*_ Check unordered access over the same frame */

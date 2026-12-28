@@ -39,6 +39,42 @@ Y_UNIT_TEST_SUITE(DBRowLocks) {
         }
     };
 
+    Y_UNIT_TEST(SelectDistinguishesMissingKeysFromInvisibleRows) {
+        TDbExec me;
+        const ui32 table = 1;
+
+        me.ToLine().Begin();
+        me.ToLine().Apply(*TAlter()
+            .AddTable("test", table)
+            .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+            .AddColumnToKey(table, 1));
+        me.ToLine().WriteTx(101).LockRowN(table, ELockMode::Exclusive, 1_u64);
+        me.ToLine().WriteTx(102).PutN(table, 3_u64);
+        me.ToLine().WriteVer({2, 1}).PutN(table, 4_u64);
+        me.ToLine().WriteVer({1, 1}).EraseN(table, 5_u64);
+        me.ToLine().Commit();
+
+        auto check = [&] {
+            me.ToLine().Begin();
+            // Reuse stats so the lock on key 1 must not mask the miss on key 2.
+            TSelectStats stats;
+            for (ui64 key = 1; key <= 5; ++key) {
+                const TRawTypeValue cell(&key, sizeof(key), ETypes::Uint64);
+                TRowState row;
+                UNIT_ASSERT_VALUES_EQUAL(me->Select(table, {&cell, 1}, {}, row, stats, 0, {1, 2}), EReady::Gone);
+                // Only key 2 has no physical record.
+                UNIT_ASSERT_VALUES_EQUAL(stats.KeyFound, key != 2);
+            }
+            me.ToLine().Commit();
+        };
+
+        check();
+        me.ToLine().Snap(table);
+        check();
+        me.ToLine().Compact(table, false);
+        check();
+    }
+
     Y_UNIT_TEST(LockSurvivesCompactions) {
         TDbExec me;
 
@@ -92,6 +128,36 @@ Y_UNIT_TEST_SUITE(DBRowLocks) {
             UNIT_ASSERT_VALUES_EQUAL(r3.LockMode, ELockMode::Exclusive);
             UNIT_ASSERT_VALUES_EQUAL(r3.LockTxId, 123u);
         }
+        me.ToLine().Commit();
+    }
+
+    Y_UNIT_TEST(PointReadsAcrossMemTables) {
+        TDbExec me;
+        const ui32 table = 1;
+
+        me.ToLine().Begin();
+        me.ToLine().Apply(*TAlter()
+            .AddTable("test", table)
+            .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+            .AddColumn(table, "value", 2, ETypes::Uint64, false, false)
+            .AddColumnToKey(table, 1));
+        me.ToLine().WriteVer({1, 11}).PutN(table, 1_u64, 42_u64);
+        me.ToLine().Commit();
+        me.ToLine().Snap(table);
+
+        // The lock is in the mutable memtable and the committed row is frozen.
+        me.ToLine().Begin();
+        me.ToLine().WriteTx(123).LockRowN(table, ELockMode::Exclusive, 1_u64);
+        me.ToLine().Commit();
+
+        me.ToLine().Begin();
+        me.ToLine().Select(table).HasN(1_u64, 42_u64);
+        me.ToLine().Select(table).NoKeyN(2_u64);
+        auto result = me.ToLine().SelectRowVersionN(table, 1_u64);
+        UNIT_ASSERT_VALUES_EQUAL(result.Ready, EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(result.RowVersion, TRowVersion(1, 11));
+        UNIT_ASSERT_VALUES_EQUAL(result.LockMode, ELockMode::Exclusive);
+        UNIT_ASSERT_VALUES_EQUAL(result.LockTxId, 123u);
         me.ToLine().Commit();
     }
 

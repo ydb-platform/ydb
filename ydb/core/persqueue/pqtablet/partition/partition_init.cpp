@@ -360,7 +360,21 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
             GetContext().EndOffset = meta.GetEndOffset();
         }
 
-        Partition()->SubDomainOutOfSpace = meta.GetSubDomainOutOfSpace();
+        const bool quota = meta.HasSubDomainDiskQuotaExceeded()
+            ? meta.GetSubDomainDiskQuotaExceeded() : meta.GetSubDomainOutOfSpace();
+        const bool storage = meta.GetSubDomainStorageSpaceExhausted();
+        if (Partition()->HasSubDomainSpaceStatus()) {
+            // Keep the current balancer notification and persist it with the next batch.
+            // A set quota bit without a storage field denotes a combined block.
+            Partition()->SubDomainSpaceStatusDirty = Partition()->SubDomainDiskQuotaExceeded != quota
+                || Partition()->SubDomainStorageSpaceExhausted != storage
+                || (quota && Partition()->SubDomainStorageSpaceKnown != meta.HasSubDomainStorageSpaceExhausted());
+        } else {
+            Partition()->SubDomainDiskQuotaExceeded = quota;
+            Partition()->SubDomainStorageSpaceExhausted = storage;
+            Partition()->SubDomainStorageSpaceKnown = meta.HasSubDomainStorageSpaceExhausted();
+            Partition()->SubDomainSpaceStatusDirty = false;
+        }
         Partition()->EndWriteTimestamp = TInstant::MilliSeconds(meta.GetEndWriteTimestamp());
         Partition()->PendingWriteTimestamp = Partition()->EndWriteTimestamp;
         Partition()->MessageIdDeduplicator.NextMessageIdDeduplicatorWAL = meta.GetNextMessageIdDeduplicatorWAL();

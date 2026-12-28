@@ -25,7 +25,13 @@ def create_request(args, storage_pools):
         if not args.retain_pile:
             raise ValueError('--retain-pile must not be empty')
     request = common.create_bsc_request(args)
+    seen_pools = set()
     for sp in storage_pools:
+        pool_id = (sp.BoxId, sp.StoragePoolId)
+        if pool_id in seen_pools:
+            continue
+        seen_pools.add(pool_id)
+
         cmd = request.Command.add().ChangeStoragePoolBridgeMode
         cmd.BoxId = sp.BoxId
         cmd.StoragePoolId = sp.StoragePoolId

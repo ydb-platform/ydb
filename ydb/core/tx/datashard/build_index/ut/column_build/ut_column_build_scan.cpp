@@ -4,6 +4,7 @@
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/tablet_flat/flat_executor_counters.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/library/generated_columns/row_program.h>
 
@@ -1113,17 +1114,30 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(!test.FirstShard().GetSnapshotManager().FindAvailable(NDataShard::TSnapshotKey(pathId, step, initiateId)));
         UNIT_ASSERT(test.Table()->Columns.at(columnId).MatchesActiveBuild(test.BuildId));
         test.Runtime.WaitFor("Initiate acknowledgement in flight", [&] { return !acks.empty(); }, TDuration::Seconds(10));
+        auto& shard = test.FirstShard();
+        const auto* completed = shard.FindSchemaTx(initiateId);
+        UNIT_ASSERT(completed && completed->Done);
+        UNIT_ASSERT_VALUES_EQUAL(shard.TxInFly(), 0u);
         test.ExpectSchemeChanged(initiateId, test.MakeBuildTx(/*finalize=*/true));
         test.ExpectSchemeChanged(initiateId, test.MakeAlterTx({columnId}));
+        test.ExpectSchemeChanged(initiateId, test.MakeAlterTx());
+
+        const auto alterId = initiateId + 1;
+        completed = shard.FindSchemaTx(initiateId);
+        UNIT_ASSERT(completed && completed->Done && completed->IsInitiateBuildIndex());
+        test.ExecuteSchemeTx(alterId, test.MakeAlterTx());
+        UNIT_ASSERT(!shard.FindSchemaTx(initiateId));
+        UNIT_ASSERT(!acks.empty());
         acks.Stop().Unblock();
 
         test.RunScanAndWaitForTerminalReport();
         auto rollback = test.MakeAlterTx({columnId});
-        test.ExecuteSchemeTx(initiateId + 1, test.MakeBuildTx(/*finalize=*/true));
+        const auto finalizeId = alterId + 1;
+        test.ExecuteSchemeTx(finalizeId, test.MakeBuildTx(/*finalize=*/true));
         UNIT_ASSERT(!test.FirstShard().GetBuildIndexScanManager().GetScans().contains(test.BuildId));
         UNIT_ASSERT(test.FirstShard().GetSnapshotManager().FindAvailable(NDataShard::TSnapshotKey(pathId, snapshot.Step, snapshot.TxId)));
 
-        const auto dropId = initiateId + 2;
+        const auto dropId = finalizeId + 1;
         auto drop = test.MakeAlterTx({columnId});
         *rollback.MutableSeqNo() = drop.GetSeqNo();
         test.ExpectSchemeChanged(dropId, rollback);
@@ -1144,6 +1158,53 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         test.ExecuteSchemeTx(dropId, drop);
         UNIT_ASSERT(!test.Table()->Columns.contains(columnId));
         UNIT_ASSERT(test.Table()->Columns.at(10).IsKey);
+    }
+
+    Y_UNIT_TEST(CompletedAlterRejectsIdReuseWhileCommitting) {
+        TColumnBuildScanTest test;
+        auto& runtime = test.Runtime;
+        const auto txId = test.BuildId + 1;
+        const auto prepared = test.PrepareSchemeTx(txId, test.MakeAlterTx());
+        const auto shardActor = ResolveTablet(runtime, test.GetShardId());
+        auto& shard = test.FirstShard();
+        const auto executorId = shard.ExecutorID();
+        auto* executor = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::IExecutor*>(runtime.FindActor(executorId));
+        UNIT_ASSERT(executor);
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& event) {
+            const auto* operation = shard.FindSchemaTx(txId);
+            return event->GetRecipientRewrite() == executorId && operation && !operation->Done && !shard.TxInFly();
+        });
+        test.PlanSchemeTx(txId, prepared);
+        runtime.WaitFor("ALTER completion waiting for commit", [&] { return !commits.empty(); }, TDuration::Seconds(10));
+        const auto* operation = shard.FindSchemaTx(txId);
+        UNIT_ASSERT(operation && operation->IsAlter() && !operation->Done);
+        UNIT_ASSERT_VALUES_EQUAL(shard.TxInFly(), 0u);
+
+        const auto seqNo = shard.GetLastSchemeOpSeqNo();
+        const auto retry = test.MakeAlterTx();
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto finished = [&] {
+            return executor->GetCounters()->Cumulative()[NTabletFlatExecutor::TExecutorCounters::TX_FINISHED].Get();
+        };
+        const auto beforeRetry = finished();
+        runtime.Send(new IEventHandle(shardActor, sender, new TEvDataShard::TEvProposeTransaction(
+            NKikimrTxDataShard::TX_KIND_SCHEME, test.GetTableId().PathId.OwnerId, sender, txId, retry.SerializeAsString(),
+            NKikimrSubDomains::TProcessingParams())), 0, true);
+        // The retry response waits for the earlier commit, so observe execution through the executor counter.
+        runtime.WaitFor("same-ID ALTER executed before commit confirmation", [&] { return finished() > beforeRetry; }, TDuration::Seconds(10));
+        UNIT_ASSERT(!operation->Done);
+        UNIT_ASSERT(shard.GetLastSchemeOpSeqNo() == seqNo);
+
+        commits.Stop().Unblock();
+        test.WaitSchemeTx(txId);
+        const auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender, TDuration::Seconds(10));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->GetTxId(), txId);
+        const auto& result = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), TSchemeResult::ERROR, result.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.ErrorSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetError(0).GetKind(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
     }
 
     Y_UNIT_TEST_TWIN(OnlyGeneratedPublicationEmitsCdcSchemaChange, Publish) {

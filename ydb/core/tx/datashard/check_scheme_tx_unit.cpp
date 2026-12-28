@@ -214,6 +214,15 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         {"generation", seqNo.Generation},
         {"round", seqNo.Round});
 
+    const auto existingOp = Pipeline.FindOp(op->GetTxId());
+    const bool isSchemaRetry = existingOp && existingOp->IsSchemeTx();
+    // The schema operation keeps its ID until acknowledgement, even after its proposal leaves the queue.
+    if (!isSchemaRetry && Pipeline.FindSchemaTx(op->GetTxId())) {
+        BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Schema transaction ID is still reserved");
+        op->Abort(EExecutionUnitKind::FinishPropose);
+        return EExecutionStatus::Executed;
+    }
+
     // A planned transaction still owns the schema slot. Its body may be unloaded after restart.
     const auto* schemaOp = Pipeline.GetSchemaOp();
     const bool generated = IsGeneratedBuildTx(tx);
@@ -236,8 +245,7 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         Pipeline.ActivateWaitingSchemeOps(ctx);
     }
 
-    const auto existingOp = Pipeline.FindOp(op->GetTxId());
-    if (existingOp && existingOp->IsSchemeTx()) {
+    if (isSchemaRetry) {
         Y_ENSURE(schemaOp && schemaOp->TxId == op->GetTxId(), "Unexpected failure to find schema tx " << op->GetTxId());
         if (activeTx->GetSchemeTxType() != schemaOp->Type) {
             BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
@@ -927,9 +935,8 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuild(TActiveTransaction* activeTx) {
         BuildResult(activeTx)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED, message);
         return false;
     };
-    // Complete releases the active slot before SchemeShard acknowledges the transaction ID.
-    if (Pipeline.HasSchemaOperation() || Pipeline.FindSchemaTx(activeTx->GetTxId())) {
-        return reject("Generated column build conflicts with an active or unacknowledged schema transaction");
+    if (Pipeline.HasSchemaOperation()) {
+        return reject("Generated column build conflicts with an active schema transaction");
     }
     if (tx.GetReadOnly() || tx.HasReceiveSnapshot()) {
         return reject("Generated column builds require a writable schema transaction without snapshot transfer");

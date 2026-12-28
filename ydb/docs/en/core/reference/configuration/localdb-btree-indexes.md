@@ -2,9 +2,9 @@
 
 {% if feature_flags.enable_local_db_btree_index_v2 %}
 
-[LocalDB](../../concepts/glossary.md#local-database) stores data and indexes in the pages of [sorted string tables (SSTs)](../../concepts/glossary.md#sst). In V1, the index stores page IDs. LocalDB uses these IDs to look up each page’s offset and size in memory. In V2, the index stores the offset and size of each child page directly. The SST metadata records the V2 root page’s location.
+[LocalDB](../../concepts/glossary.md#local-database) uses internal B-tree indexes to find data in [sorted string tables (SSTs)](../../concepts/glossary.md#sst). Switching to version 2 (V2) requires no changes to application code.
 
-V2-only SSTs use less memory for page metadata because the index already stores page offsets and sizes.
+For SSTs written with V2 alone, LocalDB uses less memory for page metadata than it does for SSTs with a V1 index. When LocalDB writes both indexes, it retains all the metadata that V1 needs.
 
 {% note warning "On-disk format compatibility" %}
 

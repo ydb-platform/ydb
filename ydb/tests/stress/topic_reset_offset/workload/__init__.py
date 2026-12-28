@@ -101,6 +101,8 @@ class Workload:
         self.reader_pause = {name: threading.Event() for name in self.consumers}
         self.ack_needed = {name: threading.Event() for name in self.consumers}
         self.consumer_locks = {name: threading.Lock() for name in self.consumers}
+        self.reader_sessions = {name: 0 for name in self.consumers}
+        self.reader_session_mu = threading.Lock()
         self.started_at = 0.0
         self.first_write_ts = 0.0
         self.last_write_ts = 0.0
@@ -214,6 +216,34 @@ class Workload:
             if self.stop.is_set() and not (consumer and self.ack_needed[consumer].is_set()):
                 return
             time.sleep(0.05)
+
+    def _add_reader_session(self, consumer):
+        with self.reader_session_mu:
+            self.reader_sessions[consumer] += 1
+
+    def _drop_reader_session(self, consumer):
+        with self.reader_session_mu:
+            self.reader_sessions[consumer] = max(0, self.reader_sessions[consumer] - 1)
+
+    def _wait_readers_released(self, consumer, timeout=5):
+        # Paused readers must drop their sessions so the ack reader can take every
+        # partition. A leftover ts_inflight message sits on one partition only.
+        # Require a short idle stretch: a reader may still be opening a session
+        # after it already left the pause wait.
+        deadline = time.time() + timeout
+        stable_since = None
+        while time.time() < deadline:
+            with self.reader_session_mu:
+                idle = self.reader_sessions[consumer] == 0
+            if idle:
+                if stable_since is None:
+                    stable_since = time.time()
+                elif time.time() - stable_since >= 0.2:
+                    return
+            else:
+                stable_since = None
+            time.sleep(0.05)
+        raise AssertionError(f"readers of {consumer} still hold sessions during reset")
 
     def _close_quietly(self, session, **close_kwargs):
         if session is None:
@@ -428,17 +458,25 @@ class Workload:
         pause = self.reader_pause[consumer]
         consumer_lock = self.consumer_locks[consumer]
         while self._reader_running(consumer):
+            # Drop the session for the whole pause. ResetOffset closes it anyway,
+            # and a reconnect while paused would keep partitions away from the
+            # fresh reader that has to ack a single leftover message.
+            self._wait_while_paused(pause, consumer)
+            if not self._reader_running(consumer):
+                return
             reader = None
+            held = False
             try:
                 reader = self.driver.topic_client.reader(self.topic_name, consumer=consumer)
-                while self._reader_running(consumer):
+                self._add_reader_session(consumer)
+                held = True
+                if pause.is_set() or not self._reader_running(consumer):
+                    continue
+                while self._reader_running(consumer) and not pause.is_set():
                     # Wait outside the lock. A rewind that lands during the wait must not
                     # dequeue the first batch of the new session: MakeCommit requires the
                     # next range to start at the committed offset, and dropping that batch
                     # stalls the partition until another reset.
-                    self._wait_while_paused(pause, consumer)
-                    if not self._reader_running(consumer):
-                        return
                     try:
                         reader.async_wait_message().result(timeout=0.2)
                     except (TimeoutError, concurrent.futures.TimeoutError):
@@ -448,7 +486,7 @@ class Workload:
                         break
                     with consumer_lock:
                         if pause.is_set() or not self._reader_running(consumer):
-                            continue
+                            break
                         try:
                             batch = reader.receive_batch(max_messages=32, timeout=0)
                         except TimeoutError:
@@ -478,6 +516,8 @@ class Workload:
                 time.sleep(0.1)
             finally:
                 self._close_quietly(reader, flush=False, timeout=1)
+                if held:
+                    self._drop_reader_session(consumer)
 
     def _format_ts(self, epoch):
         return str(int(epoch))
@@ -753,7 +793,11 @@ class Workload:
         deadline = time.time() + 10
         reader = None
         try:
-            reader = self.driver.topic_client.reader(self.topic_name, consumer=consumer)
+            reader = self.driver.topic_client.reader(
+                self.topic_name,
+                consumer=consumer,
+                buffer_size_bytes=max(32 * MEGABYTE, 2 * self.large_message_bytes),
+            )
             while time.time() < deadline:
                 remaining = deadline - time.time()
                 try:
@@ -763,7 +807,11 @@ class Workload:
                 except ydb.TopicReaderPartitionExpiredError:
                     self._inc("reader_reconnects")
                     self._close_quietly(reader, flush=False, timeout=1)
-                    reader = self.driver.topic_client.reader(self.topic_name, consumer=consumer)
+                    reader = self.driver.topic_client.reader(
+                        self.topic_name,
+                        consumer=consumer,
+                        buffer_size_bytes=max(32 * MEGABYTE, 2 * self.large_message_bytes),
+                    )
                     continue
                 if not batch:
                     continue
@@ -772,6 +820,16 @@ class Workload:
                         batch, timeout=min(WRITE_ACK_TIMEOUT, max(0.05, deadline - time.time())),
                     )
                 except (TimeoutError, concurrent.futures.TimeoutError, ydb.DeadlineExceed, ydb.Timeout):
+                    continue
+                except ydb.TopicReaderPartitionExpiredError:
+                    # Reset closes sessions; retry on a fresh reader instead of failing the run.
+                    self._inc("reader_reconnects")
+                    self._close_quietly(reader, flush=False, timeout=1)
+                    reader = self.driver.topic_client.reader(
+                        self.topic_name,
+                        consumer=consumer,
+                        buffer_size_bytes=max(32 * MEGABYTE, 2 * self.large_message_bytes),
+                    )
                     continue
                 self._inc("read_commits")
                 self._inc("ack_commits", consumer)
@@ -891,6 +949,7 @@ class Workload:
         reader_pause.set()
         paused = False
         try:
+            self._wait_readers_released(consumer)
             if pause_writers:
                 self._pause_writers()
                 paused = True

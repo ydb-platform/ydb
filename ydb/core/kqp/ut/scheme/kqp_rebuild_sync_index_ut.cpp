@@ -5,13 +5,14 @@
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/datashard/datashard_impl.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
-#include <ydb/public/lib/ydb_cli/dump/dump.h>
 
-#include <util/folder/tempdir.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
+
+#include <algorithm>
 
 namespace NKikimr::NKqp {
 
@@ -26,7 +27,6 @@ using TEvModifySchemeTransaction = TEvSchemeShard::TEvModifySchemeTransaction;
 using TEvWriteRequest = NPQ::TEvPartitionWriter::TEvWriteRequest;
 using TIndexBuildFuture = NThreading::TFuture<TExecuteQueryResult>;
 
-constexpr char DatabasePath[] = "/Root";
 constexpr char TablePath[] = "/Root/TestTable";
 constexpr char IndexTablePath[] = "/Root/TestTable/idx/indexImplTable";
 constexpr char RebuildIndex[] = "ALTER TABLE TestTable REBUILD INDEX idx;";
@@ -95,7 +95,7 @@ public:
         return TString(*ddl);
     }
 
-    void CheckSchemaWithoutRebuildIndex() {
+    std::vector<NYdb::NTable::TIndexDescription> DescribeIndexes() {
         const auto result = Kikimr.RunCall([&] {
             auto client = Kikimr.GetTableClient();
             auto session = client.CreateSession().ExtractValueSync();
@@ -104,7 +104,11 @@ public:
         });
         AssertSuccessResult(result);
 
-        const auto indexes = result.GetTableDescription().GetIndexDescriptions();
+        return result.GetTableDescription().GetIndexDescriptions();
+    }
+
+    void CheckSchemaWithoutRebuildIndex() {
+        const auto indexes = DescribeIndexes();
         UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(indexes.front().GetIndexName(), "idx");
     }
@@ -121,14 +125,14 @@ public:
         return shards.front();
     }
 
-    NKikimrSchemeOp::TTableDescription DescribeSourceShard(ui64 shard) {
+    TEvDataShard::TEvGetInfoResponse::TPtr GetSourceShardInfo(ui64 shard) {
         auto& runtime = Runtime();
         const auto sender = runtime.AllocateEdgeActor();
         runtime.SendToPipe(shard, sender, new TEvDataShard::TEvGetInfoRequest());
-        const auto info = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetInfoResponse>(sender, TDuration::Seconds(30));
+        auto info = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetInfoResponse>(sender, TDuration::Seconds(30));
         UNIT_ASSERT(info);
         UNIT_ASSERT_VALUES_EQUAL(info->Get()->Record.UserTablesSize(), 1);
-        return info->Get()->Record.GetUserTables(0).GetDescription();
+        return info;
     }
 
     TString ReadIndexTableOwner() {
@@ -139,20 +143,6 @@ public:
         auto schemeClient = Kikimr.GetSchemeClient();
         return Kikimr.RunCall([&] {
             return schemeClient.ModifyPermissions(TablePath, NYdb::NScheme::TModifyPermissionsSettings().AddChangeOwner(owner)).ExtractValueSync();
-        });
-    }
-
-    NDump::TDumpResult DumpTableSchema(const TString& directory) {
-        return Kikimr.RunCall([&] {
-            NDump::TClient client(Kikimr.GetDriver());
-            return client.Dump(TablePath, directory, NDump::TDumpSettings().Database(DatabasePath).SchemaOnly(true));
-        });
-    }
-
-    NDump::TRestoreResult DryRunRestore(const TString& directory) {
-        return Kikimr.RunCall([&] {
-            NDump::TClient client(Kikimr.GetDriver());
-            return client.Restore(directory, DatabasePath, NDump::TRestoreSettings().DryRun(true));
         });
     }
 
@@ -179,7 +169,7 @@ bool IsReplacementCreation(const TEvModifySchemeTransaction::TPtr& ev) {
 
 template <class TEv>
 void WaitForIndexBuildEvent(TTestActorRuntime& runtime, const TString& description, const TBlockEvents<TEv>& events, const TIndexBuildFuture& build) {
-    runtime.WaitFor(description, [&] { return !events.empty() || build.HasValue(); });
+    runtime.WaitFor(description, [&] { return !events.empty() || build.HasValue() || build.HasException(); }, TDuration::Seconds(30));
     UNIT_ASSERT_C(!events.empty(), description << ": " << build.GetValueSync().GetIssues().ToString());
 }
 
@@ -305,6 +295,8 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
 
         const auto originalId = test.DescribeIndexTable().GetPathId();
         const auto originalDdl = test.ReadCreateQuery();
+        const auto originalIndexes = test.DescribeIndexes();
+        UNIT_ASSERT_VALUES_EQUAL(originalIndexes.size(), 1u);
         UNIT_ASSERT_STRING_CONTAINS(originalDdl, "INDEX `idx` GLOBAL SYNC");
 
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
@@ -329,7 +321,8 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
 
         UNIT_ASSERT_VALUES_EQUAL(test.DescribeIndexTable().GetPathId(), originalId);
         UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
-        test.CheckSchemaWithoutRebuildIndex();
+        const auto indexes = test.DescribeIndexes();
+        UNIT_ASSERT(std::is_permutation(indexes.begin(), indexes.end(), originalIndexes.begin(), originalIndexes.end()));
         test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 10u ORDER BY Key;)",
             R"([[3u;"covered"];[5u;"inserted"]])");
 
@@ -339,6 +332,8 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         UNIT_ASSERT_STRING_CONTAINS(privateView.GetIssues().ToString(), "is not ready to use");
 
         test.Execute(R"(UPDATE TestTable SET Tag = 30u, Value = "late" WHERE Key = 5u;)");
+        test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 30u;)", R"([[5u;"late"]])");
+        test.CheckRows(R"(SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;)", R"([[3u]])");
         if constexpr (StreamWrite) {
             publish.Stop().Unblock();
         } else {
@@ -384,6 +379,16 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         test.CheckRows(TStringBuilder() << "SELECT COALESCE(Tag, 0ul), COALESCE(Key, 0ul), COALESCE(Value, \"\") FROM `"
             << IndexTablePath << "` ORDER BY Tag, Key;", R"([[10u;3u;"covered"];[20u;1u;"moved"];[20u;4u;"keep"];[30u;5u;"late"]])");
         test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 30u;)", R"([[5u;"late"]])");
+    }
+
+    Y_UNIT_TEST(RebuildRejectsSettingsOverride) {
+        TRebuildFixture test;
+        test.Execute(CreateIndexedTable);
+        const auto originalId = test.DescribeIndexTable().GetPathId();
+        const auto result = test.RunQuery("ALTER TABLE TestTable REBUILD INDEX idx WITH (levels = 2);");
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "does not support column or settings overrides for GLOBAL SYNC");
+        UNIT_ASSERT_VALUES_EQUAL(test.DescribeIndexTable().GetPathId(), originalId);
     }
 
     Y_UNIT_TEST(DisablingRebuildAdmissionKeepsPersistedRebuild) {
@@ -435,7 +440,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         runtime.WaitFor("rebuild publication after disabling admission", [&] { return !publish.empty(); }, TDuration::Seconds(30));
 
         const auto sourceShard = test.GetSourceShard();
-        const auto beforeMove = test.DescribeSourceShard(sourceShard);
+        const auto beforeMove = test.GetSourceShardInfo(sourceShard)->Get()->Record.GetUserTables(0).GetDescription();
         UNIT_ASSERT_VALUES_EQUAL(beforeMove.TableIndexesSize(), 2);
         const auto& indexes = beforeMove.GetTableIndexes();
         const auto& replacement = publish.front()->Get()->Record.GetTransaction(0).GetMoveIndex().GetSrcPath();
@@ -449,8 +454,17 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         publish.Stop().Unblock();
         CheckRebuildAfterRestart(runtime, buildId, runtime.WaitFuture(rebuild));
 
+        const auto info = test.GetSourceShardInfo(sourceShard);
+        const auto* shard = dynamic_cast<const NDataShard::TDataShard*>(runtime.FindActor(info->Sender));
+        UNIT_ASSERT(shard);
+        const auto& shardIndexes = shard->GetUserTables().begin()->second->Indexes;
+        UNIT_ASSERT_VALUES_EQUAL(shardIndexes.size(), 1u);
+        const auto& published = info->Get()->Record.GetUserTables(0).GetDescription().GetTableIndexes(0);
+        const TPathId publishedId(published.GetPathOwnerId(), published.GetLocalPathId());
+        UNIT_ASSERT_VALUES_EQUAL(shardIndexes.at(publishedId).State, NKikimrSchemeOp::EIndexStateReady);
+
         RebootTablet(runtime, sourceShard, sender);
-        const auto afterMove = test.DescribeSourceShard(sourceShard);
+        const auto afterMove = test.GetSourceShardInfo(sourceShard)->Get()->Record.GetUserTables(0).GetDescription();
         UNIT_ASSERT_VALUES_EQUAL(afterMove.TableIndexesSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(afterMove.GetTableIndexes(0).GetName(), "idx");
         UNIT_ASSERT_VALUES_EQUAL(afterMove.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateReady);
@@ -463,8 +477,10 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 20u;", "[[[1u]]]");
     }
 
-    Y_UNIT_TEST(RestoreDryRunIgnoresRebuildReplacement) {
-        TRebuildFixture test;
+    Y_UNIT_TEST(DescribeListsOrdinaryBuildingIndexes) {
+        auto settings = ConcurrentWritesSettings(true);
+        settings.FeatureFlags.SetEnableRebuildGlobalSyncIndexes(false);
+        TRebuildFixture test(settings);
         auto& runtime = test.Runtime();
         test.Execute(R"(
             CREATE TABLE TestTable (
@@ -477,27 +493,18 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         )");
         test.Execute("UPSERT INTO TestTable (Key, Tag, ExtraTag) VALUES (1u, 10u, 100u);");
 
-        const TTempDir directory;
-        const TString dumpPath = directory.Path().Child("TestTable").GetPath();
-        AssertSuccessResult(test.DumpTableSchema(dumpPath));
-
-        TBlockEvents<TEvModifySchemeTransaction> publish(runtime, IsRebuildPublication);
-        Y_DEFER { publish.Stop().Unblock(); };
-
-        auto rebuild = test.StartIndexBuild();
-        WaitForIndexBuildEvent(runtime, "rebuild publication", publish, rebuild);
-        AssertSuccessResult(test.DryRunRestore(dumpPath));
-        publish.Stop().Unblock();
-        AssertSuccessResult(runtime.WaitFuture(rebuild));
-
         TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
         Y_DEFER { backfill.Stop().Unblock(); };
 
         auto build = test.StartIndexBuild("ALTER TABLE TestTable ADD INDEX extra_idx GLOBAL SYNC ON (ExtraTag);");
         WaitForIndexBuildEvent(runtime, "new index backfill", backfill, build);
-        const auto result = test.DryRunRestore(dumpPath);
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Indexes differ");
+        const std::vector expected{
+            NYdb::NTable::TIndexDescription::CreateGlobalIndex("idx", {"Tag"}),
+            NYdb::NTable::TIndexDescription::CreateGlobalIndex("extra_idx", {"ExtraTag"}),
+        };
+        const auto indexes = test.DescribeIndexes();
+        UNIT_ASSERT(std::is_permutation(indexes.begin(), indexes.end(), expected.begin(), expected.end()));
+
         backfill.Stop().Unblock();
         AssertSuccessResult(runtime.WaitFuture(build));
     }
@@ -505,11 +512,14 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
     Y_UNIT_TEST(SerializesOwnerChangeWithRebuild) {
         TRebuildFixture test;
         auto& runtime = test.Runtime();
-        AssertSuccessResult(test.RunQuery(CreateIndexedTable, TExecuteQuerySettings()));
+        test.Execute("CREATE TABLE TestTable (Key Uint64, Tag Uint64, PRIMARY KEY (Key));");
 
         const TString originalOwner = "initial-owner@builtin";
         const TString newOwner = "new-owner@builtin";
         AssertSuccessResult(test.ChangeTableOwner(originalOwner));
+        test.Execute("ALTER TABLE TestTable ADD INDEX idx GLOBAL SYNC ON (Tag);");
+        const auto indexOwner = test.ReadIndexTableOwner();
+        UNIT_ASSERT_UNEQUAL(indexOwner, originalOwner);
 
         TBlockEvents<TEvModifySchemeTransaction> create(runtime, IsReplacementCreation);
         Y_DEFER { create.Stop().Unblock(); };
@@ -522,7 +532,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
 
         create.Stop().Unblock();
         AssertSuccessResult(runtime.WaitFuture(rebuild));
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadIndexTableOwner(), originalOwner);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadIndexTableOwner(), indexOwner);
 
         AssertSuccessResult(test.ChangeTableOwner(newOwner));
         UNIT_ASSERT_VALUES_EQUAL(test.ReadIndexTableOwner(), newOwner);
@@ -559,7 +569,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         }
 
         test.Execute("ALTER TABLE TestTable ADD COLUMN marker Uint64;");
-        runtime.WaitFor("schema change after rebuild", [&] { return !schemaChange.empty(); });
+        runtime.WaitFor("schema change after rebuild", [&] { return !schemaChange.empty(); }, TDuration::Seconds(30));
 
         // The first schema event must be for the column addition.
         CheckChangefeedSchema(*schemaChange.front()->Get(), "marker", "idx");

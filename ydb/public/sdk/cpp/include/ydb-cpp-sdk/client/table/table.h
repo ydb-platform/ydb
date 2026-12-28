@@ -872,6 +872,7 @@ public:
     // ZSTD uses level 3 when level is not specified.
     //! Selects compression for change records. Resolved timestamp messages remain uncompressed.
     TChangefeedDescription& WithCompression(TChangefeedCompression compression);
+    TChangefeedDescription& WithTopicPartitioningMode(EChangefeedTopicPartitioningMode mode);
 
     const std::string& GetName() const;
     EChangefeedMode GetMode() const;
@@ -886,6 +887,7 @@ public:
     const std::unordered_map<std::string, std::string>& GetAttributes() const;
     const std::string& GetAwsRegion() const;
     const TChangefeedCompression& GetCompression() const;
+    const std::optional<EChangefeedTopicPartitioningMode>& GetTopicPartitioningMode() const;
     //! Returns progress of the initial scan when reported by the server.
     const std::optional<TInitialScanProgress>& GetInitialScanProgress() const;
 
@@ -920,6 +922,7 @@ private:
     std::string AwsRegion_;
     TChangefeedCompression Compression_ = TChangefeedCompressionNone{};
     bool CompressionCodecValid_ = true;
+    std::optional<EChangefeedTopicPartitioningMode> TopicPartitioningMode_;
     std::optional<TInitialScanProgress> InitialScanProgress_;
 };
 

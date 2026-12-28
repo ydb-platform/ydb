@@ -3866,6 +3866,11 @@ TChangefeedDescription& TChangefeedDescription::WithCompression(TChangefeedCompr
     return *this;
 }
 
+TChangefeedDescription& TChangefeedDescription::WithTopicPartitioningMode(EChangefeedTopicPartitioningMode mode) {
+    TopicPartitioningMode_ = mode;
+    return *this;
+}
+
 const std::string& TChangefeedDescription::GetName() const {
     return Name_;
 }
@@ -3916,6 +3921,10 @@ const std::string& TChangefeedDescription::GetAwsRegion() const {
 
 const TChangefeedCompression& TChangefeedDescription::GetCompression() const {
     return Compression_;
+}
+
+const std::optional<EChangefeedTopicPartitioningMode>& TChangefeedDescription::GetTopicPartitioningMode() const {
+    return TopicPartitioningMode_;
 }
 
 const std::optional<TChangefeedDescription::TInitialScanProgress>& TChangefeedDescription::GetInitialScanProgress() const {
@@ -3974,6 +3983,19 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
     }
     if (proto.trace_ids()) {
         ret.WithTraceIds();
+    }
+    switch (proto.topic_partitioning_mode()) {
+    case Ydb::Table::ChangefeedTopicPartitioningMode::MODE_UNSPECIFIED:
+        break;
+    case Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_HASH:
+        ret.WithTopicPartitioningMode(EChangefeedTopicPartitioningMode::KeyHash);
+        break;
+    case Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_RANGE:
+        ret.WithTopicPartitioningMode(EChangefeedTopicPartitioningMode::KeyRange);
+        break;
+    default:
+        ret.WithTopicPartitioningMode(EChangefeedTopicPartitioningMode::Unknown);
+        break;
     }
     if (proto.has_resolved_timestamps_interval()) {
         ret.WithResolvedTimestamps(TDuration::MilliSeconds(
@@ -4040,6 +4062,20 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     proto.set_aws_region(TStringType{AwsRegion_});
     proto.set_user_sids(UserSIDs_);
     proto.set_trace_ids(TraceIds_);
+
+    proto.clear_topic_partitioning_mode();
+    if (TopicPartitioningMode_) {
+        switch (*TopicPartitioningMode_) {
+        case EChangefeedTopicPartitioningMode::KeyHash:
+            proto.set_topic_partitioning_mode(Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_HASH);
+            break;
+        case EChangefeedTopicPartitioningMode::KeyRange:
+            proto.set_topic_partitioning_mode(Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_RANGE);
+            break;
+        case EChangefeedTopicPartitioningMode::Unknown:
+            break;
+        }
+    }
 
     proto.clear_compression();
     if (!CompressionCodecValid_) {
@@ -4151,6 +4187,10 @@ void TChangefeedDescription::Out(IOutputStream& o) const {
         o << ", resolved_timestamps: " << *ResolvedTimestamps_;
     }
 
+    if (TopicPartitioningMode_) {
+        o << ", topic_partitioning_mode: " << *TopicPartitioningMode_;
+    }
+
     if (RetentionPeriod_) {
         o << ", retention_period: " << *RetentionPeriod_;
     }
@@ -4175,7 +4215,8 @@ bool operator==(const TChangefeedDescription& lhs, const TChangefeedDescription&
         && lhs.GetResolvedTimestamps() == rhs.GetResolvedTimestamps()
         && lhs.GetAwsRegion() == rhs.GetAwsRegion()
         && lhs.GetCompression() == rhs.GetCompression()
-        && lhs.CompressionCodecValid_ == rhs.CompressionCodecValid_;
+        && lhs.CompressionCodecValid_ == rhs.CompressionCodecValid_
+        && lhs.GetTopicPartitioningMode() == rhs.GetTopicPartitioningMode();
 }
 
 bool operator!=(const TChangefeedDescription& lhs, const TChangefeedDescription& rhs) {

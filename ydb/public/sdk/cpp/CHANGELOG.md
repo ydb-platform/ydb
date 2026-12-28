@@ -1,3 +1,5 @@
+* Added `TChangefeedDescription::WithTopicPartitioningMode` to choose whether the topic of a changefeed is partitioned by a key hash or by primary key ranges of the table. `GetTopicPartitioningMode` reports `KeyRange` for an existing changefeed that uses it.
+
 * Fixed an unnecessary copy of typed rows in `TTableClient::BulkUpsert` when retries are enabled and the rows use the arena supplied in `TBulkUpsertSettings`.
 
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.

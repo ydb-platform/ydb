@@ -3407,6 +3407,40 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
+    Y_UNIT_TEST_TWIN(ShouldRestoreKeyRangeChangefeedAccordingToFlag, keyRangeEnabled) {
+        // given
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableCdcKeyRangePartitioning(true);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TTableClient tableClient(driver);
+        auto session = tableClient.GetSession().ExtractValueSync().GetSession();
+        TTempDir tempDir;
+        const auto& pathToBackup = tempDir.Path();
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/table` (Key Uint32, Value Utf8, PRIMARY KEY (Key));");
+        const auto changefeed = TChangefeedDescription("feed", EChangefeedMode::NewAndOldImages, EChangefeedFormat::Json)
+            .WithTopicPartitioningMode(EChangefeedTopicPartitioningMode::KeyRange);
+        const auto created = session.AlterTable("/Root/table", TAlterTableSettings().AppendAddChangefeeds(changefeed)).ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        CreateBackupLambda(driver, pathToBackup)();
+        ExecuteDataDefinitionQuery(session, "DROP TABLE `/Root/table`;");
+        auto& runtime = *server.GetRuntime();
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            runtime.GetAppData(nodeIndex).FeatureFlags.SetEnableCdcKeyRangePartitioning(keyRangeEnabled);
+        }
+
+        // when
+        CreateRestoreLambda(driver, pathToBackup)();
+
+        // then
+        const auto restored = DescribeChangefeeds(session, "/Root/table");
+        UNIT_ASSERT_VALUES_EQUAL(restored.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(restored.front().GetName(), "feed");
+        UNIT_ASSERT_VALUES_EQUAL(
+            restored.front().GetTopicPartitioningMode() == EChangefeedTopicPartitioningMode::KeyRange,
+            keyRangeEnabled);
+    }
+
     void TestReplicationBackupRestore(const TMaybe<ESecretType>& tokenSecretType) {
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);

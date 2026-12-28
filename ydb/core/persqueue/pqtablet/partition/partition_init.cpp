@@ -1180,12 +1180,15 @@ void TPartition::Bootstrap(const TActorContext& ctx) {
 }
 
 void TPartition::Initialize(const TActorContext& ctx) {
+<<<<<<< HEAD
     if (MirroringEnabled(Config)) {
         ManageWriteTimestampEstimate = !Config.GetPartitionConfig().GetMirrorFrom().GetSyncWriteTime();
     } else {
         ManageWriteTimestampEstimate = IsLocalDC;
     }
 
+=======
+>>>>>>> f44f92dc4c6 (remove manage write timestamp estimate)
     CreationTime = ctx.Now();
     WriteCycleStartTime = ctx.Now();
 
@@ -1206,7 +1209,7 @@ void TPartition::Initialize(const TActorContext& ctx) {
     TotalPartitionWriteSpeedInMessages = Config.GetPartitionConfig().GetWriteSpeedInMessagesPerSecond();
     WriteTimestamp = ctx.Now();
     LastUsedStorageMeterTimestamp = ctx.Now();
-    WriteTimestampEstimate = ManageWriteTimestampEstimate ? ctx.Now() : TInstant::Zero();
+    WriteTimestampEstimate = ctx.Now();
 
     CloudId = Config.GetYcCloudId();
     DbId = Config.GetYdbDatabaseId();

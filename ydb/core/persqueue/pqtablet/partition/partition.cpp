@@ -689,9 +689,7 @@ void TPartition::HandleWakeup(const TActorContext& ctx) {
         ctx.Send(TabletActorId, new TEvPQ::TEvMetering(EMeteringJson::UsedStorageV1, usedStorage));
     }
 
-    if (ManageWriteTimestampEstimate || !IsActive()) {
-        WriteTimestampEstimate = now;
-    }
+    WriteTimestampEstimate = now;
 
     ReportCounters(ctx);
 
@@ -3136,9 +3134,7 @@ void TPartition::RunPersist() {
 
     TryAppendStaleTxMetaWrites();
 
-    if (ManageWriteTimestampEstimate) {
-        WriteTimestampEstimate = now;
-    }
+    WriteTimestampEstimate = now;
 
     HaveDrop = CleanUp(PersistRequest.Get(), ctx);
     bool haveChanges = HaveDrop;

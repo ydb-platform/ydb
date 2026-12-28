@@ -1107,7 +1107,6 @@ private:
 
     TInstant WriteTimestamp;
     TInstant WriteTimestampEstimate;
-    bool ManageWriteTimestampEstimate = true;
     NSlidingWindow::TSlidingWindow<NSlidingWindow::TMaxOperation<ui64>> WriteLagMs;
     //ToDo - counters.
     THolder<TPercentileCounter> InputTimeLag;

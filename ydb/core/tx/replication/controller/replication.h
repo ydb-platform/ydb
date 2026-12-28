@@ -178,12 +178,9 @@ public:
     };
 
 public:
-    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config,
-        const TString& database);
-    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
-        TString&& database);
-    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config,
-        const TString& database);
+    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database);
+    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database);
+    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database);
 
     ui64 AddTarget(ETargetKind kind, const ITarget::IConfig::TPtr& config);
     ITarget* AddTarget(ui64 id, ETargetKind kind, const ITarget::IConfig::TPtr& config);

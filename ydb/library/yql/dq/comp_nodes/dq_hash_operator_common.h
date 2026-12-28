@@ -58,6 +58,12 @@ struct TCombinerNodes {
     TComputationExternalNodePtrVector ItemNodes, KeyNodes, StateNodes, FinishKeyNodes, FinishStateNodes;
     TComputationNodePtrVector KeyResultNodes, InitResultNodes, UpdateResultNodes, FinishResultNodes;
 
+    struct TSetState {
+        ui32 Index;
+        TType* ItemType;
+    };
+    std::vector<TSetState> SetStates;
+
     std::vector<TNativeAggregationPlan> NativeAggregations;
     std::vector<bool> NativeInputs;
     std::vector<bool> ResidualFinishStates;

@@ -54,35 +54,51 @@ TTransportChaosInjector::TTransportChaosInjector(
     Y_ABORT_UNLESS(UnderlyingTransport);
 }
 
+std::optional<TTransportChaosInjector::ENodeMode>
+TTransportChaosInjector::GetNodeMode(ui32 nodeId) const
+{
+    const auto current = NodeModes.AtomicLoad();
+    const auto* mode = current->Modes.FindPtr(nodeId);
+    return mode ? std::make_optional(*mode) : std::nullopt;
+}
+
+void TTransportChaosInjector::SetNodeMode(
+    ui32 nodeId,
+    std::optional<ENodeMode> mode)
+{
+    auto next = MakeIntrusive<TNodeModes>();
+    next->Modes = NodeModes.AtomicLoad()->Modes;
+    if (mode) {
+        next->Modes[nodeId] = *mode;
+    } else {
+        next->Modes.erase(nodeId);
+    }
+    NodeModes.AtomicStore(next);
+}
+
 void TTransportChaosInjector::DisableNode(ui32 nodeId)
 {
-    const auto current = DisabledNodes.AtomicLoad();
-    if (current->NodeIds.contains(nodeId)) {
-        return;
-    }
-
-    auto next = MakeIntrusive<TDisabledNodes>();
-    next->NodeIds = current->NodeIds;
-    next->NodeIds.insert(nodeId);
-    DisabledNodes.AtomicStore(next);
+    SetNodeMode(nodeId, ENodeMode::Disabled);
 }
 
 void TTransportChaosInjector::EnableNode(ui32 nodeId)
 {
-    const auto current = DisabledNodes.AtomicLoad();
-    if (!current->NodeIds.contains(nodeId)) {
-        return;
-    }
-
-    auto next = MakeIntrusive<TDisabledNodes>();
-    next->NodeIds = current->NodeIds;
-    next->NodeIds.erase(nodeId);
-    DisabledNodes.AtomicStore(next);
+    SetNodeMode(nodeId, std::nullopt);
 }
 
 bool TTransportChaosInjector::IsNodeDisabled(ui32 nodeId) const
 {
-    return DisabledNodes.AtomicLoad()->NodeIds.contains(nodeId);
+    return GetNodeMode(nodeId) == ENodeMode::Disabled;
+}
+
+void TTransportChaosInjector::LoseWriteRepliesFromNode(ui32 nodeId)
+{
+    SetNodeMode(nodeId, ENodeMode::WriteRepliesLost);
+}
+
+bool TTransportChaosInjector::AreWriteRepliesLost(ui32 nodeId) const
+{
+    return GetNodeMode(nodeId) == ENodeMode::WriteRepliesLost;
 }
 
 void TTransportChaosInjector::ArmFaultRule(TFaultRule rule)
@@ -168,7 +184,8 @@ TTransportChaosInjector::WriteToPBuffer(
     if (IsNodeDisabled(connection.DDiskId.NodeId)) {
         return MakeUndeliveredFuture<TEvWritePersistentBufferResult>();
     }
-    return UnderlyingTransport->WriteToPBuffer(
+
+    auto future = UnderlyingTransport->WriteToPBuffer(
         connection,
         selector,
         lsn,
@@ -176,6 +193,18 @@ TTransportChaosInjector::WriteToPBuffer(
         data,
         checksums,
         span);
+    if (!AreWriteRepliesLost(connection.DDiskId.NodeId)) {
+        return future;
+    }
+
+    // The write is delivered, its reply is lost.
+    return future.Apply(
+        [](const NThreading::TFuture<TEvWritePersistentBufferResult>&)
+        {
+            TEvWritePersistentBufferResult result;
+            SetErrorStatus(TReplyStatus::ERROR, UndeliveryErrorMessage, result);
+            return result;
+        });
 }
 
 void TTransportChaosInjector::WriteToManyPBuffers(

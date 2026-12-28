@@ -27,7 +27,9 @@ private:
     ui32 HeaderSize;
     ui32 ColumnsSize = 0;
     ui32 OthersSize = 0;
-    std::optional<NV2::TReadLayout> Layout;
+    std::shared_ptr<const TSubColumnsAccessorData> Metadata;
+    std::vector<NV2::TPayloadRange> KeyRanges;
+    std::optional<NV2::TPayloadRange> OthersRange;
     std::vector<std::optional<NV2::TSubColumnPayloadHeader>> ColumnPayloadHeaders;
     std::optional<NV2::TOthersPayloadHeader> OthersPayloadHeader;
 
@@ -67,7 +69,7 @@ public:
     }
 
     TConstructorContainer GetAccessorConstructor(const ui32 colIndex, const TEncodingParams& encodingParams) const {
-        return Layout ? GetColumnPayloadHeader(colIndex).Constructor : ColumnStats.GetAccessorConstructor(colIndex, encodingParams);
+        return Metadata ? GetColumnPayloadHeader(colIndex).Constructor : ColumnStats.GetAccessorConstructor(colIndex, encodingParams);
     }
 
     std::shared_ptr<arrow::Field> GetField(const ui32 colIndex) const {
@@ -75,7 +77,7 @@ public:
     }
 
     TReadRange GetColumnReadRange(const ui32 idx) const {
-        if (Layout) {
+        if (Metadata) {
             return GetPayloadBodyRange(idx, true);
         }
         YDB_LOG_VERIFY_OR_THROW(idx < (ui32)AddressesProto.GetKeyColumns().size(),
@@ -95,7 +97,7 @@ public:
     }
 
     TReadRange GetOthersReadRange() const {
-        if (Layout) {
+        if (Metadata) {
             return GetPayloadBodyRange(0, false);
         }
         return TReadRange(HeaderSize + ColumnsSize, OthersSize);

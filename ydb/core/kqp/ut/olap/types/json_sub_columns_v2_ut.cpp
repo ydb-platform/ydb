@@ -14,9 +14,7 @@ namespace NKikimr::NKqp {
 namespace {
 
 class TAccessorsProbe: public NOlap::NDataAccessorControl::IAccessorCallback {
-    void OnAccessorsFetched(
-        std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors, THashMap<NOlap::TPortionAddress, TString>&& errors) override {
-        UNIT_ASSERT(errors.empty());
+    void OnAccessorsFetched(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors) override {
         Result = std::move(accessors);
     }
 

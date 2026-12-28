@@ -138,7 +138,7 @@ message TSubColumnsAccessor {
 // Body: v0 [IPC(values)]; v1 [dense binary/string values].
 // TSparsed: empty message, parent selector [5A][00].
 // Body: [one IPC batch: index:uint32, value:ValueType]; omitted rows are null. Dense version is 0.
-// TDictionary PB: [08 V(DictionaryBlobSize)][10 V(PositionsBlobSize)]; parent wraps it as [62 V(len) PB].
+// TDictionaryAccessor PB: [08 V(DictionaryBlobSize)][10 V(PositionsBlobSize)]; parent wraps it as [62 V(len) PB].
 // Body v0: [dictionary IPC][positions IPC].
 // Body v1: [dictionary_count:u32le][dense dictionary][dense positions].
 //          <------------ DictionaryBlobSize ------><PositionsBlobSize>
@@ -156,15 +156,10 @@ message TSubColumnPayloadHeader {
     message TSparsed {
     }
 
-    message TDictionary {
-        optional uint32 DictionaryBlobSize = 1;
-        optional uint32 PositionsBlobSize = 2;
-    }
-
     oneof Encoding {
         TPlain Plain = 10;
         TSparsed Sparsed = 11;
-        TDictionary Dictionary = 12;
+        TDictionaryAccessor Dictionary = 12;
     }
 }
 

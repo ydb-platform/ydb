@@ -1,7 +1,5 @@
 #pragma once
 
-#include "others_storage.h"
-
 #include <ydb/core/formats/arrow/accessor/abstract/constructor.h>
 #include <ydb/core/formats/arrow/accessor/common/chunk_data.h>
 
@@ -33,7 +31,6 @@ struct TSubColumnPayloadHeader {
     NKikimrArrowAccessorProto::TSubColumnPayloadHeader Proto;
     TPayloadRange BodyRange;
     TConstructorContainer Constructor;
-    std::shared_ptr<IAdditionalAccessorData> AdditionalData;
 
     static TConclusion<TSubColumnPayloadHeader> ReadHeader(TStringBuf prefix, ui32 payloadSize, ui32 recordsCount);
 };
@@ -43,21 +40,6 @@ struct TOthersPayloadHeader {
     TPayloadRange BodyRange;
 
     static TConclusion<TOthersPayloadHeader> ReadHeader(TStringBuf prefix, ui32 payloadSize, ui32 recordsCount, ui32 pathsCount);
-};
-
-class TReadLayout {
-private:
-    std::shared_ptr<const TSubColumnsAccessorData> Metadata;
-    std::vector<TPayloadRange> KeyRanges;
-    std::optional<TPayloadRange> OthersRange;
-    explicit TReadLayout(std::shared_ptr<const TSubColumnsAccessorData> metadata);
-
-public:
-    static TConclusion<TReadLayout> Build(std::shared_ptr<const TSubColumnsAccessorData> metadata, ui64 payloadSize);
-
-    const TSubColumnsAccessorData::TPathNames& GetPathNames() const;
-    const TPayloadRange& GetColumnReadRange(ui32 index) const;
-    const std::optional<TPayloadRange>& GetOthersReadRange() const;
 };
 
 }

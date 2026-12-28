@@ -1,5 +1,6 @@
 #include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/direct_builder.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/header.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/layout.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/request.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/ut_common/ut_helpers.h>
@@ -107,19 +108,19 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
                 UNIT_ASSERT_VALUES_EQUAL(NTesting::PrintBinaryJsons((*restored)->GetChunkedArray()), expected);
                 UNIT_ASSERT(constructor.DeserializeFromString(serialized.Blob.substr(1), context).IsFail());
 
-                const auto layout = NV2::TReadLayout::Build(persisted, serialized.Blob.size());
+                const auto layout = TSubColumnsHeader::BuildFromMetadata(persisted, serialized.Blob.size());
                 UNIT_ASSERT_C(layout.IsSuccess(), layout.GetErrorMessage());
-                const auto& range = layout->GetColumnReadRange(0);
-                const auto header =
-                    NV2::TSubColumnPayloadHeader::ReadHeader(TStringBuf(serialized.Blob.data() + range.Offset, range.Size), range.Size, Rows);
+                const auto range = layout->GetPayloadRange(0, true);
+                const auto header = NV2::TSubColumnPayloadHeader::ReadHeader(
+                    TStringBuf(serialized.Blob.data() + range.GetOffset(), range.GetSize()), range.GetSize(), Rows);
                 UNIT_ASSERT_C(header.IsSuccess(), header.GetErrorMessage());
                 UNIT_ASSERT_VALUES_EQUAL(header->Proto.GetRecordsCount(), 3);
                 UNIT_ASSERT_VALUES_EQUAL(header->Proto.GetValueType(), static_cast<ui32>(EValueType::String));
                 UNIT_ASSERT_VALUES_EQUAL(header->Proto.GetDenseEncodingVersion(), encoding == TEncoding::SparsedArray ? 0 : dense);
-                const auto& othersRange = layout->GetOthersReadRange();
-                UNIT_ASSERT(othersRange);
-                UNIT_ASSERT_VALUES_EQUAL(range.Offset + range.Size, othersRange->Offset);
-                UNIT_ASSERT_VALUES_EQUAL(othersRange->Offset + othersRange->Size, serialized.Blob.size());
+                const auto othersRange = layout->GetPayloadRange(0, false);
+                UNIT_ASSERT(othersRange.GetSize());
+                UNIT_ASSERT_VALUES_EQUAL(range.GetOffset() + range.GetSize(), othersRange.GetOffset());
+                UNIT_ASSERT_VALUES_EQUAL(othersRange.GetOffset() + othersRange.GetSize(), serialized.Blob.size());
                 const auto others = std::static_pointer_cast<TSubColumnsArray>(*restored)->GetOthersData().BuildIterator();
                 UNIT_ASSERT(others.IsValid());
                 UNIT_ASSERT_VALUES_EQUAL(others.GetRecordIndex(), 0);

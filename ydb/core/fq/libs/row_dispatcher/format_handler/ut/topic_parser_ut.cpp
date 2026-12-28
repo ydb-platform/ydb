@@ -1527,9 +1527,7 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
         for (bool skipErrors : { false, true }) {
             Config.SkipErrors = skipErrors;
             for (const auto* type : {
-                     "[StructType; [[id; [DataType; String]]]]",
-                     "[ListType; [DataType; String]]",
-                     "[TupleType; [[DataType; String]]]",
+                     "[StructType; [[id; [DataType; String]]]]", "[ListType; [DataType; String]]", "[TupleType; [[DataType; String]]]",
                      "[DictType; [DataType; String]; [DataType; String]]",
                  }) {
                 CheckError(MakeParser({ "payload" }, type), EStatusId::UNSUPPORTED, "Structured Json Parsing is disabled");
@@ -1544,6 +1542,7 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
             const char* Valid;
             const char* Issue;
         };
+
         constexpr const char* structure = "[StructType; [[id; [DataType; String]]]]";
         constexpr const char* list = "[ListType; [DataType; String]]";
         constexpr const char* tuple = "[TupleType; [[DataType; String]]]";

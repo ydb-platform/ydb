@@ -987,9 +987,13 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     effectRules.emplace_back(std::make_unique<TExpandInsertRevertRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Expand effect conflict handling", std::move(effectRules)));
 
-    // Expand aggregation.
+    // Rules visit children first. Expand grouping sets in their own stage so
+    // DISTINCT deduplicates on each branch's keys, including the grand total.
+    TVector<std::unique_ptr<IRule>> groupingSetRules;
+    groupingSetRules.emplace_back(std::make_unique<TExpandGroupingSetsRule>());
+    RBO.AddStage(std::make_unique<TRuleBasedStage>("Expand grouping sets", std::move(groupingSetRules)));
+
     TVector<std::unique_ptr<IRule>> expandAggregationRules;
-    expandAggregationRules.emplace_back(std::make_unique<TExpandGroupingSetsRule>());
     expandAggregationRules.emplace_back(std::make_unique<TExpandDistinctAggregationRule>());
     expandAggregationRules.emplace_back(std::make_unique<TExpandWholePartitionWindowRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Expand aggregation", std::move(expandAggregationRules)));

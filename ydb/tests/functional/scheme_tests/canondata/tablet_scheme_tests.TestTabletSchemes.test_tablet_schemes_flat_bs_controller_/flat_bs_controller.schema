@@ -651,6 +651,315 @@
         }
     },
     {
+        "TableId": 5,
+        "TableName": "VSlot",
+        "TableKey": [
+            1,
+            2,
+            3
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "NodeID",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "PDiskID",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "VSlotID",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "Category",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "GroupID",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 6,
+                "ColumnName": "GroupGeneration",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "RingIdx",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 8,
+                "ColumnName": "FailDomainIdx",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 9,
+                "ColumnName": "VDiskIdx",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 10,
+                "ColumnName": "GroupPrevGeneration",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 11,
+                "ColumnName": "Mood",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 12,
+                "ColumnName": "LastSeenReady",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 13,
+                "ColumnName": "LastGotReplicating",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 14,
+                "ColumnName": "ReplicationTime",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 15,
+                "ColumnName": "DDiskNumVChunksClaimed",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 16,
+                "ColumnName": "PersistentBufferRefs",
+                "ColumnType": "Uint32"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    15,
+                    16
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 6,
+        "TableName": "VDiskMetrics",
+        "TableKey": [
+            1,
+            2,
+            3,
+            4,
+            5
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "GroupID",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "GroupGeneration",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Ring",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 11,
+                "ColumnName": "Metrics",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "FailDomain",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "VDisk",
+                "ColumnType": "Uint32"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    11,
+                    4,
+                    5
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 7,
+        "TableName": "PDiskMetrics",
+        "TableKey": [
+            1,
+            2
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "NodeID",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "PDiskID",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Metrics",
+                "ColumnType": "String"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 8,
+        "TableName": "GroupLatencies",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "GroupId",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "PutTabletLogLatencyUs",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "PutUserDataLatencyUs",
+                "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 6,
+                "ColumnName": "GetFastLatencyUs",
+                "ColumnType": "Uint32"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    4,
+                    5,
+                    6
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
         "TableId": 120,
         "TableName": "BoxStoragePool",
         "TableKey": [
@@ -894,136 +1203,6 @@
         }
     },
     {
-        "TableId": 5,
-        "TableName": "VSlot",
-        "TableKey": [
-            1,
-            2,
-            3
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "NodeID",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "PDiskID",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "VSlotID",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "Category",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "GroupID",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 6,
-                "ColumnName": "GroupGeneration",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 7,
-                "ColumnName": "RingIdx",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 8,
-                "ColumnName": "FailDomainIdx",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 9,
-                "ColumnName": "VDiskIdx",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 10,
-                "ColumnName": "GroupPrevGeneration",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 11,
-                "ColumnName": "Mood",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 12,
-                "ColumnName": "LastSeenReady",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 13,
-                "ColumnName": "LastGotReplicating",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 14,
-                "ColumnName": "ReplicationTime",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 15,
-                "ColumnName": "DDiskNumVChunksClaimed",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 16,
-                "ColumnName": "PersistentBufferRefs",
-                "ColumnType": "Uint32"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3,
-                    4,
-                    5,
-                    6,
-                    7,
-                    8,
-                    9,
-                    10,
-                    11,
-                    12,
-                    13,
-                    14,
-                    15,
-                    16
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
         "TableId": 121,
         "TableName": "BoxStoragePoolUser",
         "TableKey": [
@@ -1055,78 +1234,6 @@
                     1,
                     2,
                     3
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 6,
-        "TableName": "VDiskMetrics",
-        "TableKey": [
-            1,
-            2,
-            3,
-            4,
-            5
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "GroupID",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "GroupGeneration",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "Ring",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 11,
-                "ColumnName": "Metrics",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "FailDomain",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "VDisk",
-                "ColumnType": "Uint32"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3,
-                    11,
-                    4,
-                    5
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -1221,57 +1328,6 @@
         }
     },
     {
-        "TableId": 7,
-        "TableName": "PDiskMetrics",
-        "TableKey": [
-            1,
-            2
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "NodeID",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "PDiskID",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "Metrics",
-                "ColumnType": "String"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
         "TableId": 123,
         "TableName": "GroupStoragePool",
         "TableKey": [
@@ -1301,62 +1357,6 @@
                     1,
                     2,
                     3
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 8,
-        "TableName": "GroupLatencies",
-        "TableKey": [
-            1
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "GroupId",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "PutTabletLogLatencyUs",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "PutUserDataLatencyUs",
-                "ColumnType": "Uint32"
-            },
-            {
-                "ColumnId": 6,
-                "ColumnName": "GetFastLatencyUs",
-                "ColumnType": "Uint32"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    4,
-                    5,
-                    6
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -1751,101 +1751,6 @@
         }
     },
     {
-        "TableId": 100,
-        "TableName": "Box",
-        "TableKey": [
-            1
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "BoxId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "Name",
-                "ColumnType": "Utf8"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "Generation",
-                "ColumnType": "Uint64"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 101,
-        "TableName": "BoxUser",
-        "TableKey": [
-            1,
-            2
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "BoxId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "UserId",
-                "ColumnType": "String"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
         "TableId": 131,
         "TableName": "BlobDepotDeleteQueue",
         "TableKey": [
@@ -1865,56 +1770,6 @@
             {
                 "ColumnId": 3,
                 "ColumnName": "BlobDepotId",
-                "ColumnType": "Uint64"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 102,
-        "TableName": "HostConfig",
-        "TableKey": [
-            1
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "HostConfigId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "Name",
-                "ColumnType": "Utf8"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "Generation",
                 "ColumnType": "Uint64"
             }
         ],
@@ -2026,87 +1881,6 @@
         }
     },
     {
-        "TableId": 103,
-        "TableName": "HostConfigDrive",
-        "TableKey": [
-            1,
-            2
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "HostConfigId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "Path",
-                "ColumnType": "Utf8"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "Type",
-                "ColumnType": "Int32"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "SharedWithOs",
-                "ColumnType": "Bool"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "ReadCentric",
-                "ColumnType": "Bool"
-            },
-            {
-                "ColumnId": 6,
-                "ColumnName": "Kind",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 7,
-                "ColumnName": "PDiskConfig",
-                "ColumnType": "String"
-            },
-            {
-                "ColumnId": 10,
-                "ColumnName": "DiskScope",
-                "ColumnType": "Utf8"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3,
-                    4,
-                    5,
-                    6,
-                    7,
-                    10
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
         "TableId": 133,
         "TableName": "DirectBlockGroupTabletState",
         "TableKey": [
@@ -2193,70 +1967,6 @@
                     2,
                     3,
                     4
-                ],
-                "RoomID": 0,
-                "Codec": 0,
-                "InMemory": false,
-                "Cache": 0,
-                "Small": 4294967295,
-                "Large": 4294967295
-            }
-        },
-        "Rooms": {
-            "0": {
-                "Main": 1,
-                "Outer": 1,
-                "Blobs": 1,
-                "ExternalBlobs": [
-                    1
-                ]
-            }
-        }
-    },
-    {
-        "TableId": 105,
-        "TableName": "BoxHostV2",
-        "TableKey": [
-            1,
-            2,
-            3
-        ],
-        "ColumnsAdded": [
-            {
-                "ColumnId": 1,
-                "ColumnName": "BoxId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 2,
-                "ColumnName": "Fqdn",
-                "ColumnType": "Utf8"
-            },
-            {
-                "ColumnId": 3,
-                "ColumnName": "IcPort",
-                "ColumnType": "Int32"
-            },
-            {
-                "ColumnId": 4,
-                "ColumnName": "HostConfigId",
-                "ColumnType": "Uint64"
-            },
-            {
-                "ColumnId": 5,
-                "ColumnName": "EnforcedNodeId",
-                "ColumnType": "Uint32"
-            }
-        ],
-        "ColumnsDropped": [],
-        "ColumnFamilies": {
-            "0": {
-                "Columns": [
-                    1,
-                    2,
-                    3,
-                    4,
-                    5
                 ],
                 "RoomID": 0,
                 "Codec": 0,
@@ -2410,6 +2120,364 @@
                     2,
                     3,
                     4
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 140,
+        "TableName": "PDiskKind",
+        "TableKey": [
+            2
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "KindId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "KindName",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "PDiskConfig",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "Generation",
+                "ColumnType": "Uint64"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 100,
+        "TableName": "Box",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "BoxId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "Name",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Generation",
+                "ColumnType": "Uint64"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 101,
+        "TableName": "BoxUser",
+        "TableKey": [
+            1,
+            2
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "BoxId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "UserId",
+                "ColumnType": "String"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 102,
+        "TableName": "HostConfig",
+        "TableKey": [
+            1
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "HostConfigId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "Name",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Generation",
+                "ColumnType": "Uint64"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 103,
+        "TableName": "HostConfigDrive",
+        "TableKey": [
+            1,
+            2
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "HostConfigId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "Path",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "Type",
+                "ColumnType": "Int32"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "SharedWithOs",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "ReadCentric",
+                "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 6,
+                "ColumnName": "Kind",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "PDiskConfig",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 10,
+                "ColumnName": "DiskScope",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 11,
+                "ColumnName": "KindName",
+                "ColumnType": "String"
+            },
+            {
+                "ColumnId": 12,
+                "ColumnName": "SourcePDiskConfig",
+                "ColumnType": "String"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    10,
+                    11,
+                    12
+                ],
+                "RoomID": 0,
+                "Codec": 0,
+                "InMemory": false,
+                "Cache": 0,
+                "Small": 4294967295,
+                "Large": 4294967295
+            }
+        },
+        "Rooms": {
+            "0": {
+                "Main": 1,
+                "Outer": 1,
+                "Blobs": 1,
+                "ExternalBlobs": [
+                    1
+                ]
+            }
+        }
+    },
+    {
+        "TableId": 105,
+        "TableName": "BoxHostV2",
+        "TableKey": [
+            1,
+            2,
+            3
+        ],
+        "ColumnsAdded": [
+            {
+                "ColumnId": 1,
+                "ColumnName": "BoxId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 2,
+                "ColumnName": "Fqdn",
+                "ColumnType": "Utf8"
+            },
+            {
+                "ColumnId": 3,
+                "ColumnName": "IcPort",
+                "ColumnType": "Int32"
+            },
+            {
+                "ColumnId": 4,
+                "ColumnName": "HostConfigId",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 5,
+                "ColumnName": "EnforcedNodeId",
+                "ColumnType": "Uint32"
+            }
+        ],
+        "ColumnsDropped": [],
+        "ColumnFamilies": {
+            "0": {
+                "Columns": [
+                    1,
+                    2,
+                    3,
+                    4,
+                    5
                 ],
                 "RoomID": 0,
                 "Codec": 0,

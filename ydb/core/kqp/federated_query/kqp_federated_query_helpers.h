@@ -201,8 +201,8 @@ struct TKqpFederatedQuerySetupFactoryMock: public IKqpFederatedQuerySetupFactory
     std::optional<TKqpFederatedQuerySetup> Make(NActors::TActorSystem*) override {
         return TKqpFederatedQuerySetup{ Driver, YdbExternalResources, HttpGateway, ConnectorClient, CredentialsFactory, DatabaseAsyncResolver,
             S3GatewayConfig, GenericGatewayConfig, YtGatewayConfig, YtGateway, SolomonGatewayConfig, ComputationFactory,
-            S3ReadActorFactoryConfig, DqTaskTransformFactory, PqGatewayConfig, PqGatewayFactory, ActorSystemPtr, ScriptExecutionSettings, {},
-            {}, WasmServices };
+            S3ReadActorFactoryConfig, DqTaskTransformFactory, PqGatewayConfig, PqGatewayFactory, ActorSystemPtr, ScriptExecutionSettings, {}, {},
+            WasmServices };
     }
 
     void Cleanup() override {

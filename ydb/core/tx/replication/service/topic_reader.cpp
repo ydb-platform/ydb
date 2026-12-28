@@ -296,7 +296,8 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
 
         // Remote issues are untrusted and may contain credentials. Preserve
         // the typed SDK cause, without logging or forwarding their text.
-        YDB_LOG_WARN("Source authentication failed", {"status", status});
+        YDB_LOG_WARN("Source authentication failed",
+            {"status", status});
         if (Settings.ReportStats_) {
             SendError();
         }

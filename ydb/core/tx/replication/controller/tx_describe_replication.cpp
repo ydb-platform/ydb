@@ -766,9 +766,12 @@ public:
                     return;
                 }
             }
-            // One describer per replication bounds its source requests: retry once the running one finishes.
+            // Let table stats start even when a topic-only round is stalled.
+            // Bound concurrent rounds to one per request mode.
             for (const auto& describer : Replication->GetTargetDescribers()) {
-                if (auto* info = Self->TargetDescriberInfos.FindPtr(describer)) {
+                if (auto* info = Self->TargetDescriberInfos.FindPtr(describer);
+                    info && info->Carry.IncludeStats == carry.IncludeStats)
+                {
                     if (Carry) {
                         ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
                     }

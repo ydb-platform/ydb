@@ -34,6 +34,7 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+using EPhase = TReplication::EBootstrapPhase;
 using namespace NSchemeShard;
 
 constexpr ui64 SchemeShardId = 72057594046678944;
@@ -100,6 +101,7 @@ struct TActorEnv {
     TActorId PipeCache;
     TActorId YdbProxy;
     ui64 NextTxId = 100;
+    std::optional<TString> ImportOwner = "owner@builtin"; // what IMPORTING persisted for a new bootstrapper
 
     TActorEnv() {
         Runtime.Initialize(TAppPrepare().Unwrap());
@@ -199,12 +201,42 @@ struct TActorEnv {
         return Grab<TEvPrivate::TEvBootstrapReleased>(Parent, timeout);
     }
 
+    TEvPrivate::TEvBootstrapProgress::TPtr ExpectProgress(TDuration timeout = TDuration::Minutes(1)) {
+        return Grab<TEvPrivate::TEvBootstrapProgress>(Parent, timeout);
+    }
+
     TActorId Releaser(ui64 exportId, ui64 importId, const TBootstrapReleaseSettings& settings) {
         return Runtime.Register(CreateBootstrapReleaser(Parent, YdbProxy, ReplicationId, SchemeShardId,
             "/Root", exportId, importId, settings));
     }
 
+    TActorId Bootstrapper(EPhase phase, ui64 exportId, ui64 importId, const TBootstrapStorage& storage = TestStorage(),
+            TVector<TBootstrapItem> items = {{1, "/Root/source", "/Root/replica"}}, bool includeIndexData = false)
+    {
+        TReplication::TBootstrap bootstrap;
+        bootstrap.Phase = phase;
+        bootstrap.Id = "bootstrap-id";
+        bootstrap.Attempt = 1;
+        bootstrap.Prefix = exportId ? "seed/bootstrap-id/attempt-1" : "";
+        bootstrap.ExportId = exportId;
+        bootstrap.ImportId = importId;
+        bootstrap.ImportOwner = phase == EPhase::Importing ? ImportOwner : std::nullopt;
+        return Runtime.Register(CreateBootstrapper(Parent, YdbProxy, ReplicationId, PathId, SchemeShardId,
+            "/Root", bootstrap, storage, "seed", std::move(items), includeIndexData));
+    }
+
 };
+
+// What SchemeShard returns for a create, including one that found an import with the same uid.
+THolder<TEvImport::TEvCreateImportResponse> ImportCreated(const TEvImport::TEvCreateImportRequest& request, ui64 id) {
+    auto response = MakeHolder<TEvImport::TEvCreateImportResponse>(0);
+    auto& entry = *response->Record.MutableResponse()->MutableEntry();
+    entry.SetStatus(Ydb::StatusIds::SUCCESS);
+    entry.SetId(id);
+    entry.SetUserSID(request.Record.GetUserSID());
+    *entry.MutableImportFromS3Settings() = request.Record.GetRequest().GetImportFromS3Settings();
+    return response;
+}
 
 NYdb::TStatus Status(NYdb::EStatus status) {
     return NYdb::TStatus(status, NYdb::NIssue::TIssues());
@@ -216,6 +248,19 @@ TString ExportOperationId(ui64 id) {
     NKikimr::NOperationId::AddOptionalValue(proto, "id", ToString(id));
     NKikimr::NOperationId::AddOptionalValue(proto, "kind", "s3");
     return NKikimr::NOperationId::ProtoToString(proto);
+}
+
+TEvYdbProxy::TEvGetExportToS3OperationResponse* ExportOperation(ui64 id, NYdb::EStatus status, bool ready,
+        Ydb::Export::ExportProgress::Progress progress = Ydb::Export::ExportProgress::PROGRESS_TRANSFER_DATA)
+{
+    Ydb::Operations::Operation operation;
+    operation.set_id(ExportOperationId(id));
+    operation.set_ready(ready);
+    operation.set_status(static_cast<Ydb::StatusIds::StatusCode>(status));
+    Ydb::Export::ExportToS3Metadata metadata;
+    metadata.set_progress(progress);
+    operation.mutable_metadata()->PackFrom(metadata);
+    return new TEvYdbProxy::TEvGetExportToS3OperationResponse(Status(status), std::move(operation));
 }
 
 } // anonymous namespace
@@ -304,6 +349,26 @@ TEvYdbProxy::TEvListExportToS3OperationsResponse* ExportsListed(const TVector<TL
     return new TEvYdbProxy::TEvListExportToS3OperationsResponse(
         NYdb::NOperation::TOperationsList<NYdb::NExport::TExportToS3Response>(Status(NYdb::EStatus::SUCCESS),
             std::move(list), next));
+}
+
+// What the source returns for a create, including one that found an export with the same uid.
+TEvYdbProxy::TEvExportToS3Response* ExportCreated(const TListedExport& entry) {
+    return new TEvYdbProxy::TEvExportToS3Response(Status(NYdb::EStatus::SUCCESS), ExportEntry(entry));
+}
+
+TEvYdbProxy::TEvExportToS3Response* ExportRefused(const TString& issue) {
+    NYdb::NIssue::TIssues issues;
+    issues.AddIssue(NYdb::NIssue::TIssue(issue));
+    return new TEvYdbProxy::TEvExportToS3Response(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)),
+        Ydb::Operations::Operation());
+}
+
+THolder<TEvImport::TEvCreateImportResponse> ImportRefused(const TString& issue) {
+    auto response = MakeHolder<TEvImport::TEvCreateImportResponse>(0);
+    auto& entry = *response->Record.MutableResponse()->MutableEntry();
+    entry.SetStatus(Ydb::StatusIds::PRECONDITION_FAILED);
+    entry.AddIssues()->set_message(issue);
+    return response;
 }
 
 TString OperationId(const TEvYdbProxy::TEvCancelOperationRequest& ev) {
@@ -666,6 +731,516 @@ Y_UNIT_TEST_SUITE(BootstrapReleaser) {
     }
 }
 
+Y_UNIT_TEST_SUITE(Bootstrapper) {
+    // A restart must know an export of this attempt may exist, so the phase is persisted before the create.
+    Y_UNIT_TEST(ExportingIsPersistedBeforeCreate) {
+        TActorEnv env;
+        env.Bootstrapper(EPhase::Preparing, 0, 0);
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::Exporting);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->Prefix, "seed/bootstrap-id/attempt-1");
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 0);
+        UNIT_ASSERT(!env.Grab<TEvYdbProxy::TEvExportToS3Request>(env.YdbProxy, TDuration::Seconds(1)));
+    }
+
+    Y_UNIT_TEST(ExportCarriesUid) {
+        TActorEnv env;
+        env.Bootstrapper(EPhase::Exporting, 0, 0);
+        const auto request = env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        const auto& settings = std::get<0>(request->Get()->GetArgs());
+        UNIT_ASSERT_VALUES_EQUAL(settings.Labels_.at("uid"), "asyncrepl/bootstrap-id/attempt-1");
+        UNIT_ASSERT_VALUES_EQUAL(settings.Item_.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(settings.Item_[0].Dst, "seed/bootstrap-id/attempt-1/1");
+        UNIT_ASSERT(!settings.Region_);
+    }
+
+    // The signing region of the external data source reaches every request to the bucket.
+    Y_UNIT_TEST(StorageRegionIsUsed) {
+        auto storage = TestStorage();
+        storage.Region = "ru-central1";
+        {
+            TActorEnv env;
+            env.Bootstrapper(EPhase::Exporting, 0, 0, storage);
+            const auto request = env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+            UNIT_ASSERT_VALUES_EQUAL(std::get<0>(request->Get()->GetArgs()).Region_.value_or(""), "ru-central1");
+        }
+        Ydb::Import::ImportFromS3Settings import;
+        storage.FillImport(import);
+        UNIT_ASSERT_VALUES_EQUAL(import.region(), "ru-central1");
+    }
+
+    // Vector, fulltext and json impl tables attach only if restored, so their data is exported and imported.
+    Y_UNIT_TEST(IndexDataIsRestored) {
+        {
+            TActorEnv env;
+            env.Bootstrapper(EPhase::Preparing, 0, 0, TestStorage(), {{1, "/Root/source", "/Root/replica"}}, true);
+            UNIT_ASSERT_STRING_CONTAINS(env.ExpectProgress()->Get()->Error, "EnableIndexMaterialization");
+        }
+        {
+            TActorEnv env;
+            env.Runtime.GetAppData().FeatureFlags.SetEnableIndexMaterialization(true);
+            env.Bootstrapper(EPhase::Exporting, 0, 0, TestStorage(), {{1, "/Root/source", "/Root/replica"}}, true);
+            const auto request = env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+            UNIT_ASSERT(std::get<0>(request->Get()->GetArgs()).IncludeIndexData_);
+        }
+        {
+            TActorEnv env;
+            env.Runtime.GetAppData().FeatureFlags.SetEnableIndexMaterialization(true);
+            const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0, TestStorage(),
+                {{1, "/Root/source", "/Root/replica"}}, true);
+            const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+            UNIT_ASSERT_EQUAL(request->Record.GetRequest().GetImportFromS3Settings().index_population_mode(),
+                Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT);
+        }
+        {
+            TActorEnv env;
+            const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+            const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+            UNIT_ASSERT_EQUAL(request->Record.GetRequest().GetImportFromS3Settings().index_population_mode(),
+                Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD);
+        }
+    }
+
+    // Replicas are owned like the ones the destination creator makes; the source's ACL is not applied.
+    Y_UNIT_TEST(ImportRunsAsReplicationOwner) {
+        TActorEnv env;
+        env.ImportOwner.reset(); // a row from before the owner was persisted
+        env.Bootstrapper(EPhase::Importing, 5, 0);
+        env.DescribeOwner({}, "alice@builtin");
+        // The owner is persisted first; no create is sent until a bootstrapper has it.
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::Importing);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ImportOwner.value_or(""), "alice@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ImportId, 0);
+        UNIT_ASSERT(!env.Grab<TEvTxUserProxy::TEvAllocateTxId>(env.TxProxy, TDuration::Seconds(1)));
+
+        env.ImportOwner = "alice@builtin";
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+        const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        UNIT_ASSERT_VALUES_EQUAL(request->Record.GetUserSID(), "alice@builtin");
+        UNIT_ASSERT(request->Record.GetRequest().GetImportFromS3Settings().no_acl());
+    }
+
+    // A re-issued create runs as the persisted owner, and its cleanup matches that owner too, after any transfer.
+    Y_UNIT_TEST(PersistedOwnerSurvivesOwnershipTransfer) {
+        TActorEnv env;
+        env.ImportOwner = "alice@builtin";
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+        // No describe: the replication may belong to someone else by now.
+        const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        UNIT_ASSERT_VALUES_EQUAL(request->Record.GetUserSID(), "alice@builtin");
+        env.ReplyPipe(ImportRefused("Index materialization is not enabled").Release());
+        ExpectImportLookup(env, Uid, false);
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/1", "/Root/replica"}}, {.Owner = "alice@builtin"}).Release());
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+    }
+
+    // An import someone else created with this attempt's uid is not adopted.
+    Y_UNIT_TEST(ForeignImportWithSameUidFails) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+        const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        auto response = ImportCreated(*request, 9);
+        response->Record.MutableResponse()->MutableEntry()->MutableImportFromS3Settings()->mutable_items(0)
+            ->set_destination_path("/Root/other");
+        env.ReplyPipe(response.Release());
+        // The uid finds the same foreign import, which the release leaves alone.
+        ExpectImportLookup(env, Uid, false);
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/1", "/Root/other"}}).Release());
+        env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::NOT_FOUND)));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "was not created by this replication");
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ImportId, 0);
+    }
+
+    // An import with this attempt's pairs but another owner or bucket is refused, and its failure cleanup leaves it alone.
+    Y_UNIT_TEST(ForeignOwnerOrBucketImportIsNotCancelled) {
+        for (const auto& origin : TVector<TImportOrigin>{{.Owner = "mallory@builtin"}, {.Bucket = "other-bucket"}}) {
+            TActorEnv env;
+            const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+            env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+            const TPairs items = {{Attempt + "/1", "/Root/replica"}};
+            env.ReplyPipe(ImportFound(9, items, origin).Release());
+            ExpectImportLookup(env, Uid, false);
+            env.ReplyPipe(ImportFound(9, items, origin).Release());
+            env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+            env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::NOT_FOUND)));
+            const auto progress = env.ExpectProgress();
+            UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "was not created by this replication");
+            UNIT_ASSERT(!env.Grab<TEvTxUserProxy::TEvAllocateTxId>(env.TxProxy, TDuration::Seconds(1)));
+        }
+    }
+
+    // Topics need no snapshot: with no table the bootstrap goes straight to the hand-over.
+    Y_UNIT_TEST(OnlyTopicsHandOverAtOnce) {
+        TActorEnv env;
+        env.Bootstrapper(EPhase::Preparing, 0, 0, TestStorage(), {});
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::HandingOver);
+    }
+
+    // A same-uid export of another bucket or other tables is never recorded, so no cleanup can cancel it.
+    Y_UNIT_TEST(ForeignExportWithSameUidIsNotRecorded) {
+        for (const auto& foreign : TVector<TListedExport>{
+            {42, {{"/Root/source", Attempt + "/1"}}, "other-bucket"},
+            {42, {{"/Root/source", Attempt + "/1"}}, "bucket", "localhost:2"},
+            {42, {{"/Root/other", Attempt + "/1"}}},
+            {42, {{"/Root/source", Attempt + "/1"}, {"/Root/other", Attempt + "/2"}}},
+        }) {
+            TActorEnv env;
+            ui32 cancels = 0;
+            auto observer = env.Runtime.AddObserver<TEvYdbProxy::TEvCancelOperationRequest>([&](auto&) { ++cancels; });
+            const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+            env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+            env.ReplyProxy(actor, ExportCreated(foreign));
+            // The failure looks for a lost export of its own; the foreign one is not adopted.
+            for (int pass = 0; pass < 2; ++pass) {
+                env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+                env.ReplyProxy(actor, ExportsListed({foreign}));
+            }
+            const auto progress = env.ExpectProgress();
+            UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "was not created by this replication");
+            UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 0);
+            UNIT_ASSERT(progress->Get()->Released);
+            UNIT_ASSERT_VALUES_EQUAL(cancels, 0); // the releaser finished before reporting
+        }
+    }
+
+    // A drop must learn an export that a failed call may still have created; the uid makes the retry safe.
+    Y_UNIT_TEST(StopRetriesTransientExportCreate) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvExportToS3Response(Status(NYdb::EStatus::TIMEOUT), Ydb::Operations::Operation()));
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, ExportCreated({42, {{"/Root/source", Attempt + "/1"}}}));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 42);
+    }
+
+    // A timed-out create may have been accepted: a stop during the backoff waits for the retry to learn the id.
+    Y_UNIT_TEST(StopDuringExportCreateBackoff) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvExportToS3Response(Status(NYdb::EStatus::TIMEOUT), Ydb::Operations::Operation()));
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        UNIT_ASSERT(!env.ExpectProgress(TDuration::Seconds(1)));
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, ExportCreated({42, {{"/Root/source", Attempt + "/1"}}}));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 42);
+    }
+
+    // A full export quota on the source is waited out with the same uid, so the source never holds two exports.
+    Y_UNIT_TEST(ExportQuotaIsWaitedOut) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        for (int i = 0; i < 8; ++i) {
+            const auto request = env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+            UNIT_ASSERT_VALUES_EQUAL(std::get<0>(request->Get()->GetArgs()).Labels_.at("uid"), Uid);
+            env.ReplyProxy(actor, ExportRefused("exports count limit exceeded, limit: 10, exports: 10, delta: 1"));
+        }
+        const auto request = env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        UNIT_ASSERT_VALUES_EQUAL(std::get<0>(request->Get()->GetArgs()).Labels_.at("uid"), Uid);
+        env.ReplyProxy(actor, ExportCreated({42, {{"/Root/source", Attempt + "/1"}}}));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 42);
+    }
+
+    Y_UNIT_TEST(ExportPreconditionIsTerminal) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, ExportRefused("Index materialization is not enabled"));
+        for (int pass = 0; pass < 2; ++pass) {
+            env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+            env.ReplyProxy(actor, ExportsListed({}));
+        }
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "Cannot export the source");
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "Index materialization is not enabled");
+    }
+
+    // Unlike a timed-out create, a refused one was never accepted: a stop during its backoff ends at once.
+    Y_UNIT_TEST(StopDuringExportQuotaBackoff) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, ExportRefused("exports count limit exceeded, limit: 10, exports: 10, delta: 1"));
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::Exporting);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 0);
+    }
+
+    Y_UNIT_TEST(StopResendsUndeliveredImportCreate) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+        env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        env.DeliveryProblem(actor);
+        const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        env.ReplyPipe(ImportCreated(*request, 9).Release());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ImportId, 9);
+    }
+
+    // Accepted is not applied: the phase stays HandingOver until the STANDBY reaches the controller.
+    Y_UNIT_TEST(HandOverWaitsForTheAlter) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::HandingOver, 0, 0);
+        env.AllocateAndForward<TEvSchemeShard::TEvModifySchemeTransaction>(actor);
+        env.ReplyPipe(new TEvSchemeShard::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusAccepted, 100, SchemeShardId, ""));
+        env.ExpectForward<TEvSchemeShard::TEvNotifyTxCompletion>();
+        UNIT_ASSERT(!env.ExpectProgress(TDuration::Seconds(30)));
+        env.ReplyPipe(new TEvSchemeShard::TEvNotifyTxCompletionResult(100));
+        UNIT_ASSERT_STRING_CONTAINS(env.ExpectProgress()->Get()->Error, "STANDBY");
+    }
+
+    Y_UNIT_TEST(RetriesUndeliveredPoll) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 7);
+        env.AllocateAndForward<TEvImport::TEvGetImportRequest>(actor);
+        env.DeliveryProblem(actor);
+        // The pipe cache is already known, so the retry goes straight to SchemeShard.
+        env.ExpectForward<TEvImport::TEvGetImportRequest>();
+        auto response = MakeHolder<TEvImport::TEvGetImportResponse>();
+        auto& entry = *response->Record.MutableResponse()->MutableEntry();
+        entry.SetStatus(Ydb::StatusIds::SUCCESS);
+        entry.SetProgress(Ydb::Import::ImportProgress_Progress_PROGRESS_DONE);
+        env.ReplyPipe(response.Release());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::HandingOver);
+    }
+
+    Y_UNIT_TEST(TransientImportPollIsRetried) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 7);
+        env.AllocateAndForward<TEvImport::TEvGetImportRequest>(actor);
+        auto response = MakeHolder<TEvImport::TEvGetImportResponse>();
+        response->Record.MutableResponse()->MutableEntry()->SetStatus(Ydb::StatusIds::UNAVAILABLE);
+        env.ReplyPipe(response.Release());
+        env.ExpectForward<TEvImport::TEvGetImportRequest>();
+        UNIT_ASSERT(!env.ExpectProgress(TDuration::Seconds(30)));
+    }
+
+    // CANCELLED is how a failed export reports itself, so it is terminal, never retried.
+    Y_UNIT_TEST(CancelledExportFails) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 5, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvGetExportToS3OperationRequest>();
+        // A transport error is the call failing, not the export, so it is polled again.
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvGetExportToS3OperationResponse(Status(NYdb::EStatus::TRANSPORT_UNAVAILABLE), Ydb::Operations::Operation()));
+        env.ExpectProxy<TEvYdbProxy::TEvGetExportToS3OperationRequest>();
+        env.ReplyProxy(actor, ExportOperation(5, NYdb::EStatus::CANCELLED, true));
+        // The failed attempt releases its export before reporting.
+        env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::PRECONDITION_FAILED)));
+        env.ExpectProxy<TEvYdbProxy::TEvForgetOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "The export did not complete");
+    }
+
+    // A full import quota is waited out with the same uid, however long; nothing else is created meanwhile.
+    Y_UNIT_TEST(ImportQuotaIsWaitedOut) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+        for (int i = 0; i < 40; ++i) {
+            const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+            UNIT_ASSERT_VALUES_EQUAL(request->Record.GetRequest().GetOperationParams().labels().at("uid"), Uid);
+            env.ReplyPipe(ImportRefused("imports count limit exceeded, limit: 10, exports: 10, delta: 1").Release());
+        }
+        const auto request = env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        UNIT_ASSERT_VALUES_EQUAL(request->Record.GetRequest().GetOperationParams().labels().at("uid"), Uid);
+        env.ReplyPipe(ImportCreated(*request, 9).Release());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ImportId, 9);
+    }
+
+    // Any other precondition is reported at once.
+    Y_UNIT_TEST(ImportPreconditionIsTerminal) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+        env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        env.ReplyPipe(ImportRefused("Index materialization is not enabled").Release());
+        // Looks the import up by its uid and releases the export before reporting.
+        ExpectImportLookup(env, Uid, false);
+        env.ReplyPipe(ImportNotFound().Release());
+        env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::NOT_FOUND)));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(progress);
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "Index materialization is not enabled");
+    }
+
+    // A stop during the quota backoff ends at once: the refused create left nothing to learn.
+    Y_UNIT_TEST(StopDuringImportQuotaBackoff) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Importing, 5, 0);
+        env.AllocateAndForward<TEvImport::TEvCreateImportRequest>(actor);
+        env.ReplyPipe(ImportRefused("imports count limit exceeded, limit: 10, exports: 10, delta: 1").Release());
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::Importing);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ImportId, 0);
+    }
+
+    Y_UNIT_TEST(HandOverForgetsOperationsFirst) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::HandingOver, 5, 7);
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>(actor, Ydb::StatusIds::SUCCESS);
+        env.ExpectProxy<TEvYdbProxy::TEvForgetOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+        env.AllocateAndForward<TEvSchemeShard::TEvModifySchemeTransaction>(actor);
+        env.ReplyPipe(new TEvSchemeShard::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusAccepted, 100, SchemeShardId, ""));
+        env.ExpectForward<TEvSchemeShard::TEvNotifyTxCompletion>();
+        // The controller ends the bootstrap when the STANDBY reaches it; a drain reports what was released.
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT(progress->Get()->Released);
+    }
+
+    Y_UNIT_TEST(HandOverFailsOnPermanentError) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::HandingOver, 0, 0);
+        env.AllocateAndForward<TEvSchemeShard::TEvModifySchemeTransaction>(actor);
+        env.ReplyPipe(new TEvSchemeShard::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusMultipleModifications, 100, SchemeShardId, ""));
+        env.AllocateAndForward<TEvSchemeShard::TEvModifySchemeTransaction>(actor);
+        env.ReplyPipe(new TEvSchemeShard::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusAccessDenied, 101, SchemeShardId, ""));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "StatusAccessDenied");
+    }
+
+    // A retry demotes only the table this replication left at the path, never one that replaced it.
+    Y_UNIT_TEST(PlaceholderResetChecksIdentity) {
+        for (const ui64 described : {10, 11}) {
+            TActorEnv env;
+            TReplication::TBootstrap bootstrap;
+            bootstrap.Phase = EPhase::Preparing;
+            bootstrap.Id = "bootstrap-id";
+            bootstrap.Attempt = 2;
+            const auto actor = env.Runtime.Register(CreateBootstrapper(env.Parent, env.YdbProxy, ReplicationId, PathId,
+                SchemeShardId, "/Root", bootstrap, TestStorage(), "seed",
+                {{1, "/Root/source", "/Root/replica", TPathId(SchemeShardId, 10)}}));
+            env.AllocateAndForward<TEvSchemeShard::TEvDescribeScheme>(actor);
+            auto result = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>("/Root/replica", TPathId(SchemeShardId, described));
+            result->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            auto& self = *result->Record.MutablePathDescription()->MutableSelf();
+            self.SetSchemeshardId(SchemeShardId);
+            self.SetPathId(described);
+            result->Record.MutablePathDescription()->MutableTable()->MutableReplicationConfig()->SetImportState(
+                NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+            env.ReplyPipe(result.Release());
+            if (described == 10) {
+                env.AllocateAndForward<TEvSchemeShard::TEvModifySchemeTransaction>(actor);
+            } else {
+                UNIT_ASSERT_STRING_CONTAINS(env.ExpectProgress()->Get()->Error, "no longer this replication's table");
+            }
+        }
+    }
+
+    // A drop must learn an export that was already requested, or nobody could cancel it.
+    Y_UNIT_TEST(StopWaitsForExportInFlight) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        UNIT_ASSERT(!env.ExpectProgress(TDuration::Seconds(30)));
+
+        env.ReplyProxy(actor, ExportCreated({42, {{"/Root/source", Attempt + "/1"}}}));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::Exporting);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 42);
+    }
+
+    // A failed attempt whose export create may have been accepted finds and releases that export first.
+    Y_UNIT_TEST(FailureReleasesExportOfLostCreate) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvExportToS3Response(Status(NYdb::EStatus::SCHEME_ERROR), Ydb::Operations::Operation()));
+        env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+        env.ReplyProxy(actor, ExportsListed({{42, {{"/Root/source", Attempt + "/1"}}}}));
+        ExpectExportReleased(env, actor, 42);
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "Cannot export the source");
+        UNIT_ASSERT(progress->Get()->Released);
+    }
+
+    // Unless the lost export is ruled out, the failure keeps the release owed instead of reporting it released.
+    Y_UNIT_TEST(FailureKeepsLostExportOwed) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvExportToS3Response(Status(NYdb::EStatus::SCHEME_ERROR), Ydb::Operations::Operation()));
+        for (int i = 0; i < 12; ++i) {
+            env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+            env.ReplyProxy(actor, new TEvYdbProxy::TEvListExportToS3OperationsResponse(
+                NYdb::NOperation::TOperationsList<NYdb::NExport::TExportToS3Response>(Status(NYdb::EStatus::UNAUTHORIZED), {}, "")));
+        }
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "Cannot list exports");
+        UNIT_ASSERT(!progress->Get()->Released);
+    }
+
+    // A busy source whose exports never settle cannot rule the lost export out, so it stays owed.
+    Y_UNIT_TEST(BusySourceKeepsLostExportOwed) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvExportToS3Response(Status(NYdb::EStatus::SCHEME_ERROR), Ydb::Operations::Operation()));
+        for (ui64 id = 1; id <= 13; ++id) {
+            env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+            env.ReplyProxy(actor, ExportsListed({{id, {{"/Root/other", "backups/1"}}}}));
+        }
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error, "kept changing");
+        UNIT_ASSERT(!progress->Get()->Released);
+    }
+
+    // A stopped bootstrapper leaves the lookup to the drop, so it must not report the attempt released.
+    Y_UNIT_TEST(StopAfterFailedExportCreateKeepsItOwed) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 0, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvExportToS3Request>();
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvExportToS3Response(Status(NYdb::EStatus::SCHEME_ERROR), Ydb::Operations::Operation()));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(progress->Get()->Error);
+        UNIT_ASSERT(!progress->Get()->Released);
+    }
+
+    Y_UNIT_TEST(StopWhenIdleReportsAtOnce) {
+        TActorEnv env;
+        const auto actor = env.Bootstrapper(EPhase::Exporting, 5, 0);
+        env.ExpectProxy<TEvYdbProxy::TEvGetExportToS3OperationRequest>();
+        env.Runtime.Send(actor, env.Parent, new TEvPrivate::TEvStopBootstrap());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ExportId, 5);
+    }
+}
+
 Y_UNIT_TEST_SUITE(BootstrapVerification) {
     struct TS3Env: TActorEnv {
         TPortManager Ports;
@@ -751,6 +1326,44 @@ Y_UNIT_TEST_SUITE(BootstrapVerification) {
         UNIT_ASSERT_VALUES_EQUAL(env.Verify(Attempt, 5, objects), "");
         UNIT_ASSERT_STRING_CONTAINS(env.Verify(Attempt, 5, {Attempt + "/1", Attempt + "/3", Attempt + "/4"}),
             "missing 2 of 3 replicated tables, starting with '" + Attempt + "/3/metadata.json'");
+    }
+
+    // A target whose metadata.json is gone fails the attempt, which releases its export.
+    Y_UNIT_TEST(MissingMetadataFails) {
+        TAws aws;
+        TS3Env env({
+            {"/bucket/seed/bootstrap-id/attempt-1/export_complete.json", R"({"export_id": "5"})"},
+            {"/bucket/seed/bootstrap-id/attempt-1/1/metadata.json", "{}"},
+        });
+        const auto actor = env.Bootstrapper(EPhase::Verifying, 5, 0, TestStorage(env.Port),
+            {{1, "/Root/a", "/Root/ra"}, {2, "/Root/b", "/Root/rb"}});
+        env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::NOT_FOUND)));
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT_STRING_CONTAINS(progress->Get()->Error,
+            "missing 1 of 2 replicated tables, starting with '" + Attempt + "/2/metadata.json'");
+    }
+
+    // A verified snapshot enters IMPORTING with the owner the create will run as, before the create.
+    Y_UNIT_TEST(ImportingIsPersistedWithOwner) {
+        TAws aws;
+        TS3Env env({
+            {"/bucket/seed/bootstrap-id/attempt-1/export_complete.json", R"({"export_id": "5"})"},
+            {"/bucket/seed/bootstrap-id/attempt-1/1/metadata.json", "{}"},
+            {"/bucket/seed/bootstrap-id/attempt-1/2/metadata.json", "{}"},
+        });
+        env.Bootstrapper(EPhase::Verifying, 5, 0, TestStorage(env.Port),
+            {{1, "/Root/a", "/Root/ra"}, {2, "/Root/b", "/Root/rb"}}); // two items: the marker sits at the attempt
+        const auto describe = env.AllocateAndForward<TEvSchemeShard::TEvDescribeScheme>({});
+        UNIT_ASSERT_VALUES_EQUAL(describe->Record.GetPathId(), PathId.LocalPathId);
+        auto owner = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>("/Root/replication", PathId);
+        owner->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        owner->Record.MutablePathDescription()->MutableSelf()->SetOwner("alice@builtin");
+        env.ReplyPipe(owner.Release());
+        const auto progress = env.ExpectProgress();
+        UNIT_ASSERT(!progress->Get()->Error);
+        UNIT_ASSERT_EQUAL(progress->Get()->Phase, EPhase::Importing);
+        UNIT_ASSERT_VALUES_EQUAL(progress->Get()->ImportOwner.value_or(""), "alice@builtin");
     }
 }
 
@@ -847,6 +1460,51 @@ Y_UNIT_TEST_SUITE(BootstrapStorageResolver) {
         UNIT_ASSERT(env.Resolve("ObjectStorage", "http://localhost:1/bucket", true, nullptr,
             NSchemeCache::TSchemeCacheNavigate::KindExternalDataSource, "/Root/", TPathId(1, 10), TPathId(1, 11), &location));
         UNIT_ASSERT(!location);
+    }
+}
+Y_UNIT_TEST_SUITE(BootstrapReleaseLifecycle) {
+    // A release that reports an error leaves the obligation owed, so it is run again before the destinations go.
+    Y_UNIT_TEST(ReleaseErrorKeepsCleanupOwed) {
+        TReplication::TBootstrap bootstrap;
+        bootstrap.Prefix = "seed/bootstrap-id/attempt-1";
+        bootstrap.Phase = EPhase::Importing;
+        UNIT_ASSERT(!bootstrap.ApplyRelease(0, 0, true));
+        UNIT_ASSERT(!bootstrap.Released);
+        UNIT_ASSERT(!bootstrap.ApplyRelease(5, 0, false)); // another release's ids
+        UNIT_ASSERT(!bootstrap.Released);
+        UNIT_ASSERT(bootstrap.ApplyRelease(0, 0, false));
+        UNIT_ASSERT(bootstrap.Released);
+    }
+
+    // Completing with both ids known owes no lookup.
+    Y_UNIT_TEST(CompleteKeepsOnlyOutstandingCreate) {
+        TReplication::TBootstrap bootstrap;
+        bootstrap.Prefix = "seed/bootstrap-id/attempt-1";
+        bootstrap.Phase = EPhase::Exporting;
+        UNIT_ASSERT_EQUAL(bootstrap.OutstandingCreate(), EPhase::Exporting);
+        bootstrap.ExportId = 5;
+        UNIT_ASSERT_EQUAL(bootstrap.OutstandingCreate(), EPhase::None);
+        bootstrap.Phase = EPhase::Importing;
+        bootstrap.Complete();
+        UNIT_ASSERT_EQUAL(bootstrap.CreatePending, EPhase::Importing);
+        UNIT_ASSERT_EQUAL(bootstrap.OutstandingCreate(), EPhase::Importing);
+        bootstrap.ImportId = 7; // a draining bootstrapper reported it
+        UNIT_ASSERT_EQUAL(bootstrap.OutstandingCreate(), EPhase::None);
+    }
+
+    // A retry must not start a new attempt while this one's create may live without a known id.
+    Y_UNIT_TEST(RetryResumesUnreleasedCreate) {
+        TReplication::TBootstrap bootstrap;
+        bootstrap.Prefix = "seed/bootstrap-id/attempt-1";
+        bootstrap.Phase = EPhase::Exporting;
+        UNIT_ASSERT(bootstrap.ResumesOnRetry());
+        bootstrap.Released = true; // the failure's release ruled it out
+        UNIT_ASSERT(!bootstrap.ResumesOnRetry());
+        bootstrap.Released = false;
+        bootstrap.ExportId = 5;
+        UNIT_ASSERT(!bootstrap.ResumesOnRetry());
+        bootstrap.Phase = EPhase::Importing;
+        UNIT_ASSERT(bootstrap.ResumesOnRetry());
     }
 }
 

@@ -1,12 +1,32 @@
 #pragma once
 
 #include "bootstrap_storage.h"
+#include "replication.h"
 
 #include <ydb/core/base/defs.h>
 
 #include <util/generic/vector.h>
 
 namespace NKikimr::NReplication::NController {
+
+struct TBootstrapItem {
+    ui64 TargetId;
+    TString SrcPath;
+    TString DstPath;
+    TPathId DstPathId = {}; // a retry demotes only this table
+};
+
+// Runs the current AUTO_IMPORT phase and reports one TEvBootstrapProgress to the parent.
+IActor* CreateBootstrapper(const TActorId& parent, const TActorId& ydbProxy, ui64 rid,
+    const TPathId& pathId, ui64 schemeShardId, const TString& database,
+    const TReplication::TBootstrap& bootstrap, const TString& storagePath, const TPathId& storagePathId,
+    const TString& configuredPrefix, TVector<TBootstrapItem>&& items, bool includeIndexData);
+
+// With the storage and its credentials already resolved; used by tests.
+IActor* CreateBootstrapper(const TActorId& parent, const TActorId& ydbProxy, ui64 rid,
+    const TPathId& pathId, ui64 schemeShardId, const TString& database,
+    const TReplication::TBootstrap& bootstrap, const TBootstrapStorage& storage,
+    const TString& configuredPrefix, TVector<TBootstrapItem>&& items, bool includeIndexData = false);
 
 struct TBootstrapReleaseSettings {
     bool Cancel = false;   // cancel before forgetting

@@ -6728,6 +6728,35 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.CheckDefaultExpression(alter.path(), DefaultExpr);
     }
 
+    Y_UNIT_TEST(TenantAlterTableWithExpressionWithRootDatabaseHeader) {
+        TTenantTableRpcFixture fixture(/*useRealThreads=*/false);
+        auto& runtime = fixture.Runtime();
+        const TString tenant = "/Root/Tenant";
+        auto create = MakeRpcCreateTable("Tenant/ExistingTable");
+        AddRpcDefaultColumn(create, "v", DefaultExpr);
+        const auto tablePath = create.path();
+        auto created = NRpcService::DoLocalRpc<TCreateTableRpc>(std::move(create), tenant, Nothing(), runtime.GetActorSystem(0));
+        CheckRpcStatus(runtime.WaitFuture(created, TableRpcWait).operation(), StatusIds::SUCCESS);
+
+        auto alter = MakeRpcAlterTable("Tenant/ExistingTable");
+        AddRpcAlterColumn(alter, "v").mutable_default_from_expression()->set_expression("RandomNumber(1) * 0ul + 50ul");
+        const auto operation = RunTableRpcWithoutValidation<TAlterTableRpc>(runtime, std::move(alter));
+        CheckRpcStatus(operation, StatusIds::SCHEME_ERROR);
+        CheckTableRpcIssue(operation, "Cannot resolve the table for column expression validation");
+
+        Ydb::Table::DescribeTableRequest describe;
+        describe.set_path(tablePath);
+        auto described = NRpcService::DoLocalRpc<TDescribeTableRpc>(std::move(describe), tenant, Nothing(), runtime.GetActorSystem(0));
+        const auto description = runtime.WaitFuture(described, TableRpcWait).operation();
+        CheckRpcStatus(description, StatusIds::SUCCESS);
+        Ydb::Table::DescribeTableResult table;
+        UNIT_ASSERT(description.result().UnpackTo(&table));
+        const auto* column = FindIfPtr(table.columns(), [](const auto& column) { return column.name() == "v"; });
+        UNIT_ASSERT(column);
+        UNIT_ASSERT(column->has_default_from_expression());
+        UNIT_ASSERT_VALUES_EQUAL(column->default_from_expression().expression(), DefaultExpr);
+    }
+
     Y_UNIT_TEST(FullBackupCollectionRestoresExpressionDefault) {
         TTestFixture fixture(DefaultExprBackupSettings());
         fixture.Exec(ValueTableDDL());

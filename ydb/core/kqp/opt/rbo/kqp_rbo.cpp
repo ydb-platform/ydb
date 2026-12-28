@@ -12,12 +12,28 @@ namespace NKqp {
 
 namespace {
 
+void ResolveMaterializedCtes(NJson::TJsonValue& plan, const THashMap<TString, TString>& names) {
+    for (const auto key : {"Subplan Name", "CTE Name"}) {
+        if (plan.Has(key)) {
+            auto& name = plan[key].GetStringSafe();
+            if (const auto* binding = names.FindPtr(name)) {
+                name = *binding;
+            }
+        }
+    }
+    if (plan.Has("Plans")) {
+        for (auto& child : plan["Plans"].GetArraySafe()) {
+            ResolveMaterializedCtes(child, names);
+        }
+    }
+}
+
 bool HasProperty(ui32 props, ui32 property) {
     return (props & property) == property;
 }
 
-std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots) {
-    TExplainContext explain;
+std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrusivePtr<TOpRoot>>& roots, bool enableCompilerOptimizations) {
+    TExplainContext explain(enableCompilerOptimizations);
     ui64 counter = 0;
     ui32 operatorIdx = 0;
     THashMap<IOperator*, ui32> operatorIds;
@@ -30,7 +46,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
     }
 
     if (roots.size()==1) {
-        return std::make_pair(executionJsons[0], explainJsons[0]);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(executionJsons[0]) : executionJsons[0],
+            enableCompilerOptimizations ? std::move(explainJsons[0]) : explainJsons[0]);
     } else {
         NJson::TJsonValue execResult;
         execResult["PlanNodeId"] = counter++;
@@ -39,9 +57,9 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto execList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & execJson : executionJsons) {
-            execList.AppendValue(execJson);
+            execList.AppendValue(enableCompilerOptimizations ? std::move(execJson) : execJson);
         }
-        execResult["Plans"] = execList;
+        execResult["Plans"] = enableCompilerOptimizations ? std::move(execList) : execList;
 
         NJson::TJsonValue explainResult;
         explainResult["PlanNodeId"] = counter++;
@@ -50,11 +68,13 @@ std::pair<NJson::TJsonValue, NJson::TJsonValue> BuildPlans(const TVector<TIntrus
 
         auto explainList = NJson::TJsonValue(NJson::EJsonValueType::JSON_ARRAY);
         for (auto & explainJson : explainJsons) {
-            explainList.AppendValue(explainJson);
+            explainList.AppendValue(enableCompilerOptimizations ? std::move(explainJson) : explainJson);
         }
-        explainResult["Plans"] = explainList;
+        explainResult["Plans"] = enableCompilerOptimizations ? std::move(explainList) : explainList;
 
-        return std::make_pair(execResult, explainResult);
+        return std::make_pair(
+            enableCompilerOptimizations ? std::move(execResult) : execResult,
+            enableCompilerOptimizations ? std::move(explainResult) : explainResult);
     }
 }
 } // namespace
@@ -71,7 +91,7 @@ bool ISimplifiedRule::MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext
     input = SimpleMatchAndApply(input, ctx, props);
     Y_ENSURE(input, "Rule returned a null plan");
     // A pushdown moves the physical boundary from the old operator's input
-    // to its parent's input. Preserve its exact edge, including parallel ports.
+    // to its parent's input. Preserve its exact edge, including parallel outputs.
     if (previousStage && input->Props.StageId && previousStage != input->Props.StageId) {
         for (const auto& [parent, childIndex] : parents) {
             if (!parent || parent->Props.StageId != previousStage) {
@@ -170,9 +190,8 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
         fired = false;
 
         for (const auto& iter : root) {
-            // A Replicate port's child is the producer every port shares: rules
-            // must not rewrite through a port as if it were a pass-through
-            // operator. Producer rewrites use the shared slot.
+            // All Replicate outputs share a producer. Rewrite the producer through
+            // the shared slot so that every consumer sees the change.
             for (const auto& rule : Rules) {
                 if (!rule->QuickMatch(TIntrusivePtr<IOperator>(iter.Current), root.PlanProps)) {
                     continue;
@@ -235,24 +254,34 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     Y_ENSURE(numMatches < maxNumOfMatches);
 }
 
-TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx) {
+TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& roots, TRBOContext& rboCtx,
+                                              const TCheckpointHandler& onCheckpoint, bool restoredFromSnapshot) {
     bool needToLog = NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE);
     auto& ctx = rboCtx.ExprCtx;
     auto* trace = rboCtx.GetCompileTrace();
     auto stageIds = std::make_shared<TStageIdAllocator>();
+    Y_ENSURE(!restoredFromSnapshot || SnapshotCheckpoint, "A restored plan needs the snapshot checkpoint");
+    const size_t firstStage = restoredFromSnapshot ? *SnapshotCheckpoint : 0;
 
-    for (auto & rootPtr : roots) {
-        auto & root = *rootPtr;
-        root.PlanProps.StageGraph.SetIdAllocator(stageIds);
-        SubmitInitialPlanTrace(root, rboCtx);
+    for (size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
+        roots[rootIndex]->PlanProps.StageGraph.SetIdAllocator(stageIds);
+        SubmitInitialPlanTrace(*roots[rootIndex], rboCtx);
 
         if (needToLog) {
-            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << root.PlanToString(ctx);
+            YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << roots[rootIndex]->PlanToString(ctx);
         }
 
         {
             TCompileTraceScope rulesTraceScope(trace, TCompileTraceLevels::Phase, "Rule-based optimization");
-            for (const auto& stage : Stages) {
+            for (size_t stageIndex = firstStage; stageIndex < Stages.size(); ++stageIndex) {
+                if (onCheckpoint && stageIndex == SnapshotCheckpoint) {
+                    if (auto replacement = onCheckpoint(rootIndex, *roots[rootIndex])) {
+                        replacement->PlanProps.StageGraph.SetIdAllocator(stageIds);
+                        roots[rootIndex] = std::move(replacement);
+                    }
+                }
+                auto& root = *roots[rootIndex];
+                const auto& stage = Stages[stageIndex];
                 TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "RBO stage: ", stage->StageName);
                 if (rboCtx.NeedToLog()) {
                     rboCtx.TraceLog.stage(std::string(stage->StageName.c_str()));
@@ -272,6 +301,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
         }
 
         TCompileTraceScope finalizeTraceScope(trace, TCompileTraceLevels::Step, "Finalize new RBO operators");
+        auto& root = *roots[rootIndex];
         auto convertProps = ERuleProperties::RequireParents | ERuleProperties::RequireStatistics
             | ERuleProperties::RequireLiveness | ERuleProperties::RequireTypes;
         ComputeRequiredProps(root, convertProps, rboCtx, "Physical plan generaion");
@@ -290,12 +320,26 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
 
     {
         TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "Build plan JSON");
-        auto [execJson, explainJson] = BuildPlans(roots);
-        rboCtx.ExecutionJson = execJson;
-        rboCtx.ExplainJson = explainJson;
+        const bool enableCompilerOptimizations = rboCtx.KqpCtx.Config->GetEnableCompilerOptimizations();
+        auto [execJson, explainJson] = BuildPlans(roots, enableCompilerOptimizations);
+        rboCtx.ExecutionJson = enableCompilerOptimizations ? std::move(execJson) : execJson;
+        rboCtx.ExplainJson = enableCompilerOptimizations ? std::move(explainJson) : explainJson;
     }
 
-    return ConvertToPhysical(roots, rboCtx);
+    // Render expressions before physical lowering changes them. Only the transaction result
+    // names of materialized CTEs depend on the physical query.
+    auto query = ConvertToPhysical(roots, rboCtx);
+    THashMap<TString, TString> names;
+    for (const auto& root : roots) {
+        for (const auto& [id, cte] : root->PlanProps.MaterializedCtes) {
+            names.emplace(cte.PlanName, cte.BindingName);
+            names.emplace("CTE " + cte.PlanName, "CTE " + cte.BindingName);
+        }
+    }
+    if (!names.empty()) {
+        ResolveMaterializedCtes(*rboCtx.ExecutionJson, names);
+    }
+    return query;
 }
 } // namespace NKqp
 } // namespace NKikimr

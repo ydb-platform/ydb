@@ -1,6 +1,4 @@
-PY3_LIBRARY()
-
-PY_SRCS(generate.py)
+LIBRARY()
 
 END()
 

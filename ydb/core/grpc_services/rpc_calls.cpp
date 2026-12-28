@@ -80,15 +80,15 @@ void RefreshTokenSendRequest(const TActorContext& ctx, IEventBase* refreshTokenR
 }
 
 void RefreshTokenReplyUnauthenticated(TActorId recipient, TActorId sender, NYql::TIssues&& issues) {
-    TActivationContext::Send(new IEventHandle(recipient, sender,
-        new TGRpcRequestProxy::TEvRefreshTokenResponse{false, nullptr, false, std::move(issues)}
+    TActivationContext::Send(IEventHandle::Create(recipient, sender,
+        NActors::NewEvent<TGRpcRequestProxy::TEvRefreshTokenResponse>(false, nullptr, false, std::move(issues))
     ));
 }
 
 void RefreshTokenReplyUnavailable(TActorId recipient, NYql::TIssues&& issues) {
     const TActorContext& ctx = TActivationContext::AsActorContext();
     ctx.Send(recipient,
-        new TGRpcRequestProxy::TEvRefreshTokenResponse{false, nullptr, true, std::move(issues)}
+        NActors::NewEvent<TGRpcRequestProxy::TEvRefreshTokenResponse>(false, nullptr, true, std::move(issues))
     );
 }
 

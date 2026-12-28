@@ -1,0 +1,8 @@
+/* ytfile can not */
+USE plato;
+
+ALTER TABLE Input ADD COLUMN extra Float;
+INSERT INTO Input SELECT 'plus'u AS xyz;
+COMMIT;
+
+SELECT xyz, extra FROM Input ORDER BY xyz;

@@ -1,3 +1,4 @@
+#include "ydb_discovery_ut.h"
 #include "ydb_relative_database_ut.h"
 
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
@@ -82,6 +83,7 @@ Y_UNIT_TEST(RelativeDatabaseWorksForDiscoveryAndSubsequentRequests) {
         grpc::InsecureChannelCredentials());
     auto stub = Ydb::Discovery::V1::DiscoveryService::NewStub(channel);
 
+    WaitForTenantDiscovery(*stub, TenantPath);
     AssertDiscoveryStatus(ListEndpoints(*stub, "/Root/Root/mydb", "/Root/Root/mydb"));
     AssertDiscoveryStatus(ListEndpoints(*stub, "Root/mydb", "Root/mydb"));
     AssertDiscoveryStatus(ListEndpoints(*stub, "", "/Root/Root/mydb"));

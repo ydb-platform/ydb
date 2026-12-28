@@ -92,7 +92,7 @@ public:
     void OnJobCostChange(TCbs *cbs, TIntrusivePtr<TJob> &job, ui64 timeNs, ui64 prevCost);
     // Borrowed until CompleteJob finishes or scheduler/queue is destroyed.
     TJob* SelectJob(ui64 timeNs);
-    void UpdateTotalWeight();
+    void UpdateTotalWeight(ui64 timeNs);
     void EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate);
     void CompleteJob(ui64 timeNs, TJob* job);
     void AddSchLogFrame(ui64 timeNs);

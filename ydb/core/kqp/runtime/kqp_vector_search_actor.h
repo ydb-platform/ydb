@@ -4,6 +4,7 @@
 
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/runtime/kqp_vector_index_levels_cache.h>
+#include <ydb/core/kqp/runtime/scheduler/fwd.h>
 
 #include <ydb/core/scheme/scheme_tablecell.h>
 
@@ -25,7 +26,7 @@ namespace NKikimr {
             const NKikimrTxDataShard::TKqpReadRangesSourceSettings* settings,
             TIntrusivePtr<NActors::TProtoArenaHolder> arena,
             const NActors::TActorId& parentId,
-            TVector<TSerializedCellVec>&& keyPoints)>;
+            TVector<TSerializedCellVec>&& keyPoints, bool expandToFullShards)>;
 
         std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateKqpVectorSearchActor(
             NKikimrTxDataShard::TKqpVectorSearchSettings&& settings,
@@ -41,10 +42,14 @@ namespace NKikimr {
             const NWilson::TTraceId& traceId,
             TIntrusivePtr<TKqpCounters> counters,
             TIntrusivePtr<TVectorIndexLevelsCache> levelsCache,
-            TKqpVectorInnerReadFactory innerReadFactory = {});
+            TKqpVectorInnerReadFactory innerReadFactory = {},
+            bool collectCpuTime = false);
 
         void RegisterKqpVectorSearchActor(NYql::NDq::TDqAsyncIoFactory&, TIntrusivePtr<TKqpCounters>,
                                           TIntrusivePtr<TVectorIndexLevelsCache> levelsCache);
+
+        // Called before registering the specialized transform in the executer's mailbox.
+        void SetKqpVectorExecutionQuery(IActor& actor, const NScheduler::NHdrf::NDynamic::TQueryPtr& query);
 
     } // namespace NKqp
 } // namespace NKikimr

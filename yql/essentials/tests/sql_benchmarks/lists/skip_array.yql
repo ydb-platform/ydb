@@ -1,0 +1,5 @@
+SELECT
+    ListSkip(items, 2ul) AS value
+FROM
+    Input
+;

@@ -1114,6 +1114,34 @@ Currently, only connections with matching [source and message group](../../conce
     ```
 
   {% endlist %}
+
+  To write by key to multiple partitions, use `topic_client.multiwriter()` (Python SDK 3.37.0 or later). Pass a string key in the `key` parameter of each message. The SDK selects the partition by key and preserves the order of messages with the same key.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    with driver.topic_client.multiwriter(topic_path) as writer:
+        writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  - Native SDK (Asyncio)
+
+    ```python
+    async with driver.topic_client.multiwriter(topic_path) as writer:
+        await writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  {% endlist %}
+
+  The regular `topic_client.writer()` rejects keyed messages.
+
+  To select a routing strategy explicitly, pass it to `multiwriter()` using the `partition_chooser` parameter, for example `partition_chooser=ydb.TopicWriterPartitionByKeyBound()`.
+
+  - `ydb.TopicWriterPartitionByKeyBound()` selects the partition whose key range contains the hashed key. The SDK uses this strategy by default when auto-partitioning is enabled or the topic description includes key ranges.
+  - `ydb.TopicWriterPartitionByKeyKafka()` uses a Kafka-compatible key hash modulo the partition count. This is the default for topics with a fixed partition count and no key ranges. This strategy rejects partitions with key ranges. For topics with auto-partitioning, use `ydb.TopicWriterPartitionByKeyBound()`.
+
 - Java
 
   {% list tabs %}

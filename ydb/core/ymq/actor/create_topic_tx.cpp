@@ -37,8 +37,8 @@ Ydb::Topic::CreateTopicRequest BuildCreateTopicTx(
     }
 
     auto* partitioningSettings = request.mutable_partitioning_settings();
-    partitioningSettings->set_min_active_partitions(1);
-    partitioningSettings->set_max_active_partitions(100);
+    partitioningSettings->set_min_active_partitions(TOPIC_MIN_ACTIVE_PARTITIONS);
+    partitioningSettings->set_max_active_partitions(TOPIC_MAX_ACTIVE_PARTITIONS);
     auto* autoPartitioningSettings = partitioningSettings->mutable_auto_partitioning_settings();
     autoPartitioningSettings->set_strategy(::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP_AND_DOWN);
     autoPartitioningSettings->mutable_partition_write_speed()->set_up_utilization_percent(80);
@@ -55,7 +55,7 @@ Ydb::Topic::CreateTopicRequest BuildCreateTopicTx(
         consumerType->mutable_receive_message_delay()->set_nanos(params.DefaultDelayMessageTimeMs % 1000 * 1000000);
     }
     if (params.DefaultProcessingTimeoutSeconds) {
-        consumerType->mutable_default_processing_timeout()->set_seconds(params.DefaultProcessingTimeoutSeconds);
+        consumerType->mutable_default_processing_timeout()->set_seconds(*params.DefaultProcessingTimeoutSeconds);
     }
     if (params.DefaultReceiveMessageWaitTimeMs) {
         consumerType->mutable_receive_message_wait_time()->set_seconds(params.DefaultReceiveMessageWaitTimeMs / 1000);

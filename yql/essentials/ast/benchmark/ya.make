@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 G_BENCHMARK()
 
 SRCS(
@@ -10,5 +8,7 @@ PEERDIR(
     yql/essentials/ast
     yql/essentials/ast/test_support
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(ViewerTopicDataTests) {
         const auto& messages = overallResponse.find("Messages")->second.GetArray();
         UNIT_ASSERT_VALUES_EQUAL(messages.size(), Min<ui64>(limit, readUntilOffset - readFromOffset));
 
-        constexpr ui32 kafkaBatchCodec = static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1;
+        constexpr ui32 kafkaBatchCodec = static_cast<ui32>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1;
         for (ui64 i = 0; i < messages.size(); ++i) {
             const ui64 messageOffset = i + readFromOffset;
             const auto& item = messages[i];

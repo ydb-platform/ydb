@@ -691,9 +691,7 @@ bool TSnapshotManager::RemoveSnapshot(NTable::TDatabase& db, const TSnapshotKey&
         NIceDb::TNiceDb nicedb(db);
 
         // Delay removal until some later time
-        it->second.Flags |= TSnapshot::FlagRemoved;
-
-        PersistUpdateSnapshotFlags(nicedb, key);
+        PersistAddSnapshotFlags(nicedb, key, TSnapshot::FlagRemoved);
 
         return true;
     }
@@ -936,11 +934,15 @@ void TSnapshotManager::PersistRemoveSnapshot(NIceDb::TNiceDb& db, const TSnapsho
         .Delete();
 }
 
-void TSnapshotManager::PersistUpdateSnapshotFlags(NIceDb::TNiceDb& db, const TSnapshotKey& key) {
+void TSnapshotManager::PersistAddSnapshotFlags(NIceDb::TNiceDb& db, const TSnapshotKey& key, ui64 flags) {
     using Schema = TDataShard::Schema;
 
     auto it = Snapshots.find(key);
     Y_ENSURE(it != Snapshots.end(), "Updating unknown snapshot: " << key);
+    if (it->second.HasFlags(flags)) {
+        return;
+    }
+    it->second.Flags |= flags;
 
     if (it->second.HasFlags(TSnapshot::FlagRemoved)) {
         if (ExpireQueue.Has(&it->second)) {

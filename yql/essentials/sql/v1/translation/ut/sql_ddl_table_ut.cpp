@@ -828,15 +828,12 @@ Y_UNIT_TEST(AlterColumnSetDefaultWithOtherActions) {
 
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
-        if (word == "Write") {
-            UNIT_ASSERT_STRING_CONTAINS(line, "setDefaultValue");
-            UNIT_ASSERT_STRING_CONTAINS(line, "dropDefault");
-        }
-    };
+    const TString program = res.Root->ToString();
+    UNIT_ASSERT_STRING_CONTAINS(program, "setDefaultValue");
+    UNIT_ASSERT_STRING_CONTAINS(program, "dropDefault");
 
     TWordCountHive elementStat = {{TString("Write"), 0}};
-    VerifyProgram(res, elementStat, verifyLine);
+    VerifyProgram(res, elementStat);
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 
@@ -1318,12 +1315,14 @@ Y_UNIT_TEST(CreateTableGeneratedColumnNonYdbProviderVirtualFails) {
 }
 
 Y_UNIT_TEST(AlterTableAddGeneratedColumnNonYdbProviderFails) {
-    auto res = SqlToYql(R"sql(
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtAlterTable.MinLangVer;
+    auto res = SqlToYqlWithSettings(R"sql(
             USE plato;
             ALTER TABLE tbl ADD COLUMN gen Int32 AS (5) STORED;
-        )sql");
+        )sql", settings);
     UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "ALTER TABLE is not supported for yt provider");
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "GENERATED ALWAYS AS columns are supported only for the ydb provider");
 }
 
 Y_UNIT_TEST(CreateTableGeneratedStringFunction) {
@@ -1426,3 +1425,12 @@ CREATE TABLE tbl (value Int64 DEFAULT {
 }
 
 } // Y_UNIT_TEST_SUITE(ExplicitTablePositions)
+
+Y_UNIT_TEST_SUITE(YtAlterTable) {
+Y_UNIT_TEST(AddColumn) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YtAlterTable.MinLangVer;
+    auto res = SqlToYqlWithSettings("ALTER TABLE plato.foo ADD COLUMN value Uint64;", settings);
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+}
+} // Y_UNIT_TEST_SUITE(YtAlterTable)

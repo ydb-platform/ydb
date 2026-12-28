@@ -9,6 +9,10 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 
+namespace NKikimr::NColumnShard {
+class TAssembleDetails;
+}
+
 namespace NKikimr::NOlap {
 
 namespace NBlobOperations::NRead {
@@ -105,8 +109,9 @@ public:
         YDB_LOG_VERIFY(Loader);
     }
 
-    std::shared_ptr<NArrow::NAccessor::IChunkedArray> AssembleForSeqAccess() const;
-    TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> AssembleAccessor() const;
+    std::shared_ptr<NArrow::NAccessor::IChunkedArray> AssembleForSeqAccess(NColumnShard::TAssembleDetails* assemblerStats = nullptr) const;
+    TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> AssembleAccessor(
+        NColumnShard::TAssembleDetails* assemblerStats = nullptr) const;
 };
 
 class TPreparedBatchData {
@@ -167,7 +172,8 @@ public:
     {
     }
 
-    TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> AssembleToGeneralContainer(const std::set<ui32>& sequentialColumnIds) const;
+    TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> AssembleToGeneralContainer(
+        const std::set<ui32>& sequentialColumnIds, NColumnShard::TAssembleDetails* assemblerStats = nullptr) const;
 };
 
 class TColumnAssemblingInfo {
@@ -178,14 +184,16 @@ private:
     ui32 RecordsCountByChunks = 0;
     const std::shared_ptr<TColumnLoader> DataLoader;
     const std::shared_ptr<TColumnLoader> ResultLoader;
+    const std::shared_ptr<arrow::Scalar> AbsentFill;
 
 public:
-    TColumnAssemblingInfo(
-        const ui32 recordsCount, const std::shared_ptr<TColumnLoader>& dataLoader, const std::shared_ptr<TColumnLoader>& resultLoader)
+    TColumnAssemblingInfo(const ui32 recordsCount, const std::shared_ptr<TColumnLoader>& dataLoader,
+        const std::shared_ptr<TColumnLoader>& resultLoader, const std::shared_ptr<arrow::Scalar>& absentFill)
         : ColumnId(resultLoader->GetColumnId())
         , RecordsCount(recordsCount)
         , DataLoader(dataLoader)
         , ResultLoader(resultLoader)
+        , AbsentFill(absentFill)
     {
         YDB_LOG_VERIFY(ResultLoader);
         if (DataLoader) {
@@ -207,19 +215,7 @@ public:
         BlobsInfo.emplace_back(std::move(info));
     }
 
-    TPreparedColumn Compile() {
-        if (BlobsInfo.empty()) {
-            BlobsInfo.emplace_back(
-                TAssembleBlobInfo(RecordsCount, DataLoader ? DataLoader->GetDefaultValue() : ResultLoader->GetDefaultValue()));
-            return TPreparedColumn(std::move(BlobsInfo), ResultLoader);
-        } else {
-            YDB_LOG_VERIFY(RecordsCountByChunks == RecordsCount,
-                {"byChunks", RecordsCountByChunks},
-                {"expected", RecordsCount});
-            YDB_LOG_VERIFY(DataLoader);
-            return TPreparedColumn(std::move(BlobsInfo), DataLoader);
-        }
-    }
+    TPreparedColumn Compile();
 };
 
 }   // namespace NAssembling

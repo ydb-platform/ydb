@@ -126,7 +126,7 @@ private:
         if (const size_t common = std::min(x.size(), y.size())) {
             res = std::memcmp(x.data(), y.data(), common);
         }
-        return res ? res : x.size() - y.size();
+        return res ? res : (x.size() > y.size()) - (x.size() < y.size());
     }
 };
 
@@ -1028,7 +1028,7 @@ public:
             return newBegin + offset;
         } else { // make a copy of referenced data
             *this = Copy(GetContiguousSpan(), headroom, tailroom);
-            return Backend.GetDataMut().data();
+            return UnsafeGetDataMut();
         }
     }
 

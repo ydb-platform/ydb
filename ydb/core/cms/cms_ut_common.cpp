@@ -58,7 +58,7 @@ void TFakeNodeWhiteboardService::Handle(TEvConfigsDispatcher::TEvGetConfigReques
     Y_UNUSED(ev);
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableBootstrapConfig()->CopyFrom(BootstrapConfig);
-    auto resp = MakeHolder<TEvConfigsDispatcher::TEvGetConfigResponse>();
+    auto resp = THolder(NActors::NewEvent<TEvConfigsDispatcher::TEvGetConfigResponse>());
     resp->Config = std::make_shared<NKikimrConfig::TAppConfig>(appConfig);
     {
         auto unguard = Unguard(guard);
@@ -89,7 +89,7 @@ void TFakeNodeWhiteboardService::Handle(TEvBlobStorage::TEvControllerConfigReque
         if (NoisyBSCPipe && ++NoisyBSCPipeCounter % 3) {
             {
                 auto unguard = Unguard(guard);
-                ctx.Send(ev->Sender, new TEvSentinel::TEvBSCPipeDisconnected, 0);
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvSentinel::TEvBSCPipeDisconnected>(), 0);
             }
             return;
         }
@@ -284,6 +284,7 @@ public:
 
 void GenerateExtendedInfo(TTestActorRuntime &runtime, NKikimrBlobStorage::TBaseConfig *config, const TTestEnvOpts &options, TInstant now, ui32 vdiskPerPdisk = 4)
 {
+    config->SetSupportsStaticGroupDonorReporting(true);
     constexpr ui32 MIRROR_3DC_VDISKS_COUNT = 9;
     const ui32 blockVDisksCount = TBlobStorageGroupType(options.BlockErasure).BlobSubgroupSize();
 
@@ -781,7 +782,7 @@ TCmsTestEnv::TCmsTestEnv(ui32 nodeCount,
 
 TIntrusiveConstPtr<NKikimr::TStateStorageInfo> TCmsTestEnv::GetStateStorageInfo() {
     const TActorId proxy = MakeStateStorageProxyID();
-    Send(new IEventHandle(proxy, Sender, new TEvStateStorage::TEvListStateStorage()));
+    Send(IEventHandle::Create(proxy, Sender, NActors::NewEvent<TEvStateStorage::TEvListStateStorage>()));
 
     auto reply = GrabEdgeEventRethrow<TEvStateStorage::TEvListStateStorageResult>(Sender);
     const auto &rec = reply->Get()->Info;

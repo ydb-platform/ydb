@@ -9,12 +9,12 @@ using namespace NGeneratedEffects;
 // Ported from ut/scheme/kqp_generated_columns_ut.cpp.
 Y_UNIT_TEST_SUITE(KqpRboGeneratedEffects) {
 
-    Y_UNIT_TEST_TWIN(RandomGeneratedConsistentWithIndex, NewRbo) {
+    Y_UNIT_TEST_TWIN(GeneratedConsistentWithIndex, NewRbo) {
         TTestFixture fixture(NewRbo, R"(
             CREATE TABLE TestTable (
                 k Int32 NOT NULL,
                 a Int32,
-                r Uint64 GENERATED ALWAYS AS (RandomNumber(1)) STORED,
+                r Int32 GENERATED ALWAYS AS (k * COALESCE(a, 0)) STORED,
                 PRIMARY KEY (k),
                 INDEX idx_a GLOBAL SYNC ON (a) COVER (r)
             );
@@ -22,12 +22,9 @@ Y_UNIT_TEST_SUITE(KqpRboGeneratedEffects) {
 
         fixture.Exec("INSERT INTO TestTable (k, a) VALUES (1, 10), (2, 20), (3, 30);");
 
-        const TString fromTable = fixture.QueryYson("SELECT a, r FROM TestTable ORDER BY a;");
-        const TString fromIndex = fixture.QueryYson("SELECT a, r FROM TestTable VIEW idx_a ORDER BY a;");
-
-        UNIT_ASSERT_C(!fromTable.Contains("#"), "random generated column is NULL in base table: " << fromTable);
-        UNIT_ASSERT_VALUES_EQUAL_C(fromIndex, fromTable,
-            "non-deterministic generated value diverged between the base table and the covering index");
+        const TString expected = "[[[10];[10]];[[20];[40]];[[30];[90]]]";
+        fixture.Check("SELECT a, r FROM TestTable ORDER BY a;", expected);
+        fixture.Check("SELECT a, r FROM TestTable VIEW idx_a ORDER BY a;", expected);
     }
 
     Y_UNIT_TEST_TWIN(UpdateExpressionsUseOldValuesAndRecomputeStoredColumn, NewRbo) {

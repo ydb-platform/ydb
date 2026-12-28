@@ -152,7 +152,7 @@ class TExprTypeSaver: public TSaver<TExprTypeSaver<TSaver>> {
 
 public:
     TExprTypeSaver(typename TBase::TConsumer& consumer, bool extendedForm)
-        : TBase(consumer, extendedForm)
+        : TBase(consumer, extendedForm, NPg::MakePgCategoryProvider())
     {
     }
 

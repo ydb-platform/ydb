@@ -34,7 +34,7 @@ public:
     template<typename T>
     static void FinalizeAndSend(std::unique_ptr<T> ptr, const TActorContext& ctx, const TActorId& recipient) {
         T* const p = ptr.get();
-        p->FinalizeAndSend(ctx, std::make_unique<IEventHandle>(recipient, ctx.SelfID, ptr.release()));
+        p->FinalizeAndSend(ctx, IEventHandle::CreateUnique(recipient, ctx.SelfID, ptr.release()));
     }
 
     void Bootstrap(const TActorContext& ctx) {
@@ -543,7 +543,7 @@ public:
                 LostMode = msg->LostMode;
                 break;
         }
-        ctx.Send(ev->Sender, new TEvVMockCtlResponse);
+        ctx.Send(ev->Sender, NActors::NewEvent<TEvVMockCtlResponse>());
     }
 
     STRICT_STFUNC(StateFunc,

@@ -11,13 +11,12 @@ SRCS(
 )
 
 PEERDIR(
-    contrib/libs/protobuf
     library/cpp/colorizer
     library/cpp/resource
     library/cpp/containers/cow_string
+    yql/essentials/public/exception_utils
     yql/essentials/public/issue/protos
     yql/essentials/public/utf8
-    yql/essentials/utils
 )
 
 GENERATE_ENUM_SERIALIZATION(yql_warning.h)

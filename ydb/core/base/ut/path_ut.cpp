@@ -234,14 +234,18 @@ Y_UNIT_TEST_SUITE(Path) {
         const TString path = "/Root/Db/account/topic";
         const TString result = NormalizePath(database, path);
         UNIT_ASSERT_VALUES_EQUAL(result, path);
-        UNIT_ASSERT_VALUES_EQUAL((void*)path.data(), (void*)result.data());
+        if (TStringUseCow) {
+            UNIT_ASSERT_VALUES_EQUAL((void*)path.data(), (void*)result.data());
+        }
     }
 
     Y_UNIT_TEST(NormalizePath_EqualToDatabase) {
         const TString database = "/Root/Db";
         const TString result = NormalizePath(database, database);
         UNIT_ASSERT_VALUES_EQUAL(result, database);
-        UNIT_ASSERT_VALUES_EQUAL((void*)database.data(), (void*)result.data());
+        if (TStringUseCow) {
+            UNIT_ASSERT_VALUES_EQUAL((void*)database.data(), (void*)result.data());
+        }
     }
 
     Y_UNIT_TEST(NormalizePath_JoinRelative) {

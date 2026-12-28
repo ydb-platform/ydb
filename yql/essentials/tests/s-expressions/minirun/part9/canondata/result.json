@@ -265,6 +265,20 @@
             "uri": "https://{canondata_backend}/1781765/1b87f268978ae8af3dd0821fd1ad500c1fc24d02/resource.tar.gz#test.test_InMem-StringContains-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[InMem-SwitchEmpty--Debug]": [
+        {
+            "checksum": "4dfb72d202b63b32a6003aa13dbbd19d",
+            "size": 1130,
+            "uri": "https://{canondata_backend}/1937424/202623d0933ec1e3b0685c40e5a95a231f079016/resource.tar.gz#test.test_InMem-SwitchEmpty--Debug_/opt.yql"
+        }
+    ],
+    "test.test[InMem-SwitchEmpty--Results]": [
+        {
+            "checksum": "79abf2c129709b571b26f5de19197a33",
+            "size": 3203,
+            "uri": "https://{canondata_backend}/1937424/202623d0933ec1e3b0685c40e5a95a231f079016/resource.tar.gz#test.test_InMem-SwitchEmpty--Results_/results.txt"
+        }
+    ],
     "test.test[Join-CommonJoinCore_FlowOfTuples-default.txt-Debug]": [
         {
             "checksum": "830609e31d8936dddcdf93a609d0ee3a",

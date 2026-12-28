@@ -1,0 +1,8 @@
+$alternatives = ListReplicate(TypeHandle(String), 64u);
+$variantType = EvaluateType(VariantTypeHandle(TupleTypeHandle($alternatives)));
+
+SELECT
+    Unpickle($variantType, operand) AS result
+FROM
+    Input
+;

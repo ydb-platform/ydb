@@ -52,7 +52,7 @@ static TIntrusivePtr<TBlobStorageGroupInfo> PrepareEnv(TEnvironmentSetup& env, T
     {
         const TActorId& sender = env.Runtime->AllocateEdgeActor(1);
         env.Runtime->WrapInActorContext(sender, [&] {
-            SendToBSProxy(sender, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(1, 1, 1, 0, true, 1, Max<ui32>(),
+            SendToBSProxy(sender, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 1, 1, 0, true, 1, Max<ui32>(),
                 new TVector<TLogoBlobID>(*keep), nullptr, TInstant::Max(), true));
         });
         const auto& res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(sender);
@@ -66,9 +66,9 @@ static TIntrusivePtr<TBlobStorageGroupInfo> PrepareEnv(TEnvironmentSetup& env, T
         // trigger compaction
         {
             const auto& sender = env.Runtime->AllocateEdgeActor(actorId.NodeId());
-            auto ev = std::make_unique<IEventHandle>(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-            env.Runtime->Send(ev.release(), sender.NodeId());
+            env.Runtime->Send(std::move(ev), sender.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);
         }
 
@@ -177,7 +177,7 @@ Y_UNIT_TEST_SUITE(Defragmentation) {
             {
                 const TActorId& sender = env.Runtime->AllocateEdgeActor(1);
                 env.Runtime->WrapInActorContext(sender, [&] {
-                    SendToBSProxy(sender, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(1, 1, 2, 0, false, 0, 0,
+                    SendToBSProxy(sender, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 1, 2, 0, false, 0, 0,
                         nullptr, new TVector<TLogoBlobID>(keep), TInstant::Max(), true));
                 });
                 const auto& res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(sender);
@@ -203,7 +203,7 @@ Y_UNIT_TEST_SUITE(Defragmentation) {
             {
                 const TActorId& sender = env.Runtime->AllocateEdgeActor(1);
                 env.Runtime->WrapInActorContext(sender, [&] {
-                    SendToBSProxy(sender, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(1, 1, 3, 0, false, 0, 0,
+                    SendToBSProxy(sender, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(1, 1, 3, 0, false, 0, 0,
                         new TVector<TLogoBlobID>(keep), nullptr, TInstant::Max(), true));
                 });
                 const auto& res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(sender);
@@ -254,7 +254,7 @@ Y_UNIT_TEST_SUITE(Defragmentation) {
 
                             readMsg = ev->Release<NPDisk::TEvChunkReadResult>();
                             env.Runtime->Send(
-                                new IEventHandle(
+                                IEventHandle::Create(
                                     *rewriterActorId,
                                     ev->Sender,
                                     messChunkReadResult(readMsg.Get())),
@@ -302,7 +302,7 @@ Y_UNIT_TEST_SUITE(Defragmentation) {
 
     Y_UNIT_TEST(CorruptedReadHandling) {
         TestReadErrorHandlingBase([] (const NPDisk::TEvChunkReadResult* msg) {
-            return new NPDisk::TEvChunkReadResult(
+            return NActors::NewEvent<NPDisk::TEvChunkReadResult>(
                 NKikimrProto::EReplyStatus::CORRUPTED,
                 msg->ChunkIdx,
                 msg->Offset,
@@ -315,7 +315,7 @@ Y_UNIT_TEST_SUITE(Defragmentation) {
 
     Y_UNIT_TEST(GappedReadHandling) {
         TestReadErrorHandlingBase([] (const NPDisk::TEvChunkReadResult* msg) {
-             NPDisk::TEvChunkReadResult* res = new NPDisk::TEvChunkReadResult(
+             NPDisk::TEvChunkReadResult* res = NActors::NewEvent<NPDisk::TEvChunkReadResult>(
                 NKikimrProto::EReplyStatus::OK,
                 msg->ChunkIdx,
                 msg->Offset,

@@ -82,6 +82,7 @@ public:
 
     TInstant MinAvailableTimestamp(TInstant now) const;
     TRowVersion GetCommittedSchemaChangeVersion() const;
+    void AdvanceSeqNoToReleasedSchemaChanges(const TRowVersion& released);
 
 private:
     void LoadRawSourceIdInfo(const TString& key, const TString& data, TInstant now);
@@ -160,6 +161,7 @@ public:
 private:
     TMaybe<TSchemaChangeInfo> GetFromStorage(TSourceIdsBySchemaChange::const_iterator it) const;
     TMaybe<TSchemaChangeInfo> GetFromDiff(TSourceIdsBySchemaChange::const_iterator it) const;
+    bool IsAdvancedInBatch(TSourceIdsBySchemaChange::const_iterator it) const;
 
 private:
     const TSourceIdStorage& Storage;

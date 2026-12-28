@@ -1,0 +1,5 @@
+SELECT
+    ListSort(ListFromRange(first, after_last, -1L)) AS value
+FROM
+    Input
+;

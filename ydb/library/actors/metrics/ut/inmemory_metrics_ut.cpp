@@ -3,10 +3,19 @@
 #include <ydb/library/actors/metrics/lines/raw_line_frontend.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/thread/lfqueue.h>
+#include <util/folder/tempdir.h>
+#include <util/generic/hash.h>
+
+#ifdef _unix_
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <util/string/builder.h>
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <algorithm>
 #include <limits>
@@ -31,6 +40,188 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
         });
         return result;
     }
+
+    Y_UNIT_TEST(PrefixPoolsIsolateRefillEvictionAndAdmission) {
+        TInMemoryMetricsBackend backend({.MemoryBytes = 64, .ChunkSizeBytes = 64, .MaxLines = 1,
+            .FreeChunkReservePercent = 0, .Pools = {
+                {.Name = "disk", .Prefixes = {"disk."}, .MemoryBytes = 64, .ChunkSizeBytes = 64, .MaxLines = 1},
+                {.Name = "detail", .Prefixes = {"disk.detail."}, .MemoryBytes = 64, .ChunkSizeBytes = 64, .MaxLines = 1},
+            }});
+        auto other = backend.CreateLine("other", {});
+        auto disk = backend.CreateLine("disk.busy", {});
+        auto detail = backend.CreateLine("disk.detail.value", {});
+        Pump(&backend);
+        UNIT_ASSERT(other.Append(10));
+        UNIT_ASSERT(detail.Append(20));
+        for (ui64 value = 0; value < 60; ++value) {
+            if (!disk.Append(value)) {
+                Pump(&backend);
+                UNIT_ASSERT(disk.Append(value));
+            }
+        }
+        UNIT_ASSERT(!backend.CreateLine("disk.second", {}));
+        UNIT_ASSERT_VALUES_EQUAL(Values(backend.CaptureSnapshot(), "other"), TVector<ui64>{10});
+        UNIT_ASSERT_VALUES_EQUAL(Values(backend.CaptureSnapshot(detail.GetLineId()), "disk.detail.value"), TVector<ui64>{20});
+        UNIT_ASSERT_VALUES_EQUAL(backend.GetStats().UsedChunks, 3);
+    }
+
+    Y_UNIT_TEST(RejectAmbiguousPoolPrefixes) {
+        TInMemoryMetricsConfig config{.Pools = {
+            {.Name = "first", .Prefixes = {"pool."}, .MemoryBytes = 4096},
+            {.Name = "second", .Prefixes = {"pool."}, .MemoryBytes = 4096},
+        }};
+        UNIT_ASSERT_EXCEPTION((TInMemoryMetricsBackend(config)), yexception);
+    }
+
+    Y_UNIT_TEST(SharedPoolBindsOnlyCompatibleGenerations) {
+        TTempDir dir;
+        const TInMemoryMetricsConfig config{.FreeChunkReservePercent = 0, .Pools = {
+            {.Name = "shared", .Prefixes = {"shared."}, .MemoryBytes = 2048, .ChunkSizeBytes = 256,
+                .SharedMemoryPath = (dir.Path() / "metrics").GetPath()},
+        }};
+        using TCompressed = TRawLineFrontend<ui64, TCompressedLineStorage<100'000, TIntegerEncoding<>>>;
+        TDeque<TGenericRecordView<ui64>> expected;
+        {
+            TInMemoryMetricsBackend backend(config);
+            auto count = backend.CreateLine<TCompressed>("shared.count", {});
+            Pump(&backend);
+            UNIT_ASSERT(count.Append(100));
+            UNIT_ASSERT(count.Append(101));
+            backend.ReadSnapshot([&](const TSnapshotView& view) {
+                expected = view.GetLine(0).ReadRecordsAs<ui64>();
+            });
+        }
+        TInMemoryMetricsBackend backend(config);
+        auto incompatible = backend.CreateLine<TRawLineFrontend<double>>("shared.count", {});
+        Pump(&backend);
+        UNIT_ASSERT(incompatible.Append(1.0));
+        backend.ReadSnapshot([](const TSnapshotView& view) {
+            UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
+            UNIT_ASSERT(!view.GetLine(0).Closed);
+        });
+        incompatible.Close();
+        auto compatible = backend.CreateLine<TCompressed>("shared.count", {});
+        Pump(&backend);
+        UNIT_ASSERT(compatible.Append(102));
+        backend.ReadSnapshot([&](const TSnapshotView& view) {
+            UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 2);
+            view.ForEachLine([&](const TLineSnapshot& line) {
+                if (line.Closed) {
+                    const auto old = line.ReadRecordsAs<ui64>();
+                    UNIT_ASSERT_VALUES_EQUAL(old.size(), expected.size());
+                    for (size_t i = 0; i < old.size(); ++i) {
+                        UNIT_ASSERT_VALUES_EQUAL(old[i].Value, expected[i].Value);
+                        UNIT_ASSERT_VALUES_EQUAL(old[i].Timestamp, expected[i].Timestamp);
+                    }
+                }
+            });
+        });
+    }
+
+#ifdef _unix_
+    Y_UNIT_TEST(SharedOnChangeRetainsTheObservedInterval) {
+        for (bool graceful : {false, true}) {
+            TTempDir dir;
+            const TInMemoryMetricsConfig config{.AllowedMetricPrefixes = {"shared."}, .Pools = {
+                {.Name = "shared", .Prefixes = {"shared."}, .MemoryBytes = 8192,
+                    .SharedMemoryPath = (dir.Path() / "metrics").GetPath()},
+            }};
+            pid_t child = fork();
+            UNIT_ASSERT(child >= 0);
+            if (!child) {
+                TInMemoryMetricsBackend backend(config);
+                auto gauge = backend.CreateLine<TOnChangeLineFrontend<>>("shared.gauge", {});
+                Pump(&backend);
+                if (!gauge.Append(42)) {
+                    _exit(1);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                if (graceful) {
+                    gauge.Close();
+                    Pump(&backend);
+                } else {
+                    backend.UpdateSelfMetrics(); // Last manager tick before abrupt process exit.
+                }
+                _exit(0);
+            }
+            int status = 0;
+            UNIT_ASSERT_VALUES_EQUAL(waitpid(child, &status, 0), child);
+            UNIT_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+            TInMemoryMetricsBackend backend(config);
+            auto gauge = backend.CreateLine<TOnChangeLineFrontend<>>("shared.gauge", {});
+            backend.ReadSnapshot([](const TSnapshotView& view) {
+                UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
+                const TLineSnapshot& line = view.GetLine(0);
+                UNIT_ASSERT(line.Closed);
+                const auto records = line.ReadRecordsAs<ui64>();
+                UNIT_ASSERT_VALUES_EQUAL(records.size(), 1);
+                TInstant begin = records.front().Timestamp + TDuration::MilliSeconds(10);
+                UNIT_ASSERT(begin < line.ClosedAt);
+                const auto tail = line.ReadRecordsAsInRange<ui64>(begin, line.ClosedAt + TDuration::Seconds(1));
+                UNIT_ASSERT_VALUES_EQUAL(tail.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(tail.front().Timestamp, begin);
+                UNIT_ASSERT_VALUES_EQUAL(tail.back().Timestamp, line.ClosedAt);
+                UNIT_ASSERT_VALUES_EQUAL(tail.back().Value, 42);
+            });
+        }
+    }
+
+    Y_UNIT_TEST(SharedPoolRecoversCommittedPrefixAfterSigkill) {
+        TTempDir dir;
+        const TInMemoryMetricsConfig config{.MemoryBytes = 4096, .ChunkSizeBytes = 64,
+            .FreeChunkReservePercent = 0, .Pools = {
+                {.Name = "shared", .Prefixes = {"shared."}, .MemoryBytes = 512, .ChunkSizeBytes = 64,
+                    .SharedMemoryPath = (dir.Path() / "metrics").GetPath()},
+            }};
+
+        pid_t child = fork();
+        UNIT_ASSERT(child >= 0);
+        if (!child) {
+            TInMemoryMetricsBackend backend(config);
+            auto state = std::make_shared<TLineWriterState>(&backend);
+            backend.RegisterLine(state, MakeLineKey("shared.count", {}), TRawLineFrontend<>::MakeMeta());
+            TLine<TRawLineFrontend<>> count(state);
+            auto heap = backend.CreateLine("volatile", {});
+            Pump(&backend);
+            if (!count.Append(42) || !count.Append(43) || !heap.Append(10)) {
+                _exit(1);
+            }
+            state->AccessChunkMemory(nullptr, [](void*, TWritableChunkMemory& mem) noexcept -> bool {
+                // Leave bytes past the published prefix and skip all destructors.
+                memset(mem.Payload.data() + mem.UsedPayloadBytes, 0x7f, mem.Payload.size() - mem.UsedPayloadBytes);
+                kill(getpid(), SIGKILL);
+                _exit(2);
+            });
+            _exit(3);
+        }
+        int status = 0;
+        UNIT_ASSERT_VALUES_EQUAL(waitpid(child, &status, 0), child);
+        UNIT_ASSERT(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+
+        TInMemoryMetricsBackend backend(config);
+        UNIT_ASSERT_EXCEPTION((TInMemoryMetricsBackend(config)), yexception); // exclusive writer
+        auto count = backend.CreateLine("shared.count", {});
+        auto heap = backend.CreateLine("volatile", {});
+        Pump(&backend);
+        UNIT_ASSERT(count.Append(44));
+        UNIT_ASSERT(heap.Append(11));
+        ui32 oldId = 0;
+        backend.ReadSnapshot([&](const TSnapshotView& view) {
+            view.ForEachLine([&](const TLineSnapshot& line) {
+                if (line.Closed && line.Name == "shared.count") {
+                    oldId = line.LineId;
+                    UNIT_ASSERT_VALUES_EQUAL(line.PoolName, "shared");
+                    UNIT_ASSERT_VALUES_EQUAL(line.ReadRecordsAs<ui64>().back().Timestamp, line.ClosedAt);
+                }
+            });
+        });
+        UNIT_ASSERT(oldId && oldId != count.GetLineId());
+        UNIT_ASSERT_VALUES_EQUAL(Values(backend.CaptureSnapshot(oldId), "shared.count"), (TVector<ui64>{42, 43}));
+        UNIT_ASSERT_VALUES_EQUAL(Values(backend.CaptureSnapshot("shared.count", {}), "shared.count"), TVector<ui64>{44});
+        UNIT_ASSERT_VALUES_EQUAL(Values(backend.CaptureSnapshot(), "volatile"), TVector<ui64>{11});
+    }
+#endif
 
     Y_UNIT_TEST(QueuedCloseSurvivesRemovalFromRegistry) {
         TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 8, .ChunkSizeBytes = 64, .MaxLines = 1});
@@ -661,6 +852,46 @@ Y_UNIT_TEST_SUITE(InMemoryMetrics) {
         UNIT_ASSERT(!Values(backend.CaptureSnapshot(), "inmemory_metrics.memory_used_bytes").empty());
         UNIT_ASSERT_VALUES_EQUAL(backend.GetStats().Lines, 0); // Self metrics excluded.
     }
+    Y_UNIT_TEST(PoolSelfMetricsDescribeTheLabeledPool) {
+        TInMemoryMetricsBackend backend({.MemoryBytes = 4096, .FreeChunkReservePercent = 0, .Pools = {
+            {.Name = "system", .Prefixes = {"inmemory_metrics."}, .MemoryBytes = 1 << 20},
+            {.Name = "disk", .Prefixes = {"disk."}, .MemoryBytes = 256, .ChunkSizeBytes = 64},
+        }});
+        auto line = backend.CreateLine("disk.test", {});
+        backend.UpdateSelfMetrics();
+        Pump(&backend);
+        UNIT_ASSERT(line.Append(1));
+        UNIT_ASSERT(line.Append(2));
+        UNIT_ASSERT(line.Append(3));
+        UNIT_ASSERT(!line.Append(4));
+        line.Close();
+        Pump(&backend);
+        backend.UpdateSelfMetrics();
+
+        const TLabel labels[] = {{"pool", "disk"}};
+        backend.CaptureSnapshot("inmemory_metrics.pool.stats", labels).Read([&](const TSnapshotView& view) {
+            UNIT_ASSERT_VALUES_EQUAL(view.LinesSize(), 1);
+            const TLineSnapshot& stats = view.GetLine(0);
+            UNIT_ASSERT_VALUES_EQUAL(stats.PoolName, "system");
+            TVector<TLineNumericValue> last;
+            stats.Meta.Frontend->ReadNumericRange(stats, TInstant::Zero(), TInstant::Max(), &last,
+                [](void* opaque, TInstant, std::span<const TLineNumericValue> values) {
+                    static_cast<TVector<TLineNumericValue>*>(opaque)->assign(values.begin(), values.end());
+                });
+            THashMap<TStringBuf, ui64> fields;
+            UNIT_ASSERT_VALUES_EQUAL(last.size(), stats.Meta.Frontend->Fields.size());
+            for (size_t i = 0; i < last.size(); ++i) {
+                fields[stats.Meta.Frontend->Fields[i].Name] = std::get<ui64>(last[i]);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.lines"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.closed_lines"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.append_failures_total"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.memory_used_bytes"), 64);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.used_chunks"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fields.at("inmemory_metrics.pool.free_chunks"), 3);
+        });
+    }
+
     Y_UNIT_TEST(StatsFollowSealRetirementAndReturn) {
         TInMemoryMetricsBackend backend({.MemoryBytes = 64 * 5, .ChunkSizeBytes = 64,
             .MaxLines = 1, .FreeChunkReservePercent = 0});

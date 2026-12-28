@@ -1,0 +1,5 @@
+SELECT
+    EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 126u))) || '\xff\xff') AS value
+FROM
+    Input
+;

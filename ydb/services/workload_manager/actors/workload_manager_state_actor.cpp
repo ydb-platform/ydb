@@ -21,6 +21,8 @@
 #include <ydb/services/workload_manager/gateway_internal.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/fetcher.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
+
 namespace NKikimr::NWorkloadManager {
 
 namespace {
@@ -41,24 +43,44 @@ bool NPrivate::TSnapshot::IsResourcePoolsEnabled(const TString& databaseId) cons
     return EnableResourcePools && !databaseId.empty() && (EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
 }
 
-std::shared_ptr<IQueryClassifier> NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(
-    const TString& databaseId, TClassifyContext context)
-{
-    TSnapshotPtr snapshot = Snapshot_;
+void NPrivate::TWorkloadManagerGateway::TrackPool(const TString& databaseId, const TString& poolId) {
+    if (databaseId && poolId) {
+        const auto sender = NActors::TActivationContext::AsActorContext().SelfID;
+        NActors::TActivationContext::Send(
+            new NActors::IEventHandle(MakeResourcePoolRegistryId(sender.NodeId()), sender, new TEvTrackPool(databaseId, poolId)));
+    }
+}
 
+NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {
+    TSnapshotPtr snapshot = Snapshot_;
     if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {
+        return {};
+    }
+
+    if (poolId && (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, poolId)))) {
+        NActors::TActivationContext::Send(
+            NActors::IEventHandle::Create(snapshot->StateActorId, {}, NActors::NewEvent<TEvEnsurePoolSubscribed>(databaseId, poolId)));
+    }
+    return snapshot;
+}
+
+IQueryClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context)
+{
+    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID);
+    if (!snapshot) {
         return nullptr;
     }
-
-    const TString effectivePoolId = context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID;
-
-    if (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, effectivePoolId))) {
-        NActors::TActivationContext::Send(
-            new NActors::IEventHandle(snapshot->StateActorId, {}, new TEvEnsurePoolSubscribed(databaseId, effectivePoolId)));
-    }
-
     return CreateQueryClassifier(
         snapshot->Pools, TClassifierConfigsView(snapshot->Classifiers, databaseId), databaseId, std::move(context), *AppData());
+}
+
+IClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context)
+{
+    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId);
+    if (!snapshot) {
+        return nullptr;
+    }
+    return CreateBulkUpsertClassifier(snapshot->Pools, databaseId, std::move(context));
 }
 
 namespace {
@@ -92,8 +114,9 @@ public:
 
     void Bootstrap() {
         Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-            new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({ (ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem,
-                (ui32)NKikimrConsole::TConfigItem::WorkloadManagerConfigItem }), IEventHandle::FlagTrackDelivery);
+            NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(std::initializer_list<ui32>{
+                (ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem, (ui32)NKikimrConsole::TConfigItem::WorkloadManagerConfigItem }),
+            IEventHandle::FlagTrackDelivery);
 
         ApplyConfig(AppData()->FeatureFlags, AppData()->WorkloadManagerConfig);
 
@@ -104,7 +127,8 @@ public:
         Gateway_->OnUnregistered();
         UnsubscribeFromMetadataForClassifiers();
 
-        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()), new NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest());
+        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+            NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest>());
 
         TActorBootstrapped::PassAway();
     }
@@ -121,18 +145,22 @@ private:
     )
 
     void HandleSetConfigSubscriptionResponse() const {
-        LOG_D("State actor subscribed for config changes");
+        YDB_LOG_DEBUG("[WorkloadService] State actor subscribed for config changes",
+            {"logPrefix", LogPrefix()});
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
             case NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest:
-                LOG_C(
+                YDB_LOG_CRIT("[WorkloadService]"
                     "Failed to deliver config subscription request to configs dispatcher; "
-                    "workload manager state actor will run with stale flags");
+                    "workload manager state actor will run with stale flags",
+                    {"logPrefix", LogPrefix()});
                 break;
             default:
-                LOG_W("Undelivered event, SourceType: " << ev->Get()->SourceType);
+                YDB_LOG_WARN("[WorkloadService] Undelivered event",
+                    {"logPrefix", LogPrefix()},
+                    {"sourceType", ev->Get()->SourceType});
                 break;
         }
     }
@@ -149,7 +177,7 @@ private:
         const auto* msg = ev->Get();
 
         if (PoolTracker_.OnPoolInfo(msg->DatabaseId, msg->PoolId, msg->Config, msg->SecurityObject)) {
-            Send(MakeServiceId(SelfId().NodeId()), new TEvSubscribeOnPoolChanges(msg->DatabaseId, msg->PoolId));
+            Send(MakeServiceId(SelfId().NodeId()), NActors::NewEvent<TEvSubscribeOnPoolChanges>(msg->DatabaseId, msg->PoolId));
         }
 
         Rebuild();
@@ -176,8 +204,8 @@ private:
     }
 
     void SubscribeOnPool(const TString& databaseId, const TString& poolId) {
-        Send(NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()), new NKqp::NScheduler::TEvAddPool(databaseId, poolId));
-        Send(MakeServiceId(SelfId().NodeId()), new TEvSubscribeOnPoolChanges(databaseId, poolId));
+        Send(NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()), NActors::NewEvent<NKqp::NScheduler::TEvAddPool>(databaseId, poolId));
+        Send(MakeServiceId(SelfId().NodeId()), NActors::NewEvent<TEvSubscribeOnPoolChanges>(databaseId, poolId));
     }
 
     void ApplyConfig(const NKikimrConfig::TFeatureFlags& featureFlags, const NKikimrConfig::TWorkloadManagerConfig& workloadManagerConfig) {
@@ -197,7 +225,7 @@ private:
         if (!SubscribedOnMetadataForClassifiers_ && NMetadata::NProvider::TServiceOperator::IsEnabled()) {
             SubscribedOnMetadataForClassifiers_ = true;
             Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
-                new NMetadata::NProvider::TEvSubscribeExternal(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()));
+                NActors::NewEvent<NMetadata::NProvider::TEvSubscribeExternal>(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()));
         }
     }
 
@@ -206,7 +234,7 @@ private:
             SubscribedOnMetadataForClassifiers_ = false;
             LastClassifierSnapshot_ = nullptr;
             Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
-                new NMetadata::NProvider::TEvUnsubscribeExternal(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()));
+                NActors::NewEvent<NMetadata::NProvider::TEvUnsubscribeExternal>(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()));
         }
     }
 

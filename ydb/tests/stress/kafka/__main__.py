@@ -31,3 +31,4 @@ if __name__ == '__main__':
                   workload_consumer_name=args.consumer, num_workers=int(args.num_workers),
                   duration=int(args.duration), source_writer=args.source_writer) as workload:
         workload.loop()
+        workload.drop_topics()

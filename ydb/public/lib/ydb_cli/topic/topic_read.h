@@ -103,7 +103,13 @@ namespace NYdb::NConsoleClient {
             std::optional<ui64> LastReadOffset;
         };
 
+        struct TPendingCommit {
+            ui64 Offset = 0;
+            std::optional<NTopic::TReadSessionEvent::TStopPartitionSessionEvent> DeferredStop;
+        };
+
         bool HasSession(ui64 sessionId) const;
+        void RemovePartitionSession(ui64 sessionId);
         std::optional<uint64_t> GetNextReadOffset(ui64 partitionId) const;
 
     private:
@@ -125,6 +131,8 @@ namespace NYdb::NConsoleClient {
         friend class TTopicReaderTests;
 
         THashMap<ui64, TPartitionSessionInfo> ActivePartitionSessions_;
+        THashMap<ui64, TPendingCommit> PendingCommits_;
+        std::optional<TString> CommitError_;
         TTopicReaderSettings::TPartitionReadOffsetMap PartitionReadOffset_;
     };
 } // namespace NYdb::NConsoleClient

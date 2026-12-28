@@ -18,7 +18,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #include <mutex>
 
@@ -365,8 +365,9 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
                     shutdownQueued = true;
                     // The dispatcher and compiler can enqueue these while FatalError is still running.
                     runtime.SendAsync(new IEventHandle(topic, dispatcher, new NActors::TEvents::TEvPoisonPill()));
-                    runtime.SendAsync(new IEventHandle(formatHandler, compiler,
-                        new TEvRowDispatcher::TEvPurecalcCompileResponse(EStatusId::INTERNAL_ERROR, {}), 0, request->Cookie));
+                    runtime.SendAsync(IEventHandle::Create(formatHandler, compiler,
+                        NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(EStatusId::INTERNAL_ERROR, NYql::TIssues{}), 0,
+                        request->Cookie));
                 }
             }
             return false;

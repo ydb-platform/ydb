@@ -14,6 +14,8 @@
 #include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <algorithm>
+
 namespace NYql {
 
 namespace {
@@ -100,6 +102,8 @@ struct TKiExploreTxResults {
 
     bool ConcurrentResults = true;
     bool IsolateEffects = false;
+    const TKikimrTablesData* BoundTables = nullptr;
+    TString Cluster;
 
     THashSet<const TExprNode*> Ops;
     TVector<TExprBase> Sync;
@@ -296,8 +300,7 @@ struct TKiExploreTxResults {
         curBlock.HasUncommittedChangesRead = uncommittedChangesRead;
 
         for (const auto& [table, op] : ops) {
-            auto& currentOps = curBlock.TablePrimitiveOps[table];
-            currentOps |= op;
+            TableOps(table) |= op;
         }
     }
 
@@ -318,14 +321,17 @@ struct TKiExploreTxResults {
         curBlock.Results.push_back(result);
     }
 
-    bool HasWriteOps(std::string_view table) {
+    TPrimitiveYdbOperations& TableOps(const TString& table) {
+        auto& ops = QueryBlocks.back().TablePrimitiveOps;
+        return BoundTables ? ops[BoundTables->DependencyKey(Cluster, table)] : ops[table];
+    }
+
+    bool HasWriteOps(const TString& table) {
         if (QueryBlocks.empty()) {
             return false;
         }
 
-        auto& curBlock = QueryBlocks.back();
-        auto currentOps = curBlock.TablePrimitiveOps[table];
-        return currentOps & TPrimitiveYdbOperation::Write;
+        return TableOps(table) & TPrimitiveYdbOperation::Write;
     }
 
     void AddQueryBlock() {
@@ -502,8 +508,10 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
             const auto& tableData = tablesData->ExistingTable(cluster, table);
             YQL_ENSURE(tableData.Metadata);
 
-            bool needMainTableRead = bool(tableOp & KikimrReadOps());
-            if (!needMainTableRead && tableOp != TYdbOperation::Replace && !write.ReturningColumns().Empty()) {
+            const bool hasReturning = !write.ReturningColumns().Empty();
+            bool needMainTableRead = bool(tableOp & KikimrReadOps())
+                || (hasReturning && tableOp != TYdbOperation::Replace && tableOp != TYdbOperation::Upsert);
+            if (hasReturning && tableOp == TYdbOperation::Upsert) {
                 auto inputColumnsSetting = GetSetting(write.Settings().Ref(), "input_columns");
                 YQL_ENSURE(inputColumnsSetting);
                 auto inputColumns = TCoNameValueTuple(inputColumnsSetting).Value().Cast<TCoAtomList>();
@@ -517,6 +525,15 @@ bool ExploreNode(TExprBase node, TExprContext& ctx, const TKiDataSink& dataSink,
                         break;
                     }
                 }
+            }
+            // With EnableIndexStreamWrite=false, an UPSERT can look up omitted defaults even without RETURNING.
+            // If the flag were always true, this check could move into the hasReturning block above because
+            // AddWriteOpToQueryBlock already accounts for reads needed by index writes.
+            if (tableOp == TYdbOperation::Upsert && !needMainTableRead) {
+                auto setting = GetSetting(write.Settings().Ref(), "generate_columns_if_insert");
+                YQL_ENSURE(setting);
+                const auto insertOnlyColumns = TCoNameValueTuple(setting).Value().Cast<TCoAtomList>();
+                needMainTableRead = NeedsLegacyUpsertDefaultLookup(*tableData.Metadata, insertOnlyColumns, hasReturning);
             }
 
             txRes.AddWriteOpToQueryBlock(node, tableData.Metadata->Name, tableData.Metadata->Indexes, needMainTableRead, false, {},
@@ -1202,6 +1219,10 @@ TExprNode::TPtr KiBuildQuery(TExprBase node, TExprContext& ctx, TStringBuf datab
     TKiExploreTxResults txExplore;
     txExplore.ConcurrentResults = concurrentResults;
     txExplore.IsolateEffects = isolateEffects;
+    if (tablesData && tablesData->HasTableArguments()) {
+        txExplore.BoundTables = tablesData.Get();
+        txExplore.Cluster = kiDataSink.Cluster().StringValue();
+    }
     if (!ExploreTx(commit.World(), ctx, kiDataSink, txExplore, tablesData, types) || txExplore.HasErrors) {
         if (txExplore.HasErrors) {
             ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "ExploreTx failed"));
@@ -1410,6 +1431,21 @@ TExprNode::TPtr KiBuildResult(TExprBase node, const TString& cluster, TExprConte
             .Build()
         .Settings(execSettings.BuildNode(ctx, node.Pos()))
         .Done().Ptr();
+}
+
+bool NeedsLegacyUpsertDefaultLookup(const TKikimrTableMetadata& table, const TCoAtomList& insertOnlyColumns, bool hasReturning) {
+    if (insertOnlyColumns.Empty() || table.IsOlap()) {
+        return false;
+    }
+    // Insert-only columns are omitted from the UPSERT. Their values are filled in only when the UPSERT inserts a row.
+    // The legacy plan reads their stored values on a key conflict. For a DataShard UPSERT without RETURNING
+    // or index writes, one writable expression default lets the shard handle all insert-only columns locally.
+    return table.Kind != EKikimrTableKind::Datashard || hasReturning
+        || std::ranges::any_of(table.Indexes, &TIndexDescription::ItUsedForWrite)
+        || std::none_of(insertOnlyColumns.begin(), insertOnlyColumns.end(), [&](const TCoAtom& name) {
+            const auto& column = table.Columns.at(name.Value());
+            return column.IsDefaultFromExpression() && column.DefaultExpression->Writable;
+        });
 }
 
 TYdbOperation GetTableOp(const TKiWriteTable& write) {

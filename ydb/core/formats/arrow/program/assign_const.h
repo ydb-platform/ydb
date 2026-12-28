@@ -1,5 +1,6 @@
 #pragma once
 #include "abstract.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -20,7 +21,7 @@ public:
     TConstProcessor(const std::shared_ptr<arrow::Scalar>& scalar, const ui32 columnId)
         : TBase(std::vector<TColumnChainInfo>(), std::vector<TColumnChainInfo>({ TColumnChainInfo(columnId) }), EProcessorType::Const)
         , ScalarConstant(scalar) {
-        YDB_LOG_VERIFY(ScalarConstant);
+        YDB_LOG_VERIFY_OR_THROW(ScalarConstant);
     }
 };
 

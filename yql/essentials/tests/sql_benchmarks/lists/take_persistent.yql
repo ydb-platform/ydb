@@ -1,0 +1,5 @@
+SELECT
+    ListTake(YQL::Append(items, item), 1ul) AS value
+FROM
+    Input
+;

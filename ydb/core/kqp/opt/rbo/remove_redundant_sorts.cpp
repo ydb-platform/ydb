@@ -48,7 +48,7 @@ void TRemoveRedundantSortsStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     }
 
     // Subqueries are inlined by now, so the plan has no subplans to follow.
-    // A reversed postorder visits every consumer of an operator, including each Replicate port, before the operator.
+    // A reversed postorder visits every consumer of an operator, including each Replicate output, before the operator.
     const TOpTraversal traversal(IterateSubtree(root.GetInput().Get()).begin());
     TVector<TIntrusivePtr<IOperator>> sorts;
     for (auto it = traversal.rbegin(); it != traversal.rend(); ++it) {

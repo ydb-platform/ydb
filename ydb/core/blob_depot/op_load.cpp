@@ -38,6 +38,13 @@ namespace NKikimr::NBlobDepot {
                         if (table.HaveValue<Schema::Config::ConfigProtobuf>()) {
                             Self->Configured = Self->Config.ParseFromString(table.GetValue<Schema::Config::ConfigProtobuf>());
                             Y_ABORT_UNLESS(Self->Configured);
+                            Self->RecommissionConfigGeneration = Self->Config.GetRecommissionGeneration();
+                            if (Self->RecommissionConfigGeneration && !Self->Config.GetCancelRecommission() &&
+                                    !Self->Config.GetPrepareRecommission()) {
+                                Self->RecommissionSealed = Self->RecommissionConfigGeneration ==
+                                    table.GetValueOrDefault<Schema::Config::RecommissionedGeneration>();
+                                Self->RecommissionClosing = Self->RecommissionSealed;
+                            }
                         }
                         auto& s3 = *Self->S3Manager;
                         s3.SetNumPutWatches(table.GetValueOrDefault<Schema::Config::NumPutWatches>());
@@ -134,6 +141,8 @@ namespace NKikimr::NBlobDepot {
                 Self->OnUpdateDecommitState();
 
                 if (Self->Configured) {
+                    // We cannot identify holders of leases granted before this tablet restarted.
+                    Self->UntrackedBlockLeaseUntil = TActivationContext::Monotonic() + TBlocksManager::BlockLeaseTime;
                     Self->StartOperation();
                 }
 

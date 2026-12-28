@@ -1,4 +1,4 @@
-#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
+#include <ydb/core/formats/arrow/save_load/loader.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
 #include <ydb/core/tx/columnshard/engines/portions/read_with_blobs.h>
@@ -88,17 +88,15 @@ std::shared_ptr<arrow::RecordBatch> MakeTestBatch() {
     return arrow::RecordBatch::Make(schema, 3, { pkBuilder.Finish().ValueOrDie(), valueBuilder.Finish().ValueOrDie() });
 }
 
-std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
-    const ISnapshotSchema& schema, const ui32 columnId, const std::shared_ptr<arrow::Array>& column) {
-    auto loader = schema.GetIndexInfo().GetColumnLoaderVerified(columnId);
-    const auto& columnFeatures = schema.GetIndexInfo().GetColumnFeaturesVerified(columnId);
-    const auto& accessorConstructor = loader->GetAccessorConstructor();
-    auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(column);
-    const auto loadContext = loader->BuildAccessorContext(accessor->GetRecordsCount());
-    auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
-    UNIT_ASSERT(arrToWrite.IsSuccess());
-    return std::make_shared<NChunks::TChunkPreparation>(
-        accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext).Blob, *arrToWrite, TChunkAddress(columnId, 0), columnFeatures);
+std::shared_ptr<arrow::RecordBatch> MakeTestBatch(const ui32 rowsCount) {
+    arrow::UInt64Builder pkBuilder;
+    arrow::Int32Builder valueBuilder;
+    for (ui32 i = 0; i < rowsCount; ++i) {
+        UNIT_ASSERT(pkBuilder.Append(i + 1).ok());
+        UNIT_ASSERT(valueBuilder.Append(static_cast<i32>(i)).ok());
+    }
+    auto schema = arrow::schema({ arrow::field("pk", arrow::uint64()), arrow::field("value", arrow::int32()) });
+    return arrow::RecordBatch::Make(schema, rowsCount, { pkBuilder.Finish().ValueOrDie(), valueBuilder.Finish().ValueOrDie() });
 }
 
 THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> BuildColumnChunks(
@@ -119,7 +117,7 @@ THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> BuildColumnChunk
 
 TWritePortionInfoWithBlobsResult BuildTestPortion(const ISnapshotSchema::TPtr& schema, const std::shared_ptr<arrow::RecordBatch>& batch,
     const THashMap<ui32, TString>& indexMarkers, const std::shared_ptr<NColumnShard::TSplitterCounters>& splitterCounters,
-    const TString& tier = IStoragesManager::DefaultStorageId) {
+    const EPortionType type = EPortionType::Written) {
     auto storages = TTestStoragesManager::GetInstance();
     const auto entityChunks = BuildColumnChunks(schema, batch);
 
@@ -137,17 +135,19 @@ TWritePortionInfoWithBlobsResult BuildTestPortion(const ISnapshotSchema::TPtr& s
     }
 
     std::vector<TSplittedBlob> blobs;
-    UNIT_ASSERT(slice.GroupBlobs(blobs, groups));
+    UNIT_ASSERT(slice.GroupBlobs(blobs, groups).IsSuccess());
 
     auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(std::move(blobs), inplaceChunks, TInternalPathId::FromRawValue(1),
-        schema->GetVersion(), schema->GetSnapshot(), storages, EPortionType::Written, schema->GetIndexInfo());
+        schema->GetVersion(), schema->GetSnapshot(), storages, type, schema->GetIndexInfo());
 
     NArrow::TFirstLastSpecialKeys primaryKeys(slice.GetFirstLastPKBatch(schema->GetIndexInfo().GetReplaceKey()));
     auto& portionCtor = constructor.GetPortionConstructor().MutablePortionConstructor();
-    static_cast<TWrittenPortionInfoConstructor&>(portionCtor).SetInsertWriteId(TInsertWriteId(1));
+    if (type == EPortionType::Written) {
+        static_cast<TWrittenPortionInfoConstructor&>(portionCtor).SetInsertWriteId(TInsertWriteId(1));
+    }
     portionCtor.SetPortionId(1);
     portionCtor.AddMetadata(*schema, 0, primaryKeys, std::nullopt);
-    portionCtor.MutableMeta().SetTierName(tier);
+    portionCtor.MutableMeta().SetTierName(IStoragesManager::DefaultStorageId);
     portionCtor.MutableMeta().SetCompactionLevel(0);
 
     return TWritePortionInfoWithBlobsResult(std::move(constructor));
@@ -189,9 +189,9 @@ std::shared_ptr<NColumnShard::TSplitterCounters> MakeSplitterCounters() {
     return std::make_shared<NColumnShard::TIndexationCounters>("test")->SplitterCounters;
 }
 
-void FinalizeWritePortion(TWritePortionInfoWithBlobsResult& portion) {
+void FinalizeWritePortion(TWritePortionInfoWithBlobsResult& portion, const TSnapshot& snapshot = TSnapshot(1, 1)) {
     portion.RegisterFakeBlobIds();
-    portion.FinalizePortionConstructor(TSnapshot(1, 1));
+    portion.FinalizePortionConstructor(snapshot);
 }
 
 std::optional<TWritePortionInfoWithBlobsResult> RunSyncPortion(TWritePortionInfoWithBlobsResult& writePortion,
@@ -207,6 +207,89 @@ std::optional<TWritePortionInfoWithBlobsResult> RunSyncPortion(TWritePortionInfo
 
 bool IsMemoryTierAvailable() {
     return TTestStoragesManager::GetInstance()->GetOperatorOptional(IStoragesManager::MemoryStorageId) != nullptr;
+}
+
+ISnapshotSchema::TPtr MakeSchemaWithExtraColumn(
+    const ui64 version, const std::optional<ui64> writeDefault, const std::optional<ui64> createdDefault, const bool notNull = false) {
+    auto storages = TTestStoragesManager::GetInstance();
+    auto cache = std::make_shared<TSchemaObjectsCache>();
+    NKikimrSchemeOp::TColumnTableSchema proto;
+    FillDefaultSchemaProto(proto, version);
+    auto* extra = proto.AddColumns();
+    *extra = NArrow::NTest::TTestColumn("extra", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)).CreateColumn(3);
+    extra->SetNotNull(notNull);
+    if (writeDefault) {
+        extra->MutableDefaultValue()->MutableScalar()->SetUint64(*writeDefault);
+    }
+    if (createdDefault) {
+        extra->MutableCreatedDefaultValue()->MutableScalar()->SetUint64(*createdDefault);
+    }
+    auto indexInfoOpt = TIndexInfo::BuildFromProto(version, proto, storages, cache);
+    UNIT_ASSERT(indexInfoOpt);
+    return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(*indexInfoOpt)), TSnapshot(1, 1));
+}
+
+bool PortionHasColumn(const TWritePortionInfoWithBlobsResult& portion, const ui32 columnId) {
+    for (const auto& record : portion.GetPortionResult().GetRecordsVerified()) {
+        if (record.GetColumnId() == columnId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::vector<std::optional<ui64>>> ReadStoredUint64Column(
+    TWritePortionInfoWithBlobsResult& portion, const ISnapshotSchema::TPtr& schema, const ui32 columnId) {
+    if (!PortionHasColumn(portion, columnId)) {
+        return std::nullopt;
+    }
+    NBlobOperations::NRead::TCompositeReadBlobs blobs;
+    FillReadBlobs(portion, blobs);
+    auto readPortion = TReadPortionInfoWithBlobs::RestorePortion(portion.GetPortionResult(), blobs, schema->GetIndexInfo());
+    const auto chunks = readPortion.GetEntityChunks(columnId);
+    UNIT_ASSERT(!chunks.empty());
+    auto loader = schema->GetColumnLoaderVerified(columnId);
+    std::vector<std::optional<ui64>> values;
+    for (const auto& chunk : chunks) {
+        auto array =
+            loader->ApplyVerified(chunk->GetData(), chunk->GetRecordsCountVerified(), std::nullopt, chunk->GetAdditionalAccessorDataOptional());
+        for (ui32 i = 0; i < array->GetRecordsCount(); ++i) {
+            const auto scalar = array->GetScalar(i);
+            if (!scalar || !scalar->is_valid) {
+                values.emplace_back(std::nullopt);
+            } else {
+                values.emplace_back(std::static_pointer_cast<arrow::UInt64Scalar>(scalar)->value);
+            }
+        }
+    }
+    return values;
+}
+
+std::shared_ptr<arrow::RecordBatch> MakeBatchWithExtra(const std::vector<std::optional<ui64>>& extra) {
+    arrow::UInt64Builder pkBuilder;
+    arrow::Int32Builder valueBuilder;
+    arrow::UInt64Builder extraBuilder;
+    for (ui32 i = 0; i < extra.size(); ++i) {
+        UNIT_ASSERT(pkBuilder.Append(i + 1).ok());
+        UNIT_ASSERT(valueBuilder.Append(static_cast<i32>(10 * (i + 1))).ok());
+        if (extra[i]) {
+            UNIT_ASSERT(extraBuilder.Append(*extra[i]).ok());
+        } else {
+            UNIT_ASSERT(extraBuilder.AppendNull().ok());
+        }
+    }
+    auto schema =
+        arrow::schema({ arrow::field("pk", arrow::uint64()), arrow::field("value", arrow::int32()), arrow::field("extra", arrow::uint64()) });
+    return arrow::RecordBatch::Make(
+        schema, extra.size(), { pkBuilder.Finish().ValueOrDie(), valueBuilder.Finish().ValueOrDie(), extraBuilder.Finish().ValueOrDie() });
+}
+
+TWritePortionInfoWithBlobsResult SyncChecked(
+    TWritePortionInfoWithBlobsResult& source, const ISnapshotSchema::TPtr& from, const ISnapshotSchema::TPtr& to) {
+    auto synced = RunSyncPortion(source, from, to, IStoragesManager::DefaultStorageId, MakeSplitterCounters());
+    UNIT_ASSERT(synced);
+    FinalizeWritePortion(*synced);
+    return std::move(*synced);
 }
 
 }   // namespace
@@ -230,6 +313,25 @@ Y_UNIT_TEST_SUITE(TReuseIndexChunksTests) {
         UNIT_ASSERT_EQUAL(inplace.size(), 1u);
         UNIT_ASSERT(inplace.contains(MinMaxIndexId));
         UNIT_ASSERT_VALUES_EQUAL(inplace.at(MinMaxIndexId)->GetData(), marker);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TSyncPortion) {
+    Y_UNIT_TEST(CompactedPortionBecomesVisibleAtRewriteCommit) {
+        const auto from = MakeTestSchema(1, {});
+        const auto to = MakeTestSchema(2, {});
+        const auto counters = MakeSplitterCounters();
+        auto source = BuildTestPortion(from, MakeTestBatch(), {}, counters, EPortionType::Compacted);
+        FinalizeWritePortion(source);
+
+        auto replacement = RunSyncPortion(source, from, to, IStoragesManager::DefaultStorageId, counters);
+        UNIT_ASSERT(replacement);
+        replacement->GetPortionConstructor().MutablePortionConstructor().SetPortionId(2);
+        FinalizeWritePortion(*replacement, TSnapshot(1, 3));
+
+        const auto& portion = replacement->GetPortionResult().GetPortionInfo();
+        UNIT_ASSERT(!portion.IsVisible(TSnapshot(1, 2)));
+        UNIT_ASSERT(portion.IsVisible(TSnapshot(1, 3)));
     }
 }
 
@@ -349,6 +451,182 @@ Y_UNIT_TEST_SUITE(TSyncPortionIndexReuseTests) {
         UNIT_ASSERT_VALUES_UNEQUAL(minMaxIndexData, MinMaxIndexMarker);
         CheckMinMaxIndexValues(schemaTo, minMaxIndexData);
         UNIT_ASSERT_VALUES_EQUAL(GetInplaceIndexData(*syncResult, BloomIndexId), BloomIndexMarker);
+    }
+
+    Y_UNIT_TEST(AbsentColumnMaterializedOnlyWhenFillDiffers) {
+        const auto source = MakeTestSchema(1, {});
+        const auto sameFill = MakeSchemaWithExtraColumn(2, 5, 5);
+        const auto changedFill = MakeSchemaWithExtraColumn(3, 9, 5);
+        const auto batch = MakeTestBatch();
+        const auto splitterCounters = MakeSplitterCounters();
+        auto writePortion = BuildTestPortion(source, batch, {}, splitterCounters);
+        FinalizeWritePortion(writePortion);
+
+        auto same = RunSyncPortion(writePortion, source, sameFill, IStoragesManager::DefaultStorageId, splitterCounters);
+        UNIT_ASSERT(same);
+        FinalizeWritePortion(*same);
+        UNIT_ASSERT(!PortionHasColumn(*same, 3));
+
+        auto changed = RunSyncPortion(writePortion, source, changedFill, IStoragesManager::DefaultStorageId, splitterCounters);
+        UNIT_ASSERT(changed);
+        FinalizeWritePortion(*changed);
+        UNIT_ASSERT(PortionHasColumn(*changed, 3));
+        const auto stored = ReadStoredUint64Column(*changed, changedFill, 3);
+        UNIT_ASSERT(stored);
+        UNIT_ASSERT_VALUES_EQUAL(stored->size(), 3u);
+        for (const auto& value : *stored) {
+            UNIT_ASSERT(value);
+            UNIT_ASSERT_VALUES_EQUAL(*value, 5u);
+        }
+    }
+}
+
+Y_UNIT_TEST_SUITE(TDefaultPortionActualization) {
+    Y_UNIT_TEST(AbsentFillChunksFitChunkIndex) {
+        const ui32 recordsCount = 200000;
+        const auto fill = std::make_shared<arrow::StringScalar>(std::string(1 << 20, 'x'));
+        const auto chunks = ISnapshotSchema::BuildAbsentColumnChunks(arrow::utf8(), fill, recordsCount);
+        UNIT_ASSERT_LE(chunks.size(), (ui64)std::numeric_limits<ui16>::max() + 1);
+        ui64 total = 0;
+        for (auto&& chunk : chunks) {
+            total += chunk->GetRecordsCount();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(total, recordsCount);
+    }
+
+    Y_UNIT_TEST(MultiChunkFillIsMaterialized) {
+        const ui32 recordsCount = 300000;
+        const auto from = MakeSchemaWithExtraColumn(1, 5, 5);
+        const auto to = MakeSchemaWithExtraColumn(2, 9, 5);
+        auto portion = BuildTestPortion(from, MakeTestBatch(recordsCount), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        ui32 chunksCount = 0;
+        for (const auto& record : synced.GetPortionResult().GetRecordsVerified()) {
+            if (record.GetColumnId() == 3) {
+                ++chunksCount;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(chunksCount, 3u);
+        const auto stored = ReadStoredUint64Column(synced, to, 3);
+        UNIT_ASSERT(stored);
+        UNIT_ASSERT_VALUES_EQUAL(stored->size(), recordsCount);
+        for (const auto& value : *stored) {
+            UNIT_ASSERT(value);
+            UNIT_ASSERT_VALUES_EQUAL(*value, 5u);
+        }
+    }
+
+    Y_UNIT_TEST(SameFillStaysAbsent) {
+        const auto from = MakeSchemaWithExtraColumn(1, 5, 5);
+        const auto to = MakeSchemaWithExtraColumn(2, 5, 5);
+        auto portion = BuildTestPortion(from, MakeTestBatch(), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        UNIT_ASSERT(!ReadStoredUint64Column(synced, to, 3));
+    }
+
+    Y_UNIT_TEST(PortionDefaultIsMaterializedNotTargetDefault) {
+        const auto from = MakeSchemaWithExtraColumn(1, 5, 5);
+        const auto to = MakeSchemaWithExtraColumn(2, 9, 5);
+        auto portion = BuildTestPortion(from, MakeTestBatch(), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        const auto stored = ReadStoredUint64Column(synced, to, 3);
+        UNIT_ASSERT(stored);
+        for (const auto& value : *stored) {
+            UNIT_ASSERT_VALUES_EQUAL(*value, 5u);
+        }
+    }
+
+    Y_UNIT_TEST(CreatedDefaultIsMaterializedWhenPortionPredatesColumn) {
+        const auto from = MakeTestSchema(1, {});
+        const auto to = MakeSchemaWithExtraColumn(2, 9, 5);
+        auto portion = BuildTestPortion(from, MakeTestBatch(), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        const auto stored = ReadStoredUint64Column(synced, to, 3);
+        UNIT_ASSERT(stored);
+        for (const auto& value : *stored) {
+            UNIT_ASSERT_VALUES_EQUAL(*value, 5u);
+        }
+    }
+
+    Y_UNIT_TEST(EqualCreatedDefaultStaysAbsent) {
+        const auto from = MakeTestSchema(1, {});
+        const auto to = MakeSchemaWithExtraColumn(2, 5, 5);
+        auto portion = BuildTestPortion(from, MakeTestBatch(), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        UNIT_ASSERT(!ReadStoredUint64Column(synced, to, 3));
+    }
+
+    Y_UNIT_TEST(AddedColumnWithoutDefaultStaysAbsent) {
+        const auto from = MakeTestSchema(1, {});
+        const auto to = MakeSchemaWithExtraColumn(2, std::nullopt, std::nullopt);
+        auto portion = BuildTestPortion(from, MakeTestBatch(), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        UNIT_ASSERT(!ReadStoredUint64Column(synced, to, 3));
+    }
+
+    Y_UNIT_TEST(DropDefaultMaterializesOldFill) {
+        const auto from = MakeSchemaWithExtraColumn(1, 5, 5);
+        const auto to = MakeSchemaWithExtraColumn(2, std::nullopt, 5);
+        auto portion = BuildTestPortion(from, MakeTestBatch(), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        const auto stored = ReadStoredUint64Column(synced, to, 3);
+        UNIT_ASSERT(stored);
+        for (const auto& value : *stored) {
+            UNIT_ASSERT_VALUES_EQUAL(*value, 5u);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitValueSurvivesTargetDefaultChange) {
+        const auto from = MakeSchemaWithExtraColumn(1, 5, 5);
+        const auto to = MakeSchemaWithExtraColumn(2, 99, 5);
+        auto portion = BuildTestPortion(from, MakeBatchWithExtra({ 11, 22, 33 }), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        const auto stored = ReadStoredUint64Column(synced, to, 3);
+        UNIT_ASSERT(stored);
+        UNIT_ASSERT_VALUES_EQUAL(*(*stored)[0], 11u);
+        UNIT_ASSERT_VALUES_EQUAL(*(*stored)[1], 22u);
+        UNIT_ASSERT_VALUES_EQUAL(*(*stored)[2], 33u);
+    }
+
+    Y_UNIT_TEST(ExplicitNullSurvivesTargetDefaultChange) {
+        const auto from = MakeSchemaWithExtraColumn(1, 5, 5);
+        const auto to = MakeSchemaWithExtraColumn(2, 7, 5);
+        auto portion = BuildTestPortion(from, MakeBatchWithExtra({ std::nullopt, std::nullopt, std::nullopt }), {}, MakeSplitterCounters());
+        FinalizeWritePortion(portion);
+        auto synced = SyncChecked(portion, from, to);
+        const auto stored = ReadStoredUint64Column(synced, to, 3);
+        UNIT_ASSERT(stored);
+        for (const auto& value : *stored) {
+            UNIT_ASSERT(!value);
+        }
+    }
+}
+
+Y_UNIT_TEST_SUITE(TDefaultWriteValidation) {
+    Y_UNIT_TEST(NotNullDefaultColumnRejectsExplicitNull) {
+        const auto schema = MakeSchemaWithExtraColumn(1, 5, 5, true);
+        const auto withNull = MakeBatchWithExtra({ 1, std::nullopt, 3 });
+        for (const auto mType :
+            { NEvWrite::EModificationType::Upsert, NEvWrite::EModificationType::Insert, NEvWrite::EModificationType::Replace }) {
+            const auto prepared = schema->PrepareForModification(withNull, mType);
+            UNIT_ASSERT(prepared.IsFail());
+            UNIT_ASSERT_STRING_CONTAINS(prepared.GetErrorMessage(), "null data for not null column 'extra'");
+        }
+        UNIT_ASSERT(schema->PrepareForModification(MakeBatchWithExtra({ 1, 2, 3 }), NEvWrite::EModificationType::Upsert).IsSuccess());
+    }
+
+    Y_UNIT_TEST(NullableDefaultColumnKeepsExplicitNull) {
+        const auto schema = MakeSchemaWithExtraColumn(1, 5, 5);
+        const auto prepared = schema->PrepareForModification(MakeBatchWithExtra({ 1, std::nullopt, 3 }), NEvWrite::EModificationType::Upsert);
+        UNIT_ASSERT_C(prepared.IsSuccess(), prepared.GetErrorMessage());
     }
 }
 

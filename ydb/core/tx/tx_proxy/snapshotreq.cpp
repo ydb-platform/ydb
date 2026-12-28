@@ -1,12 +1,12 @@
 #include "proxy.h"
 #include "resolvereq.h"
 
-#include <ydb/core/tx/long_tx_service/public/events.h>
-#include <ydb/core/tx/datashard/datashard.h>
-
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/protos/change_exchange.pb.h>
+#include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/long_tx_service/public/events.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -61,7 +61,7 @@ private:
 
 private:
     void Die(const TActorContext &ctx) override {
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         TActor::Die(ctx);
     }
@@ -158,7 +158,7 @@ public:
 
         // Schedule execution timeout
         {
-            THolder<IEventHandle> wakeupEv = MakeHolder<IEventHandle>(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup());
+            THolder<IEventHandle> wakeupEv = THolder(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
             ExecTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
 
             CreateLongTimer(ctx, ExecTimeoutPeriod, wakeupEv, AppData(ctx)->SystemPoolId, ExecTimeoutCookieHolder.Get());
@@ -230,7 +230,7 @@ public:
     void TryToInvalidateTable(TTableId tableId, const TActorContext& ctx) {
         const bool notYetInvalidated = InvalidatedTables.insert(tableId).second;
         if (notYetInvalidated) {
-            ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(tableId, TActorId()));
+            ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(tableId, TActorId()));
         }
     }
 
@@ -270,10 +270,22 @@ public:
 
         TxProxyMon->TxPrepareResolveHgram->Collect((WallClockResolved - WallClockResolveStarted).MicroSeconds());
 
+        const auto& params = Request->Record.GetTransaction().GetCreateVolatileSnapshot();
         bool hasColumnTable = false;
         for (const auto& entry : msg->Tables) {
             // N.B. we create all keys as a read operation
             ui32 access = 0;
+            if (params.HasChecksumCheckpoint()) {
+                const auto& meta = params.GetChecksumCheckpoint().GetMeta();
+                if (!AppData(ctx)->FeatureFlags.GetEnableAsyncReplicationChecksumCheck() || params.TablesSize() != 1 ||
+                    params.GetTables(0).HasKeyRange() || entry.Kind != NSchemeCache::TSchemeCacheNavigate::KindTable ||
+                    TPathId::FromProto(meta.GetTableId()) != entry.KeyDescription->TableId.PathId) {
+                    IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR, "Invalid checksum publication target"));
+                    ReportStatus(TEvTxUserProxy::TResultStatus::ResolveError, NKikimrIssues::TStatusIds::SCHEME_ERROR, true, ctx);
+                    return Die(ctx);
+                }
+                access = NACLib::DescribeSchema | NACLib::SelectRow | NACLib::AlterSchema;
+            }
             switch (entry.KeyDescription->RowOperation) {
                 case TKeyDesc::ERowOperation::Update:
                     access |= NACLib::EAccessRights::UpdateRow;
@@ -354,7 +366,7 @@ public:
                 // The request includes only OLAP tables, need to get the snaphost from Long Tx service
                 auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
                 TString database = Request->Record.GetDatabaseName();
-                Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(database));
+                Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(database));
 
                 return Become(&TThis::StateWaitLongTxSnaphost);
             }
@@ -369,8 +381,6 @@ public:
 
         SelectedCoordinator = SelectCoordinator(msg->FindDomainInfo(), ctx);
 
-        const auto& params = Request->Record.GetTransaction().GetCreateVolatileSnapshot();
-
         for (auto& kv : PerShardStates) {
             ui64 shardId = kv.first;
             auto& state = kv.second;
@@ -383,14 +393,19 @@ public:
             auto path = tableId.PathId;
 
             NKikimrTxDataShard::TSnapshotTransaction tx;
-            auto* op = tx.MutableCreateVolatileSnapshot();
-            op->SetOwnerId(path.OwnerId);
-            op->SetPathId(path.LocalPathId);
-            if (params.HasName()) {
-                op->SetName(params.GetName());
-            }
-            if (params.HasTimeoutMs()) {
-                op->SetTimeoutMs(params.GetTimeoutMs());
+            if (params.HasChecksumCheckpoint()) {
+                *tx.MutableChecksumCheckpoint() = params.GetChecksumCheckpoint();
+                state.AffectedFlags |= TPerShardState::AffectedWrite;
+            } else {
+                auto* op = tx.MutableCreateVolatileSnapshot();
+                op->SetOwnerId(path.OwnerId);
+                op->SetPathId(path.LocalPathId);
+                if (params.HasName()) {
+                    op->SetName(params.GetName());
+                }
+                if (params.HasTimeoutMs()) {
+                    op->SetTimeoutMs(params.GetTimeoutMs());
+                }
             }
 
             const TString txBody = tx.SerializeAsString();
@@ -544,7 +559,7 @@ public:
                 ExtractDatashardErrors(record);
                 CancelProposal(shardId);
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
-                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
                 TxProxyMon->TxResultError->Inc();
                 return HandlePrepareErrors(ev, ctx);
             case NKikimrTxDataShard::TEvProposeTransactionResult::ABORTED:
@@ -585,6 +600,7 @@ public:
                 TxProxyMon->TxResultCancelled->Inc();
                 return Die(ctx);
             case NKikimrTxDataShard::TEvProposeTransactionResult::BAD_REQUEST:
+                CancelProposal();
                 state.Status = TPerShardState::EStatus::Error;
                 ExtractDatashardErrors(record);
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::WrongRequest, NKikimrIssues::TStatusIds::BAD_REQUEST, true, ctx);
@@ -626,7 +642,7 @@ public:
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardUnknown, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         }
 
-        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
         TxProxyMon->ClientConnectedError->Inc();
         return HandlePrepareErrors(ev, ctx);
     }
@@ -1129,7 +1145,7 @@ private:
 
 private:
     void Die(const TActorContext &ctx) override {
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         TActor::Die(ctx);
     }
@@ -1194,7 +1210,7 @@ public:
 
         // Schedule execution timeout
         {
-            THolder<IEventHandle> wakeupEv = MakeHolder<IEventHandle>(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup());
+            THolder<IEventHandle> wakeupEv = THolder(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
             ExecTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
 
             CreateLongTimer(ctx, ExecTimeoutPeriod, wakeupEv, AppData(ctx)->SystemPoolId, ExecTimeoutCookieHolder.Get());
@@ -1272,7 +1288,7 @@ public:
     void TryToInvalidateTable(TTableId tableId, const TActorContext& ctx) {
         const bool notYetInvalidated = InvalidatedTables.insert(tableId).second;
         if (notYetInvalidated) {
-            ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(tableId, TActorId()));
+            ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(tableId, TActorId()));
         }
     }
 

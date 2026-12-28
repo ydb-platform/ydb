@@ -83,7 +83,7 @@ void TUdfStoreInitializer::AdvanceInitStep() {
             InitStep_ = EInitStep::ModuleChunks;
             break;
         case EInitStep::ModuleChunks:
-            InitStep_ = EInitStep::KvVolume;
+            InitStep_ = EnableUnsafeNativeUdf ? EInitStep::KvVolume : EInitStep::Done;
             break;
         case EInitStep::KvVolume:
             InitStep_ = EInitStep::Done;

@@ -101,7 +101,7 @@ namespace NKikimr {
         if (!items.empty()) {
             const TInstant deadline = now + TDuration::Minutes(2);
             const ui64 cookie = ++LastRestoreCookie;
-            Send(ScrubCtx->SkeletonId, new TEvRestoreCorruptedBlob(deadline, std::move(items), true, false), 0, cookie);
+            Send(ScrubCtx->SkeletonId, NActors::NewEvent<TEvRestoreCorruptedBlob>(deadline, std::move(items), true, false), 0, cookie);
             return cookie;
         } else {
             return 0;
@@ -144,7 +144,7 @@ namespace NKikimr {
         }
 
         if (UnreadableBlobs.empty()) { // all blobs found so far are repaired
-            Send(ScrubCtx->SkeletonId, new TEvReportScrubStatus(false));
+            Send(ScrubCtx->SkeletonId, NActors::NewEvent<TEvReportScrubStatus>(false));
         } else if (!GenerateRestoreCorruptedBlobQueryScheduled) { // retry in some time
             TInstant when = TInstant::Max();
             for (const auto& [blobId, data] : UnreadableBlobs) {
@@ -153,8 +153,8 @@ namespace NKikimr {
                 }
             }
             if (when != TInstant::Max()) {
-                GetActorSystem()->Schedule(when, new IEventHandle(ScrubCtx->SkeletonId, SelfActorId,
-                    new TEvTakeHullSnapshot(false)));
+                GetActorSystem()->Schedule(when, IEventHandle::Create(ScrubCtx->SkeletonId, SelfActorId,
+                    NActors::NewEvent<TEvTakeHullSnapshot>(false)));
                 GenerateRestoreCorruptedBlobQueryScheduled = true;
             }
         }
@@ -189,8 +189,7 @@ namespace NKikimr {
             ++it;
 
             bool keepData = false;
-            if (iter.Seek(id); iter.Valid() && iter.GetCurKey().LogoBlobID() == id) {
-                iter.PutToMerger(&merger);
+            if (iter.PutExactToMerger(id, &merger)) {
                 merger.Finish();
                 keepData = barriers.Keep(id, merger.GetMemRec(), {}, snap.HullCtx->AllowKeepFlags,
                     true /*allowGarbageCollection*/).KeepData;

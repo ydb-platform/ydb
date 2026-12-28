@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 namespace NKikimr {
@@ -7,8 +8,17 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpSort) {
-    Y_UNIT_TEST(ReverseOptimized) {
-        TKikimrRunner kikimr;
+    void CheckReverseRead(const NJson::TJsonValue& read, bool newRbo) {
+        UNIT_ASSERT(read.IsDefined());
+        if (newRbo) {
+            UNIT_ASSERT_VALUES_EQUAL(read["SortDirection"].GetStringSafe(), "desc");
+        } else {
+            UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ReverseOptimized, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -29,8 +39,7 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan"); // without `Sort`
         UNIT_ASSERT(node.IsDefined());
         auto read = FindPlanNodeByKv(node, "Name", "TableFullScan");
-        UNIT_ASSERT(read.IsDefined());
-        UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+        CheckReverseRead(read, NewRbo);
         {
             auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
             UNIT_ASSERT(result.IsSuccess());
@@ -110,8 +119,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(ReverseOptimizedWithPredicate) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReverseOptimizedWithPredicate, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -133,8 +142,7 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         auto node = FindPlanNodeByKv(plan, "Node Type", "TableRangeScan"); // without `Sort`
         UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
         auto read = FindPlanNodeByKv(node, "Name", "TableRangeScan");
-        UNIT_ASSERT(read.IsDefined());
-        UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+        CheckReverseRead(read, NewRbo);
         {
             auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
             UNIT_ASSERT(result.IsSuccess());
@@ -145,8 +153,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(ReverseFirstKeyOptimized) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReverseFirstKeyOptimized, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -168,8 +176,7 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan"); // without `Sort`
             UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
             auto read = FindPlanNodeByKv(node, "Name", "TableFullScan");
-            UNIT_ASSERT(read.IsDefined());
-            UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+            CheckReverseRead(read, NewRbo);
         }
 
         {
@@ -183,8 +190,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(ReverseMixedOrderNotOptimized) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReverseMixedOrderNotOptimized, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -203,9 +210,21 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(result.GetPlan(), &plan, true);
             Cout << plan;
-            auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
-            UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
-            UNIT_ASSERT(!node.GetMapSafe().contains("Reverse"));
+            if (NewRbo) {
+                auto read = FindPlanNodeByKv(plan, "Name", "TableFullScan");
+                UNIT_ASSERT_C(read.IsDefined() && !read.Has("SortDirection"), result.GetPlan());
+                auto sort = FindPlanNodeByKv(plan, "Name", "TopSort");
+                const auto& keys = sort["TopSortBy"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(keys[0]["Column"].GetStringSafe(), "/Root/Test.Group");
+                UNIT_ASSERT(!keys[0]["Ascending"].GetBooleanSafe());
+                UNIT_ASSERT_VALUES_EQUAL(keys[1]["Column"].GetStringSafe(), "/Root/Test.Name");
+                UNIT_ASSERT(keys[1]["Ascending"].GetBooleanSafe());
+            } else {
+                auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
+                UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
+                UNIT_ASSERT(!node.GetMapSafe().contains("Reverse"));
+            }
         }
 
         {
@@ -219,8 +238,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(ReverseRangeOptimized) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReverseRangeOptimized, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -243,8 +262,7 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             auto node = FindPlanNodeByKv(plan, "Node Type", "TableRangeScan");
             UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
             auto read = FindPlanNodeByKv(node, "Name", "TableRangeScan");
-            UNIT_ASSERT(read.IsDefined());
-            UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+            CheckReverseRead(read, NewRbo);
         }
 
         {
@@ -257,8 +275,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(ReverseLimitOptimized) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReverseLimitOptimized, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -283,8 +301,10 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
             UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
             auto read = FindPlanNodeByKv(node, "Name", "TableFullScan");
-            UNIT_ASSERT(read.IsDefined());
-            UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+            CheckReverseRead(read, NewRbo);
+            if (NewRbo) {
+                UNIT_ASSERT_VALUES_EQUAL(read["Limit"].GetStringSafe(), "1");
+            }
             auto limit = FindPlanNodeByKv(plan, "Name", "Limit");
             UNIT_ASSERT(limit.IsDefined());
             UNIT_ASSERT(limit.GetMapSafe().contains("Limit"));
@@ -299,8 +319,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(ReverseRangeLimitOptimized) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReverseRangeLimitOptimized, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -325,8 +345,10 @@ Y_UNIT_TEST_SUITE(KqpSort) {
 
             UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
             auto read = FindPlanNodeByKv(node, "Name", "TableRangeScan");
-            UNIT_ASSERT(read.IsDefined());
-            UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+            CheckReverseRead(read, NewRbo);
+            if (NewRbo) {
+                UNIT_ASSERT_VALUES_EQUAL(read["Limit"].GetStringSafe(), "1");
+            }
 
             UNIT_ASSERT_C(result.GetAst().contains("'\"ItemsLimit\""), result.GetAst());
         }
@@ -340,8 +362,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(ReverseEightShardOptimized) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReverseEightShardOptimized, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -366,8 +388,7 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
             UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
             auto read = FindPlanNodeByKv(node, "Name", "TableFullScan");
-            UNIT_ASSERT(read.IsDefined());
-            UNIT_ASSERT(read.GetMapSafe().contains("Reverse"));
+            CheckReverseRead(read, NewRbo);
         }
 
         {
@@ -386,8 +407,24 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(TopSortParameter) {
-        TKikimrRunner kikimr;
+    void CheckRangeTopSort(const NJson::TJsonValue& plan, bool newRbo) {
+        const auto read = FindPlanNodeByKv(plan, newRbo ? "Name" : "Node Type", "TableRangeScan");
+        UNIT_ASSERT_C(read.IsDefined(), plan);
+        if (newRbo) {
+            UNIT_ASSERT_VALUES_EQUAL(read["ReadRanges"][0].GetStringSafe(), "[{Key: $minKey}, {Key: +∞})");
+            const auto sort = FindPlanNodeByKv(plan, "Name", "TopSort");
+            UNIT_ASSERT_C(sort.IsDefined(), plan);
+            const auto& keys = sort["TopSortBy"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(keys[0]["Column"].GetStringSafe(), "/Root/EightShard.Data");
+            UNIT_ASSERT(keys[0]["Ascending"].GetBooleanSafe());
+            UNIT_ASSERT_VALUES_EQUAL(keys[1]["Column"].GetStringSafe(), "/Root/EightShard.Key");
+            UNIT_ASSERT(!keys[1]["Ascending"].GetBooleanSafe());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TopSortParameter, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -411,8 +448,7 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(result.GetPlan(), &plan, true);
             Cout << plan;
-            auto node = FindPlanNodeByKv(plan, "Node Type", "TableRangeScan");
-            UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
+            CheckRangeTopSort(plan, NewRbo);
         }
 
         {
@@ -441,8 +477,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(TopSortExpr) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(TopSortExpr, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -466,8 +502,7 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(result.GetPlan(), &plan, true);
             Cout << plan;
-            auto node = FindPlanNodeByKv(plan, "Node Type", "TableRangeScan");
-            UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
+            CheckRangeTopSort(plan, NewRbo);
         }
 
         {
@@ -496,8 +531,13 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(TopSortExprPk) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(TopSortExprPk, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -533,8 +573,10 @@ Y_UNIT_TEST_SUITE(KqpSort) {
                     .Build()
                 .Build();
 
-            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
-            UNIT_ASSERT(result.IsSuccess());
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            AssertTableReads(result, "/Root/EightShard", 8);
 
             CompareYson(R"([
                 [[1];[401u];["Value1"]];
@@ -990,8 +1032,8 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(TopParameterFilter) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(TopParameterFilter, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -1016,9 +1058,10 @@ Y_UNIT_TEST_SUITE(KqpSort) {
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(result.GetPlan(), &plan, true);
             Cout << plan;
-            auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
+            auto node = FindPlanNodeByKv(plan, NewRbo ? "Name" : "Node Type", "TableFullScan");
             UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
-            node = FindPlanNodeByKv(plan, "Node Type", "Limit-Filter");
+            node = FindPlanNodeByKv(plan, "Node Type", NewRbo ? "Limit-Filter-TableFullScan" : "Limit-Filter");
+            UNIT_ASSERT_C(node.IsDefined(), result.GetPlan());
             auto limit = FindPlanNodeByKv(node, "Limit", "Min(1001,$limit)");
             UNIT_ASSERT(limit.IsDefined());
         }
@@ -1053,6 +1096,46 @@ Y_UNIT_TEST_SUITE(KqpSort) {
 
             UNIT_ASSERT_NO_DIFF(ReformatYson(expected), actual);
         }
+    }
+
+    Y_UNIT_TEST_QUAD(LimitComputedFromSharedRead, Ordered, Offset) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetQueryClient();
+        const TString query = TStringBuilder() << R"(
+            DECLARE $pageSize AS Uint64;
+            $rows = SELECT Key FROM EightShard WHERE Key > 1ul;
+            $page = SELECT Key FROM $rows ORDER BY Key LIMIT $pageSize;
+            $count = SELECT COUNT(*) FROM $page;
+            SELECT Key FROM $rows
+        )" << (Ordered ? " ORDER BY Key DESC" : "") << " LIMIT $count" << (Offset ? " OFFSET 1" : "");
+
+        for (ui64 pageSize : {0, 2, 24}) {
+            const auto params = TParamsBuilder().AddParam("$pageSize").Uint64(pageSize).Build().Build();
+            const auto result = db.ExecuteQuery(query, NQuery::TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto& rows = result.GetResultSet(0);
+            // EightShard contains 24 rows, so skipping one leaves at most 23.
+            UNIT_ASSERT_VALUES_EQUAL(rows.RowsCount(), Offset && pageSize == 24 ? 23 : pageSize);
+            if (Ordered && pageSize == 2) {
+                CompareYson(Offset ? "[[[802u]];[[801u]]]" : "[[[803u]];[[802u]]]", FormatResultSetYson(rows));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LimitComputedFromSharedReadBeforeSum) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetQueryClient();
+        const auto result = db.ExecuteQuery(R"(
+            $rows = SELECT Key FROM EightShard WHERE Key > 1ul;
+            $page = SELECT Key FROM $rows ORDER BY Key LIMIT 2;
+            $count = SELECT COUNT(*) FROM $page;
+            $items = PROCESS $rows;
+            $rank = ($row) -> (AsTuple($row.Key % 100u, $row.Key));
+            SELECT SUM(Key) FROM AS_TABLE(ListTopAsc($items, $count ?? 0ul, $rank));
+        )", NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        // Keys 101 and 201 are the first two with the smallest remainder.
+        CompareYson("[[[302u]]]", FormatResultSetYson(result.GetResultSet(0)));
     }
 
     // KIKIMR-11523

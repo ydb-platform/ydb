@@ -10,7 +10,7 @@ namespace NKikimr {
     // TVDiskIncarnationGuid
     // For every incarnation of VDisk there is an instance of TVDiskIncarnationGuid,
     // that is used for metadata sync of the Hull database.
-    // Other words, every type VDisk is formatted (i.e. PDisk under VDisk),
+    // In other words, every time the PDisk underlying the VDisk is formatted,
     // a new TVDiskIncarnationGuid is generated.
     ////////////////////////////////////////////////////////////////////////////
     struct TVDiskIncarnationGuid {

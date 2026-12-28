@@ -268,6 +268,10 @@ public:
         const TGetMasterConsistentStateOptions& options),
         (override));
 
+    MOCK_METHOD(TFuture<TSequoiaSnapshotCutoff>, CaptureSequoiaSnapshotCutoff, (
+        const TCaptureSequoiaSnapshotCutoffOptions& options),
+        (override));
+
     MOCK_METHOD(TFuture<void>, ExitReadOnly, (
         NHydra::TCellId cellId,
         const TExitReadOnlyOptions& options),

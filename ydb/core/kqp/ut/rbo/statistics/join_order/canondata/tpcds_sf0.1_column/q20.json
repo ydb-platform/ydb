@@ -7,7 +7,7 @@
         "args":
           [
             {
-              "op_name":"InnerJoin (BlockHash)",
+              "op_name":"HashShuffle",
               "args":
                 [
                   {
@@ -15,18 +15,24 @@
                     "args":
                       [
                         {
-                          "op_name":"TableFullScan",
-                          "table":"catalog_sales"
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"catalog_sales"
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"date_dim"
+                              }
+                            ]
                         },
                         {
                           "op_name":"TableFullScan",
-                          "table":"date_dim"
+                          "table":"item"
                         }
                       ]
-                  },
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"item"
                   }
                 ]
             }

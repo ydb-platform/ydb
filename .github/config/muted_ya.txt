@@ -99,6 +99,7 @@ ydb/mvp/oidc_proxy/ut Mvp.OidcWhoamiForward307
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.GetAllStartPartitionSessions
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.WriteSessionSwitchDatabases
 ydb/public/sdk/cpp/src/client/topic/ut Describe.DescribePartitionPermissions
+ydb/public/sdk/cpp/src/client/topic/ut ReaderMetrics.StopPublishesWhatWasRecordedInTheCoolDown
 ydb/public/sdk/cpp/src/client/topic/ut TResetOffsetSdkTests.ResetLatestAllPartitionsCommitted
 ydb/public/sdk/cpp/src/client/topic/ut TopicDurationHistogram.FinalPassTakesSamplesRecordedBehindAWaitingBatch
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration

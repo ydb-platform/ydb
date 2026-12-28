@@ -814,9 +814,9 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
             if item.get("State") != "Active" or int(item.get("FollowerId", 0)):
                 continue
             tablet_id = int(item["TabletId"])
-            tablet = dict(type=item["Type"], node=node.node_id, generation=int(item["Generation"]))
-            if tablet_id not in found or found[tablet_id]["generation"] < tablet["generation"]:
-                found[tablet_id] = tablet
+            leader = dict(type=item["Type"], node=node.node_id, generation=int(item["Generation"]))
+            if tablet_id not in found or found[tablet_id]["generation"] < leader["generation"]:
+                found[tablet_id] = leader
         return found
 
     def read_log(self, node, since, generation, lost_groups):
@@ -857,16 +857,16 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
             first_errors.extend((at - since).total_seconds() for at in first.values())
             intervals.extend((applied - at).total_seconds() for at in first.values() if at <= applied)
         restarted = []
-        for tablet_id, tablet in sorted(before.items()):
-            if after[tablet_id]["generation"] != tablet["generation"]:
+        for tablet_id, leader in sorted(before.items()):
+            if after[tablet_id]["generation"] != leader["generation"]:
                 deaths = [reason for _, reason in sorted(reasons.get(tablet_id, []))]
-                restarted.append(dict(tablet=tablet_id, type=tablet["type"], before=tablet, after=after[tablet_id],
+                restarted.append(dict(tablet=tablet_id, type=leader["type"], before=leader, after=after[tablet_id],
                                       first_reason=deaths[0] if deaths else "unknown", reasons=dict(Counter(deaths))))
         return dict(
             fault=fault,
-            survivor_leaders=dict(Counter(tablet["type"] for tablet in before.values())),
-            restarted=dict(Counter(tablet["type"] for tablet in restarted)),
-            first_reasons=dict(Counter(tablet["first_reason"] for tablet in restarted)),
+            survivor_leaders=dict(Counter(leader["type"] for leader in before.values())),
+            restarted=dict(Counter(leader["type"] for leader in restarted)),
+            first_reasons=dict(Counter(leader["first_reason"] for leader in restarted)),
             pile_errors=dict(requests),
             proxies_with_errors=len(first_errors),
             first_error_seconds=min(first_errors, default=None),

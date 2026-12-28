@@ -27,7 +27,7 @@ public:
         }
 
         return Runtime.Register(NTxProxy::CreateUploadColumnBuild(UploadReplyTo, "/Root", "/Root/Table", std::move(types), std::move(rows),
-            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn, sourceTabletId}));
+            NTxProxy::TColumnBuildTarget{BuildId, {ValueColumn}, sourceTabletId}));
     }
 
     TEvTxUserProxy::TEvUploadRowsResponse::TPtr WaitUploadActorResponse() {

@@ -651,9 +651,6 @@ struct TUserTable : public TThrRefBase {
     // Returns whether a column became visible.
     bool FinishColumnBuilding();
     bool PublishGeneratedColumns(TConstArrayRef<ui32> columnIds, ui64 buildIndexId);
-    bool PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
-        return PublishGeneratedColumns({columnId}, buildIndexId);
-    }
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;

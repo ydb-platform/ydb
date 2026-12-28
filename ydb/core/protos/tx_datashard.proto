@@ -593,9 +593,8 @@ message TInitiateBuildIndex {
 
     optional NKikimrSchemeOp.TIndexDescription IndexDescription = 4;
     optional uint64 BuildIndexId = 5;
-    optional uint32 BuildColumnId = 6;
-    // For a group of at least two STORED generated columns. Mutually exclusive with BuildColumnId.
-    repeated uint32 BuildColumnIds = 7;
+    // Targets of a STORED generated column build.
+    repeated uint32 BuildColumnIds = 6;
 }
 
 message TPrepareIndexValidation {
@@ -619,9 +618,8 @@ message TFinalizeBuildIndex {
     // Additional snapshot to remove in the same transaction (vector index delta scan).
     optional uint64 ExtraSnapshotStep = 7;
     optional uint64 ExtraSnapshotTxId = 8;
-    optional uint32 BuildColumnId = 9;
-    // For a group of at least two STORED generated columns. Mutually exclusive with BuildColumnId.
-    repeated uint32 BuildColumnIds = 10;
+    // Targets of a STORED generated column build.
+    repeated uint32 BuildColumnIds = 9;
 }
 
 message TDropIndexNotice {
@@ -1295,7 +1293,7 @@ message TFencedRowsToLoad {
 message TEvUploadRowsRequest {
     message TFillIfUnset {
         optional uint64 BuildIndexId = 1;
-        // Groups omit ColumnId and use the ordered RowScheme.ValueColumnIds.
+        // Legacy target. The ordered targets are in RowScheme.ValueColumnIds.
         optional uint32 ColumnId = 2;
     }
 

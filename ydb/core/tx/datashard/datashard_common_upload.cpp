@@ -169,24 +169,23 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const bool fillIfUnset = record.HasFillIfUnset();
 
     const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
-    const auto& fillTarget = record.GetFillIfUnset();
-    const bool groupedFill = fillIfUnset && !fillTarget.HasColumnId() && valueIds.size() >= 2;
-
-    if (fillIfUnset && (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow
-        || (!groupedFill && valueIds.size() != 1))) {
-        SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
-        return true;
-    }
-
     if (fillIfUnset) {
-        const ui64 buildIndexId = fillTarget.GetBuildIndexId();
-        const ui32 columnId = fillTarget.GetColumnId();
-        const auto* column = tableInfo.Columns.FindPtr(columnId);
-        const bool matchesTarget = groupedFill
-            ? tableInfo.MatchesGeneratedColumnBuild(valueIds, buildIndexId)
-            : columnId && valueIds.Get(0) == columnId && column && column->MatchesActiveBuild(buildIndexId)
-                && (!column->IsStoredGenerated || tableInfo.MatchesGeneratedColumnBuild(valueIds, buildIndexId));
-        if (!matchesTarget) {
+        const auto& target = record.GetFillIfUnset();
+        if (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow || valueIds.empty()
+            || (target.HasColumnId() && valueIds.size() != 1))
+        {
+            SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
+            return true;
+        }
+
+        const auto buildId = target.GetBuildIndexId();
+        const auto firstId = valueIds.Get(0);
+        const auto* firstColumn = tableInfo.Columns.FindPtr(firstId);
+        const bool legacyOrdinaryFill = target.HasColumnId() && firstColumn && !firstColumn->IsStoredGenerated
+            && firstColumn->MatchesActiveBuild(buildId);
+        if ((target.HasColumnId() && target.GetColumnId() != firstId)
+            || (!legacyOrdinaryFill && !tableInfo.MatchesGeneratedColumnBuild(valueIds, buildId)))
+        {
             SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Generated-column build is no longer active for these columns");
             return true;
         }
@@ -245,7 +244,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         }
     }
 
-    if (groupedFill) {
+    if (fillIfUnset) {
         // Validate the entire batch before making any edits. An error reply
         // commits this transaction, including any earlier writes.
         TVector<TCell> keys;
@@ -332,10 +331,6 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 // in upsert if exists mode we must be sure that we insert only existing rows.
                 continue;
             }
-            if (fillIfUnset && !groupedFill && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
-                // An explicit NULL counts as a value already written.
-                continue;
-            }
         }
 
         if (auto error = CheckUploadValueSizeLimit(valueCells.GetCells())) {
@@ -346,6 +341,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         value.clear();
         for (size_t vi = 0; vi < valueCols.size(); ++vi) {
             if (fillIfUnset && rowState.GetCellOp(vi) != NTable::ECellOp::Empty) {
+                // An explicit NULL counts as a value already written.
                 continue;
             }
             const auto& [id, type] = valueCols[vi];

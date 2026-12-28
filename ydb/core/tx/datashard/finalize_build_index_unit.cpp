@@ -58,10 +58,7 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
-        const auto columnId = params.GetBuildColumnId();
-        const TConstArrayRef<ui32> columnIds = params.HasBuildColumnId()
-            ? TConstArrayRef<ui32>(&columnId, 1)
-            : TConstArrayRef<ui32>(params.GetBuildColumnIds());
+        const auto& columnIds = params.GetBuildColumnIds();
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
         if (columnIds.empty() && params.HasOutcome() && params.GetOutcome().HasApply()) {

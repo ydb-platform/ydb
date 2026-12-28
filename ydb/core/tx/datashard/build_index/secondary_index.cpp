@@ -553,7 +553,7 @@ public:
                          const TIndexBuildScanSettings& scanSettings)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings, true)
         , Config(AppData()->DataShardConfig.GetGeneratedColumnBuild()) {
-        ColumnBuild.emplace(buildIndexId, TVector<ui32>{}, dataShardId);
+        ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, {}, dataShardId};
 
         if (!Config.GetMaxInputRowBytes() || !Config.GetMaxResultRowBytes()
             || Config.GetProgramMemoryLimitBytes() < static_cast<ui64>(columnBuildSettings.columnSize())) {

@@ -161,6 +161,8 @@ std::vector<NSubColumns::TSplittedJsonPath> BuildResolvedPathsByIndex(const NSub
 std::shared_ptr<arrow::Array> TSubColumnsArray::BuildBJsonArray(const TColumnConstructionContext& context) const {
     const auto columnsPaths = BuildResolvedPathsByIndex(ColumnsData.GetStats());
     const auto othersPaths = BuildResolvedPathsByIndex(OthersData.GetStats());
+    const auto columnsMarkerIndex = ColumnsData.GetStats().GetExactKeyIndexOptional(NSubColumns::TDataBuilder::EmptyObjectMarkerKey);
+    const auto othersMarkerIndex = OthersData.GetStats().GetExactKeyIndexOptional(NSubColumns::TDataBuilder::EmptyObjectMarkerKey);
     auto it = BuildUnorderedIterator();
     auto builder = NArrow::MakeBuilder(GetDataType());
     const ui32 start = context.GetStartIndex().value_or(0);
@@ -175,12 +177,20 @@ std::shared_ptr<arrow::Array> TSubColumnsArray::BuildBJsonArray(const TColumnCon
         }
         it.SkipRecordTo(recordIndex);
         TJsonRestorer value;
+        const NSubColumns::TSplittedJsonPath* markerPath = nullptr;
         auto onStartRecord = [&](const ui32 index) {
             YDB_LOG_VERIFY_OR_THROW(recordIndex == index,
                 {"count", recordIndex},
                 {"index", index});
         };
         auto onFinishRecord = [&]() {
+            if (markerPath) {
+                if (value.IsNull()) {
+                    value.SetEmptyObject();
+                } else {
+                    value.SetValueByPath(*markerPath, NJson::TJsonValue(NJson::JSON_MAP));
+                }
+            }
             if (value.IsNull()) {
                 TStatusValidator::ValidateOrThrow(builder->AppendNull());
             } else {
@@ -194,11 +204,13 @@ std::shared_ptr<arrow::Array> TSubColumnsArray::BuildBJsonArray(const TColumnCon
         };
 
         auto onRecordKV = [&](const ui32 index, const NJson::TJsonValue& jsonValue, const bool isColumn) {
-            if (isColumn) {
-                addValueToJson(columnsPaths[index], jsonValue);
-            } else {
-                addValueToJson(othersPaths[index], jsonValue);
+            const auto& path = isColumn ? columnsPaths[index] : othersPaths[index];
+            const auto& markerIndex = isColumn ? columnsMarkerIndex : othersMarkerIndex;
+            if (markerIndex == index && jsonValue.IsMap() && jsonValue.GetMap().empty()) {
+                markerPath = &path;
+                return;
             }
+            addValueToJson(path, jsonValue);
         };
         it.ReadRecord(recordIndex, onStartRecord, onRecordKV, onFinishRecord);
     }
@@ -225,6 +237,10 @@ bool TJsonRestorer::IsNull() const {
 
 const NJson::TJsonValue& TJsonRestorer::GetResult() const {
     return Result;
+}
+
+void TJsonRestorer::SetEmptyObject() {
+    Result.SetType(NJson::JSON_MAP);
 }
 
 void TJsonRestorer::SetValueByPath(const NSubColumns::TSplittedJsonPath& path, const NJson::TJsonValue& jsonValue) {

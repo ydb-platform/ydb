@@ -112,6 +112,20 @@ public:
         return *nullBinaryJson;
     }
 
+    static constexpr std::string_view EmptyObjectMarkerKey = "$";
+
+    static bool IsEmptyObjectMarkerKey(const std::string_view key) {
+        return key == EmptyObjectMarkerKey;
+    }
+
+    static const NBinaryJson::TBinaryJson& GetEmptyObjectBinaryJson() {
+        const static auto res = NBinaryJson::SerializeToBinaryJson("{}", false);
+        const static auto emptyObjectBinaryJson = std::get_if<NBinaryJson::TBinaryJson>(&res);
+        YDB_LOG_VERIFY_OR_THROW(emptyObjectBinaryJson);
+
+        return *emptyObjectBinaryJson;
+    }
+
     static const TString& GetNullString() {
         const static TString nullString = "NULL";
         return nullString;

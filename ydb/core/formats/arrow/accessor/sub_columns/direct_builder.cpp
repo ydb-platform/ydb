@@ -42,12 +42,16 @@ void TColumnElements::BuildDictionaryAccessor(const ui32 recordsCount, const EVa
 std::shared_ptr<TSubColumnsArray> TDataBuilder::Finish() {
     std::map<ui64, std::vector<TColumnElements*>> elementsBySize;
     ui64 sumSize = 0;
+    std::vector<TColumnElements*> columnElements;
+    std::vector<TColumnElements*> otherElements;
     for (auto&& i : Elements) {
+        if (IsEmptyObjectMarkerKey(i.second.GetKeyName())) {
+            otherElements.emplace_back(&i.second);
+            continue;
+        }
         elementsBySize[i.second.GetDataSize()].emplace_back(&i.second);
         sumSize += i.second.GetDataSize();
     }
-    std::vector<TColumnElements*> columnElements;
-    std::vector<TColumnElements*> otherElements;
     TSettings::TColumnsDistributor distributor = Settings.BuildDistributor(sumSize, CurrentRecordIndex);
     for (auto rIt = elementsBySize.rbegin(); rIt != elementsBySize.rend(); ++rIt) {
         for (auto&& i : rIt->second) {

@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/accessor/sub_columns/accessor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/settings.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/ut_common/ut_helpers.h>
 #include <ydb/core/tx/columnshard/counters/indexation.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction/abstract/merger.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction/common/context.h>
@@ -266,5 +267,35 @@ Y_UNIT_TEST_SUITE(SubColumnsCompaction) {
         UNIT_ASSERT_VALUES_EQUAL(merged->GetColumnsData().GetStats().GetColumnNameString(0), R"("a"."b")");
         UNIT_ASSERT_VALUES_EQUAL(
             RenderDocs(merged), RenderDocs(BuildChunk({ flatDocs[0], flatDocs[1], nestedDocs[0], nestedDocs[1] }, settings)));
+    }
+
+    Y_UNIT_TEST(EmptyRootObject) {
+        const std::vector<TString> docs = { "{}", R"({"$":1})", R"({"$":{}})", R"({"a":"xxxxxxxxxxxxxxxx"})", "{}" };
+        const TString expected = R"({};{"$":1};{"$":{}};{"a":"xxxxxxxxxxxxxxxx"};{};)";
+        for (const ui32 columnsLimit : { 0u, 1u, 1024u }) {
+            auto settings = MakeSettings();
+            settings.SetColumnsLimit(columnsLimit);
+            auto chunk = BuildChunk(docs, settings);
+            auto once = MergeChunks({ chunk, chunk }, settings);
+            UNIT_ASSERT_VALUES_EQUAL(RenderDocs(once), expected + expected);
+            auto twice = MergeChunks({ once, chunk }, settings);
+            UNIT_ASSERT_VALUES_EQUAL(RenderDocs(twice), expected + expected + expected);
+            UNIT_ASSERT(twice->GetOthersData().GetStats().GetExactKeyIndexOptional("$"));
+            UNIT_ASSERT(!twice->GetColumnsData().GetStats().GetExactKeyIndexOptional("$"));
+        }
+    }
+
+    Y_UNIT_TEST(EmptyRootObjectFromSeparatedColumn) {
+        const auto settings = MakeSettings();
+        auto stats = NTesting::BuildStats({ { "$", EValueType::BinaryJson } });
+        auto records = std::make_shared<NArrow::TGeneralContainer>(1);
+        records->AddField(stats.GetField(0), NTesting::CreateTrivialArrayAccessor("{}")).Validate();
+        auto separated =
+            std::make_shared<TSubColumnsArray>(TColumnsData(std::move(stats), records), TOthersData::BuildEmpty(), arrow::binary(), 1, settings);
+
+        auto merged = MergeChunks({ separated, BuildChunk({ "{}", R"({"a":"one"})" }, settings) }, settings);
+        UNIT_ASSERT_VALUES_EQUAL(RenderDocs(merged), R"({};{};{"a":"one"};)");
+        UNIT_ASSERT(merged->GetOthersData().GetStats().GetExactKeyIndexOptional("$"));
+        UNIT_ASSERT(!merged->GetColumnsData().GetStats().GetExactKeyIndexOptional("$"));
     }
 }

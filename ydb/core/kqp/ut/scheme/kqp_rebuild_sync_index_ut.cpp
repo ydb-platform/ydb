@@ -232,6 +232,59 @@ void CheckChangefeedSchema(const TEvWriteRequest& event, const TString& expected
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
+    void CheckPartialWritesDuringBackfill(bool streamIndex, bool upsert, bool rebuild) {
+        auto settings = ConcurrentWritesSettings(streamIndex);
+        settings.FeatureFlags.SetEnableRebuildGlobalSyncIndexes(rebuild);
+        TRebuildFixture test(settings);
+        auto& runtime = test.Runtime();
+        test.Execute(R"(
+            CREATE TABLE TestTable (
+                k1 Int64, k2 Int64, d Int64 DEFAULT 42, p Int64,
+                PRIMARY KEY (k1, k2)
+            );
+        )");
+        constexpr char addIndex[] = "ALTER TABLE TestTable ADD INDEX idx GLOBAL SYNC ON (k1) COVER (d, p);";
+        ui64 originalId = 0;
+        if (rebuild) {
+            test.Execute(addIndex);
+            originalId = test.DescribeIndexTable().GetPathId();
+        }
+        test.Execute("INSERT INTO TestTable (k1, k2, d, p) VALUES (1, 1, 7, 10);");
+
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
+        Y_DEFER { backfill.Stop().Unblock(); };
+        auto build = test.StartIndexBuild(rebuild ? RebuildIndex : addIndex);
+        WaitForIndexBuildEvent(runtime, "index snapshot scan", backfill, build);
+
+        // The replacement is empty. Existence and insert-only defaults must follow the base table.
+        if (upsert) {
+            test.Execute("UPSERT INTO TestTable (k1, k2, p) VALUES (1, 1, 20), (1, 2, 30);");
+        } else {
+            test.Execute("UPDATE TestTable ON (k1, k2, p) VALUES (1, 1, 20), (1, 2, 30);");
+        }
+        const TString expected = upsert ? R"([[[1];[1];[7];[20]];[[1];[2];[42];[30]]])" : R"([[[1];[1];[7];[20]]])";
+        const TString readIndex = R"(SELECT k1, k2, d, p FROM `/Root/TestTable/idx/indexImplTable` ORDER BY k1, k2;)";
+        test.CheckRows("SELECT k1, k2, d, p FROM TestTable ORDER BY k1, k2;", expected);
+        if (rebuild) {
+            test.CheckRows(readIndex, expected);
+        }
+
+        backfill.Stop().Unblock();
+        AssertSuccessResult(runtime.WaitFuture(build));
+        if (rebuild) {
+            UNIT_ASSERT_UNEQUAL(test.DescribeIndexTable().GetPathId(), originalId);
+        }
+        test.CheckRows(readIndex, expected);
+    }
+
+    Y_UNIT_TEST_QUAD(RebuildWithPartialWritesOnPrimaryKey, StreamIndex, Upsert) {
+        CheckPartialWritesDuringBackfill(StreamIndex, Upsert, true);
+    }
+
+    Y_UNIT_TEST_TWIN(AddGlobalSyncWithPartialWritesOnPrimaryKey, Upsert) {
+        CheckPartialWritesDuringBackfill(true, Upsert, false);
+    }
+
     Y_UNIT_TEST_TWIN(RebuildWithConcurrentWrites, StreamWrite) {
         TRebuildFixture test(ConcurrentWritesSettings(StreamWrite));
         auto& runtime = test.Runtime();

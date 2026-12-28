@@ -1,9 +1,12 @@
 #include "yql_arrow_push_down.h"
+#include "yql_parquet_uuid.h"
 
 #include <ydb/library/yql/providers/generic/pushdown/yql_generic_match_predicate.h>
 
 #include <parquet/statistics.h>
 #include <util/generic/vector.h>
+
+#include <cstring>
 
 namespace {
 
@@ -107,17 +110,28 @@ bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, 
         parquet::Type::type physicalType = column->physical_type();
         switch (logicalType->type()) {
             case parquet::LogicalType::Type::type::UUID: {
+                // Predicates refer to top-level columns. A nested UUID may share a name with an unannotated column.
+                if (!rowGroupMetadata->schema()->GetColumnRoot(i)->is_primitive()) {
+                    break;
+                }
                 if (physicalType != parquet::Type::type::FIXED_LEN_BYTE_ARRAY || column->type_length() != 16) {
                     break;
                 }
-                const auto* typedStatistics = static_cast<const parquet::FLBAStatistics*>(columnChunkMetadata->statistics().get());
+                const auto stats = std::static_pointer_cast<parquet::FLBAStatistics>(columnChunkMetadata->statistics());
+                // The byte permutation does not preserve order. Only a single value can be
+                // converted directly to both bounds expected by the YQL predicate matcher.
+                if (std::memcmp(stats->min().ptr, stats->max().ptr, 16) != 0) {
+                    break;
+                }
+                TString value(reinterpret_cast<const char*>(stats->min().ptr), 16);
+                NYql::NDq::ParquetUuidToYql(value.begin());
                 const TString columnName{ column->name() };
                 NYql::NGenericPushDown::TColumnStatistics columnStatistics;
                 columnStatistics.ColumnName = columnName;
                 columnStatistics.ColumnType.set_type_id(::Ydb::Type::UUID);
                 columnStatistics.UuidStats.ConstructInPlace();
-                columnStatistics.UuidStats->lowValue = TString(reinterpret_cast<const char*>(typedStatistics->min().ptr), 16);
-                columnStatistics.UuidStats->highValue = TString(reinterpret_cast<const char*>(typedStatistics->max().ptr), 16);
+                columnStatistics.UuidStats->lowValue = value;
+                columnStatistics.UuidStats->highValue = value;
                 columns[columnName] = columnStatistics;
             } break;
             case parquet::LogicalType::Type::type::DATE: {
@@ -149,20 +163,6 @@ bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, 
             case parquet::LogicalType::Type::type::BSON:
             case parquet::LogicalType::Type::type::NONE:
                 break;
-        }
-        // FLBA(16) without UUID logical type: treat as UUID (pyarrow 5 compatibility).
-        // FLBA has SortOrder::UNSIGNED by default, so this check is independent of sort_order.
-        if (physicalType == parquet::Type::type::FIXED_LEN_BYTE_ARRAY && column->type_length() == 16 &&
-            logicalType->type() == parquet::LogicalType::Type::type::NONE) {
-            const auto* typedStatistics = static_cast<const parquet::FLBAStatistics*>(columnChunkMetadata->statistics().get());
-            const TString columnName{ column->name() };
-            NYql::NGenericPushDown::TColumnStatistics columnStatistics;
-            columnStatistics.ColumnName = columnName;
-            columnStatistics.ColumnType.set_type_id(::Ydb::Type::UUID);
-            columnStatistics.UuidStats.ConstructInPlace();
-            columnStatistics.UuidStats->lowValue = TString(reinterpret_cast<const char*>(typedStatistics->min().ptr), 16);
-            columnStatistics.UuidStats->highValue = TString(reinterpret_cast<const char*>(typedStatistics->max().ptr), 16);
-            columns[columnName] = columnStatistics;
         }
     }
     return NYql::NGenericPushDown::MatchPredicate(columns, predicate);

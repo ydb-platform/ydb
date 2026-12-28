@@ -1,10 +1,12 @@
 #include "yql_arrow_column_converters.h"
+#include "yql_parquet_uuid.h"
 
 #include <arrow/api.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_binary.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/concatenate.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/cast.h>
 #include <contrib/libs/apache/arrow/cpp/src/parquet/exception.h>
+#include <contrib/libs/apache/arrow/cpp/src/parquet/schema.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
@@ -15,6 +17,8 @@
 #include <yql/essentials/public/udf/arrow/block_reader.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/utils/yql_panic.h>
+
+#include <cstring>
 
 #ifdef THROW
 #undef THROW
@@ -587,8 +591,27 @@ TColumnConverter ArrowStringAsYqlDate(
     };
 }
 
+std::shared_ptr<arrow::Array> ParquetUuidAsYqlUuid(const std::shared_ptr<arrow::Array>& value) {
+    const auto& input = static_cast<const arrow::FixedSizeBinaryArray&>(*value);
+    arrow::FixedSizeBinaryBuilder builder(input.type());
+    THROW_ARROW_NOT_OK(builder.Reserve(input.length()));
+    for (int64_t i = 0; i < input.length(); ++i) {
+        if (input.IsNull(i)) {
+            builder.UnsafeAppendNull();
+        } else {
+            char bytes[16];
+            std::memcpy(bytes, input.GetValue(i), sizeof(bytes));
+            NDq::ParquetUuidToYql(bytes);
+            builder.UnsafeAppend(bytes);
+        }
+    }
+    std::shared_ptr<arrow::Array> result;
+    THROW_ARROW_NOT_OK(builder.Finish(&result));
+    return result;
+}
+
 TColumnConverter BuildCustomConverter(const std::shared_ptr<arrow::DataType>& originalType, const std::shared_ptr<arrow::DataType>& targetType,
-    TType* yqlType, const NDB::FormatSettings& formatSettings) {
+    TType* yqlType, const NDB::FormatSettings& formatSettings, const parquet::ColumnDescriptor* parquetColumn) {
     // TODO: support more than 1 optional level
     bool isOptional = false;
     auto unpackedYqlType = UnpackOptional(yqlType, isOptional);
@@ -602,6 +625,14 @@ TColumnConverter BuildCustomConverter(const std::shared_ptr<arrow::DataType>& or
     }
     auto slotItem = *slot;
     switch (originalType->id()) {
+        case arrow::Type::FIXED_SIZE_BINARY:
+            // Arrow exposes both annotated UUIDs and plain FLBA(16) as fixed-size binary.
+            if (slotItem == NUdf::EDataSlot::Uuid && parquetColumn && parquetColumn->logical_type()->is_UUID() &&
+                parquetColumn->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY && parquetColumn->type_length() == 16 &&
+                originalType->Equals(targetType)) {
+                return ParquetUuidAsYqlUuid;
+            }
+            return {};
         case arrow::Type::UINT16: {
             switch (slotItem) {
                 case NUdf::EDataSlot::Date:
@@ -808,7 +839,8 @@ TColumnConverter DecimalToArrowConverter(bool isOptional, const std::shared_ptr<
 namespace NYql::NDq {
 
 TColumnConverter BuildColumnConverter(const std::string& columnName, const std::shared_ptr<arrow::DataType>& originalType,
-    const std::shared_ptr<arrow::DataType>& targetType, TType* yqlType, const NDB::FormatSettings& formatSettings) {
+    const std::shared_ptr<arrow::DataType>& targetType, TType* yqlType, const NDB::FormatSettings& formatSettings,
+    const parquet::ColumnDescriptor* parquetColumn) {
     if (yqlType->IsPg()) {
         auto pgType = AS_TYPE(TPgType, yqlType);
         auto conv = BuildPgColumnConverter(originalType, pgType);
@@ -820,7 +852,7 @@ TColumnConverter BuildColumnConverter(const std::string& columnName, const std::
         return conv;
     }
 
-    if (auto customConverter = BuildCustomConverter(originalType, targetType, yqlType, formatSettings); customConverter) {
+    if (auto customConverter = BuildCustomConverter(originalType, targetType, yqlType, formatSettings, parquetColumn); customConverter) {
         return customConverter;
     }
 
@@ -893,7 +925,8 @@ TColumnConverter BuildOutputColumnConverter(const std::string& columnName, NKiki
 
 void BuildColumnConverters(std::shared_ptr<arrow::Schema> outputSchema, std::shared_ptr<arrow::Schema> dataSchema,
     std::vector<int>& columnIndices, std::vector<TColumnConverter>& columnConverters, TMissingColumns& missingColumns,
-    std::unordered_map<TStringBuf, NKikimr::NMiniKQL::TType*, THash<TStringBuf>> rowTypes, const NDB::FormatSettings& settings) {
+    std::unordered_map<TStringBuf, NKikimr::NMiniKQL::TType*, THash<TStringBuf>> rowTypes, const NDB::FormatSettings& settings,
+    const parquet::SchemaDescriptor* parquetSchema) {
     for (int i = 0; i < dataSchema->num_fields(); ++i) {
         switch (dataSchema->field(i)->type()->id()) {
             case arrow::Type::LIST:
@@ -928,8 +961,20 @@ void BuildColumnConverters(std::shared_ptr<arrow::Schema> outputSchema, std::sha
             throw parquet::ParquetException(TStringBuilder() << "Unsupported dictionary encoding is used for field: " << targetField->name()
                                                              << ", type: " << originalType->ToString());
         }
-        columnIndices.push_back(srcFieldIndex);
-        columnConverters.emplace_back(BuildColumnConverter(targetField->name(), originalType, targetType, rowSpecColumnIt->second, settings));
+        // Arrow indexes top-level fields. A preceding map can occupy several Parquet leaf columns.
+        int columnIndex = srcFieldIndex;
+        if (parquetSchema) {
+            const auto& field = parquetSchema->group_node()->field(srcFieldIndex);
+            if (!field->is_primitive()) {
+                throw parquet::ParquetException(TStringBuilder() << "Unsupported nested field: " << targetField->name());
+            }
+            columnIndex = parquetSchema->GetColumnIndex(static_cast<const parquet::schema::PrimitiveNode&>(*field));
+            YQL_ENSURE(columnIndex >= 0, "Missing Parquet column for " << targetField->name());
+        }
+        columnIndices.push_back(columnIndex);
+        const auto* parquetColumn = parquetSchema ? parquetSchema->Column(columnIndex) : nullptr;
+        columnConverters.emplace_back(
+            BuildColumnConverter(targetField->name(), originalType, targetType, rowSpecColumnIt->second, settings, parquetColumn));
     }
 }
 

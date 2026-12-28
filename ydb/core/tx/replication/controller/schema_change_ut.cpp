@@ -6591,10 +6591,16 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_C(WaitFor([&] {
             const auto state = DescribeReplication(env, info);
             UNIT_ASSERT_C(!state->Get()->Record.GetState().HasError(), state->Get()->Record.DebugString());
-            return state->Get()->Record.TargetsSize() == 1;
-        }, 600), "Dropped index target was not removed");
-        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1")
-            .GetPathDescription().GetTable().TableIndexesSize(), 0);
+            if (state->Get()->Record.TargetsSize() != 1) {
+                return false;
+            }
+            const auto dst = env.GetDescription("/Root/replica1");
+            return dst.GetSchemeStatus() == NKikimrScheme::StatusSuccess
+                && dst.GetPathDescription().HasTable()
+                && dst.GetPathDescription().GetTable().TableIndexesSize() == 0;
+        }, 600), "Index target or destination index was not removed: "
+            << DescribeReplication(env, info)->Get()->Record.DebugString()
+            << env.GetDescription("/Root/replica1").ShortDebugString());
         assertPersistedTargets(1);
         upsert(2);
         waitForRow(2);

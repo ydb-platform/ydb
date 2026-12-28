@@ -121,6 +121,7 @@ void TestFallbackToYql(bool fallbackToYqlEnabled, const std::vector<std::string>
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(fallbackToYqlEnabled);
 
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -419,12 +420,49 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(RowTableFallbackDefaults) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        const bool fallbackOnRowTables = settings.AppConfig.GetTableServiceConfig().GetEnableFallbackOnRowTables();
+        TKikimrRunner kikimr(settings.SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+
+        auto write = session.ExecuteQuery("INSERT INTO `/Root/t1` (a, b) VALUES (1, 10);",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(write.GetIssues().ToString(), "Fallback due to DML fallback flag");
+
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        auto read = session.ExecuteQuery("SELECT a FROM `/Root/t1` WHERE b = 10;",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(read.GetIssues()), fallbackOnRowTables, read.GetIssues().ToString());
+        if (fallbackOnRowTables) {
+            UNIT_ASSERT_STRING_CONTAINS(read.GetIssues().ToString(), "Fallback due to row table flag");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(0)), "[[1]]");
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + (fallbackOnRowTables ? 0 : 1));
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second + (fallbackOnRowTables ? 1 : 0));
+
+        auto multi = session.ExecuteQuery("SELECT a FROM `/Root/t1` WHERE a = 1; SELECT a FROM `/Root/t1` WHERE a = 1;",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(multi.IsSuccess(), multi.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(multi.GetIssues().ToString(),
+            fallbackOnRowTables ? "Fallback due to row table flag" : "Fallback due to multiple statements flag");
+        UNIT_ASSERT_VALUES_EQUAL(multi.GetResultSets().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(multi.GetResultSet(0)), "[[1]]");
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(multi.GetResultSet(1)), "[[1]]");
+    }
+
     Y_UNIT_TEST_TWIN(RowTableFallback, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(FallbackOnRowTables);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
         CreateSimpleTable(kikimr);
 
@@ -582,6 +620,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(FallbackOnRowTables);
         // Fixture inserts must compile even when legacy retry is disabled.
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
         CreateSimpleTable(kikimr);
 

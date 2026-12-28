@@ -17,21 +17,21 @@ ENV YA_PLATFORM=DEFAULT-LINUX-AARCH64
 FROM build-${TARGETARCH} AS builder
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
-RUN ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
+RUN --mount=type=cache,target=/root/.ya \
+    ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \
-    && ./ya tool strip /ydbwork/out/ydb/apps/ydbd/ydbd \
-    && rm -rf ~/.ya
+    && ./ya tool strip /ydbwork/out/ydb/apps/ydbd/ydbd
 
 COPY local_ydb/ /ydbwork/local_ydb/
 WORKDIR /ydbwork/local_ydb/
-RUN ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
+RUN --mount=type=cache,target=/root/.ya \
+    ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
       -C ydb/public/tools/local_ydb/local_ydb \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \
-    && ./ya tool strip /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
-    && rm -rf ~/.ya
+    && ./ya tool strip /ydbwork/out/ydb/public/tools/local_ydb/local_ydb
 
 FROM scratch AS binaries
 ARG TARGETARCH

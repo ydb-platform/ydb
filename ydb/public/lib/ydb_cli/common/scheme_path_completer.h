@@ -18,6 +18,8 @@ enum class ESchemePathKind {
     Topics,
     Dir,
     All,
+    Database,
+    DatabaseParent,
 };
 
 struct TSchemeCompletionContext {
@@ -36,6 +38,10 @@ void RunSchemeCompletion(
     TDriver& driver,
     const TString& database,
     const TSchemeCompletionContext& ctx);
+
+// Complete an absolute path to an existing database or the parent of a new one.
+NLastGetopt::NComp::ICompleterPtr DatabasePathCompleter();
+NLastGetopt::NComp::ICompleterPtr DatabaseParentCompleter();
 
 // Set up shell completion for a free argument that expects a path to a table
 // or column table in the YDB database. Connects to the database using

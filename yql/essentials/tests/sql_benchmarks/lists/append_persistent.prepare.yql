@@ -1,0 +1,7 @@
+SELECT
+    ListCreate(Int64) AS items,
+    index AS item,
+    index + 1L AS next_item
+FROM
+    Input
+;

@@ -124,7 +124,7 @@ Y_UNIT_TEST_SUITE(MessageBodyValidationTest) {
 Y_UNIT_TEST_SUITE(ReceiptHandleTest) {
     Y_UNIT_TEST(EncodeDecodeRoundTrip) {
         TReceipt receipt;
-        receipt.SetSource(TReceipt::Table);
+        receipt.SetSource(TReceipt::Topic);
         receipt.SetShard(3);
         receipt.SetOffset(42);
         receipt.SetLockTimestamp(1234567890);
@@ -140,7 +140,7 @@ Y_UNIT_TEST_SUITE(ReceiptHandleTest) {
 
     Y_UNIT_TEST(NonCanonicalHandleIsRejected) {
         TReceipt receipt;
-        receipt.SetSource(TReceipt::Table);
+        receipt.SetSource(TReceipt::Topic);
         receipt.SetShard(0);
         receipt.SetOffset(1);
         receipt.SetLockTimestamp(100);

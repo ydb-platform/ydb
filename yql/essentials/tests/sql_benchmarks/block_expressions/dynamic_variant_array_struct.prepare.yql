@@ -1,0 +1,6 @@
+SELECT
+    index AS payload,
+    Just(IF(index % 2 == 0, 'a'u, 'b'u)) AS selector
+FROM
+    Input
+;

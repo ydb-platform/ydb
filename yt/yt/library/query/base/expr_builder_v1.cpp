@@ -9,52 +9,6 @@ namespace NYT::NQueryClient {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TTypeSet GetTypes(const NAst::TLiteralValue& literalValue)
-{
-    return Visit(literalValue,
-        [] (const NAst::TNullLiteralValue&) {
-            return TTypeSet({
-                EValueType::Null,
-                EValueType::Int64,
-                EValueType::Uint64,
-                EValueType::Double,
-                EValueType::Boolean,
-                EValueType::String,
-                EValueType::Any,
-            });
-        },
-        [] (i64) {
-            return TTypeSet({
-                EValueType::Int64,
-                EValueType::Uint64,
-                EValueType::Double,
-            });
-        },
-        [] (ui64) {
-            return TTypeSet({
-                EValueType::Uint64,
-                EValueType::Double,
-            });
-        },
-        [] (double) {
-            return TTypeSet({
-                EValueType::Double,
-            });
-        },
-        [] (bool) {
-            return TTypeSet({
-                EValueType::Boolean,
-            });
-        },
-        [] (const std::string&) {
-            return TTypeSet({
-                EValueType::String,
-            });
-        });
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
 bool Unify(TTypeSet* genericAssignments, const TTypeSet& types)
 {
     auto intersection = *genericAssignments & types;

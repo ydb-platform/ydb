@@ -4,7 +4,6 @@
 
 #include <util/charset/utf8.h>
 #include <util/generic/scope.h>
-#include <util/thread/singleton.h>
 
 #include <fcntl.h>
 #include <stdint.h>
@@ -294,13 +293,8 @@ TString GetCommandName(Node* node) {
 extern "C" void setup_pg_thread_cleanup() {
     class TThreadCleanup {
     public:
-        TThreadCleanup() {
-            Registry_ = NYql::TExtensionsRegistry::InstanceShared();
-        }
         ~TThreadCleanup() {
-            if (auto registryStrong = Registry_.lock()) {
-                registryStrong->CleanupThread();
-            }
+            NYql::TExtensionsRegistry::CleanupThread();
 
             destroy_timezone_hashtable();
             destroy_typecache_hashtable();
@@ -312,11 +306,10 @@ extern "C" void setup_pg_thread_cleanup() {
             MemoryContextDelete(TopMemoryContext);
             free(MyProc);
         }
-    private:
-        std::weak_ptr<NYql::TExtensionsRegistry> Registry_;
     };
 
-    FastTlsSingleton<TThreadCleanup>();
+    // Run cleanup while the native PostgreSQL thread-local state is still available.
+    thread_local TThreadCleanup cleanup;
     Log_error_verbosity = PGERROR_DEFAULT;
     SetDatabaseEncoding(PG_UTF8);
     SetClientEncoding(PG_UTF8);
@@ -331,7 +324,7 @@ extern "C" void setup_pg_thread_cleanup() {
     MyStartTimestamp = GetCurrentTimestamp();
     MyStartTime = timestamptz_to_time_t(MyStartTimestamp);
 
-    InitializeLatchSupport();
+    InitializeLatchSupport(false);
     MyLatch = &LocalLatchData;
     InitLatch(MyLatch);
     InitializeLatchWaitSet();

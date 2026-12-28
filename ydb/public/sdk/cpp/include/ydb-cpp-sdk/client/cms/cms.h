@@ -2,19 +2,27 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 
+#include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
 
 namespace Ydb::Cms {
     class CreateDatabaseRequest;
     class AlterDatabaseRequest;
     class ListDatabasesResult;
     class GetDatabaseStatusResult;
+    class DescribeDatabaseOptionsResult;
 
     class StorageUnits;
     class ComputationalUnits;
     class AllocatedComputationalUnit;
     class ServerlessResources;
     class Resources;
+    class DatabaseOptions;
     class SchemaOperationQuotas;
     class SchemaOperationQuotas_LeakyBucket;
     class DatabaseQuotas;
@@ -47,14 +55,20 @@ enum class EState {
     Removing = 3,
     PendingResources = 4,
     Configuring = 5,
+    RemovingStorageUnits = 6,
 };
 
 struct TStorageUnits {
     TStorageUnits() = default;
     TStorageUnits(const Ydb::Cms::StorageUnits& proto);
 
+    void SerializeTo(Ydb::Cms::StorageUnits& proto) const;
+
     std::string UnitKind;
-    std::uint64_t Count;
+    std::uint64_t Count = 0;
+
+private:
+    std::shared_ptr<const Ydb::Cms::StorageUnits> SourceProto_;
 };
 
 struct TComputationalUnits {
@@ -63,7 +77,7 @@ struct TComputationalUnits {
 
     std::string UnitKind;
     std::string AvailabilityZone;
-    std::uint64_t Count;
+    std::uint64_t Count = 0;
 };
 
 struct TAllocatedComputationalUnit {
@@ -71,7 +85,7 @@ struct TAllocatedComputationalUnit {
     TAllocatedComputationalUnit(const Ydb::Cms::AllocatedComputationalUnit& proto);
 
     std::string Host;
-    std::uint32_t Port;
+    std::uint32_t Port = 0;
     std::string UnitKind;
 };
 
@@ -115,19 +129,32 @@ struct TDatabaseQuotas {
         TStorageQuotas(const Ydb::Cms::DatabaseQuotas_StorageQuotas& proto);
 
         std::string UnitKind;
-        std::uint64_t DataSizeHardQuota;
-        std::uint64_t DataSizeSoftQuota;
+        std::uint64_t DataSizeHardQuota = 0;
+        std::uint64_t DataSizeSoftQuota = 0;
+
+    private:
+        friend struct TDatabaseQuotas;
+        std::shared_ptr<const Ydb::Cms::DatabaseQuotas_StorageQuotas> SourceProto_;
     };
 
     TDatabaseQuotas() = default;
     TDatabaseQuotas(const Ydb::Cms::DatabaseQuotas& proto);
 
-    std::uint64_t DataSizeHardQuota;
-    std::uint64_t DataSizeSoftQuota;
-    std::uint64_t DataStreamShardsQuota;
-    std::uint64_t DataStreamReservedStorageQuota;
-    std::uint32_t TtlMinRunInternalSeconds;
+    void SerializeTo(Ydb::Cms::DatabaseQuotas& proto) const;
+
+    std::uint64_t DataSizeHardQuota = 0;
+    std::uint64_t DataSizeSoftQuota = 0;
+    std::uint64_t DataStreamShardsQuota = 0;
+    std::uint64_t DataStreamReservedStorageQuota = 0;
+    std::uint32_t TtlMinRunInternalSeconds = 0;
     std::vector<TStorageQuotas> StorageQuotas;
+
+private:
+    friend struct TCreateDatabaseSettings;
+    bool HasValues() const;
+
+    // Keep unrecognized fields on read-modify-write updates of an existing quota.
+    std::shared_ptr<const Ydb::Cms::DatabaseQuotas> SourceProto_;
 };
 
 struct TTargetTrackingPolicy {
@@ -170,9 +197,11 @@ public:
     const TDatabaseQuotas& GetDatabaseQuotas() const;
     const TScaleRecommenderPolicies& GetScaleRecommenderPolicies() const;
     const TAttributes& GetAttributes() const;
+    const NIssue::TIssues& GetResourceIssues() const;
 
     // Fills CreateDatabaseRequest proto from this database status
     void SerializeTo(Ydb::Cms::CreateDatabaseRequest& request) const;
+    void SerializeTo(Ydb::Cms::GetDatabaseStatusResult& response) const;
 
 private:
     std::string Path_;
@@ -185,32 +214,106 @@ private:
     TDatabaseQuotas DatabaseQuotas_;
     TScaleRecommenderPolicies ScaleRecommenderPolicies_;
     TAttributes Attributes_;
+    NIssue::TIssues ResourceIssues_;
+    std::shared_ptr<const Ydb::Cms::GetDatabaseStatusResult> Proto_;
 };
 
 using TAsyncGetDatabaseStatusResult = NThreading::TFuture<TGetDatabaseStatusResult>;
+
+struct TDatabaseOptions {
+    TDatabaseOptions() = default;
+    explicit TDatabaseOptions(const Ydb::Cms::DatabaseOptions& proto);
+
+    void SerializeTo(Ydb::Cms::DatabaseOptions& proto) const;
+
+    bool DisableTxService = false;
+    bool DisableExternalSubdomain = false;
+    std::uint32_t PlanResolution = 0;
+    std::uint32_t Coordinators = 0;
+    std::uint32_t Mediators = 0;
+};
 
 struct TCreateDatabaseSettings : public TOperationRequestSettings<TCreateDatabaseSettings> {
     TCreateDatabaseSettings() = default;
     explicit TCreateDatabaseSettings(const Ydb::Cms::CreateDatabaseRequest& request);
 
-    // Fills CreateDatabaseRequest proto from this settings
+    // Default-constructed settings update only supplied fields and individual attribute keys.
+    // Settings constructed from a request replace the configuration, keeping the destination path and operation parameters.
     void SerializeTo(Ydb::Cms::CreateDatabaseRequest& request) const;
 
     FLUENT_SETTING(TResourcesKind, ResourcesKind);
     FLUENT_SETTING(TSchemaOperationQuotas, SchemaOperationQuotas);
-    FLUENT_SETTING(TDatabaseQuotas, DatabaseQuotas);
+    // Retain the original field type and distinguish an explicit all-zero quota from omission.
+    TDatabaseQuotas DatabaseQuotas_;
+    TCreateDatabaseSettings& DatabaseQuotas(const TDatabaseQuotas& value);
     FLUENT_SETTING(TScaleRecommenderPolicies, ScaleRecommenderPolicies);
+    FLUENT_SETTING_OPTIONAL(TDatabaseOptions, Options);
+    FLUENT_SETTING(TAttributes, Attributes);
+    FLUENT_SETTING_OPTIONAL(std::string, IdempotencyKey);
+
+private:
+    bool HasDatabaseQuotas_ = false;
+    bool FromRequest_ = false;
 };
 
 struct TAlterDatabaseSettings : public TOperationRequestSettings<TAlterDatabaseSettings> {
     TAlterDatabaseSettings() = default;
+    // Preserves all changes, including those without a corresponding SDK setting.
+    // The target path and operation parameters come from the destination request.
+    explicit TAlterDatabaseSettings(const Ydb::Cms::AlterDatabaseRequest& request);
 
-    // Fills AlterDatabaseRequest proto from this settings
+    // Default-constructed settings apply individual attribute keys, nonempty lists and explicitly set values.
+    // Construct from a request to replace its changes, including clearing lists or quotas.
     void SerializeTo(Ydb::Cms::AlterDatabaseRequest& request) const;
 
     // Empty value drops the attribute.
     FLUENT_SETTING(TAttributes, AlterAttributes);
+    FLUENT_SETTING(std::vector<TStorageUnits>, StorageUnitsToAdd);
+    FLUENT_SETTING(std::vector<TStorageUnits>, StorageUnitsToRemove);
+    FLUENT_SETTING_OPTIONAL(TDatabaseQuotas, DatabaseQuotas);
+    FLUENT_SETTING_OPTIONAL(std::string, IdempotencyKey);
+    // A nonzero value guards the update against concurrent changes.
+    FLUENT_SETTING_OPTIONAL(std::uint64_t, ExpectedGeneration);
+
+private:
+    std::shared_ptr<const Ydb::Cms::AlterDatabaseRequest> SourceProto_;
 };
+
+struct TRemoveDatabaseSettings : public TOperationRequestSettings<TRemoveDatabaseSettings> {};
+struct TDescribeDatabaseOptionsSettings : public TOperationRequestSettings<TDescribeDatabaseOptionsSettings> {};
+
+class TDescribeDatabaseOptionsResult : public TStatus {
+public:
+    TDescribeDatabaseOptionsResult(TStatus&& status, Ydb::Cms::DescribeDatabaseOptionsResult&& proto);
+    struct TStorageUnit {
+        std::string Kind;
+        std::map<std::string, std::string> Labels;
+    };
+
+    struct TAvailabilityZone {
+        std::string Name;
+        std::map<std::string, std::string> Labels;
+    };
+
+    struct TComputationalUnit {
+        std::string Kind;
+        std::map<std::string, std::string> Labels;
+        std::vector<std::string> AllowedAvailabilityZones;
+    };
+
+    const std::vector<TStorageUnit>& GetStorageUnits() const;
+    const std::vector<TAvailabilityZone>& GetAvailabilityZones() const;
+    const std::vector<TComputationalUnit>& GetComputationalUnits() const;
+    const Ydb::Cms::DescribeDatabaseOptionsResult& GetProto() const;
+
+private:
+    std::shared_ptr<const Ydb::Cms::DescribeDatabaseOptionsResult> Proto_;
+    std::vector<TStorageUnit> StorageUnits_;
+    std::vector<TAvailabilityZone> AvailabilityZones_;
+    std::vector<TComputationalUnit> ComputationalUnits_;
+};
+
+using TAsyncDescribeDatabaseOptionsResult = NThreading::TFuture<TDescribeDatabaseOptionsResult>;
 
 class TCmsClient {
 public:
@@ -223,6 +326,10 @@ public:
         const TCreateDatabaseSettings& settings = TCreateDatabaseSettings());
     TAsyncStatus AlterDatabase(const std::string& path,
         const TAlterDatabaseSettings& settings = TAlterDatabaseSettings());
+    TAsyncStatus RemoveDatabase(const std::string& path,
+        const TRemoveDatabaseSettings& settings = TRemoveDatabaseSettings());
+    TAsyncDescribeDatabaseOptionsResult DescribeDatabaseOptions(
+        const TDescribeDatabaseOptionsSettings& settings = TDescribeDatabaseOptionsSettings());
 private:
     class TImpl;
     std::shared_ptr<TImpl> Impl_;

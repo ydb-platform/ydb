@@ -1,0 +1,5 @@
+SELECT
+    YQL::RangeMultiply(5UL, prefix_ranges, suffix_ranges) AS value
+FROM
+    Input
+;

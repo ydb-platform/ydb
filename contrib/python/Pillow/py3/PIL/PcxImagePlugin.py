@@ -26,6 +26,8 @@
 #
 from __future__ import annotations
 
+__lazy_modules__ = {"PIL._binary", "io"}
+
 import io
 import logging
 
@@ -34,11 +36,15 @@ from ._binary import i16le as i16
 from ._binary import o8
 from ._binary import o16le as o16
 
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import IO
+
 logger = logging.getLogger(__name__)
 
 
-def _accept(prefix):
-    return prefix[0] == 10 and prefix[1] in [0, 2, 3, 5]
+def _accept(prefix: bytes) -> bool:
+    return len(prefix) >= 2 and prefix[0] == 10 and prefix[1] in [0, 2, 3, 5]
 
 
 ##
@@ -49,9 +55,11 @@ class PcxImageFile(ImageFile.ImageFile):
     format = "PCX"
     format_description = "Paintbrush"
 
-    def _open(self):
+    def _open(self) -> None:
         # header
-        s = self.fp.read(128)
+        assert self.fp is not None
+
+        s = self.fp.read(68)
         if not _accept(s):
             msg = "not a PCX file"
             raise SyntaxError(msg)
@@ -62,6 +70,8 @@ class PcxImageFile(ImageFile.ImageFile):
             msg = "bad PCX image size"
             raise SyntaxError(msg)
         logger.debug("BBox: %s %s %s %s", *bbox)
+
+        offset = self.fp.tell() + 60
 
         # format
         version = s[1]
@@ -83,7 +93,7 @@ class PcxImageFile(ImageFile.ImageFile):
 
         elif bits == 1 and planes in (2, 4):
             mode = "P"
-            rawmode = "P;%dL" % planes
+            rawmode = f"P;{planes}L"
             self.palette = ImagePalette.raw("RGB", s[16:64])
 
         elif version == 5 and bits == 8 and planes == 1:
@@ -99,7 +109,6 @@ class PcxImageFile(ImageFile.ImageFile):
                         break
                 if mode == "P":
                     self.palette = ImagePalette.raw("RGB", s[1:])
-            self.fp.seek(128)
 
         elif version == 5 and bits == 8 and planes == 3:
             mode = "RGB"
@@ -122,10 +131,10 @@ class PcxImageFile(ImageFile.ImageFile):
         if provided_stride != stride:
             stride += stride % 2
 
-        bbox = (0, 0) + self.size
+        bbox = (0, 0, *self.size)
         logger.debug("size: %sx%s", *self.size)
 
-        self.tile = [("pcx", bbox, self.fp.tell(), (rawmode, planes * stride))]
+        self.tile = [ImageFile._Tile("pcx", bbox, offset, (rawmode, planes * stride))]
 
 
 # --------------------------------------------------------------------
@@ -141,7 +150,11 @@ SAVE = {
 }
 
 
-def _save(im, fp, filename):
+def _save(im: Image.Image, fp: IO[bytes], filename: str | bytes) -> None:
+    if im.width == 0 or im.height == 0:
+        msg = "Cannot write empty image as PCX"
+        raise ValueError(msg)
+
     try:
         version, bits, planes, rawmode = SAVE[im.mode]
     except KeyError as e:
@@ -183,7 +196,7 @@ def _save(im, fp, filename):
         + o16(dpi[0])
         + o16(dpi[1])
         + b"\0" * 24
-        + b"\xFF" * 24
+        + b"\xff" * 24
         + b"\0"
         + o8(planes)
         + o16(stride)
@@ -195,12 +208,14 @@ def _save(im, fp, filename):
 
     assert fp.tell() == 128
 
-    ImageFile._save(im, fp, [("pcx", (0, 0) + im.size, 0, (rawmode, bits * planes))])
+    ImageFile._save(
+        im, fp, [ImageFile._Tile("pcx", (0, 0, *im.size), 0, (rawmode, bits * planes))]
+    )
 
     if im.mode == "P":
         # colour palette
         fp.write(o8(12))
-        palette = im.im.getpalette("RGB", "RGB")
+        palette = im.im.getpalette("RGB")
         palette += b"\x00" * (768 - len(palette))
         fp.write(palette)  # 768 bytes
     elif im.mode == "L":

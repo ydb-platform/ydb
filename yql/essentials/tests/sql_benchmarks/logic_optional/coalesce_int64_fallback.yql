@@ -1,0 +1,5 @@
+SELECT
+    value ?? fallback AS result
+FROM
+    Input
+;

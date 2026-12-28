@@ -99,12 +99,12 @@ class TCollector : public TActorBootstrapped<TCollector> {
         }
         next.CollectionUs = (TMonotonic::Now() - begin).MicroSeconds();
         Snapshot = std::move(next);
-        Schedule(Config.SamplePeriod, new TEvents::TEvWakeup());
+        Schedule(Config.SamplePeriod, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(NMon::TEvHttpInfo::TPtr ev) {
         const auto tab = ev->Get()->Request.GetParams().Get("tab");
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(RenderPage(Snapshot, tab, TInstant::Now()),
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(RenderPage(Snapshot, tab, TInstant::Now()),
             ev->Get()->SubRequestId), 0, ev->Cookie);
     }
 

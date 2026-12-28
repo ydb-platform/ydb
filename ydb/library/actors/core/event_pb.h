@@ -9,6 +9,7 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <util/generic/bitops.h>
 #include <util/generic/deque.h>
+#include <util/generic/strbuf.h>
 #include <util/system/context.h>
 #include <util/system/filemap.h>
 #include <util/string/builder.h>
@@ -200,7 +201,8 @@ namespace NActors {
     void ParseExtendedFormatPayload(TRope::TConstIterator &iter, size_t &size, TVector<TRope> &payload, size_t &totalPayloadSize);
     bool SerializeToArcadiaStreamImpl(TChunkSerializer* chunker, const TVector<TRope> &payload);
     ui32 CalculateSerializedHeaderSizeImpl(const TVector<TRope> &payload);
-    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload, IRcBufAllocator* allocator);
+    std::optional<TRope> SerializeToRopeImpl(const google::protobuf::MessageLite& msg, const TVector<TRope>& payload,
+        IRcBufAllocator* allocator, TStringBuf preSerializedData = {});
     ui32 CalculateSerializedSizeImpl(const TVector<TRope> &payload, ssize_t recordSize);
     TEventSerializationInfo CreateSerializationInfoImpl(size_t preserializedSize, bool allowExternalDataChannel, const TVector<TRope> &payload, ssize_t recordSize, size_t payloadAlignment = 0, size_t payloadHeaderSize = 0);
 
@@ -544,6 +546,10 @@ namespace NActors {
             } else {
                 return Record.SerializeToZeroCopyStream(chunker);
             }
+        }
+
+        std::optional<TRope> SerializeToRope(IRcBufAllocator* allocator) const override {
+            return NActors::SerializeToRopeImpl(Record, TBase::GetPayload(), allocator, PreSerializedData);
         }
 
         ui32 CalculateSerializedSize() const override {

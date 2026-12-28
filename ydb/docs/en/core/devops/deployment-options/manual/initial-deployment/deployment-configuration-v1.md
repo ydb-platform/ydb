@@ -594,7 +594,7 @@ sudo chmod 700 /opt/ydb/certs
 
 - Manually
 
-  Run the {{ ydb-short-name }} data storage service on each static cluster node:
+  Run the {{ ydb-short-name }} data storage service on each static cluster node with [`ydbd server`](../../../../reference/ydbd/server.md):
 
   ```bash
   sudo su - ydb

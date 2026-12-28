@@ -78,6 +78,9 @@ class InMemoryNetwork(Transport):
             delay = self.delays.get((src, dst), 0.0)
             if delay:
                 await asyncio.sleep(delay)
+            # A restart can reuse the index while the call is in flight.
+            if self.instances.get(dst) is not target or dst in self.dead or (src, dst) in self.cut:
+                raise PeerError("unreachable")
             if dst in self.frozen:
                 await asyncio.Event().wait()
             return await target.handle_peer(op, src, body)

@@ -1,0 +1,11 @@
+$expand = ($values) -> {
+    $wide = YQL::ExpandMap(YQL::ToFlow($values), ($items) -> ($items));
+    $filtered = YQL::WideFilter($wide, ($items) -> (ListLength($items) > 1UL));
+    RETURN ListLast(YQL::ForwardList(YQL::NarrowFlatMap($filtered, ($items) -> ($items))));
+};
+
+SELECT
+    $expand(values) AS value
+FROM
+    Input
+;

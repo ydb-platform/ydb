@@ -130,6 +130,7 @@ namespace NInterconnect {
 
         bool WantRead() const;
         bool WantWrite() const;
+        bool HasPending() const;
         void Request(NActors::TPollerToken& token, bool read, bool write) override;
         bool RequestReadNotificationAfterWouldBlock(NActors::TPollerToken& token) override;
         bool RequestWriteNotificationAfterWouldBlock(NActors::TPollerToken& token) override;

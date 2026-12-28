@@ -130,6 +130,7 @@ Y_UNIT_TEST(RelativeDatabaseWorksForDiscoveryAndSubsequentRequests) {
     for (const TString& path : {".", "./", "././"}) {
         const auto listing = schemeClient.ListDirectory(path).GetValueSync();
         AssertSuccess(listing);
+        UNIT_ASSERT_VALUES_EQUAL(listing.GetEntry().Name, "mydb");
         UNIT_ASSERT(std::any_of(listing.GetChildren().begin(), listing.GetChildren().end(),
             [](const auto& child) { return child.Name == "relative_dir"; }));
     }
@@ -146,6 +147,13 @@ Y_UNIT_TEST(RelativeDatabaseWorksForDiscoveryAndSubsequentRequests) {
         .SetPrimaryKeyColumn("Id").Build()).GetValueSync());
 
     AssertSuccess(session.DescribeTable("relative_dir/relative_path_test").GetValueSync());
+    const auto dotted = "relative_dir/relative_path_test/./.";
+    const auto described = schemeClient.DescribePath(dotted).GetValueSync();
+    AssertSuccess(described);
+    UNIT_ASSERT_VALUES_EQUAL(described.GetEntry().Name, "relative_path_test");
+    const auto table = session.DescribeTable(dotted).GetValueSync();
+    AssertSuccess(table);
+    UNIT_ASSERT_VALUES_EQUAL(TProtoAccessor::GetProto(table.GetTableDescription()).self().name(), "relative_path_test");
 
     TValueBuilder rows;
     rows.BeginList().AddListItem().BeginStruct()

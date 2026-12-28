@@ -86,6 +86,12 @@ std::optional<TString> ValidateStoragePoolPileOverrides(const NKikimrConfig::TBl
         for (const auto& filter : rule.GetPDiskFilters().GetPDiskFilter()) {
             THashSet<int> properties;
             for (const auto& property : filter.GetProperty()) {
+                if (HasUnknownPDiskFilterFields(property)) {
+                    // A constraint from a newer version: the controller keeps such a branch inactive, and a committed
+                    // config has to stay valid here after a rollback. New rules with it are rejected by
+                    // ValidateProposedStoragePoolPileOverrides.
+                    continue;
+                }
                 if (property.GetPropertyCase() == NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET
                         || !properties.insert(property.GetPropertyCase()).second) {
                     return "missing or duplicate property in storage pool pile override PDiskFilter";
@@ -110,6 +116,37 @@ void ApplyOverride(T& config, const NKikimrBlobStorage::TStoragePoolPileOverride
     if (rule.HasPDiskFilters()) {
         config.MutablePDiskFilter()->CopyFrom(rule.GetPDiskFilters().GetPDiskFilter());
     }
+}
+
+std::optional<TString> ValidateProposedStoragePoolPileOverrides(const NKikimrConfig::TBlobStorageConfig& proposed,
+        const NKikimrConfig::TBlobStorageConfig* current) {
+    THashSet<TString> inherited;
+    if (current) {
+        for (const auto& rule : current->GetStoragePoolPileOverrides()) {
+            inherited.insert(rule.SerializeAsString());
+        }
+    }
+    for (const auto& rule : proposed.GetStoragePoolPileOverrides()) {
+        if (inherited.contains(rule.SerializeAsString())) {
+            continue;
+        }
+        // The controller parses a dynamic pool filter with Type required; static groups are matched by distconf,
+        // which does not need it. Without this check such a rule is accepted and then fails on every allocation.
+        const bool dynamic = rule.GetAllKinds() || rule.KindSize();
+        for (const auto& filter : rule.GetPDiskFilters().GetPDiskFilter()) {
+            bool hasType = false;
+            for (const auto& property : filter.GetProperty()) {
+                if (HasUnknownPDiskFilterFields(property)) {
+                    return "unsupported property in storage pool pile override PDiskFilter";
+                }
+                hasType |= property.GetPropertyCase() == NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType;
+            }
+            if (dynamic && !hasType) {
+                return "missing Type property in storage pool pile override PDiskFilter";
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 void ApplyStoragePoolPileOverride(NKikimrBlobStorage::TDefineStoragePool& pool,

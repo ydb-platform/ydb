@@ -776,8 +776,9 @@ TString TTxMonitoring::RenderMainPage() {
     html << "<b>CurrentSchemeShardId:</b> " << Self->CurrentSchemeShardId << "<br />";
     html << "<b>ProcessingParams:</b> " << Self->ProcessingParams.value_or(NKikimrSubDomains::TProcessingParams{}).ShortDebugString()
          << "<br />";
-    html << "<b>LastPlannedStep:</b> " << Self->LastPlannedStep << "<br />";
-    html << "<b>LastPlannedTxId :</b> " << Self->LastPlannedTxId << "<br />";
+    const auto lastPlannedSnapshot = Self->GetSnapshotOrdering().GetLastPlannedSnapshot();
+    html << "<b>LastPlannedStep:</b> " << lastPlannedSnapshot.GetPlanStep() << "<br />";
+    html << "<b>LastPlannedTxId :</b> " << lastPlannedSnapshot.GetTxId() << "<br />";
     html << "<b>LastSchemaSeqNoGeneration :</b> " << Self->LastSchemaSeqNo.Generation << "<br />";
     html << "<b>LastSchemaSeqNoRound :</b> " << Self->LastSchemaSeqNo.Round << "<br />";
     html << "<b>LastExportNumber :</b> " << Self->LastExportNo << "<br />";
@@ -789,8 +790,9 @@ TString TTxMonitoring::RenderMainPage() {
         html << "<b>InternalPathId :</b> " << "None" << "<br />";
     }
     html << "<b>Table/Store Path :</b> " << Self->OwnerPath << "<br />";
-    html << "<b>LastCompletedStep :</b> " << Self->LastCompletedTx.GetPlanStep() << "<br />";
-    html << "<b>LastCompletedTxId :</b> " << Self->LastCompletedTx.GetTxId() << "<br />";
+    const auto lastCompletedTx = Self->GetSnapshotOrdering().GetLastCompletedTx();
+    html << "<b>LastCompletedStep :</b> " << lastCompletedTx.GetPlanStep() << "<br />";
+    html << "<b>LastCompletedTxId :</b> " << lastCompletedTx.GetTxId() << "<br />";
     html << "<b>LastNormalizerSequentialId :</b> " << Self->NormalizerController.GetLastSavedNormalizerId() << "<br />";
     html << "<b>SubDomainLocalPathId :</b> " << Self->SpaceWatcher->SubDomainPathId.value_or(0) << "<br />";
     html << "<b>SubDomainOutOfSpace :</b> " << Self->SpaceWatcher->SubDomainOutOfSpace << "<br />";

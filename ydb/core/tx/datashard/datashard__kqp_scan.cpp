@@ -32,7 +32,7 @@ constexpr TDuration SCAN_HARD_TIMEOUT_GAP = TDuration::Seconds(5);
 
 class TKqpScanResult : public IDestructable {};
 
-class TKqpScan : public TActor<TKqpScan>, public IActorExceptionHandler, public NTable::IScan {
+class TKqpScan : public NActors::TActorWithExceptionHandler<TActor<TKqpScan>>, public NTable::IScan {
 public:
     static constexpr auto ActorActivityType() {
         return NKikimrServices::TActivity::KQP_TABLE_SCAN;
@@ -44,7 +44,7 @@ public:
         const TSmallVec<NTable::TTag>&& columnTags, const TSmallVec<bool>&& skipNullKeys,
         const NYql::NDqProto::EDqStatsMode& statsMode, ui64 timeoutMs, ui32 generation,
         NKikimrDataEvents::EDataFormat dataFormat, const ui64 tabletId)
-        : TActor(&TKqpScan::StateScan)
+        : TActorWithExceptionHandler(&TKqpScan::StateScan)
         , ComputeActorId(computeActorId)
         , DatashardActorId(datashardActorId)
         , ScanId(scanId)
@@ -220,7 +220,7 @@ private:
         startConfig.Conf.ReadAheadHi = READAHEAD_HI;
 
         TimeoutActorId = CreateLongTimer(TlsActivationContext->AsActorContext(), Deadline - TInstant::Now(),
-            new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup));
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
 
         if (Y_UNLIKELY(IsProfile())) {
             StartWaitTime = TInstant::Now();
@@ -387,7 +387,7 @@ private:
                 // TODO:
                 // Result->CpuTime = CpuTime;
             } else {
-                Result = MakeHolder<TEvKqpCompute::TEvScanData>(ScanId, Generation);
+                Result = THolder(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
             }
             auto send = SendResult(Result->PageFault, true);
             Y_DEBUG_ABORT_UNLESS(send);
@@ -416,7 +416,7 @@ private:
 
     void MakeResult() {
         if (!Result) {
-            Result = MakeHolder<TEvKqpCompute::TEvScanData>(ScanId, Generation);
+            Result = THolder(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
             switch (DataFormat) {
                 case NKikimrDataEvents::FORMAT_UNSPECIFIED:
                 case NKikimrDataEvents::FORMAT_CELLVEC: {
@@ -532,7 +532,7 @@ private:
     }
 
     void ReportDatashardStats() {
-        Send(DatashardActorId, new TDataShard::TEvPrivate::TEvScanStats(Rows, CellvecBytes));
+        Send(DatashardActorId, NActors::NewEvent<TDataShard::TEvPrivate::TEvScanStats>(Rows, CellvecBytes));
         Rows = 0;
         CellvecBytes = 0;
     }
@@ -585,12 +585,14 @@ public:
         , Ev(std::move(ev))
     {}
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) {
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         Self->HandleSafe(Ev, ctx);
         return true;
     }
 
-    void Complete(const TActorContext&) {
+    void Complete(const TActorContext&) override {
         // nothing
     }
 

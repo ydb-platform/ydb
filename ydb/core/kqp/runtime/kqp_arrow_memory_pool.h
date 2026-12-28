@@ -42,4 +42,23 @@ static inline arrow::MemoryPool* GetArrowMemoryPool() {
     return Singleton<TArrowMemoryPool>();
 }
 
+class TQuotedArrowMemoryPool final : public arrow::MemoryPool {
+public:
+    arrow::Status Allocate(int64_t size, uint8_t** out) final;
+    arrow::Status Reallocate(int64_t old_size, int64_t new_size, uint8_t** ptr) final;
+    void Free(uint8_t* buffer, int64_t size) final;
+
+    int64_t bytes_allocated() const final {
+        return -1; // Untracked, like the inherited max_memory().
+    }
+
+    std::string backend_name() const final {
+        return "system";
+    }
+};
+
+static inline arrow::MemoryPool* GetQuotedArrowMemoryPool() {
+    return Singleton<TQuotedArrowMemoryPool>();
+}
+
 } // namespace NKikimr::NMiniKQL

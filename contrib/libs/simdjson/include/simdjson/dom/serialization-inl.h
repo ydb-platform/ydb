@@ -5,12 +5,15 @@
 #include "simdjson/dom/base.h"
 #include "simdjson/dom/parser.h"
 #include "simdjson/dom/serialization.h"
+#include "simdjson/internal/write_uint.h"
+#include "simdjson/internal/json_escape.h"
 #include "simdjson/internal/tape_type.h"
 
 #include "simdjson/dom/array-inl.h"
 #include "simdjson/dom/object-inl.h"
 #include "simdjson/internal/tape_ref-inl.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace simdjson {
@@ -76,89 +79,6 @@ operator<<(std::ostream &out,
 
 } // namespace dom
 
-/***
- * Number utility functions
- **/
-namespace {
-/**@private
- * Escape sequence like \b or \u0001
- * We expect that most compilers will use 8 bytes for this data structure.
- **/
-struct escape_sequence {
-  uint8_t length;
-  const char
-      string[7]; // technically, we only ever need 6 characters, we pad to 8
-};
-/**@private
- * This converts a signed integer into a character sequence.
- * The caller is responsible for providing enough memory (at least
- * 20 characters.)
- * Though various runtime libraries provide itoa functions,
- * it is not part of the C++ standard. The C++17 standard
- * adds the to_chars functions which would do as well, but
- * we want to support C++11.
- */
-static char *fast_itoa(char *output, int64_t value) noexcept {
-  // This is a standard implementation of itoa.
-  char buffer[20];
-  uint64_t value_positive;
-  // In general, negating a signed integer is unsafe.
-  if (value < 0) {
-    *output++ = '-';
-    // Doing value_positive = -value; while avoiding
-    // undefined behavior warnings.
-    // It assumes two complement's which is universal at this
-    // point in time.
-    std::memcpy(&value_positive, &value, sizeof(value));
-    value_positive = (~value_positive) + 1; // this is a negation
-  } else {
-    value_positive = value;
-  }
-  // We work solely with value_positive. It *might* be easier
-  // for an optimizing compiler to deal with an unsigned variable
-  // as far as performance goes.
-  const char *const end_buffer = buffer + 20;
-  char *write_pointer = buffer + 19;
-  // A faster approach is possible if we expect large integers:
-  // unroll the loop (work in 100s, 1000s) and use some kind of
-  // memoization.
-  while (value_positive >= 10) {
-    *write_pointer-- = char('0' + (value_positive % 10));
-    value_positive /= 10;
-  }
-  *write_pointer = char('0' + value_positive);
-  size_t len = end_buffer - write_pointer;
-  std::memcpy(output, write_pointer, len);
-  return output + len;
-}
-/**@private
- * This converts an unsigned integer into a character sequence.
- * The caller is responsible for providing enough memory (at least
- * 19 characters.)
- * Though various runtime libraries provide itoa functions,
- * it is not part of the C++ standard. The C++17 standard
- * adds the to_chars functions which would do as well, but
- * we want to support C++11.
- */
-static char *fast_itoa(char *output, uint64_t value) noexcept {
-  // This is a standard implementation of itoa.
-  char buffer[20];
-  const char *const end_buffer = buffer + 20;
-  char *write_pointer = buffer + 19;
-  // A faster approach is possible if we expect large integers:
-  // unroll the loop (work in 100s, 1000s) and use some kind of
-  // memoization.
-  while (value >= 10) {
-    *write_pointer-- = char('0' + (value % 10));
-    value /= 10;
-  };
-  *write_pointer = char('0' + value);
-  size_t len = end_buffer - write_pointer;
-  std::memcpy(output, write_pointer, len);
-  return output + len;
-}
-
-} // anonymous namespace
 namespace internal {
 
 /***
@@ -167,25 +87,44 @@ namespace internal {
 
 template <class formatter>
 simdjson_inline void base_formatter<formatter>::number(uint64_t x) {
-  char number_buffer[24];
-  char *newp = fast_itoa(number_buffer, x);
-  chars(number_buffer, newp);
+  simdjson_indeterminate char number_buffer[24];
+  chars(number_buffer + 1, write_uint(number_buffer + 1, x));
 }
 
 template <class formatter>
 simdjson_inline void base_formatter<formatter>::number(int64_t x) {
-  char number_buffer[24];
-  char *newp = fast_itoa(number_buffer, x);
-  chars(number_buffer, newp);
+  simdjson_indeterminate char number_buffer[24];
+  // 0 - uint64_t(x) is the magnitude, also for INT64_MIN.
+  char *end = write_uint(number_buffer + 1, x < 0 ? 0 - uint64_t(x) : uint64_t(x));
+  number_buffer[0] = '-';
+  chars(number_buffer + (x >= 0), end);
 }
 
 template <class formatter>
 simdjson_inline void base_formatter<formatter>::number(double x) {
-  char number_buffer[24];
+#if SIMDJSON_ENABLE_NAN_INF
+  if (simdjson_unlikely(!std::isfinite(x))) {
+    if (std::isnan(x)) {
+      char const *s = "NaN";
+      chars(s, s + 3);
+    } else {
+      if (x < 0) {
+        one_char('-');
+      }
+      char const *s = "Infinity";
+      chars(s, s + 8);
+    }
+    return;
+  }
+#endif
+
+  // Must be to_chars_buffer_size (40): only ~24 chars are emitted, but
+  // to_chars over-writes with fixed-size 16/17-byte copies for inlining.
+  simdjson_indeterminate char number_buffer[simdjson::internal::to_chars_buffer_size];
   // Currently, passing the nullptr to the second argument is
   // safe because our implementation does not check the second
   // argument.
-  char *newp = internal::to_chars(number_buffer, nullptr, x);
+  char *newp = simdjson::internal::to_chars(number_buffer, nullptr, x);
   chars(number_buffer, newp);
 }
 
@@ -254,86 +193,14 @@ template <class formatter>
 simdjson_inline void
 base_formatter<formatter>::string(std::string_view unescaped) {
   one_char('\"');
-  size_t i = 0;
-  // Fast path for the case where we have no control character, no ", and no
-  // backslash. This should include most keys.
-  //
-  // We would like to use 'bool' but some compilers take offense to bitwise
-  // operation with bool types.
-  constexpr static char needs_escaping[] = {
-      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-      1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  for (; i + 8 <= unescaped.length(); i += 8) {
-    // Poor's man vectorization. This could get much faster if we used SIMD.
-    //
-    // It is not the case that replacing '|' with '||' would be neutral
-    // performance-wise.
-    if (needs_escaping[uint8_t(unescaped[i])] |
-        needs_escaping[uint8_t(unescaped[i + 1])] |
-        needs_escaping[uint8_t(unescaped[i + 2])] |
-        needs_escaping[uint8_t(unescaped[i + 3])] |
-        needs_escaping[uint8_t(unescaped[i + 4])] |
-        needs_escaping[uint8_t(unescaped[i + 5])] |
-        needs_escaping[uint8_t(unescaped[i + 6])] |
-        needs_escaping[uint8_t(unescaped[i + 7])]) {
-      break;
-    }
+  // Each input byte becomes at most 6 output bytes. Escaping the string in
+  // pieces bounds the room reserved ahead of a long string.
+  constexpr size_t piece = 4096;
+  for (size_t i = 0; i < unescaped.size(); i += piece) {
+    const std::string_view part = unescaped.substr(i, piece);
+    char *out = buffer.reserve(6 * part.size());
+    buffer.set_end(out + escape_best::write_string_escaped(part, out));
   }
-  for (; i < unescaped.length(); i++) {
-    if (needs_escaping[uint8_t(unescaped[i])]) {
-      break;
-    }
-  }
-  // The following is also possible and omits a 256-byte table, but it is
-  // slower: for (; (i < unescaped.length()) && (uint8_t(unescaped[i]) > 0x1F)
-  //      && (unescaped[i] != '\"') && (unescaped[i] != '\\'); i++) {}
-
-  // At least for long strings, the following should be fast. We could
-  // do better by integrating the checks and the insertion.
-  chars(unescaped.data(), unescaped.data() + i);
-  // We caught a control character if we enter this loop (slow).
-  // Note that we are do not restart from the beginning, but rather we continue
-  // from the point where we encountered something that requires escaping.
-  for (; i < unescaped.length(); i++) {
-    switch (unescaped[i]) {
-    case '\"': {
-      const char *s = "\\\"";
-      chars(s, s + 2);
-    } break;
-    case '\\': {
-      const char *s = "\\\\";
-      chars(s, s + 2);
-    } break;
-    default:
-      if (uint8_t(unescaped[i]) <= 0x1F) {
-        // If packed, this uses 8 * 32 bytes.
-        // Note that we expect most compilers to embed this code in the data
-        // section.
-        constexpr static escape_sequence escaped[32] = {
-            {6, "\\u0000"}, {6, "\\u0001"}, {6, "\\u0002"}, {6, "\\u0003"},
-            {6, "\\u0004"}, {6, "\\u0005"}, {6, "\\u0006"}, {6, "\\u0007"},
-            {2, "\\b"},     {2, "\\t"},     {2, "\\n"},     {6, "\\u000b"},
-            {2, "\\f"},     {2, "\\r"},     {6, "\\u000e"}, {6, "\\u000f"},
-            {6, "\\u0010"}, {6, "\\u0011"}, {6, "\\u0012"}, {6, "\\u0013"},
-            {6, "\\u0014"}, {6, "\\u0015"}, {6, "\\u0016"}, {6, "\\u0017"},
-            {6, "\\u0018"}, {6, "\\u0019"}, {6, "\\u001a"}, {6, "\\u001b"},
-            {6, "\\u001c"}, {6, "\\u001d"}, {6, "\\u001e"}, {6, "\\u001f"}};
-        auto u = escaped[uint8_t(unescaped[i])];
-        chars(u.string, u.string + u.length);
-      } else {
-        one_char(unescaped[i]);
-      }
-    } // switch
-  } // for
   one_char('\"');
 }
 
@@ -358,12 +225,10 @@ simdjson_inline void mini_formatter::print_space() { return; }
 simdjson_inline void pretty_formatter::print_newline() { one_char('\n'); }
 
 simdjson_inline void pretty_formatter::print_indents(size_t depth) {
-  if (this->indent_step <= 0) {
+  if (indent_step <= 0) {
     return;
   }
-  for (size_t i = 0; i < this->indent_step * depth; i++) {
-    one_char(' ');
-  }
+  buffer.append_n(' ', depth * static_cast<size_t>(indent_step));
 }
 
 simdjson_inline void pretty_formatter::print_space() { one_char(' '); }
@@ -374,6 +239,12 @@ simdjson_inline void pretty_formatter::print_space() { one_char(' '); }
 
 template <class serializer>
 inline void string_builder<serializer>::append(simdjson::dom::element value) {
+  append(value, 0);
+  format.print_newline();
+}
+
+template <class serializer>
+inline void string_builder<serializer>::append(simdjson::dom::element value, size_t base_depth) {
   // using tape_type = simdjson::internal::tape_type;
   size_t depth = 0;
   constexpr size_t MAX_DEPTH = 16;
@@ -389,7 +260,10 @@ inline void string_builder<serializer>::append(simdjson::dom::element value) {
       format.print_newline();
     }
 
-    format.print_indents(depth);
+    // At depth 0 the caller has already indented the value.
+    if (depth != 0) {
+      format.print_indents(base_depth + depth);
+    }
 
     // If we are in an object, print the next key and :, and skip to the next
     // value.
@@ -405,7 +279,7 @@ inline void string_builder<serializer>::append(simdjson::dom::element value) {
       // If we're too deep, we need to recurse to go deeper.
       depth++;
       if (simdjson_unlikely(depth >= MAX_DEPTH)) {
-        append(simdjson::dom::array(iter));
+        append(simdjson::dom::element(iter), base_depth + depth - 1);
         iter.json_index = iter.matching_brace_index() - 1; // Jump to the ]
         depth--;
         break;
@@ -433,7 +307,7 @@ inline void string_builder<serializer>::append(simdjson::dom::element value) {
       // If we're too deep, we need to recurse to go deeper.
       depth++;
       if (simdjson_unlikely(depth >= MAX_DEPTH)) {
-        append(simdjson::dom::object(iter));
+        append(simdjson::dom::element(iter), base_depth + depth - 1);
         iter.json_index = iter.matching_brace_index() - 1; // Jump to the }
         depth--;
         break;
@@ -461,7 +335,7 @@ inline void string_builder<serializer>::append(simdjson::dom::element value) {
       format.string(iter.get_string_view());
       break;
     case tape_type::BIGINT: {
-      // Big integer stored as string — output raw digits (no quotes)
+      // Big integer stored as string -- output raw digits (no quotes)
       auto sv = iter.get_string_view();
       format.chars(sv.data(), sv.data() + sv.size());
       break;
@@ -505,7 +379,7 @@ inline void string_builder<serializer>::append(simdjson::dom::element value) {
                           iter.tape_ref_type() == tape_type::END_OBJECT)) {
       format.print_newline();
       depth--;
-      format.print_indents(depth);
+      format.print_indents(base_depth + depth);
       if (iter.tape_ref_type() == tape_type::END_ARRAY) {
         format.end_array();
       } else {
@@ -516,38 +390,16 @@ inline void string_builder<serializer>::append(simdjson::dom::element value) {
 
     // Stop when we're at depth 0
   } while (depth != 0);
-
-  format.print_newline();
 }
 
 template <class serializer>
 inline void string_builder<serializer>::append(simdjson::dom::object value) {
-  format.start_object();
-  auto pair = value.begin();
-  auto end = value.end();
-  if (pair != end) {
-    append(*pair);
-    for (++pair; pair != end; ++pair) {
-      format.comma();
-      append(*pair);
-    }
-  }
-  format.end_object();
+  append(simdjson::dom::element(value));
 }
 
 template <class serializer>
 inline void string_builder<serializer>::append(simdjson::dom::array value) {
-  format.start_array();
-  auto iter = value.begin();
-  auto end = value.end();
-  if (iter != end) {
-    append(*iter);
-    for (++iter; iter != end; ++iter) {
-      format.comma();
-      append(*iter);
-    }
-  }
-  format.end_array();
+  append(simdjson::dom::element(value));
 }
 
 template <class serializer>

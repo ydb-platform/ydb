@@ -4,13 +4,34 @@
 #include <cassert>
 #include "simdjson/compiler_check.h"
 #include "simdjson/portability.h"
+#include <cstddef>
 
 namespace simdjson {
 namespace internal {
 /**
  * @private
+ * Scratch capacity that every caller of to_chars must provide.
+ *
+ * The emitted decimal is at most ~24 characters, but to_chars() intentionally
+ * writes past the logical end with fixed-size 8- and 16-byte stores, so that
+ * the layout needs no length-dependent branches. The extra bytes are required
+ * for safety of those over-writes; do not shrink this below 40.
+ * See src/to_chars.cpp and #2805.
+ */
+// Use an unscoped enum (not static constexpr / inline constexpr):
+// - C++11 targets (readme_examples11, quickstart11, ...) still include this header
+// - a static constexpr in the amalgamated simdjson.cpp TU is unused there
+//   (only callers in headers use it) and trips -Wunused-const-variable -Werror
+enum : size_t { to_chars_buffer_size = 40 };
+/**
+ * @private
  * Our own implementation of the C++17 to_chars function.
  * Defined in src/to_chars
+ *
+ * @note The buffer starting at first must have at least to_chars_buffer_size
+ *       bytes of writable storage (see to_chars_buffer_size).
+ * @note The input number must be finite (NaN/Inf are not supported).
+ * @note The result is NOT null-terminated.
  */
 char *to_chars(char *first, const char *last, double value);
 /**
@@ -20,6 +41,12 @@ char *to_chars(char *first, const char *last, double value);
  */
 double from_chars(const char *first) noexcept;
 double from_chars(const char *first, const char* end) noexcept;
+/**
+ * @private
+ * Same as from_chars, but produces a correctly rounded binary32 (float) value.
+ * Defined in src/from_chars
+ */
+float from_chars_float(const char *first) noexcept;
 }
 
 #ifndef SIMDJSON_EXCEPTIONS
@@ -28,6 +55,14 @@ double from_chars(const char *first, const char* end) noexcept;
 #else
 #define SIMDJSON_EXCEPTIONS 0
 #endif
+#endif
+
+#ifndef SIMDJSON_ENABLE_NAN_INF
+#define SIMDJSON_ENABLE_NAN_INF 0
+#endif
+
+#ifndef SIMDJSON_ALLOW_TRAILING_COMMAS
+#define SIMDJSON_ALLOW_TRAILING_COMMAS 0
 #endif
 
 } // namespace simdjson
@@ -45,16 +80,14 @@ double from_chars(const char *first, const char* end) noexcept;
 
 // Align to N-byte boundary
 #define SIMDJSON_ROUNDUP_N(a, n) (((a) + ((n)-1)) & ~((n)-1))
-#define SIMDJSON_ROUNDDOWN_N(a, n) ((a) & ~((n)-1))
-
-#define SIMDJSON_ISALIGNED_N(ptr, n) (((uintptr_t)(ptr) & ((n)-1)) == 0)
 
 #if SIMDJSON_REGULAR_VISUAL_STUDIO
   // We could use [[deprecated]] but it requires C++14
   #define simdjson_deprecated __declspec(deprecated)
 
   #define simdjson_really_inline __forceinline
-  #define simdjson_never_inline __declspec(noinline)
+  #define simdjson_never_inline inline __declspec(noinline)
+  #define simdjson_really_flatten [[msvc::flatten]]
 
   #define simdjson_unused
   #define simdjson_warn_unused
@@ -95,6 +128,7 @@ double from_chars(const char *first, const char* end) noexcept;
 
   #define simdjson_really_inline inline __attribute__((always_inline))
   #define simdjson_never_inline inline __attribute__((noinline))
+  #define simdjson_really_flatten [[gnu::flatten]]
 
   #define simdjson_unused __attribute__((unused))
   #define simdjson_warn_unused __attribute__((warn_unused_result))
@@ -169,6 +203,15 @@ double from_chars(const char *first, const char* end) noexcept;
 #else
   // Force inlining for most simdjson functions.
   #define simdjson_inline simdjson_really_inline
+#endif
+
+#if defined(simdjson_flatten)
+  // Prefer the user's definition of simdjson_flatten; don't define it ourselves.
+#elif (defined(__GNUC__) && !defined(__OPTIMIZE__)) || (defined(_DEBUG) && _MSC_VER )
+  // Flattening can lead to significant code bloat and high compile times. Don't use it for unoptimized builds.
+  #define simdjson_flatten
+#else
+  #define simdjson_flatten simdjson_really_flatten
 #endif
 
 #if SIMDJSON_VISUAL_STUDIO
@@ -358,5 +401,24 @@ namespace std {
 #define simdjson_lifetime_bound [[lifetimebound]]
 #else
 #define simdjson_lifetime_bound
+#endif
+
+// C++26 (P2795R5) and -ftrivial-auto-var-init zero-fill local variables that
+// have no initializer. simdjson_indeterminate opts a local out of that. Use it
+// only on buffers that the code writes before it reads them.
+#if defined(SIMDJSON_CPLUSPLUS26) && defined(__has_cpp_attribute)
+#if __has_cpp_attribute(indeterminate)
+#define simdjson_indeterminate [[indeterminate]]
+#endif
+#endif
+
+#if !defined(simdjson_indeterminate) && defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define simdjson_indeterminate __attribute__((uninitialized))
+#endif
+#endif
+
+#ifndef simdjson_indeterminate
+#define simdjson_indeterminate
 #endif
 #endif // SIMDJSON_COMMON_DEFS_H

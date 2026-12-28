@@ -35,6 +35,7 @@ struct TTransportLimits {
     ui64 MaxOperations = 128;
     ui64 MaxPayloadBytes = 1 << 20;
     ui64 MaxReservedBytes = 64 << 20;
+    ui64 MaxBindingBytes = 32 << 10;   // Endpoint, headers and credentials, independent of the application payload.
 };
 
 struct TTransportStats {

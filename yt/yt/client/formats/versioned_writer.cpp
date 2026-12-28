@@ -1,27 +1,23 @@
 #include "versioned_writer.h"
-#include "config.h"
 
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
 
-#include <yt/yt/core/concurrency/async_stream.h>
-
 namespace NYT::NFormats {
 
 using namespace NComplexTypes;
-using namespace NConcurrency;
 using namespace NYson;
 using namespace NTableClient;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TVersionedWriter::TVersionedWriter(
-    NConcurrency::IAsyncOutputStreamPtr stream,
-    NTableClient::TTableSchemaPtr schema,
-    const std::function<std::unique_ptr<IFlushableYsonConsumer>(IZeroCopyOutput*)>& consumerBuilder)
-    : Stream_(std::move(stream))
+TVersionedEncoder::TVersionedEncoder(
+    TBlobOutput* output,
+    TTableSchemaPtr schema,
+    std::unique_ptr<IFlushableYsonConsumer> consumer)
+    : Output_(output)
     , Schema_(std::move(schema))
-    , Consumer_(consumerBuilder(&Buffer_))
+    , Consumer_(std::move(consumer))
 {
     auto nameTable = TNameTable::FromSchema(*Schema_);
 
@@ -37,60 +33,61 @@ TVersionedWriter::TVersionedWriter(
     }
 }
 
-TFuture<void> TVersionedWriter::Close()
+void TVersionedEncoder::ConsumeUnversionedValue(const TUnversionedValue& value)
 {
-    return Result_;
+    switch (value.Type) {
+        case EValueType::Int64:
+            Consumer_->OnInt64Scalar(value.Data.Int64);
+            return;
+        case EValueType::Uint64:
+            Consumer_->OnUint64Scalar(value.Data.Uint64);
+            return;
+        case EValueType::Double:
+            Consumer_->OnDoubleScalar(value.Data.Double);
+            return;
+        case EValueType::Boolean:
+            Consumer_->OnBooleanScalar(value.Data.Boolean);
+            return;
+        case EValueType::String:
+            Consumer_->OnStringScalar(value.AsStringBuf());
+            return;
+        case EValueType::Null:
+            Consumer_->OnEntity();
+            return;
+        case EValueType::Any:
+            Consumer_->OnRaw(value.AsStringBuf(), EYsonType::Node);
+            return;
+        case EValueType::Composite: {
+            if (auto it = ColumnConverters_.find(value.Id); it != ColumnConverters_.end()) {
+                it->second(value, Consumer_.get());
+            } else {
+                Consumer_->OnRaw(value.AsStringBuf(), EYsonType::Node);
+            }
+            return;
+        }
+        case EValueType::Min:
+        case EValueType::Max:
+        case EValueType::TheBottom:
+            break;
+    }
+    ThrowUnexpectedValueType(value.Type);
 }
 
-bool TVersionedWriter::Write(TRange<TVersionedRow> rows)
+ssize_t TVersionedEncoder::Write(TRange<TVersionedRow> rows, ssize_t startIndex, i64 byteLimit)
 {
-    Buffer_.Clear();
+    return EncodeRows(rows, startIndex, byteLimit, *Output_, [&] (TVersionedRow row) {
+        ConsumeRow(row);
+    });
+}
 
-    auto consumeUnversionedData = [&] (const TUnversionedValue& value) {
-        switch (value.Type) {
-            case EValueType::Int64:
-                Consumer_->OnInt64Scalar(value.Data.Int64);
-                return;
-            case EValueType::Uint64:
-                Consumer_->OnUint64Scalar(value.Data.Uint64);
-                return;
-            case EValueType::Double:
-                Consumer_->OnDoubleScalar(value.Data.Double);
-                return;
-            case EValueType::Boolean:
-                Consumer_->OnBooleanScalar(value.Data.Boolean);
-                return;
-            case EValueType::String:
-                Consumer_->OnStringScalar(value.AsStringBuf());
-                return;
-            case EValueType::Null:
-                Consumer_->OnEntity();
-                return;
-            case EValueType::Any:
-                Consumer_->OnRaw(value.AsStringBuf(), EYsonType::Node);
-                return;
-            case EValueType::Composite: {
-                    if (auto it = ColumnConverters_.find(value.Id); it != ColumnConverters_.end()) {
-                        it->second(value, Consumer_.get());
-                    } else {
-                        Consumer_->OnRaw(value.AsStringBuf(), EYsonType::Node);
-                    }
-                    return;
-                }
-            case EValueType::Min:
-            case EValueType::Max:
-            case EValueType::TheBottom:
-                break;
-        }
-        ThrowUnexpectedValueType(value.Type);
-    };
+void TVersionedEncoder::Finish()
+{ }
 
-    for (auto row : rows) {
-        if (!row) {
-            Consumer_->OnEntity();
-            continue;
-        }
-
+void TVersionedEncoder::ConsumeRow(TVersionedRow row)
+{
+    if (!row) {
+        Consumer_->OnEntity();
+    } else {
         Consumer_->OnBeginAttributes();
         {
             Consumer_->OnKeyedItem("write_timestamps");
@@ -116,7 +113,7 @@ bool TVersionedWriter::Write(TRange<TVersionedRow> rows)
         for (const auto& value : row.Keys()) {
             const auto& column = Schema_->Columns()[value.Id];
             Consumer_->OnKeyedItem(column.Name());
-            consumeUnversionedData(value);
+            ConsumeUnversionedValue(value);
         }
         for (auto valuesBeginIt = row.BeginValues(), valuesEndIt = row.EndValues(); valuesBeginIt != valuesEndIt; /**/) {
             auto columnBeginIt = valuesBeginIt;
@@ -136,7 +133,7 @@ bool TVersionedWriter::Write(TRange<TVersionedRow> rows)
                 Consumer_->OnKeyedItem("aggregate");
                 Consumer_->OnBooleanScalar(Any(columnBeginIt->Flags & EValueFlags::Aggregate));
                 Consumer_->OnEndAttributes();
-                consumeUnversionedData(*columnBeginIt);
+                ConsumeUnversionedValue(*columnBeginIt);
                 ++columnBeginIt;
             }
             Consumer_->OnEndList();
@@ -145,16 +142,7 @@ bool TVersionedWriter::Write(TRange<TVersionedRow> rows)
         }
         Consumer_->OnEndMap();
     }
-
     Consumer_->Flush();
-    auto buffer = Buffer_.Flush();
-    Result_ = Stream_->Write(buffer);
-    return Result_.IsSet() && Result_.GetOrCrash().IsOK();
-}
-
-TFuture<void> TVersionedWriter::GetReadyEvent()
-{
-    return Result_;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

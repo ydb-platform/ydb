@@ -1,0 +1,5 @@
+SELECT
+    YQL::ToIndexDict(DictPayloads(dictionary)) AS value
+FROM
+    Input
+;

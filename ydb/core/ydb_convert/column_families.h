@@ -6,9 +6,86 @@
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/strbuf.h>
 #include <util/string/builder.h>
 
 namespace NKikimr {
+
+    namespace NPrivate {
+
+        inline void ApplyStoragePoolSettings(const Ydb::Table::StoragePool& settings,
+                NKikimrSchemeOp::TStorageSettings* storage)
+        {
+            storage->SetPreferredPoolKind(settings.media());
+            storage->SetAllowOtherKinds(false);
+        }
+
+        template <typename TSettings>
+        bool ApplyFamilyCompressionSettings(const TSettings& settings,
+                NKikimrSchemeOp::TFamilyDescription* family, TStringBuf entity,
+                Ydb::StatusIds::StatusCode* code, TString* error)
+        {
+            switch (settings.compression()) {
+                case TSettings::COMPRESSION_UNSPECIFIED:
+                    break;
+                case TSettings::COMPRESSION_NONE:
+                    family->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
+                    family->ClearColumnCodecLevel();
+                    break;
+                case TSettings::COMPRESSION_LZ4:
+                    family->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
+                    family->ClearColumnCodecLevel();
+                    break;
+                case TSettings::COMPRESSION_ZSTD:
+                    family->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
+                    break;
+                default:
+                    *code = Ydb::StatusIds::BAD_REQUEST;
+                    *error = TStringBuilder() << "Unsupported compression value "
+                        << (ui32)settings.compression() << " in " << entity << " '" << settings.name() << "'";
+                    return false;
+            }
+
+            if (settings.has_compression_level()) {
+                family->SetColumnCodecLevel(settings.compression_level());
+            }
+            return true;
+        }
+
+        template <typename TSettings>
+        bool ApplyFamilyCacheModeSettings(const TSettings& settings,
+                NKikimrSchemeOp::TFamilyDescription* family, TStringBuf entity,
+                Ydb::StatusIds::StatusCode* code, TString* error)
+        {
+            switch (settings.cache_mode()) {
+                case TSettings::CACHE_MODE_UNSPECIFIED:
+                    break;
+                case TSettings::CACHE_MODE_REGULAR:
+                    if (!AppData()->FeatureFlags.GetEnableTableCacheModes()) {
+                        *code = Ydb::StatusIds::BAD_REQUEST;
+                        *error = "Setting cache_mode is not allowed";
+                        return false;
+                    }
+                    family->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeRegular);
+                    break;
+                case TSettings::CACHE_MODE_IN_MEMORY:
+                    if (!AppData()->FeatureFlags.GetEnableTableCacheModes()) {
+                        *code = Ydb::StatusIds::BAD_REQUEST;
+                        *error = "Setting cache_mode is not allowed";
+                        return false;
+                    }
+                    family->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
+                    break;
+                default:
+                    *code = Ydb::StatusIds::BAD_REQUEST;
+                    *error = TStringBuilder() << "Unsupported cache mode value "
+                        << (ui32)settings.cache_mode() << " in " << entity << " '" << settings.name() << "'";
+                    return false;
+            }
+            return true;
+        }
+
+    } // namespace NPrivate
 
     class TColumnFamilyManager {
     public:
@@ -86,20 +163,17 @@ namespace NKikimr {
         {
             if (settings.has_tablet_commit_log0()) {
                 auto* dst = MutableDefaultFamily()->MutableStorageConfig()->MutableSysLog();
-                dst->SetPreferredPoolKind(settings.tablet_commit_log0().media());
-                dst->SetAllowOtherKinds(false);
+                NPrivate::ApplyStoragePoolSettings(settings.tablet_commit_log0(), dst);
             }
 
             if (settings.has_tablet_commit_log1()) {
                 auto* dst = MutableDefaultFamily()->MutableStorageConfig()->MutableLog();
-                dst->SetPreferredPoolKind(settings.tablet_commit_log1().media());
-                dst->SetAllowOtherKinds(false);
+                NPrivate::ApplyStoragePoolSettings(settings.tablet_commit_log1(), dst);
             }
 
             if (settings.has_external()) {
                 auto* dst = MutableDefaultFamily()->MutableStorageConfig()->MutableExternal();
-                dst->SetPreferredPoolKind(settings.external().media());
-                dst->SetAllowOtherKinds(false);
+                NPrivate::ApplyStoragePoolSettings(settings.external(), dst);
             }
 
             switch (settings.store_external_blobs()) {
@@ -155,35 +229,11 @@ namespace NKikimr {
 
             if (familySettings.has_data()) {
                 auto* dst = family->MutableStorageConfig()->MutableData();
-                dst->SetPreferredPoolKind(familySettings.data().media());
-                dst->SetAllowOtherKinds(false);
+                NPrivate::ApplyStoragePoolSettings(familySettings.data(), dst);
             }
 
-            switch (familySettings.compression()) {
-                case Ydb::Table::ColumnFamily::COMPRESSION_UNSPECIFIED:
-                    break;
-                case Ydb::Table::ColumnFamily::COMPRESSION_NONE:
-                    family->SetColumnCodec(NKikimrSchemeOp::ColumnCodecPlain);
-                    family->ClearColumnCodecLevel();
-                    break;
-                case Ydb::Table::ColumnFamily::COMPRESSION_LZ4:
-                    family->SetColumnCodec(NKikimrSchemeOp::ColumnCodecLZ4);
-                    family->ClearColumnCodecLevel();
-                    break;
-                case Ydb::Table::ColumnFamily::COMPRESSION_ZSTD:
-                    family->SetColumnCodec(NKikimrSchemeOp::ColumnCodecZSTD);
-                    break;
-                default:
-                    *code = Ydb::StatusIds::BAD_REQUEST;
-                    *error = TStringBuilder()
-                        << "Unsupported compression value "
-                        << (ui32)familySettings.compression()
-                        << " in column family '" << familySettings.name() << "'";
-                    return false;
-            }
-
-            if (familySettings.has_compression_level()) {
-                family->SetColumnCodecLevel(familySettings.compression_level());
+            if (!NPrivate::ApplyFamilyCompressionSettings(familySettings, family, "column family", code, error)) {
+                return false;
             }
 
             switch (familySettings.keep_in_memory()) {
@@ -209,35 +259,7 @@ namespace NKikimr {
                     return false;
             }
 
-            switch (familySettings.cache_mode()) {
-                case Ydb::Table::ColumnFamily::CACHE_MODE_UNSPECIFIED:
-                    break;
-                case Ydb::Table::ColumnFamily::CACHE_MODE_REGULAR:
-                    if (!AppData()->FeatureFlags.GetEnableTableCacheModes()) {
-                        *code = Ydb::StatusIds::BAD_REQUEST;
-                        *error = "Setting cache_mode is not allowed";
-                        return false;
-                    }
-                    family->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeRegular);
-                    break;
-                case Ydb::Table::ColumnFamily::CACHE_MODE_IN_MEMORY:
-                    if (!AppData()->FeatureFlags.GetEnableTableCacheModes()) {
-                        *code = Ydb::StatusIds::BAD_REQUEST;
-                        *error = "Setting cache_mode is not allowed";
-                        return false;
-                    }
-                    family->SetColumnCacheMode(NKikimrSchemeOp::ColumnCacheModeTryKeepInMemory);
-                    break;
-                default:
-                    *code = Ydb::StatusIds::BAD_REQUEST;
-                    *error = TStringBuilder()
-                        << "Unsupported cache mode value "
-                        << (ui32)familySettings.cache_mode()
-                        << " in column family '" << familySettings.name() << "'";
-                    return false;
-            }
-
-            return true;
+            return NPrivate::ApplyFamilyCacheModeSettings(familySettings, family, "column family", code, error);
         }
 
     public:

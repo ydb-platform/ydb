@@ -757,6 +757,10 @@ TTopicConverterPtr TTopicNameConverter::ForFederation(
             {"database", database});
         res->Account = *res->Account_;
         res->InternalName = res->FullLegacyName;
+        TStringBuf path(res->PrimaryPath);
+        path.SkipPrefix("/");
+        SkipPathPrefix(path, normDb);
+        res->RelativePath = path;
     }
     return res;
 }
@@ -801,6 +805,13 @@ void TTopicNameConverter::BuildInternals(const NKikimrPQ::TPQTabletConfig& confi
     db.SkipPrefix("/");
     db.ChopSuffix("/");
     Database = db;
+    TStringBuf relativePath = path;
+    if (relativePath.empty()) {
+        relativePath = PrimaryPath;
+        relativePath.SkipPrefix("/");
+    }
+    SkipPathPrefix(relativePath, db);
+    RelativePath = relativePath;
     if (FstClass) {
         YDB_LOG_ENSURE(!path.empty(),
             {"topicPath", config.GetTopicPath()},
@@ -857,6 +868,10 @@ const TString& TTopicNameConverter::GetClientsideName() const {
         {"originalTopic", OriginalTopic},
         {"primaryPath", PrimaryPath});
     return ClientsideName;
+}
+
+const TString& TTopicNameConverter::GetRelativePath() const {
+    return RelativePath;
 }
 
 const TString& TTopicNameConverter::GetShortClientsideName() const {

@@ -410,6 +410,26 @@ void AuditLogExportStart(const NKikimrExport::TEvCreateExportRequest& request, c
     _AuditLogXxportStart(request, response, "EXPORT START", ExportKindSpecificParts(request.GetRequest()), SS);
 }
 
+void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeShard* SS) {
+    const auto databasePath = TPath::Init(info.DomainPathId, SS);
+    auto [cloudId, folderId, databaseId] = GetDatabaseCloudIds(databasePath);
+    AuditLogXxport({
+        .OperationName = "EXPORT SECRET",
+        .Id = info.Id,
+        .Uid = info.Uid,
+        .RemoteAddress = NAddressClassifier::ExtractAddress(info.PeerName),
+        .UserSID = info.UserSID.GetOrElse(EmptyValue),
+        .SanitizedToken = info.SanitizedToken,
+        .DatabasePath = databasePath.PathString(),
+        .Status = "IN-PROCESS",
+        .DetailedStatus = Ydb::StatusIds::SUCCESS,
+        .AdditionalParts = {{"path", path}},
+        .CloudId = cloudId,
+        .FolderId = folderId,
+        .ResourceId = databaseId,
+    });
+}
+
 void AuditLogImportStart(const NKikimrImport::TEvCreateImportRequest& request, const NKikimrImport::TEvCreateImportResponse& response, TSchemeShard* SS) {
     _AuditLogXxportStart(request, response, "IMPORT START", ImportKindSpecificParts(request.GetRequest()), SS);
 }

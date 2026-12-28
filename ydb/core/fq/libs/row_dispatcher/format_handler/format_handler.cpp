@@ -10,6 +10,7 @@
 #include <ydb/library/yql/dq/common/rope_over_buffer.h>
 
 #include <util/generic/queue.h>
+#include <yql/essentials/public/purecalc/interface/exception.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 
@@ -458,6 +459,7 @@ public:
         hFunc(NActors::TEvents::TEvWakeup, Handle);
         hFunc(NActors::TEvents::TEvPoison, Handle);,
         ExceptionFunc(NKikimr::TMemoryLimitExceededException, HandleMemoryLimitException)
+        ExceptionFunc(NYql::NPureCalc::TMemoryException, HandlePurecalcMemoryException)
         ExceptionFunc(std::exception, HandleException)
     )
 
@@ -495,6 +497,10 @@ public:
     }
 
     void HandleMemoryLimitException(const NKikimr::TMemoryLimitExceededException& error) {
+        FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
+    }
+
+    void HandlePurecalcMemoryException(const NYql::NPureCalc::TMemoryException& error) {
         FatalError(TStatus::Fail(EStatusId::OVERLOADED, GetMemoryLimitExceededMessage(error)));
     }
 

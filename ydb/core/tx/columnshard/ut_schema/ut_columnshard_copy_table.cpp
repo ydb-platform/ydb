@@ -268,7 +268,20 @@ Y_UNIT_TEST_SUITE(CopyTable) {
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
 
-        PlanCommit(runtime, sender, commitPlanStep, commitTxId1);
+        if constexpr (Reboot) {
+            // The restored lock is broken, so even a simple commit must abort.
+            auto plan = std::make_unique<TEvTxProcessing::TEvPlanStep>(commitPlanStep.Val(), 0, TTestTxConfig::TxTablet0);
+            auto* tx = plan->Record.AddTransactions();
+            tx->SetTxId(commitTxId1);
+            ActorIdToProto(sender, tx->MutableAckTo());
+            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, plan.release());
+            auto result = runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, TDuration::Seconds(5));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTxId(), commitTxId1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+        } else {
+            PlanCommit(runtime, sender, commitPlanStep, commitTxId1);
+        }
 
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         if (Reboot) {
@@ -296,20 +309,11 @@ Y_UNIT_TEST_SUITE(CopyTable) {
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
 
-        {
-            TShardReader reader(runtime, TTestTxConfig::TxTablet0, dstPathId, NOlap::TSnapshot{ copyTablePlanStep, copyTableTxId });
+        for (const ui64 pathId : { srcPathId, dstPathId }) {
+            TShardReader reader(runtime, TTestTxConfig::TxTablet0, pathId, NOlap::TSnapshot{ copyTablePlanStep, copyTableTxId });
             reader.SetReplyColumnIds(TTestSchema::ExtractIds(testTable.Schema));
             auto rb = reader.ReadAll();
-            UNIT_ASSERT(rb);
-            UNIT_ASSERT_EQUAL(rb->num_rows(), 100);
-        }
-
-        {
-            TShardReader reader(runtime, TTestTxConfig::TxTablet0, srcPathId, NOlap::TSnapshot{ copyTablePlanStep, copyTableTxId });
-            reader.SetReplyColumnIds(TTestSchema::ExtractIds(testTable.Schema));
-            auto rb = reader.ReadAll();
-            UNIT_ASSERT(rb);
-            UNIT_ASSERT_EQUAL(rb->num_rows(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(rb ? rb->num_rows() : 0, Reboot ? 0 : 100);
         }
     }
 

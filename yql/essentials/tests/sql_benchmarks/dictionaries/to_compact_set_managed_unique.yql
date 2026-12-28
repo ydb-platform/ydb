@@ -1,0 +1,5 @@
+SELECT
+    YQL::ToDict(values, ($item) -> ($item), ($item) -> (Void()), AsTuple(AsAtom('Hashed'), AsAtom('One'), AsAtom('Compact'))) AS value
+FROM
+    Input
+;

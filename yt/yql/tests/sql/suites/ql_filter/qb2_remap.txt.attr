@@ -1,0 +1,20 @@
+{
+    "optimize_for"="scan";
+    "schema"=<"strict"=%true>[
+        {"name"="x";"type"="string";"required"=%true};
+    ];
+    "_qb2_premapper"={
+        "binary_path"="//tmp/qlfilter_qb2_remap_premapper.sh";
+        "command_prefix"="./qlfilter_qb2_remap_premapper.sh";
+        "log_name"="qlfilter_qb2_remap";
+        "fields"={
+            "x"={
+                "type"="string";
+                "nullable"=%false;
+                "passthrough"=%false;
+                "required_columns"=["x"];
+                "required_dict_paths"=[];
+            };
+        };
+    };
+}

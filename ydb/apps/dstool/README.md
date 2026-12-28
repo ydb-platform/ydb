@@ -84,6 +84,28 @@ To run command without side effect add ```--dry-run``` to global options:
 user@host:~$ ydb-dstool --dry-run -e ydbd.endpoint vdisk evict --vdisk-ids ${vdisk_id}
 ```
 
+### Restore a fully decommitted group to physical storage
+
+The controller must support recommissioning and have `EnableGroupRecommission` enabled to start a restore.
+The group keeps its ID. Use `--status` to check the controller phase before and after each request.
+
+```bash
+ydb-dstool -e ydbd.endpoint group recommission --start --group-ids 2147483649
+ydb-dstool -e ydbd.endpoint group recommission --status --group-ids 2147483649
+```
+
+`accepted` confirms that the controller accepted the request. The restore runs asynchronously.
+During `preparing`, `waiting for slots` and `copying`, use the BlobDepot tablet page for progress.
+If `CanCancel` is true, you can request cancellation. Physical publication can race with this request.
+
+```bash
+ydb-dstool -e ydbd.endpoint group recommission --cancel --group-ids 2147483649
+```
+
+In `cancelling`, wait for `decommitted` before retrying. Check `ErrorReason` for placement failures.
+In `retiring`, physical service has started and Hive cleanup is pending. Cancellation is closed.
+Once cleanup finishes the phase is `physical`.
+
 ### Reanimate a storage pool
 
 `cluster reanimate` relocates current ERROR VDisks of an exact storage pool in

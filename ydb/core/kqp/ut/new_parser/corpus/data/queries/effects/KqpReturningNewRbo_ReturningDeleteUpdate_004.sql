@@ -1,0 +1,1 @@
+UPDATE test SET c2 = 0 WHERE c1 = 0 RETURNING *;

@@ -1,0 +1,2 @@
+PRAGMA YqlSelect = 'force';
+SELECT t1.a, t1.b, t2.a, t2.b FROM `/Root/t1` as t1 left join `/Root/t2` as t2 on t1.a = t2.a and t1.b >= t2.b order by t1.a, t2.a;

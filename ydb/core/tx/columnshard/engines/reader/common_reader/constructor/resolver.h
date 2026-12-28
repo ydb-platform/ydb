@@ -21,6 +21,10 @@ public:
         return IndexInfo.GetColumnName(id, required);
     }
 
+    bool IsColumnNotNull(ui32 id) const override {
+        return IndexInfo.HasColumnId(id) && !IndexInfo.IsNullableVerified(id);
+    }
+
     std::optional<ui32> GetBloomNgramSize(const ui32 columnId, const bool caseSensitive) const override {
         return IndexInfo.GetBloomNgramSize(columnId, caseSensitive);
     }

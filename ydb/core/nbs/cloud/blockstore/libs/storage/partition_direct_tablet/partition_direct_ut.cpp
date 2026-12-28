@@ -3591,6 +3591,68 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             "Invalid DDisk balancing request.");
     }
 
+    Y_UNIT_TEST(DbgMonitoringPageRequestsHostRemoval)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto& runtime = env.Runtime;
+
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        const ui64 tabletId = CreatePartitionTablet(env);
+        const TActorId edge = runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+
+        const auto query = [&](TStringBuf params, HTTP_METHOD method)
+        {
+            runtime->SendToPipe(
+                tabletId,
+                edge,
+                new NActors::NMon::TEvRemoteHttpInfo(
+                    "/app?TabletID=" + ToString(tabletId) + "&page=dbg&" +
+                        params,
+                    method),
+                0,
+                TTestActorSystem::GetPipeConfigWithRetries());
+
+            auto response =
+                env.WaitForEdgeActorEvent<NActors::NMon::TEvRemoteHttpInfoRes>(
+                    edge,
+                    false);
+            UNIT_ASSERT(response);
+            return response->Get()->Html;
+        };
+
+        // The DBG rejects the removal itself: the group has no extra host.
+        const TString requested =
+            query("dbg=1&action=removehost&host=0", HTTP_METHOD_POST);
+        UNIT_ASSERT_STRING_CONTAINS(requested, "Remove host requested.");
+        UNIT_ASSERT_STRING_CONTAINS(requested, "&page=dbg&dbg=1'");
+
+        UNIT_ASSERT_STRING_CONTAINS(
+            query("dbg=1&action=removehost&host=invalid", HTTP_METHOD_POST),
+            "Invalid remove host request.");
+        UNIT_ASSERT_STRING_CONTAINS(
+            query("dbg=1&action=removehost&host=255", HTTP_METHOD_POST),
+            "Invalid remove host request.");
+        UNIT_ASSERT_STRING_CONTAINS(
+            query("dbg=1&action=removehost", HTTP_METHOD_POST),
+            "Invalid remove host request.");
+
+        // GET renders the page and requests nothing.
+        const TString page =
+            query("dbg=1&action=removehost&host=0", HTTP_METHOD_GET);
+        UNIT_ASSERT(!page.Contains("Remove host requested."));
+        // Every host has a disabled remove button with the reason.
+        UNIT_ASSERT_STRING_CONTAINS(
+            page,
+            "<span title='removal would shrink the group below");
+        UNIT_ASSERT(!page.Contains("action=removehost"));
+    }
+
     Y_UNIT_TEST(StandardTabletPageRenders)
     {
         TEnvironmentSetup env{{

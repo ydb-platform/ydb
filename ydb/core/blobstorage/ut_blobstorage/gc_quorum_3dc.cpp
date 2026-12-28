@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
+#include <ydb/core/blobstorage/syncer/group_state.h>
 #include <ydb/core/blobstorage/syncer/syncer.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/localrecovery/localrecovery_public.h>
@@ -1223,6 +1224,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
     void CheckCancelSoloRecovery(bool restart, bool inv2, bool rename = false) {
         using G = NKikimrBlobStorage::TGroupState;
         using TEv = TEvBlobStorage;
+        using TEvGroupUpdate = NGroupSyncer::TEvGroupState::TEvUpdate;
         TSoloRecoveryEnv env;
         auto& runtime = env.Runtime;
         const ui32 survivor = env.Survivor;
@@ -1243,6 +1245,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         bool pausePulls = false;
         bool holdSolo = true;
         ui32 blocked = 0;
+        TActorId groupStateActor;
+        bool blockedPromotion = false;
         std::set<ui32> ready, restarted;
         bool afterRestart = false;
         std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> delayed;
@@ -1272,11 +1276,15 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                     return false;
                 }
             }
-            if (type == TEv::EvVStatusResult) {
+            if (type == TEvGroupUpdate::EventType && event->Get<TEvGroupUpdate>()->GroupId == env.GroupId) {
+                groupStateActor = event->GetRecipientRewrite();
+            } else if (type == TEv::EvVStatusResult && event->GetRecipientRewrite() == groupStateActor) {
                 const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
                 const auto& id = status.GetVDiskID();
                 if (id.GetGroupGeneration() == active && id.GetRing() == returning) {
-                    return false; // prevent automatic promotion before the simulated failure
+                    // Hold promotion while allowing DSProxy to confirm CollectGarbage via VStatus.
+                    blockedPromotion = true;
+                    return false;
                 }
                 if (id.GetGroupGeneration() == active && id.GetRing() == survivor && status.GetStatus() == NKikimrProto::OK) {
                     if (status.GetReplicated() && status.GetDurabilityReplicated()) {
@@ -1293,6 +1301,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(recovering->GetMirror3dcState().State),
             ui32(inv2 ? G::DC_SOLO_RECOVERY_INV2 : G::DC_SOLO_RECOVERY_INV1));
         UNIT_ASSERT(blocked);
+        UNIT_ASSERT(blockedPromotion);
         pausePulls = inv2;
         auto collect = [&](bool barrier) {
             runtime->WrapInActorContext(client, [&] {

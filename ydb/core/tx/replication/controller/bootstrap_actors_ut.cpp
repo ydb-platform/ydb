@@ -1,5 +1,6 @@
 #include "bootstrap_marker.h"
 #include "bootstrap_storage.h"
+#include "bootstrapper.h"
 #include "private_events.h"
 #include "replication.h"
 
@@ -35,7 +36,9 @@ namespace {
 
 using namespace NSchemeShard;
 
+constexpr ui64 SchemeShardId = 72057594046678944;
 constexpr ui64 ReplicationId = 1;
+const TPathId PathId(SchemeShardId, 2);
 
 TBootstrapStorage TestStorage(ui16 port = 1) {
     TBootstrapStorage storage;
@@ -46,6 +49,48 @@ TBootstrapStorage TestStorage(ui16 port = 1) {
     storage.SecretAccessKey = "secret";
     return storage;
 }
+
+// Answers every navigate with an ObjectStorage external data source.
+class TStorageCache: public TActorBootstrapped<TStorageCache> {
+public:
+    TStorageCache(const TString& location, const TPathId& pathId)
+        : Location(location)
+        , PathId(pathId)
+    {
+    }
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+    }
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySet, Handle);
+        }
+    }
+
+private:
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr& ev) {
+        THolder<NSchemeCache::TSchemeCacheNavigate> navigate(ev->Get()->Request.Release());
+        auto& entry = navigate->ResultSet.at(0);
+        entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
+        entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindExternalDataSource;
+        entry.TableId = TTableId(PathId);
+        auto info = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TExternalDataSourceInfo>();
+        info->Description.SetSourceType("ObjectStorage");
+        info->Description.SetLocation(Location);
+        auto& aws = *info->Description.MutableAuth()->MutableAws();
+        aws.SetAwsAccessKeyIdSecretName("/Root/id");
+        aws.SetAwsSecretAccessKeySecretName("/Root/secret");
+        entry.ExternalDataSourceInfo = info;
+        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
+    }
+
+    const TString Location;
+    const TPathId PathId;
+};
+
+const TPathId StoragePathId(1, 10);
 
 // Stands in for the tx proxy, the pipe cache, the ydb proxy and the controller.
 struct TActorEnv {
@@ -70,11 +115,556 @@ struct TActorEnv {
         });
     }
 
+    // A release that looks an operation up resolves the storage location first.
+    void ServeStorage(const TString& location = "http://localhost:1/bucket", const TPathId& pathId = StoragePathId) {
+        Runtime.RegisterService(MakeSchemeCacheID(), Runtime.Register(new TStorageCache(location, pathId)));
+    }
+
+    template <typename TEv>
+    typename TEv::TPtr Grab(const TActorId& edge, TDuration timeout) {
+        try {
+            return Runtime.GrabEdgeEvent<TEv>(edge, timeout);
+        } catch (const NActors::TEmptyEventQueueException&) {
+            return nullptr;
+        }
+    }
+
+    // Replies go to whoever sent the last request: the actor under test or a child of it.
+    TActorId LastSender;
+
+    void AllocateTxId(const TActorId&) {
+        LastSender = Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(TxProxy)->Sender;
+        NTxProxy::TTxProxyServices services;
+        services.LeaderPipeCache = PipeCache;
+        Runtime.Send(LastSender, TxProxy, new TEvTxUserProxy::TEvAllocateTxIdResult(NextTxId++, services, {}));
+    }
+
+    template <typename TEv>
+    THolder<TEv> ExpectForward() {
+        auto ev = Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(PipeCache);
+        LastSender = ev->Sender;
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->TabletId, SchemeShardId);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Ev->Type(), TEv::EventType);
+        return THolder<TEv>(static_cast<TEv*>(ev->Get()->Ev.Release()));
+    }
+
+    template <typename TEv>
+    THolder<TEv> AllocateAndForward(const TActorId& actor) {
+        AllocateTxId(actor);
+        return ExpectForward<TEv>();
+    }
+
+    template <typename TEv>
+    auto ExpectProxy() {
+        auto ev = Runtime.GrabEdgeEvent<TEv>(YdbProxy);
+        LastSender = ev->Sender;
+        return ev;
+    }
+
+    void ReplyPipe(IEventBase* ev) {
+        Runtime.Send(LastSender, PipeCache, ev);
+    }
+
+    void DeliveryProblem(const TActorId&) {
+        Runtime.Send(LastSender, PipeCache, new TEvPipeCache::TEvDeliveryProblem(SchemeShardId, false));
+    }
+
+    template <typename TEv>
+    void ReplyImport(const TActorId&, Ydb::StatusIds::StatusCode status) {
+        auto ev = MakeHolder<TEv>(0);
+        ev->Record.MutableResponse()->SetStatus(status);
+        Runtime.Send(LastSender, PipeCache, ev.Release());
+    }
+
+    // The import is created as the replication's owner, learned from SchemeShard first.
+    void DescribeOwner(const TActorId& actor, const TString& owner = "owner@builtin") {
+        AllocateAndForward<TEvSchemeShard::TEvDescribeScheme>(actor);
+        auto result = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>("/Root/replication", PathId);
+        result->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        result->Record.MutablePathDescription()->MutableSelf()->SetOwner(owner);
+        ReplyPipe(result.Release());
+    }
+
+    void ReplyPathNotExist() {
+        auto result = MakeHolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder>("/Root/replica", TPathId());
+        result->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
+        ReplyPipe(result.Release());
+    }
+
+    void ReplyProxy(const TActorId&, IEventBase* ev) {
+        Runtime.Send(LastSender, YdbProxy, ev);
+    }
+
+    TEvPrivate::TEvBootstrapReleased::TPtr ExpectReleased(TDuration timeout = TDuration::Minutes(1)) {
+        return Grab<TEvPrivate::TEvBootstrapReleased>(Parent, timeout);
+    }
+
+    TActorId Releaser(ui64 exportId, ui64 importId, const TBootstrapReleaseSettings& settings) {
+        return Runtime.Register(CreateBootstrapReleaser(Parent, YdbProxy, ReplicationId, SchemeShardId,
+            "/Root", exportId, importId, settings));
+    }
+
 };
+
+NYdb::TStatus Status(NYdb::EStatus status) {
+    return NYdb::TStatus(status, NYdb::NIssue::TIssues());
+}
+
+TString ExportOperationId(ui64 id) {
+    Ydb::TOperationId proto;
+    proto.SetKind(Ydb::TOperationId::EXPORT);
+    NKikimr::NOperationId::AddOptionalValue(proto, "id", ToString(id));
+    NKikimr::NOperationId::AddOptionalValue(proto, "kind", "s3");
+    return NKikimr::NOperationId::ProtoToString(proto);
+}
 
 } // anonymous namespace
 
+using TPairs = TVector<std::pair<TString, TString>>;
+
+struct TImportOrigin {
+    TString Owner = "owner@builtin";
+    TString Endpoint = "localhost:1";
+    TString Bucket = "bucket";
+};
+
+// SchemeShard's answer to the uid lookup: the import labeled with it, or a refused request.
+THolder<TEvImport::TEvCreateImportResponse> ImportFound(ui64 id, const TPairs& items, const TImportOrigin& origin = {}) {
+    auto response = MakeHolder<TEvImport::TEvCreateImportResponse>(0);
+    auto& entry = *response->Record.MutableResponse()->MutableEntry();
+    entry.SetStatus(Ydb::StatusIds::SUCCESS);
+    entry.SetId(id);
+    entry.SetUserSID(origin.Owner);
+    entry.MutableImportFromS3Settings()->set_endpoint(origin.Endpoint);
+    entry.MutableImportFromS3Settings()->set_bucket(origin.Bucket);
+    entry.MutableImportFromS3Settings()->set_no_acl(true);
+    for (const auto& [src, dst] : items) {
+        auto& item = *entry.MutableImportFromS3Settings()->add_items();
+        item.set_source_prefix(src);
+        item.set_destination_path(dst);
+    }
+    return response;
+}
+
+THolder<TEvImport::TEvCreateImportResponse> ImportNotFound() {
+    auto response = MakeHolder<TEvImport::TEvCreateImportResponse>(0);
+    response->Record.MutableResponse()->MutableEntry()->SetStatus(Ydb::StatusIds::BAD_REQUEST);
+    return response;
+}
+
+// The lookup carries the uid and cannot create an import: its only item has no destination.
+void ExpectImportLookup(TActorEnv& env, const TString& uid, bool describeOwner = true) {
+    if (describeOwner) {
+        env.DescribeOwner({}); // the replication's owner, which the import must have
+    }
+    const auto request = describeOwner
+        ? env.ExpectForward<TEvImport::TEvCreateImportRequest>()
+        : env.AllocateAndForward<TEvImport::TEvCreateImportRequest>({});
+    UNIT_ASSERT_VALUES_EQUAL(request->Record.GetDatabaseName(), "/Root");
+    const auto& create = request->Record.GetRequest();
+    UNIT_ASSERT_VALUES_EQUAL(create.GetOperationParams().labels().at("uid"), uid);
+    UNIT_ASSERT_VALUES_EQUAL(create.GetImportFromS3Settings().items_size(), 1);
+    UNIT_ASSERT(!create.GetImportFromS3Settings().items(0).destination_path());
+    UNIT_ASSERT(!create.GetImportFromS3Settings().source_prefix());
+}
+
+const TString Uid = "asyncrepl/bootstrap-id/attempt-1";
 const TString Attempt = "seed/bootstrap-id/attempt-1";
+
+struct TListedExport {
+    ui64 Id;
+    TPairs Items; // source path, destination prefix
+    TString Bucket = "bucket";
+    TString Endpoint = "localhost:1";
+};
+
+Ydb::Operations::Operation ExportEntry(const TListedExport& entry) {
+    Ydb::Operations::Operation operation;
+    operation.set_id(ExportOperationId(entry.Id));
+    operation.set_status(Ydb::StatusIds::SUCCESS);
+    Ydb::Export::ExportToS3Metadata metadata;
+    metadata.mutable_settings()->set_endpoint(entry.Endpoint);
+    metadata.mutable_settings()->set_bucket(entry.Bucket);
+    for (const auto& [src, dst] : entry.Items) {
+        auto& item = *metadata.mutable_settings()->add_items();
+        item.set_source_path(src);
+        item.set_destination_prefix(dst);
+    }
+    operation.mutable_metadata()->PackFrom(metadata);
+    return operation;
+}
+
+TEvYdbProxy::TEvListExportToS3OperationsResponse* ExportsListed(const TVector<TListedExport>& exports,
+        const TString& next = "")
+{
+    std::vector<NYdb::NExport::TExportToS3Response> list;
+    for (const auto& entry : exports) {
+        list.emplace_back(Status(NYdb::EStatus::SUCCESS), ExportEntry(entry));
+    }
+    return new TEvYdbProxy::TEvListExportToS3OperationsResponse(
+        NYdb::NOperation::TOperationsList<NYdb::NExport::TExportToS3Response>(Status(NYdb::EStatus::SUCCESS),
+            std::move(list), next));
+}
+
+TString OperationId(const TEvYdbProxy::TEvCancelOperationRequest& ev) {
+    return TString(std::get<0>(ev.GetArgs()).ToString());
+}
+
+
+TBootstrapReleaseSettings LostImport(TVector<std::pair<ui64, TString>> destinations = {}, bool abandon = false,
+    std::optional<TString> owner = std::nullopt)
+{
+    return {.Cancel = true, .Abandon = abandon, .Destinations = std::move(destinations), .ReplicationPathId = PathId,
+        .ImportUid = Uid, .AttemptPrefix = Attempt, .ImportOwner = std::move(owner),
+        .StorageEndpoint = "localhost:1", .StorageBucket = "bucket"};
+}
+
+TBootstrapReleaseSettings LostExport(TVector<std::pair<ui64, TString>> sources = {{1, "/Root/source"}}) {
+    return {.Cancel = true, .ExportAttemptPrefix = Attempt, .Sources = std::move(sources),
+        .StorageEndpoint = "localhost:1", .StorageBucket = "bucket"};
+}
+
+void ExpectExportReleased(TActorEnv& env, const TActorId& actor, ui64 id) {
+    const auto cancel = env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+    UNIT_ASSERT_VALUES_EQUAL(OperationId(*cancel->Get()), ExportOperationId(id));
+    env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+    env.ExpectProxy<TEvYdbProxy::TEvForgetOperationRequest>();
+    env.ReplyProxy(actor, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+}
+
+Y_UNIT_TEST_SUITE(BootstrapReleaser) {
+    // A create accepted by SchemeShard but never persisted is found exactly, by the attempt's uid.
+    Y_UNIT_TEST(FindsImportOfLostCreateByUid) {
+        TActorEnv env;
+        env.Releaser(0, 0, LostImport({{1, "/Root/replica"}}, true));
+        ExpectImportLookup(env, Uid);
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/1", "/Root/replica"}}).Release());
+        // FORCE does not abandon a local import: it races the removal of the destinations.
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+        env.ReplyImport<TEvImport::TEvCancelImportResponse>({}, Ydb::StatusIds::SUCCESS);
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>({});
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>({}, Ydb::StatusIds::SUCCESS);
+        env.ExpectForward<TEvSchemeShard::TEvDescribeScheme>();
+        env.ReplyPathNotExist();
+        const auto released = env.ExpectReleased();
+        UNIT_ASSERT(!released->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(released->Get()->ImportId, 0); // matched against the persisted id
+    }
+
+    // An import with the uid but not exactly the attempt's (snapshot, table) pairs is left alone.
+    Y_UNIT_TEST(SkipsIndependentRestoreOfAttempt) {
+        const TVector<std::pair<ui64, TString>> destinations = {{1, "/Root/replica"}, {2, "/Root/replica2"}};
+        for (const auto& items : TVector<TPairs>{
+            {{Attempt + "/1", "/Root/replica"}},
+            {{Attempt + "/1", "/Root/replica"}, {Attempt + "/2", "/Root/restored"}},
+            {{Attempt + "/1", "/Root/replica"}, {Attempt + "/1", "/Root/replica"}},
+            {{Attempt + "/1", "/Root/replica"}, {Attempt + "/2", "/Root/replica2"}, {Attempt + "/3", "/Root/replica3"}},
+        }) {
+            TActorEnv env;
+            env.Releaser(0, 0, LostImport(destinations));
+            ExpectImportLookup(env, Uid);
+            env.ReplyPipe(ImportFound(7, items).Release());
+            UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+        }
+        TActorEnv env;
+        env.Releaser(0, 0, LostImport(destinations));
+        ExpectImportLookup(env, Uid);
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/2", "/Root/replica2"}, {Attempt + "/1", "/Root/replica"}}).Release());
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+    }
+
+    // The uid and the pairs are not enough: an import of another owner or storage is someone else's restore.
+    Y_UNIT_TEST(SkipsImportOfAnotherOwnerOrBucket) {
+        const TPairs items = {{Attempt + "/1", "/Root/replica"}};
+        for (const auto& origin : TVector<TImportOrigin>{
+            {.Owner = "mallory@builtin"},
+            {.Endpoint = "localhost:2"},
+            {.Bucket = "other-bucket"},
+        }) {
+            TActorEnv env;
+            env.Releaser(0, 0, LostImport({{1, "/Root/replica"}}));
+            ExpectImportLookup(env, Uid);
+            env.ReplyPipe(ImportFound(7, items, origin).Release());
+            UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+            UNIT_ASSERT(!env.Grab<TEvTxUserProxy::TEvAllocateTxId>(env.TxProxy, TDuration::Seconds(1)));
+        }
+        TActorEnv env;
+        env.Releaser(0, 0, LostImport({{1, "/Root/replica"}}));
+        ExpectImportLookup(env, Uid);
+        env.ReplyPipe(ImportFound(9, items).Release());
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+    }
+
+    // Without the replication's owner nothing can be adopted; a bounded release reports it once out of attempts.
+    Y_UNIT_TEST(ImportLookupNeedsReplicationOwner) {
+        TActorEnv env;
+        auto settings = LostImport({{1, "/Root/replica"}});
+        settings.MaxAttempts = 2;
+        env.Releaser(0, 0, settings);
+        for (int i = 0; i < 2; ++i) {
+            const auto describe = env.AllocateAndForward<TEvSchemeShard::TEvDescribeScheme>({});
+            UNIT_ASSERT_VALUES_EQUAL(describe->Record.GetPathId(), PathId.LocalPathId);
+            env.ReplyPathNotExist();
+        }
+        UNIT_ASSERT_STRING_CONTAINS(env.ExpectReleased()->Get()->Error, "cannot describe the replication");
+    }
+
+    // A drop's release (unbounded, even FORCE) keeps looking the owner up rather than leave the import unidentified.
+    Y_UNIT_TEST(OwnerLookupIsRetriedUntilDescribed) {
+        TActorEnv env;
+        env.Releaser(0, 0, LostImport({{1, "/Root/replica"}}, true));
+        env.AllocateAndForward<TEvSchemeShard::TEvDescribeScheme>({});
+        env.ReplyPathNotExist();
+        UNIT_ASSERT(!env.ExpectReleased(TDuration::Seconds(30)));
+        ExpectImportLookup(env, Uid);
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/1", "/Root/replica"}}).Release());
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+    }
+
+    // The owner persisted for the create is used, not the replication's current one, so a transfer changes nothing.
+    Y_UNIT_TEST(PersistedOwnerFindsImportAfterOwnerChange) {
+        TActorEnv env;
+        env.Releaser(0, 0, LostImport({{1, "/Root/replica"}}, false, "alice@builtin"));
+        ExpectImportLookup(env, Uid, false); // no describe of the replication
+        env.ReplyPipe(ImportFound(9, {{Attempt + "/1", "/Root/replica"}}, {.Owner = "alice@builtin"}).Release());
+        const auto cancel = env.AllocateAndForward<TEvImport::TEvCancelImportRequest>({});
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Record.GetRequest().GetId(), 9);
+    }
+
+    Y_UNIT_TEST(NoImportOfLostCreate) {
+        TActorEnv env;
+        env.Releaser(0, 0, LostImport());
+        ExpectImportLookup(env, Uid);
+        env.ReplyPipe(ImportNotFound().Release());
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    Y_UNIT_TEST(ImportLookupIsResentUntilDelivered) {
+        TActorEnv env;
+        env.Releaser(0, 0, LostImport());
+        ExpectImportLookup(env, Uid);
+        env.DeliveryProblem({});
+        ExpectImportLookup(env, Uid, false);
+        env.ReplyPipe(ImportNotFound().Release());
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    // Without a location given, the lookup takes it from the external data source: SchemeShard keeps it as at CREATE.
+    Y_UNIT_TEST(LookupResolvesStorageLocation) {
+        TActorEnv env;
+        env.ServeStorage("http://localhost:2/bucket");
+        auto settings = LostExport();
+        settings.StorageEndpoint.clear();
+        settings.StorageBucket.clear();
+        settings.StoragePath = "/Root/storage";
+        settings.StoragePathId = StoragePathId;
+        const auto actor = env.Releaser(0, 0, settings);
+        env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+        const TPairs items = {{"/Root/source", Attempt + "/1"}};
+        env.ReplyProxy(actor, ExportsListed({{5, items}, {42, items, "bucket", "localhost:2"}}));
+        ExpectExportReleased(env, actor, 42);
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    // An unknown location adopts nothing and keeps the obligation; FORCE goes on without it.
+    Y_UNIT_TEST(UnresolvedStorageLocationKeepsObligation) {
+        for (const bool abandon : {false, true}) {
+            TActorEnv env;
+            env.ServeStorage("http://localhost:1/bucket", TPathId(1, 11));
+            auto settings = LostExport();
+            settings.StorageEndpoint.clear();
+            settings.StorageBucket.clear();
+            settings.StoragePath = "/Root/storage";
+            settings.StoragePathId = StoragePathId;
+            settings.MaxAttempts = 2;
+            settings.Abandon = abandon;
+            env.Releaser(0, 0, settings);
+            const auto released = env.ExpectReleased();
+            UNIT_ASSERT_VALUES_EQUAL_C(bool(released->Get()->Error), !abandon, released->Get()->Error);
+            if (!abandon) {
+                UNIT_ASSERT_STRING_CONTAINS(released->Get()->Error, "Cannot resolve the storage location");
+            }
+        }
+    }
+
+    // An export the source accepted before its id was persisted is found by its attempt and bucket and released.
+    Y_UNIT_TEST(AdoptsExportOfLostCreate) {
+        TActorEnv env;
+        const auto actor = env.Releaser(0, 0, LostExport());
+        env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+        env.ReplyProxy(actor, ExportsListed({
+            {6, {{"/Root/source", "backups/1"}}},
+            {7, {{"/Root/other", Attempt + "/1"}}},
+            {8, {{"/Root/source", "seed/bootstrap-id/attempt-10/1"}}},
+            {42, {{"/Root/source", Attempt + "/1"}}},
+        }));
+        ExpectExportReleased(env, actor, 42);
+        const auto released = env.ExpectReleased();
+        UNIT_ASSERT(!released->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(released->Get()->ExportId, 0); // matched against the persisted id
+    }
+
+    // The same tables and object keys in another bucket, or only part of the attempt, are someone else's backup.
+    Y_UNIT_TEST(SkipsExportToAnotherBucket) {
+        TActorEnv env;
+        const auto actor = env.Releaser(0, 0, LostExport({{1, "/Root/source"}, {2, "/Root/source2"}}));
+        env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+        const TPairs items = {{"/Root/source", Attempt + "/1"}, {"/Root/source2", Attempt + "/2"}};
+        env.ReplyProxy(actor, ExportsListed({
+            {5, items, "other-bucket"},
+            {6, items, "bucket", "localhost:2"},
+            {7, {{"/Root/source", Attempt + "/1"}}},
+            {8, {items[0], items[1], {"/Root/source3", Attempt + "/3"}}},
+            {42, items},
+        }));
+        ExpectExportReleased(env, actor, 42);
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    // Two equal passes are needed to prove the export is absent; a changed list is scanned again.
+    Y_UNIT_TEST(NoExportOfLostCreate) {
+        TActorEnv env;
+        const auto actor = env.Releaser(0, 0, LostExport());
+        const auto other = [](ui64 id) { return TListedExport{id, {{"/Root/source", "seed/bootstrap-id/attempt-10/1"}}}; };
+        for (const auto& pass : TVector<TVector<TListedExport>>{{other(8), other(9)}, {other(8)}, {other(8)}}) {
+            const auto list = env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+            UNIT_ASSERT_VALUES_EQUAL(TString(std::get<1>(list->Get()->GetArgs())), "");
+            env.ReplyProxy(actor, ExportsListed(pass));
+        }
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    // A source whose exports change under every pass bounds the scans: an error, or FORCE gives up quietly.
+    Y_UNIT_TEST(ChangingExportListIsBounded) {
+        const auto other = [](ui64 id) { return TListedExport{id, {{"/Root/other", "backups/1"}}}; };
+        {
+            TActorEnv env;
+            auto settings = LostExport();
+            settings.MaxAttempts = 3;
+            const auto actor = env.Releaser(0, 0, settings);
+            for (ui64 id = 1; id <= 4; ++id) {
+                env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+                env.ReplyProxy(actor, ExportsListed({other(id)}));
+            }
+            UNIT_ASSERT_STRING_CONTAINS(env.ExpectReleased()->Get()->Error, "kept changing");
+        }
+        TActorEnv env;
+        auto settings = LostExport();
+        settings.Abandon = true;
+        const auto actor = env.Releaser(0, 0, settings);
+        for (ui64 id = 1; id <= 13; ++id) {
+            env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+            env.ReplyProxy(actor, ExportsListed({other(id)}));
+        }
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    // A forget between pages moves the export to an earlier page; the next pass finds it there.
+    Y_UNIT_TEST(ExportShiftedToEarlierPageIsFound) {
+        TActorEnv env;
+        const auto actor = env.Releaser(0, 0, LostExport());
+        const auto other = [](ui64 id) { return TListedExport{id, {{"/Root/other", "backups/1"}}}; };
+        env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+        env.ReplyProxy(actor, ExportsListed({other(1), other(2)}, "2"));
+        const auto page = env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+        UNIT_ASSERT_VALUES_EQUAL(TString(std::get<1>(page->Get()->GetArgs())), "2");
+        env.ReplyProxy(actor, ExportsListed({other(4)}));
+        const auto again = env.ExpectProxy<TEvYdbProxy::TEvListExportToS3OperationsRequest>();
+        UNIT_ASSERT_VALUES_EQUAL(TString(std::get<1>(again->Get()->GetArgs())), "");
+        env.ReplyProxy(actor, ExportsListed({other(2), {42, {{"/Root/source", Attempt + "/1"}}}}, "2"));
+        ExpectExportReleased(env, actor, 42);
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    Y_UNIT_TEST(RetriesUndeliveredImportRequest) {
+        TActorEnv env;
+        const auto actor = env.Releaser(0, 7, {.Cancel = true});
+        env.AllocateAndForward<TEvImport::TEvCancelImportRequest>(actor);
+        env.DeliveryProblem(actor);
+        // Resent, not dropped: the cancel must still reach SchemeShard.
+        env.AllocateAndForward<TEvImport::TEvCancelImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvCancelImportResponse>(actor, Ydb::StatusIds::SUCCESS);
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>(actor, Ydb::StatusIds::SUCCESS);
+        const auto released = env.ExpectReleased();
+        UNIT_ASSERT_VALUES_EQUAL(released->Get()->ImportId, 7);
+        UNIT_ASSERT(!released->Get()->Error);
+    }
+
+    // A running import is waited for as long as it takes; removing targets under it would race it.
+    Y_UNIT_TEST(WaitsForRunningImport) {
+        TActorEnv env;
+        const auto actor = env.Releaser(0, 7, {.Cancel = true});
+        env.AllocateAndForward<TEvImport::TEvCancelImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvCancelImportResponse>(actor, Ydb::StatusIds::SUCCESS);
+        for (int i = 0; i < 70; ++i) {
+            env.AllocateAndForward<TEvImport::TEvForgetImportRequest>(actor);
+            env.ReplyImport<TEvImport::TEvForgetImportResponse>(actor, Ydb::StatusIds::PRECONDITION_FAILED);
+        }
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>(actor, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    // After a restart the operations may already be gone; that is released, not something to wait on.
+    Y_UNIT_TEST(NotFoundIsReleased) {
+        TActorEnv env;
+        const auto actor = env.Releaser(5, 7, {.Cancel = true});
+        env.AllocateAndForward<TEvImport::TEvCancelImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvCancelImportResponse>(actor, Ydb::StatusIds::NOT_FOUND);
+        env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::NOT_FOUND)));
+        const auto released = env.ExpectReleased(TDuration::Seconds(1));
+        UNIT_ASSERT(released);
+        UNIT_ASSERT_VALUES_EQUAL(released->Get()->ExportId, 5);
+        UNIT_ASSERT(!released->Get()->Error);
+    }
+
+    // A failed forget leaves the keys on the source, so it is retried rather than reported released.
+    Y_UNIT_TEST(RetriesExportForget) {
+        TActorEnv env;
+        const auto actor = env.Releaser(5, 0, {});
+        for (int i = 0; i < 3; ++i) {
+            env.ExpectProxy<TEvYdbProxy::TEvForgetOperationRequest>();
+            env.ReplyProxy(actor, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::UNAVAILABLE)));
+        }
+        env.ExpectProxy<TEvYdbProxy::TEvForgetOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+        UNIT_ASSERT(!env.ExpectReleased()->Get()->Error);
+    }
+
+    Y_UNIT_TEST(BoundedAttemptsReportError) {
+        TActorEnv env;
+        const auto actor = env.Releaser(5, 0, {.MaxAttempts = 3});
+        for (int i = 0; i < 3; ++i) {
+            env.ExpectProxy<TEvYdbProxy::TEvForgetOperationRequest>();
+            env.ReplyProxy(actor, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::UNAUTHORIZED)));
+        }
+        const auto released = env.ExpectReleased();
+        UNIT_ASSERT_STRING_CONTAINS(released->Get()->Error, "forget export");
+    }
+
+    // FORCE gives up only on the source: the local import is still waited out before targets go.
+    Y_UNIT_TEST(AbandonDoesNotWait) {
+        TActorEnv env;
+        const auto actor = env.Releaser(5, 7, {.Cancel = true, .Abandon = true});
+        env.AllocateAndForward<TEvImport::TEvCancelImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvCancelImportResponse>(actor, Ydb::StatusIds::SUCCESS);
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>(actor, Ydb::StatusIds::PRECONDITION_FAILED);
+        env.AllocateAndForward<TEvImport::TEvForgetImportRequest>(actor);
+        env.ReplyImport<TEvImport::TEvForgetImportResponse>(actor, Ydb::StatusIds::SUCCESS);
+        env.ExpectProxy<TEvYdbProxy::TEvCancelOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvCancelOperationResponse(Status(NYdb::EStatus::SUCCESS)));
+        env.ExpectProxy<TEvYdbProxy::TEvForgetOperationRequest>();
+        env.ReplyProxy(actor, new TEvYdbProxy::TEvForgetOperationResponse(Status(NYdb::EStatus::PRECONDITION_FAILED)));
+        UNIT_ASSERT(env.ExpectReleased(TDuration::Seconds(1)));
+    }
+}
 
 Y_UNIT_TEST_SUITE(BootstrapVerification) {
     struct TS3Env: TActorEnv {

@@ -5026,6 +5026,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 UNIT_ASSERT_VALUES_EQUAL(state.GetAllocatedSize() + state.GetAvailableSize(), ui64(quota) * chunkSize);
                 UNIT_ASSERT_VALUES_EQUAL(metrics.GetAllocatedSize(), state.GetAllocatedSize());
                 UNIT_ASSERT_VALUES_EQUAL(metrics.GetAvailableSize(), state.GetAvailableSize());
+                UNIT_ASSERT_GT(metrics.GetLightYellowLimitBytes(), 0);
+                UNIT_ASSERT_DOUBLES_EQUAL(metrics.GetVDiskSlotUsage(),
+                    100.0 * metrics.GetAllocatedSize() / metrics.GetLightYellowLimitBytes(), 1e-6);
                 UNIT_ASSERT_DOUBLES_EQUAL(metrics.GetVDiskRawUsage(), 100.0 * 10 / quota, 1e-6);
                 UNIT_ASSERT_DOUBLES_EQUAL(state.GetVDiskRawUsage(), metrics.GetVDiskRawUsage(), 1e-6);
             }

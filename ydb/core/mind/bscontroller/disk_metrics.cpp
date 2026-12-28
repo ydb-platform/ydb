@@ -1,10 +1,95 @@
 #include "impl.h"
 
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
+
 #include <util/generic/algorithm.h>
+#include <util/generic/ylimits.h>
+
+#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
 namespace NKikimr::NBsController {
+
+void TStoragePoolStat::UpdateAvailableSize(const TBoxStoragePoolId& id, i64 increment) {
+    if (increment) {
+        *Map.at(ConvertId(id)).AvailableSize += increment;
+    }
+}
+
+static ui64 GetLightYellowLimitBytes(const NKikimrBlobStorage::TVDiskMetrics& metrics) {
+    if (metrics.HasLightYellowLimitBytes()) {
+        return metrics.GetLightYellowLimitBytes();
+    }
+
+    // Legacy PDisks report 100 * used / LightYellow limit. Free space is clamped
+    // to zero after a quota reduction, so used + free is only an upper bound.
+    const ui64 allocated = metrics.GetAllocatedSize();
+    const double usage = metrics.GetVDiskSlotUsage();
+    if (!metrics.HasAvailableSize() || !allocated || !std::isfinite(usage) || usage <= 0.0) {
+        return 0;
+    }
+    if (usage == 100.0) {
+        const ui64 quota = allocated + metrics.GetAvailableSize();
+        if (quota <= allocated) {
+            return 0;
+        }
+        // Legacy PDisks also report 100% for a zero limit. TQuotaRecord::ForceHardLimit
+        // reaches zero at 8 chunks with ordinary reserves or 20 with tight floors.
+        // Count zero only if either quota fits the sample with a valid physical chunk size.
+        for (const ui32 quotaChunks : {8u, 20u}) {
+            if (quota % quotaChunks != 0) {
+                continue;
+            }
+            const ui64 chunkSize = quota / quotaChunks;
+            if (chunkSize > Max<ui32>() || chunkSize % NPDisk::ChunkSizeAlignment != 0) {
+                continue;
+            }
+            if (allocated % chunkSize == 0) {
+                return 0;
+            }
+        }
+        return allocated;
+    }
+    const double limit = std::round(100.0 * static_cast<double>(allocated) / usage);
+    const double upperBound = static_cast<double>(allocated) + static_cast<double>(metrics.GetAvailableSize());
+    if (limit >= upperBound || limit > MaxFloor<ui64>()) {
+        return 0;
+    }
+    return static_cast<ui64>(limit);
+}
+
+i64 TBlobStorageController::TGroupInfo::CalculatePoolAvailableSize() const {
+    if (VDisksInGroup.empty()) {
+        return 0;
+    }
+
+    ui64 minLimit = Max<ui64>();
+    for (const TVSlotInfo* slot : VDisksInGroup) {
+        minLimit = Min(minLimit, GetLightYellowLimitBytes(slot->Metrics));
+    }
+    const size_t count = VDisksInGroup.size();
+    if (minLimit > static_cast<ui64>(Max<i64>()) / count) {
+        return Max<i64>();
+    }
+    return static_cast<i64>(minLimit * count);
+}
+
+void TBlobStorageController::UpdateGroupAvailableSize(const TGroupInfo* previous, const TGroupInfo* current) {
+    // The old layout may already point at replacement slots. Subtract exactly what we published.
+    i64 accounted = 0;
+    if (previous) {
+        if (current && previous->StoragePoolId == current->StoragePoolId) {
+            accounted = previous->PoolAvailableSize;
+        } else {
+            StoragePoolStat->UpdateAvailableSize(previous->StoragePoolId, -previous->PoolAvailableSize);
+        }
+    }
+    if (current) {
+        current->PoolAvailableSize = current->CalculatePoolAvailableSize();
+        StoragePoolStat->UpdateAvailableSize(current->StoragePoolId, current->PoolAvailableSize - accounted);
+    }
+}
 
 class TBlobStorageController::TTxUpdateDiskMetrics : public TTransactionBase<TBlobStorageController> {
     std::vector<TPDiskId> PDiskIds;
@@ -89,7 +174,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
     for (const auto& m : record.GetVDisksMetrics()) {
         const TVDiskID vdiskId = VDiskIDFromVDiskID(m.GetVDiskId());
         if (const auto *slot = FindVSlot(vdiskId)) {
-            if (slot->VSlotId.NodeId != nodeId) {
+            if (slot->VSlotId.NodeId != nodeId || (m.HasVSlotId() && TVSlotId(m.GetVSlotId()) != slot->VSlotId)) {
                 continue;
             }
             // incoming events are processed by priority, so a newer report may have overtaken this one
@@ -107,9 +192,19 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
 
             // process persistent metrics
             NKikimrBlobStorage::TVDiskMetrics newMetrics(slot->PersistedMetrics);
+            // A complete size sample replaces both sources of the limit. Don't mix
+            // its allocation with an older usage percentage or explicit limit.
+            if (m.HasAllocatedSize() && m.HasAvailableSize()) {
+                newMetrics.ClearLightYellowLimitBytes();
+                slot->Metrics.ClearLightYellowLimitBytes();
+                newMetrics.ClearVDiskSlotUsage();
+                slot->Metrics.ClearVDiskSlotUsage();
+            }
             newMetrics.MergeFrom(m);
             newMetrics.DiscardUnknownFields();
-            if (CompareMetrics(slot->PersistedMetrics, newMetrics, slot->MetricsCommitted)) {
+            // A quota change can fall below the normal usage persistence threshold.
+            if (CompareMetrics(slot->PersistedMetrics, newMetrics, slot->MetricsCommitted) ||
+                    GetLightYellowLimitBytes(slot->PersistedMetrics) != GetLightYellowLimitBytes(newMetrics)) {
                 newMetrics.Swap(&slot->PersistedMetrics);
                 slot->MetricsCommitted = true;
                 vslotIds.push_back(slot->VSlotId);
@@ -166,6 +261,10 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 {"marker", "BSCTXUDM02"},
                 {"VDiskId", vdiskId});
         }
+    }
+    for (const TGroupId groupId : groupsToCheck) {
+        const TGroupInfo* group = FindGroup(groupId);
+        UpdateGroupAvailableSize(group, group);
     }
     {
         TDatabaseSpaceTracker::TBatch batch(DatabaseSpace);

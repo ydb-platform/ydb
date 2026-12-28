@@ -595,21 +595,9 @@ public:
             }
         }
 
-        // apply storage pool stats
-        std::unordered_map<TBoxStoragePoolId, ui64> allocatedSizeMap;
-        for (const auto& [vslotId, slot] : Self->VSlots) {
-            if (!slot->IsBeingDeleted()) {
-                TGroupInfo *group = Self->FindGroup(slot->GroupId);
-                Y_ABORT_UNLESS(group);
-                allocatedSizeMap[group->StoragePoolId] += slot->Metrics.GetAllocatedSize();
-            }
-        }
-        for (const auto& [id, info] : Self->StoragePools) {
-            Self->StoragePoolStat->AddStoragePool(TStoragePoolStat::ConvertId(id), info.Name, allocatedSizeMap[id]);
-        }
+        // A bridge proxy can use the flags of any of its parts when rebuilding database space state.
         for (const auto& [groupId, group] : Self->GroupMap) {
             group->StatusFlags = group->GetStorageStatusFlags();
-            Self->StoragePoolStat->Update(TStoragePoolStat::ConvertId(group->StoragePoolId), std::nullopt, group->StatusFlags);
         }
 
         // fill in correct relations between bridged groups before rebuilding database space state
@@ -707,6 +695,23 @@ public:
                     return false;
                 }
             }
+        }
+
+        // Publish counters only after all reads that can restart this transaction.
+        std::unordered_map<TBoxStoragePoolId, ui64> allocatedSizeMap;
+        for (const auto& [vslotId, slot] : Self->VSlots) {
+            if (!slot->IsBeingDeleted()) {
+                TGroupInfo *group = Self->FindGroup(slot->GroupId);
+                Y_ABORT_UNLESS(group);
+                allocatedSizeMap[group->StoragePoolId] += slot->Metrics.GetAllocatedSize();
+            }
+        }
+        for (const auto& [id, info] : Self->StoragePools) {
+            Self->StoragePoolStat->AddStoragePool(TStoragePoolStat::ConvertId(id), info.Name, allocatedSizeMap[id]);
+        }
+        for (const auto& [groupId, group] : Self->GroupMap) {
+            Self->StoragePoolStat->Update(TStoragePoolStat::ConvertId(group->StoragePoolId), std::nullopt, group->StatusFlags);
+            Self->UpdateGroupAvailableSize(nullptr, group.Get());
         }
 
         std::map<std::pair<TBoxStoragePoolId, TBridgePileId>, TGroupGeometryInfo> cache;

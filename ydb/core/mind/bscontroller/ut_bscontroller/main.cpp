@@ -1,6 +1,7 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/protos/tx_proxy.pb.h>
 #include <ydb/core/base/blobstorage_common.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/dsproxy/mock/dsproxy_mock.h>
@@ -38,6 +39,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 
@@ -735,6 +737,8 @@ namespace {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
+    using TDiskReport = TEvBlobStorage::TEvControllerUpdateDiskStatus;
+
     struct TEnv : TEnvironmentSetup {
         TActorId Sender[2];
         TActorId Pipe[2];
@@ -889,9 +893,192 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         UNIT_ASSERT_VALUES_EQUAL(update(env.Owner, {}).DeviceSize(), 0);
     }
 
+    i64 PoolAvailableSize(TEnvironmentSetup& env, const TString& id, const TString& name) {
+        const ::NMonitoring::TDynamicCounterPtr counters = GetServiceCounters(
+            env.Runtime->GetAppData(env.NodeId).Counters, "storage_pool_stat");
+        const ::NMonitoring::TDynamicCounterPtr pool = counters->FindSubgroup("storagePoolId", id);
+        UNIT_ASSERT(pool);
+        const ::NMonitoring::TDynamicCounterPtr subgroup = pool->FindSubgroup("storagePool", name);
+        UNIT_ASSERT(subgroup);
+        const ::NMonitoring::TDynamicCounters::TCounterPtr gauge = subgroup->FindCounter("availableSize");
+        UNIT_ASSERT(gauge);
+        UNIT_ASSERT(!gauge->ForDerivative());
+        return gauge->Val();
+    }
+
+    Y_UNIT_TEST(StoragePoolAvailableSize) {
+        TEnvironmentSetup env(8, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        NKikimrBlobStorage::TConfigRequest request;
+        env.DefineBox(1, "box", {{"/dev/disk", NKikimrBlobStorage::ROT, false, false, 0}}, env.GetNodes(), request);
+        env.DefineStoragePool(1, 1, "source", 2, NKikimrBlobStorage::ROT, {}, request);
+        env.DefineStoragePool(1, 2, "target", 0, NKikimrBlobStorage::ROT, {}, request);
+        const auto created = env.Invoke(request);
+        UNIT_ASSERT_C(created.GetSuccess(), created.DebugString());
+        const auto base = FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(base.GroupSize(), 2);
+        const ui32 firstGroup = base.GetGroup(0).GetGroupId();
+
+        // Each block-4-2 group has one VDisk per node. Only the last report completes both groups.
+        for (ui32 node = 0; node < env.NodeCount; ++node) {
+            UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "source"), 0);
+            const TActorId sender = env.Runtime->AllocateEdgeActor(node);
+            const TActorId pipe = env.Runtime->ConnectToPipe(env.TabletId, sender, node, GetPipeConfigWithRetries());
+            env.Runtime->SendToPipe(pipe, sender, new TEvBlobStorage::TEvControllerRegisterNode(sender.NodeId(),
+                TVector<ui32>{}, TVector<ui32>{}, TVector<NPDisk::TDriveData>{}), node);
+            env.Runtime->GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(sender);
+            std::unique_ptr<TDiskReport> report = std::make_unique<TDiskReport>();
+            for (const auto& slot : base.GetVSlot()) {
+                if (slot.GetVSlotId().GetNodeId() != sender.NodeId()) {
+                    continue;
+                }
+                auto* metrics = report->Record.AddVDisksMetrics();
+                metrics->MutableVSlotId()->CopyFrom(slot.GetVSlotId());
+                VDiskIDFromVDiskID(TVDiskID(slot.GetGroupId(), slot.GetGroupGeneration(), slot.GetFailRealmIdx(),
+                    slot.GetFailDomainIdx(), slot.GetVDiskIdx()), metrics->MutableVDiskId());
+                metrics->SetAllocatedSize(20);
+                metrics->SetAvailableSize(81 + node);
+                if (slot.GetGroupId() == firstGroup) {
+                    metrics->SetLightYellowLimitBytes(85 - node);
+                } else {
+                    metrics->SetVDiskSlotUsage(100.0 * (20.0 / (84 + node)));
+                }
+            }
+            env.Runtime->SendToPipe(pipe, sender, report.release(), node);
+            FetchBaseConfig(&env);
+        }
+        constexpr i64 firstSize = 78 * 8;
+        constexpr i64 secondSize = 84 * 8;
+        UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "source"), firstSize + secondSize);
+        RebootTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor());
+        FetchBaseConfig(&env);
+        UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "source"), firstSize + secondSize);
+
+        request.Clear();
+        auto* move = request.AddCommand()->MutableMoveGroups();
+        move->SetBoxId(1);
+        move->SetOriginStoragePoolId(1);
+        move->SetOriginStoragePoolGeneration(1);
+        move->SetTargetStoragePoolId(2);
+        move->SetTargetStoragePoolGeneration(1);
+        move->AddExplicitGroupId(firstGroup);
+        const auto moved = env.Invoke(request);
+        UNIT_ASSERT_C(moved.GetSuccess(), moved.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "source"), secondSize);
+        UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:2", "target"), firstSize);
+    }
+
+    Y_UNIT_TEST(LegacyStoragePoolAvailableSizeAfterQuotaReduction) {
+        TEnv env;
+        env.Register(env.Owner);
+        constexpr ui64 chunkSize = 128ULL << 20;
+        const auto report = [&](const NKikimrBlobStorage::TVDiskMetrics& sample) {
+            std::unique_ptr<TDiskReport> update = std::make_unique<TDiskReport>();
+            auto* metrics = update->Record.AddVDisksMetrics();
+            metrics->CopyFrom(sample);
+            metrics->MutableVDiskId()->CopyFrom(env.Status.GetVDiskId());
+            metrics->MutableVSlotId()->CopyFrom(env.Slot.GetVSlotId());
+            env.Send(env.Owner, update.release());
+            FetchBaseConfig(&env);
+            return PoolAvailableSize(env, "1:1", "pool");
+        };
+        const auto reboot = [&] {
+            RebootTablet(*env.Runtime, env.TabletId, env.Runtime->AllocateEdgeActor());
+            env.Register(env.Owner);
+            return PoolAvailableSize(env, "1:1", "pool");
+        };
+
+        NKikimrBlobStorage::TVDiskMetrics sample;
+        sample.SetAllocatedSize(194 * chunkSize);
+        sample.SetAvailableSize(65 * chunkSize);
+        sample.SetLightYellowLimitBytes(227 * chunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 227 * chunkSize);
+        NKikimrBlobStorage::TVDiskMetrics status;
+        status.SetReplicated(true);
+        UNIT_ASSERT_VALUES_EQUAL(report(status), 227 * chunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 227 * chunkSize);
+
+        // A legacy PDisk still owns 194 chunks after the quota shrinks to 97.
+        sample.ClearLightYellowLimitBytes();
+        sample.SetAvailableSize(0);
+        sample.SetVDiskRawUsage(200.0);
+        sample.SetVDiskSlotUsage(100.0 * (194.0 / 81.0));
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 81 * chunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 81 * chunkSize);
+
+        // Both usage percentages change by less than one point with no free space.
+        sample.SetVDiskRawUsage(100.0);
+        sample.SetVDiskSlotUsage(100.0 * (194.0 / 168.0));
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 168 * chunkSize);
+        sample.SetVDiskRawUsage(100.0 * (194.0 / 193.0));
+        sample.SetVDiskSlotUsage(100.0 * (194.0 / 167.0));
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 167 * chunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 167 * chunkSize);
+
+        sample.ClearVDiskSlotUsage();
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 0);
+
+        // Legacy PDisk reports 100% when the LightYellow limit is zero.
+        sample.SetVDiskRawUsage(100.0 * (194.0 / 8.0));
+        sample.SetVDiskSlotUsage(100.0);
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
+
+        // Four chunks exactly reach LightYellow at a quota of twelve chunks.
+        sample.SetAllocatedSize(4 * chunkSize);
+        sample.SetAvailableSize(8 * chunkSize);
+        sample.SetVDiskRawUsage(100.0 * (4.0 / 12.0));
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 4 * chunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 4 * chunkSize);
+
+        // Shrinking the quota to eight leaves free space but no LightYellow capacity.
+        sample.SetAvailableSize(4 * chunkSize);
+        sample.SetVDiskRawUsage(50.0);
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 0);
+
+        // The same byte counts can also mean eight of sixteen half-sized chunks.
+        sample.SetLightYellowLimitBytes(4 * chunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 4 * chunkSize);
+
+        // With tight space colors the zero limit occurs at twenty chunks.
+        sample.ClearLightYellowLimitBytes();
+        sample.SetAllocatedSize(7 * chunkSize);
+        sample.SetAvailableSize(13 * chunkSize);
+        sample.SetVDiskRawUsage(35.0);
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
+
+        // Two of ten 130 MiB chunks reach LightYellow. A zero limit at twenty
+        // chunks would require 65 MiB chunks, which PDisk cannot format.
+        constexpr ui64 physicalChunkSize = 130ULL << 20;
+        sample.SetAllocatedSize(2 * physicalChunkSize);
+        sample.SetAvailableSize(8 * physicalChunkSize);
+        sample.SetVDiskRawUsage(20.0);
+        UNIT_ASSERT_VALUES_EQUAL(report(sample), 2 * physicalChunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 2 * physicalChunkSize);
+    }
+
     Y_UNIT_TEST(MetricsAfterReassignment) {
         TEnv env;
         env.Register(env.Owner);
+        const auto report = [&](ui64 sequence, ui64 limit, ui32 slotId) {
+            std::unique_ptr<TDiskReport> update = std::make_unique<TDiskReport>();
+            update->Record.SetMetricsSequence(sequence);
+            auto* metrics = update->Record.AddVDisksMetrics();
+            metrics->MutableVDiskId()->CopyFrom(env.Status.GetVDiskId());
+            metrics->MutableVSlotId()->CopyFrom(env.Slot.GetVSlotId());
+            metrics->MutableVSlotId()->SetVSlotId(slotId);
+            metrics->SetLightYellowLimitBytes(limit);
+            env.Send(env.Owner, update.release());
+            FetchBaseConfig(&env);
+            return PoolAvailableSize(env, "1:1", "pool");
+        };
+        const ui32 slotId = env.Slot.GetVSlotId().GetVSlotId();
+        UNIT_ASSERT_VALUES_EQUAL(report(1, 100, slotId), 100);
+        UNIT_ASSERT_VALUES_EQUAL(report(4, 70, slotId + 1), 100);
+        UNIT_ASSERT_VALUES_EQUAL(report(3, 80, slotId), 80);
+        UNIT_ASSERT_VALUES_EQUAL(report(2, 90, slotId), 80);
         EnableDonorMode(&env);
         auto request = MakeReassignRequest(env.Slot, env.Slot.GetGroupGeneration());
         request.SetIgnoreGroupFailModelChecks(true);
@@ -899,6 +1086,7 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         UNIT_ASSERT_C(response.GetSuccess(), response.DebugString());
         const auto replacement = FindActiveVSlot(FetchBaseConfig(&env), env.Slot);
         UNIT_ASSERT_UNEQUAL(replacement.GetVSlotId().GetNodeId(), env.Slot.GetVSlotId().GetNodeId());
+        UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "pool"), 0);
 
         // A delayed PDisk sample from the previous owner can lack the group generation.
         auto ev = MakeHolder<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
@@ -907,9 +1095,11 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         metrics->MutableVDiskId()->ClearGroupGeneration();
         metrics->MutableVSlotId()->CopyFrom(env.Slot.GetVSlotId());
         metrics->SetAllocatedSize(1234);
+        metrics->SetLightYellowLimitBytes(100);
         env.Send(env.Owner, ev.Release());
         const auto current = FindVSlot(FetchBaseConfig(&env), replacement.GetVSlotId());
         UNIT_ASSERT_VALUES_EQUAL(current.GetAllocatedSize(), replacement.GetAllocatedSize());
+        UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "pool"), 0);
     }
 
     Y_UNIT_TEST_TWIN(DiskStatus, staticGroup) {

@@ -282,9 +282,9 @@ namespace {
                     }
                     message->Topics.push_back(topic);
                 }
-                auto event = MakeHolder<NKafka::TEvKafka::TEvAddPartitionsToTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TAddPartitionsToTxnRequestData>({}, message), Ctx->Edge, Database, Database);
+                auto event = NActors::MakeEventUnique<NKafka::TEvKafka::TEvAddPartitionsToTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TAddPartitionsToTxnRequestData>({}, message), Ctx->Edge, Database, Database);
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
 
                 return Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
             }
@@ -295,14 +295,14 @@ namespace {
                 message->ProducerId = ProducerId;
                 message->ProducerEpoch = ProducerEpoch;
                 message->GroupId = groupId;
-                auto event = MakeHolder<NKafka::TEvKafka::TEvAddOffsetsToTxnRequest>(
+                auto event = NActors::MakeEventUnique<NKafka::TEvKafka::TEvAddOffsetsToTxnRequest>(
                     correlationId,
                     NKafka::TMessagePtr<NKafka::TAddOffsetsToTxnRequestData>({}, message),
                     Ctx->Edge,
                     Database,
                     Database);
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
 
                 return Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
             }
@@ -325,9 +325,9 @@ namespace {
                     }
                     message->Topics.push_back(topic);
                 }
-                auto event = MakeHolder<NKafka::TEvKafka::TEvTxnOffsetCommitRequest>(correlationId, NKafka::TMessagePtr<NKafka::TTxnOffsetCommitRequestData>({}, message), Ctx->Edge, Database, Database);
+                auto event = NActors::MakeEventUnique<NKafka::TEvKafka::TEvTxnOffsetCommitRequest>(correlationId, NKafka::TMessagePtr<NKafka::TTxnOffsetCommitRequestData>({}, message), Ctx->Edge, Database, Database);
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
 
                 return Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
             }
@@ -338,7 +338,7 @@ namespace {
                 message->ProducerId = ProducerId;
                 message->ProducerEpoch = ProducerEpoch;
                 message->Committed = commit;
-                auto event = MakeHolder<NKafka::TEvKafka::TEvEndTxnRequest>(
+                auto event = NActors::MakeEventUnique<NKafka::TEvKafka::TEvEndTxnRequest>(
                     correlationId,
                     NKafka::TMessagePtr<NKafka::TEndTxnRequestData>({}, message),
                     Ctx->Edge,
@@ -346,7 +346,7 @@ namespace {
                     Database,
                     enableKafkaServerlessTransactionsFlag);
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
             }
 
             THolder<NKafka::TEvKafka::TEvResponse> SendEndTxnRequest(bool commit = false, ui64 correlationId = 0) {
@@ -780,7 +780,7 @@ namespace {
             UNIT_ASSERT(txnActorDiedEvent != nullptr);
         }
 
-        Y_UNIT_TEST(OnEndTxnWithCommitAndAbortFromTxn_shouldReturnCOORDINATOR_NOT_AVAILABLE) {
+        Y_UNIT_TEST(OnEndTxnWithCommitAndAbortFromTxn_shouldReturnPRODUCER_FENCED) {
             ui64 correlationId = 987;
             DummyKqpActor->SetValidationResponse(TransactionalId, ProducerId, ProducerEpoch);
             DummyKqpActor->SetCommitResponse(false);
@@ -788,11 +788,11 @@ namespace {
             auto response = SendEndTxnRequest(true, correlationId);
 
             UNIT_ASSERT(response != nullptr);
-            UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, NKafka::EKafkaErrors::COORDINATOR_NOT_AVAILABLE);
+            UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, NKafka::EKafkaErrors::PRODUCER_FENCED);
             UNIT_ASSERT_EQUAL(response->Response->ApiKey(), NKafka::EApiKey::END_TXN);
             const auto& result = static_cast<const NKafka::TEndTxnResponseData&>(*response->Response);
             UNIT_ASSERT_VALUES_EQUAL(response->CorrelationId, correlationId);
-            UNIT_ASSERT_VALUES_EQUAL(result.ErrorCode, NKafka::EKafkaErrors::COORDINATOR_NOT_AVAILABLE);
+            UNIT_ASSERT_VALUES_EQUAL(result.ErrorCode, NKafka::EKafkaErrors::PRODUCER_FENCED);
 
             DummyKqpActor->SetCommitResponse(true);
             auto retry = SendEndTxnRequest(true, correlationId + 1);

@@ -4,6 +4,8 @@ PEERDIR(
     ydb/core/base
     ydb/core/protos
     ydb/public/sdk/cpp/src/client/driver
+    ydb/public/sdk/cpp/src/client/export
+    ydb/public/sdk/cpp/src/client/operation
     ydb/public/sdk/cpp/src/client/iam
     ydb/public/sdk/cpp/src/client/iam_private
     ydb/public/sdk/cpp/src/client/scheme
@@ -17,8 +19,6 @@ SRCS(
     topic_message.cpp
     ydb_proxy.cpp
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()
 

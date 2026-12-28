@@ -83,21 +83,23 @@ public:
 
     void ReplyAndPassAway() override {
         auto response = MakeHolder<TEvViewer::TEvViewerResponse>();
+        // a reply with no payload still has to tell which request it answers
+        response->Record.SetAnsweredRequest(static_cast<ui32>(Event->Get()->Record.GetRequestCase()));
         auto& locationResponded = (*response->Record.MutableLocationResponded());
 
-        if (TBase::RequestSettings.MergeFields) {
-            auto perNodeStateInfo = TBase::GetPerNodeStateInfo();
-            for (const auto& [nodeId, nodeResponse] : perNodeStateInfo) {
+        for (auto& [nodeId, nodeResponse] : TBase::NodeResponses) {
+            if (nodeResponse.IsOk()) {
                 locationResponded.AddNodeId(nodeId);
-            }
-            MergeWhiteboardResponses(response.Get(), perNodeStateInfo, TBase::RequestSettings.MergeFields);
-        } else {
-            for (auto& [nodeId, nodeResponse] : TBase::NodeResponses) {
-                if (nodeResponse.IsOk()) {
-                    locationResponded.AddNodeId(nodeId);
+                if (!TBase::RequestSettings.MergeFields) {
                     Merge(response->Record, nodeId, nodeResponse.Get()->Record);
                 }
+            } else if (!nodeResponse.IsDone()) {
+                response->Record.MutableLocationTimedOut()->AddNodeId(nodeId);
             }
+        }
+        if (TBase::RequestSettings.MergeFields) {
+            auto perNodeStateInfo = TBase::GetPerNodeStateInfo();
+            MergeWhiteboardResponses(response.Get(), perNodeStateInfo, TBase::RequestSettings.MergeFields);
         }
 
         TBase::Send(Event->Sender, response.Release(), 0, Event->Cookie);
@@ -190,6 +192,11 @@ template<>
 void TViewerWhiteboardRequest<TEvWhiteboard::TEvPDiskStateRequest, TEvWhiteboard::TEvPDiskStateResponse>::Merge(
         NKikimrViewer::TEvViewerResponse& viewerResponse, TNodeId nodeId, NKikimrWhiteboard::TEvPDiskStateResponse& nodeResponse) {
     auto& target = *viewerResponse.MutablePDiskResponse();
+    for (const auto& info : nodeResponse.GetDDiskStateInfo()) {
+        auto* ddisk = target.AddDDiskStateInfo();
+        ddisk->CopyFrom(info);
+        ddisk->SetNodeId(nodeId);
+    }
     for (auto& info : *nodeResponse.MutablePDiskStateInfo()) {
         auto& i = *target.AddPDiskStateInfo();
         i.MergeFrom(info);

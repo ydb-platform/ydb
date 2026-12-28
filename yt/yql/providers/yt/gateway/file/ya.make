@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_yt_file_comp_nodes.cpp
@@ -14,7 +14,9 @@ PEERDIR(
     library/cpp/yson/node
     yt/cpp/mapreduce/common
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yql/essentials/core/file_storage
+    yql/essentials/core/file_storage/impl
     yql/essentials/core/file_storage/proto
     yql/essentials/core/file_storage/http_download
     yql/essentials/core/issue
@@ -47,7 +49,5 @@ PEERDIR(
     yt/yql/providers/yt/provider
     yql/essentials/parser/pg_wrapper
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()

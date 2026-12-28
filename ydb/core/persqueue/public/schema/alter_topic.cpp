@@ -8,6 +8,9 @@
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
+
 namespace NKikimr::NPQ::NSchema {
 
 namespace {
@@ -15,6 +18,9 @@ namespace {
 TResult ProcessAlterConsumer(Ydb::Topic::Consumer& consumer, const Ydb::Topic::AlterConsumer& alter) {
     if (alter.has_set_important()) {
         consumer.set_important(alter.set_important());
+    }
+    if (alter.has_set_replicate_offsets()) {
+        consumer.set_replicate_offsets(alter.set_replicate_offsets());
     }
     if (alter.has_set_read_from()) {
         consumer.mutable_read_from()->CopyFrom(alter.set_read_from());
@@ -100,6 +106,23 @@ TResult ProcessAlterConsumer(Ydb::Topic::Consumer& consumer, const Ydb::Topic::A
     return TResult();
 }
 
+bool IsReplicationConsumerDrop(const Ydb::Topic::AlterTopicRequest& request, const NKikimrPQ::TPQTabletConfig& config) {
+    if (request.drop_consumers_size() != 1 || !request.add_consumers().empty() || !request.alter_consumers().empty()) {
+        return false;
+    }
+
+    const auto* consumer = FindIfPtr(config.GetConsumers(), [](const auto& c) {
+        return c.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION;
+    });
+    if (!consumer || consumer->GetName() == NPQ::CLIENTID_WITHOUT_CONSUMER) {
+        return false;
+    }
+
+    const auto& drop = request.drop_consumers(0);
+    const auto& name = consumer->GetName();
+    return drop == name || drop == NPersQueue::ConvertOldConsumerName(name, AppData()->PQConfig);
+}
+
 TResult ApplyChangesInt(
     const Ydb::Topic::AlterTopicRequest& request,
     NKikimrSchemeOp::TPersQueueGroupDescription& config,
@@ -173,7 +196,11 @@ TResult ApplyChangesInt(
                 if (auto r = ValidateTopicPartitionCount(settings.set_max_active_partitions(), "Max active partitions"); !r) {
                     return r;
                 }
-                pqTabletConfig->MutablePartitionStrategy()->SetMaxPartitionCount(settings.set_max_active_partitions());
+                const auto maxParts = IfEqualThenDefault<i64>(
+                    settings.set_max_active_partitions(),
+                    0L,
+                    pqTabletConfig->GetPartitionStrategy().GetMinPartitionCount());
+                pqTabletConfig->MutablePartitionStrategy()->SetMaxPartitionCount(maxParts);
             }
             if (settings.has_alter_auto_partitioning_settings()) {
                 if (settings.alter_auto_partitioning_settings().has_set_partition_write_speed()) {
@@ -220,8 +247,59 @@ TResult ApplyChangesInt(
         if (!code) return code;
     }
 
-    if (request.alter_attributes().size()) {
-        CHECK_CDC;
+    const auto& attributes = request.alter_attributes();
+    const auto replicationConsumer = attributes.find("_ydb_replication_consumer");
+    if (!isCdcStream && replicationConsumer != attributes.end() && !replicationConsumer->second.empty()) {
+        const auto name = NPersQueue::ConvertNewConsumerName(replicationConsumer->second, pqConfig);
+        for (const auto& consumer : pqTabletConfig->GetConsumers()) {
+            if (consumer.GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION || consumer.GetName() == name) {
+                continue;
+            }
+            const bool dropped = AnyOf(request.drop_consumers(), [&](const auto& drop) {
+                return drop == consumer.GetName() || drop == NPersQueue::ConvertOldConsumerName(consumer.GetName(), pqConfig);
+            });
+            if (!dropped) {
+                return {Ydb::StatusIds::PRECONDITION_FAILED, "Topic already has a replication consumer; drop it before assigning another one"};
+            }
+        }
+    }
+
+    if (isCdcStream && !attributes.empty()) {
+        const auto it = attributes.find("_ydb_replication_consumer");
+        if (attributes.size() != 1 || it == attributes.end() || it->second.empty()) {
+            return {Ydb::StatusIds::BAD_REQUEST, "Full alter of cdc stream is forbidden"};
+        }
+        const auto added = FindIf(request.add_consumers(), [&](const auto& consumer) { return consumer.name() == it->second; });
+        if (added == request.add_consumers().end()) {
+            return {Ydb::StatusIds::BAD_REQUEST, "Full alter of cdc stream is forbidden"};
+        }
+
+        const auto name = NPersQueue::ConvertNewConsumerName(it->second, pqConfig);
+        for (const auto& consumer : pqTabletConfig->GetConsumers()) {
+            if (consumer.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION && consumer.GetName() != name) {
+                return {Ydb::StatusIds::PRECONDITION_FAILED, "CDC stream already has a replication consumer"};
+            }
+            if (consumer.GetName() != name) {
+                continue;
+            }
+            const bool dropped = AnyOf(request.drop_consumers(), [&](const auto& drop) {
+                return drop == consumer.GetName() || drop == NPersQueue::ConvertOldConsumerName(consumer.GetName(), pqConfig);
+            });
+            if (!dropped) {
+                auto period = ConvertConsumerAvailabilityPeriod(added->availability_period(), added->name());
+                if (!period) {
+                    return period.error();
+                }
+                const auto availabilityMs = period->has_value() ? period->value().MilliSeconds() : 0;
+                // Duplicate creation is treated as replay by the controller, so it must not hide a GUID collision.
+                if (consumer.GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION
+                    || consumer.GetImportant() != added->important()
+                    || consumer.GetAvailabilityPeriodMs() != availabilityMs)
+                {
+                    return {Ydb::StatusIds::PRECONDITION_FAILED, "Existing CDC consumer does not match the replication consumer"};
+                }
+            }
+        }
     }
 
     NGRpcProxy::V1::TConsumersAdvancedMonitoringSettings consumersAdvancedMonitoringSettings;
@@ -279,7 +357,11 @@ TResult ApplyChangesInt(
     const auto& supportedClientServiceTypes = GetSupportedClientServiceTypes();
 
     std::vector<std::pair<bool, Ydb::Topic::Consumer>> consumers;
+    THashSet<TString> replicationConsumers;
 
+    // Replication cleanup must preserve unset fields and the order of the surviving quotas.
+    const bool dropReplicationConsumer = isCdcStream && IsReplicationConsumerDrop(request, *pqTabletConfig);
+    TString droppedName;
     i32 dropped = 0;
     for (const auto& c : pqTabletConfig->GetConsumers()) {
         auto& oldName = c.GetName();
@@ -288,6 +370,7 @@ TResult ApplyChangesInt(
         for (auto consumer: request.drop_consumers()) {
             if (consumer == name || consumer == oldName) {
                 erase = true;
+                droppedName = oldName;
                 ++dropped;
                 break;
             }
@@ -295,16 +378,22 @@ TResult ApplyChangesInt(
                 return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Cannot drop service consumer '" << consumer << "'from topic with compactification enabled"};
             }
         }
-        if (erase) continue;
+        if (erase || dropReplicationConsumer) continue;
         if (!pqTabletConfig->GetEnableCompactification() && (oldName == NPQ::CLIENTID_COMPACTION_CONSUMER || name == NPQ::CLIENTID_COMPACTION_CONSUMER))
             continue;
 
+        if (c.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+            replicationConsumers.insert(oldName);
+        }
         consumers.push_back({false, Ydb::Topic::Consumer{}}); // do not check service type for presented consumers
         auto& consumer = consumers.back().second;
 
         Ydb::StatusIds_StatusCode status;
         TString error;
         FillConsumer(consumer, *pqTabletConfig, c, status, error, false);
+        if (!c.HasReplicateOffsets()) {
+            consumer.clear_replicate_offsets();
+        }
     }
 
 
@@ -338,8 +427,13 @@ TResult ApplyChangesInt(
         }
     }
 
-    pqTabletConfig->ClearConsumers();
-    NPQ::ClearReadQuotaExceptWithoutConsumer(*pqTabletConfig);
+    if (dropReplicationConsumer) {
+        EraseIf(*pqTabletConfig->MutableConsumers(), [&](const auto& c) { return c.GetName() == droppedName; });
+        EraseIf(*partConfig->MutableReadQuota(), [&](const auto& quota) { return quota.GetClientId() == droppedName; });
+    } else {
+        pqTabletConfig->ClearConsumers();
+        NPQ::ClearReadQuotaExceptWithoutConsumer(*pqTabletConfig);
+    }
 
     for (const auto& rr : consumers) {
         auto result = AddConsumer(
@@ -355,6 +449,17 @@ TResult ApplyChangesInt(
     }
     if (auto errorCode = consumersAdvancedMonitoringSettings.CheckForUnknownConsumers(error); errorCode != Ydb::StatusIds::SUCCESS) {
         return {errorCode, std::move(error)};
+    }
+
+    // FillConsumer/AddConsumer cannot carry the internal replication type through
+    // Ydb::Topic::Consumer. Restore it for consumers that survived this alter.
+    for (auto& consumer : *pqTabletConfig->MutableConsumers()) {
+        if (replicationConsumers.contains(consumer.GetName())) {
+            consumer.SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+        }
+    }
+    if (auto result = ApplyReplicationConsumerAttribute(request.alter_attributes(), *pqTabletConfig); !result) {
+        return result;
     }
 
     if (request.has_set_metrics_level()) {
@@ -492,7 +597,8 @@ NActors::IActor* CreateAlterTopicActor(const NActors::TActorId& parentId, TAlter
         .Strategy = std::make_unique<TAlterTopicStrategy>(std::move(settings.Request)),
         .IfExists = settings.IfExists,
         .PrepareOnly = settings.PrepareOnly,
-        .Cookie = settings.Cookie
+        .Cookie = settings.Cookie,
+        .EnableRelativePaths = true,
     });
 }
 

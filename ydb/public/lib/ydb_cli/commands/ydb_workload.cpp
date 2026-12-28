@@ -1,4 +1,5 @@
 #include "ydb_workload.h"
+#include "workload_stats_loop.h"
 
 #include <ydb/public/lib/ydb_cli/common/query_stats.h>
 #include "ydb_workload_import.h"
@@ -24,6 +25,7 @@
 #include <ydb/library/workload/vector/vector.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_common.h>
 #include <ydb/public/lib/ydb_cli/common/colors.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/common/recursive_remove.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -90,6 +92,13 @@ TCommandWorkload::TCommandWorkload()
     }
 }
 
+void TCommandWorkload::Validate(TConfig& config) {
+    TClientCommandTree::Validate(config);
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Workload commands require an absolute database path.";
+    }
+}
+
 TWorkloadCommand::TWorkloadCommand(const TString& name, const std::initializer_list<TString>& aliases, const TString& description)
     : TYdbCommand(name, aliases, description)
     , TotalSec(0)
@@ -147,18 +156,10 @@ void TWorkloadCommand::Config(TConfig& config) {
 void TWorkloadCommand::PrepareForRun(TConfig& config) {
     SetRandomSeed(Now().MicroSeconds());
 
-    auto driverConfig = TDriverConfig()
-        .SetEndpoint(config.Address)
-        .SetDatabase(config.Database)
-        .SetBalancingPolicy(EBalancingPolicy::UseAllNodes)
-        .SetCredentialsProviderFactory(config.CredentialsGetter(config));
+    auto driverConfig = config.CreateDriverConfigWithBuildInfo()
+        .SetBalancingPolicy(EBalancingPolicy::UseAllNodes);
 
     Verbose = config.IsVerbose();
-    if (config.EnableSsl) {
-        driverConfig.UseSecureConnection(config.CaCerts);
-    }
-
-    AppendYdbCliBuildInfo(driverConfig, config.GetBuildInfo(), config.GetBuildInfoCommandTag());
 
     Driver = std::make_unique<TScopedDriver>(TDriver(driverConfig));
     auto tableClientSettings = NTable::TClientSettings()
@@ -304,6 +305,7 @@ void TWorkloadCommand::WorkerFn(int taskId, NYdbWorkload::IWorkloadQueryGenerato
 }
 
 int TWorkloadCommand::RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloadGen, const int type) {
+    ValidateWorkloadWindow(WindowSec);
     if (!Quiet) {
         std::cout << "Window\t" << std::setw(7) << "Txs" << "\tTxs/Sec\tRetries\tErrors\tp50(ms)\tp95(ms)\tp99(ms)\tpMax(ms)";
         if (PrintTimestamp) {
@@ -325,24 +327,18 @@ int TWorkloadCommand::RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloa
         }
     }, 0, Threads, NPar::TLocalExecutor::MED_PRIORITY);
 
-    int windowIt = 1;
-    auto windowDuration = TDuration::Seconds(WindowSec);
-    while (Now() < StopTime) {
-        if (StartTime + windowIt * windowDuration < Now()) {
-            PrintWindowStats(windowIt++);
-        }
-        Sleep(std::max(TDuration::Zero(), Now() - StartTime - windowIt * windowDuration));
-    }
+    const auto lastWindow = RunWorkloadStatsLoop(StartTime, StopTime, TDuration::Seconds(WindowSec),
+        [this](TWorkloadStatsWindow window) { PrintWindowStats(window.Index, window.Seconds); }, WaitForStatsDeadline);
 
     for (auto f : futures) {
         f.Wait();
     }
 
-    PrintWindowStats(windowIt++);
+    PrintWindowStats(lastWindow.Index, lastWindow.Seconds);
 
     auto stats = GetWorkloadStats(TotalHist);
     std::cout << std::endl << "Total\t" << std::setw(7) << "Txs" << "\tTxs/Sec\tRetries\tErrors\tp50(ms)\tp95(ms)\tp99(ms)\tpMax(ms)" << std::endl
-        << windowIt - 1 << "\t"
+        << lastWindow.Index << "\t"
         << std::setw(7) << stats.OpsCount << "\t" << stats.OpsCount / (TotalSec * 1.0) << "\t" << TotalRetries.load() << "\t"
         << TotalErrors.load() << "\t" << stats.Percentile50 << "\t" << stats.Percentile95 << "\t"
         << stats.Percentile99 << "\t" << stats.Percentile100 << std::endl;
@@ -350,7 +346,7 @@ int TWorkloadCommand::RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloa
     return EXIT_SUCCESS;
 }
 
-void TWorkloadCommand::PrintWindowStats(int windowIt) {
+void TWorkloadCommand::PrintWindowStats(ui32 windowIt, double seconds) {
     TWorkloadStats stats;
     auto retries = WindowRetryCount.exchange(0);
     auto errors = WindowErrors.exchange(0);
@@ -359,7 +355,7 @@ void TWorkloadCommand::PrintWindowStats(int windowIt) {
         WindowHist.Reset();
     }
     if (!Quiet) {
-        std::cout << windowIt << "\t" << std::setw(7) << stats.OpsCount << "\t" << stats.OpsCount / WindowSec << "\t" << retries << "\t"
+        std::cout << windowIt << "\t" << std::setw(7) << stats.OpsCount << "\t" << WorkloadRate(stats.OpsCount, seconds) << "\t" << retries << "\t"
             << errors << "\t" << stats.Percentile50 << "\t" << stats.Percentile95 << "\t"
             << stats.Percentile99 << "\t" << stats.Percentile100;
         if (PrintTimestamp) {
@@ -456,6 +452,16 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
     settings.NotExistsIsOk(true);
     settings.CreateProgressBar(true);
     for (const auto& path : pathsToDelete) {
+        if (NormalizePath("/" + TString(path)).empty()) {
+            throw TMisuseException() << "Cannot remove the database root";
+        }
+        TStringBuf target(path);
+        while (target.ChopSuffix("/")) {
+        }
+        // The server can resolve a final dot to the parent directory, even with trailing slashes.
+        if (target.EndsWith("/.")) {
+            throw TMisuseException() << "Cannot remove workload path ending in a dot component: " << path;
+        }
         Cout << "Remove path " << path << "..."  << Endl;
         auto fullPath = config.Database + "/" + path.c_str();
         if (DryRun) {
@@ -470,7 +476,7 @@ void TWorkloadCommandBase::CleanTables(NYdbWorkload::IWorkloadQueryGenerator& wo
 
 void TWorkloadCommandBase::RmParentIfEmpty(TStringBuf path, TConfig& config) {
     path.RNextTok('/');
-    if (!path) {
+    if (!path || NormalizePath("/" + TString(path)).empty()) {
         return;
     }
     auto fullPath = std::string(config.Database.c_str()) + "/" + std::string(path.cbegin(), path.cend());

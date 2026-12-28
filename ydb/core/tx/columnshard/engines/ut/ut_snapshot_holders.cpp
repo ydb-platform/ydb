@@ -125,6 +125,43 @@ Y_UNIT_TEST_SUITE(TSnapshotHoldersTests) {
         UNIT_ASSERT(holders.CouldUsePortion(portion));
     }
 
+    Y_UNIT_TEST(RegistrySnapshotHoldersCouldUsePortionByLocalActiveSnapshot) {
+        // The registry has no snapshot for the table, but a scan on this tablet runs at step 5 and sees the portion.
+        const ui64 schemeShardId = 777;
+        const auto internalPathId = NColumnShard::TInternalPathId::FromRawValue(2);
+        const auto ssPathId = NColumnShard::TSchemeShardLocalPathId::FromRawValue(20);
+        auto portion = MakePortion(1, 10, internalPathId, 1);
+
+        NTest::TTestPathIdTranslator translator;
+        translator.Add(internalPathId, { ssPathId });
+        auto registry = CreateSnapshotRegistry();
+
+        {
+            const TRegistrySnapshotHolders holders(Step(20), registry, schemeShardId, translator);
+            UNIT_ASSERT(!holders.CouldUsePortion(portion));
+        }
+        {
+            const TRegistrySnapshotHolders holders(Step(20), registry, schemeShardId, translator, { .ForAllTables = { Step(5) } });
+            UNIT_ASSERT(holders.CouldUsePortion(portion));
+        }
+        {
+            const TRegistrySnapshotHolders holders(
+                Step(20), registry, schemeShardId, translator, { .ByPathId = { { internalPathId, { Step(5) } } } });
+            UNIT_ASSERT(holders.CouldUsePortion(portion));
+        }
+        {
+            // A local scan on another table does not keep it.
+            const TRegistrySnapshotHolders holders(Step(20), registry, schemeShardId, translator,
+                { .ByPathId = { { NColumnShard::TInternalPathId::FromRawValue(3), { Step(5) } } } });
+            UNIT_ASSERT(!holders.CouldUsePortion(portion));
+        }
+        {
+            // A local scan that cannot see the portion does not keep it either.
+            const TRegistrySnapshotHolders holders(Step(20), registry, schemeShardId, translator, { .ForAllTables = { Step(15) } });
+            UNIT_ASSERT(!holders.CouldUsePortion(portion));
+        }
+    }
+
     Y_UNIT_TEST(RegistrySnapshotHoldersUsesAllSchemeShardLocalPathIdsForPortions) {
         const ui64 schemeShardId = 888;
         const auto internalPathId = NColumnShard::TInternalPathId::FromRawValue(3);
@@ -242,6 +279,30 @@ Y_UNIT_TEST_SUITE(TSnapshotHoldersTests) {
             const TRegistrySnapshotHolders holders(Step(20), registry, schemeShardId, translator);
             UNIT_ASSERT(!holders.CouldUseTable(internalPathId, Step(8)));
         }
+    }
+
+    Y_UNIT_TEST(CouldUseTruncateAtMinSnapshotForNewReads) {
+        const auto pathId = TInternalPathId::FromRawValue(1);
+        const TLegacySnapshotHolders holders(Step(10), {});
+
+        UNIT_ASSERT(!holders.CouldUseTruncate(pathId, Step(9)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, Step(10)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, Step(11)));
+    }
+
+    Y_UNIT_TEST(CouldUseTruncateAtOldestRegisteredSnapshot) {
+        const ui64 schemeShardId = 777;
+        const auto pathId = TInternalPathId::FromRawValue(1);
+        const auto ssPathId = NColumnShard::TSchemeShardLocalPathId::FromRawValue(20);
+        NTest::TTestPathIdTranslator translator;
+        translator.Add(pathId, { ssPathId });
+        const TTableId tableId(schemeShardId, ssPathId.GetRawValue(), 0);
+        auto registry = CreateSnapshotRegistry({ { tableId, TRowVersion(10, 2) }, { tableId, TRowVersion(15, 1) } });
+        const TRegistrySnapshotHolders holders(Step(20), registry, schemeShardId, translator);
+
+        UNIT_ASSERT(!holders.CouldUseTruncate(pathId, TSnapshot(10, 1)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, TSnapshot(10, 2)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, TSnapshot(10, 3)));
     }
 
     Y_UNIT_TEST(ConstructorVerifiesInvariants) {

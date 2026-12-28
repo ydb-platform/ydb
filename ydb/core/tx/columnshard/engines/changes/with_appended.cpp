@@ -12,21 +12,44 @@
 
 namespace NKikimr::NOlap {
 
+bool TChangesWithAppend::ShouldCancel(const TColumnEngineForLogs& engine) const {
+    for (const auto& portion : GetPortionsToAccess()) {
+        const auto truncate = engine.GetGranuleVerified(portion->GetPathId()).GetLastTruncate();
+        if (!truncate) {
+            continue;
+        }
+        const auto& appearance = portion->GetAppearanceSnapshotVerified();
+        if (appearance <= *truncate) {
+            YDB_LOG_INFO("truncate invalidated an input portion",
+                {"pathId", portion->GetPathId()},
+                {"portionId", portion->GetPortionId()},
+                {"appearance", appearance},
+                {"truncate", *truncate});
+            return true;
+        }
+    }
+    return false;
+}
+
 void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
     THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
-    auto schemaPtr = context.EngineLogs.GetVersionedIndex().GetLastSchema();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {
-        AFL_VERIFY(FetchedDataAccessors);
+        YDB_LOG_VERIFY(FetchedDataAccessors);
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
         PortionsToMove.ApplyOnExecute(self, context, *FetchedDataAccessors);
     }
-    const auto predRemoveDroppedTable = [self](const TWritePortionInfoWithBlobsResult& item) {
+    const auto predRemoveDroppedTable = [this, self](const TWritePortionInfoWithBlobsResult& item) {
         auto& portionInfo = item.GetPortionResult();
         if (!!self && !self->TablesManager.HasTable(portionInfo.GetPortionInfo().GetPathId(), false)) {
             YDB_LOG_WARN("",
                 {"event", "skip_inserted_data"},
                 {"reason", "table_removed"},
                 {"pathId", portionInfo.GetPortionInfo().GetPathId()});
+            // The successful write batch still records Keep for these blobs, but no portion will own them.
+            for (const auto& blob : item.GetBlobs()) {
+                BlobsAction.GetRemoving(blob.GetOperator()->GetStorageId())->DeclareRemove(static_cast<TTabletId>(self->TabletID()),
+                    blob.GetBlobIdVerified());
+            }
             return true;
         } else {
             return false;
@@ -35,8 +58,10 @@ void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self,
     AppendedPortions.erase(std::remove_if(AppendedPortions.begin(), AppendedPortions.end(), predRemoveDroppedTable), AppendedPortions.end());
     for (auto& portionInfoWithBlobs : AppendedPortions) {
         const auto& portionInfo = portionInfoWithBlobs.GetPortionResult().GetPortionInfoPtr();
-        AFL_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second)("portion_info", portionInfo->DebugString(true));
-        portionInfoWithBlobs.GetPortionResult().SaveToDatabase(context.DBWrapper, schemaPtr->GetIndexInfo().GetPKFirstColumnId(), false);
+        YDB_LOG_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second,
+            {"portionInfo", portionInfo->DebugString(true)});
+        context.EngineLogs.GetGranuleVerified(portionInfo->GetPathId()).AppendPortionOnExecute(context.DBWrapper,
+            portionInfoWithBlobs.GetPortionResult());
     }
 }
 
@@ -71,7 +96,6 @@ void TChangesWithAppend::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self
             {"taskId", GetTaskIdentifier()});
     }
 
-    auto g = context.EngineLogs.GranulesStorage->GetStats()->StartPackModification();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {
         PortionsToRemove.ApplyOnComplete(self, context, *FetchedDataAccessors);
         PortionsToMove.ApplyOnComplete(self, context, *FetchedDataAccessors);
@@ -82,7 +106,7 @@ void TChangesWithAppend::DoWriteIndexOnComplete(NColumnShard::TColumnShard* self
 }
 
 void TChangesWithAppend::DoCompile(TFinalizationContext& context) {
-    AFL_VERIFY(PortionsToRemove.GetSize() + PortionsToMove.GetSize() + AppendedPortions.size() || NoAppendIsCorrect);
+    YDB_LOG_VERIFY(PortionsToRemove.GetSize() + PortionsToMove.GetSize() + AppendedPortions.size() || NoAppendIsCorrect);
     for (auto&& i : AppendedPortions) {
         auto& constructor = i.GetPortionConstructor().MutablePortionConstructor();
         constructor.SetPortionId(context.NextPortionId());

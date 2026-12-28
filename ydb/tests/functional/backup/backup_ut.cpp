@@ -211,14 +211,19 @@ Y_UNIT_TEST_SUITE(Backup)
         UNIT_ASSERT_VALUES_EQUAL(after.at("b"), sourceIds.at("b"));
         UNIT_ASSERT_C(!after.contains("c"), "deleted row must not retain a row-id mapping");
         UNIT_ASSERT_C(after.contains("d"), "restored sequence must allocate the next row id");
-        ui64 maxOldRowId = 0;
+        // Dense sequence is stored in the low bits of __ydb_row_id (see NTableIndex::NFulltext::SeqFromRowId).
+        auto rowIdSeq = [](ui64 rowId) {
+            return rowId & ((ui64(1) << 48) - 1);
+        };
+        ui64 maxOldSeq = 0;
         for (const auto& [key, rowId] : sourceIds) {
             Y_UNUSED(key);
-            if (rowId > maxOldRowId) {
-                maxOldRowId = rowId;
+            const ui64 seq = rowIdSeq(rowId);
+            if (seq > maxOldSeq) {
+                maxOldSeq = seq;
             }
         }
-        UNIT_ASSERT_C(after.at("d") > maxOldRowId,
+        UNIT_ASSERT_C(rowIdSeq(after.at("d")) > maxOldSeq,
             "restored sequence must continue after all allocated row ids");
         AssertKeys(session, R"sql(
             SELECT Key FROM `/local/SearchRestored` VIEW ft_plain
@@ -306,15 +311,17 @@ Y_UNIT_TEST_SUITE(Backup)
 
         auto ob = NTestUtils::GetObjectKeys(bucketName);
         std::sort(ob.begin(), ob.end());
-        UNIT_ASSERT_VALUES_EQUAL(ob.size(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(ob.size(), 10);
         UNIT_ASSERT_VALUES_EQUAL(ob[0], "ProducerUuidValueBackup/data_00.csv");
         UNIT_ASSERT_VALUES_EQUAL(ob[1], "ProducerUuidValueBackup/data_00.csv.sha256");
-        UNIT_ASSERT_VALUES_EQUAL(ob[2], "ProducerUuidValueBackup/metadata.json");
-        UNIT_ASSERT_VALUES_EQUAL(ob[3], "ProducerUuidValueBackup/metadata.json.sha256");
-        UNIT_ASSERT_VALUES_EQUAL(ob[4], "ProducerUuidValueBackup/permissions.pb");
-        UNIT_ASSERT_VALUES_EQUAL(ob[5], "ProducerUuidValueBackup/permissions.pb.sha256");
-        UNIT_ASSERT_VALUES_EQUAL(ob[6], "ProducerUuidValueBackup/scheme.pb");
-        UNIT_ASSERT_VALUES_EQUAL(ob[7], "ProducerUuidValueBackup/scheme.pb.sha256");
+        UNIT_ASSERT_VALUES_EQUAL(ob[2], "ProducerUuidValueBackup/data_complete.json");
+        UNIT_ASSERT_VALUES_EQUAL(ob[3], "ProducerUuidValueBackup/export_complete.json");
+        UNIT_ASSERT_VALUES_EQUAL(ob[4], "ProducerUuidValueBackup/metadata.json");
+        UNIT_ASSERT_VALUES_EQUAL(ob[5], "ProducerUuidValueBackup/metadata.json.sha256");
+        UNIT_ASSERT_VALUES_EQUAL(ob[6], "ProducerUuidValueBackup/permissions.pb");
+        UNIT_ASSERT_VALUES_EQUAL(ob[7], "ProducerUuidValueBackup/permissions.pb.sha256");
+        UNIT_ASSERT_VALUES_EQUAL(ob[8], "ProducerUuidValueBackup/scheme.pb");
+        UNIT_ASSERT_VALUES_EQUAL(ob[9], "ProducerUuidValueBackup/scheme.pb.sha256");
 
         {
             NImport::TImportFromS3Settings settings;

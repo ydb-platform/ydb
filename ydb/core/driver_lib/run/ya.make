@@ -11,16 +11,15 @@ SRCS(
     config_helpers.cpp
     config_parser.cpp
     config_parser.h
-    factories.h
     factories.cpp
+    factories.h
     grpc_servers_manager.h
     kikimr_services_initializers.cpp
     kikimr_services_initializers.h
-    main.h
     main.cpp
+    main.h
     run.cpp
     run.h
-    service_initializer.cpp
     service_initializer.h
 )
 
@@ -28,11 +27,15 @@ PEERDIR(
     contrib/libs/protobuf
     library/cpp/containers/absl
     library/cpp/getopt/small
+    library/cpp/json
     library/cpp/logger
+    library/cpp/logger/global
+    library/cpp/lwtrace/mon
     library/cpp/malloc/api
     library/cpp/messagebus
     library/cpp/monlib/dynamic_counters
-    library/cpp/monlib/messagebus
+    library/cpp/monlib/service/pages
+    library/cpp/protobuf/json
     library/cpp/sighandler
     library/cpp/string_utils/parse_size
     library/cpp/svnversion
@@ -43,57 +46,67 @@ PEERDIR(
     ydb/core/backup/controller
     ydb/core/base
     ydb/core/blob_depot
-    ydb/core/blobstorage
     ydb/core/blobstorage/backpressure
+    ydb/core/blobstorage/base
+    ydb/core/blobstorage/ddisk
     ydb/core/blobstorage/nodewarden
     ydb/core/blobstorage/other
     ydb/core/blobstorage/pdisk
+    ydb/core/blobstorage/subsystem
     ydb/core/blobstorage/vdisk/common
     ydb/core/client/minikql_compile
     ydb/core/client/scheme_cache_lib
     ydb/core/client/server
     ydb/core/cms
     ydb/core/cms/console
+    ydb/core/cms/console/validators
+    ydb/core/config/init
     ydb/core/control
     ydb/core/counters_info
+    ydb/core/discovery
     ydb/core/driver_lib/cli_config_base
     ydb/core/driver_lib/cli_utils
+    ydb/core/driver_lib/federated_query
+    ydb/core/driver_lib/service_initializer
     ydb/core/driver_lib/version
     ydb/core/formats
-    ydb/core/fq/libs/init
     ydb/core/fq/libs/logs
+    ydb/core/graph/api
     ydb/core/graph/service
     ydb/core/graph/shard
     ydb/core/grpc_services
     ydb/core/grpc_services/base
     ydb/core/health_check
-    ydb/core/http_proxy
     ydb/core/jaeger_tracing
     ydb/core/kafka_proxy
     ydb/core/kesus/proxy
     ydb/core/kesus/tablet
     ydb/core/keyvalue
-    ydb/core/kqp
-    ydb/core/kqp/federated_query/actors
-    ydb/services/scheme_secret
-    ydb/core/kqp/finalize_script_service
-    ydb/core/kqp/rm_service
+    ydb/core/kqp/common/dynamic_function_registry
+    ydb/core/kqp/common/shutdown
+    ydb/core/kqp/common/warmup
+    ydb/core/kqp/runtime
     ydb/core/load_test
     ydb/core/log_backend
     ydb/core/memory_controller
     ydb/core/metering
     ydb/core/mind
     ydb/core/mind/address_classification
+    ydb/core/mind/bootstrapper
     ydb/core/mind/bscontroller
     ydb/core/mind/hive
     ydb/core/mon
     ydb/core/mon_alloc
     ydb/core/node_whiteboard
+    ydb/core/path_aliasing
     ydb/core/persqueue
+    ydb/core/persqueue/common/proxy
     ydb/core/persqueue/deferred_publish
+    ydb/core/persqueue/pqtablet/blob
+    ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
-    ydb/core/public_http
     ydb/core/quoter
+    ydb/core/raw_socket
     ydb/core/retro_tracing_impl/distributed_collector
     ydb/core/retro_tracing_impl/spans
     ydb/core/scheme
@@ -103,33 +116,28 @@ PEERDIR(
     ydb/core/security/token_manager
     ydb/core/statistics/aggregator
     ydb/core/statistics/service
+    ydb/core/subsystems/actor_system_monitoring
+    ydb/core/subsystems/inmemory_metrics_monitoring
+    ydb/core/subsystems/inmemory_metrics_monitoring/metric_chart
+    ydb/core/sys_view
     ydb/core/sys_view/processor
     ydb/core/sys_view/service
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/test_tablet
     ydb/core/tracing
-    ydb/core/transfer
     ydb/core/tx
-    ydb/core/tx/columnshard
-    ydb/core/tx/conveyor/service
-    ydb/core/tx/conveyor_composite/service
-    ydb/core/tx/conveyor_composite/usage
-    ydb/core/tx/general_cache
-    ydb/core/tx/columnshard/data_accessor/cache_policy
-    ydb/core/tx/columnshard/column_fetching
     ydb/core/tx/coordinator
     ydb/core/tx/datashard
-    ydb/core/tx/limiter/grouped_memory/usage
-    ydb/core/tx/long_tx_service
+    ydb/core/tx/datashard/hnsw/cache
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/mediator
-    ydb/core/tx/priorities/service
-    ydb/core/tx/priorities/usage
     ydb/core/tx/replication/controller
     ydb/core/tx/replication/service
     ydb/core/tx/scheme_board
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/sql_backup
+    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/tx/sequenceproxy
     ydb/core/tx/sequenceshard
     ydb/core/tx/time_cast
@@ -140,62 +148,67 @@ PEERDIR(
     ydb/core/ymq/actor
     ydb/core/ymq/http
     ydb/library/actors/core
+    ydb/library/actors/core/subsystems
     ydb/library/actors/dnsresolver
+    ydb/library/actors/helpers
+    ydb/library/actors/http
     ydb/library/actors/interconnect
+    ydb/library/actors/interconnect/poller
+    ydb/library/actors/interconnect/rdma
+    ydb/library/actors/interconnect/rdma/cq_actor
     ydb/library/actors/memory_log
     ydb/library/actors/prof
     ydb/library/actors/protos
-    ydb/library/actors/retro_tracing
+    ydb/library/actors/retro_tracing/collector
     ydb/library/actors/util
+    ydb/library/actors/wilson
     ydb/library/aws_init
-    ydb/library/folder_service
     ydb/library/folder_service/proto
     ydb/library/global_plugins
     ydb/library/grpc/server
     ydb/library/grpc/server/actors
     ydb/library/pdisk_io
     ydb/library/security
+    ydb/library/services
+    ydb/library/yaml_config
     ydb/library/yql/providers/pq/cm_client
-    ydb/library/slide_limiter/service
-    ydb/library/slide_limiter/usage
-    ydb/library/yql/providers/s3/actors
+    ydb/library/yverify_stream
     ydb/public/lib/base
     ydb/public/lib/deprecated/client
-    ydb/public/sdk/cpp/src/library/grpc/client
+    ydb/public/lib/ydb_cli/common
+    ydb/public/sdk/cpp/src/client/driver
     ydb/services/auth
     ydb/services/backup
     ydb/services/bridge
     ydb/services/cms
     ydb/services/config
+    ydb/services/database_management
     ydb/services/datastreams
     ydb/services/deprecated/persqueue_v0
     ydb/services/discovery
+    ydb/services/distributed_storage
     ydb/services/dynamic_config
-    ydb/services/fq
     ydb/services/kesus
     ydb/services/keyvalue
     ydb/services/local_discovery
     ydb/services/maintenance
     ydb/services/metadata
     ydb/services/metadata/ds_table
-    ydb/services/udf_store
-    ydb/services/udf_store/compile_controller
     ydb/services/monitoring
     ydb/services/persqueue_cluster_discovery
     ydb/services/persqueue_v1
     ydb/services/rate_limiter
     ydb/services/replication
-    ydb/services/distributed_storage
     ydb/services/tablet
     ydb/services/test_shard
+    ydb/services/udf_store
+    ydb/services/udf_store/compile_controller
     ydb/services/view
-    ydb/services/workload_manager/service
     ydb/services/ydb
+    yql/essentials/minikql
     yql/essentials/minikql/comp_nodes/llvm16
+    yql/essentials/minikql/computation
     yql/essentials/public/udf/service/exception_policy
-    yt/yql/providers/yt/codec/codegen
-    yt/yql/providers/yt/comp_nodes/dq/llvm16
-    yt/yql/providers/yt/comp_nodes/llvm16
 )
 
 DEFAULT(YDB_EMBEDDED_NBS_ENABLED yes)
@@ -207,11 +220,11 @@ IF (OS_LINUX AND YDB_EMBEDDED_NBS_ENABLED)
     PEERDIR(
         ydb/core/nbs/cloud/blockstore/bootstrap
         ydb/core/nbs/cloud/blockstore/config/protos
+        ydb/core/nbs/cloud/blockstore/libs/storage/api
         ydb/core/nbs/cloud/blockstore/libs/storage/dbs_controller
         ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct_tablet
         ydb/core/nbs/cloud/blockstore/libs/storage/ss_proxy
         ydb/core/nbs/cloud/blockstore/libs/storage/volume
-
         ydb/services/nbs
     )
 ENDIF()

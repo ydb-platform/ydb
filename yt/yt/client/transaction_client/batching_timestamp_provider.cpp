@@ -70,7 +70,7 @@ private:
         TPromise<TTimestamp> Promise;
     };
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
 
     TDuration BatchPeriod_;
     bool GenerateInProgress_ = false;
@@ -80,7 +80,7 @@ private:
 
     TInstant LastRequestTime_;
 
-    void MaybeScheduleSendGenerateRequest(TGuard<NThreading::TSpinLock>& guard)
+    void MaybeScheduleSendGenerateRequest(TGuard<TSpinLock>& guard)
     {
         YT_ASSERT_SPINLOCK_AFFINITY(SpinLock_);
 
@@ -108,7 +108,7 @@ private:
         }
     }
 
-    void SendGenerateRequest(TGuard<NThreading::TSpinLock>& guard)
+    void SendGenerateRequest(TGuard<TSpinLock>& guard)
     {
         YT_ASSERT_SPINLOCK_AFFINITY(SpinLock_);
 
@@ -180,12 +180,18 @@ public:
         const TRemoteTimestampProviderConfigPtr& config)
         : Underlying_(std::move(underlying))
         , NativeRequestBatcher_(New<TRequestBatcher>(Underlying_, config->BatchPeriod, InvalidCellTag))
+        , MaxTimestampsPerRequest_(config->MaxTimestampsPerRequest)
         , BatchPeriod_(config->BatchPeriod)
     { }
 
     TFuture<TTimestamp> GenerateTimestamps(int count, TCellTag clockClusterTag) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        if (count <= 0 || count > MaxTimestampsPerRequest_) {
+            return MakeFuture<TTimestamp>(TError("Timestamp count must be between 1 and %v", MaxTimestampsPerRequest_)
+                .With("count", count));
+        }
 
         if (clockClusterTag == InvalidCellTag) {
             return NativeRequestBatcher_->GenerateTimestamps(count);
@@ -212,9 +218,10 @@ public:
 private:
     const ITimestampProviderPtr Underlying_;
     const TRequestBatcherPtr NativeRequestBatcher_;
+    const int MaxTimestampsPerRequest_;
 
     std::atomic<TDuration> BatchPeriod_;
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
     THashMap<TCellTag, TRequestBatcherPtr> Batchers_;
 
     TRequestBatcherPtr GetAlienBatcher(TCellTag clockClusterTag)

@@ -17,9 +17,9 @@ using namespace NInterconnect::NRdma;
 
 ICq::TPtr GetCqHandle(NActors::TTestActorRuntimeBase* actorSystem, TRdmaCtx* ctx, TActorId cqActorId) {
     const TActorId edge = actorSystem->AllocateEdgeActor(0);
-    auto ev = std::make_unique<TEvGetCqHandle>(ctx);
+    auto ev = NActors::MakeEventUnique<TEvGetCqHandle>(ctx);
 
-    actorSystem->Send(new IEventHandle(cqActorId, edge, ev.release()), 0);
+    actorSystem->Send(IEventHandle::Create(cqActorId, edge, ev.release()), 0);
 
     TAutoPtr<IEventHandle> handle;
     actorSystem->GrabEdgeEvent<TEvGetCqHandle>(handle);
@@ -29,8 +29,9 @@ ICq::TPtr GetCqHandle(NActors::TTestActorRuntimeBase* actorSystem, TRdmaCtx* ctx
     return cqHandle->CqPtr;
 }
 
-std::tuple<THolder<NActors::TTestActorRuntimeBase>, TRdmaCtx*> PrepareTestRuntime(TString defIp) {
-    auto actorSystem = MakeHolder<NActors::TTestActorRuntimeBase>(1, 1, true);
+std::tuple<THolder<NActors::TTestActorRuntimeBase>, TRdmaCtx*> PrepareTestRuntime(
+        TString defIp, bool useRealThreads) {
+    auto actorSystem = MakeHolder<NActors::TTestActorRuntimeBase>(1, 1, useRealThreads);
     actorSystem->Initialize();
 
     TDispatchOptions opts;

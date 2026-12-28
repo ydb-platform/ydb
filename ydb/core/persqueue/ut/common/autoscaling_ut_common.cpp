@@ -70,17 +70,9 @@ ui64 DoRequest(NActors::TTestActorRuntime& runtime, ui64& txId, const TString& d
     Cerr << "ALTER_SCHEME: " << scheme << Endl << Flush;
 
     const auto sender = runtime.AllocateEdgeActor();
-    const auto request = CreateRequest(txId, CreateTransaction(dir, scheme));
-    runtime.Send(new IEventHandle(
-            MakeTabletResolverID(),
-            sender,
-            new TEvTabletResolver::TEvForward(
-                    SS,
-                    new IEventHandle(TActorId(), sender, request),
-                    { },
-                    TEvTabletResolver::TEvForward::EActor::Tablet
-            )),
-            0);
+    auto forward = NActors::MakeEventUnique<TEvTabletResolver::TEvForward>(SS, nullptr);
+    forward->Ev.Reset(new IEventHandle(TActorId(), sender, CreateRequest(txId, CreateTransaction(dir, scheme))));
+    runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender, forward.release()), 0);
 
     auto subscriber = CreateNotificationSubscriber(runtime, SS);
     runtime.Send(new IEventHandle(subscriber, sender, new TEvSchemeShard::TEvNotifyTxCompletion(txId)));
@@ -351,7 +343,7 @@ std::shared_ptr<TTestReadSession<SdkVersion::Topic>::TSdkReadSession> TTestReadS
     });
 
     readSettings.EventHandlers_.StartPartitionSessionHandler(
-            [impl=Impl]
+            [impl=Impl, maxOffset=settings.MaxOffset]
             (NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent& ev) mutable {
                 Cerr << ">>>>> " << impl->Name << " Received TStartPartitionSessionEvent message " << ev.DebugString() << Endl << Flush;
                 auto partitionId = ev.GetPartitionSession()->GetPartitionId();
@@ -360,10 +352,10 @@ std::shared_ptr<TTestReadSession<SdkVersion::Topic>::TSdkReadSession> TTestReadS
                 impl->Modify([&](std::unordered_map<TString, std::set<size_t>>& s) { s[TString{topic}].insert(partitionId); });
                 if (offset) {
                     Cerr << ">>>>> " << impl->Name << " Start reading partition " << partitionId << " from offset " << offset.value() << Endl << Flush;
-                    ev.Confirm(offset.value(), std::optional<ui64>());
+                    ev.Confirm(offset.value(), std::optional<ui64>(), maxOffset);
                 } else {
                     Cerr << ">>>>> " << impl->Name << " Start reading partition " << partitionId << " without offset" << Endl << Flush;
-                    ev.Confirm();
+                    ev.Confirm(std::nullopt, std::nullopt, maxOffset);
                 }
     });
 

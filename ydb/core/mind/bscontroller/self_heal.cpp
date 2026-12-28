@@ -164,8 +164,7 @@ namespace NKikimr::NBsController {
         }
 
         void ProcessResult() {
-            auto& checker = Topology->GetQuorumChecker();
-            if (!checker.CheckFailModelForGroup(FailedGroupDisks)) {
+            if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(FailedGroupDisks)) {
                 YDB_LOG_DEBUG("Reassigner ProcessResult quorum checker failed",
                     {"marker", "BSSH06"},
                     {"groupId", GroupId});
@@ -462,11 +461,13 @@ namespace NKikimr::NBsController {
                         Y_DEBUG_ABORT_UNLESS(ActiveReassignerActorId);
                         if (ActiveReassignerActorId) {
                             Send(*ActiveReassignerActorId, new TEvents::TEvPoison);
+                            ActiveReassignerActorId.reset();
                         }
                     }
 
                     // remove the group
                     Groups.erase(it);
+                    UnreassignableGroups.erase(groupId);
 
                     groupsDeleted = true;
                 }
@@ -643,7 +644,6 @@ namespace NKikimr::NBsController {
                 }
             }
 
-            const TBlobStorageGroupInfo::IQuorumChecker& checker = topology->GetQuorumChecker();
             std::multimap<ESelfHealReassignmentPriority, TVDiskID,
                 std::greater<ESelfHealReassignmentPriority>> candidates;
 
@@ -659,12 +659,12 @@ namespace NKikimr::NBsController {
                 const TGroupVDisks candidateMask = TGroupVDisks(topology, vdiskId);
                 const TGroupVDisks newNonReady = nonReady | candidateMask;
 
-                if (checker.IsDegraded(nonReady) < checker.IsDegraded(newNonReady)) {
+                if (TBlobStorageGroupInfo::IsDegraded(nonReady) < TBlobStorageGroupInfo::IsDegraded(newNonReady)) {
                     // failure model degradation
                     continue;
                 }
 
-                if (!checker.CheckFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
+                if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(newNonReady | withUnavailabilityRisk)) {
                     // risk of disintegration
                     continue;
                 }
@@ -675,7 +675,7 @@ namespace NKikimr::NBsController {
                 }
 
                 *isSelfHealReasonDecommit = priority == ESelfHealReassignmentPriority::DecommitStatus;
-                *ignoreDegradedGroupsChecks = checker.IsDegraded(nonReady) && *EnableSelfHealWithDegraded;
+                *ignoreDegradedGroupsChecks = TBlobStorageGroupInfo::IsDegraded(nonReady) && *EnableSelfHealWithDegraded;
                 return vdiskId;
             }
 
@@ -684,9 +684,10 @@ namespace NKikimr::NBsController {
         }
 
         void Handle(TEvReassignerDone::TPtr& ev) {
-            Y_ABORT_UNLESS(ActiveReassignerActorId);
-            TActorId reassigner = *std::exchange(ActiveReassignerActorId, std::nullopt);
-            Y_ABORT_UNLESS(reassigner == ev->Sender);
+            if (!ActiveReassignerActorId || *ActiveReassignerActorId != ev->Sender) {
+                return;
+            }
+            ActiveReassignerActorId.reset();
 
             if (const auto it = Groups.find(ev->Get()->GroupId); it != Groups.end()) {
                 auto& group = it->second;
@@ -1114,6 +1115,9 @@ namespace NKikimr::NBsController {
             }
         }
         FillInSelfHealGroups(*ev, nullptr);
+        // the snapshot is as fresh as the last config transaction; with a smaller number self-heal would take the groups
+        // it has just changed for not updated yet, and would not touch them until their next change
+        ev->ConfigTxSeqNo = NextConfigTxSeqNo - 1;
         ev->GroupLayoutSanitizerEnabled = GroupLayoutSanitizerEnabled;
         ev->AllowMultipleRealmsOccupation = AllowMultipleRealmsOccupation;
         ev->DonorMode = DonorMode;
@@ -1123,7 +1127,7 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::FillInSelfHealGroups(TEvControllerUpdateSelfHealInfo& msg, TConfigState *state) {
-        THashMap<TBoxStoragePoolId, std::shared_ptr<TGroupGeometryInfo>> geomCache;
+        std::map<std::pair<TBoxStoragePoolId, TBridgePileId>, std::shared_ptr<TGroupGeometryInfo>> geomCache;
 
         for (auto& [groupId, group] : msg.GroupsToUpdate) {
             if (!group) {
@@ -1136,7 +1140,8 @@ namespace NKikimr::NBsController {
             group->Generation = groupInfo->Generation;
             group->Type = TBlobStorageGroupType(groupInfo->ErasureSpecies);
 
-            if (auto it = geomCache.find(groupInfo->StoragePoolId); it != geomCache.end()) {
+            const auto geometryKey = std::make_pair(groupInfo->StoragePoolId, groupInfo->BridgePileId);
+            if (auto it = geomCache.find(geometryKey); it != geomCache.end()) {
                 group->Geometry = it->second;
             } else {
                 const TMap<TBoxStoragePoolId, TStoragePoolInfo>& storagePools = state
@@ -1144,8 +1149,11 @@ namespace NKikimr::NBsController {
                     : StoragePools;
                 const auto spIt = storagePools.find(groupInfo->StoragePoolId);
                 Y_ABORT_UNLESS(spIt != storagePools.end());
-                group->Geometry = std::make_unique<TGroupGeometryInfo>(group->Type, spIt->second.GetGroupGeometry());
-                geomCache.emplace(groupInfo->StoragePoolId, group->Geometry);
+                group->Geometry = std::make_unique<TGroupGeometryInfo>(
+                    TGroupGeometryInfo::FromStoragePool(group->Type, state
+                        ? state->GetStoragePoolForPile(groupInfo->StoragePoolId, groupInfo->BridgePileId)
+                        : GetStoragePoolForPile(groupInfo->StoragePoolId, groupInfo->BridgePileId)));
+                geomCache.emplace(geometryKey, group->Geometry);
             }
 
             for (const TVSlotInfo *slot : groupInfo->VDisksInGroup) {
@@ -1170,20 +1178,24 @@ namespace NKikimr::NBsController {
         }
 
         auto sh = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+        auto prevStaticGroups = std::exchange(StaticGroupsInSelfHeal, {});
 
         if (const auto& bsConfig = StorageConfig->GetBlobStorageConfig(); bsConfig.HasServiceSet()) {
             const auto& ss = bsConfig.GetServiceSet();
-            const auto& smConfig = StorageConfig->GetSelfManagementConfig();
             for (const auto& group : ss.GetGroups()) {
                 if (!group.RingsSize()) {
                     continue; // bridged group probably
                 }
-                auto& content = sh->GroupsToUpdate[TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID)];
+                const auto groupId = TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID);
+                StaticGroupsInSelfHeal.insert(groupId);
+                prevStaticGroups.erase(groupId);
+                auto& content = sh->GroupsToUpdate[groupId];
                 const TBlobStorageGroupType gtype(static_cast<TBlobStorageGroupType::EErasureSpecies>(group.GetErasureSpecies()));
+                const auto pileId = TBridgePileId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetBridgePileId);
                 content = TEvControllerUpdateSelfHealInfo::TGroupContent{
                     .Generation = group.GetGroupGeneration(),
                     .Type = gtype,
-                    .Geometry = std::make_shared<TGroupGeometryInfo>(gtype, smConfig.GetGeometry()),
+                    .Geometry = std::make_shared<TGroupGeometryInfo>(GetStaticGroupGeometry(gtype, pileId)),
                 };
 
                 const TVDiskID vdiskId(TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID), group.GetGroupGeneration(), 0, 0, 0);
@@ -1216,10 +1228,15 @@ namespace NKikimr::NBsController {
             }
         }
 
+        // static groups gone (along with the pile removed) or left without VDisks (inline pile removed) are deleted
+        for (const TGroupId groupId : prevStaticGroups) {
+            sh->GroupsToUpdate[groupId].reset();
+        }
+
         Send(SelfHealId, sh.release());
     }
 
-    void TBlobStorageController::ProcessVDiskStatus(
+    void TBlobStorageController::ProcessVDiskStatus(TNodeId nodeId,
             const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s) {
         THashSet<TGroupInfo*> groups;
         const TInstant now = TActivationContext::Now();
@@ -1230,7 +1247,10 @@ namespace NKikimr::NBsController {
 
         std::vector<TEvControllerUpdateSelfHealInfo::TVDiskStatusUpdate> updates;
         for (const auto& m : s) {
-            const TVSlotId vslotId(m.GetNodeId(), m.GetPDiskId(), m.GetVSlotId());
+            if (m.GetNodeId() != nodeId) {
+                continue;
+            }
+            const TVSlotId vslotId(nodeId, m.GetPDiskId(), m.GetVSlotId());
             const auto vdiskId = VDiskIDFromVDiskID(m.GetVDiskId());
             const bool onlyPhantomsRemain = m.GetStatus() == NKikimrBlobStorage::EVDiskStatus::REPLICATING &&
                 m.GetOnlyPhantomsRemain();
@@ -1336,7 +1356,7 @@ namespace NKikimr::NBsController {
             histo.Clear();
             const auto& ranges = histo.GetRanges(); // a sorted vector of ranges
             for (const auto& [pdiskId, pdisk] : PDisks) {
-               if (pdisk->Status == status && pdisk->NumActiveSlots) {
+               if (pdisk->Status == status && pdisk->NumActiveDynamicSlots) {
                     const ui64 passed = (now - pdisk->StatusTimestamp).Seconds();
                     auto comp = [](const ui64 value, const auto& range) { return value < range.RangeVal; };
                     const size_t idx = std::upper_bound(ranges.begin(), ranges.end(), passed, comp) - ranges.begin() - 1;

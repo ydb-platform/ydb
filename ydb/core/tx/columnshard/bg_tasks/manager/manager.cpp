@@ -110,7 +110,7 @@ bool TSessionsManager::HasTask(const TTask& task) const {
 
 ISessionLogic::TStatus TSessionsManager::GetStatus(const TString& className, const TString& identifier) const {
     auto session = Storage->GetSession(className, identifier);
-    AFL_VERIFY(session);
+    YDB_LOG_VERIFY(session);
     return session->GetStatus();
 }
 
@@ -121,6 +121,15 @@ bool TSessionsManager::IsSessionComplete(const TString& className, const TString
     }
     const auto& logic = session->GetLogicContainer();
     return logic->IsFinished() || logic->IsReadyForRemoveOnFinished();
+}
+
+bool TSessionsManager::IsSessionReadyForStart(const TString& className, const TString& identifier) const {
+    auto session = Storage->GetSession(className, identifier);
+    if (!session) {
+        return false;
+    }
+    const auto& logic = session->GetLogicContainer();
+    return logic->IsReadyForStart() && !logic->IsFinished();
 }
 
 }   // namespace NKikimr::NOlap::NBackground

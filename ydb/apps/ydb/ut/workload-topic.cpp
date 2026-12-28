@@ -11,6 +11,8 @@
 #include <util/system/env.h>
 #include <util/system/shellcommand.h>
 
+#include <chrono>
+
 namespace {
 class TFixture : public NUnitTest::TBaseFixture {
 
@@ -39,10 +41,7 @@ class TFixture : public NUnitTest::TBaseFixture {
                             "--commit", "0",
                             "--format", "newline-delimited",
                             "--limit", "200"});
-            TVector<TString> lines;
-            Split(output, "\n", lines);
-
-            return lines.size();
+            return StringSplitter(output).Split('\n').SkipEmpty().Count();
         }
 
         void EnsureStatisticsColumns(const TList<TString>& args,
@@ -155,6 +154,33 @@ Y_UNIT_TEST(Write_Statistics)
                             {"#", "msg/s", "MB/s", "percentile,ms", "percentile,msg"}});
 }
 
+Y_UNIT_TEST(WriteStopsBeforeNextRateLimitedMessage)
+{
+    ExecYdb({"init", "--partitions", "1"});
+
+    // The writer normally runs for --seconds + 3. The next message is due in 100 seconds.
+    const auto start = std::chrono::steady_clock::now();
+    const auto output = ExecYdb({"run", "write", "--threads", "1", "--seconds", "2",
+                                 "--warmup", "0", "--message-rate", "0.01"});
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    UNIT_ASSERT_C(elapsed < std::chrono::seconds(30), "Writer took "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms");
+    UNIT_ASSERT_STRING_CONTAINS(output, "Total");
+}
+
+Y_UNIT_TEST(RateLimitedWriteCommitsBeforeNextMessage)
+{
+    ExecYdb({"init", "--partitions", "1"});
+
+    // The commit is due during the run, but the next message is due in 100 seconds.
+    ExecYdb({"run", "write", "--threads", "1", "--seconds", "2",
+             "--warmup", "0", "--message-rate", "0.01",
+             "--use-tx", "--tx-commit-interval", "1500"});
+
+    UNIT_ASSERT_VALUES_EQUAL(CountMessagesInPartition(0), 1);
+}
+
 Y_UNIT_TEST(ReadWrite_Statistics)
 {
     EnsureStatisticsColumns({"run", "full", "-s", "1", "--warmup", "0"},
@@ -167,6 +193,22 @@ Y_UNIT_TEST(Write_Statistics_UseTx)
     EnsureStatisticsColumns({"run", "write", "-s", "1", "--warmup", "0", "--use-tx"},
                             {{"Window", "Write speed", "Write time", "Inflight", "Select time", "Upsert time", "Commit time"},
                             {"#", "msg/s", "MB/s", "percentile,ms", "percentile,msg", "percentile,ms", "percentile,ms", "percentile,ms"}});
+}
+
+Y_UNIT_TEST(Write_KeyedWrites_UseTx)
+{
+    ExecYdb({"init", "--partitions", "1"});
+
+    auto output = ExecYdb({"run", "write",
+                          "--threads", "1",
+                          "--message-rate", "5",
+                          "--use-tx",
+                          "--keyed-writes",
+                          "--tx-commit-interval", "200",
+                          "--warmup", "0",
+                          "--seconds", "2"});
+
+    UNIT_ASSERT_GT(GetCommitTimeValue(output), 0);
 }
 
 Y_UNIT_TEST(Full_Statistics_UseTx)

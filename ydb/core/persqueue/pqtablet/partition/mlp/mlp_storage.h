@@ -116,6 +116,7 @@ public:
         explicit TMessage(const TMessageData& data)
             : TMessageData(data)
             , NextMessageGroupIdOffset_(LastMessageGroupIdOffsetSentinel)
+            , PrevMessageGroupIdOffset_(LastMessageGroupIdOffsetSentinel)
         {
         }
 
@@ -134,8 +135,24 @@ public:
             NextMessageGroupIdOffset_ = offset;
         }
 
+        TMaybe<ui64> PrevMessageGroupIdOffset() const {
+            if (!HasMessageGroupId || PrevMessageGroupIdOffset_ == LastMessageGroupIdOffsetSentinel) {
+                return Nothing();
+            }
+            return PrevMessageGroupIdOffset_;
+        }
+
+        void RelinkNextMessageGroupIdOffset(TMaybe<ui64> offset) {
+            NextMessageGroupIdOffset_ = offset.GetOrElse(LastMessageGroupIdOffsetSentinel);
+        }
+
+        void RelinkPrevMessageGroupIdOffset(TMaybe<ui64> offset) {
+            PrevMessageGroupIdOffset_ = offset.GetOrElse(LastMessageGroupIdOffsetSentinel);
+        }
+
     private:
         ui64 NextMessageGroupIdOffset_; // not serialized
+        ui64 PrevMessageGroupIdOffset_; // not serialized, STD only
         static constexpr ui64 LastMessageGroupIdOffsetSentinel = Max<ui64>();
     };
 
@@ -237,6 +254,13 @@ public:
 
     ui64 GetFirstOffset() const;
     size_t GetMessageCount() const;
+    // The number of messages that can be returned to readers. Locked, delayed and expired by retention
+    // messages are not ready.
+    // * With KeepMessageOrder, an available group counts as one message, since only its head can be returned.
+    //   Messages that are not fetched yet are not counted: they often belong to the groups that are already locked.
+    // * Otherwise the number of inflight messages follows the number of reads, so messages that are not fetched yet
+    //   are counted too. Their delays are unknown and are estimated by the inflight messages.
+    ui64 GetReadyMessageCount(ui64 partitionEndOffset) const;
     ui64 GetLastOffset() const;
     ui64 GetFirstUncommittedOffset() const;
     ui64 GetFirstUnlockedOffset() const;
@@ -252,6 +276,9 @@ public:
     size_t GetLockedMessageGroupsIdSize() const; // from current partition only
     size_t GetEstimatedLockedMessageGroupsIdSizeFromSelfAndParents() const;
     void InitMetrics();
+    // Cursors and inflight metrics are not maintained while a snapshot and its WAL are applied.
+    // Call once after that load, before the consumer starts working.
+    void FinishInitialization();
     bool HasRetentionExpiredMessages() const;
     bool GetKeepMessageOrder() const;
     bool HasUnlockedMessageGroupsId() const;
@@ -265,14 +292,20 @@ public:
     // deadline - time for processing visibility
     // fromOffset indicates from which offset it is necessary to continue searching for the next free message.
     //            it is an optimization for the case when the method is called several times in a row.
-    std::optional<TReadMessage> Next(TInstant deadline, TPosition& position, const absl::flat_hash_set<ui32>& skipMessageGroups = {});
+    // When no inflight message belongs to a group, the oldest available offset is returned.
+    // Otherwise a group that has waited longest is chosen
+    std::optional<TReadMessage> Next(TInstant deadline, TPosition& position);
+    struct TReadResult {
+        std::deque<TReadMessage> Messages;
+        // A receive-attempt replay named a message behind the head of its ordered group.
+        bool Rejected = false;
+    };
     // Read up to maxCount messages. When receiveAttemptId is set, repeated reads with the same
     // attempt id within ReceiveAttemptIdPeriod replay the same message set (SQS FIFO semantics).
-    std::deque<TReadMessage> Read(
+    TReadResult Read(
         TInstant now,
         TInstant visibilityDeadline,
         TPosition& position,
-        const absl::flat_hash_set<ui32>& skipMessageGroups,
         size_t maxCount,
         const TString& receiveAttemptId
     );
@@ -357,7 +390,10 @@ private:
     void IterateAllMessagesInOrder(Fn&& fn);
 
     TReadMessage ConvertToReadMessage(ui64 offset, const TMessage& message) const;
-    bool IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const;
+    bool IsMessageGroupLocked(const TMessage& message) const;
+    bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
+    // Messages that could be returned to readers if they were not expired by retention.
+    ui64 GetExpiredReadyMessageCount() const;
 
     std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);
@@ -384,8 +420,8 @@ private:
         bool Usable;
     };
 
-    TTryGetMessageResult TryGetMessage(ui64 offset, const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups, const char* caseDescription);
-    TNextMessageResult SearchForEligibleMessage(const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups);
+    TTryGetMessageResult TryGetMessage(ui64 offset, const std::optional<ui32> retentionDeadlineDelta, const char* caseDescription);
+    TNextMessageResult SearchForEligibleMessage(const std::optional<ui32> retentionDeadlineDelta);
 
 private:
     const TIntrusivePtr<ITimeProvider> TimeProvider;
@@ -400,6 +436,8 @@ private:
     ui64 FirstOffset = 0;
     ui64 FirstUncommittedOffset = 0;
     ui64 FirstUnlockedOffset = 0;
+    // Incremented on each fairness Next. IntHash of this value chooses which class is tried first.
+    ui32 FairnessClassTurn = 0;
 
     TInstant BaseDeadline;
     TInstant BaseWriteTimestamp;
@@ -430,10 +468,16 @@ private:
     };
     struct TSingleMessageGroupIdInfo {
         ui32 Size = 0;
+        ui32 UnprocessedCount = 0; // Messages in the group whose status is Unprocessed. STD keeps the group eligible for Next while this is > 0.
         TLockedGroup Locked;
         ui64 FirstOffset; // exclude DLQ
         ui64 LastOffset;
     };
+
+    void PushBackToMessageGroupList(ui64 offset, TMessage& message, TSingleMessageGroupIdInfo& group, bool firstMessageInGroup);
+    void UnlinkFromMessageGroupList(ui64 offset, const TMessage& message, TSingleMessageGroupIdInfo& group);
+    // STD: move the prefix through the message just returned to the tail, so the next search starts at its successor.
+    void RotateStdMessageGroupPastReturned(ui64 offset, TMessage& returned);
 
     class TMessageGroups {
     public:
@@ -441,8 +485,11 @@ private:
         size_t UnlockedMessageGroupsIdSize() const;
         bool UnlockedMessageGroupsIdErase(const ui32 messageGroupIdHash);
         void UpdateLockedMaps(const TLockedGroup& locked, ui32 messageGroupIdHash);
+        void SetUnlockedEligibility(ui32 messageGroupIdHash, bool eligible);
         const TIntrusiveList<TOrderedMessageGroupIdHash>& GetUnlockedMessageGroupsIdViewOrder() const;
         TIntrusiveList<TOrderedMessageGroupIdHash>& GetUnlockedMessageGroupsIdViewOrder();
+        // Move groups from the front to the back of the fairness order.
+        void RotateGroupsOrder(TIntrusiveList<TOrderedMessageGroupIdHash>::iterator cutAfter);
         void Clear();
         ~TMessageGroups();
 
@@ -490,5 +537,7 @@ inline void TStorage::IterateAllMessagesInOrder(Fn&& fn) {
         fn(FirstOffset + i, Messages[i]);
     }
 }
+
+ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset);
 
 }

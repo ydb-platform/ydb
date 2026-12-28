@@ -4,7 +4,8 @@
 #include "client_method_options.h"
 #include "operation.h"
 
-#include <yt/cpp/mapreduce/interface/abortable_stream.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/abortable_stream.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/table_reader_statistics.h>
 
 #include <yt/cpp/mapreduce/http/context.h>
 
@@ -19,6 +20,23 @@ class IOutputStreamWithResponse
 {
 public:
     virtual TString GetResponse() const = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+enum class EIOStatistics
+{
+    /// ReadTable returns streams implementing ITableReaderStatisticsSource.
+    TableReader,
+};
+
+/// Implemented by table streams returned by clients with table reader statistics.
+struct ITableReaderStatisticsSource
+{
+    virtual ~ITableReaderStatisticsSource() = default;
+
+    /// Returns the cumulative timing snapshot for this stream alone.
+    virtual TTableReaderStatistics::TTiming GetTimingStatistics() const = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -109,7 +127,7 @@ public:
         const TYPath& linkPath,
         const TLinkOptions& options = {}) = 0;
 
-    virtual TLockId Lock(
+    virtual TRawLockResult Lock(
         TMutationId& mutationId,
         const TTransactionId& transactionId,
         const TYPath& path,
@@ -220,6 +238,10 @@ public:
         const TTransactionId& transactionId,
         const TRichYPath& path,
         const TFileReaderOptions& options = {}) = 0;
+
+    virtual std::unique_ptr<IAbortableInputStream> ReadFilePartition(
+        const TString& cookie,
+        const TFilePartitionReaderOptions& options = {}) = 0;
 
     virtual std::unique_ptr<IOutputStream> WriteFile(
         const TTransactionId& transactionId,
@@ -405,6 +427,12 @@ public:
         const TVector<TRichYPath>& paths,
         const TGetTablePartitionsOptions& options = {}) = 0;
 
+    virtual TFilePartitions GetFilePartitions(
+        const TTransactionId& transactionId,
+        const TYPath& path,
+        const TVector<TFileReadRange>& ranges,
+        const TGetFilePartitionsOptions& options = {}) = 0;
+
     virtual void CheckClusterLiveness(const TCheckClusterLivenessOptions& options = {}) = 0;
 
     virtual ui64 GenerateTimestamp() = 0;
@@ -418,6 +446,8 @@ public:
     virtual IRawClientPtr Clone() = 0;
 
     virtual IRawClientPtr Clone(const TClientContext& context) = 0;
+
+    virtual bool SupportsIOStatistics(EIOStatistics statistics) const = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

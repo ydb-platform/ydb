@@ -1,4 +1,5 @@
 #pragma once
+#include "blobstorage_pdisk_allocation.h"
 #include "defs.h"
 
 #include "blobstorage_pdisk_defs.h"
@@ -12,12 +13,13 @@
 #include <ydb/core/blobstorage/base/bufferwithgaps.h>
 #include <ydb/core/blobstorage/base/transparent.h>
 #include <ydb/core/blobstorage/base/batched_vec.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/pdisk_io/device_io_sample.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <util/generic/map.h>
 
+#include <cstring>
 #include <memory>
+#include <optional>
 
 
 namespace NKikimr {
@@ -32,6 +34,10 @@ struct TDiskFormat;
 class IUringRouterClient;
 
 using TDiskFormatPtr = std::unique_ptr<TDiskFormat, void(*)(TDiskFormat*)>;
+
+class TChunkNonces;
+class TFormatContext; // blobstorage_pdisk_format_context.h
+using TFormatContextPtr = std::shared_ptr<const TFormatContext>;
 
 struct TCommitRecord {
     ui64 FirstLsnToKeep = 0; // 0 == not set
@@ -152,6 +158,7 @@ struct TEvYardInit : TEventLocal<TEvYardInit, TEvBlobStorage::EvYardInit> {
     ui32 GroupSizeInUnits;
     bool GetUringRouterClient = false; // if true, PDisk creates/shares an IUringRouterClient
     ui32 UringIdleSpinUs = 10; // used if this request creates the shared router
+    bool UringDevNullMode = false; // all DDisk slots sharing this router must agree
 
     TEvYardInit(
             TOwnerRound ownerRound,
@@ -162,7 +169,8 @@ struct TEvYardInit : TEventLocal<TEvYardInit, TEvBlobStorage::EvYardInit> {
             ui32 slotId = Max<ui32>(),
             ui32 groupSizeInUnits = 0,
             bool getUringRouterClient = false,
-            ui32 uringIdleSpinUs = 10
+            ui32 uringIdleSpinUs = 10,
+            bool uringDevNullMode = false
         )
         : OwnerRound(ownerRound)
         , VDisk(vdisk)
@@ -173,6 +181,7 @@ struct TEvYardInit : TEventLocal<TEvYardInit, TEvBlobStorage::EvYardInit> {
         , GroupSizeInUnits(groupSizeInUnits)
         , GetUringRouterClient(getUringRouterClient)
         , UringIdleSpinUs(uringIdleSpinUs)
+        , UringDevNullMode(uringDevNullMode)
     {}
 
     TString ToString() const {
@@ -190,6 +199,7 @@ struct TEvYardInit : TEventLocal<TEvYardInit, TEvBlobStorage::EvYardInit> {
         str << " GroupSizeInUnits# " << record.GroupSizeInUnits;
         str << " GetUringRouterClient# " << record.GetUringRouterClient;
         str << " UringIdleSpinUs# " << record.UringIdleSpinUs;
+        str << " UringDevNullMode# " << record.UringDevNullMode;
         str << "}";
         return str.Str();
     }
@@ -201,6 +211,10 @@ struct TEvYardInitResult : TEventLocal<TEvYardInitResult, TEvBlobStorage::EvYard
     TStatusFlags StatusFlags;
     TIntrusivePtr<TPDiskParams> PDiskParams;
     TVector<TChunkIdx> OwnedChunks;  // Sorted vector of owned chunk identifiers.
+    std::shared_ptr<const TChunkNonces> ChunkNonces; // shared by all owners of this PDisk
+    // For building and checking data sectors outside the PDisk (PreformattedSectors writes, RawSectors
+    // reads). Null for plain data chunks.
+    TFormatContextPtr FormatContext;
     TString ErrorReason;
     TDiskFormatPtr DiskFormat{nullptr, nullptr}; // On-device format for direct disk access offset calculations
 #if defined(__linux__)
@@ -331,6 +345,86 @@ struct TEvYardResizeResult : TEventLocal<TEvYardResizeResult, TEvBlobStorage::Ev
         str << "{TEvYardResizeResult Status# " << NKikimrProto::EReplyStatus_Name(record.Status).data();
         str << " ErrorReason# \"" << record.ErrorReason << "\"";
         str << " StatusFlags# " << StatusFlagsToString(record.StatusFlags);
+        str << "}";
+        return str.Str();
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////
+// PLANNED LEVEL COMPACTION (EnableVDiskPlannedCompaction)
+// While the shared chunk pool is short of space, PDisk lets one level compaction run at a time. It asks every
+// registered bidder -- a level-index actor of a VDisk, one per database -- what it would compact, and leases the
+// disk to the one that frees the most chunks. See TCompactionArbiter.
+////////////////////////////////////////////////////////////////////////////
+struct TEvCompactionBidder : TEventLocal<TEvCompactionBidder, TEvBlobStorage::EvCompactionBidder> {
+    enum class EKind {
+        Register,   // the sender takes part; replaces its earlier registration
+        Bid,        // the answer to TEvCompactionArbiter::CallForBids
+        Dirty,      // after a bid of nothing: the sender may have something to compact now
+        Release,    // the lease is no longer needed
+    };
+
+    EKind Kind;
+    TOwner Owner;
+    TOwnerRound OwnerRound;
+    ui32 BidderId; // tells apart the bidders of one owner
+    ui64 RoundId = 0; // Bid only
+    bool HasCandidate = false; // Bid only
+    ui32 NeedChunks = 0; // Bid only: chunks the candidate is expected to write
+    ui32 FreeChunks = 0; // Bid only: chunks it is expected to give back
+
+    TEvCompactionBidder(EKind kind, TOwner owner, TOwnerRound ownerRound, ui32 bidderId)
+        : Kind(kind)
+        , Owner(owner)
+        , OwnerRound(ownerRound)
+        , BidderId(bidderId)
+    {}
+
+    TString ToString() const {
+        return ToString(*this);
+    }
+
+    static TString ToString(const TEvCompactionBidder &record) {
+        TStringStream str;
+        str << "{EvCompactionBidder Kind# " << static_cast<int>(record.Kind);
+        str << " Owner# " << record.Owner;
+        str << " OwnerRound# " << record.OwnerRound;
+        str << " BidderId# " << record.BidderId;
+        str << " RoundId# " << record.RoundId;
+        str << " HasCandidate# " << record.HasCandidate;
+        str << " NeedChunks# " << record.NeedChunks;
+        str << " FreeChunks# " << record.FreeChunks;
+        str << "}";
+        return str.Str();
+    }
+};
+
+struct TEvCompactionArbiter : TEventLocal<TEvCompactionArbiter, TEvBlobStorage::EvCompactionArbiter> {
+    enum class EKind {
+        Pressure,       // whether leases are in force; sent on registration and whenever it changes
+        CallForBids,    // opens round RoundId; answer with a Bid for it
+        Lease,          // the recipient may run one level compaction; send Release when done
+    };
+
+    EKind Kind;
+    bool Pressure = false; // Pressure only
+    ui64 RoundId = 0; // CallForBids and Lease
+
+    TEvCompactionArbiter(EKind kind, bool pressure, ui64 roundId)
+        : Kind(kind)
+        , Pressure(pressure)
+        , RoundId(roundId)
+    {}
+
+    TString ToString() const {
+        return ToString(*this);
+    }
+
+    static TString ToString(const TEvCompactionArbiter &record) {
+        TStringStream str;
+        str << "{EvCompactionArbiter Kind# " << static_cast<int>(record.Kind);
+        str << " Pressure# " << record.Pressure;
+        str << " RoundId# " << record.RoundId;
         str << "}";
         return str.Str();
     }
@@ -484,7 +578,7 @@ struct TEvLog : TEventLocal<TEvLog, TEvBlobStorage::EvLog> {
 };
 
 struct TEvMultiLog : TEventLocal<TEvMultiLog, TEvBlobStorage::EvMultiLog> {
-    void AddLog(THolder<TEvLog> &&ev, NWilson::TTraceId traceId = {}) {
+    void AddLog(std::unique_ptr<TEvLog> &&ev, NWilson::TTraceId traceId = {}) {
         Logs.emplace_back(std::move(ev), std::move(traceId));
         auto &log = *Logs.back().Event;
         if (Logs.size() == 1) {
@@ -511,12 +605,12 @@ struct TEvMultiLog : TEventLocal<TEvMultiLog, TEvBlobStorage::EvMultiLog> {
     }
 
     struct TItem {
-        TItem(THolder<TEvLog>&& event, NWilson::TTraceId&& traceId)
+        TItem(std::unique_ptr<TEvLog>&& event, NWilson::TTraceId&& traceId)
             : Event(std::move(event))
             , TraceId(std::move(traceId))
         {}
 
-        THolder<TEvLog> Event;
+        std::unique_ptr<TEvLog> Event;
         NWilson::TTraceId TraceId;
     };
 
@@ -873,14 +967,27 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
     // compaction is the only thing that can free anything, so refusing it leaves the
     // owner stuck for good. It still stops at black.
     bool ForHousekeeping;
+    EAllocationPurpose Purpose;
     // DDisk waits for a terminal reply even when PDisk stops with this request queued.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
+    // Refuse the reservation unless the owner's colour after it stays strictly better
+    // than this, the same sense TSpaceHeadroom::ToPreOrange and GetHeadroomBelow() use.
+    // BLACK, the default, is the historical rule: refused only when it would black out
+    // the disk. A caller funding newly accepted data names a stricter bound so PDisk
+    // decides under StateMutex, instead of the caller reserving and then discovering
+    // from the reply that it has already moved the colour.
+    NKikimrBlobStorage::TPDiskSpaceColor::E RefuseAtColor = NKikimrBlobStorage::TPDiskSpaceColor::BLACK;
 
-    TEvChunkReserve(TOwner owner, TOwnerRound ownerRound, ui32 sizeChunks, bool forHousekeeping = false)
+    TEvChunkReserve(TOwner owner, TOwnerRound ownerRound, ui32 sizeChunks, bool forHousekeeping = false,
+            NKikimrBlobStorage::TPDiskSpaceColor::E refuseAtColor = NKikimrBlobStorage::TPDiskSpaceColor::BLACK,
+            EAllocationPurpose purpose = EAllocationPurpose::Recovery)
         : Owner(owner)
         , OwnerRound(ownerRound)
         , SizeChunks(sizeChunks)
         , ForHousekeeping(forHousekeeping)
+        , Purpose(forHousekeeping ? EAllocationPurpose::Maintenance : purpose)
+        , RefuseAtColor(refuseAtColor)
     {}
 
     TString ToString() const {
@@ -893,6 +1000,8 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
         str << " ownerRound# " << record.OwnerRound;
         str << " SizeChunks# " << record.SizeChunks;
         str << " ForHousekeeping# " << record.ForHousekeeping;
+        str << " Purpose# " << AllocationPurposeName(record.Purpose);
+        str << " RefuseAtColor# " << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(record.RefuseAtColor);
         str << "}";
         return str.Str();
     }
@@ -901,9 +1010,14 @@ struct TEvChunkReserve : TEventLocal<TEvChunkReserve, TEvBlobStorage::EvChunkRes
 struct TEvChunkReserveResult : TEventLocal<TEvChunkReserveResult, TEvBlobStorage::EvChunkReserveResult> {
     NKikimrProto::EReplyStatus Status;
     TVector<TChunkIdx> ChunkIds;
+    TVector<ui64> ChunkNonces; // nonce of each chunk in ChunkIds, same order
     TStatusFlags StatusFlags;
     TString ErrorReason;
     TSpaceHeadroom Headroom;
+    // Colour the owner would be in once these chunks are taken, which is what
+    // RefuseAtColor was compared against. Reported on refusal too, so a caller that
+    // named a bound can tell how far past it the disk already is.
+    NKikimrBlobStorage::TPDiskSpaceColor::E EstimatedColor = NKikimrBlobStorage::TPDiskSpaceColor::GREEN;
 
     TEvChunkReserveResult(NKikimrProto::EReplyStatus status, TStatusFlags statusFlags)
         : Status(status)
@@ -926,6 +1040,7 @@ struct TEvChunkReserveResult : TEventLocal<TEvChunkReserveResult, TEvBlobStorage
         str << " ErrorReason# \"" << record.ErrorReason << "\"";
         str << " StatusFlags# " << StatusFlagsToString(record.StatusFlags);
         str << " Headroom# " << record.Headroom.ToString();
+        str << " EstimatedColor# " << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(record.EstimatedColor);
         str << "}";
         return str.Str();
     }
@@ -940,6 +1055,7 @@ struct TEvChunkForget : TEventLocal<TEvChunkForget, TEvBlobStorage::EvChunkForge
     TVector<TChunkIdx> ForgetChunks;
     // Opt in to DDisk lifecycle replies, execution-time session validation, and cookies.
     bool IsDDisk = false;
+    bool ReplyOnStop = false;
 
     TEvChunkForget(TOwner owner, TOwnerRound ownerRound)
         : Owner(owner)
@@ -1011,6 +1127,11 @@ struct TEvChunkRead : TEventLocal<TEvChunkRead, TEvBlobStorage::EvChunkRead> {
     ui8 PriorityClass;
     void *Cookie;
     TLogoBlobID BlobId; // when set, this blob id is used to salt sector hash
+    // Return the whole raw sectors that hold [Offset, Offset + Size), unchecked, together with the chunk
+    // nonce; the owner checks and opens them with TFormatContext::TOpener. The read is scheduled as usual.
+    // The result's Offset and Data then cover the raw sectors: Offset = first sector * sector size.
+    // Ignored for plain data chunks, which are returned as they are anyway.
+    bool RawSectors = false;
 
     TEvChunkRead(TOwner owner, TOwnerRound ownerRound, TChunkIdx chunkIdx, ui32 offset, ui32 size,
             ui8 priorityClass, void *cookie)
@@ -1049,6 +1170,9 @@ struct TEvChunkReadResult : TEventLocal<TEvChunkReadResult, TEvBlobStorage::EvCh
     void *Cookie;
     TStatusFlags StatusFlags;
     TString ErrorReason;
+    // For a RawSectors read: the nonce of the chunk, for TFormatContext::TOpener.
+    bool RawSectors = false;
+    ui64 ChunkNonce = 0;
 
     TEvChunkReadResult(NKikimrProto::EReplyStatus status, TChunkIdx chunkIdx, ui32 offset, void *cookie,
                         TStatusFlags statusFlags, TString errorReason)
@@ -1129,6 +1253,11 @@ struct TEvChunkWrite : TEventLocal<TEvChunkWrite, TEvBlobStorage::EvChunkWrite> 
     const TWriteSource WriteSource;
     bool IsSeqWrite; // sequential write to this chunk (normally, it is 'true', for huge blobs -- 'false')
     TLogoBlobID BlobId; // when set, this blob id is used to salt sector hash
+    // The parts already hold whole sealed sectors (TFormatContext::TSealer): one part, aligned for
+    // direct I/O, a multiple of the sector size. Offset stays in payload bytes and must start a sector.
+    // PDisk checks FirstSectorNonce against the chunk and writes the buffer without reading it.
+    bool PreformattedSectors = false;
+    ui64 FirstSectorNonce = 0;
 
     mutable NLWTrace::TOrbit Orbit;
 
@@ -1592,7 +1721,7 @@ struct TEvCheckSpaceResult : TEventLocal<TEvCheckSpaceResult, TEvBlobStorage::Ev
     ui32 FreeChunks; // contains SharedQuota.Free
     ui32 TotalChunks; // contains OwnerQuota.HardLimit(owner), Total != Free + Used
     ui32 UsedChunks; // equals OwnerQuota.Used(owner) - a number of chunks allocated by requesting owner
-    ui32 NumSlots; // number of VDisks over PDisk, not their weight
+    ui32 NumOwners; // number of registered PDisk owners (including VDisks and DDisks), not their weight
     ui32 NumActiveSlots; // sum of VDisks weights - $ \sum_i{ceil(VSlot[i].GroupSizeInUnits / PDisk.SlotSizeInUnits)} $
     double NormalizedOccupancy = 0;
     double VDiskSlotUsage = 0;  // 100.0 * Owner.Used / Owner.LightYellowLimit
@@ -1609,7 +1738,7 @@ struct TEvCheckSpaceResult : TEventLocal<TEvCheckSpaceResult, TEvBlobStorage::Ev
             ui32 freeChunks,
             ui32 totalChunks,
             ui32 usedChunks,
-            ui32 numSlots,
+            ui32 numOwners,
             ui32 numActiveSlots,
             ui32 expectedSlotCount,
             TString errorReason,
@@ -1619,7 +1748,7 @@ struct TEvCheckSpaceResult : TEventLocal<TEvCheckSpaceResult, TEvBlobStorage::Ev
         , FreeChunks(freeChunks)
         , TotalChunks(totalChunks)
         , UsedChunks(usedChunks)
-        , NumSlots(numSlots)
+        , NumOwners(numOwners)
         , NumActiveSlots(numActiveSlots)
         , ExpectedSlotCount(expectedSlotCount)
         , ErrorReason(std::move(errorReason))
@@ -1633,7 +1762,7 @@ struct TEvCheckSpaceResult : TEventLocal<TEvCheckSpaceResult, TEvBlobStorage::Ev
         str << " FreeChunks# " << FreeChunks;
         str << " TotalChunks# " << TotalChunks;
         str << " UsedChunks# " << UsedChunks;
-        str << " NumSlots# " << NumSlots;
+        str << " NumOwners# " << NumOwners;
         str << " NumActiveSlots# " << NumActiveSlots;
         str << " ExpectedSlotCount# " << ExpectedSlotCount;
         str << " ErrorReason# \"" << ErrorReason << "\"";
@@ -1777,7 +1906,7 @@ struct TEvCutLog : TEventLocal<TEvCutLog, TEvBlobStorage::EvCutLog> {
     {}
 
     TEvCutLog *Clone() const {
-        return new TEvCutLog(Owner, OwnerRound, FreeUpToLsn,
+        return NActors::NewEvent<TEvCutLog>(Owner, OwnerRound, FreeUpToLsn,
                 LogSizeChunks, OwnedLogChunks, YellowZoneChunks, RedZoneChunks);
     }
 
@@ -1819,6 +1948,7 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     EPDiskMetadataOutcome Outcome;
     TRcBuf Metadata;
     std::optional<ui64> PDiskGuid;
+    bool Uncertain = false;
 
     TEvReadMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
         : Outcome(outcome)
@@ -1832,22 +1962,41 @@ struct TEvReadMetadataResult : TEventLocal<TEvReadMetadataResult, TEvBlobStorage
     {}
 };
 
+inline bool MetadataMatches(const TRcBuf& expected, const TRcBuf* actual) {
+    const size_t size = actual ? actual->size() : 0;
+    return expected.size() == size && (size == 0 || std::memcmp(expected.data(), actual->data(), size) == 0);
+}
+
+using TMetadataWriteGuard = bool (*)(const TRcBuf* current);
+
+inline bool CanWriteMetadata(const TRcBuf* current, const std::optional<TRcBuf>& expected, TMetadataWriteGuard guard) {
+    return (!expected || MetadataMatches(*expected, current)) && (!guard || guard(current));
+}
+
 struct TEvWriteMetadata : TEventLocal<TEvWriteMetadata, TEvBlobStorage::EvWriteMetadata> {
     TRcBuf Metadata;
+    // An empty expected payload matches NO_METADATA.
+    std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
 
     // An empty payload clears metadata; subsequent reads return NO_METADATA.
-    TEvWriteMetadata(TRcBuf&& metadata)
+    TEvWriteMetadata(TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata = {}, TMetadataWriteGuard guard = nullptr)
         : Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
     {}
 };
 
 struct TEvWriteMetadataResult : TEventLocal<TEvWriteMetadataResult, TEvBlobStorage::EvWriteMetadataResult> {
     EPDiskMetadataOutcome Outcome;
     std::optional<ui64> PDiskGuid;
+    bool ConditionFailed;
+    std::optional<TRcBuf> CurrentOnCapacityError;
 
-    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid)
+    TEvWriteMetadataResult(EPDiskMetadataOutcome outcome, std::optional<ui64> pdiskGuid, bool conditionFailed = false)
         : Outcome(outcome)
         , PDiskGuid(pdiskGuid)
+        , ConditionFailed(conditionFailed)
     {}
 };
 

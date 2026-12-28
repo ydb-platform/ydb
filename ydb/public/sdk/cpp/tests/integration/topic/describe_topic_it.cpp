@@ -3,6 +3,7 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
+#include <cstdlib>
 #include <thread>
 
 namespace NYdb::inline Dev::NTopic::NTests {
@@ -120,9 +121,9 @@ TEST_F(Describe, TEST_NAME(Location)) {
 }
 
 TEST_F(Describe, TEST_NAME(MetricsLevel)) {
-    char* ydbVersion = std::getenv("YDB_VERSION");
-    if (ydbVersion != nullptr && std::string(ydbVersion) != "trunk") {
-        GTEST_SKIP() << "Skipping test for YDB version " << ydbVersion;
+    const char* version = std::getenv("YDB_VERSION");
+    if (version && std::string(version) < "25.3") {
+        GTEST_SKIP() << "YDB " << version << " does not support topic metrics levels";
     }
 
     TTopicClient client(MakeDriver());

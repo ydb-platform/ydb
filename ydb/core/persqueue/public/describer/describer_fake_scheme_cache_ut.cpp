@@ -66,6 +66,9 @@ void FillCdcStream(TNavigate::TEntry& entry, const TString& streamName = "feed")
     auto self = MakeIntrusive<TNavigate::TDirEntryInfo>();
     self->Info.SetName(streamName);
     entry.Self = self;
+    auto list = MakeIntrusive<TNavigate::TListNodeEntry>();
+    list->Children.emplace_back("streamImpl", TPathId(1, 1), TNavigate::KindTopic);
+    entry.ListNodeEntry = list;
 }
 
 struct TDescribeEnv {
@@ -115,6 +118,29 @@ struct TDescribeEnv {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDescriberFakeSchemeCacheTests) {
+
+    Y_UNIT_TEST(FccPathsUseFlagAndAllowLegacyOptOut) {
+        for (bool enabled : {false, true}) {
+            for (bool legacy : {false, true}) {
+                const TString expected = enabled && !legacy ? "/Root/Db/Root/Db/topic" : "/Root/Db/topic";
+                TDescribeEnv env([&](ui32, TNavigate& request, TNavigate::TEntry& entry) {
+                    UNIT_ASSERT_VALUES_EQUAL(request.DatabaseName, "/Root/Db");
+                    UNIT_ASSERT_VALUES_EQUAL(EntryPath(entry), expected);
+                    FillOkTopic(entry, 42);
+                });
+                env.Runtime.GetAppData().PQConfig.SetTopicsAreFirstClassCitizen(true);
+                env.Runtime.GetAppData().FeatureFlags.SetEnableRelativePaths(enabled);
+                NDescriber::TDescribeSettings settings{};
+                if (legacy) {
+                    settings.EnableRelativePaths = false;
+                }
+                env.StartDescribe({"Root/Db/topic"}, settings, "/Root/Db");
+                auto response = env.WaitResponse();
+                UNIT_ASSERT_VALUES_EQUAL(response->Topics.at("Root/Db/topic").Status, NDescriber::EStatus::Success);
+                UNIT_ASSERT_VALUES_EQUAL(response->Topics.at("Root/Db/topic").RealPath, expected);
+            }
+        }
+    }
 
     Y_UNIT_TEST(AccessDeniedFromSchemeCache) {
         TDescribeEnv env([](ui32 /*requestIndex*/, TNavigate& /*request*/, TNavigate::TEntry& entry) {
@@ -202,17 +228,133 @@ Y_UNIT_TEST_SUITE(TDescriberFakeSchemeCacheTests) {
     }
 
     Y_UNIT_TEST(UnknownErrorFromSchemeCache) {
-        TDescribeEnv env([](ui32 /*requestIndex*/, TNavigate& /*request*/, TNavigate::TEntry& entry) {
+        ui32 requests = 0;
+        TDescribeEnv env([&](ui32 /*requestIndex*/, TNavigate& /*request*/, TNavigate::TEntry& entry) {
+            ++requests;
+            entry.Status = TNavigate::EStatus::TableCreationNotComplete;
+        });
+
+        env.StartDescribe({"/Root/topic1"});
+        auto ev = env.WaitResponse();
+
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1u);
+        UNIT_ASSERT(ev->Topics.contains("/Root/topic1"));
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/topic1"].Status, NDescriber::EStatus::UnknownError);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/topic1"].RealPath, "/Root/topic1");
+        UNIT_ASSERT(!ev->UsedSyncVersion);
+    }
+
+    Y_UNIT_TEST(LookupErrorThenSuccess) {
+        // The first sync retry fails too: one immediate sync request is not enough.
+        TVector<TInstant> requestTimes;
+        TTestActorRuntime* runtime = nullptr;
+        TDescribeEnv env([&](ui32 requestIndex, TNavigate& /*request*/, TNavigate::TEntry& entry) {
+            requestTimes.push_back(runtime->GetCurrentTime());
+            UNIT_ASSERT_VALUES_EQUAL(entry.SyncVersion, requestIndex > 0);
+            if (requestIndex < 2) {
+                entry.Status = TNavigate::EStatus::LookupError;
+                return;
+            }
+            FillOkTopic(entry, /*balancerTabletId=*/42);
+        });
+        runtime = &env.Runtime;
+
+        env.StartDescribe({"/Root/topic1"});
+        auto ev = env.WaitResponse();
+
+        UNIT_ASSERT_VALUES_EQUAL(requestTimes.size(), 3u);
+        UNIT_ASSERT_GE(requestTimes[1] - requestTimes[0], TDuration::MilliSeconds(25));
+        UNIT_ASSERT_GE(requestTimes[2] - requestTimes[1], TDuration::MilliSeconds(25));
+        UNIT_ASSERT(ev->UsedSyncVersion);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/topic1"].Status, NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/topic1"].Info->Description.GetBalancerTabletID(), 42u);
+    }
+
+    Y_UNIT_TEST(LookupErrorRetriesExhausted) {
+        ui32 requests = 0;
+        TDescribeEnv env([&](ui32 /*requestIndex*/, TNavigate& /*request*/, TNavigate::TEntry& entry) {
+            ++requests;
             entry.Status = TNavigate::EStatus::LookupError;
         });
 
         env.StartDescribe({"/Root/topic1"});
         auto ev = env.WaitResponse();
 
-        UNIT_ASSERT(ev->Topics.contains("/Root/topic1"));
+        UNIT_ASSERT_VALUES_EQUAL(requests, 6u); // the first try + 5 retries
+        UNIT_ASSERT(ev->UsedSyncVersion);
         UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/topic1"].Status, NDescriber::EStatus::UnknownError);
         UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/topic1"].RealPath, "/Root/topic1");
-        UNIT_ASSERT(!ev->UsedSyncVersion);
+    }
+
+    Y_UNIT_TEST(LookupErrorRetriedWithForceSyncVersion) {
+        TDescribeEnv env([](ui32 requestIndex, TNavigate& /*request*/, TNavigate::TEntry& entry) {
+            UNIT_ASSERT(entry.SyncVersion);
+            if (requestIndex == 0) {
+                entry.Status = TNavigate::EStatus::LookupError;
+                return;
+            }
+            FillOkTopic(entry, /*balancerTabletId=*/42);
+        });
+
+        env.StartDescribe({"/Root/topic1"}, NDescriber::TDescribeSettings{.ForceSyncVersion = true});
+        auto ev = env.WaitResponse();
+
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/topic1"].Status, NDescriber::EStatus::Success);
+    }
+
+    Y_UNIT_TEST(LookupErrorRetriesOnlyFailedPaths) {
+        TDescribeEnv env([](ui32 requestIndex, TNavigate& request, TNavigate::TEntry& entry) {
+            const auto path = EntryPath(entry);
+            if (requestIndex == 0) {
+                UNIT_ASSERT_VALUES_EQUAL(request.ResultSet.size(), 3u);
+                if (path == "/Root/ok") {
+                    FillOkTopic(entry, /*balancerTabletId=*/1);
+                } else if (path == "/Root/missing") {
+                    entry.Status = TNavigate::EStatus::PathErrorUnknown;
+                } else {
+                    entry.Status = TNavigate::EStatus::LookupError;
+                }
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(requestIndex, 1u);
+            UNIT_ASSERT_VALUES_EQUAL(request.ResultSet.size(), 2u);
+            UNIT_ASSERT(entry.SyncVersion);
+            if (path == "/Root/missing") {
+                entry.Status = TNavigate::EStatus::PathErrorUnknown;
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(path, "/Root/flaky");
+                FillOkTopic(entry, /*balancerTabletId=*/2);
+            }
+        });
+
+        env.StartDescribe({"/Root/ok", "/Root/missing", "/Root/flaky"});
+        auto ev = env.WaitResponse();
+
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/ok"].Status, NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/missing"].Status, NDescriber::EStatus::NotFound);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/flaky"].Status, NDescriber::EStatus::Success);
+    }
+
+    Y_UNIT_TEST(CdcStreamImplLookupErrorThenSuccess) {
+        TDescribeEnv env([](ui32 requestIndex, TNavigate& /*request*/, TNavigate::TEntry& entry) {
+            if (requestIndex == 0) {
+                FillCdcStream(entry);
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(EntryPath(entry), "/Root/table1/feed/streamImpl");
+            if (requestIndex == 1) {
+                entry.Status = TNavigate::EStatus::LookupError;
+                return;
+            }
+            FillOkTopic(entry, /*balancerTabletId=*/99);
+        });
+
+        env.StartDescribe({"/Root/table1/feed"});
+        auto ev = env.WaitResponse();
+
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/table1/feed"].Status, NDescriber::EStatus::Success);
+        UNIT_ASSERT(ev->Topics["/Root/table1/feed"].CdcStream);
     }
 
     Y_UNIT_TEST(RootUnknownTriggersSyncThenNotFound) {
@@ -480,6 +622,25 @@ Y_UNIT_TEST_SUITE(TDescriberFakeSchemeCacheTests) {
 
         UNIT_ASSERT_VALUES_EQUAL(ev->Topics["rt3.dc2--account--topic"].Status, NDescriber::EStatus::Success);
         UNIT_ASSERT_VALUES_EQUAL(ev->Topics["rt3.dc2--account--topic"].RealPath, "/Root/Federation/account/topic");
+    }
+
+    Y_UNIT_TEST(ResolvedPathsKeepsLegacyPrimary) {
+        TDescribeEnv env([](ui32 /*requestIndex*/, TNavigate& request, TNavigate::TEntry& entry) {
+            UNIT_ASSERT_VALUES_EQUAL(EntryPath(entry), "/Root/PQ/rt3.dc2--account--topic");
+            UNIT_ASSERT_VALUES_EQUAL(request.DatabaseName, "/Root");
+            FillOkTopic(entry, /*balancerTabletId=*/21);
+        });
+        env.EnableFederationRoot("/Root/Federation");
+
+        NDescriber::TDescribeSettings settings;
+        settings.ResolvedPaths = true;
+        env.StartDescribe({"/Root/PQ/rt3.dc2--account--topic"}, settings);
+        auto ev = env.WaitResponse();
+
+        UNIT_ASSERT_VALUES_EQUAL(ev->Topics["/Root/PQ/rt3.dc2--account--topic"].Status, NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(
+            ev->Topics["/Root/PQ/rt3.dc2--account--topic"].RealPath,
+            "/Root/PQ/rt3.dc2--account--topic");
     }
 
     Y_UNIT_TEST(LegacyShortNameResolved) {

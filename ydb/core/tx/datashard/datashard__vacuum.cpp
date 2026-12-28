@@ -16,6 +16,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_VACUUM; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& record = Ev->Get()->Record;
@@ -62,6 +63,9 @@ public:
             return true;
         }
 
+        // Vacuum collects garbage under the current MVCC retention policy. Its
+        // completion does not invalidate snapshots or wait for their release:
+        // history protected by the registry or local readers is still live data.
         if (Self->GetSnapshotManager().RemoveExpiredSnapshots(ctx.Now(), txc)) {
             YDB_LOG_DEBUG_CTX(ctx, "Vacuum: expired snapshots removed",
                 {"tabletId", Self->TabletID()});
@@ -91,6 +95,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_COMPLETE_VACUUM; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);

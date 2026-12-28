@@ -77,12 +77,12 @@ TConclusion<bool> TScanHead::BuildNextInterval() {
         {"event", "build_next_interval"});
     bool changed = false;
     while (SourcesCollection->HasData() && SourcesCollection->CheckInFlightLimits()) {
-        auto source = SourcesCollection->TryExtractNext();
-        if (!source) {
+        auto lease = SourcesCollection->TryExtractNext();
+        if (!lease) {
             return changed;
         }
-        source->OnStartProcessing();
-        SyncPoints.front()->AddSource(std::move(source));
+        lease->GetSource().OnStartProcessing();
+        SyncPoints.front()->AddSource(std::move(lease));
         changed = true;
     }
     return changed;
@@ -97,7 +97,7 @@ bool TScanHead::IsReverse() const {
 }
 
 void TScanHead::Abort() {
-    AFL_VERIFY(!Context->IsActive());
+    YDB_LOG_VERIFY(!Context->IsActive());
     for (auto&& i : SyncPoints) {
         i->Abort();
     }
@@ -106,7 +106,7 @@ void TScanHead::Abort() {
 }
 
 TScanHead::~TScanHead() {
-    AFL_VERIFY(IsFinished() || !Context->IsActive());
+    YDB_LOG_VERIFY(IsFinished() || !Context->IsActive());
 }
 
 }   // namespace NKikimr::NOlap::NReader::NTrivial

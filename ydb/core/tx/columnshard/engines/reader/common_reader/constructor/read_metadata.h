@@ -17,13 +17,14 @@ namespace NKikimr::NOlap::NReader::NCommon {
 
 class TSpecialReadContext;
 class IDataSource;
+class TDataSourceLease;
 
 class ISourcesConstructor {
 private:
     virtual void DoClear() = 0;
     virtual void DoAbort() = 0;
     virtual bool DoIsFinished() const = 0;
-    virtual std::shared_ptr<IDataSource> DoTryExtractNext(
+    virtual std::unique_ptr<TDataSourceLease> DoTryExtractNext(
         const std::shared_ptr<TSpecialReadContext>& context, const ui32 inFlightCurrentLimit) = 0;
     virtual void DoInitCursor(const std::shared_ptr<IScanCursor>& cursor) = 0;
     virtual TString DoDebugString() const = 0;
@@ -40,7 +41,7 @@ public:
     virtual ~ISourcesConstructor() = default;
 
     void FillReadStats(const std::shared_ptr<TReadStats>& stats) const {
-        AFL_VERIFY(stats);
+        YDB_LOG_VERIFY(stats);
         DoFillReadStats(*stats);
     }
 
@@ -69,16 +70,10 @@ public:
         return DoIsFinished();
     }
 
-    std::shared_ptr<IDataSource> TryExtractNext(const std::shared_ptr<TSpecialReadContext>& context, const ui32 inFlightCurrentLimit) {
-        AFL_VERIFY(!IsFinished());
-        AFL_VERIFY(InitCursorFlag);
-        auto result = DoTryExtractNext(context, inFlightCurrentLimit);
-        //        AFL_VERIFY(result);
-        return result;
-    }
+    std::unique_ptr<TDataSourceLease> TryExtractNext(const std::shared_ptr<TSpecialReadContext>& context, const ui32 inFlightCurrentLimit);
 
     void InitCursor(const std::shared_ptr<IScanCursor>& cursor) {
-        AFL_VERIFY(!InitCursorFlag);
+        YDB_LOG_VERIFY(!InitCursorFlag);
         InitCursorFlag = true;
         if (cursor && cursor->IsInitialized()) {
             return DoInitCursor(cursor);
@@ -130,11 +125,14 @@ private:
     mutable std::unique_ptr<ISourcesConstructor> SourcesConstructor;
     bool DuplicateFilteringNeeded = false;
 
+protected:
+    void InitStats(NYql::NDqProto::EDqStatsMode mode, EReaderClass readerClass, bool enableColumnShardStats);
+
 public:
     using TConstPtr = std::shared_ptr<const TReadMetadata>;
 
     std::unique_ptr<ISourcesConstructor> ExtractSelectInfo() const {
-        AFL_VERIFY(!!SourcesConstructor);
+        YDB_LOG_VERIFY(!!SourcesConstructor);
         return std::move(SourcesConstructor);
     }
 
@@ -171,12 +169,12 @@ public:
         if (it == LockConflictCounters.end()) {
             it = LockConflictCounters.emplace(lockId, std::make_shared<TAtomicCounter>()).first;
         }
-        AFL_VERIFY(ConflictingWrites.emplace(writeId, TWriteIdInfo(lockId, it->second)).second);
+        YDB_LOG_VERIFY(ConflictingWrites.emplace(writeId, TWriteIdInfo(lockId, it->second)).second);
     }
 
     void SetWriteConflicting(const TInsertWriteId writeId) const {
         auto it = ConflictingWrites.find(writeId);
-        AFL_VERIFY(it != ConflictingWrites.end());
+        YDB_LOG_VERIFY(it != ConflictingWrites.end());
         it->second.MarkAsConflicting();
     }
 
@@ -187,7 +185,10 @@ public:
         return GetProgram().HasProcessingColumnIds();
     }
 
-    NYql::NDqProto::EDqStatsMode StatsMode = NYql::NDqProto::EDqStatsMode::DQ_STATS_MODE_NONE;
+    YDB_READONLY(NYql::NDqProto::EDqStatsMode, StatsMode, NYql::NDqProto::DQ_STATS_MODE_NONE);
+    YDB_READONLY(bool, CollectStepStats, false);
+
+public:
     std::shared_ptr<ITableMetadataAccessor> TableMetadataAccessor;
     const ESourcesSorting SourcesSorting;
 
@@ -205,6 +206,7 @@ public:
     TReadMetadata(const std::shared_ptr<const TVersionedIndex>& schemaIndex, const TReadDescription& read);
 
     TReadMetadata(const TReadMetadata&) = delete;
+
     TReadMetadata& operator=(const TReadMetadata&) = delete;
 
     bool OrderByLimitAllowed() const {

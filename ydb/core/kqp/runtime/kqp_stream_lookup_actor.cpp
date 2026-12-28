@@ -1,10 +1,14 @@
 #include "kqp_stream_lookup_actor.h"
 
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
+#include <ydb/core/kqp/tracing/kqp_shard_rendering.h>
+#include <ydb/core/kqp/tracing/kqp_task_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/kqp_event_ids.h>
+#include <ydb/core/kqp/common/kqp_shard_meta.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
@@ -41,9 +45,9 @@ TKqpStreamLockSettings BuildStreamLockSettings(
     const TString& database,
     ui64 querySpanId)
 {
-    AFL_ENSURE(isolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
-    AFL_ENSURE(lockMode);
-    AFL_ENSURE(*lockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE);
+    YDB_LOG_ENSURE(isolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
+    YDB_LOG_ENSURE(lockMode);
+    YDB_LOG_ENSURE(*lockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE);
 
     TKqpStreamLockSettings lockSettings(holderFactory);
     lockSettings.Table = settings.GetTable();
@@ -86,6 +90,7 @@ public:
         , NodeLockId(settings.HasLockNodeId() ? settings.GetLockNodeId() : TMaybe<ui32>())
         , LockMode(settings.HasLockMode() ? settings.GetLockMode() : TMaybe<NKikimrDataEvents::ELockMode>())
         , QuerySpanId(settings.HasQuerySpanId() ? settings.GetQuerySpanId() : 0)
+        , MaxRowsProcessingOverride(settings.GetMaxRowsProcessing())
         , WatermarksTracker(args.WatermarksTracker)
         , SchemeCacheRequestTimeout(SCHEME_CACHE_REQUEST_TIMEOUT)
         , LookupStrategy(settings.GetLookupStrategy())
@@ -103,16 +108,27 @@ public:
             args.TypeEnv,
             args.HolderFactory,
             args.InputDesc, vectorIndexLevelsCache))
+        , LookupTablePath(StreamLookupWorker ? TString(StreamLookupWorker->GetTablePath()) : TString())
         , MaxTotalBytesQuota(MaxTotalBytesQuotaStreamLookup())
         , MaxRowsProcessing(MaxRowsProcessingStreamLookup())
         , MaxInFlightReads(MaxInFlightReadsStreamLookup())
         , MaxBytesPerFetch(MaxBytesPerFetchStreamLookup())
         , MaxInFlightLocks(MaxInFlightLocksStreamLookup())
         , Counters(counters)
+        , CollectShardMetas(
+            // The only consumer of the registered partitioning metadata is the
+            // split/merge handling, enabled only under the WriteSeqNum
+            // protocol (pessimistic ReadCommitted locks only): reuse the same
+            // feature flag as the write actor's AttachWriteSeqNum.
+            LockMode && *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE
+            && AppData()->FeatureFlags.GetEnableDataShardUncommittedWriteSeqNum())
         , VectorIndexLevelsCache(std::move(vectorIndexLevelsCache))
-        , LookupActorSpan(TWilsonKqp::LookupActor, std::move(args.TraceId), "LookupActor")
+        , LookupActorSpan(TWilsonKqp::LookupActor, std::move(args.TraceId), "Lookup rows")
     {
         IngressStats.Level = args.StatsLevel;
+        if (MaxRowsProcessingOverride) {
+            MaxRowsProcessing = MaxRowsProcessingOverride;
+        }
     }
 
     virtual ~TKqpStreamLookupActor() {
@@ -141,6 +157,7 @@ public:
     }
 
     void FillExtraStats(NYql::NDqProto::TDqTaskStats* stats , bool last, const NYql::NDq::TDqMeteringStats* mstats) override {
+        AddReadTraceStats(LookupActorSpan, *stats, TotalRetryAttempts);
         if (last) {
             NYql::NDqProto::TDqTableStats* tableStats = nullptr;
             for (auto& table : *stats->MutableTables()) {
@@ -186,16 +203,7 @@ public:
 
             tableStats->MutableExtra()->PackFrom(tableExtraStats);
 
-            // Add lock stats for broken locks from stream lookup operations
-            if (!BrokenLocks.empty()) {
-                NKqpProto::TKqpTaskExtraStats extraStats;
-                if (stats->HasExtra()) {
-                    stats->GetExtra().UnpackTo(&extraStats);
-                }
-                extraStats.MutableLockStats()->SetBrokenAsVictim(
-                    extraStats.GetLockStats().GetBrokenAsVictim() + BrokenLocks.size());
-                stats->MutableExtra()->PackFrom(extraStats);
-            }
+            LockInfo.FillExtraStats(stats);
         }
     }
 
@@ -445,6 +453,7 @@ private:
     }
 
     void PassAway() final {
+        ShardReadTrace.Finish(LookupActorSpan);
         Counters->StreamLookupActorsCount->Dec();
 
         if (!LockSendTime.empty()) {
@@ -479,10 +488,12 @@ private:
             }
         }
 
-        Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+        if (LookupActorSpan) {
+            AddReadTraceAttributes(LookupActorSpan, LookupTablePath, ReadRowsCount, TotalRetryAttempts);
+            LookupActorSpan.End();
+        }
         TActorBootstrapped<TKqpStreamLookupActor>::PassAway();
-
-        LookupActorSpan.End();
     }
 
     i64 GetAsyncInputData(NKikimr::NMiniKQL::TUnboxedValueBatch& batch, TMaybe<TInstant>& maybeWatermark, bool& finished, i64 freeSpace) final {
@@ -552,7 +563,7 @@ private:
         if (hasPendingResults || (noNewReads && !IsLockWorkerOverloaded()) || inputUnpaused) {
             // has more results
             if (!SentResultsAvailable) {
-                Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+                Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
                 SentResultsAvailable = true;
             }
         }
@@ -569,21 +580,13 @@ private:
     }
 
     TMaybe<google::protobuf::Any> ExtraData() override {
+        auto info = LockInfo.GetExtraData();
+        for (const auto& [shardId, meta] : ShardMetas) {
+            // The borders identify the lock's creation range even when the scheme cache supplies version zero.
+            FillShardPartitioningInfo(*info.AddShardPartitioningInfo(), shardId, meta, StreamLookupWorker->GetTableId().SchemaVersion);
+        }
         google::protobuf::Any result;
-        NKikimrTxDataShard::TEvKqpInputActorResultInfo resultInfo;
-        for (auto& lock : Locks) {
-            resultInfo.AddLocks()->CopyFrom(lock);
-        }
-
-        for (auto& lock : BrokenLocks) {
-            resultInfo.AddLocks()->CopyFrom(lock);
-        }
-
-        if (DeferredVictimQuerySpanId) {
-            resultInfo.SetDeferredVictimQuerySpanId(DeferredVictimQuerySpanId);
-        }
-
-        result.PackFrom(resultInfo);
+        result.PackFrom(info);
         return result;
     }
 
@@ -641,12 +644,12 @@ private:
 
         auto& resultSet = ev->Get()->Request->ResultSet;
         YQL_ENSURE(resultSet.size() == 1, "Expected one result for range [NULL, +inf)");
-        Partitioning = resultSet[0].KeyDescription->Partitioning;
+        Partitioning = TShardPartitionIndex(resultSet[0].KeyDescription->Partitioning);
 
         ProcessInputRows();
 
         if (!SentResultsAvailable) {
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
             SentResultsAvailable = true;
         }
     }
@@ -663,6 +666,8 @@ private:
         }
 
         auto& read = readIt->second;
+        ShardReadTrace.ReadResult(LookupActorSpan, read.ShardId, ev->Sender.NodeId(),
+            record.GetReadId(), record.GetRowCount(), record.GetStatus().GetCode(), record.GetFinished());
         ui64 shardId = read.ShardId;
 
         TStringBuilder txLocks;
@@ -687,20 +692,10 @@ private:
             {"locks", txLocks},
             {"brokenTxLocks", brokenTxLocks});
 
-        for (auto& lock : record.GetBrokenTxLocks()) {
-            BrokenLocks.push_back(lock);
-        }
-
-        for (auto& lock : record.GetTxLocks()) {
-            Locks.push_back(lock);
-        }
-
-        if (record.HasDeferredVictimQuerySpanId() && DeferredVictimQuerySpanId == 0) {
-            DeferredVictimQuerySpanId = record.GetDeferredVictimQuerySpanId();
-        }
+        LockInfo.Add(record);
 
         if (UseFollowers) {
-            YQL_ENSURE(Locks.empty());
+            YQL_ENSURE(LockInfo.Locks.empty());
             if (!record.GetFinished() && !IsTableImmutable) {
                 RuntimeError("read from follower returned partial data.", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
                 return;
@@ -726,7 +721,9 @@ private:
         };
 
         auto replyError = [&](auto message, auto status) {
-            return RuntimeError(message, status, getIssues());
+            const auto issueCode = record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED
+                ? NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED : 0;
+            return RuntimeError(message, status, getIssues(), issueCode);
         };
 
         switch (record.GetStatus().GetCode()) {
@@ -739,6 +736,7 @@ private:
                     {"logPrefix", this->LogPrefix},
                     {"tablet", read.ShardId},
                     {"issues", getIssues().ToOneLineString()});
+                ShardReadTrace.Retry(LookupActorSpan, read.ShardId, read.Id);
                 Reads.eraseRead(read);
                 return ResolveTableShards();
             }
@@ -816,7 +814,7 @@ private:
 
             if (auto delay = ShardTimeout()) {
                 TlsActivationContext->Schedule(
-                    *delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(read.Id, read.LastSeqNo))
+                    *delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryRead>(read.Id, read.LastSeqNo))
                 );
             }
         }
@@ -827,7 +825,7 @@ private:
             &guard.GetMutex()->Ref()
         ));
         if (!SentResultsAvailable) {
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
             SentResultsAvailable = true;
         }
     }
@@ -898,6 +896,7 @@ private:
             if (ev->Get()->InstantStart) {
                 auto guard = BindAllocator();
                 StreamLookupWorker->RebuildRequest(read.ShardId, read.Id, OperationId);
+                ShardReadTrace.Retry(LookupActorSpan, read.ShardId, read.Id);
                 Reads.eraseRead(read);
                 ScheduleNextReads();
             } else {
@@ -946,7 +945,7 @@ private:
         i64 bytesBefore = allocState->GetAllocated();
         while ((LastFetchStatus = Input.Fetch(row)) == NUdf::EFetchStatus::Ok) {
             if (StreamLockWorker) {
-                AFL_ENSURE(LockMode && (*LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_EXCLUSIVE
+                YDB_LOG_ENSURE(LockMode && (*LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_EXCLUSIVE
                     || *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE));
                 StreamLockWorker->AddInputRow(std::move(row));
             } else {
@@ -961,6 +960,13 @@ private:
                 break;
             }
         }
+
+        // A small per-lookup batch lets a limit stop the input early. When few fetched rows pass the filter,
+        // doubling it after each full batch bounds the extra fetch rounds by log2 of the input size.
+        if (MaxRowsProcessingOverride && fetchCount >= MaxRowsProcessing) {
+            const size_t cap = std::max<size_t>(MaxRowsProcessingStreamLookup(), MaxRowsProcessingOverride);
+            MaxRowsProcessing = std::min(MaxRowsProcessing * 2, cap);
+        }
     }
 
     void ProcessInputRows() {
@@ -968,7 +974,7 @@ private:
 
         auto guard = BindAllocator();
 
-        StreamLookupWorker->BuildRequests(Partitioning, OperationId);
+        StreamLookupWorker->BuildRequests(Partitioning.GetPartitioning(), OperationId);
         ScheduleNextReads();
     }
 
@@ -983,11 +989,23 @@ private:
         }
 
         if (StreamLockWorker) {
-            AFL_ENSURE(LockMode
+            YDB_LOG_ENSURE(LockMode
                 && *LockMode == NKikimrDataEvents::ELockMode::PESSIMISTIC_NONE
                 && IsolationLevel == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_READ_COMMITTED_RW);
 
-            StreamLockWorker->BuildLockRequests(Partitioning, OperationId);
+            const auto shardIds = StreamLockWorker->BuildLockRequests(Partitioning.GetPartitioning(), OperationId);
+            if (CollectShardMetas) {
+                // A queued request may first be sent during a re-resolve. Use the partitioning that routed it.
+                for (const ui64 shardId : shardIds) {
+                    if (ShardMetas.contains(shardId)) {
+                        continue;
+                    }
+                    auto meta = MakeShardMeta(StreamLookupWorker->GetTableId().PathId, Partitioning, shardId,
+                        StreamLookupWorker->GetKeyColumnTypes().size());
+                    YDB_LOG_ENSURE(!meta.Borders.From.empty(), {"shardId", shardId});
+                    ShardMetas.emplace(shardId, std::move(meta));
+                }
+            }
             DrainPendingLocks();
         }
     }
@@ -1043,7 +1061,7 @@ private:
                     .AutoConnect = needToCreatePipe,
                     .Subscribe = needToCreatePipe,
                 }),
-            IEventHandle::FlagTrackDelivery);
+            IEventHandle::FlagTrackDelivery, 0, LookupActorSpan.GetTraceId());
 
         Reads.SetPipeCreated(shardId);
         auto lockState = TLockState(requestId, shardId);
@@ -1147,9 +1165,9 @@ private:
         Counters->LockedRowsCount->Add(record.LockedKeysSize());
 
         for (const auto& lock : record.GetLocks()) {
-            AFL_ENSURE(lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorAlreadyBroken
+            YDB_LOG_ENSURE(lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorAlreadyBroken
                     && lock.GetCounter() != NKikimr::TSysTables::TLocksTable::TLock::ErrorBroken);
-            Locks.push_back(lock);
+            LockInfo.Locks.push_back(lock);
         }
 
         StreamLockWorker->AddLockResult(requestId, ev->Get());
@@ -1173,7 +1191,7 @@ private:
                         hasUnmodifiedRows = true;
                     } else {
                         // skipped absent row
-                        AFL_ENSURE(!modified);
+                        YDB_LOG_ENSURE(!modified);
                         hasSkippedRows = true;
                     }
                 });
@@ -1185,7 +1203,7 @@ private:
         DrainPendingLocks();
 
         if (hasUnmodifiedRows || hasSkippedRows) {
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
         }
     }
 
@@ -1208,7 +1226,7 @@ private:
             YQL_ENSURE(AllowInconsistentReads, "Expected valid snapshot or enabled inconsistent read mode");
         }
 
-        if (LockTxId && BrokenLocks.empty()) {
+        if (LockTxId && LockInfo.BrokenLocks.empty()) {
             record.SetLockTxId(*LockTxId);
             if (LockMode) {
                 record.SetLockMode(*LockMode);
@@ -1263,7 +1281,7 @@ private:
                 }),
             IEventHandle::FlagTrackDelivery,
             0,
-            LookupActorSpan.GetTraceId());
+            ShardReadTrace.Start(LookupActorSpan, shardId, read.Id));
 
         Reads.SetPipeCreated(read.ShardId);
 
@@ -1275,7 +1293,7 @@ private:
 
         if (auto delay = ShardTimeout()) {
             TlsActivationContext->Schedule(
-                *delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(readId, lastSeqNo))
+                *delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryRead>(readId, lastSeqNo))
             );
         }
     }
@@ -1302,6 +1320,7 @@ private:
 
             if (Reads.CheckShardRetriesExceeded(failedRead)) {
                 StreamLookupWorker->ResetRowsProcessing(failedRead.Id);
+                ShardReadTrace.Retry(LookupActorSpan, failedRead.ShardId, failedRead.Id);
                 Reads.eraseRead(failedRead);
                 return ResolveTableShards();
             }
@@ -1315,6 +1334,7 @@ private:
         if (delay == TDuration::Zero()) {
             auto guard = BindAllocator();
             StreamLookupWorker->RebuildRequest(failedRead.ShardId, failedRead.Id, OperationId);
+            ShardReadTrace.Retry(LookupActorSpan, failedRead.ShardId, failedRead.Id);
             Reads.eraseRead(failedRead);
             ScheduleNextReads();
         } else {
@@ -1323,7 +1343,7 @@ private:
                 {"readId", failedRead.Id},
                 {"delay", delay});
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(failedRead.Id, failedRead.LastSeqNo, /*instantStart = */ true))
+                delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryRead>(failedRead.Id, failedRead.LastSeqNo, /*instantStart = */ true))
             );
         }
     }
@@ -1362,7 +1382,7 @@ private:
                 {"lockId", failedLock.Id},
                 {"delay", delay});
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryLock(failedLock.Id, /*instantStart = */ true))
+                delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryLock>(failedLock.Id, /*instantStart = */ true))
             );
         }
     }
@@ -1382,7 +1402,7 @@ private:
             {"table", StreamLookupWorker->GetTablePath()});
         ResolveShardsInProgress = true;
 
-        Partitioning.reset();
+        Partitioning.Reset();
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheRequest>();
         request->DatabaseName = Database;
@@ -1398,12 +1418,12 @@ private:
 
         Counters->IteratorsShardResolve->Inc();
         LookupActorStateSpan = NWilson::TSpan(TWilsonKqp::LookupActorShardsResolve, LookupActorSpan.GetTraceId(),
-            "WaitForShardsResolve", NWilson::EFlags::AUTO_END);
+            "Locate shards", NWilson::EFlags::AUTO_END);
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, LookupActorStateSpan.GetTraceId());
 
         SchemeCacheRequestTimeoutTimer = CreateLongTimer(TlsActivationContext->AsActorContext(), SchemeCacheRequestTimeout,
-            new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvSchemeCacheRequestTimeout()));
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvSchemeCacheRequestTimeout>()));
     }
 
     bool AllReadsFinished() const {
@@ -1414,8 +1434,11 @@ private:
         return TypeEnv.BindAllocator();
     }
 
-    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& subIssues = {}) {
+    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& subIssues = {},
+        NYql::TIssueCode issueCode = 0)
+    {
         NYql::TIssue issue(message);
+        issue.SetCode(issueCode, NYql::TSeverityIds::S_ERROR);
         for (const auto& i : subIssues) {
             issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(i));
         }
@@ -1423,11 +1446,13 @@ private:
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
 
+        ShardReadTrace.Finish(LookupActorSpan);
         if (LookupActorSpan) {
+            AddReadTraceAttributes(LookupActorSpan, LookupTablePath, ReadRowsCount, TotalRetryAttempts);
             LookupActorSpan.EndError(issues.ToOneLineString());
         }
 
-        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), statusCode));
+        Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), statusCode));
     }
 
 private:
@@ -1448,17 +1473,24 @@ private:
     const TMaybe<ui32> NodeLockId;
     const TMaybe<NKikimrDataEvents::ELockMode> LockMode;
     const ui64 QuerySpanId;
+    // Read before `settings` moves into the worker, so it is declared before StreamLookupWorker.
+    const ui64 MaxRowsProcessingOverride;
     TReads Reads;
     bool SentResultsAvailable = false;
     THashMap<ui64, TString> CacheKeys;
     NUdf::EFetchStatus LastFetchStatus = NUdf::EFetchStatus::Yield;
     NYql::NDq::TDqComputeActorWatermarks* WatermarksTracker;
-    TPartitioning::TCPtr Partitioning;
+    TShardPartitionIndex Partitioning;
     const TDuration SchemeCacheRequestTimeout;
     NActors::TActorId SchemeCacheRequestTimeoutTimer;
-    TVector<NKikimrDataEvents::TLock> Locks;
-    TVector<NKikimrDataEvents::TLock> BrokenLocks;
-    ui64 DeferredVictimQuerySpanId = 0;
+    TReadLockInfo LockInfo;
+    // Partitioning metadata of every shard selected for a pessimistic (ReadCommitted)
+    // lock request, shipped to the executer together with the collected locks via
+    // ExtraData(). Optimistic locks ride inside EvRead requests and are registered
+    // without metas: repartitioning is not verified for optimistic transactions
+    // (not currently supported). Collected only when CollectShardMetas is set (the
+    // metadata is consumed only by the WriteSeqNum split/merge handling).
+    THashMap<ui64, TShardMeta> ShardMetas;
     NKqpProto::EStreamLookupStrategy LookupStrategy;
     std::deque<NUdf::TUnboxedValue> UnmodifiedOutputRows;
     ui64 OperationId = 0;
@@ -1469,6 +1501,7 @@ private:
     const TString Database;
     std::unique_ptr<TKqpStreamLockWorker> StreamLockWorker;
     std::unique_ptr<TKqpStreamLookupWorker> StreamLookupWorker;
+    const TString LookupTablePath;
 
     // stats
     ui64 ReadRowsCount = 0;
@@ -1484,8 +1517,10 @@ private:
     ui64 MaxInFlightLocks = 50;
 
     TIntrusivePtr<TKqpCounters> Counters;
+    const bool CollectShardMetas;
     TIntrusivePtr<TVectorIndexLevelsCache> VectorIndexLevelsCache;
 
+    TShardReadTrace ShardReadTrace;
     NWilson::TSpan LookupActorSpan;
     NWilson::TSpan LookupActorStateSpan;
 

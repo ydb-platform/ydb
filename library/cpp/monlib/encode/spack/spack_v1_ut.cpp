@@ -1312,6 +1312,104 @@ Y_UNIT_TEST_SUITE(TSpackTest) {
         UNIT_ASSERT_VALUES_EQUAL(consumer.StartTimeSeconds[2], histogramStartTimeSeconds);
     }
 
+    Y_UNIT_TEST(V14DoesNotMergeMetricsAcrossDifferentStartTimes) {
+        TBuffer buffer;
+        {
+            TBufferOutput out(buffer);
+            auto e = EncoderSpackV14(
+                &out,
+                ETimePrecision::SECONDS,
+                ECompression::IDENTITY,
+                EMetricsMergingMode::MERGE_METRICS);
+            e->OnStreamBegin();
+            e->OnCommonStartTimeSeconds(0);
+            for (const auto [startTime, value] : {
+                     std::pair{100u, 1u},
+                     std::pair{100u, 2u},
+                     std::pair{200u, 3u},
+                 }) {
+                e->OnMetricBegin(EMetricType::RATE);
+                e->OnLabelsBegin();
+                e->OnLabel("name", "rate");
+                e->OnLabelsEnd();
+                e->OnStartTimeSeconds(startTime);
+                e->OnUint64(TInstant::Seconds(value), value);
+                e->OnMetricEnd();
+            }
+            e->OnStreamEnd();
+            e->Close();
+        }
+
+        TCollectingConsumer consumer;
+        TBufferInput in(buffer);
+        DecodeSpackV1(&in, &consumer);
+
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].StartTimeSeconds, 100u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].Values->Size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[1].StartTimeSeconds, 200u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[1].Values->Size(), 1u);
+    }
+
+    Y_UNIT_TEST(V14MergeKeepsInheritedAndExplicitUnknownStarts) {
+        auto decode = [](auto makeEncoder, EMetricType kind, bool unknownFirst) {
+            TBuffer buffer;
+            TBufferOutput out(buffer);
+            auto encoder = makeEncoder(&out, ETimePrecision::SECONDS, ECompression::IDENTITY,
+                                       EMetricsMergingMode::MERGE_METRICS);
+            encoder->OnStreamBegin();
+            encoder->OnCommonStartTimeSeconds(0);
+            for (ui32 i = 0; i < 4; ++i) {
+                encoder->OnMetricBegin(kind);
+                encoder->OnLabelsBegin();
+                encoder->OnLabel("name", "rate");
+                encoder->OnLabelsEnd();
+                if ((i < 2) == unknownFirst) {
+                    encoder->OnStartTimeSeconds(0);
+                }
+                const auto time = TInstant::Seconds(i + 1);
+                if (kind == EMetricType::HIST_RATE) {
+                    encoder->OnHistogram(time, ExplicitHistogramSnapshot({10}, {i + 1}));
+                } else {
+                    encoder->OnUint64(time, i + 1);
+                }
+                encoder->OnMetricEnd();
+            }
+            // An inherited start follows the final stream value.
+            encoder->OnCommonStartTimeSeconds(10);
+            encoder->OnStreamEnd();
+            encoder->Close();
+
+            struct TConsumer : TCollectingConsumer {
+                void OnMetricBegin(EMetricType type) override {
+                    TCollectingConsumer::OnMetricBegin(type);
+                    Metrics.back().StartTimeSeconds = CommonStartTimeSeconds;
+                }
+            } consumer;
+            TBufferInput in(buffer);
+            DecodeSpackV1(&in, &consumer);
+            return consumer;
+        };
+
+        for (auto kind : {EMetricType::RATE, EMetricType::HIST_RATE}) {
+            for (bool unknownFirst : {false, true}) {
+                const auto consumer = decode(EncoderSpackV14, kind, unknownFirst);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.CommonStartTimeSeconds, 10u);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 2u);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].Values->Size(), 2u);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[1].Values->Size(), 2u);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].StartTimeSeconds, unknownFirst ? 0u : 10u);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[1].StartTimeSeconds, unknownFirst ? 10u : 0u);
+            }
+        }
+        auto checkMerged = [](const auto& consumer) {
+            UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].Values->Size(), 4u);
+        };
+        checkMerged(decode(EncoderSpackV13, EMetricType::RATE, true));
+        checkMerged(decode(EncoderSpackV14, EMetricType::COUNTER, true));
+    }
+
     Y_UNIT_TEST(V14DecoderForwardsStartTimeFlagForNonRate) {
         constexpr ui32 startTimeSeconds = 1'700'000'100;
         TSpackHeader header;
@@ -1361,6 +1459,67 @@ Y_UNIT_TEST_SUITE(TSpackTest) {
         UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].Kind, EMetricType::GAUGE);
         UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].StartTimeSeconds, startTimeSeconds);
+    }
+
+    Y_UNIT_TEST(V13AndV14RejectOversizedLabelCount) {
+        // EzoEARgAAAD///8tAQAAAFsAAAAIABGrAPY=
+        ui8 corpus[] = {
+            0x13, 0x3a, 0x04, 0x01, 0x18, 0x00, 0x00, 0x00,
+            0xff, 0xff, 0xff, 0x2d, 0x01, 0x00, 0x00, 0x00,
+            0x5b, 0x00, 0x00, 0x00, 0x08, 0x00, 0x11, 0xab,
+            0x00, 0xf6,
+        };
+        for (ui8 version : {ui8{3}, ui8{4}}) {
+            corpus[2] = version;
+            TBuffer buffer;
+            buffer.Append(reinterpret_cast<const char*>(corpus), sizeof(corpus));
+            TBufferInput in(buffer);
+            TCollectingConsumer consumer;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeSpackV1(&in, &consumer), TSpackDecodeError, "limit");
+        }
+    }
+
+    Y_UNIT_TEST(V13AndV14RejectCombinedLabelCount) {
+        for (auto version : {SV1_03, SV1_04}) {
+            TSpackHeader header;
+            header.Version = version;
+            header.TimePrecision = EncodeTimePrecision(ETimePrecision::SECONDS);
+            header.Compression = EncodeCompression(ECompression::IDENTITY);
+            header.LabelNamesSize = 3'000'000;
+            header.LabelValuesSize = 3'000'000;
+            header.MetricCount = 1;
+            header.PointsCount = 0;
+
+            TBuffer buffer;
+            TBufferOutput out(buffer);
+            out.Write(&header, sizeof(header));
+            TBufferInput in(buffer);
+            TCollectingConsumer consumer;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeSpackV1(&in, &consumer), TSpackDecodeError, "limit");
+        }
+    }
+
+    Y_UNIT_TEST(V13AndV14RejectOversizedLabelString) {
+        for (auto version : {SV1_03, SV1_04}) {
+            TSpackHeader header;
+            header.Version = version;
+            header.TimePrecision = EncodeTimePrecision(ETimePrecision::SECONDS);
+            header.Compression = EncodeCompression(ECompression::IDENTITY);
+            header.LabelNamesSize = 1;
+            header.LabelValuesSize = 0;
+            header.MetricCount = 1;
+            header.PointsCount = 0;
+
+            TBuffer buffer;
+            TBufferOutput out(buffer);
+            out.Write(&header, sizeof(header));
+            const ui8 oversizedLength[] = {0x80, 0x80, 0x80, 0x80, 0x01};
+            out.Write(oversizedLength, sizeof(oversizedLength));
+
+            TBufferInput in(buffer);
+            TCollectingConsumer consumer;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeSpackV1(&in, &consumer), TSpackDecodeError, "limit");
+        }
     }
 
     Y_UNIT_TEST(V12MissingNameForOneMetric) {

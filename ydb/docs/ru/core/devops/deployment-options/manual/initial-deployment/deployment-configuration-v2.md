@@ -94,13 +94,19 @@ config:
   client_certificate_authorization:
     request_client_certificate: true
     client_certificate_definitions:
-        - member_groups: ["ADMINS"]
+        - member_groups: ["ADMINS", "databaseNodes@cert"]
           subject_terms:
           - short_name: "O"
             values: ["YDB"]
 ```
 
-Для ускорения и упрощения первичного развёртывания {{ ydb-short-name }} конфигурационный файл уже содержит большинство настроек для установки кластера. Достаточно заменить стандартные хосты FQDN в разделе `hosts` и пути к дискам на актуальные в разделе `hosts_configs`.
+{% note info  %}
+
+Приведенные выше настройки подготовлены для запуска {{ ydb-short-name }} на 3х физических или виртуальных серверах с использованием [режима работы кластера](../../../../concepts/topology.md#cluster-config) mirror-3-dc.
+
+{% endnote %}
+
+Для ускорения и упрощения первичного развёртывания {{ ydb-short-name }} предлагаемый пример конфигурационного файла уже содержит большинство настроек для установки кластера. Достаточно заменить стандартные хосты FQDN в разделе `hosts` и пути к дискам на актуальные в разделе `hosts_configs`.
 
 * Раздел `hosts`:
 
@@ -197,9 +203,9 @@ sudo /opt/ydb/bin/ydb admin node config init --config-dir /opt/ydb/cfg --from-co
 * Вручную
 
   Запустите сервис хранения данных {{ ydb-short-name }} на каждом статическом узле кластера. Поочередно выполните команды ниже. Не вставляйте все строки разом вместе с `sudo su - ydb` — иначе следующие команды могут выполниться не от пользователя `ydb`.
-  
+
   После шага 1 дождитесь приглашения `ydb@...$`.
-  
+
   На шаге 4 дождитесь вывода `ydbd` в этом же терминале.
 
   1. Переключитесь на пользователя `ydb`:
@@ -220,17 +226,17 @@ sudo /opt/ydb/bin/ydb admin node config init --config-dir /opt/ydb/cfg --from-co
      export LD_LIBRARY_PATH=/opt/ydb/lib
      ```
 
-  4. Запустите статический узел:
+  4. Запустите статический узел командой [`ydbd server`](../../../../reference/ydbd/server.md):
 
      ```bash
-     /opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp --yaml-config /opt/ydb/cfg/config.yaml --grpcs-port 2135 --ic-port 19001 --mon-port 8765 --mon-cert /opt/ydb/certs/web.pem --node static
+     /opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp --config-dir /opt/ydb/cfg --grpcs-port 2135 --ic-port 19001 --mon-port 8765 --mon-cert /opt/ydb/certs/web.pem --node static
      ```
 
      При успешном старте в выводе появится, в частности, `Determined node ID: ...`. Если [проверка `web.pem`](#tls-copy-cert) не пройдена, здесь будет ошибка `Permission denied` для `/opt/ydb/certs/web.pem`.
 
 * С использованием systemd
 
-  Создайте на каждом сервере, где будет размещен статический узел кластера, конфигурационный файл systemd `/etc/systemd/system/ydbd-storage.service` по приведенному ниже образцу. Образец файла также можно [скачать из репозитория](https://github.com/ydb-platform/ydb/blob/main/ydb/deploy/systemd_services/ydbd-storage.service).
+  Создайте на каждом сервере, где будет размещен статический узел кластера, конфигурационный файл systemd `/etc/systemd/system/ydbd-storage.service` по приведенному ниже образцу. Образец файла также можно [скачать из репозитория](https://github.com/ydb-platform/ydb/blob/main/ydb/deploy/systemd_services/ydbd-storage.service). Для V2 укажите в `ExecStart` параметр `--config-dir /opt/ydb/cfg` вместо `--yaml-config /opt/ydb/cfg/config.yaml`.
 
   ```ini
   [Unit]
@@ -252,7 +258,7 @@ sudo /opt/ydb/bin/ydb admin node config init --config-dir /opt/ydb/cfg --from-co
   SyslogLevel=err
   Environment=LD_LIBRARY_PATH=/opt/ydb/lib
   ExecStart=/opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp \
-      --yaml-config  /opt/ydb/cfg/config.yaml \
+      --config-dir /opt/ydb/cfg \
       --grpcs-port 2135 --ic-port 19001 --mon-port 8765 --kafka-port 9092 \
       --mon-cert /opt/ydb/certs/web.pem --node static
   LimitNOFILE=65536
@@ -281,7 +287,7 @@ sudo /opt/ydb/bin/ydb admin node config init --config-dir /opt/ydb/cfg --from-co
 
 На одном из серверов хранения в составе кластера выполните команды:
 
-Инициализируйте кластер:
+Инициализируйте кластер командой [`ydb admin cluster bootstrap`](../../../../reference/ydb-cli/commands/cluster-bootstrap.md):
 
 ```bash
 export LD_LIBRARY_PATH=/opt/ydb/lib
@@ -422,7 +428,7 @@ echo $?
   ```
 
   В примере команды выше `<ydb-static-node1>` , `<ydb-static-node2>`, `<ydb-static-node3>`  - FQDN трех любых серверов, на которых запущены статические узлы кластера.
-  
+
   Запустите динамический узел {{ ydb-short-name }} для базы `/Root/testdb`:
 
   ```bash

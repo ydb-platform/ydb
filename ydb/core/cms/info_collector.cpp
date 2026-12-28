@@ -305,7 +305,21 @@ void TInfoCollector::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr& e
             Info->AddVDisk(vdisk);
         }
 
-        for (const auto& group : record.GetStatus(0).GetBaseConfig().GetGroup()) {
+        const auto& config = record.GetStatus(0).GetBaseConfig();
+        Info->SetSupportsStaticGroupDonorReporting(config.GetSupportsStaticGroupDonorReporting());
+        if (config.HasHasDDiskPools()) {
+            Info->SetHasDDiskPools(config.GetHasDDiskPools());
+        }
+        for (const auto& group : config.GetGroup()) {
+            for (const auto& slot : group.GetVSlotId()) {
+                if (group.GetDDisk()) {
+                    Info->AddDDiskSlot(slot);
+                }
+                // Pool identity remains available even when a DDisk or its node is down.
+                if (!group.GetStoragePoolName().empty()) {
+                    Info->SetDDiskPoolName(slot.GetNodeId(), slot.GetPDiskId(), slot.GetVSlotId(), group.GetStoragePoolName());
+                }
+            }
             if (!group.GetIsProxyGroup()) {
                 Info->AddBSGroup(group);
             }
@@ -345,7 +359,9 @@ void TInfoCollector::SendNodeRequests(ui32 nodeId) {
     const TActorId whiteBoardId = MakeNodeWhiteboardServiceId(nodeId);
     SendNodeEvent(nodeId, whiteBoardId, new TEvWhiteboard::TEvSystemStateRequest(), TEvWhiteboard::EvSystemStateResponse);
     SendNodeEvent(nodeId, whiteBoardId, new TEvWhiteboard::TEvTabletStateRequest(), TEvWhiteboard::EvTabletStateResponse);
-    SendNodeEvent(nodeId, whiteBoardId, new TEvWhiteboard::TEvPDiskStateRequest(), TEvWhiteboard::EvPDiskStateResponse);
+    auto* pdiskRequest = new TEvWhiteboard::TEvPDiskStateRequest();
+    pdiskRequest->Record.SetIncludeDDiskState(true);
+    SendNodeEvent(nodeId, whiteBoardId, pdiskRequest, TEvWhiteboard::EvPDiskStateResponse);
     SendNodeEvent(nodeId, whiteBoardId, new TEvWhiteboard::TEvVDiskStateRequest(), TEvWhiteboard::EvVDiskStateResponse);
 
     if (AppData()->DomainsInfo->Domain) {
@@ -443,6 +459,10 @@ void TInfoCollector::Handle(TEvWhiteboard::TEvPDiskStateResponse::TPtr& ev) {
         PDiskInfo[id].Swap(info);
     }
 
+    for (const auto& info : record.GetDDiskStateInfo()) {
+        Info->UpdateDDiskState(nodeId, info);
+    }
+
     ResponseProcessed(nodeId, ev->Type);
 }
 
@@ -458,6 +478,7 @@ void TInfoCollector::Handle(TEvWhiteboard::TEvVDiskStateResponse::TPtr& ev) {
         return;
     }
 
+    Info->AddNodeVDiskState(nodeId, record);
     for (ui32 i = 0; i < record.VDiskStateInfoSize(); ++i) {
         auto* info = record.MutableVDiskStateInfo(i);
         const auto id = VDiskIDFromVDiskID(info->GetVDiskId());

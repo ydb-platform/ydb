@@ -1,7 +1,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/test_tli.h>
 #include <ydb/core/protos/data_integrity_trails.pb.h>
-#include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/library/actors/wilson/test_util/fake_wilson_uploader.h>
 #include <ydb/core/testlib/actors/wait_events.h>
@@ -178,16 +178,6 @@ namespace {
         return result;
     }
 
-    std::optional<ui64> ExtractCurrentQuerySpanId(const TString& logs, const TString& component, const TString& messagePattern) {
-        for (const auto& record : ExtractTliRecords(logs)) {
-            if (!record.Contains("component=" + component) || !MatchesMessage(record, messagePattern)) {
-                continue;
-            }
-            return ExtractNumericField(record, "currentQuerySpanId");
-        }
-        return std::nullopt;
-    }
-
     std::optional<ui64> ExtractBreakerQuerySpanId(const TString& logs, const TString& component, const TString& messagePattern,
         const std::optional<TString>& expectedBreakerQueryText = std::nullopt)
     {
@@ -337,8 +327,6 @@ namespace {
         std::optional<ui64> BreakerShardBreakerQuerySpanId;
         std::optional<std::vector<ui64>> BreakerShardVictimQuerySpanIds;
 
-        std::optional<ui64> VictimSessionCurrentQuerySpanId;
-        std::optional<ui64> VictimShardCurrentQuerySpanId;
         std::optional<ui64> VictimSessionVictimQuerySpanId;
         std::optional<ui64> VictimShardVictimQuerySpanId;
         std::optional<std::vector<ui64>> VictimSessionVictimQuerySpanIdOccurrences;
@@ -415,8 +403,6 @@ namespace {
         data.VictimQueryText = ExtractQueryText(logs, patterns.VictimSessionActorMessagePattern, expectedVictimQueryText);
         data.BreakerShardBreakerQuerySpanId = ExtractBreakerQuerySpanId(logs, "DataShard", patterns.BreakerDatashardMessage);
         data.BreakerShardVictimQuerySpanIds = ExtractVictimQuerySpanIds(logs, "DataShard", patterns.BreakerDatashardMessage);
-        data.VictimSessionCurrentQuerySpanId = ExtractCurrentQuerySpanId(logs, "SessionActor", patterns.VictimSessionActorMessagePattern);
-        data.VictimShardCurrentQuerySpanId = ExtractCurrentQuerySpanId(logs, "DataShard", patterns.VictimDatashardMessage);
         data.VictimShardVictimQuerySpanId = ExtractVictimQuerySpanId(logs, "DataShard", patterns.VictimDatashardMessage);
         data.VictimSessionVictimQuerySpanIdOccurrences = ExtractQuerySpanIdOccurrences(
             logs, "SessionActor", data.VictimSessionVictimQuerySpanId, patterns.VictimSessionActorMessagePattern);
@@ -482,23 +468,11 @@ namespace {
 
     // ==================== Test context and table helpers ====================
 
-    struct TTliLogs {
-        TString Snapshot() const {
-            TGuard<TMutex> guard(*Mutex_);
-            return Stream_.Str();
-        }
-
-    private:
-        friend TKikimrSettings MakeKikimrSettings(TTliLogs&);
-
-        TStringStream Stream_;
-        std::shared_ptr<TMutex> Mutex_ = std::make_shared<TMutex>();
-    };
+    using TTliLogs = TCapturedLog;
 
     TKikimrSettings MakeKikimrSettings(TTliLogs& ss) {
         TKikimrSettings settings;
-        settings.LogStream = &ss.Stream_;
-        settings.LogStreamMutex = ss.Mutex_;
+        settings.SetLogCapture(ss);
         settings.SetWithSampleTables(false);
         return settings;
     }

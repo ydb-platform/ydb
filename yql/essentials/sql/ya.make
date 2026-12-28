@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
     library/cpp/deprecated/split
@@ -13,6 +13,12 @@ PEERDIR(
 SRCS(
     cluster_mapping.cpp
     sql.cpp
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    logos/projects/ads/mldwh/querygen
+    toloka/analytics/programs/yql_parser
 )
 
 END()

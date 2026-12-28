@@ -549,7 +549,7 @@ public:
                                   TRuntimeNode hop, TRuntimeNode interval, TRuntimeNode delay,
                                   TRuntimeNode dataWatermarks, TRuntimeNode watermarksMode,
                                   TRuntimeNode farFutureCountMax, TRuntimeNode farFutureTimeMax,
-                                  TRuntimeNode earlyPolicy, TRuntimeNode latePolicy);
+                                  TRuntimeNode earlyPolicy, TRuntimeNode latePolicy, bool checkMinWindowStart);
 
     TRuntimeNode Chopper(TRuntimeNode flow, const TUnaryLambda& keyExtractor, const TBinaryLambda& groupSwitch, const TBinaryLambda& groupHandler);
 
@@ -934,7 +934,6 @@ private:
 
 protected:
     const IFunctionRegistry& FunctionRegistry_;
-    const bool VoidWithEffects_;
     const NYql::TLangVersion LangVer_;
     const NYql::TRuntimeSettings::TConstPtr RuntimeSettings_;
     NUdf::ITypeInfoHelper::TPtr TypeInfoHelper_;

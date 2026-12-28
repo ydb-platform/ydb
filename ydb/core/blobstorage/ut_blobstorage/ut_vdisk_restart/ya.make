@@ -5,6 +5,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
     SIZE(MEDIUM)
 
     SRCS(
+        rolling_wipe.cpp
         vdisk_restart.cpp
     )
 

@@ -26,7 +26,6 @@
 #include <ydb/library/yql/dq/actors/dq.h>
 #include <ydb/library/yql/dq/actors/compute/dq_request_context.h>
 #include <ydb/library/yql/dq/runtime/streaming/dq_compute_actor_watermarks.h>
-#include <ydb/library/yql/dq/comp_nodes/operator_memory_quota/dq_operator_memory_quota.h>
 
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
@@ -156,7 +155,7 @@ protected:
 
     void ScheduleNextTimeoutChunk(TDuration remaining) {
         this->Schedule(Min(TimeoutChunkSize, remaining),
-            new NActors::TEvents::TEvWakeup(EEvWakeupTag::TimeoutTag));
+            NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::TimeoutTag));
     }
 
 public:
@@ -185,9 +184,12 @@ public:
             }
 
             if (auto reportStatsSettings = RuntimeSettings.ReportStatsSettings) {
+                if (reportStatsSettings->DelayFirstReport) {
+                    LastSendStatsTime = NActors::TActivationContext::Monotonic();
+                }
                 if (reportStatsSettings->MaxInterval) {
                     CA_LOG_D("Set periodic stats " << reportStatsSettings->MaxInterval << ", has checkpoints: " << (Checkpoints ? "true" : "false"));
-                    this->Schedule(reportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(reportStatsSettings->MaxInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
             }
 
@@ -221,9 +223,19 @@ protected:
         NWilson::TTraceId traceId = {},
         TIntrusivePtr<NActors::TProtoArenaHolder> arena = nullptr,
         const TGUCSettings::TPtr& GUCSettings = nullptr)
+        : TDqComputeActorBase(executerId, txId, TDqTaskSettings(task, std::move(arena)), std::move(asyncIoFactory),
+            functionRegistry, settings, memoryLimits, ownMemoryQuota, passExceptions, taskCounters, std::move(traceId), GUCSettings)
+    {}
+
+    TDqComputeActorBase(const NActors::TActorId& executerId, const TTxId& txId, TDqTaskSettings&& task,
+        IDqAsyncIoFactory::TPtr asyncIoFactory,
+        const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
+        const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
+        bool ownMemoryQuota, bool passExceptions, const ::NMonitoring::TDynamicCounterPtr& taskCounters,
+        NWilson::TTraceId traceId, const TGUCSettings::TPtr& GUCSettings = nullptr)
         : ExecuterId(executerId)
         , TxId(txId)
-        , Task(task, std::move(arena))
+        , Task(std::move(task))
         , CoreRuntimeSettings(DeserializeRuntimeSettingsFromProto(Task.GetProgram().GetRuntimeSettings()))
         , RuntimeSettings(settings)
         , MemoryLimits(memoryLimits)
@@ -242,7 +254,6 @@ protected:
         Alloc = std::make_shared<NKikimr::NMiniKQL::TScopedAlloc>(
                     __LOCATION__,
                     NKikimr::TAlignedPagePoolCounters(),
-                    true,
                     false
         );
 
@@ -290,11 +301,17 @@ protected:
 
     void InitializeLogPrefix() {
         TStringBuilder prefixBuilder;
-        prefixBuilder << "SelfId: " << this->SelfId() << ", TxId: " << TxId << ", task: " << Task.GetId() << ". ";
-        if (RequestContext) {
-            prefixBuilder << "Ctx: " << *RequestContext << ". ";
+        prefixBuilder << "SelfId: " << this->SelfId();
+        const size_t selfIdEnd = prefixBuilder.size();
+        if (LogPrefix.empty()) {
+            prefixBuilder << ", TxId: " << TxId << ", task: " << Task.GetId() << ". Ctx: "
+                << TRequestContext(Task.GetRequestContext()) << ". ";
+        } else {
+            // Registration only changes SelfId; reuse the already formatted suffix.
+            prefixBuilder << TStringBuf(LogPrefix).SubStr(LogPrefixSelfIdEnd);
         }
         LogPrefix = std::move(prefixBuilder);
+        LogPrefixSelfIdEnd = selfIdEnd;
 
         WatermarksTracker.SetLogPrefix(LogPrefix);
         WatermarkGeneratorTracker.SetLogPrefix(LogPrefix);
@@ -394,8 +411,7 @@ protected:
         Y_ASSERT(!Terminated);
 
         auto guard = BindAllocator();
-        // memory hungry operators reach the task memory quota through this thread-local binding
-        TDqOperatorMemoryQuotaScope operatorQuotaScope(MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr);
+        TDqMemoryQuota::TExecutionScope quotaScope(MemoryQuota.Get());
 
         if (State == NDqProto::COMPUTE_STATE_FINISHED) {
             if (!DoHandleChannelsAfterFinishImpl()) {
@@ -434,15 +450,8 @@ protected:
         InternalError(NYql::NDqProto::StatusIds::OVERLOADED, TIssuesIds::KIKIMR_PRECONDITION_FAILED, failureReason);
     }
 
-    void ProcessOutputsImpl(ERunStatus status) {
-        CA_LOG_T("ProcessOutputsState.Inflight: " << ProcessOutputsState.Inflight);
-        if (ProcessOutputsState.Inflight == 0) {
-            ProcessOutputsState = TProcessOutputsState();
-        }
-
-        ProcessOutputsState.LastRunStatus = status;
-        ProcessOutputsState.LastRunTime = TInstant::Now();
-
+    // Drains or checks every output channel, and sums their state up into ProcessOutputsState
+    void ProcessOutputChannels(bool checkBoundOutputs) {
         for (auto& entry : OutputChannelsMap) {
             const ui64 channelId = entry.first;
             TOutputChannelInfo& outputChannel = entry.second;
@@ -468,7 +477,10 @@ protected:
                     }
                 } else {
                     Y_ENSURE(outputChannel.Channel);
-                    if (outputChannel.Channel->IsFinished()) {
+                    if (outputChannel.FinishEpochBound && !outputChannel.Finished && !checkBoundOutputs) {
+                        // not finished at the last check, and none has finished since
+                        ProcessOutputsState.HasDataToSend = true;
+                    } else if (outputChannel.Channel->IsFinished()) {
                         outputChannel.Finished = true;
                     } else {
                         ProcessOutputsState.HasDataToSend = true;
@@ -481,6 +493,43 @@ protected:
             } else {
                 CA_LOG_T("Do not drain channelId: " << channelId << ", finished");
                 ProcessOutputsState.AllOutputsFinished &= outputChannel.Finished;
+            }
+        }
+    }
+
+    void ProcessOutputsImpl(ERunStatus status) {
+        CA_LOG_T("ProcessOutputsState.Inflight: " << ProcessOutputsState.Inflight);
+        const bool stateReset = ProcessOutputsState.Inflight == 0;
+        if (stateReset) {
+            ProcessOutputsState = TProcessOutputsState();
+        }
+
+        ProcessOutputsState.LastRunStatus = status;
+        ProcessOutputsState.LastRunTime = TInstant::Now();
+
+        // loaded before the channels are checked: a channel finishing meanwhile moves it again, and wakes us up
+        const ui64 outputFinishEpoch = OutputFinishEpoch->load();
+        const bool checkBoundOutputs = CheckedOutputFinishEpoch != outputFinishEpoch;
+        CheckedOutputFinishEpoch = outputFinishEpoch;
+
+        // With every output channel bound to the epoch, the channels loop only sums up their state: Finished, which is
+        // set there when the epoch has moved, and HasPeer, which drops the sum when it changes. While neither changed,
+        // the sum of the last pass holds, as long as it was taken from a reset state and had every peer known
+        if (AllOutputsFinishEpochBound && !Checkpoints && stateReset && !checkBoundOutputs
+            && OutputChannelsSummary && OutputChannelsSummary->ChannelsReady)
+        {
+            ProcessOutputsState.ChannelsReady = OutputChannelsSummary->ChannelsReady;
+            ProcessOutputsState.HasDataToSend = OutputChannelsSummary->HasDataToSend;
+            ProcessOutputsState.AllOutputsFinished = OutputChannelsSummary->AllOutputsFinished;
+        } else {
+            ProcessOutputChannels(checkBoundOutputs);
+            OutputChannelsSummary.reset();
+            if (AllOutputsFinishEpochBound && stateReset) {
+                OutputChannelsSummary = TOutputChannelsSummary{
+                    .ChannelsReady = ProcessOutputsState.ChannelsReady,
+                    .HasDataToSend = ProcessOutputsState.HasDataToSend,
+                    .AllOutputsFinished = ProcessOutputsState.AllOutputsFinished,
+                };
             }
         }
 
@@ -636,8 +685,7 @@ protected:
 
         try {
             if (MemoryQuota) {
-                // everything below dies without an operator quota, maybe under the scope of the current execution
-                MemoryQuota->UnbindOperatorQuota();
+                MemoryQuota->UnbindExecutionQuotas();
                 MemoryQuota->TryReleaseQuota();
             }
 
@@ -828,7 +876,7 @@ protected:
             Checkpoints // After finish graph should continue checkpoints distribution
         )) {
             ResumeEventScheduled = true;
-            this->Send(this->SelfId(), new TEvDqCompute::TEvResumeExecution{source});
+            this->Send(this->SelfId(), NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(source));
         }
     }
 
@@ -1057,6 +1105,7 @@ protected:
         bool HasPeer = false;
         NActors::TActorId PeerId;
         bool Finished = false; // != Channel->IsFinished() // If channel is in finished state, it sends only checkpoints.
+        bool FinishEpochBound = false; // the channel counts its finish in OutputFinishEpoch
         bool EarlyFinish = false;
         bool PopStarted = false;
         bool IsTransformOutput = false; // Is this channel output of a transform.
@@ -1256,6 +1305,7 @@ protected:
 
                 outputChannel->HasPeer = true;
                 outputChannel->PeerId = peer;
+                OutputChannelsSummary.reset();
                 if (Task.GetDqChannelVersion() >= 2u) {
                     Y_ENSURE(outputChannel->Channel);
                     outputChannel->Channel->Bind(this->SelfId(), peer);
@@ -1316,7 +1366,7 @@ protected:
 
                     const auto statsInterval = RuntimeSettings.ReportStatsSettings->MaxInterval;
                     CA_LOG_T("Schedule next periodic stats " << statsInterval);
-                    this->Schedule(statsInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::PeriodicStatsTag));
+                    this->Schedule(statsInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>(EEvWakeupTag::PeriodicStatsTag));
                 }
                 break;
             }
@@ -1373,7 +1423,7 @@ protected:
 
     void HandleExecuteBase(TEvDqCompute::TEvNewCheckpointCoordinator::TPtr& ev) {
         if (!Checkpoints) {
-            Checkpoints = new TDqComputeActorCheckpoints(this->SelfId(), TxId, Task, this);
+            Checkpoints = new TDqComputeActorCheckpoints(this->SelfId(), TxId, Task, this, CheckpointContext);
             Checkpoints->Init(this->SelfId(), this->RegisterWithSameMailbox(Checkpoints));
             if (Channels) {
                 Channels->SetCheckpointsSupport();
@@ -1769,6 +1819,17 @@ protected:
                 }
                 ExtraMonitoringInfo(str, cgi);
 
+                for (const auto& [id, source] : SourcesMap) {
+                    if (source.AsyncInput) {
+                        const auto debugInfo = source.AsyncInput->GetDebugInfo();
+                        if (!debugInfo.empty()) {
+                            str << Endl << "  Source Id: " << id
+                                << " Type: " << NHtml::EscapeText(source.Type) << Endl
+                                << NHtml::EscapeText(debugInfo);
+                        }
+                    }
+                }
+
                 COLLAPSED_BUTTON_CONTENT("ProcessOutputsState", TStringBuilder() << "ProcessOutputsState: " << ProcessOutputsState.LastRunTime << ' ' << ProcessOutputsState.LastRunStatus) {
                     str << "  Inflight: " << ProcessOutputsState.Inflight << Endl;
                     str << "  ChannelsReady: " << ProcessOutputsState.ChannelsReady << Endl;
@@ -1968,7 +2029,7 @@ protected:
             DefaultMonitoringPage(str, cgi);
         }
 
-        this->Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+        this->Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
     }
 
 protected:
@@ -1993,7 +2054,9 @@ protected:
         NDqProto::TWatermark watermark;
         NDqProto::TCheckpoint checkpoint;
 
-        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes) : 0;
+        // Row capacity limits data only. Control records can still be popped at the head of the queue.
+        const ui64 freeRows = outputInfo.AsyncOutput->GetFreeRows();
+        const ui64 dataSize = !outputInfo.Finished && freeRows ? sink->Pop(dataBatch, bytes, freeRows) : 0;
         const bool hasWatermark = sink->Pop(watermark);
         const bool hasCheckpoint = sink->Pop(checkpoint);
         if (!dataSize && !hasCheckpoint) {
@@ -2285,7 +2348,7 @@ protected:
 
         // Resources must be cleaned up from compute actor handler, so just schedule failure event
         CA_LOG_E("Sink[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2299,7 +2362,7 @@ protected:
         }
 
         CA_LOG_E("OutputTransform[" << outputIndex << "] fatal error: " << issues.ToOneLineString());
-        this->Send(this->SelfId(), new TEvPrivate::TEvAsyncOutputError(fatalCode, issues));
+        this->Send(this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvAsyncOutputError>(fatalCode, issues));
         it->second.Failed = true;
     }
 
@@ -2350,13 +2413,13 @@ protected:
         }
         if (checkTime && WatermarksTracker.AddScheduledIdlenessCheck(*checkTime)) {
             CA_LOG_T("Schedule next idleness check at " << checkTime);
-            this->Schedule(*checkTime, new TEvPrivate::TEvCheckIdleness(*checkTime));
+            this->Schedule(*checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(*checkTime));
         }
     }
 
     void ScheduleSourceIdlenessCheck(TInstant checkTime) {
         CA_LOG_T("Schedule next source idleness check at " << checkTime);
-        this->Schedule(checkTime, new TEvPrivate::TEvCheckIdleness(checkTime));
+        this->Schedule(checkTime, NActors::NewEvent<typename TEvPrivate::TEvCheckIdleness>(checkTime));
     }
 
     bool AllAsyncOutputsFinished() const {
@@ -2474,8 +2537,6 @@ protected:
             OutputChannelSize->Add(OutputChannelsMap.size() * MemoryLimits.ChannelBufferSize);
         }
 
-        RequestContext = MakeIntrusive<NYql::NDq::TRequestContext>(Task.GetRequestContext());
-
         InitializeLogPrefix(); // note: SelfId is not initialized here
     }
 
@@ -2536,6 +2597,15 @@ public:
         return result;
     }
 
+    void AddProgressBytesCounter(const TString& counterName, ui64 total, ui64& reported) {
+        if (total <= reported) {
+            return;
+        }
+
+        Stat->AddCounter(counterName, static_cast<i64>(total - reported));
+        reported = total;
+    }
+
     void FillStats(NDqProto::TDqComputeActorStats* dst, bool last) {
         if (RuntimeSettings.CollectNone()) {
             return;
@@ -2558,6 +2628,33 @@ public:
 
         if (Stat) { // for task_runner_actor
             Y_ABORT_UNLESS(!dst->HasExtra());
+
+            ui64 ingressBytes = 0;
+            for (const auto& [inputIndex, sourceInfo] : SourcesMap) {
+                if (sourceInfo.AsyncInput) {
+                    ingressBytes += sourceInfo.AsyncInput->GetIngressStats().Bytes;
+                }
+            }
+
+            ui64 egressBytes = 0;
+            for (const auto& [outputIndex, sinkInfo] : SinksMap) {
+                if (sinkInfo.AsyncOutput) {
+                    egressBytes += sinkInfo.AsyncOutput->GetEgressStats().Bytes;
+                }
+            }
+
+            if (IngressBytesCounterName.empty()) {
+                const std::map<TString, TString> labels = {
+                    {"Task", ToString(Task.GetId())},
+                    {"Stage", ToString(Task.GetStageId())}
+                };
+                IngressBytesCounterName = NYql::TCounters::GetCounterName("TaskRunner", labels, "IngressBytes");
+                EgressBytesCounterName = NYql::TCounters::GetCounterName("TaskRunner", labels, "EgressBytes");
+            }
+
+            AddProgressBytesCounter(IngressBytesCounterName, ingressBytes, ReportedIngressBytes);
+            AddProgressBytesCounter(EgressBytesCounterName, egressBytes, ReportedEgressBytes);
+
             NDqProto::TExtraStats extraStats;
             for (const auto& [name, entry]: Stat->Get()) {
                 NDqProto::TDqStatsAggr metric;
@@ -2800,10 +2897,10 @@ public:
 
 protected:
     void ReportStats() {
-        auto now = TInstant::Now();
+        const auto now = NActors::TActivationContext::Monotonic();
         if ((State != NDqProto::COMPUTE_STATE_EXECUTING && !Task.GetCreateSuspended())      // non streaming queries
             || !RuntimeSettings.ReportStatsSettings
-            || now - LastSendStatsTime < RuntimeSettings.ReportStatsSettings->MinInterval) {
+            || (LastSendStatsTime && now - *LastSendStatsTime < RuntimeSettings.ReportStatsSettings->MinInterval)) {
             return;
         }
         auto evState = std::make_unique<TEvDqCompute::TEvState>();
@@ -2842,11 +2939,13 @@ protected:
     // TODO(atarasov5): Resolve naming similarity between RuntimeSettings and CoreRuntimeSettings.
     TRuntimeSettings::TConstPtr CoreRuntimeSettings;
     TString LogPrefix;
+    size_t LogPrefixSelfIdEnd = 0;
     const TComputeRuntimeSettings RuntimeSettings;
     TComputeMemoryLimits MemoryLimits;
     const IDqAsyncIoFactory::TPtr AsyncIoFactory;
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry = nullptr;
     const NDqProto::ECheckpointingMode CheckpointingMode;
+    const TIntrusivePtr<TCheckpointContext> CheckpointContext = MakeIntrusive<TCheckpointContext>();
     TDqComputeActorChannels* Channels = nullptr;
     TDqComputeActorCheckpoints* Checkpoints = nullptr;
     THashMap<ui64, TInputChannelInfo> InputChannelsMap; // Channel id -> Channel info
@@ -2857,7 +2956,6 @@ protected:
     THashMap<ui64, TAsyncOutputTransformInfo> OutputTransformsMap; // Output index -> Transforms info
     bool ResumeEventScheduled = false;
     NDqProto::EComputeState State;
-    TIntrusivePtr<NYql::NDq::TRequestContext> RequestContext;
     ui64 ComputeActorElapsedTicks = 0;
     ui64 TaskRunnerActorElapsedTicks = 0;
 
@@ -2872,6 +2970,19 @@ protected:
         bool LastPopReturnedNoData = false;
     };
     TProcessOutputsState ProcessOutputsState;
+    // Incremented by the output channels bound to it when they finish, see TDqOutputFinishEpoch. The channels
+    // bound to it are checked for finish only when it has moved since the last check: a task feeding a shuffle
+    // has an output per consumer task, and checking every one of them on every run costs more than the run
+    std::shared_ptr<TDqOutputFinishEpoch> OutputFinishEpoch = std::make_shared<TDqOutputFinishEpoch>(0);
+    std::optional<ui64> CheckedOutputFinishEpoch;
+    // every output channel is bound to OutputFinishEpoch: ProcessOutputsImpl may then reuse the sum of the last pass
+    bool AllOutputsFinishEpochBound = false;
+    struct TOutputChannelsSummary {
+        bool ChannelsReady = true;
+        bool HasDataToSend = false;
+        bool AllOutputsFinished = true;
+    };
+    std::optional<TOutputChannelsSummary> OutputChannelsSummary;
     bool HasEffectsOutputs = false; // track execution of DISCARD results
 
     THolder<TDqMemoryQuota> MemoryQuota;
@@ -2886,7 +2997,7 @@ private:
     TInstant StartTime;
     TMonotonic TimeoutDeadline;
     bool Running = true;
-    TInstant LastSendStatsTime;
+    std::optional<TMonotonic> LastSendStatsTime;
     bool PassExceptions = false;
     bool Terminated = false;
 protected:
@@ -2895,6 +3006,10 @@ protected:
     ::NMonitoring::TDynamicCounters::TCounterPtr SourceCpuTimeMs;
     ::NMonitoring::TDynamicCounters::TCounterPtr InputTransformCpuTimeMs;
     THolder<NYql::TCounters> Stat;
+    TString IngressBytesCounterName;
+    TString EgressBytesCounterName;
+    ui64 ReportedIngressBytes = 0;
+    ui64 ReportedEgressBytes = 0;
     TDuration CpuTimeSpent;
 };
 

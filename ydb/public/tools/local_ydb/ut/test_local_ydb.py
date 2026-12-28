@@ -7,6 +7,7 @@ import signal
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.request import urlopen
 
 import pytest
 import yatest.common
@@ -37,6 +38,7 @@ def _command_environment(**overrides):
         'YDB_ADDITIONAL_LOG_CONFIGS',
         'YDB_DEFAULT_LOG_LEVEL',
         'YDB_ENABLE_COLUMN_TABLES',
+        'YDB_ENABLE_STRICT_SERIALIZABLE_ISOLATION',
         'YDB_ENABLE_PQCD',
         'YDB_ENFORCE_USER_TOKEN_REQUIREMENT',
         'YDB_ERASURE',
@@ -137,6 +139,43 @@ def _set_default_log_level(config_path, level):
         + section[level_match.end():]
     )
     config_path.write_text(content[:section_match.end()] + section + content[section_end:])
+
+
+def _set_shared_actor_threads(config_path, enabled):
+    content = config_path.read_text()
+    setting = '  use_shared_threads: {}'.format(str(enabled).lower())
+    existing = re.search(r'(?m)^  use_shared_threads: (?:true|false)$', content)
+    if existing:
+        content = content[:existing.start()] + setting + content[existing.end():]
+    else:
+        header = 'actor_system_config:\n'
+        assert content.count(header) == 1
+        content = content.replace(header, header + setting + '\n', 1)
+    config_path.write_text(content)
+
+
+def _actor_pool_names(local_ydb):
+    prefix = '--mon-port='
+    ports = [
+        argument[len(prefix):]
+        for argument in local_ydb._first_node()['command']
+        if argument.startswith(prefix)
+    ]
+    assert len(ports) == 1
+    url = 'http://localhost:{}/viewer/json/sysinfo'.format(ports[0])
+    deadline = time.monotonic() + 30
+    names = None
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(url, timeout=5) as response:
+                nodes = json.load(response)['SystemStateInfo']
+            names = {pool['Name'] for pool in nodes[0]['PoolStats']}
+        except (OSError, json.JSONDecodeError, IndexError, KeyError):
+            pass
+        if names:
+            return names
+        time.sleep(0.5)
+    raise AssertionError('Actor pool stats did not become available')
 
 
 class LocalYdb:
@@ -407,6 +446,22 @@ def generated_tls_bundle(tmp_path_factory):
         instance.close()
 
 
+@pytest.mark.parametrize('flag_value', [None, 'true', 'false'])
+def test_deploy_strict_serializable_is_opt_in(tmp_path, flag_value):
+    environment = _command_environment(YDB_GRPC_ENABLE_TLS='false')
+    if flag_value is not None:
+        environment['YDB_ENABLE_STRICT_SERIALIZABLE_ISOLATION'] = flag_value
+    instance = LocalYdb(tmp_path / 'ydb', environment)
+    try:
+        instance.deploy()
+        config = instance.config_path.read_text()
+        table_service = config.split('\ntable_service_config:\n', 1)[1]
+        table_service = re.split(r'\n\S', table_service, maxsplit=1)[0]
+        assert ('  enable_strict_serializable_isolation: true' in table_service.splitlines()) == (flag_value == 'true')
+    finally:
+        instance.close()
+
+
 def test_deploy_stop_start_update_and_cleanup_preserve_data(local_ydb):
     local_ydb.deploy()
     local_ydb.wait_for_query(
@@ -469,6 +524,24 @@ def test_modified_config_is_applied_after_restart(local_ydb):
     assert _json_rows(result) == ['{"id":1}', '{"id":2}', '{"id":3}']
     local_ydb.stop()
     assert ' INFO:' in local_ydb.logs_since(log_offsets)
+
+
+def test_actor_system_config_changes_after_restart(local_ydb):
+    local_ydb.deploy()
+    local_ydb.wait_for_query('SELECT 1;')
+    default_pools = _actor_pool_names(local_ydb)
+
+    local_ydb.stop()
+    _set_shared_actor_threads(local_ydb.config_path, False)
+    local_ydb.start()
+    local_ydb.wait_for_query('SELECT 1;')
+    assert _actor_pool_names(local_ydb) != default_pools
+
+    local_ydb.stop()
+    _set_shared_actor_threads(local_ydb.config_path, True)
+    local_ydb.start()
+    local_ydb.wait_for_query('SELECT 1;')
+    assert _actor_pool_names(local_ydb) == default_pools
 
 
 def test_generated_tls_bundle_is_reused_from_read_only_directory(

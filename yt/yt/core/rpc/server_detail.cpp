@@ -7,6 +7,7 @@
 #include "helpers.h"
 #include "message.h"
 #include "private.h"
+#include "stream.h"
 
 #include <yt/yt/core/bus/bus.h>
 #include <yt/yt/core/bus/direct_placement_transfer.h>
@@ -73,7 +74,7 @@ void TServiceContextBase::DoFlush()
 
 void TServiceContextBase::LogRequest()
 {
-    RequestInfoState_ = ERequestInfoState::Flushed;
+    RequestAnnotationState_ = ERequestAnnotationState::Flushed;
 }
 
 void TServiceContextBase::Initialize()
@@ -154,17 +155,17 @@ void TServiceContextBase::Reply(const TSharedRefArray& responseMessage)
 void TServiceContextBase::ReplyEpilogue()
 {
     if (LoggingEnabled_) {
-        if (RequestInfoState_ == ERequestInfoState::Set) {
+        if (RequestAnnotationState_ == ERequestAnnotationState::Set) {
             LogRequest();
         }
 
-        if (RequestInfoState_ != ERequestInfoState::Flushed &&
+        if (RequestAnnotationState_ != ERequestAnnotationState::Flushed &&
             Error_.IsOK() &&
-            TDispatcher::Get()->ShouldAlertOnMissingRequestInfo())
+            TDispatcher::Get()->ShouldAlertOnMissingRequestAnnotation())
         {
             const auto& Logger = RpcServerLogger();
-            YT_TLOG_ALERT("Missing request info")
-                .With(MakeRequestInfoAlertTags());
+            YT_TLOG_ALERT("Missing request annotations")
+                .With(MakeRequestAnnotationAlertTags());
         }
     }
 
@@ -229,6 +230,11 @@ TSharedRefArray TServiceContextBase::BuildResponseMessage()
     ToProto(header.mutable_service(), ServiceName_);
     ToProto(header.mutable_method(), MethodName_);
 
+    auto arriveInstant = GetArriveInstant();
+    if (auto startTime = GetStartTime(); startTime && arriveInstant != TInstant::Zero()) {
+        header.set_server_remote_wait_time(ToProto(arriveInstant - *startTime));
+    }
+
     if (RequestHeader_->has_response_format()) {
         header.set_format(RequestHeader_->response_format());
     }
@@ -247,7 +253,9 @@ TSharedRefArray TServiceContextBase::BuildResponseMessage()
 
     auto responseMessageError = CheckBusMessageLimits(message);
     if (!responseMessageError.IsOK()) {
-        return CreateErrorResponseMessage(responseMessageError);
+        Error_ = std::move(responseMessageError);
+        ToProto(header.mutable_error(), Error_);
+        return CreateErrorResponseMessage(header);
     }
 
     return message;
@@ -353,6 +361,11 @@ std::vector<TSharedRef>& TServiceContextBase::ResponseAttachments()
 IAsyncZeroCopyOutputStreamPtr TServiceContextBase::GetResponseAttachmentsStream()
 {
     return nullptr;
+}
+
+std::optional<TAttachmentsOutputStreamStatistics> TServiceContextBase::GetResponseAttachmentsStreamStatistics()
+{
+    return std::nullopt;
 }
 
 const NProto::TRequestHeader& TServiceContextBase::GetRequestHeader() const
@@ -488,83 +501,55 @@ bool TServiceContextBase::IsLoggingEnabled() const
     return LoggingEnabled_;
 }
 
-NLogging::TLoggingTagList TServiceContextBase::MakeRequestInfoAlertTags() const
+NLogging::TLoggingTagList TServiceContextBase::MakeRequestAnnotationAlertTags() const
 {
     return NLogging::TLoggingTagList()
         .With("RequestId", RequestId_)
         .WithFormat("Method", "%v.%v", RequestHeader_->service(), RequestHeader_->method())
-        .With("State", RequestInfoState_);
+        .With("State", RequestAnnotationState_);
 }
 
-void TServiceContextBase::SetRawRequestInfo(std::string info, bool incremental)
+void TServiceContextBase::CommitRequestAnnotations(bool flush)
 {
     YT_ASSERT(!Replied_);
-    if (Replied_ && TDispatcher::Get()->ShouldAlertOnMissingRequestInfo()) {
+    if (Replied_ && TDispatcher::Get()->ShouldAlertOnMissingRequestAnnotation()) {
         const auto& Logger = RpcServerLogger();
-        YT_TLOG_ALERT("Request info set after the context has been replied")
-            .With(MakeRequestInfoAlertTags());
+        YT_TLOG_ALERT("Request annotated after the context has been replied")
+            .With(MakeRequestAnnotationAlertTags());
     }
 
     if (LoggingEnabled_) {
-        YT_ASSERT(RequestInfoState_ != ERequestInfoState::Flushed);
-        if (RequestInfoState_ == ERequestInfoState::Flushed &&
-            TDispatcher::Get()->ShouldAlertOnMissingRequestInfo())
+        YT_ASSERT(RequestAnnotationState_ != ERequestAnnotationState::Flushed);
+        if (RequestAnnotationState_ == ERequestAnnotationState::Flushed &&
+            TDispatcher::Get()->ShouldAlertOnMissingRequestAnnotation())
         {
             const auto& Logger = RpcServerLogger();
-            YT_TLOG_ALERT("Request info set after it has been flushed")
-                .With(MakeRequestInfoAlertTags());
+            YT_TLOG_ALERT("Request annotated after it has been flushed")
+                .With(MakeRequestAnnotationAlertTags());
         }
     }
 
-    RequestInfoState_ = ERequestInfoState::Set;
+    RequestAnnotationState_ = ERequestAnnotationState::Set;
 
-    if (!LoggingEnabled_) {
-        return;
-    }
-
-    if (!info.empty()) {
-        RequestInfos_.push_back(std::move(info));
-    }
-    if (!incremental) {
+    if (LoggingEnabled_ && flush) {
         LogRequest();
     }
 }
 
-void TServiceContextBase::SuppressMissingRequestInfoCheck()
+void TServiceContextBase::SuppressMissingRequestAnnotationCheck()
 {
     YT_ASSERT(!Replied_);
 
-    RequestInfoState_ = ERequestInfoState::Flushed;
-}
-
-void TServiceContextBase::SetRawResponseInfo(std::string info, bool incremental)
-{
-    YT_ASSERT(!Replied_);
-    if (Replied_ && TDispatcher::Get()->ShouldAlertOnMissingRequestInfo()) {
-        const auto& Logger = RpcServerLogger();
-        YT_TLOG_ALERT("Response info set after the context has been replied")
-            .With(MakeRequestInfoAlertTags());
-    }
-
-    if (!LoggingEnabled_) {
-        return;
-    }
-
-    if (!incremental) {
-        ResponseInfos_.clear();
-    }
-    if (!info.empty()) {
-        ResponseInfos_.push_back(std::move(info));
-    }
+    RequestAnnotationState_ = ERequestAnnotationState::Flushed;
 }
 
 NLogging::TLoggingTagList* TServiceContextBase::GetRequestAnnotations()
 {
     YT_ASSERT(!Replied_);
-    if (Replied_ && TDispatcher::Get()->ShouldAlertOnMissingRequestInfo()) {
+    if (Replied_ && TDispatcher::Get()->ShouldAlertOnMissingRequestAnnotation()) {
         const auto& Logger = RpcServerLogger();
         YT_TLOG_ALERT("Request annotated after the context has been replied")
-            .With(MakeRequestInfoAlertTags());
+            .With(MakeRequestAnnotationAlertTags());
     }
 
     return LoggingEnabled_ ? &RequestLoggingTags_ : nullptr;
@@ -573,10 +558,10 @@ NLogging::TLoggingTagList* TServiceContextBase::GetRequestAnnotations()
 NLogging::TLoggingTagList* TServiceContextBase::GetResponseAnnotations()
 {
     YT_ASSERT(!Replied_);
-    if (Replied_ && TDispatcher::Get()->ShouldAlertOnMissingRequestInfo()) {
+    if (Replied_ && TDispatcher::Get()->ShouldAlertOnMissingRequestAnnotation()) {
         const auto& Logger = RpcServerLogger();
         YT_TLOG_ALERT("Response annotated after the context has been replied")
-            .With(MakeRequestInfoAlertTags());
+            .With(MakeRequestAnnotationAlertTags());
     }
 
     return LoggingEnabled_ ? &ResponseLoggingTags_ : nullptr;
@@ -853,6 +838,11 @@ IAsyncZeroCopyOutputStreamPtr TServiceContextWrapper::GetResponseAttachmentsStre
     return UnderlyingContext_->GetResponseAttachmentsStream();
 }
 
+std::optional<TAttachmentsOutputStreamStatistics> TServiceContextWrapper::GetResponseAttachmentsStreamStatistics()
+{
+    return UnderlyingContext_->GetResponseAttachmentsStreamStatistics();
+}
+
 NProto::TRequestHeader& TServiceContextWrapper::RequestHeader()
 {
     return UnderlyingContext_->RequestHeader();
@@ -863,19 +853,14 @@ bool TServiceContextWrapper::IsLoggingEnabled() const
     return UnderlyingContext_->IsLoggingEnabled();
 }
 
-void TServiceContextWrapper::SetRawRequestInfo(std::string info, bool incremental)
+void TServiceContextWrapper::CommitRequestAnnotations(bool flush)
 {
-    UnderlyingContext_->SetRawRequestInfo(std::move(info), incremental);
+    UnderlyingContext_->CommitRequestAnnotations(flush);
 }
 
-void TServiceContextWrapper::SuppressMissingRequestInfoCheck()
+void TServiceContextWrapper::SuppressMissingRequestAnnotationCheck()
 {
-    UnderlyingContext_->SuppressMissingRequestInfoCheck();
-}
-
-void TServiceContextWrapper::SetRawResponseInfo(std::string info, bool incremental)
-{
-    UnderlyingContext_->SetRawResponseInfo(std::move(info), incremental);
+    UnderlyingContext_->SuppressMissingRequestAnnotationCheck();
 }
 
 NLogging::TLoggingTagList* TServiceContextWrapper::GetRequestAnnotations()

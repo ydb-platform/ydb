@@ -114,8 +114,15 @@ void TBuildMasterSnapshotsCommand::DoExecute(ICommandContextPtr context)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void TGetMasterConsistentStateCommand::Register(TRegistrar /*registrar*/)
-{ }
+void TGetMasterConsistentStateCommand::Register(TRegistrar registrar)
+{
+    registrar.ParameterWithUniversalAccessor<std::optional<NHydra::TCausalTime>>(
+        "causal_time",
+        [] (TThis* command) -> auto& {
+            return command->Options.CausalTime;
+        })
+        .Optional(/*init*/ false);
+}
 
 void TGetMasterConsistentStateCommand::DoExecute(ICommandContextPtr context)
 {
@@ -131,6 +138,23 @@ void TGetMasterConsistentStateCommand::DoExecute(ICommandContextPtr context)
                     .Item("segment_id").Value(pair.second.SegmentId)
                 .EndMap();
         }));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TCaptureSequoiaSnapshotCutoffCommand::Register(TRegistrar /*registrar*/)
+{ }
+
+void TCaptureSequoiaSnapshotCutoffCommand::DoExecute(ICommandContextPtr context)
+{
+    auto cutoff = WaitFor(context->GetClient()->CaptureSequoiaSnapshotCutoff(Options))
+        .ValueOrThrow();
+
+    context->ProduceOutputValue(BuildYsonStringFluently()
+        .BeginMap()
+            .Item("master_causal_time").Value(cutoff.MasterCausalTime.Underlying())
+            .Item("ground_timestamp").Value(cutoff.GroundTimestamp.Underlying())
+        .EndMap());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

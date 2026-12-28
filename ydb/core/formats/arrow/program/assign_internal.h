@@ -4,6 +4,7 @@
 #include "kernel_logic.h"
 
 #include <yql/essentials/core/arrow_kernels/request/request.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -17,7 +18,7 @@ private:
 
     virtual NJson::TJsonValue DoDebugJson() const override;
 
-    virtual TConclusion<EExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
+    virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
 
     virtual TString DoGetSignalCategoryName() const override;
 
@@ -26,8 +27,8 @@ private:
         : TBase(std::move(input), std::move(output), EProcessorType::Calculation)
         , KernelLogic(kernelLogic)
         , Function(function) {
-        AFL_VERIFY(KernelLogic);
-        AFL_VERIFY(Function);
+        YDB_LOG_VERIFY_OR_THROW(KernelLogic);
+        YDB_LOG_VERIFY_OR_THROW(Function);
     }
 
     virtual bool IsAggregation() const override {

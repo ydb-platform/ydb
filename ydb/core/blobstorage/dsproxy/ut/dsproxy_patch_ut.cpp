@@ -6,9 +6,11 @@
 
 #include <ydb/core/blobstorage/dsproxy/dsproxy_patch.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
-#include <ydb/core/util/stlog.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
+
 #include <ydb/core/base/blobstorage_common.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace NKikimr {
@@ -18,10 +20,10 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcQuorumTest) {
     Y_UNIT_TEST(UsesTopologyAwareQuorum) {
         const TBlobStorageGroupInfo info(TErasureType::ErasureMirror3dc, 1, 3, 3);
 
-        UNIT_ASSERT(NVPatch::HasMirror3dcQuorum(info, 0b000000111)); // 1+1+1
-        UNIT_ASSERT(NVPatch::HasMirror3dcQuorum(info, 0b000011011)); // 2+2
-        UNIT_ASSERT(!NVPatch::HasMirror3dcQuorum(info, 0b000001011)); // 2+1
-        UNIT_ASSERT(!NVPatch::HasMirror3dcQuorum(info, 0b001001001)); // one realm only
+        UNIT_ASSERT(NVPatch::HasQuorum(info, 0, 0b000000111)); // 1+1+1
+        UNIT_ASSERT(NVPatch::HasQuorum(info, 0, 0b000011011)); // 2+2
+        UNIT_ASSERT(!NVPatch::HasQuorum(info, 0, 0b000001011)); // 2+1
+        UNIT_ASSERT(!NVPatch::HasQuorum(info, 0, 0b001001001)); // one realm only
     }
 
     Y_UNIT_TEST(PrefersOneReplicaFromEachRealm) {
@@ -30,17 +32,17 @@ Y_UNIT_TEST_SUITE(TVPatchMirror3dcQuorumTest) {
         // Realm 0: bits 0, 3; realm 1: bits 1, 4; realm 2: bit 2.
         constexpr ui32 available = 0b000011111; // 2+2+1
         constexpr ui32 expected = 0b000011100; // bits 2, 3, 4: 1+1+1
-        UNIT_ASSERT_VALUES_EQUAL(NVPatch::SelectMirror3dcQuorum(info, available), expected);
+        UNIT_ASSERT_VALUES_EQUAL(NVPatch::SelectMirror3dcQuorum(info, 0, available), expected);
     }
 
     Y_UNIT_TEST(FallsBackToTwoByTwo) {
         const TBlobStorageGroupInfo info(TErasureType::ErasureMirror3dc, 1, 3, 3);
 
         UNIT_ASSERT_VALUES_EQUAL(
-            NVPatch::SelectMirror3dcQuorum(info, 0b000011011),
+            NVPatch::SelectMirror3dcQuorum(info, 0, 0b000011011),
             0b000011011); // 2+2 available
         UNIT_ASSERT_VALUES_EQUAL(
-            NVPatch::SelectMirror3dcQuorum(info, 0b000001011),
+            NVPatch::SelectMirror3dcQuorum(info, 0, 0b000001011),
             0); // only 2+1 available
     }
 }
@@ -69,6 +71,7 @@ struct TTestArgs {
     TBlobStorageGroupType GType;
     ui32 MaskForCookieBruteForcing;
 
+    bool EnableVPatchForTesting = false;
     ui32 StatusFlags = 1;
     float ApproximateFreeSpaceShare = 0.1;
     TVector<TVector<ui64>> PartPlacement;
@@ -80,6 +83,7 @@ struct TTestArgs {
         }
         switch (GType.GetErasure()) {
         case TErasureType::Erasure4Plus2Block:
+        case TErasureType::Erasure8Plus2Block:
             for (ui64 idx = 0; idx < GType.TotalPartCount(); ++idx) {
                 PartPlacement[idx].push_back(idx + 1);
             }
@@ -296,12 +300,14 @@ NKikimrProto::EReplyStatus GetVPatchResultStatus(const TDSProxyEnv &env, const T
 
 enum class EMovedPatchCase {
     Ok,
+    MissingStatus,
     Error
 };
 
 TString ToString(EMovedPatchCase cs) {
     switch (cs) {
         CASE_TO_RETURN_STRING(EMovedPatchCase::Ok);
+        CASE_TO_RETURN_STRING(EMovedPatchCase::MissingStatus);
         CASE_TO_RETURN_STRING(EMovedPatchCase::Error);
     }
 }
@@ -312,6 +318,7 @@ NKikimrProto::EReplyStatus GetPatchResultStatus(EMovedPatchCase movedCase) {
     switch (movedCase) {
     case EMovedPatchCase::Ok:
         return NKikimrProto::OK;
+    case EMovedPatchCase::MissingStatus:
     case EMovedPatchCase::Error:
         return NKikimrProto::UNKNOWN;
     }
@@ -319,6 +326,7 @@ NKikimrProto::EReplyStatus GetPatchResultStatus(EMovedPatchCase movedCase) {
 
 NKikimrProto::EReplyStatus GetVMovedPatchResultStatus(EMovedPatchCase movedCase) {
     switch (movedCase) {
+    case EMovedPatchCase::MissingStatus:
     case EMovedPatchCase::Ok:
         return NKikimrProto::OK;
     case EMovedPatchCase::Error:
@@ -330,8 +338,7 @@ NKikimrProto::EReplyStatus GetVMovedPatchResultStatus(EMovedPatchCase movedCase)
 
 template <typename THandle, typename TEventHolder>
 void SendByHandle(TTestBasicRuntime &runtime, const THandle &oldHandle, TEventHolder &&ev) {
-    auto handle = std::make_unique<IEventHandle>(oldHandle->Sender, oldHandle->Recipient, ev.release(), oldHandle->Flags, oldHandle->Cookie);
-    runtime.Send(handle.release());
+    runtime.Send(IEventHandle::Create(oldHandle->Sender, oldHandle->Recipient, ev.release(), oldHandle->Flags, oldHandle->Cookie));
 }
 
 void ReceivePatchResult(TTestBasicRuntime &runtime, const TTestArgs &args, NKikimrProto::EReplyStatus status) {
@@ -358,7 +365,7 @@ void ConductGet(TTestBasicRuntime &runtime, const TTestArgs &args, ENaivePatchCa
 
     std::unique_ptr<TEvBlobStorage::TEvGetResult> getResult;
     if (resultStatus == NKikimrProto::OK) {
-        getResult = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, TGroupId::FromValue(args.CurrentGroupId));
+        getResult = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, TGroupId::FromValue(args.CurrentGroupId));
         if (naiveCase == ENaivePatchCase::ErrorOnGetItem) {
             getResult->Responses[0].Id = args.OriginalId;
             getResult->Responses[0].Status = NKikimrProto::ERROR;
@@ -368,7 +375,7 @@ void ConductGet(TTestBasicRuntime &runtime, const TTestArgs &args, ENaivePatchCa
             getResult->Responses[0].Status = NKikimrProto::OK;
         }
     } else {
-        getResult = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::ERROR, 0, TGroupId::FromValue(args.CurrentGroupId));
+        getResult = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::ERROR, 0, TGroupId::FromValue(args.CurrentGroupId));
     }
 
     SendByHandle(runtime, handle, std::move(getResult));
@@ -398,7 +405,7 @@ void ConductPut(TTestBasicRuntime &runtime, const TTestArgs &args, ENaivePatchCa
     TString patchedBuffer = MakePatchedBuffer(args);
     UNIT_ASSERT_VALUES_EQUAL(put->Buffer.ExtractUnderlyingContainerOrCopy<TString>(), patchedBuffer);
 
-    std::unique_ptr<TEvBlobStorage::TEvPutResult> putResult = std::make_unique<TEvBlobStorage::TEvPutResult>(
+    std::unique_ptr<TEvBlobStorage::TEvPutResult> putResult = NActors::MakeEventUnique<TEvBlobStorage::TEvPutResult>(
             resultStatus, args.PatchedId, args.StatusFlags, TGroupId::FromValue(args.CurrentGroupId), args.ApproximateFreeSpaceShare);
     SendByHandle(runtime, handle, std::move(putResult));
     CTEST << "ConductPut: Finish\n";
@@ -502,7 +509,8 @@ void ConductFailedVPatch(TTestBasicRuntime &runtime, const TDSProxyEnv &env, con
 }
 
 
-void ConductVMovedPatch(TTestBasicRuntime &runtime, const TTestArgs &args, EMovedPatchCase movedCase) {
+void ConductVMovedPatch(TTestBasicRuntime &runtime, const TTestArgs &args, EMovedPatchCase movedCase,
+        TActorId patchActorId = {}) {
     CTEST << "ConductVMovedPatch: Start MovedPatchCase: " << ToString(movedCase) << Endl;
     NKikimrProto::EReplyStatus resultStatus = GetVMovedPatchResultStatus(movedCase);
     TAutoPtr<IEventHandle> handle;
@@ -526,16 +534,22 @@ void ConductVMovedPatch(TTestBasicRuntime &runtime, const TTestArgs &args, EMove
             resultStatus, args.OriginalId, args.PatchedId, vDiskId, expectedCookie, oos,
             TAppData::TimeProvider->Now(), 0, &vPatchRecord, nullptr, nullptr, nullptr, 0, TString());
 
-    SendByHandle(runtime, handle, std::move(vPatchResult));
+    if (movedCase == EMovedPatchCase::MissingStatus) {
+        // BS_QUEUE rejects a reply without status, so it goes straight to the request actor
+        vPatchResult->Record.ClearStatus();
+        runtime.Send(IEventHandle::Create(patchActorId, handle->Recipient, vPatchResult.release(), 0, expectedCookie));
+    } else {
+        SendByHandle(runtime, handle, std::move(vPatchResult));
+    }
     CTEST << "ConductVMovedPatch: Finish\n";
 }
 
 void ConductMovedPatch(TTestBasicRuntime &runtime, const TDSProxyEnv &env, const TTestArgs &args,
-        EMovedPatchCase movedCase)
+        EMovedPatchCase movedCase, TActorId patchActorId)
 {
     CTEST << "ConductMovedPatch: Start MovedPatchCase: " << ToString(movedCase) << Endl;
     ConductFailedVPatch(runtime, env, args);
-    ConductVMovedPatch(runtime, args, movedCase);
+    ConductVMovedPatch(runtime, args, movedCase, patchActorId);
     NKikimrProto::EReplyStatus resultStatus = GetPatchResultStatus(movedCase);
     if (resultStatus == NKikimrProto::UNKNOWN) {
         ConductNaivePatch(runtime, args, ENaivePatchCase::Ok);
@@ -593,11 +607,11 @@ TEvBlobStorage::TEvPatch::TPtr CreatePatch(TTestBasicRuntime &runtime, const TDS
         diffs[diffIdx].Buffer = diff.Buffer;
     }
     TInstant deadline = runtime.GetCurrentTime() + TDuration::Seconds(5);
-    std::unique_ptr<TEvBlobStorage::TEvPatch> patch = std::make_unique<TEvBlobStorage::TEvPatch>(
+    std::unique_ptr<TEvBlobStorage::TEvPatch> patch = NActors::MakeEventUnique<TEvBlobStorage::TEvPatch>(
             args.OriginalGroupId, args.OriginalId, args.PatchedId, args.MaskForCookieBruteForcing, std::move(diffs),
             args.Diffs.size(), deadline);
     TEvBlobStorage::TEvPatch::TPtr ev(static_cast<TEventHandle<TEvBlobStorage::TEvPatch>*>(
-            new IEventHandle(env.FakeProxyActorId, env.FakeProxyActorId, patch.release())));
+            IEventHandle::Create(env.FakeProxyActorId, env.FakeProxyActorId, patch.release())));
     return ev;
 }
 
@@ -614,9 +628,9 @@ void RunMovedPatchTest(TTestBasicRuntime &runtime, const TTestArgs &args, EMoved
     TDSProxyEnv env;
     env.Configure(runtime, args.GType, args.CurrentGroupId, 0, TBlobStorageGroupInfo::EEM_NONE);
     TEvBlobStorage::TEvPatch::TPtr patch = CreatePatch(runtime, env, args);
-    std::unique_ptr<IActor> patchActor = env.CreatePatchRequestActor(patch, true);
-    runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, env.FakeProxyActorId);
-    ConductMovedPatch(runtime, env, args, movedCase);
+    std::unique_ptr<IActor> patchActor = env.CreatePatchRequestActor(patch, true, args.EnableVPatchForTesting);
+    const TActorId patchActorId = runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, env.FakeProxyActorId);
+    ConductMovedPatch(runtime, env, args, movedCase, patchActorId);
 }
 
 void RunVPatchTest(TTestBasicRuntime &runtime, const TTestArgs &args, EVPatchCase vpatchCase) {
@@ -661,7 +675,15 @@ class TMirror3dcVPatchActorTest {
     TDSProxyEnv Env;
     TActorId PatchActorId;
 
-    void SendFoundParts(ui32 availableMask) {
+    // BS_QUEUE rejects replies without status and drops duplicates, so malformed replies go straight to the request actor
+    template <typename TRequest, typename TReply>
+    void SendToPatchActor(const TRequest& request, std::unique_ptr<TReply> reply) {
+        Runtime.Send(IEventHandle::Create(PatchActorId, request->Recipient, reply.release(), 0,
+            request->Get()->Record.GetCookie()));
+    }
+
+    void SendFoundParts(ui32 availableMask,
+            std::function<void(NKikimrBlobStorage::TEvVPatchFoundParts&)> change = {}) {
         for (ui32 vdiskIdx = 0; vdiskIdx < Args.GType.BlobSubgroupSize(); ++vdiskIdx) {
             auto start = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVPatchStart>({Env.VDisks[vdiskIdx]});
             auto& record = start->Get()->Record;
@@ -678,7 +700,12 @@ class TMirror3dcVPatchActorTest {
             if (availableMask & ui32{1} << subgroupIdx) {
                 foundParts->AddPart(subgroupIdx % 3 + 1);
             }
-            SendByHandle(Runtime, start, std::move(foundParts));
+            if (change && !vdiskIdx) {
+                change(foundParts->Record);
+                SendToPatchActor(start, std::move(foundParts));
+            } else {
+                SendByHandle(Runtime, start, std::move(foundParts));
+            }
         }
     }
 
@@ -704,28 +731,58 @@ class TMirror3dcVPatchActorTest {
         return result;
     }
 
-    void SendResult(const TEvBlobStorage::TEvVPatchDiff::TPtr& diff, NKikimrProto::EReplyStatus status) {
+    void SendResult(const TEvBlobStorage::TEvVPatchDiff::TPtr& diff, NKikimrProto::EReplyStatus status,
+            std::function<void(NKikimrBlobStorage::TEvVPatchResult&)> change = {}) {
         auto& record = diff->Get()->Record;
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
         auto result = std::make_unique<TEvBlobStorage::TEvVPatchResult>(status, Args.OriginalId, Args.PatchedId,
             vdisk, record.GetCookie(), Runtime.GetCurrentTime(), &record, nullptr, nullptr, nullptr, 0);
         result->SetStatusFlagsAndFreeSpace(Args.StatusFlags, Args.ApproximateFreeSpaceShare);
-        SendByHandle(Runtime, diff, std::move(result));
+        if (change) {
+            change(result->Record);
+            SendToPatchActor(diff, std::move(result));
+        } else {
+            SendByHandle(Runtime, diff, std::move(result));
+        }
     }
 
 public:
-    TMirror3dcVPatchActorTest() {
+    TMirror3dcVPatchActorTest(const TVector<EMirror3dcFailRealmState>& realms = {},
+            EMirror3dcGroupState groupState = NKikimrBlobStorage::TGroupState::NORMAL) {
         Args.MakeDefault(TErasureType::ErasureMirror3dc);
         SetLogPriorities(Runtime);
         SetupRuntime(Runtime);
-        Env.Configure(Runtime, Args.GType, Args.CurrentGroupId, 0, TBlobStorageGroupInfo::EEM_NONE);
+        Env.Configure(Runtime, Args.GType, Args.CurrentGroupId, 0, TBlobStorageGroupInfo::EEM_NONE,
+            DormantTimeoutDefaultControl, false, realms, groupState);
     }
 
-    TDiffEvents Start(ui32 availableMask) {
+    void StartActor() {
         auto patch = CreatePatch(Runtime, Env, Args);
         auto patchActor = Env.CreatePatchRequestActor(patch, true, true);
         PatchActorId = Runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, Env.FakeProxyActorId);
+    }
 
+    void CheckInvalidFoundParts(auto change) {
+        StartActor();
+        SendFoundParts(0b111, change);
+        CompleteFallback();
+    }
+
+    void CheckInvalidDiff(auto change) {
+        auto events = Start(0b111);
+        SendResult(events.Selected.front(), NKikimrProto::OK, change);
+        CompleteFallback();
+    }
+
+    void CheckDuplicateDiff() {
+        auto events = Start(0b111);
+        SendResult(events.Selected.front(), NKikimrProto::OK);
+        SendResult(events.Selected.front(), NKikimrProto::OK, [](auto&) {});
+        CompleteFallback();
+    }
+
+    TDiffEvents Start(ui32 availableMask) {
+        StartActor();
         SendFoundParts(availableMask);
         return CollectDiffEvents(availableMask);
     }
@@ -754,9 +811,56 @@ public:
     void CompleteFallback() {
         ConductFallbackPatch(Runtime, Args);
     }
+
+    void CheckNonNormalPatch(bool enableVPatchForTesting) {
+        auto patch = CreatePatch(Runtime, Env, Args);
+        auto patchActor = Env.CreatePatchRequestActor(patch, true, enableVPatchForTesting);
+        PatchActorId = Runtime.Register(patchActor.release(), 0, 0, TMailboxType::Simple, 0, Env.FakeProxyActorId);
+        ConductNaivePatch(Runtime, Args, ENaivePatchCase::Ok);
+        UNIT_ASSERT(!Runtime.FindActor(PatchActorId));
+    }
 };
 
 Y_UNIT_TEST_SUITE(TVPatchMirror3dcActorTest) {
+    Y_UNIT_TEST(MalformedPatchRepliesFallBack) {
+        auto check = [](auto change) {
+            TMirror3dcVPatchActorTest().CheckInvalidFoundParts(change);
+            TMirror3dcVPatchActorTest().CheckInvalidDiff(change);
+        };
+        check([](auto& r) { r.ClearCookie(); });
+        check([](auto& r) { r.ClearStatus(); });
+        check([](auto& r) { r.SetCookie(9); });
+        check([](auto& r) { r.SetCookie(256); });
+        for (ui32 part : {0, 4, 256}) {
+            TMirror3dcVPatchActorTest().CheckInvalidFoundParts([part](auto& r) { r.AddOriginalParts(part); });
+        }
+        TMirror3dcVPatchActorTest().CheckDuplicateDiff();
+    }
+
+    Y_UNIT_TEST(NonNormalRealmsRespectWritePolicy) {
+        for (int value = NKikimrBlobStorage::TGroupState::EState_MIN; value <= NKikimrBlobStorage::TGroupState::EState_MAX; ++value) {
+            const auto state = static_cast<EMirror3dcGroupState>(value);
+            if (state == NKikimrBlobStorage::TGroupState::NORMAL) {
+                continue;
+            }
+            auto realms = *GetMirror3dcRealmStates(state);
+            do {
+                // Exercise both VPatch and VMovedPatch entry paths.
+                for (const bool enableVPatchForTesting : {false, true}) {
+                    TMirror3dcVPatchActorTest test({realms.begin(), realms.end()}, state);
+                    test.CheckNonNormalPatch(enableVPatchForTesting);
+                }
+            } while (std::next_permutation(realms.begin(), realms.end()));
+        }
+    }
+
+    Y_UNIT_TEST(MixedNormalRealmsKeepVPatch) {
+        TMirror3dcVPatchActorTest test({NKikimrBlobStorage::TDataCenterState::INCLUDED, NKikimrBlobStorage::TDataCenterState::INCLUDED, NKikimrBlobStorage::TDataCenterState::INCLUDED});
+        const auto events = test.Start(0b000000111);
+        UNIT_ASSERT_VALUES_EQUAL(events.SelectedMask, 0b000000111);
+        test.CompleteSuccessfully(events);
+    }
+
     Y_UNIT_TEST(SelectsOneReplicaFromEachRealm) {
         TMirror3dcVPatchActorTest test;
         const auto events = test.Start(0b000000111); // 1+1+1
@@ -797,10 +901,11 @@ Y_UNIT_TEST_SUITE(TDSProxyPatchTest) {
 template <typename ECase>
 void RunGeneralTest(void(*runner)(TTestBasicRuntime &runtime, const TTestArgs &args, ECase testCase),
         TErasureType::TErasureType::EErasureSpecies erasure,
-        ECase testCase)
+        ECase testCase, bool enableVPatchForTesting = false)
 {
     TTestArgs args;
     args.MakeDefault(erasure, true);
+    args.EnableVPatchForTesting = enableVPatchForTesting;
     TTestBasicRuntime runtime(1, false);
     SetLogPriorities(runtime);
     SetupRuntime(runtime);
@@ -850,8 +955,14 @@ void RunGeneralTest(void(*runner)(TTestBasicRuntime &runtime, const TTestArgs &a
 //    Y_UNIT_TEST_VPATCH(DeadGroupInStart, erasure)
 //    Y_UNIT_TEST_VPATCH(ErrorDuringVPatchDiff, erasure)
 
+    Y_UNIT_TEST_MOVED(MissingStatus, Erasure4Plus2Block)
     Y_UNIT_TEST_PATCH_PACK(ErasureNone)
     Y_UNIT_TEST_PATCH_PACK(Erasure4Plus2Block)
+    Y_UNIT_TEST_PATCH_PACK(Erasure8Plus2Block)
+
+    Y_UNIT_TEST(MovedFallbackBlock82WithFastPathEnabled) {
+        RunGeneralTest(RunMovedPatchTest, TErasureType::Erasure8Plus2Block, EMovedPatchCase::Ok, true);
+    }
     Y_UNIT_TEST_PATCH_PACK(ErasureMirror3dc)
 
 }
@@ -943,7 +1054,6 @@ EFaultToleranceCase GetFaultToleranceCaseForBlock4Plus2(const TDSProxyEnv &env, 
 EFaultToleranceCase GetFaultToleranceCaseForMirror3dc(const TDSProxyEnv &env, const TTestArgs &args) {
     UNIT_ASSERT_VALUES_EQUAL(args.PartPlacement.size(), args.ErrorVDisks.size());
     UNIT_ASSERT_VALUES_EQUAL(args.PartPlacement.size(), env.Info->Type.BlobSubgroupSize());
-    TSubgroupPartLayout layout;
     constexpr ui32 dcCnt = 3;
     ui32 replInDc[dcCnt] = {0, 0, 0};
     for (ui32 vdiskIdx = 0; vdiskIdx < env.Info->Type.BlobSubgroupSize(); ++vdiskIdx) {

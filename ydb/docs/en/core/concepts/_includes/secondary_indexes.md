@@ -25,7 +25,7 @@ You can copy the contents of columns into the index (covering index), which elim
 
 ## Unique secondary index {#unique}
 
-This type of index implements the semantics of a unique value in a column or set of columns, and, like other indexes, allows efficient point reads on the set of indexed columns. {{ ydb-short-name }} uses it to perform additional checks to ensure that each unique value of the indexed columns appears in the table no more than once. If a modifying query violates this constraint, it is aborted with the status `PRECONDITION_FAILED`. Therefore, user code must be prepared to handle this status.
+A unique secondary index supports efficient point reads and prevents different rows from having the same index key when all key columns are non-null. If any key column contains `NULL`, the uniqueness check skips that key. This rule also applies to an index on multiple columns. A write that violates the uniqueness constraint fails with `PRECONDITION_FAILED`.
 
 A unique secondary index is a synchronous index, so from a transactional perspective, its update process is the same as that of the [synchronous secondary index](#sync) described above.
 
@@ -39,7 +39,7 @@ Unlike traditional secondary indexes, which optimize equality or range search, v
 
 [Full-text index](../../dev/fulltext-indexes.md) is a special type of secondary index.
 
-Unlike traditional secondary indexes, which optimize search by equality or range, full-text indexes allow scalable text search for words and phrases (and when using [N-grams](https://en.wikipedia.org/wiki/N-gram), also for substrings). See also: [Full-text search](../query_execution/fulltext_search.md).
+Unlike traditional secondary indexes, which optimize search by equality or range, full-text indexes allow scalable text search for words and combinations of words (and when using [N-grams](https://en.wikipedia.org/wiki/N-gram), also for substrings). See also: [Full-text search](../query_execution/fulltext_search.md).
 
 ## JSON-index {#json}
 
@@ -54,6 +54,16 @@ JSON indexes allow you to speed up predicates with the [JSON_EXISTS](../../yql/r
 ## Online creation of a secondary index {#index-add}
 
 In {{ ydb-short-name }}, you can create a secondary index and delete an existing secondary index without stopping service. You can create only one index at a time for a single table.
+
+{% if feature_flags.enable_online_add_unique_index == false %}
+{% note warning "Experimental feature" %}
+
+This feature is under development and is disabled by default by the [`enable_online_add_unique_index`](../../reference/configuration/feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters. [Learn more](../../reference/configuration/feature_flags.md#experimental).
+
+{% endnote %}
+{% endif %}
+
+A [unique secondary index](#unique) can also be created online without blocking writes. Building it is more complex because it requires checking the uniqueness of the indexed column values in addition to populating the index.
 
 The online index creation operation consists of the following steps:
 
@@ -74,7 +84,7 @@ Possible impact on user transactions:
 
 {% note info %}
 
-The data write speed is chosen to minimize the impact of the write process on user transactions. To control the speed, configure limits for the corresponding queue of the [resource broker](../../reference/configuration/resource_broker_config.md#resource-broker-config).
+The data write speed is chosen to minimize the impact of the write process on user transactions. To control the speed, configure limits for the corresponding queue of the [resource broker](../../reference/configuration/resource_broker_config.md).
 
 {% endnote %}
 

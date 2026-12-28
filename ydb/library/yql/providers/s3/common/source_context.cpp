@@ -76,7 +76,7 @@ void TSourceContext::Sub(ui64 delta) {
     if (TaskQueueDataSize) {
         TaskQueueDataSize->Sub(delta);
     }
-    if (Value.load() * 4 < Limit * 3) { // l.eq.t 75%
+    if (Value.load() * 4 < Limit * 3) {   // l.eq.t 75%
         Notify();
     }
 }
@@ -88,7 +88,7 @@ void TSourceContext::Notify() {
         if (!Producers.empty()) {
             size = Producers.size();
             for (auto producer : Producers) {
-                ActorSystem->Send(new NActors::IEventHandle(producer, NActors::TActorId{}, new TEvS3Provider::TEvContinue()));
+                ActorSystem->Send(NActors::IEventHandle::Create(producer, NActors::TActorId{}, NActors::NewEvent<TEvS3Provider::TEvContinue>()));
             }
             Producers.clear();
         }
@@ -130,4 +130,4 @@ void TSourceContext::UpdateProgress(ui64 deltaDownloadedBytes, ui64 deltaDecoded
     DecodedRows += deltaDecodedRows;
 }
 
-} // namespace NYql::NDq
+}   // namespace NYql::NDq

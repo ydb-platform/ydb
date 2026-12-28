@@ -2,6 +2,7 @@ import abc
 import logging
 import enum
 import functools
+import weakref
 from typing import (
     Any,
     Awaitable,
@@ -9,7 +10,10 @@ from typing import (
     Iterable,
     Optional,
     TYPE_CHECKING,
+    TypeVar,
     Union,
+    Callable,
+    cast,
     overload,
 )
 
@@ -20,6 +24,7 @@ from .. import (
 from ..observability.tracing import SpanName, create_ydb_span, span_finish_callback
 from .._grpc.grpcwrapper import ydb_topic as _ydb_topic
 from .._grpc.grpcwrapper import ydb_query as _ydb_query
+from .._grpc.grpcwrapper.ydb_query_public_types import VirtualTimestamp
 from ..connection import _RpcState as RpcState
 from .._typing import DriverT
 
@@ -32,6 +37,7 @@ if TYPE_CHECKING:
     from ..aio.driver import Driver as AsyncDriver
 
 logger = logging.getLogger(__name__)
+CallableT = TypeVar("CallableT", bound=Callable[..., Any])
 
 
 class QueryTxStateEnum(enum.Enum):
@@ -77,7 +83,7 @@ class QueryTxStateHelper(abc.ABC):
         return len(cls._VALID_TRANSITIONS[state]) == 0
 
 
-def reset_tx_id_handler(func):
+def reset_tx_id_handler(func: CallableT) -> CallableT:
     @functools.wraps(func)
     def decorator(rpc_state, response_pb, session: "BaseQuerySession", tx_state: "QueryTxState", *args, **kwargs):
         try:
@@ -87,7 +93,7 @@ def reset_tx_id_handler(func):
             tx_state.tx_id = None
             raise
 
-    return decorator
+    return cast(CallableT, decorator)
 
 
 class QueryTxState:
@@ -188,10 +194,16 @@ def wrap_tx_commit_response(
     tx_state: QueryTxState,
     tx: "BaseQueryTxContext",
 ) -> "BaseQueryTxContext":
-    message = _ydb_query.CommitTransactionResponse.from_proto(response_pb)
+    config = session._driver_config
+    message = _ydb_query.CommitTransactionResponse.from_proto(
+        response_pb,
+        database=getattr(config, "database", None),
+        endpoint=getattr(config, "endpoint", None),
+    )
     if message.status is not None:
         issues._process_response(message.status)
     tx_state._change_state(QueryTxStateEnum.COMMITTED)
+    tx._commit_timestamp = message.commit_timestamp
     return tx
 
 
@@ -244,6 +256,7 @@ class BaseQueryTxContext(base.CallbackHandler, Generic[DriverT]):
         self._prev_stream = None
         self._external_error = None
         self._last_query_stats = None
+        self._commit_timestamp: Optional[VirtualTimestamp] = None
 
     @property
     def _driver_config(self):
@@ -270,6 +283,11 @@ class BaseQueryTxContext(base.CallbackHandler, Generic[DriverT]):
     @property
     def last_query_stats(self):
         return self._last_query_stats
+
+    @property
+    def commit_timestamp(self) -> Optional[VirtualTimestamp]:
+        """Commit timestamp, if a StrictSerializableRW write committed successfully."""
+        return self._commit_timestamp
 
     def _tx_identity(self) -> _ydb_topic.TransactionIdentity:
         if not self.tx_id:
@@ -445,6 +463,7 @@ class BaseQueryTxContext(base.CallbackHandler, Generic[DriverT]):
             arrow_format_settings=arrow_format_settings,
             concurrent_result_sets=concurrent_result_sets,
             pool_id=pool_id,
+            type_mapping=getattr(self.session._driver_config, "type_mapping", None),
         )
 
         return self._driver(
@@ -454,6 +473,33 @@ class BaseQueryTxContext(base.CallbackHandler, Generic[DriverT]):
             settings=settings,
             preferred_endpoint=self.session._endpoint_key,
         )
+
+    def _query_stream_callbacks(self, commit_tx: Optional[bool]):
+        # The transaction owns the stream for draining. A strong reference back
+        # would defer RPC cleanup to cyclic GC, possibly under a gRPC lock.
+        tx_ref = weakref.ref(self)
+        session = self.session
+        timestamp_tracker = base.CommitTimestampTracker(session) if commit_tx else None
+
+        def wrap_response(resp):
+            result = base.wrap_execute_query_response(
+                rpc_state=None,
+                response_pb=resp,
+                session=session,
+                tx=tx_ref(),
+                commit_tx=commit_tx,
+                settings=session._settings,
+            )
+            if timestamp_tracker is not None:
+                timestamp_tracker.observe(resp)
+            return result
+
+        def finish_commit_timestamp():
+            tx = tx_ref()
+            if tx is not None and timestamp_tracker is not None:
+                tx._commit_timestamp = timestamp_tracker.commit_timestamp
+
+        return wrap_response, finish_commit_timestamp if commit_tx else None
 
     def _move_to_beginned(self, tx_id: str) -> None:
         if self._tx_state._should_skip(QueryTxStateEnum.BEGINED) or not tx_id:
@@ -677,17 +723,12 @@ class QueryTxContext(BaseQueryTxContext["SyncDriver"]):
                 settings=settings,
                 pool_id=pool_id,
             )
+        wrap_response, on_complete = self._query_stream_callbacks(commit_tx)
         self._prev_stream = base.SyncResponseContextIterator(
             stream_it,
-            lambda resp: base.wrap_execute_query_response(
-                rpc_state=None,
-                response_pb=resp,
-                session=self.session,
-                tx=self,
-                commit_tx=commit_tx,
-                settings=self.session._settings,
-            ),
+            wrap_response,
             on_error=self.session._on_execute_stream_error,
             on_finish=span_finish_callback(span),
+            on_complete=on_complete,
         )
         return self._prev_stream

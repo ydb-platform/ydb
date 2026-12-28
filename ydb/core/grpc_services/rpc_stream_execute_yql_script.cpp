@@ -10,7 +10,7 @@
 #include <ydb/core/grpc_services/base/flow_control.h>
 #include <ydb/core/grpc_services/grpc_integrity_trails.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
-#include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/common/events/stream.h>
 
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
@@ -119,11 +119,11 @@ public:
         auto as = TActivationContext::ActorSystem();
 
         RequestPtr()->SetFinishAction([selfId, as]() {
-            as->Send(selfId, new TEvents::TEvWakeup(EStreamRpcWakeupTag::ClientLostTag));
+            as->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>(EStreamRpcWakeupTag::ClientLostTag));
         });
 
         RequestPtr()->SetStreamingNotify([selfId, as](size_t left) {
-            as->Send(selfId, new TRpcServices::TEvGrpcNextReply(left));
+            as->Send(selfId, NActors::NewEvent<TRpcServices::TEvGrpcNextReply>(left));
         });
 
         Proceed(ctx);
@@ -136,7 +136,7 @@ private:
             HFunc(NKqp::TEvKqp::TEvDataQueryStreamPart, Handle);
             HFunc(TRpcServices::TEvGrpcNextReply, Handle);
             HFunc(NKqp::TEvKqp::TEvQueryResponse, Handle);
-            HFunc(NKqp::TEvKqpExecuter::TEvStreamData, Handle);
+            HFunc(NKqp::TEvKqpExecuterStreamData, Handle);
             // Overide default forget action which terminate this actor on client disconnect
             hFunc(TRpcServices::TEvForgetOperation, HandleForget);
             default: {
@@ -176,7 +176,7 @@ private:
             .SetUseCancelAfter(false)
             .SetSyntax(req->syntax());
 
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>(
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>(
             NKikimrKqp::QUERY_ACTION_EXECUTE,
             NKikimrKqp::QUERY_TYPE_SQL_SCRIPT_STREAMING,
             SelfId(),
@@ -192,7 +192,7 @@ private:
             settings
         );
 
-        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release())) {
+        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.release(), 0, 0, Request_->GetWilsonTraceId())) {
             return ReplyFinishStream("Couldn't send request to KqpProxy");
         }
     }
@@ -255,7 +255,7 @@ private:
     }
 
     // From TKqpScanQueryStreamRequestHandler
-    void Handle(NKqp::TEvKqpExecuter::TEvStreamData::TPtr& ev, const TActorContext& ctx) {
+    void Handle(NKqp::TEvKqpExecuterStreamData::TPtr& ev, const TActorContext& ctx) {
         if (GatewayRequestHandlerActorId_ != ev->Sender) {
             ++ResultsReceived_;
             GatewayRequestHandlerActorId_ = ev->Sender;
@@ -284,7 +284,7 @@ private:
             {"actorId", ev->Sender},
             {"queue", FlowControl_.QueueSize()});
 
-        auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(ev->Get()->Record.GetSeqNo(), ev->Get()->Record.GetChannelId());
+        auto resp = MakeHolder<NKqp::TEvKqpExecuterStreamDataAck>(ev->Get()->Record.GetSeqNo(), ev->Get()->Record.GetChannelId());
         resp->Record.SetFreeSpace(freeSpaceBytes);
 
         ctx.Send(ev->Sender, resp.Release());
@@ -306,8 +306,7 @@ private:
                 return SendDataQueryResultPart(ctx);
             } else {
                 // Send ack to gateway request handler actor
-                auto resp = MakeHolder<NKqp::TEvKqp::TEvDataQueryStreamPartAck>();
-                ctx.Send(GatewayRequestHandlerActorId_, resp.Release());
+                ctx.Send(GatewayRequestHandlerActorId_, NActors::NewEvent<NKqp::TEvKqp::TEvDataQueryStreamPartAck>());
                 DataQueryStreamContext.Reset();
                 return;
             }
@@ -326,7 +325,7 @@ private:
                     {"freeSpaceBytes", freeSpaceBytes},
                     {"actorId", GatewayRequestHandlerActorId_});
 
-                auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(*LastSeqNo_, 0);
+                auto resp = MakeHolder<NKqp::TEvKqpExecuterStreamDataAck>(*LastSeqNo_, 0);
                 resp->Record.SetFreeSpace(freeSpaceBytes);
 
                 ctx.Send(GatewayRequestHandlerActorId_, resp.Release());
@@ -375,7 +374,7 @@ private:
             {"selfId", this->SelfId()},
             {"timeout", timeout});
 
-        auto *ev = new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup(EStreamRpcWakeupTag::ClientTimeoutTag));
+        auto *ev = IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(EStreamRpcWakeupTag::ClientTimeoutTag));
         ClientTimeoutTimerCookieHolder_.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, timeout, ev, 0, ClientTimeoutTimerCookieHolder_.Get());
     }

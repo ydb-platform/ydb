@@ -4,6 +4,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/fast_path_service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/mon_page/mon_render.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/mon_page/mon_util.h>
 
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/core/mon.h>
@@ -46,6 +47,9 @@ std::optional<EChaosMode> ParseChaosMode(TStringBuf action)
     }
     if (action == "enable") {
         return EChaosMode::Enabled;
+    }
+    if (action == "lose_write_replies") {
+        return EChaosMode::WriteRepliesLost;
     }
     return std::nullopt;
 }
@@ -289,6 +293,8 @@ bool TPartitionActor::OnRenderAppHtmlPage(
 
     TMonPageData data{
         .Page = page,
+        .SelectedDDiskBalanceStrategy =
+            ParseDDiskBalanceStrategy(cgi.Get("strategy")),
         .TabletInfo = MakeMonTabletInfo(),
         .SelectedDbg = ParseSelectedDbg(cgi),
         .SelectedVChunk = ParseSelectedVChunk(cgi),
@@ -304,6 +310,51 @@ bool TPartitionActor::OnRenderAppHtmlPage(
             ev->Sender,
             new NMon::TEvRemoteHttpInfoRes(
                 RenderMonPage(data, VChunkConfigs, TouchedVChunks)));
+        return true;
+    }
+
+    const bool isBalancePage =
+        page == EMonPage::Overview ||
+        (page == EMonPage::Dbg && data.SelectedDbg.has_value());
+    if (isBalancePage && cgi.Get("action") == "balance" &&
+        ev->Get()->GetMethod() == HTTP_METHOD_POST)
+    {
+        ui32 from = 0;
+        ui32 to = 0;
+        bool requested = false;
+        const bool hasValidRange =
+            cgi.Has("from") && cgi.Has("to") &&
+            TryFromString(cgi.Get("from"), from) &&
+            TryFromString(cgi.Get("to"), to) && from < to &&
+            to <= data.TabletInfo.VolumeDirectBlockGroupCount;
+        const bool isSelectedDbgRange =
+            page != EMonPage::Dbg ||
+            (from == *data.SelectedDbg && to == from + 1);
+        if (hasValidRange && isSelectedDbgRange) {
+            for (ui32 i = from; i < to; ++i) {
+                if (auto dbg = FastPathService->GetDirectBlockGroup(i)) {
+                    dbg->BalanceDDisks(data.SelectedDDiskBalanceStrategy);
+                    requested = true;
+                }
+            }
+        }
+
+        TStringBuilder querySuffix;
+        if (page == EMonPage::Dbg) {
+            querySuffix << "&dbg=" << *data.SelectedDbg;
+        }
+        querySuffix << "&strategy="
+                    << DDiskBalanceStrategyParam(
+                           data.SelectedDDiskBalanceStrategy);
+
+        ctx.Send(
+            ev->Sender,
+            new NMon::TEvRemoteHttpInfoRes(MakeRedirectResponse(
+                TabletID(),
+                PageParam(page),
+                requested ? "DDisk balancing requested."
+                          : "Invalid DDisk balancing request.",
+                querySuffix)));
         return true;
     }
 
@@ -446,6 +497,41 @@ bool TPartitionActor::OnRenderAppHtmlPage(
         reply << "<meta http-equiv='refresh' content='0; ?TabletID="
               << TabletID() << "&page=dbg&dbg=" << *data.SelectedDbg << "'/>";
         ctx.Send(ev->Sender, new NMon::TEvRemoteHttpInfoRes(reply));
+        return true;
+    }
+
+    // The "Remove" button of a host. POST only: link prefetching must not
+    // remove hosts. The DBG validates the removal itself.
+    if (page == EMonPage::Dbg && data.SelectedDbg &&
+        cgi.Get("action") == "removehost" &&
+        ev->Get()->GetMethod() == HTTP_METHOD_POST)
+    {
+        ui32 host = 0;
+        const bool hasValidHost = cgi.Has("host") &&
+                                  TryFromString(cgi.Get("host"), host) &&
+                                  host < MaxHostCount;
+        auto dbg = FastPathService->GetDirectBlockGroup(*data.SelectedDbg);
+        const bool requested = hasValidHost && dbg;
+        if (requested) {
+            LOG_INFO(
+                ctx,
+                NKikimrServices::NBS_PARTITION,
+                "%s Mon page requested RemoveHost dbgId=%u hostIndex=%s",
+                LogTitle.GetWithTime().c_str(),
+                *data.SelectedDbg,
+                PrintHostIndex(static_cast<THostIndex>(host)).c_str());
+
+            dbg->RequestRemoveHost(static_cast<THostIndex>(host));
+        }
+
+        ctx.Send(
+            ev->Sender,
+            new NMon::TEvRemoteHttpInfoRes(MakeRedirectResponse(
+                TabletID(),
+                "dbg",
+                requested ? "Remove host requested."
+                          : "Invalid remove host request.",
+                TStringBuilder() << "&dbg=" << *data.SelectedDbg)));
         return true;
     }
 

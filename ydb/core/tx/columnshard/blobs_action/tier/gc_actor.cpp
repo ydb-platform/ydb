@@ -1,4 +1,5 @@
 #include "gc_actor.h"
+#include "object_key.h"
 
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 
@@ -7,7 +8,7 @@
 namespace NKikimr::NOlap::NBlobOperations::NTier {
 
 void TGarbageCollectionActor::Handle(NWrappers::NExternalStorage::TEvDeleteObjectResponse::TPtr& ev) {
-    AFL_VERIFY(ev->Get()->Key);
+    YDB_LOG_VERIFY(ev->Get()->Key);
     const TString& key = *ev->Get()->Key;
 
     if (!ev->Get()->IsSuccess()) {
@@ -33,7 +34,8 @@ void TGarbageCollectionActor::Handle(NWrappers::NExternalStorage::TEvDeleteObjec
                 {"exception", error.GetExceptionName()},
                 {"message", error.GetMessage()},
                 {"key", key});
-            Schedule(delay, new NWrappers::NExternalStorage::TEvDeleteObjectRequest(Aws::S3::Model::DeleteObjectRequest().WithKey(key)));
+            Schedule(delay,
+                NActors::NewEvent<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(Aws::S3::Model::DeleteObjectRequest().WithKey(key)));
             return;
         }
     }
@@ -41,13 +43,14 @@ void TGarbageCollectionActor::Handle(NWrappers::NExternalStorage::TEvDeleteObjec
     TLogoBlobID logoBlobId;
     TString errorMessage;
     Y_ABORT_UNLESS(ev->Get()->Key);
-    AFL_VERIFY(TLogoBlobID::Parse(logoBlobId, *ev->Get()->Key, errorMessage))("error", errorMessage);
+    YDB_LOG_VERIFY(TObjectKey(GCTask->GetStorageId()).Parse(*ev->Get()->Key, logoBlobId, errorMessage),
+        {"error", errorMessage});
     BlobIdsToRemove.erase(logoBlobId);
     CheckFinished();
 }
 
 void TGarbageCollectionActor::Handle(NWrappers::NExternalStorage::TEvDeleteObjectRequest::TPtr& ev) {
-    AFL_VERIFY(ev->Get()->Request.KeyHasBeenSet());
+    YDB_LOG_VERIFY(ev->Get()->Request.KeyHasBeenSet());
     StartDeletingObject(TString(ev->Get()->Request.GetKey()));
 }
 
@@ -64,9 +67,11 @@ void TGarbageCollectionActor::Bootstrap(const TActorContext& ctx) {
     for (auto&& i : GCTask->GetDraftBlobIds()) {
         BlobIdsToRemove.emplace(i.GetLogoBlobId());
     }
+
     for (auto&& i : BlobIdsToRemove) {
-        StartDeletingObject(i.ToString());
+        StartDeletingObject(TObjectKey(GCTask->GetStorageId()).Make(i));
     }
+
     TBase::Bootstrap(ctx);
     Become(&TGarbageCollectionActor::StateWork);
 }
@@ -77,16 +82,14 @@ void TGarbageCollectionActor::CheckFinished() {
         YDB_LOG_INFO("",
             {"actor", "TGarbageCollectionActor"},
             {"event", "finished"});
-        TActorContext::AsActorContext().Send(TabletActorId, std::make_unique<NColumnShard::TEvPrivate::TEvGarbageCollectionFinished>(GCTask));
+        TActorContext::AsActorContext().Send(TabletActorId, NActors::NewEvent<NColumnShard::TEvPrivate::TEvGarbageCollectionFinished>(GCTask));
     }
 }
 
 void TGarbageCollectionActor::StartDeletingObject(const TString& key) const {
     auto awsRequest = Aws::S3::Model::DeleteObjectRequest().WithKey(key);
-    auto request = std::make_unique<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(awsRequest);
-    auto hRequest = std::make_unique<IEventHandle>(NActors::TActorId(), TActorContext::AsActorContext().SelfID, request.release());
-    TAutoPtr<TEventHandle<NWrappers::NExternalStorage::TEvDeleteObjectRequest>> evPtr(
-        (TEventHandle<NWrappers::NExternalStorage::TEvDeleteObjectRequest>*)hRequest.release());
+    auto evPtr = IEventHandle::Downcast<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(IEventHandle::Create(NActors::TActorId(),
+        TActorContext::AsActorContext().SelfID, NActors::NewEvent<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(awsRequest)));
     GCTask->GetExternalStorageOperator()->Execute(evPtr);
 }
 

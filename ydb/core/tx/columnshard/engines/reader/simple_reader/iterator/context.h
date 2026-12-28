@@ -24,8 +24,10 @@ using TFetchingScript = NCommon::TFetchingScript;
 class TSpecialReadContext: public NCommon::TSpecialReadContext, TNonCopyable {
 private:
     using TBase = NCommon::TSpecialReadContext;
+
     mutable TSpinLock DuplicatesManagerLock;
     NActors::TActorId DuplicatesManager = NActors::TActorId();
+    const std::shared_ptr<TAtomicCounter> DuplicatesAbortionFlag = std::make_shared<TAtomicCounter>(0);
     ui64 DuplicateFilterPortionCount = 0;
 
 private:
@@ -35,8 +37,7 @@ private:
     TMutex Mutex;
     std::array<std::array<std::array<std::array<std::array<std::array<NCommon::TFetchingScriptOwner, 2>, 2>, 2>, 2>, 2>, 2> CacheFetchingScripts;
 
-    virtual std::shared_ptr<TFetchingScript> DoGetColumnsFetchingPlan(
-        const std::shared_ptr<NCommon::IDataSource>& source, const bool isFinalSyncPoint) override;
+    virtual std::shared_ptr<TFetchingScript> DoGetColumnsFetchingPlan(const NCommon::IDataSource& source, const bool isFinalSyncPoint) override;
     mutable std::optional<std::shared_ptr<TFetchingScript>> SourcesAggregationScript;
     mutable std::optional<std::shared_ptr<TFetchingScript>> RestoreResultScript;
 
@@ -67,8 +68,8 @@ public:
     std::shared_ptr<TFetchingScript> GetRestoreResultScript() const {
         if (!RestoreResultScript) {
             NCommon::TFetchingScriptBuilder builder(*this);
-            builder.AddStep(std::make_shared<NCommon::TBuildStageResultStep>());
-            builder.AddStep(std::make_shared<TPrepareResultStep>(true));
+            builder.AddStep(std::make_shared<NCommon::TBuildStageResultStep>(NColumnShard::BUILD_RESULT));
+            builder.AddStep(std::make_shared<TPrepareResultStep>(true, NColumnShard::BUILD_RESULT));
             RestoreResultScript = std::move(builder).Build();
         }
         return *RestoreResultScript;
@@ -78,6 +79,10 @@ public:
 
     void RegisterActors(NCommon::ISourcesConstructor& sources);
     void UnregisterActors();
+
+    const std::shared_ptr<TAtomicCounter>& GetDuplicatesAbortionFlag() const {
+        return DuplicatesAbortionFlag;
+    }
 
     NActors::TActorId GetDuplicatesManager() const {
         TGuard<TSpinLock> g(DuplicatesManagerLock);
@@ -99,7 +104,7 @@ public:
         }
 
         TGuard<TSpinLock> g(DuplicatesManagerLock);
-        AFL_VERIFY(!DuplicatesManager);
+        YDB_LOG_VERIFY(!DuplicatesManager);
     }
 };
 

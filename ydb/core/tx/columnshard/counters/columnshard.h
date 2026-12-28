@@ -88,21 +88,28 @@ private:
     using TBase = TCommonCountersOwner;
 
     NMonitoring::TDynamicCounters::TCounterPtr StartBackgroundCount;
-    NMonitoring::TDynamicCounters::TCounterPtr TooEarlyBackgroundCount;
     NMonitoring::TDynamicCounters::TCounterPtr SetupCompactionCount;
-    NMonitoring::TDynamicCounters::TCounterPtr SetupIndexationCount;
     NMonitoring::TDynamicCounters::TCounterPtr SetupTtlCount;
     NMonitoring::TDynamicCounters::TCounterPtr SetupCleanupCount;
     NMonitoring::TDynamicCounters::TCounterPtr SetupCleanupSkippedByInProgressCount;
 
-    NMonitoring::TDynamicCounters::TCounterPtr SkipIndexationInputDueToGranuleOverloadBytes;
-    NMonitoring::TDynamicCounters::TCounterPtr SkipIndexationInputDueToGranuleOverloadCount;
-    NMonitoring::TDynamicCounters::TCounterPtr SkipIndexationInputDueToSplitCompactionBytes;
-    NMonitoring::TDynamicCounters::TCounterPtr SkipIndexationInputDueToSplitCompactionCount;
-    NMonitoring::TDynamicCounters::TCounterPtr FutureIndexationInputBytes;
-    NMonitoring::TDynamicCounters::TCounterPtr IndexationInputBytes;
-
+    NMonitoring::TDynamicCounters::TCounterPtr CutHistoryRequestsSent;
+    NMonitoring::TDynamicCounters::TCounterPtr CutHistoryCuttableIntervals;
+    NMonitoring::TDynamicCounters::TCounterPtr CutHistoryScansAborted;
+    NMonitoring::TDynamicCounters::TCounterPtr CutHistoryBlobGroupMismatches;
+    NMonitoring::THistogramPtr CutHistoryScanDurationMs;
+    NMonitoring::THistogramPtr CutHistoryWaitDurationMs;
     NMonitoring::TDynamicCounters::TCounterPtr IndexMetadataLimitBytes;
+
+    // Aggregation clients, not gauges: tablets share one module_id=CS subgroup, Set() would race.
+    std::shared_ptr<TValueAggregationClient> MoveDataActive;
+    std::shared_ptr<TValueAggregationClient> MoveDataPortionsWaitingForCommit;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataFinishedCount;
+    // The phase counters below count completion checks, not requests.
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataCompletionChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataWaitingForLocalDbVacuumChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataProcessingPortionsChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataUnmatchedPortionsCount;
 
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataBytes;
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataCount;
@@ -126,12 +133,6 @@ private:
     std::shared_ptr<TValueAggregationClient> SplitCompactionGranulePortionsCount;
 
     NMonitoring::THistogramPtr HistogramSuccessWritePutBlobsDurationMs;
-    NMonitoring::THistogramPtr HistogramSuccessWriteMiddle1PutBlobsDurationMs;
-    NMonitoring::THistogramPtr HistogramSuccessWriteMiddle2PutBlobsDurationMs;
-    NMonitoring::THistogramPtr HistogramSuccessWriteMiddle3PutBlobsDurationMs;
-    NMonitoring::THistogramPtr HistogramSuccessWriteMiddle4PutBlobsDurationMs;
-    NMonitoring::THistogramPtr HistogramSuccessWriteMiddle5PutBlobsDurationMs;
-    NMonitoring::THistogramPtr HistogramSuccessWriteMiddle6PutBlobsDurationMs;
     NMonitoring::THistogramPtr HistogramFailedWritePutBlobsDurationMs;
     NMonitoring::THistogramPtr HistogramWriteTxCompleteDurationMs;
 
@@ -167,30 +168,6 @@ public:
         HistogramSuccessWritePutBlobsDurationMs->Collect(d.MilliSeconds());
     }
 
-    void OnWriteMiddle1PutBlobsSuccess(const TDuration d) const {
-        HistogramSuccessWriteMiddle1PutBlobsDurationMs->Collect(d.MilliSeconds());
-    }
-
-    void OnWriteMiddle2PutBlobsSuccess(const TDuration d) const {
-        HistogramSuccessWriteMiddle2PutBlobsDurationMs->Collect(d.MilliSeconds());
-    }
-
-    void OnWriteMiddle3PutBlobsSuccess(const TDuration d) const {
-        HistogramSuccessWriteMiddle3PutBlobsDurationMs->Collect(d.MilliSeconds());
-    }
-
-    void OnWriteMiddle4PutBlobsSuccess(const TDuration d) const {
-        HistogramSuccessWriteMiddle4PutBlobsDurationMs->Collect(d.MilliSeconds());
-    }
-
-    void OnWriteMiddle5PutBlobsSuccess(const TDuration d) const {
-        HistogramSuccessWriteMiddle5PutBlobsDurationMs->Collect(d.MilliSeconds());
-    }
-
-    void OnWriteMiddle6PutBlobsSuccess(const TDuration d) const {
-        HistogramSuccessWriteMiddle6PutBlobsDurationMs->Collect(d.MilliSeconds());
-    }
-
     void OnWritePutBlobsFail(const TDuration d) const {
         HistogramFailedWritePutBlobsDurationMs->Collect(d.MilliSeconds());
     }
@@ -207,6 +184,36 @@ public:
     void OnSplitCompactionInfo(const ui64 bytes, const ui32 portionsCount) const {
         SplitCompactionGranuleBytes->SetValue(bytes);
         SplitCompactionGranulePortionsCount->SetValue(portionsCount);
+    }
+
+    void OnMoveDataStarted() const {
+        MoveDataActive->SetValue(1);
+    }
+
+    void OnMoveDataCompletionChecked() const {
+        MoveDataCompletionChecks->Add(1);
+    }
+
+    void OnMoveDataWaitingForLocalDbVacuum() const {
+        MoveDataWaitingForLocalDbVacuumChecks->Add(1);
+    }
+
+    void OnMoveDataUnmatchedPortions(const ui64 count) const {
+        MoveDataUnmatchedPortionsCount->Add(count);
+    }
+
+    void OnMoveDataProcessingPortions() const {
+        MoveDataProcessingPortionsChecks->Add(1);
+    }
+
+    void SetMoveDataPortionsWaitingForCommit(ui64 count) const {
+        MoveDataPortionsWaitingForCommit->SetValue(count);
+    }
+
+    void OnMoveDataFinished() const {
+        SetMoveDataPortionsWaitingForCommit(0);
+        MoveDataFinishedCount->Add(1);
+        MoveDataActive->SetValue(0);
     }
 
     void OnWriteOverloadMetadata(const ui64 size) const {
@@ -244,22 +251,25 @@ public:
         OverloadSmallBlobsQuotaCount->Add(1);
     }
 
-    void SkipIndexationInputDueToSplitCompaction(const ui64 size) const {
-        SkipIndexationInputDueToSplitCompactionBytes->Add(size);
-        SkipIndexationInputDueToSplitCompactionCount->Add(1);
+    void OnCutHistoryScanAborted() const {
+        CutHistoryScansAborted->Inc();
     }
 
-    void SkipIndexationInputDueToGranuleOverload(const ui64 size) const {
-        SkipIndexationInputDueToGranuleOverloadBytes->Add(size);
-        SkipIndexationInputDueToGranuleOverloadCount->Add(1);
+    void OnCutHistoryBlobGroupMismatch() const {
+        CutHistoryBlobGroupMismatches->Inc();
     }
 
-    void FutureIndexationInput(const ui64 size) const {
-        FutureIndexationInputBytes->Add(size);
+    void OnCutHistoryScanFinished(const TDuration duration) const {
+        CutHistoryScanDurationMs->Collect(duration.MilliSeconds());
     }
 
-    void IndexationInput(const ui64 size) const {
-        IndexationInputBytes->Add(size);
+    void OnCutHistoryRequestSent(const TDuration duration) const {
+        CutHistoryRequestsSent->Inc();
+        CutHistoryWaitDurationMs->Collect(duration.MilliSeconds());
+    }
+
+    void OnCuttableHistoryIntervalsFound(const ui64 count) const {
+        CutHistoryCuttableIntervals->Add(count);
     }
 
     void OnIndexMetadataLimit(const ui64 limit) const {
@@ -270,16 +280,8 @@ public:
         StartBackgroundCount->Add(1);
     }
 
-    void OnTooEarly() const {
-        TooEarlyBackgroundCount->Add(1);
-    }
-
     void OnSetupCompaction() const {
         SetupCompactionCount->Add(1);
-    }
-
-    void OnSetupIndexation() const {
-        SetupIndexationCount->Add(1);
     }
 
     void OnSetupTtl() const {

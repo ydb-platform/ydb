@@ -583,6 +583,7 @@ public:
 
         alterData->SetVersion(alterData->GetVersion() + 1);
         context.SS->SubDomains.Set(pathId, alterData);
+        context.SS->UpdateDatabaseSpaceSubscriptions();
 
         context.SS->PersistSubDomainVersion(db, pathId, *alterData);
         context.SS->PersistSubDomainSchemeQuotas(db, pathId, *alterData);
@@ -632,6 +633,7 @@ public:
         alterData->SetAlterPrivate(subDomain);
         subDomain->SetAlterPrivate(nullptr);
         context.SS->SubDomains.Set(pathId, alterData);
+        context.SS->UpdateDatabaseSpaceSubscriptions();
 
         item->SwapChildren(HiddenChildren);
         item->PreSerializedChildrenListing.clear();
@@ -1038,7 +1040,7 @@ class TUpgradeSubDomain: public TSubOperation {
 public:
     using TSubOperation::TSubOperation;
 
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         const auto& info = Transaction.GetUpgradeSubDomain();
@@ -1185,7 +1187,7 @@ public:
         return result;
     }
 
-    void AbortPropose(TOperationContext&) override {
+    void AbortPropose(TProposeContext&) override {
         Y_ABORT("no AbortPropose for TUpgradeSubDomain");
     }
 
@@ -1205,9 +1207,8 @@ public:
             TOperation::TPtr operation = context.SS->Operations.at(OperationId.GetTxId());
             Y_ABORT_UNLESS(operation->Parts.size());
 
-            THolder<TEvPrivate::TEvUndoTenantUpdate> msg = MakeHolder<TEvPrivate::TEvUndoTenantUpdate>();
-            TEvPrivate::TEvUndoTenantUpdate::TPtr personalEv = (TEventHandle<TEvPrivate::TEvUndoTenantUpdate>*) new IEventHandle(
-                context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::Create(
+                context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvUndoTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
         }
 
@@ -1280,7 +1281,7 @@ class TUpgradeSubDomainDecision: public TSubOperation {
 public:
     using TSubOperation::TSubOperation;
 
-    THolder<TProposeResponse> Propose(const TString&, TOperationContext& context) override {
+    THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         const auto& info = Transaction.GetUpgradeSubDomain();
@@ -1343,16 +1344,14 @@ public:
 
         switch (decision) {
         case NKikimrSchemeOp::TUpgradeSubDomain::Commit: {
-            THolder<TEvPrivate::TEvCommitTenantUpdate> msg = MakeHolder<TEvPrivate::TEvCommitTenantUpdate>();
-            TEvPrivate::TEvCommitTenantUpdate::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCommitTenantUpdate>*) new IEventHandle(
-                context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCommitTenantUpdate>(IEventHandle::Create(
+                context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCommitTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
             break;
         }
         case NKikimrSchemeOp::TUpgradeSubDomain::Undo: {
-            THolder<TEvPrivate::TEvUndoTenantUpdate> msg = MakeHolder<TEvPrivate::TEvUndoTenantUpdate>();
-            TEvPrivate::TEvUndoTenantUpdate::TPtr personalEv = (TEventHandle<TEvPrivate::TEvUndoTenantUpdate>*) new IEventHandle(
-                context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::Create(
+                context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvUndoTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
             break;
         }
@@ -1381,7 +1380,7 @@ public:
         return result;
     }
 
-    void AbortPropose(TOperationContext&) override {
+    void AbortPropose(TProposeContext&) override {
         Y_ABORT("no AbortPropose for TUpgradeSubDomainDecision");
     }
 

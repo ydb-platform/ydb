@@ -53,16 +53,34 @@ namespace {
             , Sticky(std::move(sticky))
             { }
 
-        const TSharedData* TryGetPage(const TPart *part, TPageId pageId, TGroupId groupId) override
+        const TSharedData* TryGetPage(const TPart *part, const TPageLocation& location, TGroupId groupId) override
+        {
+            if (Touch(groupId, ResolvePageId(part, location, part->DataSlot(groupId)))) {
+                return NTest::TTestEnv::TryGetPage(part, location, groupId);
+            }
+            return nullptr;
+        }
+
+        const TSharedData* TryGetIndexPage(const TPart *part, const TPageLocation& location, TGroupId groupId) override
+        {
+            // index pages are tracked as pages of their page collection
+            const ui32 slot = part->IndexSlot(groupId);
+            if (Touch(TGroupId(slot), ResolvePageId(part, location, slot))) {
+                return NTest::TTestEnv::TryGetIndexPage(part, location, groupId);
+            }
+            return nullptr;
+        }
+
+        bool Touch(TGroupId groupId, TPageId pageId)
         {
             Touched[groupId].insert(pageId);
 
             if (!Fail || Sticky.contains({groupId, pageId})) {
-                return NTest::TTestEnv::TryGetPage(part, pageId, groupId);
+                return true;
             }
 
             ToLoad[groupId].insert(pageId);
-            return nullptr;
+            return false;
         }
 
         const bool Fail = false;
@@ -121,7 +139,7 @@ namespace {
                 conf.Group(2).PageRows = 1;
             }
             // TODO: rewrite tests when we deprecate flat index
-            conf.WriteBTreeIndex = false;
+            conf.WriteBTreeIndexV1 = false;
             conf.WriteFlatIndex = true;
 
             NTest::TPartCook cook(Mass.Model->Scheme, conf);
@@ -426,10 +444,10 @@ namespace {
             }
 
             for (auto &x : pages.BTreeGroups) {
-                result.insert({mainGroupId, x.GetPageId()});
+                result.insert({mainGroupId, x.RootV1PageId()});
             }
             for (auto &x : pages.BTreeHistoric) {
-                result.insert({mainGroupId, x.GetPageId()});
+                result.insert({mainGroupId, x.RootV1PageId()});
             }
 
             return result;
@@ -451,7 +469,10 @@ namespace {
                         Y_ENSURE(ready != EReady::Page);
                         break;
                     }
-                    absoluteId[absoluteId.size()] = groupIndex->GetPageId();
+                    auto location = groupIndex->GetLocation();
+                    absoluteId[absoluteId.size()] = location.Offset.IsByteOffset()
+                        ? Eggs.Lone()->Store->ResolveByteOffset(groupId.Index, location.Offset.AsByteOffset())
+                        : location.Offset.AsPageIndex();
                 }
 
                 TSet<TPageId> actualValue;
@@ -507,6 +528,53 @@ Y_UNIT_TEST_SUITE(Charge) {
 
     using TArr = TModel::TArr;
     using TGroupId = NPage::TGroupId;
+
+    Y_UNIT_TEST(PrechargeBTreeMainBytes)
+    {
+        TLayoutCook layout;
+        layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
+        NPage::TConf conf;
+        conf.WriteBTreeIndexV1 = true;
+        conf.Group(0).PageRows = 1;
+        const TString value(8192, 'x');
+        auto part = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();
+        const auto& keys = *layout.RowScheme()->Keys;
+        TRun run(keys);
+        run.Insert(part, part->Slices->front());
+        TTestEnv env;
+        for (auto charge : {ChargeRange, ChargeRangeReverse}) {
+            // The first page is needed even if oversized. A second page must fit in full.
+            for (ui64 budget : {4096, 12288}) {
+                auto result = charge(&env, {}, {}, run, keys, {}, 100, budget, false, EHint::FirstSliceOnly);
+                UNIT_ASSERT_C(result.BytesPrecharged >= value.size() && result.BytesPrecharged < 2 * value.size(),
+                    result.BytesPrecharged);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PrechargeFirstSliceOnly)
+    {
+        TLayoutCook layout;
+        layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
+        NPage::TConf conf;
+        auto first = TPartCook(layout, conf).AddN(1_u32, "one").Finish().Lone();
+        auto last = TPartCook(layout, conf).AddN(2_u32, "two").Finish().Lone();
+        const auto& keys = *layout.RowScheme()->Keys;
+        TRun run(keys);
+        for (const auto& part : {first, last}) {
+            run.Insert(part, part->Slices->front());
+        }
+        for (auto charge : {ChargeRange, ChargeRangeReverse}) {
+            TTestEnv env;
+            const auto one = TCell::Make<ui32>(1);
+            const auto two = TCell::Make<ui32>(2);
+            const auto start = charge == ChargeRange ? two : one;
+            const ui64 flags = EHint::FirstSliceOnly;
+            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {}, {}, run, keys, {}, 100, 4096, false, flags).ItemsPrecharged, 1);
+            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {start}, {}, run, keys, {}, 100, 4096, false, flags | EHint::ExclusiveStart).ItemsPrecharged, 0);
+            UNIT_ASSERT_VALUES_EQUAL(charge(&env, {}, {}, run, keys, {0, 1}, 100, 4096, false, 0).ItemsPrecharged, 1 + 1);
+        }
+    }
 
     Y_UNIT_TEST(Lookups)
     {

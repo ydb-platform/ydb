@@ -2,8 +2,8 @@
 
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/sys_view/common/registry.h>
-#include <ydb/core/tx/columnshard/engines/portions/compacted.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
+#include <ydb/core/tx/tiering/tier/identifier.h>
 
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 
@@ -76,7 +76,8 @@ std::shared_ptr<arrow::Array> TSourceData::BuildArrayAccessor(const ui64 columnI
     if (columnId == NKikimr::NSysView::Schema::PrimaryIndexPortionStats::TierName::ColumnId) {
         auto builder = NArrow::MakeBuilder(arrow::utf8());
         for (auto&& i : Portions) {
-            const auto tierName = i->GetTierNameDef(NOlap::NBlobOperations::TGlobal::DefaultStorageId);
+            const auto tierName =
+                NColumnShard::NTiers::TExternalStorageId::GetDisplayName(i->GetTierNameDef(NOlap::NBlobOperations::TGlobal::DefaultStorageId));
             NArrow::Append<arrow::StringType>(*builder, arrow::util::string_view(tierName.data(), tierName.size()));
         }
         return NArrow::FinishBuilder(std::move(builder));
@@ -111,8 +112,7 @@ std::shared_ptr<arrow::Array> TSourceData::BuildArrayAccessor(const ui64 columnI
             details.InsertValue("primary_key_max", i->IndexKeyEnd().DebugString());
             details.InsertValue("schema_version", i->GetSchemaVersion());
             if ((i->GetProduced() == NPortion::EProduced::COMPACTED) || (i->GetProduced() == NPortion::EProduced::SPLIT_COMPACTED)) {
-                const auto& compactedPortion = static_cast<const NKikimr::NOlap::TCompactedPortionInfo&>(*i);
-                details.InsertValue("appeared", compactedPortion.GetAppeared().SerializeToJson());
+                details.InsertValue("appeared", i->GetAppearanceSnapshotVerified().SerializeToJson());
             }
             const auto detailsInfo = details.GetStringRobust();
             NArrow::Append<arrow::StringType>(*builder, arrow::util::string_view(detailsInfo.data(), detailsInfo.size()));
@@ -120,7 +120,8 @@ std::shared_ptr<arrow::Array> TSourceData::BuildArrayAccessor(const ui64 columnI
         return NArrow::FinishBuilder(std::move(builder));
     }
 
-    AFL_VERIFY(false)("column_id", columnId);
+    YDB_LOG_VERIFY(false,
+        {"columnId", columnId});
     return nullptr;
 }
 

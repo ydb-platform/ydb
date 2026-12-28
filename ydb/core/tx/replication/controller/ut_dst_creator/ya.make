@@ -8,12 +8,15 @@ IF (SANITIZER_TYPE)
 ENDIF()
 
 PEERDIR(
+    ydb/core/persqueue/events
     ydb/core/tx/replication/ut_helpers
+    ydb/public/sdk/cpp/src/client/draft
     library/cpp/testing/unittest
 )
 
 SRCS(
     dst_creator_ut.cpp
+    topic_mirroring_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

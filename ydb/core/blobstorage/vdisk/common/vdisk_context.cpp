@@ -2,6 +2,8 @@
 
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <util/random/random.h>
+
 namespace NKikimr {
 
     static TLogger ActorSystemLogger(TActorSystem *as) {
@@ -21,6 +23,14 @@ namespace NKikimr {
         return logger;
     }
 
+    static ui64 GenerateRecoveryEpoch(ui64 current) {
+        ui64 epoch;
+        do {
+            epoch = RandomNumber<ui64>();
+        } while (!epoch || epoch == current);
+        return epoch;
+    }
+
     TVDiskContext::TVDiskContext(
                 const TActorId &vdiskActorId,
                 std::shared_ptr<TBlobStorageGroupInfo::TTopology> top,
@@ -33,11 +43,14 @@ namespace NKikimr {
                 TReplQuoter::TPtr replPDiskReadQuoter,
                 TReplQuoter::TPtr replPDiskWriteQuoter,
                 TReplQuoter::TPtr replNodeRequestQuoter,
-                TReplQuoter::TPtr replNodeResponseQuoter)
+                TReplQuoter::TPtr replNodeResponseQuoter,
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters,
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters)
         : TBSProxyContext(vdiskCounters->GetSubgroup("subsystem", "memhull"))
         , VDiskActorId(vdiskActorId)
         , Top(std::move(top))
-        , VDiskCounters(vdiskCounters)
+        , VDiskCounters{vdiskCounters, std::move(vdiskExtendedCounters)}
+        , VDiskSpaceReportCounters(std::move(vdiskSpaceReportCounters))
         , VDiskMemCounters(vdiskCounters->GetSubgroup("subsystem", "memhull"))
         , Histograms(VDiskCounters, type)
         , IFaceMonGroup(std::make_shared<NMonGroup::TVDiskIFaceGroup>(VDiskCounters, "subsystem", "interface"))
@@ -52,7 +65,6 @@ namespace NKikimr {
         , CompIndexFresh(VDiskMemCounters->GetCounter("MemTotal:CompIndexFresh"))
         , CompData(VDiskMemCounters->GetCounter("MemTotal:CompData"))
         , CompIndex(VDiskMemCounters->GetCounter("MemTotal:CompIndex"))
-        , IteratorsCache(VDiskMemCounters->GetCounter("MemTotal:IteratorsCache"))
         , Replication(VDiskMemCounters->GetCounter("MemTotal:Replication"))
         , SyncLogCache(VDiskMemCounters->GetCounter("MemTotal:SyncLogCache"))
         , ActorSystem(as)
@@ -61,13 +73,17 @@ namespace NKikimr {
         , ReplNodeRequestQuoter(std::move(replNodeRequestQuoter))
         , ReplNodeResponseQuoter(std::move(replNodeResponseQuoter))
         , CostTracker()
-        , OOSMonGroup(std::make_shared<NMonGroup::TOutOfSpaceGroup>(VDiskCounters, "subsystem", "oos"))
+        , OOSMonGroup(std::make_shared<NMonGroup::TOutOfSpaceGroup>(VDiskCounters.Regular, "subsystem", "oos"))
         , ResponseStatusMonGroup(std::make_shared<NMonGroup::TResponseStatusGroup>(VDiskCounters))
         , OutOfSpaceState(Top->GetTotalVDisksNum(), Top->GetOrderNumber(ShortSelfVDisk))
-        , CostMonGroup(vdiskCounters, "subsystem", "cost")
+        , RecoveryEpoch(GenerateRecoveryEpoch(0))
         , Logger(as ? ActorSystemLogger(as) : DevNullLogger())
     {
         Y_ABORT_UNLESS(!VDiskLogPrefix.empty());
+    }
+
+    void TVDiskContext::ChangeRecoveryEpoch() {
+        RecoveryEpoch.store(GenerateRecoveryEpoch(GetRecoveryEpoch()), std::memory_order_release);
     }
 
     TString TVDiskContext::FormatMessage(

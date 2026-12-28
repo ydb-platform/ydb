@@ -278,6 +278,8 @@ def _cluster_config(static_nodes, disk_size_gb, hostname=None, actor_system=None
                 "use_shared_threads": (actor_system or {}).get("use_shared_threads", False),
                 "use_united_pool": (actor_system or {}).get("use_united_pool", False),
                 "use_ring_queue": (actor_system or {}).get("use_ring_queue", True),
+                # Older external YDBD builds do not know this experimental field.
+                **({"use_waker": True} if (actor_system or {}).get("use_waker", False) else {}),
             },
         },
     }
@@ -710,7 +712,8 @@ class LocalYdbCluster:
             if any(process.poll() is not None for process in self.static_processes + self.dynamic_processes):
                 raise BenchmarkError("a YDB process exited while waiting for database readiness")
             time.sleep(1)
-        details = last_result.stderr.strip() or last_result.stdout.strip() or "no diagnostics"
+        streams = (last_result.stdout.strip(), last_result.stderr.strip()) if last_result is not None else ()
+        details = "\n".join(filter(None, streams)) or "no diagnostics"
         raise BenchmarkError("database did not reach RUNNING state: {}".format(details))
 
     def add_dynamic_nodes(self, count):

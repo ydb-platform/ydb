@@ -1,14 +1,26 @@
+#include <library/cpp/containers/absl/flat_hash_map.h>
+#include <ydb/core/cms/console/console.h>
 #include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/protos/schemeshard_config.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet_flat/util_fmt_cell.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/schemeshard/schemeshard_tx_infly.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/mon_helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/schemeshard_counters.h>
 #include <ydb/public/lib/value/value.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers_flags_n.h>  // for Y_UNIT_TEST_FLAGS_N
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
+
+// The split/merge in-flight default applier is defined in schemeshard_impl.cpp.
+// No header on purpose — a signature drift fails at link time.
+namespace NKikimr::NSchemeShard {
+
+void ApplySplitMergeInFlightDefaults(absl::flat_hash_map<TTxState::ETxType, ui32>& limits, ui32 splitMergeDefault);
+
+}
 
 using namespace NKikimr;
 using namespace NKikimr::NMiniKQL;
@@ -310,7 +322,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
 
         TTestEnvOptions opts;
         opts.EnableBackgroundCompaction(false);
-        opts.EnableTablePgTypes(true);
+        opts.EnableTablePgTypes(true).DisablePgCompatibility(false);
         opts.DataShardStatsReportIntervalSeconds(1);
 
         TTestEnv env(runtime, opts);
@@ -423,6 +435,26 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
 
 
         env.TestWaitTabletDeletion(runtime, xrange(TTestTxConfig::FakeHiveTablets, TTestTxConfig::FakeHiveTablets+1000));
+
+        // The bounded merge-group width turns consolidation into a cascade: the
+        // dst of each wave must report stats before the next merge fires, and
+        // its bootstrap-time report raced with the in-flight ops. Release its
+        // periodic reports (the 5s wakeups) until the table converges to one
+        // partition.
+        while (true) {
+            TVector<THolder<IEventHandle>> suppressed;
+            auto prevObserver = SetSuppressObserver(runtime, suppressed, TEvDataShard::TEvPeriodicTableStats::EventType);
+
+            WaitForSuppressed(runtime, suppressed, 1, prevObserver);
+            for (auto& msg : suppressed) {
+                runtime.Send(msg.Release());
+            }
+
+            const auto result = DescribePath(runtime, "/MyRoot/Table", true);
+            if (result.GetPathDescription().TablePartitionsSize() == 1) {
+                break;
+            }
+        }
 
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
                            {NLs::PartitionCount(1)});
@@ -719,6 +751,94 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
         }, true);
     }
 
+    Y_UNIT_TEST(MergeBySizeDisabledByIcbControl) {
+        NDataShard::gDbStatsDataSizeResolution = 1;
+        NDataShard::gDbStatsRowCountResolution = 1;
+
+        TTestBasicRuntime runtime;
+
+        TTestEnvOptions opts;
+        opts.EnableBackgroundCompaction(false);
+        opts.DataShardStatsReportIntervalSeconds(0);
+        TTestEnv env(runtime, opts);
+
+        ui64 txId = 100;
+
+        // Two partitions with an explicit policy (MinPartitionsCount + SizeToSplit):
+        // the case where merge-by-size is enabled by table config alone.
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                        Name: "Table"
+                        Columns { Name: "key"       Type: "Utf8"}
+                        KeyColumnNames: ["key"]
+                        SplitBoundary { KeyPrefix { Tuple { Optional { Text: "A" } }}}
+                        PartitionConfig {
+                            PartitioningPolicy {
+                                MinPartitionsCount: 1
+                                SizeToSplit: 100500
+                            }
+                        }
+                        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({"A", ""})});
+
+        // Disable merge-by-size cluster-wide via the ICB control.
+        TControlBoard::SetValue(0, runtime.GetAppData().Icb->SchemeShardControls.MergeBySizeEnabled);
+
+        // Let stats from both distinct shards through and give schemeshard time to react.
+        // A merge needs stats from both neighbours (TryAddShardToMerge rejects a
+        // shard without stats), and blocked events are dropped when the blocker
+        // leaves scope. Waiting for two events is not enough: with a zero report
+        // interval both may come from the same shard, in which case only one
+        // shard's stats reach schemeshard while the control is off and the
+        // "no merge" check below would pass vacuously. Collect the sender
+        // datashard ids and unblock everything only after both are seen.
+        {
+            TBlockEvents<TEvDataShard::TEvPeriodicTableStats> statsBlocker(runtime);
+            THashSet<ui64> seenShards;
+            runtime.WaitFor("stats from both shards", [&]{
+                for (const auto& ev : statsBlocker) {
+                    seenShards.insert(ev->Get()->Record.GetDatashardId());
+                }
+                return seenShards.size() >= 2;
+            });
+            statsBlocker.Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+
+        // No merge must have happened while the control is off.
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({"A", ""})});
+
+        // Re-enable merge-by-size; the next stats wave must merge both shards into one.
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->SchemeShardControls.MergeBySizeEnabled);
+
+        TVector<ui64> shards;
+        auto shardCollector = [&shards](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusSuccess);
+            const auto& partitions = record.GetPathDescription().GetTablePartitions();
+            shards.clear();
+            shards.reserve(partitions.size());
+            for (const auto& partition : partitions) {
+                shards.emplace_back(partition.GetDatashardId());
+            }
+        };
+
+        while (true) {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true), {shardCollector});
+            if (shards.size() > 1) {
+                // If a merge happens, old shards are deleted and replaced with a new one.
+                env.TestWaitTabletDeletion(runtime, shards);
+            } else {
+                break;
+            }
+        }
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionKeys({""})});
+    }
+
     void TryMergeWithInflyLimit(TTestActorRuntime &runtime, TTestEnv &env, const ui64 mergeNum, const ui64 remainMergeNum, const ui64 acceptedMergeNum, ui64 &txId) {
         const ui64 shardsNum = mergeNum * 2;
         const ui64 startMergePart = mergeNum - remainMergeNum;
@@ -744,17 +864,29 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
                         });
     };
 
-    void AsyncMergeWithInflyLimit(const ui64 mergeNum, const ui64 mergeLimit) {
+    void AsyncMergeWithInflyLimit(const ui64 mergeNum, const ui64 mergeLimit, const bool viaIcbControl = false, const bool addUnrelatedConfig = false) {
         const ui64 shardsNum = mergeNum * 2;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 123;
         auto& appData = runtime.GetAppData();
 
-        // set batching only by timeout
-        NKikimrConfig::TSchemeShardConfig_TInFlightCounterConfig *inFlightCounter = appData.SchemeShardConfig.AddInFlightCounterConfig();
-        inFlightCounter->SetType(NKikimr::NSchemeShard::ESimpleCounters::COUNTER_IN_FLIGHT_OPS_TxSplitTablePartition);
-        inFlightCounter->SetInFlightLimit(mergeLimit);
+        if (viaIcbControl) {
+            // The ICB control is the split/merge in-flight DEFAULT: it applies
+            // when `InFlightCounterConfig` omits the split/merge tx types.
+            TControlBoard::SetValue(mergeLimit, appData.Icb->SchemeShardControls.SplitMergeInFlightLimit);
+        } else {
+            NKikimrConfig::TSchemeShardConfig_TInFlightCounterConfig *inFlightCounter = appData.SchemeShardConfig.AddInFlightCounterConfig();
+            inFlightCounter->SetType(NKikimr::NSchemeShard::ESimpleCounters::COUNTER_IN_FLIGHT_OPS_TxSplitTablePartition);
+            inFlightCounter->SetInFlightLimit(mergeLimit);
+        }
+        if (addUnrelatedConfig) {
+            // A limit for an unrelated tx type must not disable the
+            // split/merge default (the old empty-config check).
+            NKikimrConfig::TSchemeShardConfig_TInFlightCounterConfig *unrelated = appData.SchemeShardConfig.AddInFlightCounterConfig();
+            unrelated->SetType(NKikimr::NSchemeShard::ESimpleCounters::COUNTER_IN_FLIGHT_OPS_TxCopyTable);
+            unrelated->SetInFlightLimit(1);
+        }
         // apply config via reboot
         TActorId sender = runtime.AllocateEdgeActor();
         GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
@@ -797,6 +929,180 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
 
     Y_UNIT_TEST(Make20MergeOperationsWithoutLimit) {
         AsyncMergeWithInflyLimit(20, 0);
+    }
+
+    // The ICB control is the split/merge in-flight DEFAULT: it applies when
+    // `InFlightCounterConfig` omits the split/merge tx types.
+    Y_UNIT_TEST(Make11MergeOperationsWithIcbInFlightLimit10) {
+        AsyncMergeWithInflyLimit(11, 10, /*viaIcbControl=*/true);
+    }
+
+    // The ICB default must survive a partial `InFlightCounterConfig`: a limit
+    // set for an unrelated tx type must not restore the unbounded generic
+    // default (10000) for split/merge.
+    Y_UNIT_TEST(Make11MergeOperationsWithIcbInFlightLimit10AndPartialConfig) {
+        AsyncMergeWithInflyLimit(11, 10, /*viaIcbControl=*/true, /*addUnrelatedConfig=*/true);
+    }
+
+    // --- tablet-free checks of the split/merge in-flight default applier ---
+
+    // The split/merge default in-flight limit carried by the
+    // `SplitMergeInFlightLimit` ICB control (DefaultValue 500 in config.proto).
+    constexpr ui32 SplitMergeInFlightLimit = 500;
+
+    // Applies the helper to a fresh map and returns it, for readable assertions.
+    static absl::flat_hash_map<TTxState::ETxType, ui32> ApplyDefaults(
+        const std::initializer_list<std::pair<TTxState::ETxType, ui32>>& configured)
+    {
+        absl::flat_hash_map<TTxState::ETxType, ui32> limits;
+        for (const auto& [txType, limit] : configured) {
+            limits[txType] = limit;
+        }
+        ApplySplitMergeInFlightDefaults(limits, SplitMergeInFlightLimit);
+        return limits;
+    }
+
+    // Empty config: both split/merge tx types get the split/merge default
+    // (500), not the unbounded generic proto default (10000).
+    Y_UNIT_TEST(DefaultsForEmptyConfig) {
+        const auto limits = ApplyDefaults({});
+        UNIT_ASSERT_VALUES_EQUAL(limits.at(TTxState::ETxType::TxSplitTablePartition), 500u);
+        UNIT_ASSERT_VALUES_EQUAL(limits.at(TTxState::ETxType::TxMergeTablePartition), 500u);
+    }
+
+    // A partial config must not leave the omitted split/merge types with the
+    // generic proto default: the configured type keeps its explicit limit,
+    // the omitted types get the split/merge default.
+    Y_UNIT_TEST(PartialConfigKeepsDefaultForOmittedTypes) {
+        const auto limits = ApplyDefaults({
+            {TTxState::ETxType::TxAlterTable, 5u},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(limits.at(TTxState::ETxType::TxAlterTable), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(limits.at(TTxState::ETxType::TxSplitTablePartition), 500u);
+        UNIT_ASSERT_VALUES_EQUAL(limits.at(TTxState::ETxType::TxMergeTablePartition), 500u);
+    }
+
+    // An explicitly configured split/merge limit is never overridden.
+    Y_UNIT_TEST(ExplicitConfigWins) {
+        const auto limits = ApplyDefaults({
+            {TTxState::ETxType::TxSplitTablePartition, 10000u},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(limits.at(TTxState::ETxType::TxSplitTablePartition), 10000u);
+        UNIT_ASSERT_VALUES_EQUAL(limits.at(TTxState::ETxType::TxMergeTablePartition), 500u);
+    }
+
+    // An override removed on reload must release the type back to the default.
+    // Round 1 runs with an explicit unlimited override (0); round 2 reloads
+    // without it — the rebuilt split/merge limit falls back to the ICB value.
+    Y_UNIT_TEST(MakeMergeOperationsWithIcbLimitAfterOverrideRemoved) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& appData = runtime.GetAppData();
+        TControlBoard::SetValue(2, appData.Icb->SchemeShardControls.SplitMergeInFlightLimit);
+
+        // Round 1: an explicit unlimited override for the split/merge types.
+        auto* inFlightCounter = appData.SchemeShardConfig.AddInFlightCounterConfig();
+        inFlightCounter->SetType(NKikimr::NSchemeShard::ESimpleCounters::COUNTER_IN_FLIGHT_OPS_TxSplitTablePartition);
+        inFlightCounter->SetInFlightLimit(0);
+        TActorId sender = runtime.AllocateEdgeActor();
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
+
+        ui64 txId = 123;
+        TestCreateTable(runtime, txId++, "/MyRoot", R"(
+                        Name: "Table"
+                        Columns { Name: "key"       Type: "Uint64"}
+                        Columns { Name: "value"     Type: "Utf8"}
+                        KeyColumnNames: ["key"]
+                        UniformPartitionsCount: 16
+                        PartitionConfig {
+                            PartitioningPolicy {
+                                MinPartitionsCount: 0
+                            }
+                        })");
+        env.TestWaitNotification(runtime, txId - 1);
+
+        // Wave 1: with the unlimited override all 8 pair-merges are accepted.
+        TryMergeWithInflyLimit(runtime, env, 8, 8, 8, txId);
+
+        // Wave 2: remove the override and push the updated config to the
+        // RUNNING tablet — the reload must rebuild the split/merge entries in
+        // place (a reboot would start from an empty map and prove nothing):
+        // the rebuilt limit falls back to the ICB value (2), so of the next
+        // 4 pair-merges only 2 are accepted, the rest are rejected at
+        // propose time.
+        auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        *request->Record.MutableConfig()->MutableSchemeShardConfig() = appData.SchemeShardConfig;
+        request->Record.MutableConfig()->MutableSchemeShardConfig()->MutableInFlightCounterConfig()->Clear();
+        SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(request));
+
+        // The wave-1 dst shards: collect their ids and merge adjacent pairs.
+        TVector<ui64> shards;
+        auto shardCollector = [&shards](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusSuccess);
+            const auto& partitions = record.GetPathDescription().GetTablePartitions();
+            shards.clear();
+            shards.reserve(partitions.size());
+            for (const auto& partition : partitions) {
+                shards.emplace_back(partition.GetDatashardId());
+            }
+        };
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true), {shardCollector});
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 8u);
+
+        for (ui32 i = 0; i < 4; ++i) {
+            AsyncSplitTable(runtime, txId, "/MyRoot/Table", Sprintf(
+                R"(
+                    SourceTabletId: %lu
+                    SourceTabletId: %lu
+                )", shards[2 * i], shards[2 * i + 1]));
+            txId++;
+        }
+
+        // With the rebuilt limit of 2: the first 2 merges are accepted, the
+        // rest are rejected at propose time (with the stale override they
+        // would all be accepted).
+        for (ui64 i = txId - 4; i < txId - 2; ++i) {
+            TestModificationResult(runtime, i, NKikimrScheme::StatusAccepted);
+        }
+        for (ui64 i = txId - 2; i < txId; ++i) {
+            TestModificationResult(runtime, i, NKikimrScheme::StatusResourceExhausted);
+        }
+
+        env.TestWaitNotification(runtime, TSet<ui64>({txId - 4, txId - 3}));
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionCount(6)});
+
+        // Wave 3: re-apply the unlimited override, then drop the whole
+        // SchemeShardConfig section from the config — the reload must still
+        // rebuild the split/merge entries back to the ICB value (2), so of
+        // the next 3 pair-merges only 2 are accepted.
+        auto overrideRequest = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        *overrideRequest->Record.MutableConfig()->MutableSchemeShardConfig() = appData.SchemeShardConfig;
+        SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(overrideRequest));
+
+        auto noSectionRequest = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(noSectionRequest));
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true), {shardCollector});
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 6u);
+
+        for (ui32 i = 0; i < 3; ++i) {
+            AsyncSplitTable(runtime, txId, "/MyRoot/Table", Sprintf(
+                R"(
+                    SourceTabletId: %lu
+                    SourceTabletId: %lu
+                )", shards[2 * i], shards[2 * i + 1]));
+            txId++;
+        }
+
+        for (ui64 i = txId - 3; i < txId - 1; ++i) {
+            TestModificationResult(runtime, i, NKikimrScheme::StatusAccepted);
+        }
+        TestModificationResult(runtime, txId - 1, NKikimrScheme::StatusResourceExhausted);
+
+        env.TestWaitNotification(runtime, TSet<ui64>({txId - 3, txId - 2}));
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
+                           {NLs::PartitionCount(4)});
     }
 
     Y_UNIT_TEST(SequentialSplitFirstShard) {
@@ -1235,6 +1541,8 @@ enum class ESendDuplicateTableStatsStrategy {
 struct TLoadAndSplitSimulator {
     std::map<ui32, NKikimrTabletBase::TMetrics> MetricsPatchByFollowerIdPeriodic;
     std::map<ui32, NKikimrTabletBase::TMetrics> MetricsPatchByFollowerIdStats;
+    std::map<ui32, NKikimrTableStats::TTableStats> TableStatsPatchByFollowerIdPeriodic;
+    std::map<ui32, NKikimrTableStats::TTableStats> TableStatsPatchByFollowerIdStats;
     NKikimrTableStats::THistogram KeyAccessHistogramPatch;
     ui64 TableLocalPathId;
     ui64 TableOwnerId;
@@ -1286,13 +1594,21 @@ struct TLoadAndSplitSimulator {
     {
         for (const auto& [followerId, targetCpuLoad] : targetCpuLoadByFollowerIdPeriodic) {
             MetricsPatchByFollowerIdPeriodic[followerId].SetCPU(CpuLoadMicroseconds(targetCpuLoad));
+            TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithKeys(CpuLoadMicroseconds(targetCpuLoad));
+            TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithoutKeys(0);
         }
 
         for (const auto& [followerId, targetCpuLoad] : targetCpuLoadByFollowerIdStats) {
             if (targetCpuLoad >= 0) {
                 MetricsPatchByFollowerIdStats[followerId].SetCPU(CpuLoadMicroseconds(targetCpuLoad));
+                TableStatsPatchByFollowerIdStats[followerId].SetCPUWithKeys(CpuLoadMicroseconds(targetCpuLoad));
+                TableStatsPatchByFollowerIdStats[followerId].SetCPUWithoutKeys(0);
             } else {
                 MetricsPatchByFollowerIdStats[followerId].ClearCPU();
+                // Ensure a matching (empty) entry exists so that TableStatsPatchByFollowerIdStats.find()
+                // below succeeds instead of pointing at end().
+                TableStatsPatchByFollowerIdStats[followerId].ClearCPUWithKeys();
+                TableStatsPatchByFollowerIdStats[followerId].ClearCPUWithoutKeys();
             }
         }
 
@@ -1334,6 +1650,16 @@ struct TLoadAndSplitSimulator {
                     << Endl;
             }
         }
+    }
+
+    void SetCpuWithKeys(ui32 followerId, ui32 cpuWithKeysPercent) {
+        const ui64 cpuWithKeys = CpuLoadMicroseconds(cpuWithKeysPercent);
+        const ui64 totalCpu = MetricsPatchByFollowerIdPeriodic.at(followerId).GetCPU();
+        Y_ENSURE(totalCpu >= cpuWithKeys);
+        TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithKeys(cpuWithKeys);
+        TableStatsPatchByFollowerIdPeriodic[followerId].SetCPUWithoutKeys(totalCpu - cpuWithKeys);
+        TableStatsPatchByFollowerIdStats[followerId].SetCPUWithKeys(cpuWithKeys);
+        TableStatsPatchByFollowerIdStats[followerId].SetCPUWithoutKeys(totalCpu - cpuWithKeys);
     }
 
     /**
@@ -1439,10 +1765,12 @@ struct TLoadAndSplitSimulator {
                     }
 
                     const auto itTargetCpuForFollower = MetricsPatchByFollowerIdPeriodic.find(msg->Record.GetFollowerId());
+                    const auto itTableStatsForFollower = TableStatsPatchByFollowerIdPeriodic.find(msg->Record.GetFollowerId());
 
                     if (itTargetCpuForFollower != MetricsPatchByFollowerIdPeriodic.end()) {
                         const auto prevCPU = msg->Record.GetTabletMetrics().GetCPU();
                         msg->Record.MutableTabletMetrics()->MergeFrom(itTargetCpuForFollower->second);
+                        msg->Record.MutableTableStats()->MergeFrom(itTableStatsForFollower->second);
                         const auto newCPU = msg->Record.GetTabletMetrics().GetCPU();
 
                         Cerr << "TEST TLoadAndSplitSimulator for table id " << TableLocalPathId
@@ -1504,9 +1832,11 @@ struct TLoadAndSplitSimulator {
                     }
 
                     const auto itTargetCpuForFollower = MetricsPatchByFollowerIdStats.find(msg->Record.GetFollowerId());
+                    const auto itTableStatsForFollower = TableStatsPatchByFollowerIdStats.find(msg->Record.GetFollowerId());
 
                     if (itTargetCpuForFollower != MetricsPatchByFollowerIdStats.end()) {
                         const auto prevCPU = msg->Record.GetTabletMetrics().GetCPU();
+                        msg->Record.MutableTableStats()->MergeFrom(itTableStatsForFollower->second);
 
                         if (itTargetCpuForFollower->second.HasCPU()) {
                             msg->Record.MutableTabletMetrics()->MergeFrom(itTargetCpuForFollower->second);
@@ -1519,6 +1849,13 @@ struct TLoadAndSplitSimulator {
                                 << Endl;
                         } else {
                             msg->Record.MutableTabletMetrics()->ClearCPU();
+
+                            // MergeFrom() above only copies fields that are set on the source,
+                            // so it cannot remove CPUWithKeys/CPUWithoutKeys already filled in
+                            // by the real datashard code. Clear them explicitly to fully simulate
+                            // a stats response without any CPU usage information.
+                            msg->Record.MutableTableStats()->ClearCPUWithKeys();
+                            msg->Record.MutableTableStats()->ClearCPUWithoutKeys();
 
                             Cerr << "TEST TLoadAndSplitSimulator for table id " << TableLocalPathId
                                 << ", intercept EvGetTableStatsResult, from datashard " << msg->Record.GetDatashardId()
@@ -1640,28 +1977,28 @@ struct TLoadAndSplitSimulator {
                 // save key ranges of the new datashards
                 {
                     const auto msg = ev->Get<TEvDataShard::TEvSplit>();
+                    const auto& splitDescr = msg->Record.GetSplitDescription();
 
                     Cerr << "TEST TLoadAndSplitSimulator for table id " << TableLocalPathId
-                        << ", intercept EvSplit, to datashard " << msg->Record.GetSplitDescription().GetSourceRanges(0).GetTabletID()
+                        << ", intercept EvSplit, to datashard " << splitDescr.GetSourceRanges(0).GetTabletID()
                         << ", event:"
                         << Endl
                         << msg->Record.DebugString()
                         << Endl;
 
-                    // remove info for the source shard(s) that will be splitted
-                    // (split will have a single source range, merge - multiple)
+                    // A per-src EvSplit carries only the recipient's own source
+                    // range, so the source count no longer tells a split from
+                    // a merge; the destination count does (split: many,
+                    // merge/move: one).
                     const TString splitMergeVerb =
-                        (msg->Record.GetSplitDescription().GetSourceRanges().size() > 1)
-                            ? "\n... were merged"
-                            : " was splitted";
+                        (splitDescr.GetDestinationRanges().size() > 1)
+                            ? " was splitted"
+                            : " was merged or moved";
+                    const TString datashardName = ", datashard ";
 
                     auto sourceShardsBuilder = TStringBuilder();
-                    TString datashardName =
-                        (msg->Record.GetSplitDescription().GetSourceRanges().size() > 1)
-                            ? "\n... datashard "
-                            : ", datashard ";
 
-                    for (const auto& i : msg->Record.GetSplitDescription().GetSourceRanges()) {
+                    for (const auto& i : splitDescr.GetSourceRanges()) {
                         DatashardsKeyRanges.erase(i.GetTabletID());
 
                         const ui64 start = FromSerialized(i.GetKeyRangeBegin());
@@ -1886,6 +2223,54 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
         // Cerr << "TEST SplitByLoad, PeriodicTableStats " << simulator.PeriodicTableStatsCount << Endl;
         // Cerr << "TEST SplitByLoad, KeyAccessSampleReq " << simulator.KeyAccessSampleReqCount << Endl;
         // Cerr << "TEST SplitByLoad, SplitReq " << simulator.SplitReqCount << Endl;
+    }
+
+    Y_UNIT_TEST(KeylessCpuDoesNotTriggerSplit) {
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            "Name: \"Table\"\n"
+            "Columns { Name: \"key\" Type: \"Uint64\" }\n"
+            "Columns { Name: \"value\" Type: \"Uint64\" }\n"
+            "KeyColumnNames: [\"key\"]\n"
+            "PartitionConfig {\n"
+            "  PartitioningPolicy {\n"
+            "    SplitByLoadSettings { Enabled: true CpuPercentageThreshold: 50 }\n"
+            "  }\n"
+            "}\n");
+        env.TestWaitNotification(runtime, txId);
+
+        auto tableInfo = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        const ui64 tableLocalPathId = tableInfo.GetPathDescription().GetSelf().GetPathId();
+        const ui64 tableOwnerId = tableInfo.GetPathDescription().GetSelf().GetSchemeshardId();
+        const ui64 initialDatashardId = tableInfo.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+
+        TLoadAndSplitSimulator simulator(
+            tableLocalPathId,
+            tableOwnerId,
+            initialDatashardId,
+            false,
+            ESendDuplicateTableStatsStrategy::None,
+            {{0, 100}},
+            {{0, 100}},
+            runtime);
+        simulator.SetCpuWithKeys(0, 0);
+
+        auto observerHolder = runtime.AddObserver(
+            [&simulator](IEventHandle::TPtr& event) {
+                simulator.ChangeEvent(event);
+            });
+
+        runtime.WaitFor(
+            "keyless CPU does not trigger split",
+            [&simulator]() {
+                return simulator.PeriodicTableStatsCount > 10 && simulator.KeyAccessSampleReqCount == 0;
+            },
+            TDuration::Seconds(60));
+
+        UNIT_ASSERT_VALUES_EQUAL(simulator.SplitReqCount, 0);
     }
 
     static void TableSplitsUpToMaxPartitionsCount(ui32 splitProtocolVersion) {
@@ -2900,6 +3285,107 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitMergeValidation) {
             SourceTabletId: 72075186233409546
         )", {{NKikimrScheme::StatusInvalidParameter, "Duplicate SourceTabletId"}});
     }
+
+    NKikimrSchemeOp::TPersQueueGroupDescription MakePgKeyRangeTopic(const TString& pgTypeName) {
+        NKikimrSchemeOp::TPersQueueGroupDescription topic;
+        topic.SetName("Topic");
+        topic.SetTotalGroupCount(1);
+        topic.SetPartitionPerTablet(1);
+        auto& config = *topic.MutablePQTabletConfig();
+        config.MutablePartitionConfig()->SetLifetimeSeconds(10);
+        auto& keyComponent = *config.AddPartitionKeySchema();
+        keyComponent.SetName("key");
+        const auto pgType = NScheme::ProtoColumnTypeFromTypeInfoMod(NScheme::TTypeInfo(NPg::TypeDescFromPgTypeName(pgTypeName)), "");
+        keyComponent.SetTypeId(pgType.TypeId);
+        if (pgType.TypeInfo) {
+            *keyComponent.MutableTypeInfo() = *pgType.TypeInfo;
+        }
+        auto& strategy = *config.MutablePartitionStrategy();
+        strategy.SetPartitionStrategyType(NKikimrPQ::TPQTabletConfig::CAN_SPLIT);
+        strategy.SetMinPartitionCount(1);
+        strategy.SetMaxPartitionCount(10);
+        config.SetSplitByPartitionKey(true);
+        return topic;
+    }
+
+    void CreatePgNumericKeyRangeTopic(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", MakePgKeyRangeTopic("pgnumeric").ShortDebugString());
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    TString MakeTopicSplit(const TString& boundaryValue) {
+        NKikimrSchemeOp::TPersQueueGroupDescription alter;
+        alter.SetName("Topic");
+        auto* split = alter.AddSplit();
+        split->SetPartition(0);
+        const TVector<TCell> boundary = {TCell(boundaryValue.data(), boundaryValue.size())};
+        split->SetSplitBoundary(TSerializedCellVec::Serialize(boundary));
+        return alter.ShortDebugString();
+    }
+
+    Y_UNIT_TEST(ShouldRejectSplitBoundaryWhenPgKeyIsMalformed) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreatePgNumericKeyRangeTopic(runtime, env, txId);
+
+        // when
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", MakeTopicSplit("\xff\xff\xff"),
+            {{NKikimrScheme::StatusInvalidParameter, "Split boundary must be a table key strictly inside the partition"}});
+
+        // then
+        const auto described = DescribePath(runtime, "/MyRoot/Topic");
+        UNIT_ASSERT_VALUES_EQUAL(described.GetPathDescription().GetPersQueueGroup().PartitionsSize(), 1);
+    }
+
+    Y_UNIT_TEST(ShouldRejectPartitionBoundaryWhenPgKeyIsMalformed) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        auto topic = MakePgKeyRangeTopic("pgnumeric");
+        topic.SetTotalGroupCount(2);
+        topic.AddPartitionBoundaries()->AddTuple()->MutableOptional()->SetBytes("\xff\xff\xff");
+
+        // when
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", topic.ShortDebugString(),
+            {{NKikimrScheme::StatusSchemeError, "Invalid partition boundary at position: 0"}});
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Topic"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldRejectSplitByPartitionKeyWhenPgKeyIsNotComparable) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        // when
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", MakePgKeyRangeTopic("pgpoint").ShortDebugString(),
+            {{NKikimrScheme::StatusSchemeError, "is not allowed with SplitByPartitionKey"}});
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Topic"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldSplitByPgKeyWhenBoundaryIsValid) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreatePgNumericKeyRangeTopic(runtime, env, txId);
+        const auto boundary = NPg::PgNativeBinaryFromNativeText("5", NPg::TypeDescFromPgTypeName("pgnumeric")).Str;
+
+        // when
+        TestAlterPQGroup(runtime, ++txId, "/MyRoot", MakeTopicSplit(boundary));
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto described = DescribePath(runtime, "/MyRoot/Topic");
+        UNIT_ASSERT_VALUES_EQUAL(described.GetPathDescription().GetPersQueueGroup().PartitionsSize(), 3);
+    }
 }
 
 Y_UNIT_TEST_SUITE(TSchemeShardConsistencyCheckCounter) {
@@ -3007,5 +3493,406 @@ Y_UNIT_TEST_SUITE(TSchemeShardConsistencyCheckCounter) {
         env.TestWaitNotification(runtime, txId);
 
         UNIT_ASSERT_GT(GetCumulativeCounter(runtime, CounterName), 0u);
+    }
+}
+
+// Integration + fairness tests for the split/merge candidacy memory (PR1).
+// Flag EnableSplitMergeDemandTracking + the EnableSplitMergeFairScheduling immediate control.
+Y_UNIT_TEST_SUITE(TSchemeShardSplitMergeHistory) {
+
+    // Mirrors the anonymous-namespace SetupEnv, but enables the history feature and (optionally)
+    // installs a split in-flight limit before the schemeshard boots so deferrals are forced.
+    TTestEnv SetupHistoryEnv(TTestBasicRuntime& runtime, bool enableHistory, bool enableFairScheduler,
+            ui64 splitInFlightLimit = 0) {
+        TTestEnvOptions opts;
+        opts.EnableBackgroundCompaction(false);
+        opts.DataShardStatsReportIntervalSeconds(0);
+        opts.EnableSplitMergeDemandTracking(enableHistory);
+
+        TTestEnv env(runtime, opts);
+
+        NDataShard::gDbStatsDataSizeResolution = 10;
+        NDataShard::gDbStatsRowCountResolution = 10;
+
+        {
+            auto& appData = runtime.GetAppData();
+            appData.FeatureFlags.SetEnablePersistentPartitionStats(true);
+            appData.FeatureFlags.SetEnableSplitMergeDemandTracking(enableHistory);
+            appData.SchemeShardConfig.SetStatsBatchTimeoutMs(0);
+            appData.SchemeShardConfig.SetStatsMaxBatchSize(0);
+            if (splitInFlightLimit) {
+                auto* counter = appData.SchemeShardConfig.AddInFlightCounterConfig();
+                counter->SetType(NKikimr::NSchemeShard::ESimpleCounters::COUNTER_IN_FLIGHT_OPS_TxSplitTablePartition);
+                counter->SetInFlightLimit(splitInFlightLimit);
+            }
+        }
+
+        runtime.SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_NOTICE);
+
+        // Apply the config + flag via reboot (the schemeshard reads them at init).
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        if (enableFairScheduler) {
+            TControlBoard::SetValue(1, runtime.GetAppData().Icb->SchemeShardControls.EnableSplitMergeFairScheduling);
+        }
+        return env;
+    }
+
+    TString HotTableScheme(const TString& name, ui32 maxPartitions, ui32 cpuThresholdPercent,
+            ui32 uniformPartitions = 1) {
+        return Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "key"   Type: "Uint64" }
+                Columns { Name: "value" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: %d
+                PartitionConfig {
+                    PartitioningPolicy {
+                        MaxPartitionsCount: %d
+                        SplitByLoadSettings: { Enabled: true CpuPercentageThreshold: %d }
+                    }
+                }
+            )", name.c_str(), uniformPartitions, maxPartitions, cpuThresholdPercent);
+    }
+
+    THolder<TLoadAndSplitSimulator> MakeHotSimulator(TTestActorRuntime& runtime, const TString& path) {
+        auto desc = DescribePrivatePath(runtime, path, true, true);
+        const ui64 localId = desc.GetPathDescription().GetSelf().GetPathId();
+        const ui64 ownerId = desc.GetPathDescription().GetSelf().GetSchemeshardId();
+        const ui64 ds0 = desc.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        return MakeHolder<TLoadAndSplitSimulator>(
+            localId, ownerId, ds0,
+            false /* shouldSendReadRequests */,
+            ESendDuplicateTableStatsStrategy::None,
+            std::map<ui32, i32>{{0, 100}},  // 100% CPU on the leader (periodic stats)
+            std::map<ui32, i32>{{0, 100}},  // 100% CPU on the leader (get-stats result)
+            runtime);
+    }
+
+    ui32 PartitionCountOf(TTestActorRuntime& runtime, const TString& path) {
+        auto desc = DescribePrivatePath(runtime, path, true, true);
+        return desc.GetPathDescription().TablePartitionsSize();
+    }
+
+    // Flag OFF: a split-by-load table still splits normally, and the memory counters never move.
+    Y_UNIT_TEST(FlagOff_NoMemory) {
+        TTestBasicRuntime runtime;
+        auto env = SetupHistoryEnv(runtime, /* enableHistory */ false, /* enableFairScheduler */ false);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", HotTableScheme("Table", /* maxPartitions */ 4, /* cpu */ 1));
+        env.TestWaitNotification(runtime, txId);
+
+        auto simulator = MakeHotSimulator(runtime, "/MyRoot/Table");
+        auto observer = runtime.AddObserver([&simulator](IEventHandle::TPtr& ev) { simulator->ChangeEvent(ev); });
+
+        runtime.WaitFor("the table to split", [&simulator, &runtime]() -> bool {
+            return (simulator->SplitAckCount > 0)
+                && ((runtime.GetCurrentTime() - simulator->LastSplitAckTime) > TDuration::Seconds(15));
+        }, TDuration::Seconds(60));
+
+        // Behavior unchanged: the table split. Memory disabled: the deferred gauges stay at zero.
+        UNIT_ASSERT_GT(PartitionCountOf(runtime, "/MyRoot/Table"), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(runtime, "SchemeShard/PartitionsWithDeferredSplitMerge"), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(GetSimpleCounter(runtime, "SchemeShard/TablesWithDeferredSplitMerge"), 0u);
+        // Always-on observability: demand was detected every stats cycle even with the flag off,
+        // and no slot-limit deferral happened (no in-flight limit is configured).
+        UNIT_ASSERT_GT(GetCumulativeCounter(runtime, "SchemeShard/SplitDemandDetected"), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(GetCumulativeCounter(runtime, "SchemeShard/MergeDemandDetected"), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(GetCumulativeCounter(runtime, "SchemeShard/SplitMergeDeferrals"), 0u);
+    }
+
+    // Flag ON, split slot limit 1: while one split is held in flight, other over-threshold shards
+    // become deferred candidates and are recorded (counters move above zero).
+    Y_UNIT_TEST(RecordsDeferredSplit) {
+        TTestBasicRuntime runtime;
+        auto env = SetupHistoryEnv(runtime, /* enableHistory */ true, /* enableFairScheduler */ false,
+            /* splitInFlightLimit */ 1);
+
+        ui64 txId = 100;
+        // Start with several partitions so that, with one split slot busy, the rest defer.
+        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "Table"
+                Columns { Name: "key"   Type: "Uint64" }
+                Columns { Name: "value" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 4
+                PartitionConfig {
+                    PartitioningPolicy {
+                        MaxPartitionsCount: 100
+                        SplitByLoadSettings: { Enabled: true CpuPercentageThreshold: 1 }
+                    }
+                }
+            )"));
+        env.TestWaitNotification(runtime, txId);
+
+        // Hold split operations near completion so the single slot stays occupied and the other
+        // hot shards keep hitting the in-flight limit (the deferral recording site).
+        TBlockEvents<TEvDataShard::TEvSplitPartitioningChangedAck> splitBlocker(runtime);
+
+        auto simulator = MakeHotSimulator(runtime, "/MyRoot/Table");
+        auto observer = runtime.AddObserver([&simulator](IEventHandle::TPtr& ev) { simulator->ChangeEvent(ev); });
+
+        // Drive load until a deferral is recorded (or give up after a bounded wait).
+        bool deferredRecorded = false;
+        for (ui32 i = 0; i < 40 && !deferredRecorded; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            deferredRecorded = GetSimpleCounter(runtime, "SchemeShard/PartitionsWithDeferredSplitMerge") > 0;
+        }
+
+        UNIT_ASSERT_C(deferredRecorded, "expected at least one deferred split to be recorded");
+        UNIT_ASSERT_GT(GetSimpleCounter(runtime, "SchemeShard/TablesWithDeferredSplitMerge"), 0u);
+        // Always-on observability: demand detection and slot-limit deferrals are counted.
+        UNIT_ASSERT_GT(GetCumulativeCounter(runtime, "SchemeShard/SplitDemandDetected"), 0u);
+        UNIT_ASSERT_GT(GetCumulativeCounter(runtime, "SchemeShard/SplitMergeDeferrals"), 0u);
+
+        splitBlocker.Stop().Unblock();
+    }
+
+    // Fairness: two equally-hot tables, one split slot. With the fair scheduler on, neither table
+    // is starved -- both eventually split (round-robin hands the freed slot across tables).
+    Y_UNIT_TEST(FairScheduler_NoStarvationAcrossTables) {
+        TTestBasicRuntime runtime;
+        auto env = SetupHistoryEnv(runtime, /* enableHistory */ true, /* enableFairScheduler */ true,
+            /* splitInFlightLimit */ 1);
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", HotTableScheme("TableA", /* maxPartitions */ 3, /* cpu */ 1));
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot", HotTableScheme("TableB", /* maxPartitions */ 3, /* cpu */ 1));
+        env.TestWaitNotification(runtime, txId);
+
+        auto simA = MakeHotSimulator(runtime, "/MyRoot/TableA");
+        auto simB = MakeHotSimulator(runtime, "/MyRoot/TableB");
+        auto observerA = runtime.AddObserver([&simA](IEventHandle::TPtr& ev) { simA->ChangeEvent(ev); });
+        auto observerB = runtime.AddObserver([&simB](IEventHandle::TPtr& ev) { simB->ChangeEvent(ev); });
+
+        // Both tables must split -- neither starves the other for the single split slot.
+        // NOTE: assert on real partition counts (via Describe), not the simulators' SplitAckCount:
+        // EvSplitAck is not table-scoped, so two concurrent simulators cross-count each other's acks.
+        bool bothSplit = false;
+        for (ui32 i = 0; i < 90 && !bothSplit; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            bothSplit = (PartitionCountOf(runtime, "/MyRoot/TableA") > 1)
+                && (PartitionCountOf(runtime, "/MyRoot/TableB") > 1);
+        }
+
+        UNIT_ASSERT_GT_C(PartitionCountOf(runtime, "/MyRoot/TableA"), 1u, "TableA was starved");
+        UNIT_ASSERT_GT_C(PartitionCountOf(runtime, "/MyRoot/TableB"), 1u, "TableB was starved");
+    }
+
+    // Control off: the scheduler is inert (stats-arrival behavior), but the memory still records.
+    // The table still splits to its limit, and deferrals are recorded while the slot is busy.
+    Y_UNIT_TEST(FairScheduler_Off_FallsBackToArrivalOrder) {
+        TTestBasicRuntime runtime;
+        auto env = SetupHistoryEnv(runtime, /* enableHistory */ true, /* enableFairScheduler */ false,
+            /* splitInFlightLimit */ 1);
+
+        ui64 txId = 100;
+        // Start with two partitions and allow four: while the single split slot is held
+        // by one shard's split, the sibling hot shard is a Ready shard whose demand passes
+        // the shard-count check (ExpectedPartitionCount=3 < 4) and then hits the in-flight
+        // limit (the deferral recording site). With maxPartitions=3 the in-flight split
+        // already pushes ExpectedPartitionCount to the limit, so the sibling's demand is
+        // rejected with ConditionsNotMet before the slot check and no deferral is recorded.
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            HotTableScheme("Table", /* maxPartitions */ 4, /* cpu */ 1, /* uniformPartitions */ 2));
+        env.TestWaitNotification(runtime, txId);
+
+        auto simulator = MakeHotSimulator(runtime, "/MyRoot/Table");
+        auto observer = runtime.AddObserver([&simulator](IEventHandle::TPtr& ev) { simulator->ChangeEvent(ev); });
+
+        // Hold the split op in flight: block the partitioning-change event the schemeshard
+        // sends to the datashard (the op completes independently of the Ack, so blocking the
+        // Ack does not keep the slot busy). While the single slot is occupied, the sibling
+        // hot shard's stats hit the in-flight limit and the deferral is recorded.
+        TBlockEvents<TEvDataShard::TEvSplitPartitioningChanged> splitBlocker(runtime);
+
+        // Memory records even with the scheduler off: a deferral is seen while a split holds the slot.
+        bool deferredSeen = false;
+        for (ui32 i = 0; i < 40 && !deferredSeen; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            deferredSeen = GetSimpleCounter(runtime, "SchemeShard/PartitionsWithDeferredSplitMerge") > 0;
+        }
+
+        // Release the slot: the held split completes (2 -> 3 partitions).
+        splitBlocker.Stop().Unblock();
+
+        // Baseline arrival-order behavior preserved: the table still grows past the
+        // pre-block partition count (the held split completes, 2 -> 3 partitions).
+        bool reachedLimit = false;
+        for (ui32 i = 0; i < 90 && !reachedLimit; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            reachedLimit = PartitionCountOf(runtime, "/MyRoot/Table") >= 3;
+        }
+
+        UNIT_ASSERT_C(reachedLimit, "table did not split to its partition limit with the scheduler off");
+        UNIT_ASSERT_C(deferredSeen, "memory did not record a deferral with the scheduler off");
+    }
+
+    // Churn: a high-demand table (4 hot shards) competes with a quiet one (1 hot shard) for a single
+    // split slot. With the fair scheduler on, round-robin still services the quiet table -- it splits.
+    Y_UNIT_TEST(Fairness_NoStarvationUnderChurn) {
+        TTestBasicRuntime runtime;
+        auto env = SetupHistoryEnv(runtime, /* enableHistory */ true, /* enableFairScheduler */ true,
+            /* splitInFlightLimit */ 1);
+
+        ui64 txId = 100;
+        // Churny table: starts with 4 partitions, all hot -> constant split demand.
+        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "Churny"
+                Columns { Name: "key"   Type: "Uint64" }
+                Columns { Name: "value" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 4
+                PartitionConfig {
+                    PartitioningPolicy {
+                        MaxPartitionsCount: 20
+                        SplitByLoadSettings: { Enabled: true CpuPercentageThreshold: 1 }
+                    }
+                }
+            )"));
+        env.TestWaitNotification(runtime, txId);
+        // Quiet table: one partition, equally hot.
+        TestCreateTable(runtime, ++txId, "/MyRoot", HotTableScheme("Quiet", /* maxPartitions */ 3, /* cpu */ 1));
+        env.TestWaitNotification(runtime, txId);
+
+        auto simChurny = MakeHotSimulator(runtime, "/MyRoot/Churny");
+        auto simQuiet = MakeHotSimulator(runtime, "/MyRoot/Quiet");
+        auto obsChurny = runtime.AddObserver([&simChurny](IEventHandle::TPtr& ev) { simChurny->ChangeEvent(ev); });
+        auto obsQuiet = runtime.AddObserver([&simQuiet](IEventHandle::TPtr& ev) { simQuiet->ChangeEvent(ev); });
+
+        // The quiet table must not be starved by the churny one's constant demand.
+        bool quietSplit = false;
+        for (ui32 i = 0; i < 120 && !quietSplit; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            quietSplit = PartitionCountOf(runtime, "/MyRoot/Quiet") > 1;
+        }
+
+        UNIT_ASSERT_C(quietSplit, "quiet table was starved by the churny table");
+    }
+
+    // Cross-direction fairness: a merge wave (a table with many tiny shards merging down to 1)
+    // races a hot single-shard table's split demand for the one shared split/merge in-flight
+    // slot. Merges are inline + decisive in the revisit wave, while splits only re-request
+    // stats and claim the slot later, so a merge cascade can in principle consume every freed
+    // slot before the split's stats round-trip wins one (the documented slot-level race, see
+    // plans/split_merge_memory_review.md, "Recommendation 4 (3a): proposed design").
+    // Empirically (first run of this test) the starvation does NOT reproduce here: the
+    // revisit wave round-robins tables, the split demand is recorded before the merge wave
+    // exists, and the split's stats round-trip wins a slot while the merge backlog is still
+    // draining. The test therefore asserts the interleaving property as a regression guard
+    // for the wave-level cross-direction fairness.
+    Y_UNIT_TEST(Fairness_SplitNotStarvedByMergeWave) {
+        TTestBasicRuntime runtime;
+        auto env = SetupHistoryEnv(runtime, /* enableHistory */ true, /* enableFairScheduler */ true,
+            /* splitInFlightLimit */ 1);
+
+        ui64 txId = 100;
+        // Split-demand table: one hot shard wanting a split, competing for the same single slot.
+        TestCreateTable(runtime, ++txId, "/MyRoot", HotTableScheme("SplitHot", /* maxPartitions */ 3, /* cpu */ 1));
+        env.TestWaitNotification(runtime, txId);
+
+        auto simSplit = MakeHotSimulator(runtime, "/MyRoot/SplitHot");
+        auto obsSplit = runtime.AddObserver([&simSplit](IEventHandle::TPtr& ev) { simSplit->ChangeEvent(ev); });
+
+        // Start split demand FIRST and wait until it is recorded -- guarantees the merge
+        // backlog exists while split demand is already queued (no vacuous pass).
+        bool splitDemandSeen = false;
+        for (ui32 i = 0; i < 60 && !splitDemandSeen; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            splitDemandSeen = GetCumulativeCounter(runtime, "SchemeShard/SplitDemandDetected") > 0;
+        }
+        UNIT_ASSERT_C(splitDemandSeen, "no split demand was detected on SplitHot");
+
+        // Merge-wave table: 8 tiny uniform shards merging down to MinPartitionsCount=1.
+        // Merge-by-size requires an explicit SizeToSplit and MinPartitionsCount in the policy
+        // (IsMergeBySizeEnabled), and each shard must own at least one data part
+        // (TryAddShardToMerge rejects shards with empty PartOwners) -- hence one tiny row
+        // per shard, far below the split threshold.
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                Name: "MergeWave"
+                Columns { Name: "key"   Type: "Uint64" }
+                Columns { Name: "value" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 8
+                PartitionConfig {
+                    PartitioningPolicy {
+                        MinPartitionsCount: 1
+                        SizeToSplit: 1000000000
+                    }
+                }
+            )");
+        env.TestWaitNotification(runtime, txId);
+
+        // Write one tiny row into each of the 8 shards (key ranges: [i*125000, (i+1)*125000)).
+        {
+            auto desc = DescribePrivatePath(runtime, "/MyRoot/MergeWave", true, true);
+            const auto& parts = desc.GetPathDescription().GetTablePartitions();
+            for (int i = 0; i < parts.size(); ++i) {
+                TString writeQuery = Sprintf(R"(
+                    (
+                        (let key '( '('key (Uint64 '%lu)) ) )
+                        (let value '('('value (Uint64 '1)) ) )
+                        (return (AsList (UpdateRow '__user__MergeWave key value) ))
+                    )
+                )", i * 125000 + 1);
+                NKikimrMiniKQL::TResult result;
+                TString err;
+                NKikimrProto::EReplyStatus status = LocalMiniKQL(runtime, parts.Get(i).GetDatashardId(), writeQuery, result, err);
+                UNIT_ASSERT_VALUES_EQUAL(err, "");
+                UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::EReplyStatus::OK);
+            }
+        }
+
+        // Cold simulator for MergeWave: no CPU patches (empty maps), only drives the stats
+        // pipeline for this table (same construction as MakeHotSimulator minus the patches).
+        auto desc = DescribePrivatePath(runtime, "/MyRoot/MergeWave", true, true);
+        const ui64 mwLocalId = desc.GetPathDescription().GetSelf().GetPathId();
+        const ui64 mwOwnerId = desc.GetPathDescription().GetSelf().GetSchemeshardId();
+        const ui64 mwDs0 = desc.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        auto simMerge = MakeHolder<TLoadAndSplitSimulator>(
+            mwLocalId, mwOwnerId, mwDs0,
+            false /* shouldSendReadRequests */,
+            ESendDuplicateTableStatsStrategy::None,
+            std::map<ui32, i32>{},  // no CPU patch (periodic stats): cold shards
+            std::map<ui32, i32>{},  // no CPU patch (get-stats result): cold shards
+            runtime);
+        auto obsMerge = runtime.AddObserver([&simMerge](IEventHandle::TPtr& ev) { simMerge->ChangeEvent(ev); });
+
+        // Concurrent phase: poll each second; the primary property is checked per iteration.
+        bool mergeDemandSeen = false;
+        bool deferralSeen = false;
+        bool splitFiredWhileDraining = false;
+        bool mergeDrained = false;
+        for (ui32 i = 0; i < 120 && !mergeDrained; ++i) {
+            runtime.SimulateSleep(TDuration::Seconds(1));
+            mergeDemandSeen = mergeDemandSeen
+                || GetCumulativeCounter(runtime, "SchemeShard/MergeDemandDetected") > 0;
+            deferralSeen = deferralSeen
+                || GetCumulativeCounter(runtime, "SchemeShard/SplitMergeDeferrals") > 0;
+            const ui32 splitCount = PartitionCountOf(runtime, "/MyRoot/SplitHot");
+            const ui32 mergeCount = PartitionCountOf(runtime, "/MyRoot/MergeWave");
+            if (splitCount > 1 && mergeCount > 1) {
+                splitFiredWhileDraining = true;  // split landed while the merge backlog remains
+            }
+            mergeDrained = mergeCount <= 1;
+        }
+
+        // Guards against a vacuous pass: demand was real on both sides and a deferral occurred.
+        UNIT_ASSERT_C(mergeDemandSeen, "no merge demand was detected on MergeWave");
+        UNIT_ASSERT_C(deferralSeen, "no split/merge deferral was recorded under slot contention");
+
+        // Primary (the cross-direction-fairness property): the split fired while the merge
+        // wave was still draining. The revisit wave round-robins tables and the split demand
+        // is recorded before the merge wave exists, so the split's stats round-trip wins a
+        // slot before the merge backlog drains (see plans/split_merge_memory_review.md,
+        // "Recommendation 4 (3a): proposed design" for the direction-aware revisit wave +
+        // soft split reservation that would restore fairness if this ever regresses).
+        UNIT_ASSERT_C(splitFiredWhileDraining,
+            "SplitHot was starved by the merge wave: the split did not fire while MergeWave was still draining");
+
+        // The fix must not simply block merges: the wave still completes within the bounded wait.
+        UNIT_ASSERT_C(mergeDrained, "MergeWave did not drain to 1 partition");
     }
 }

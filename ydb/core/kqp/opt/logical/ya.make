@@ -1,8 +1,9 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     kqp_opt_log_effects.cpp
     kqp_opt_log_extract.cpp
+    kqp_opt_log_fulltext_index.cpp
     kqp_opt_log_helpers.cpp
     kqp_opt_log_join.cpp
     kqp_opt_log_indexes.cpp
@@ -19,15 +20,15 @@ SRCS(
 PEERDIR(
     ydb/core/base
     ydb/core/kqp/common
-    ydb/library/json_index
+    ydb/core/kqp/common/simple
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
-    yql/essentials/core/extract_predicate
+    ydb/core/kqp/tracing
+    ydb/library/json_index
     ydb/library/yql/dq/common
     ydb/library/yql/dq/opt
     ydb/library/yql/providers/dq/expr_nodes
+    yql/essentials/core/extract_predicate
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()

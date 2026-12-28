@@ -31,7 +31,7 @@ public:
         : Schema(schema)
         , Stats(stats)
     {
-        AFL_VERIFY(Stats);
+        YDB_LOG_VERIFY(Stats);
     }
 
     virtual std::shared_ptr<arrow::Field> GetField(const ui32 columnId) const override {
@@ -74,17 +74,18 @@ protected:
                 return i;
             }
         }
-        AFL_VERIFY(false)("id", entityId);
+        YDB_LOG_VERIFY(false,
+            {"id", entityId});
         return Data.front();
     }
 
-    bool GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs);
+    TConclusionStatus GroupBlobsImpl(const NSplitter::TGroupFeatures& features, std::vector<TSplittedBlob>& blobs);
 
 public:
     THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> GetPortionChunksToHash() const {
         THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> result;
         for (auto&& i : Data) {
-            AFL_VERIFY(result.emplace(i.GetEntityId(), i.GetChunks()).second);
+            YDB_LOG_VERIFY(result.emplace(i.GetEntityId(), i.GetChunks()).second);
         }
         return result;
     }
@@ -92,7 +93,7 @@ public:
     std::map<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> GetPortionChunksToMap() const {
         std::map<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> result;
         for (auto&& i : Data) {
-            AFL_VERIFY(result.emplace(i.GetEntityId(), i.GetChunks()).second);
+            YDB_LOG_VERIFY(result.emplace(i.GetEntityId(), i.GetChunks()).second);
         }
         return result;
     }
@@ -114,7 +115,9 @@ public:
         for (auto&& i : Data) {
             result += i.GetPackedSize();
         }
-        AFL_VERIFY(Size == result)("size", Size)("result", result);
+        YDB_LOG_VERIFY(Size == result,
+            {"size", Size},
+            {"result", result});
         return result;
     }
 
@@ -124,7 +127,7 @@ public:
 
     std::vector<TSplittedBlob> GroupChunksByBlobs(const NSplitter::TEntityGroups& groups) {
         std::vector<TSplittedBlob> blobs;
-        AFL_VERIFY(GroupBlobs(blobs, groups));
+        GroupBlobs(blobs, groups).Validate();
         return blobs;
     }
 
@@ -143,7 +146,8 @@ public:
 
     void MergeSlice(TGeneralSerializedSlice&& slice);
 
-    bool GroupBlobs(std::vector<TSplittedBlob>& blobs, const NSplitter::TEntityGroups& groups);
+    // Fails if a chunk has no split into parts that fit a blob: a row alone takes the blob size or more.
+    TConclusionStatus GroupBlobs(std::vector<TSplittedBlob>& blobs, const NSplitter::TEntityGroups& groups);
 };
 
 }   // namespace NKikimr::NOlap

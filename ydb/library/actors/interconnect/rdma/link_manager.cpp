@@ -2,6 +2,7 @@
 #include "ctx.h"
 #include "ctx_impl.h"
 #include <mutex>
+#include <shared_mutex>
 
 #include <ydb/library/actors/interconnect/address/interconnect_address.h>
 
@@ -16,6 +17,7 @@
 #include <memory>
 
 #include <util/network/address.h>
+#include <util/network/interface.h>
 
 #if defined(__APPLE__) || defined(_darwin_)
 /* OSX seems not to define these. */
@@ -240,6 +242,61 @@ TRdmaCtx* GetCtx(const NInterconnect::TAddress& addr) {
     return nullptr;
 #endif
 
-} 
+}
+
+class TNetworkInterfaceCache {
+public:
+    TNetworkInterfaceCache() {
+        Interfaces = NAddr::GetNetworkInterfaces();
+        if (Interfaces.empty()) {
+            Cerr << "Err: unable to get list of network interfaces." << Endl;
+        }
+    }
+    TRdmaCtx* GetAndUpdate(const TString& interfaceName) {
+        //TODO: Maybe implement invalidation and rescan ifaces
+        {
+            std::shared_lock lock(Mtx);
+            auto it = Cache.find(interfaceName);
+            if (it != Cache.end()) {
+                return it->second;
+            }
+        }
+        {
+            std::unique_lock lock(Mtx);
+            auto it = Cache.find(interfaceName);
+            if (it != Cache.end()) {
+                return it->second;
+            }
+            TRdmaCtx* ifaceCtx = nullptr;
+            for (const auto& interface : Interfaces) {
+                if (interface.Name == interfaceName) {
+                    NInterconnect::TAddress address(*interface.Address);
+                    if (TRdmaCtx* ctx = GetCtx(address)) {
+                        if (!address.IsLinkLocal()) {
+                            ifaceCtx = ctx;
+                            break;
+                        }
+                        if (!ifaceCtx) {
+                            ifaceCtx = ctx;
+                        }
+                    }
+                }
+            }
+            if (ifaceCtx) {
+                Cache[interfaceName] = ifaceCtx;
+            }
+            return ifaceCtx;
+        }
+    }
+private:
+    std::unordered_map<TString, TRdmaCtx*> Cache;
+    std::shared_mutex Mtx;
+    NAddr::TNetworkInterfaceList Interfaces;
+};
+
+TRdmaCtx* GetCtxByInterface(const TString& interfaceName) {
+    static TNetworkInterfaceCache cache;
+    return cache.GetAndUpdate(interfaceName);
+}
 
 }

@@ -10,7 +10,7 @@ The `import s3` command starts, on the server side, the process of importing dat
 
 As opposed to the [`tools restore` command](../tools-restore.md), the `import s3` command always creates objects in entirety, so none of the imported objects (directories or tables) should already exist.
 
-If you need to import some more data to your existing S3 tables (for example, using [S3cmd](https://s3tools.org/s3cmd)), you can copy the S3 contents to the file system and use the [`tools restore`](../tools-restore.md) command.
+If you need to load additional data into existing tables from S3, you can copy the S3 contents to the file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore`](../tools-restore.md) command.
 
 ## Command line parameters {#pars}
 
@@ -49,7 +49,7 @@ Some features may not be available using the alternate syntax (like encryption a
 | --- | --- |
 | `--description STRING` | A text description of the operation saved in the operation history. |
 | `--retries NUM` | The number of import retries to be made by the server. The default value is 10. |
-| `--skip-checksum-validation` | Skip the validating imported objects' [checksums](../file-structure.md#checksums) step. |
+| `--skip-checksum-validation` | Skip validation of {% if feature_flags.enable_backup_table_checksum == true %}[table checksums](../file-structure.md#backup-table-checksums) and {% endif %}[file checksums](../file-structure.md#file-checksums) for individual objects. When importing from a common prefix, YDB verifies the checksums of [`SchemaMapping/mapping.json`](../file-structure.md#schema-mapping) and `SchemaMapping/metadata.json` if the root `metadata.json` contains `"checksum": "sha256"`. |
 | `--encryption-key-file PATH` | File path containing the encryption key (only for encrypted exports). The file is binary and must contain exactly the number of bytes matching the key length for the chosen encryption algorithm (16 bytes for `AES-128-GCM`, 32 bytes for `AES-256-GCM` and `ChaCha20-Poly1305`). The key can also be provided using the `YDB_ENCRYPTION_KEY` environment variable, in hexadecimal string representation. |
 | `--list` | List objects in an existing export. |
 | `--format STRING` | Result format.<br/>Possible values:<br/><ul><li>`pretty`: Human-readable format (default).</li><li>`proto-json-base64`: [Protocol Buffers](https://en.wikipedia.org/wiki/Protocol_Buffers) in [JSON](https://en.wikipedia.org/wiki/JSON) format, binary strings are [Base64](https://en.wikipedia.org/wiki/Base64)-encoded.</li></ul> |

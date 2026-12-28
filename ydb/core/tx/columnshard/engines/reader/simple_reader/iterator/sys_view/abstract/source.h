@@ -1,5 +1,6 @@
 #pragma once
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/constructor.h>
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/source.h>
 
@@ -15,50 +16,54 @@ private:
     const NCommon::TReplaceKeyAdapter Finish;
     const std::shared_ptr<ISnapshotSchema> SourceSchema;
 
-    virtual TConclusion<bool> DoStartFetchImpl(const NArrow::NSSA::TProcessorContext& /*context*/,
+    virtual TConclusion<NReader::NCommon::TExecutionResult> DoStartFetchImpl(const NArrow::NSSA::TProcessorContext& /*context*/,
         const std::vector<std::shared_ptr<NReader::NCommon::IKernelFetchLogic>>& /*fetchersExt*/) override {
-        return false;
+        return NReader::NCommon::TExecutionResult::Done();
     }
 
     virtual bool NeedPortionData() const override {
         return false;
     }
 
-    virtual bool DoStartFetchingAccessor(
-        const std::shared_ptr<NCommon::IDataSource>& /*sourcePtr*/, const NReader::NCommon::TFetchingScriptCursor& /*step*/) override {
-        return false;
+    virtual NReader::NCommon::TExecutionResult DoStartFetchingAccessor(const NReader::NCommon::TFetchingScriptCursor& /*step*/) override {
+        return NReader::NCommon::TExecutionResult::Done();
     }
 
     // sorted scans require every implementation to emit rows ordered by the sys view PK
     virtual std::shared_ptr<arrow::Array> BuildArrayAccessor(const ui64 columnId, const ui32 recordsCount) const = 0;
 
-    virtual void DoAssembleColumns(const std::shared_ptr<NReader::NCommon::TColumnsSet>& columns, const bool /*sequential*/) override {
+    void DoAssembleColumns(
+        const std::shared_ptr<NReader::NCommon::TColumnsSet>& columns, bool, NColumnShard::TAssembleDetails* assemblerStats) override {
         const ui32 recordsCount = GetRecordsCount();
         for (auto&& i : columns->GetColumnIds()) {
+            std::shared_ptr<arrow::Array> array;
             if (i == (ui64)IIndexInfo::ESpecialColumn::PLAN_STEP || i == (ui64)IIndexInfo::ESpecialColumn::TX_ID ||
                 i == (ui64)IIndexInfo::ESpecialColumn::WRITE_ID) {
-                MutableStageData().MutableTable().AddVerified(
-                    i, std::make_shared<NArrow::NAccessor::TTrivialArray>(NArrow::TThreadSimpleArraysCache::GetConst(arrow::uint64(),
-                           std::make_shared<arrow::UInt64Scalar>(0), recordsCount)), true);
+                array = NArrow::TThreadSimpleArraysCache::GetConst(arrow::uint64(), std::make_shared<arrow::UInt64Scalar>(0), recordsCount);
             } else {
-                MutableStageData().MutableTable().AddVerified(
-                    i, std::make_shared<NArrow::NAccessor::TTrivialArray>(BuildArrayAccessor(i, recordsCount)), true);
+                array = BuildArrayAccessor(i, recordsCount);
             }
+            auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(array);
+            if (assemblerStats) {
+                auto& info = *assemblerStats->AddColumns();
+                info.SetColumnId(i);
+                if (const auto loader = SourceSchema->GetColumnLoaderOptional(i)) {
+                    info.SetEncoding(loader->GetAccessorConstructor()->GetClassName());
+                }
+                NKqp::SetSingleMeasurement(*info.MutableInputBytes(), 0);
+                NKqp::SetSingleMeasurement(*info.MutableOutputBytes(), accessor->GetRawSizeVerified());
+            }
+            MutableStageData().MutableTable().AddVerified(i, std::move(accessor), true);
         }
     }
 
-    virtual bool DoStartFetchingColumns(const std::shared_ptr<NReader::NCommon::IDataSource>& /*sourcePtr*/,
+    virtual NReader::NCommon::TExecutionResult DoStartFetchingColumns(
         const NReader::NCommon::TFetchingScriptCursor& /*step*/, const NReader::NCommon::TColumnsSetIds& /*columns*/) override {
-        return false;
+        return NReader::NCommon::TExecutionResult::Done();
     }
 
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchData(
         const NArrow::NSSA::TProcessorContext& /*context*/, const NArrow::NSSA::IDataSource::TDataAddress& /*addr*/) override {
-        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
-    }
-
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const NArrow::NSSA::IDataSource::TFetchHeaderContext& /*fetchContext*/) override {
         return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
     }
 
@@ -81,7 +86,7 @@ private:
 
     virtual THashMap<TChunkAddress, TString> DecodeBlobAddresses(
         NBlobOperations::NRead::TCompositeReadBlobs&& /*blobsOriginal*/) const override {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return THashMap<TChunkAddress, TString>();
     }
 
@@ -106,7 +111,7 @@ private:
     }
 
     virtual NColumnShard::TInternalPathId GetPathId() const override {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return NColumnShard::TInternalPathId::FromRawValue(0);
     }
 
@@ -125,7 +130,7 @@ private:
     }
 
     virtual void InitUsedRawBytes() override {
-        AFL_VERIFY(!UsedRawBytes);
+        YDB_LOG_VERIFY(!UsedRawBytes);
         UsedRawBytes = 0;
     }
 
@@ -138,13 +143,8 @@ private:
     }
 
     virtual bool DoAddTxConflict() override {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY(false);
         return false;
-    }
-
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        return TConclusionStatus::Fail("incorrect method usage DoCheckHeader");
     }
 
     std::optional<ui64> GetPortionIdOptional() const override {
@@ -155,7 +155,7 @@ protected:
     virtual TConclusionStatus DoAssembleAccessor(
         const NArrow::NSSA::TProcessorContext& context, const ui32 columnId, const TString& subColumnName) override {
         const ui32 recordsCount = GetRecordsCount();
-        AFL_VERIFY(!subColumnName);
+        YDB_LOG_VERIFY(!subColumnName);
         if (columnId == (ui64)IIndexInfo::ESpecialColumn::PLAN_STEP || columnId == (ui64)IIndexInfo::ESpecialColumn::TX_ID ||
             columnId == (ui64)IIndexInfo::ESpecialColumn::WRITE_ID) {
             context.MutableResources().AddVerified(columnId,
@@ -192,7 +192,6 @@ private:
 
 public:
     virtual NColumnShard::TInternalPathId GetPathId() const override {
-        AFL_VERIFY(false);
         return NColumnShard::TInternalPathId::FromRawValue(0);
     }
 

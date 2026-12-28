@@ -366,10 +366,10 @@ TProgramBuilder::TProgramBuilder(const TTypeEnvironment& env, const IFunctionReg
                                  bool voidWithEffects, NYql::TLangVersion langver, NYql::TRuntimeSettings::TConstPtr runtimeSettings)
     : TTypeBuilder(env)
     , FunctionRegistry_(functionRegistry)
-    , VoidWithEffects_(voidWithEffects)
     , LangVer_(langver)
     , RuntimeSettings_(std::move(runtimeSettings))
 {
+    MKQL_ENSURE(Env_.GetVoidWithEffects() == voidWithEffects, "VoidWithEffects must match the type environment");
 }
 
 const TTypeEnvironment& TProgramBuilder::GetTypeEnvironment() const {
@@ -4190,7 +4190,7 @@ TRuntimeNode TProgramBuilder::NarrowSqueezeToDict(TRuntimeNode stream, bool mult
 }
 
 void TProgramBuilder::ThrowIfListOfVoid(TType* type) {
-    MKQL_ENSURE(!VoidWithEffects_ || !type->IsVoid(), "List of void is forbidden for current function");
+    MKQL_ENSURE(!Env_.GetVoidWithEffects() || !type->IsVoid(), "List of void is forbidden for current function");
 }
 
 TRuntimeNode TProgramBuilder::BuildFlatMap(const std::string_view& callableName, TRuntimeNode list, const TUnaryLambda& handler)
@@ -5913,7 +5913,7 @@ TRuntimeNode TProgramBuilder::MultiHoppingCore(TRuntimeNode list,
                                                TRuntimeNode hop, TRuntimeNode interval, TRuntimeNode delay,
                                                TRuntimeNode dataWatermarks, TRuntimeNode watermarksMode,
                                                TRuntimeNode farFutureCountMax, TRuntimeNode farFutureTimeMax,
-                                               TRuntimeNode earlyPolicy, TRuntimeNode latePolicy)
+                                               TRuntimeNode earlyPolicy, TRuntimeNode latePolicy, bool checkMinWindowStart)
 {
     auto streamType = AS_TYPE(TStreamType, list);
     auto itemType = AS_TYPE(TStructType, streamType->GetItemType());
@@ -5983,14 +5983,15 @@ TRuntimeNode TProgramBuilder::MultiHoppingCore(TRuntimeNode list,
     callableBuilder.Add(delay);
     callableBuilder.Add(dataWatermarks);
     callableBuilder.Add(watermarksMode);
-    if (farFutureCountMax || farFutureTimeMax || earlyPolicy || latePolicy) {
+    if (farFutureCountMax || farFutureTimeMax || earlyPolicy || latePolicy || checkMinWindowStart) {
         if constexpr (RuntimeVersion < 70U) {
             THROW yexception() << "Runtime version (" << RuntimeVersion << ") too old for " << __func__;
         }
-        callableBuilder.Add(farFutureCountMax);
-        callableBuilder.Add(farFutureTimeMax);
-        callableBuilder.Add(earlyPolicy);
-        callableBuilder.Add(latePolicy);
+        callableBuilder.Add(farFutureCountMax ? farFutureCountMax : NewVoid());
+        callableBuilder.Add(farFutureTimeMax ? farFutureTimeMax : NewVoid());
+        callableBuilder.Add(earlyPolicy ? earlyPolicy : NewVoid());
+        callableBuilder.Add(latePolicy ? latePolicy : NewVoid());
+        callableBuilder.Add(NewDataLiteral(checkMinWindowStart));
     }
 
     return TRuntimeNode(callableBuilder.Build(), /*isImmediate=*/false);

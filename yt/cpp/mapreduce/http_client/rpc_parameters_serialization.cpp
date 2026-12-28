@@ -192,6 +192,9 @@ TNode SerializeParamsForGet(
     SerializeMasterReadOptions(&result, options);
     SerializeSuppressableAccessTrackingOptions(&result, options);
     SerializePrerequisiteOptions(&result, options);
+    if (TConfig::Get()->ApiVersion == "v4") {
+        result["return_only_value"] = true;
+    }
     if (options.AttributeFilter_) {
         result["attributes"] = SerializeAttributeFilter(*options.AttributeFilter_);
     }
@@ -784,6 +787,16 @@ TNode SerializeParamsForReadTablePartition(const TString& cookie, const TTablePa
     return node;
 }
 
+TNode SerializeParamsForReadFilePartition(const TString& cookie, const TFilePartitionReaderOptions& options)
+{
+    TNode node;
+    node["cookie"] = cookie;
+    if (options.Config_) {
+        node["file_reader"] = *options.Config_;
+    }
+    return node;
+}
+
 TNode SerializeParamsForReadBlobTable(
     const TTransactionId& transactionId,
     const TRichYPath& path,
@@ -971,12 +984,36 @@ TNode SerializeParamsForGetTablePartitions(
         result["paths"].Add(PathToNode(path));
     }
     result["partition_mode"] = ToString(options.PartitionMode_);
-    result["data_weight_per_partition"] = options.DataWeightPerPartition_;
+    if (options.DataWeightPerPartition_) {
+        result["data_weight_per_partition"] = *options.DataWeightPerPartition_;
+    }
     if (options.MaxPartitionCount_) {
         result["max_partition_count"] = *options.MaxPartitionCount_;
     }
     result["adjust_data_weight_per_partition"] = options.AdjustDataWeightPerPartition_;
     result["enable_cookies"] = options.EnableCookies_;
+    result["fetch_cookie_node_descriptors"] = options.FetchCookieNodeDescriptors_;
+    return result;
+}
+
+TNode SerializeParamsForGetFilePartitions(
+    const TTransactionId& transactionId,
+    const TYPath& path,
+    const TVector<TFileReadRange>& ranges,
+    const TGetFilePartitionsOptions& options)
+{
+    TNode result;
+    SetTransactionIdParam(&result, transactionId);
+    SerializeSuppressableAccessTrackingOptions(&result, options);
+    result["path"] = path;
+    result["ranges"] = TNode::CreateList();
+    for (const auto& range : ranges) {
+        auto rangeNode = TNode()("begin", range.Begin_);
+        if (range.End_) {
+            rangeNode["end"] = *range.End_;
+        }
+        result["ranges"].Add(std::move(rangeNode));
+    }
     result["fetch_cookie_node_descriptors"] = options.FetchCookieNodeDescriptors_;
     return result;
 }
@@ -996,7 +1033,7 @@ TNode SerializeParamsForReadFile(
     const TTransactionId& transactionId,
     const TFileReaderOptions& options)
 {
-    TNode result;
+    TNode result = TNode::CreateMap();
     SetTransactionIdParam(&result, transactionId);
     SerializeSuppressableAccessTrackingOptions(&result, options);
     return result;

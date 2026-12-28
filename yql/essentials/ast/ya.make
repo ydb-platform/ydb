@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_ast.cpp
@@ -21,6 +21,8 @@ SRCS(
     yql_gc_nodes.h
     yql_type_string.cpp
     yql_type_string.h
+    yql_pos_handle.cpp
+    yql_pos_handle.h
 )
 
 PEERDIR(
@@ -33,19 +35,27 @@ PEERDIR(
     library/cpp/string_utils/levenshtein_diff
     library/cpp/yson
     library/cpp/yson/node
+    yql/essentials/public/langver
+    yql/essentials/public/escaping
     yql/essentials/public/udf
     yql/essentials/utils
-    yql/essentials/utils/fetch
     yql/essentials/core/issue
     yql/essentials/core/sql_types
     yql/essentials/core/url_lister/interface
     yql/essentials/parser/pg_catalog
 )
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(
+    ALLOW
+    statbox/qb3/ast_builder
+    statbox/qb4/udfs/enum_based
+    logos/projects/ads/mldwh/querygen
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 
 RECURSE_FOR_TESTS(
+    benchmark
     ut
 )

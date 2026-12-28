@@ -36,6 +36,7 @@
 #include <ydb/library/yverify_stream/yverify_stream.h>
 #include <library/cpp/json/json_writer.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/strbuf.h>
 
 //TODO: move this code to vieiwer
@@ -50,7 +51,11 @@
     LOG_E(expr); \
     ctx.Send(ctx.SelfID, new TEvents::TEvPoison())
 
-#define PQ_ENSURE(condition) AFL_ENSURE(condition)("tablet_id", TabletID())("path", TopicPath)("topic", TopicName)
+#define PQ_ENSURE(condition, ...) YDB_LOG_ENSURE(condition, \
+    {"tabletId", TabletID()},                               \
+    {"path", TopicPath},                                    \
+    {"topic", TopicName},                                   \
+    __VA_ARGS__)
 
 namespace NKikimr::NPQ {
 
@@ -87,8 +92,29 @@ static bool IsDirectReadCmd(const auto& cmd) {
     return cmd.GetDirectReadId() != 0;
 }
 
+namespace {
 
-TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg, const NKikimrPQ::TPartitions& partitionsData, const TPartitionGraph& graph, ui32 partitionId) {
+void KeepKeyRangeMessageGroups(TEvPQ::TMessageGroups& messageGroups, const NKikimrPQ::TPQTabletConfig& tabletConfig, ui32 partitionId) {
+    const auto* partition = GetPartitionConfig(tabletConfig, partitionId);
+    YDB_LOG_ENSURE(partition,
+        {"partitionId", partitionId});
+
+    const bool createdByEarlierConfig = partition->GetCreateVersion() && partition->GetCreateVersion() < tabletConfig.GetVersion();
+    if (createdByEarlierConfig) {
+        messageGroups.clear();
+        return;
+    }
+
+    const auto keyTypes = MakePartitionKeyTypes(tabletConfig);
+    const auto keyRange = TPartitionKeyRange::Parse(partition->GetKeyRange());
+    EraseNodesIf(messageGroups, [&](const auto& group) {
+        return !Intersects(group.second.KeyRange, keyRange, keyTypes);
+    });
+}
+
+} // anonymous
+
+TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg, const NKikimrPQ::TPartitions& partitionsData, const NKikimrPQ::TPQTabletConfig& tabletConfig, const TPartitionGraph& graph, ui32 partitionId) {
     TEvPQ::TMessageGroupsPtr explicitMessageGroups = std::make_shared<TEvPQ::TMessageGroups>();
 
     for (const auto& mg : bootstrapCfg.GetExplicitMessageGroups()) {
@@ -102,15 +128,24 @@ TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrap
 
     if (graph) {
         auto* node = graph.GetPartition(partitionId);
-        AFL_ENSURE(node)("partition_id", partitionId)("graph", graph.DebugString());
+        YDB_LOG_ENSURE(node,
+            {"partitionId", partitionId},
+            {"graph", graph.DebugString()});
         for (const auto& p : partitionsData.GetPartition()) {
             if (node->IsParent(p.GetPartitionId())) {
                 for (const auto& g : p.GetMessageGroup()) {
                     auto& group = (*explicitMessageGroups)[g.GetId()];
                     group.SeqNo = std::max(group.SeqNo, g.GetSeqNo());
+                    if (g.HasKeyRange()) {
+                        group.KeyRange = TPartitionKeyRange::Parse(g.GetKeyRange());
+                    }
                 }
             }
         }
+    }
+
+    if (tabletConfig.GetSplitByPartitionKey()) {
+        KeepKeyRangeMessageGroups(*explicitMessageGroups, tabletConfig, partitionId);
     }
 
     return explicitMessageGroups;
@@ -168,8 +203,8 @@ public:
 
     bool HandleProxyResponse(TEvPQ::TEvProxyResponse::TPtr& ev, const TActorContext& ctx)
     {
-        AFL_ENSURE(Waiting);
-        AFL_ENSURE(Response);
+        YDB_LOG_ENSURE(Waiting);
+        YDB_LOG_ENSURE(Response);
         --Waiting;
         bool skip = false;
         if (WasSplit && ev->Get()->Response->GetPartitionResponse().CmdWriteResultSize() == 1) { //megaqc - remove this
@@ -208,6 +243,9 @@ public:
         Response->Record.SetStatus(NMsgBusProxy::MSTATUS_ERROR);
         Response->Record.SetErrorCode(ev->ErrorCode);
         Response->Record.SetErrorReason(ev->Error);
+        if (ev->CloseSession) {
+            Response->Record.MutablePartitionResponse()->SetCloseSession(true);
+        }
         ctx.Send(Sender, Response.Release());
         return true;
     }
@@ -351,18 +389,38 @@ struct TPersQueue::TReplyToActor {
     TEventBasePtr Event;
 };
 
-void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error)
+bool TPersQueue::IsTopicMutateDisabled(const TActorContext& ctx) const {
+    return AppData(ctx)->FeatureFlags.GetEnableSourceTopicMutateRestricted();
+}
+
+bool TPersQueue::IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const {
+    if (!ReplicationEnabled(Config) || AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
+        return false;
+    }
+    const auto* consumer = GetConsumer(Config, consumerName);
+    return !consumer || consumer->GetReplicateOffsets();
+}
+
+void TPersQueue::ReplyError(const TActorContext& ctx, const ui64 responseCookie, NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, bool closeSession)
 {
     ReplyPersQueueError(
         ctx.SelfID, ctx, TabletID(), TopicName, Nothing(), *Counters, NKikimrServices::PERSQUEUE,
-        responseCookie, errorCode, error
+        responseCookie, errorCode, error, /*logDebug=*/false, /*isInternal=*/false, closeSession
     );
 }
 
 void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
                                 const TActorContext& ctx)
 {
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = newConfig.HasMetricsLevel() && newConfig.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     Config = newConfig;
+
+    if (!metricsWereDisabled && metricsAreDisabled) {
+        BytesWrittenFromDC.clear();
+        ctx.Send(MakeTabletCountersAggregatorID(ctx.SelfID.NodeId()),
+            new TEvTabletCounters::TEvTabletLabeledCountersForgetTablet(TabletID(), TTabletTypes::PersQueue));
+    }
 
     LOG_D("Apply new config",
         {"config", Config.ShortDebugString()});
@@ -381,7 +439,8 @@ void TPersQueue::ApplyNewConfig(const NKikimrPQ::TPQTabletConfig& newConfig,
                              TopicConverter,
                              ctx);
 
-        PQ_ENSURE(TopicName.size())("description", "Need topic name here");
+        PQ_ENSURE(TopicName.size(),
+            {"description", "Need topic name here"});
         ctx.Send(CacheActor, new TEvPQ::TEvChangeCacheConfig(TopicName, cacheSize));
     } else {
         //AFL_ENSURE(TopicName == Config.GetTopicName())("reason", "Changing topic name is not supported");
@@ -572,15 +631,30 @@ void TPersQueue::CreateOriginalPartition(const NKikimrPQ::TPQTabletConfig& confi
     ++OriginalPartitionsCount;
 }
 
+void TPersQueue::PopTxFromQueue()
+{
+    PQ_ENSURE(!TxQueue.empty());
+
+    const auto top = TxQueue.front();
+    TxQueue.pop_front();
+    SetTxCompleteLagCounter();
+
+    // граница только растёт: после рестарта в TxQueue может оказаться транзакция, которая уже была
+    // выполнена и учтена в границе
+    if (std::make_pair(ExecStep, ExecTxId) < top) {
+        std::tie(ExecStep, ExecTxId) = top;
+        PlanStepChanged = true;
+
+        LOG_I("New ExecStep ExecTxId",
+            {"execStep", ExecStep},
+            {"execTxId", ExecTxId});
+    }
+}
+
 void TPersQueue::MoveTopTxToCalculating(TDistributedTransaction& tx,
                                         const TActorContext& ctx)
 {
     PQ_ENSURE(!TxQueue.empty());
-
-    std::tie(ExecStep, ExecTxId) = TxQueue.front();
-    LOG_I("New ExecStep ExecTxId",
-        {"execStep", ExecStep},
-        {"execTxId", ExecTxId});
 
     switch (tx.Kind) {
     case NKikimrPQ::TTransaction::KIND_DATA:
@@ -704,7 +778,8 @@ void TPersQueue::ReadConfig(const NKikimrClient::TKeyValueResponse::TReadResult&
         if (Config.HasCacheSize())
             cacheSize = Config.GetCacheSize();
 
-        PQ_ENSURE(TopicName.size())("description", "Need topic name here");
+        PQ_ENSURE(TopicName.size(),
+            {"description", "Need topic name here"});
         ctx.Send(CacheActor, new TEvPQ::TEvChangeCacheConfig(TopicName, cacheSize));
     } else if (read.GetStatus() == NKikimrProto::NODATA) {
         LOG_D("No config, start with empty partitions and default config");
@@ -1068,6 +1143,10 @@ void TPersQueue::Handle(TEvPQ::TEvConsumerBatchProcessorMetrics::TPtr& ev, const
 
 void TPersQueue::AggregateAndSendLabeledCountersFor(const TString& group, const TActorContext& ctx)
 {
+    if (Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED) {
+        return;
+    }
+
     if (CounterEventsInflight[group].RefCount() <= 1) {
         if (CounterEventsInflight[group].RefCount() == 0) {
             CounterEventsInflight[group] = new TEvTabletCounters::TInFlightCookie;
@@ -1234,8 +1313,9 @@ void TPersQueue::CreateTopicConverter(const NKikimrPQ::TPQTabletConfig& config,
                                                                   "",
                                                                   config.GetLocalDC());
     topicConverter = converterFactory->MakeTopicConverter(config);
-    AFL_ENSURE(topicConverter);
-    AFL_ENSURE(topicConverter->IsValid())("reason", topicConverter->GetReason());
+    YDB_LOG_ENSURE(topicConverter);
+    YDB_LOG_ENSURE(topicConverter->IsValid(),
+        {"reason", topicConverter->GetReason()});
 }
 
 void TPersQueue::UpdateConsumers(NKikimrPQ::TPQTabletConfig& cfg)
@@ -1481,7 +1561,7 @@ void TPersQueue::HandleDeleteSessionRequest(
 
 void TPersQueue::HandleCreateSessionRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
                                             const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
-                                            const TActorId& pipeClient, const TActorId&
+                                            const TActorId& pipeClient, const TActorId& sender
 ) {
     PQ_ENSURE(req.HasCmdCreateSession());
     const auto& cmd = req.GetCmdCreateSession();
@@ -1505,6 +1585,7 @@ void TPersQueue::HandleCreateSessionRequest(const ui64 responseCookie, NWilson::
                 responseCookie, cmd.GetClientId(), 0, cmd.GetSessionId(), cmd.GetPartitionSessionId(), cmd.GetGeneration(), cmd.GetStep(),
                 pipeClient, TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION, 0, false
         );
+        event->ReadSessionActor = sender;
 
         if (isDirectRead) {
             auto pipeIter = PipesInfo.find(pipeClient);
@@ -1583,16 +1664,6 @@ void TPersQueue::HandleGetClientOffsetRequest(const ui64 responseCookie, NWilson
     }
 }
 
-void TPersQueue::HandleUpdateWriteTimestampRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
-                                          const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx)
-{
-    PQ_ENSURE(req.HasCmdUpdateWriteTimestamp());
-    const auto& cmd = req.GetCmdUpdateWriteTimestamp();
-    InitResponseBuilder(responseCookie, 1, COUNTER_LATENCY_PQ_GET_OFFSET);
-    THolder<TEvPQ::TEvUpdateWriteTimestamp> event = MakeHolder<TEvPQ::TEvUpdateWriteTimestamp>(responseCookie, cmd.GetWriteTimeMS());
-    ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
-}
-
 void TPersQueue::FillBatchInfo(
     const NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd,
     TEvPQ::TEvWrite::TMsg& msg) const
@@ -1602,7 +1673,7 @@ void TPersQueue::FillBatchInfo(
     }
     msg.LogicalMessageCount = static_cast<ui32>(cmd.GetLogicalMessageCount());
     msg.IsBatch = cmd.GetIsBatch();
-    if (cmd.GetPartNo() > 0) {
+    if (msg.PartNo > 0) {
         return;
     }
 
@@ -1616,7 +1687,8 @@ void TPersQueue::FillBatchInfo(
 }
 
 void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
-                                    const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx)
+                                    const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
+                                    const TActorId& mirrorer)
 {
     auto& pqConfig = AppData(ctx)->PQConfig;
 
@@ -1628,7 +1700,9 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
 
     TVector<TEvPQ::TEvWrite::TMsg> msgs;
 
-    bool mirroredPartition = MirroringEnabled(Config);
+    const bool clientWriteAllowed = ReplicationEnabled(Config)
+        && AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled() && !mirrorer;
+    const bool isPlainMirroring = MirroringEnabled(Config) && !clientWriteAllowed;
 
     if (!req.GetIsDirectWrite()) {
         if (!req.HasMessageNo()) {
@@ -1637,7 +1711,7 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             return;
         }
 
-        if (!mirroredPartition && !req.HasOwnerCookie()) {
+        if (!isPlainMirroring && !req.HasOwnerCookie()) {
             ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
                        "OwnerCookie must be set for writes");
             return;
@@ -1660,7 +1734,8 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
     for (ui32 i = 0; i < req.CmdWriteSize(); ++i) {
         const auto& cmd = req.GetCmdWrite(i);
 
-        if (AppData(ctx)->Counters && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()) {
+        if (AppData(ctx)->Counters && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            && (!Config.HasMetricsLevel() || Config.GetMetricsLevel() != METRICS_LEVEL_DISABLED)) {
             auto counters = AppData(ctx)->Counters;
             TString clientDC = to_lower(cmd.HasClientDC() ? cmd.GetClientDC() : "unknown");
             clientDC.to_title();
@@ -1696,6 +1771,8 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             errorStr = "empty SourceId";
         } else if (cmd.GetPartitionKey().size() > 256) {
             errorStr = "too long partition key";
+        } else if (cmd.GetExplicitHash().size() > Max<ui8>()) {
+            errorStr = "too long explicit hash";
         } else if (cmd.GetSeqNo() < 0) {
             errorStr = "SeqNo must be >= 0";
         } else if (cmd.HasMaxSeqNo() && cmd.GetMaxSeqNo() < 0) {
@@ -1714,7 +1791,7 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             errorStr = "TotalSize is incorrect";
         } else if (cmd.HasSourceId() && !cmd.GetSourceId().empty() && NPQ::NSourceIdEncoding::Decode(cmd.GetSourceId()).length() > MAX_SOURCE_ID_LENGTH) {
             errorStr = "Too big SourceId";
-        } else if (mirroredPartition && !cmd.GetDisableDeduplication()) {
+        } else if (isPlainMirroring && !cmd.GetDisableDeduplication()) {
             errorStr = "Write to mirrored topic is forbiden";
         } else if (cmd.HasHeartbeat() && cmd.GetHeartbeat().GetData().size() > MAX_HEARTBEAT_SIZE) {
             errorStr = "Too big Heartbeat";
@@ -1763,7 +1840,8 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
         }
 
         ui32 mSize = MAX_BLOB_PART_SIZE - cmd.GetSourceId().size() - sizeof(ui32) - TClientBlob::OVERHEAD; //megaqc - remove this
-        PQ_ENSURE(mSize > 204800)("mSize", mSize);
+        PQ_ENSURE(mSize > 204800,
+            {"mSize", mSize});
         ui64 receiveTimestampMs = TAppData::TimeProvider->Now().MilliSeconds();
         bool disableDeduplication = cmd.GetDisableDeduplication();
 
@@ -1796,7 +1874,8 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             if (lastPartSize < 100) { //size of first part will be reduced by diff, => size of last part will be increased by diff => = 100 bytes
                 diff = 100 - lastPartSize;
             }
-            PQ_ENSURE(!cmd.HasTotalParts())("description", "too big part"); //change this verify for errorStr, when LB will be ready
+            PQ_ENSURE(!cmd.HasTotalParts(),
+                {"description", "too big part"}); //change this verify for errorStr, when LB will be ready
             while (pos < totalSize) {
                 TString data = cmd.GetData().substr(pos, mSize - diff);
                 pos += mSize - diff;
@@ -1917,6 +1996,7 @@ void TPersQueue::HandleWriteRequest(const ui64 responseCookie, NWilson::TTraceId
             initialSeqNo,
             TEvPQ::TEvWrite::EWriteExternalDeduplicationStatus::Unchecked
         );
+    event->MirrorerActor = mirrorer;
     ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
 }
 
@@ -1982,6 +2062,7 @@ void TPersQueue::HandleGetOwnershipRequest(const ui64 responseCookie, NWilson::T
     InitResponseBuilder(responseCookie, 1, COUNTER_LATENCY_PQ_GET_OWNERSHIP);
     THolder<TEvPQ::TEvChangeOwner> event = MakeHolder<TEvPQ::TEvChangeOwner>(responseCookie, owner, pipeClient, sender,
             req.GetCmdGetOwnership().GetForce(), req.GetCmdGetOwnership().GetRegisterIfNotExists());
+    event->WriteSessionQuotaWaitTime = TDuration::MilliSeconds(Max<i64>(0, req.GetCmdGetOwnership().GetQuotaWaitTimeMs()));
     ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
 }
 
@@ -1989,7 +2070,7 @@ void TPersQueue::HandleGetOwnershipRequest(const ui64 responseCookie, NWilson::T
 void TPersQueue::HandleReadRequest(
         const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
         const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx,
-        const TActorId& pipeClient, const TActorId&
+        const TActorId& pipeClient, const TActorId& sender
 ) {
     PQ_ENSURE(req.HasCmdRead());
 
@@ -2062,6 +2143,7 @@ void TPersQueue::HandleReadRequest(
                                        clientDC,
                                        cmd.GetExternalOperation(),
                                        pipeClient);
+        event->ReadSessionActor = sender;
 
         ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
     }
@@ -2251,7 +2333,7 @@ void TPersQueue::HandleDeregisterMessageGroupRequest(ui64 responseCookie, NWilso
 void TPersQueue::HandleUpdateReadMetricsRequest(ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
     const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx)
 {
-    AFL_VERIFY_DEBUG(req.HasCmdUpdateReadMetrics());
+    YDB_LOG_VERIFY_DEBUG(req.HasCmdUpdateReadMetrics());
 
     if (!req.GetCmdUpdateReadMetrics().HasClientId()) {
         return ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST, "source_id is required");
@@ -2309,8 +2391,9 @@ const TPartitionInfo& TPersQueue::GetPartitionInfo(const NKikimrClient::TPersQue
     const TWriteId writeId = GetWriteId(req);
     ui32 originalPartitionId = req.GetPartition();
 
-    PQ_ENSURE(TxWrites.contains(writeId) && TxWrites.at(writeId).Partitions.contains(originalPartitionId))
-        ("WriteId", writeId.ToString())("partition_id", originalPartitionId);
+    PQ_ENSURE(TxWrites.contains(writeId) && TxWrites.at(writeId).Partitions.contains(originalPartitionId),
+        {"writeId", writeId},
+        {"partitionId", originalPartitionId});
 
     const TPartitionId& partitionId = TxWrites.at(writeId).Partitions.at(originalPartitionId);
     PQ_ENSURE(Partitions.contains(partitionId));
@@ -2624,7 +2707,6 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         + req.HasCmdGetOwnership()
         + (req.CmdWriteSize() > 0 ? 1 : 0)
         + req.HasCmdReserveBytes()
-        + req.HasCmdUpdateWriteTimestamp()
         + req.HasCmdRegisterMessageGroup()
         + req.HasCmdDeregisterMessageGroup()
         + req.HasCmdSplitMessageGroup()
@@ -2637,6 +2719,48 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
             TStringBuilder() << "multiple commands in request: " << count);
         return;
+    }
+
+    // Enforce the topic mode for reads and writes, including late writes and
+    // protocols without an earlier check (e.g. kafka_proxy).
+    // MLP consumer operations fetch and enrich messages through CmdRead.
+    // Those reads do not write and stay allowed in unavailable/prohibited mode.
+    const bool mlpRead = req.HasCmdRead() && [&] {
+        const auto* consumer = GetConsumer(Config, req.GetCmdRead().GetClientId());
+        return consumer && consumer->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP;
+    }();
+    if (req.CmdWriteSize() > 0 || (req.HasCmdRead() && !mlpRead)) {
+        if (const auto error = GetWriteModeError(Config)) {
+            ReplyError(ctx, responseCookie, error->Code, error->Reason, /*closeSession=*/true);
+            return;
+        }
+    }
+
+    if (IsTopicMutateDisabled(ctx)
+        && req.CmdWriteSize() > 0)
+    {
+        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::ERROR,
+                   "Topic mutations are temporarily disabled");
+        return;
+    }
+
+    if (req.HasCmdSetClientOffset()
+        && IsConsumerOffsetCommitDisabled(req.GetCmdSetClientOffset().GetClientId(), ctx)) {
+        ReplyError(ctx, responseCookie, NPersQueue::NErrorCode::BAD_REQUEST,
+                   "Commits for consumer are disabled");
+        return;
+    }
+
+    if (const auto error = GetWriteModeError(Config);
+        (IsTopicMutateDisabled(ctx) || error)
+        && req.HasCmdSetClientOffset())
+    {
+        const auto* consumer = GetConsumer(Config, req.GetCmdSetClientOffset().GetClientId());
+        if (!consumer || consumer->GetType() != NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
+            ReplyError(ctx, responseCookie, error ? error->Code : NPersQueue::NErrorCode::ERROR,
+                       error ? error->Reason : "Topic mutations are temporarily disabled", /*closeSession=*/error.has_value());
+            return;
+        }
     }
 
     if (req.HasWriteId()) {
@@ -2656,9 +2780,8 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
     } else if (req.HasCmdGetClientOffset()) {
         HandleGetClientOffsetRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else if (req.CmdWriteSize()) {
-        HandleWriteRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
-    } else if (req.HasCmdUpdateWriteTimestamp()) {
-        HandleUpdateWriteTimestampRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
+        const auto mirrorer = ev->Get()->FromMirrorer ? ev->Sender : TActorId{};
+        HandleWriteRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx, mirrorer);
     } else if (req.HasCmdRead()) {
         HandleReadRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx, pipeClient, ev->Sender);
     } else if (req.HasCmdPublishRead()) {
@@ -2726,7 +2849,8 @@ void TPersQueue::Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActo
 {
     LOG_D("Handle TEvTabletPipe::TEvClientConnected");
 
-    PQ_ENSURE(ev->Get()->Leader)("description", TStringBuilder() << "Unexpectedly connected to follower of tablet " << ev->Get()->TabletId);
+    PQ_ENSURE(ev->Get()->Leader,
+        {"description", TStringBuilder() << "Unexpectedly connected to follower of tablet " << ev->Get()->TabletId});
 
     if (PipeClientCache->OnConnect(ev)) {
         LOG_D("Connected to tablet",
@@ -2972,8 +3096,20 @@ void TPersQueue::AddCmdReadTransactionRange(TEvKeyValue::TEvRequest& request,
 }
 
 void TPersQueue::HandleWakeup(const TActorContext& ctx) {
+    const bool metricsDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
     THashSet<TString> groups;
     for (auto& p : Partitions) {
+        if (metricsDisabled) {
+            auto& counters = p.second.LabeledCounters;
+            for (auto it = counters.begin(); it != counters.end();) {
+                if (it->second.GetDrop()) {
+                    counters.erase(it++);
+                } else {
+                    ++it;
+                }
+            }
+            continue;
+        }
         for (auto& m : p.second.LabeledCounters) {
             groups.insert(m.first);
         }
@@ -3071,17 +3207,17 @@ void TPersQueue::BeginDeleteTransaction(const TActorContext& ctx,
     CheckTxState(ctx, tx);
 }
 
-void TPersQueue::Handle(TEvPersQueue::TEvCancelTransactionProposal::TPtr& ev, const TActorContext& ctx)
+void TPersQueue::Handle(TEvDataShard::TEvCancelTransactionProposal::TPtr& ev, const TActorContext& ctx)
 {
     if (!InitCompleted) {
         AddPendingEvent(ev.Release());
         return;
     }
 
-    NKikimrPQ::TEvCancelTransactionProposal& event = ev->Get()->Record;
+    NKikimrTxDataShard::TEvCancelTransactionProposal& event = ev->Get()->Record;
     PQ_ENSURE(event.HasTxId());
 
-    LOG_W("Handle TEvPersQueue::TEvCancelTransactionProposal for TxId",
+    LOG_W("Handle TEvDataShard::TEvCancelTransactionProposal for TxId",
         {"txId", event.GetTxId()});
 
     if (auto tx = GetTransaction(ctx, event.GetTxId()); tx) {
@@ -3113,6 +3249,23 @@ void TPersQueue::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TAc
 
     switch (event.GetTxBodyCase()) {
     case NKikimrPQ::TEvProposeTransaction::kData:
+        if (const auto error = GetWriteModeError(Config);
+            (IsTopicMutateDisabled(ctx) || error)
+            && !Txs.contains(event.GetTxId())
+            && !AnyOf(EvProposeTransactionQueue, [&](const auto& pending) {
+                return pending->GetRecord().GetTxId() == event.GetTxId();
+            }))
+        {
+            // Retries of accepted proposals must continue the transaction protocol.
+            const TString reason = error ? error->Reason : "Topic mutations are temporarily disabled";
+            ev->Get()->ExecuteSpan.EndError(reason);
+            SendProposeTransactionAbort(ActorIdFromProto(event.GetSourceActor()),
+                                       event.GetTxId(),
+                                       NKikimrPQ::TError::ERROR,
+                                       reason,
+                                       ctx);
+            return;
+        }
         HandleDataTransaction(ev->Release(), ctx);
         break;
     case NKikimrPQ::TEvProposeTransaction::kConfig:
@@ -3273,6 +3426,21 @@ void TPersQueue::HandleDataTransaction(TAutoPtr<TEvPersQueue::TEvProposeTransact
     }
 
     EnsureCanonical(txBody);
+
+    if (txBody.GetImmediate()) {
+        for (const auto& operation : txBody.GetOperations()) {
+            if ((HasKafkaReadCommit(operation)
+                    || (HasTopicReadCommit(operation) && !GetReadOnlyCheckCommitedToFinish(operation)))
+                && IsConsumerOffsetCommitDisabled(GetReadConsumer(operation), ctx)) {
+                SendProposeTransactionAbort(ActorIdFromProto(event.GetSourceActor()),
+                                           event.GetTxId(),
+                                           NKikimrPQ::TError::BAD_REQUEST,
+                                           "Commits for consumer are disabled",
+                                           ctx);
+                return;
+            }
+        }
+    }
 
     const bool hasDeferredFinalize = HasDeferredPublicationFinalizeOperation(txBody);
     if (hasDeferredFinalize) {
@@ -3568,7 +3736,8 @@ void TPersQueue::Handle(TEvTxProcessing::TEvReadSet::TPtr& ev, const TActorConte
 
 void TPersQueue::MovePendingDeferredReadSetAcks()
 {
-    AFL_ENSURE(DeferredReadSetAcks.empty())("DeferredReadSetAcks", DeferredReadSetAcks.size());
+    YDB_LOG_ENSURE(DeferredReadSetAcks.empty(),
+        {"deferredReadSetAcks", DeferredReadSetAcks.size()});
     DeferredReadSetAcks = std::move(PendingDeferredReadSetAcks);
     PendingDeferredReadSetAcks.clear();
 }
@@ -3675,7 +3844,8 @@ void TPersQueue::Handle(TEvPQ::TEvTxDone::TPtr& ev, const TActorContext& ctx)
         return;
     }
 
-    PQ_ENSURE(tx->State == NKikimrPQ::TTransaction::EXECUTING)("State", NKikimrPQ::TTransaction_EState_Name(tx->State));
+    PQ_ENSURE(tx->State == NKikimrPQ::TTransaction::EXECUTING,
+        {"state", NKikimrPQ::TTransaction_EState_Name(tx->State)});
 
     tx->OnTxDone(event);
 
@@ -3738,8 +3908,10 @@ void TPersQueue::BeginWriteTxs(const TActorContext& ctx)
         CanProcessWriteTxs() ||
         CanProcessTxWrites() ||
         TxWritesChanged ||
+        PlanStepChanged ||
         !DeleteTxs.empty() ||
-        !PendingDeferredReadSetAcks.empty()
+        !PendingDeferredReadSetAcks.empty() ||
+        HasPlanStepWaitingForWriteTxsCycle()
         ;
     if (!canProcess) {
         return;
@@ -3751,10 +3923,15 @@ void TPersQueue::BeginWriteTxs(const TActorContext& ctx)
     ProcessProposeTransactionQueue(ctx, request->Record);
     ProcessWriteTxs(ctx, request->Record);
     AddCmdWriteTabletTxInfo(request->Record);
+    // Снимок _txinfo уже в запросе. Сбрасываем флаг здесь, а не в EndWriteTxs: пока запрос
+    // в полёте, PlanStep/ExecStep могут измениться и снова поднять флаг, и следующий цикл
+    // запишет их. Сброс в EndWriteTxs затёр бы это изменение вместе со старым снимком.
+    PlanStepChanged = false;
 
     MovePendingDeferredReadSetAcks();
 
     WriteTxsInProgress = true;
+    ++WriteTxsCycle;
 
     PendingSupportivePartitions = std::move(NewSupportivePartitions);
     NewSupportivePartitions.clear();
@@ -3791,11 +3968,13 @@ void TPersQueue::EndWriteTxs(const NKikimrClient::TResponse& resp,
     }
 
     TxWritesChanged = false;
+    CompletedWriteTxsCycle = WriteTxsCycle;
 
     SendReplies(ctx);
     CheckChangedTxStates(ctx);
     CreateSupportivePartitionActors(ctx);
     SendDeferredReadSetAcks(ctx);
+    SendAcksForCompletedPlanSteps(ctx);
 
     WriteTxsInProgress = false;
 
@@ -3853,8 +4032,9 @@ void TPersQueue::ProcessProposeTransactionQueue(const TActorContext& ctx,
                         {"writeId", writeId});
                     writeInfo.TxId = tx.TxId;
                 } else {
-                    PQ_ENSURE(writeId.IsKafkaApiTransaction())
-                        ("TxId", tx.TxId)("WriteId", writeId.ToString());
+                    PQ_ENSURE(writeId.IsKafkaApiTransaction(),
+                        {"txId", tx.TxId},
+                        {"writeId", writeId});
                     LOG_D("Kafka commit with no writes; skip WriteId link",
                         {"txId", tx.TxId},
                         {"writeId", writeId});
@@ -3884,83 +4064,162 @@ void TPersQueue::ProcessPlanStep(const TActorId& sender, std::unique_ptr<TEvTxPr
 {
     const NKikimrTx::TEvMediatorPlanStep& event = ev->Record;
     const ui64 step = event.GetStep();
-    TMaybe<ui64> lastPlannedTxId;
+    // последняя транзакция шага, которая есть в Txs. шаг без таких транзакций PlanStep не двигает:
+    // MinStep новых пропоузов равен max(PlanStep + 1, часы timecast), и шаг из будущего навсегда
+    // поднял бы эту нижнюю границу
+    TMaybe<ui64> lastKnownTxId;
+
+    TVector<ui64> txIds;
+    txIds.reserve(event.TransactionsSize());
 
     for (const auto& tx : event.GetTransactions()) {
         PQ_ENSURE(tx.HasTxId());
-        const ui64 txId = tx.GetTxId();
-        PQ_ENSURE(!lastPlannedTxId.Defined() || (*lastPlannedTxId < txId));
+        txIds.push_back(tx.GetTxId());
+    }
 
-        if (auto p = Txs.find(txId); p != Txs.end()) {
-            TDistributedTransaction& tx = p->second;
+    // медиатор склеивает в один шаг транзакции разных координаторов и может прислать их в любом порядке
+    // и с дублями. планируем по возрастанию TxId, чтобы сохранить порядок TxQueue
+    SortUnique(txIds);
 
-            PQ_ENSURE(tx.MaxStep >= step);
+    // максимальный txId, который этот шаг нам ещё должен: пока транзакция не выполнена, шаг подтверждать
+    // нельзя. Max<ui64>() означает, что за шагом наших транзакций нет
+    ui64 maxPendingTxId = Max<ui64>();
 
-            if (tx.Step == Max<ui64>()) {
-                auto span = tx.CreatePlanStepSpan(TabletID(), step);
-                tx.BeginWaitRSSpan(TabletID());
-
-                PQ_ENSURE(TxQueue.empty() || (TxQueue.back() < std::make_pair(step, txId)));
-
-                TxQueue.emplace_back(step, txId);
-                SetTxCompleteLagCounter();
-
-                tx.OnPlanStep(step);
-                TryExecuteTxs(ctx, tx);
-            } else {
-                LOG_W("Transaction already planned for step",
-                    {"txStep", tx.Step},
-                    {"step", step},
-                    {"txId", txId});
-            }
-
-            lastPlannedTxId = txId;
-        } else {
+    for (ui64 txId : txIds) {
+        auto p = Txs.find(txId);
+        if (p == Txs.end()) {
             LOG_W("Unknown transaction TxId Step",
                 {"txId", txId},
                 {"step", step});
+            continue;
         }
-    }
 
-    if ((step > PlanStep) && lastPlannedTxId.Defined()) {
-        // если это план из будущего, то надо запомнить, последнюю запланированную транзакцию
-        PlanStep = step;
-        PlanTxId = *lastPlannedTxId;
-    }
-
-    if (lastPlannedTxId.Defined()) {
-        // эту транзакцию ещё не удалили
-        auto p = Txs.find(*lastPlannedTxId);
         TDistributedTransaction& tx = p->second;
 
-        // таблетка координатора могла перезапуститься надо обновить информацию
-        tx.AddPlanStepSender(sender, std::move(ev));
+        if (tx.Step == step) {
+            // повторная доставка шага. подтверждение отправим, когда транзакция выполнится
+            LOG_W("Transaction already planned for step",
+                {"txStep", tx.Step},
+                {"step", step},
+                {"txId", txId});
 
-        if (tx.State >= NKikimrPQ::TTransaction::EXECUTED) {
-            // таблетка PQ могла отправить подтвержение, но координатор перезапустился и его не получил
-            SendPlanStepAcks(ctx, tx);
+            maxPendingTxId = txId;
+            lastKnownTxId = txId;
+            continue;
         }
-    } else {
-        // No TxId from this PlanStep is in Txs: empty Transactions, unknown/future ids,
-        // or a retransmit after the step's txs were already executed and deleted.
-        // Ack immediately so the mediator sees steps in order.
-        SendPlanStepAcks(ctx, sender, *ev);
+
+        if (tx.Step != Max<ui64>()) {
+            // транзакция запланирована на другой шаг. этот шаг нам ничего не должен
+            LOG_W("Transaction already planned for another step",
+                {"txStep", tx.Step},
+                {"step", step},
+                {"txId", txId});
+
+            lastKnownTxId = txId;
+            continue;
+        }
+
+        if (tx.State != NKikimrPQ::TTransaction::PREPARED) {
+            // транзакция уже удаляется. запоздавший шаг её не воскрешает
+            LOG_W("Transaction is not prepared for planning",
+                {"txState", NKikimrPQ::TTransaction_EState_Name(tx.State)},
+                {"step", step},
+                {"txId", txId});
+
+            lastKnownTxId = txId;
+            continue;
+        }
+
+        if (tx.MaxStep < step) {
+            // координатор опоздал: транзакция будет удалена по истечению MaxStep. шаг подтверждаем,
+            // но транзакцию не планируем. PlanStep такой шаг тоже не двигает: иначе MinStep для новых
+            // транзакций уехал бы в то же будущее
+            LOG_W("Transaction planned after MaxStep",
+                {"txId", txId},
+                {"step", step},
+                {"maxStep", tx.MaxStep});
+            continue;
+        }
+
+        auto span = tx.CreatePlanStepSpan(TabletID(), step);
+        tx.BeginWaitRSSpan(TabletID());
+
+        PQ_ENSURE(TxQueue.empty() || (TxQueue.back() < std::make_pair(step, txId)));
+
+        TxQueue.emplace_back(step, txId);
+        SetTxCompleteLagCounter();
+
+        tx.OnPlanStep(step);
+
+        maxPendingTxId = txId;
+        lastKnownTxId = txId;
+
+        TryExecuteTxs(ctx, tx);
     }
+
+    if ((step > PlanStep) && lastKnownTxId.Defined()) {
+        // если это план из будущего, то надо запомнить, последнюю запланированную транзакцию
+        PlanStep = step;
+        PlanTxId = *lastKnownTxId;
+        PlanStepChanged = true;
+    }
+
+    // Подтверждение отправит SendAcksForCompletedPlanSteps, когда за шагом не останется ни наших
+    // транзакций, ни сомнений в том, что мы лидер
+    PlanSteps.push_back({
+        .Sender = sender,
+        .Ev = std::move(ev),
+        .MaxPendingTxId = maxPendingTxId,
+        .CreatedAtWriteTxsCycle = WriteTxsCycle,
+    });
 
     LOG_D("PlanStep PlanTxId",
         {"planStep", PlanStep},
         {"planTxId", PlanTxId});
+
+    SendAcksForCompletedPlanSteps(ctx);
 }
 
-void TPersQueue::SendPlanStepAcks(const TActorContext& ctx,
-                                  const TDistributedTransaction& tx)
+bool TPersQueue::CanReleasePlanStep(const TPlanStepEntry& entry) const
 {
-    if (tx.PlanStepSenders.empty()) {
-        return;
+    if (entry.MaxPendingTxId != Max<ui64>()) {
+        // За шагом наша транзакция. TxQueue упорядочена и снимается только с головы, поэтому пара ушла
+        // из очереди тогда и только тогда, когда голова стала больше неё. А уходит пара из состояния
+        // EXECUTED, то есть после того, как все партиции записали свои субтранзакции: это и есть
+        // доказательство того, что транзакция выполнена нами и durable.
+        //
+        // Сравнивать с (ExecStep, ExecTxId) нельзя: ту же пару может занять новая транзакция с тем же
+        // TxId, пропоузенная заново после удаления предыдущей. Граница уже стояла бы на этой паре, и
+        // шаг был бы подтверждён до выполнения новой транзакции
+        const auto pending = std::make_pair(entry.Ev->Record.GetStep(), entry.MaxPendingTxId);
+        return TxQueue.empty() || (pending < TxQueue.front());
     }
 
-    for (const auto& [receiver, event] : tx.PlanStepSenders) {
-        SendPlanStepAcks(ctx, receiver, *event);
+    // за шагом ничего нет и ждать нечего. отпустить запись может только успешно завершённый цикл
+    // записи, начатый после её появления: он нужен как доказательство того, что мы лидер
+    return CompletedWriteTxsCycle > entry.CreatedAtWriteTxsCycle;
+}
+
+bool TPersQueue::HasPlanStepWaitingForWriteTxsCycle() const
+{
+    return !PlanSteps.empty() && (PlanSteps.front().MaxPendingTxId == Max<ui64>());
+}
+
+void TPersQueue::SendAcksForCompletedPlanSteps(const TActorContext& ctx)
+{
+    // порядок подтверждений должен совпадать с порядком доставки, поэтому снимаем только префикс:
+    // ничего, что стоит за головой очереди, отправлять нельзя
+    while (!PlanSteps.empty() && CanReleasePlanStep(PlanSteps.front())) {
+        const TPlanStepEntry entry = std::move(PlanSteps.front());
+        PlanSteps.pop_front();
+
+        SendPlanStepAcks(ctx, entry.Sender, *entry.Ev);
+    }
+
+    if (HasPlanStepWaitingForWriteTxsCycle()) {
+        // голову очереди отпустит только цикл записи. надо его запустить, иначе очередь медиатора
+        // будет стоять до ближайшей записи по другой причине
+        TryWriteTxs(ctx);
     }
 }
 
@@ -4022,7 +4281,9 @@ void TPersQueue::ProcessWriteTxs(const TActorContext& ctx,
         auto tx = GetTransaction(ctx, txId);
         if (tx) {
             // таблетка PQ сохраняет только после TEvProposeTransaction
-            PQ_ENSURE(state == NKikimrPQ::TTransaction::PREPARED)("TxId", txId)("State", NKikimrPQ::TTransaction_EState_Name(state));
+            PQ_ENSURE(state == NKikimrPQ::TTransaction::PREPARED,
+                {"txId", txId},
+                {"state", NKikimrPQ::TTransaction_EState_Name(state)});
 
             LOG_D("Persist state for TxId",
                 {"state", NKikimrPQ::TTransaction_EState_Name(state)},
@@ -4071,36 +4332,6 @@ void TPersQueue::AddCmdDeleteTx(NKikimrClient::TKeyValueRequest& request,
     range->SetIncludeFrom(true);
     range->SetTo(GetTxKey(txId + 1));
     range->SetIncludeTo(false);
-}
-
-void TPersQueue::AddCmdWriteConfig(TEvKeyValue::TEvRequest* request,
-                                   const NKikimrPQ::TPQTabletConfig& cfg,
-                                   const NKikimrPQ::TBootstrapConfig& bootstrapCfg,
-                                   const NKikimrPQ::TPartitions& partitionsData,
-                                   const TActorContext& ctx)
-{
-    PQ_ENSURE(request);
-
-    TString str;
-    PQ_ENSURE(cfg.SerializeToString(&str));
-
-    auto write = request->Record.AddCmdWrite();
-    write->SetKey(KeyConfig());
-    write->SetValue(str);
-    write->SetTactic(AppData(ctx)->PQConfig.GetTactic());
-    write->SetStorageChannel(NKikimrClient::TKeyValueRequest::INLINE);
-
-    auto graph = MakePartitionGraph(cfg);
-    for (const auto& partition : cfg.GetPartitions()) {
-        auto explicitMessageGroups = CreateExplicitMessageGroups(bootstrapCfg, partitionsData, graph, partition.GetPartitionId());
-
-        TSourceIdWriter sourceIdWriter(ESourceIdFormat::Proto);
-        for (const auto& [id, mg] : *explicitMessageGroups) {
-            sourceIdWriter.RegisterSourceId(id, mg.SeqNo, 0, ctx.Now(), std::move(mg.KeyRange), false);
-        }
-
-        sourceIdWriter.FillRequest(request, TPartitionId(partition.GetPartitionId()));
-    }
 }
 
 void TPersQueue::AddCmdWriteTabletTxInfo(NKikimrClient::TKeyValueRequest& request)
@@ -4287,6 +4518,11 @@ void TPersQueue::SendEvTxCalcPredicateToPartitions(const TActorContext& ctx,
         }
 
         if (HasTopicReadCommit(operation)) {
+            if (!GetReadOnlyCheckCommitedToFinish(operation)
+                && IsConsumerOffsetCommitDisabled(GetReadConsumer(operation), ctx)) {
+                forcePredicateFalse = true;
+            }
+
             event->AddOperation(GetReadConsumer(operation),
                                 GetReadCommitOffsetsBegin(operation),
                                 GetReadCommitOffsetsEnd(operation),
@@ -4296,6 +4532,9 @@ void TPersQueue::SendEvTxCalcPredicateToPartitions(const TActorContext& ctx,
                                 GetReadSessionId(operation));
         }
         if (HasKafkaReadCommit(operation)) {
+            if (IsConsumerOffsetCommitDisabled(GetReadConsumer(operation), ctx)) {
+                forcePredicateFalse = true;
+            }
             Y_VALIDATE(operation.GetRead().GetKafka().HasCommitOffsetsEnd(),
                 "kafka read commit operation without CommitOffsetsEnd");
             event->AddKafkaOffsetCommitOperation(GetReadConsumer(operation), GetReadCommitOffsetsEnd(operation));
@@ -4379,7 +4618,7 @@ void TPersQueue::SendEvTxCommitToPartitions(const TActorContext& ctx,
 
     auto graph = MakePartitionGraph(tx.TabletConfig);
     for (const ui32 partitionId : tx.Partitions) {
-        auto explicitMessageGroups = CreateExplicitMessageGroups(tx.BootstrapConfig, tx.PartitionsData, graph, partitionId);
+        auto explicitMessageGroups = CreateExplicitMessageGroups(tx.BootstrapConfig, tx.PartitionsData, tx.TabletConfig, graph, partitionId);
         auto event = std::make_unique<TEvPQ::TEvTxCommit>(tx.Step, tx.TxId, explicitMessageGroups);
 
         event->SerializedTx = serializedTx;
@@ -4393,7 +4632,9 @@ void TPersQueue::SendEvTxCommitToPartitions(const TActorContext& ctx,
         }
 
         auto p = Partitions.find(TPartitionId(partitionId));
-        PQ_ENSURE(p != Partitions.end())("partition_id", partitionId)("TxId", tx.TxId);
+        PQ_ENSURE(p != Partitions.end(),
+            {"partitionId", partitionId},
+            {"txId", tx.TxId});
 
         ctx.Send(p->second.Actor, event.release(),
                  0, 0,
@@ -4421,7 +4662,9 @@ void TPersQueue::SendEvTxRollbackToPartitions(const TActorContext& ctx,
         }
 
         auto p = Partitions.find(TPartitionId(partitionId));
-        PQ_ENSURE(p != Partitions.end())("partition_id", partitionId)("TxId", tx.TxId);
+        PQ_ENSURE(p != Partitions.end(),
+            {"partitionId", partitionId},
+            {"txId", tx.TxId});
 
         ctx.Send(p->second.Actor, event.release(),
                  0, 0,
@@ -4529,14 +4772,18 @@ bool TPersQueue::TryChangeTxState(TDistributedTransaction& tx,
                                   TDistributedTransaction::EState newState)
 {
     auto oldState = tx.State;
-    PQ_ENSURE(TxsOrder.contains(oldState) || (oldState == NKikimrPQ::TTransaction::PLANNING))
-        ("TxId", tx.TxId)("State", NKikimrPQ::TTransaction_EState_Name(oldState));
+    PQ_ENSURE(TxsOrder.contains(oldState) || (oldState == NKikimrPQ::TTransaction::PLANNING),
+        {"txId", tx.TxId},
+        {"state", NKikimrPQ::TTransaction_EState_Name(oldState)});
 
     if (oldState != NKikimrPQ::TTransaction::PLANNING) {
-        PQ_ENSURE(TxsOrder.contains(oldState))
-            ("TxId", tx.TxId)("State", NKikimrPQ::TTransaction_EState_Name(oldState));
-        PQ_ENSURE(TxsOrder[oldState].front() == tx.TxId)
-            ("TxId", tx.TxId)("State", NKikimrPQ::TTransaction_EState_Name(oldState))("FrontTxId", TxsOrder[oldState].front());
+        PQ_ENSURE(TxsOrder.contains(oldState),
+            {"txId", tx.TxId},
+            {"state", NKikimrPQ::TTransaction_EState_Name(oldState)});
+        PQ_ENSURE(TxsOrder[oldState].front() == tx.TxId,
+            {"txId", tx.TxId},
+            {"state", NKikimrPQ::TTransaction_EState_Name(oldState)},
+            {"frontTxId", TxsOrder[oldState].front()});
     }
 
     ChangeTxState(tx, newState);
@@ -4562,7 +4809,9 @@ bool TPersQueue::CanExecute(const TDistributedTransaction& tx)
     }
 
     auto& txQueue = TxsOrder[tx.State];
-    PQ_ENSURE(!txQueue.empty())("TxId", tx.TxId)("State", NKikimrPQ::TTransaction_EState_Name(tx.State));
+    PQ_ENSURE(!txQueue.empty(),
+        {"txId", tx.TxId},
+        {"state", NKikimrPQ::TTransaction_EState_Name(tx.State)});
 
     LOG_D("TxId State FrontTxId",
         {"txId", tx.TxId},
@@ -4600,7 +4849,8 @@ void TPersQueue::TryExecuteTxs(const TActorContext& ctx,
             {"txQueueSize", txQueue.size()},
             {"oldState", NKikimrPQ::TTransaction_EState_Name(oldState)});
         ui64 txId = txQueue.front();
-        PQ_ENSURE(Txs.contains(txId))("unknown TxId", txId);
+        PQ_ENSURE(Txs.contains(txId),
+            {"unknownTxId", txId});
         auto& tx = Txs.at(txId);
         LOG_D("Try execute TxId Pending",
             {"txId", tx.TxId},
@@ -4649,7 +4899,8 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
 
     switch (tx.State) {
     case NKikimrPQ::TTransaction::UNKNOWN:
-        PQ_ENSURE(tx.TxId != Max<ui64>())("TxId", tx.TxId);
+        PQ_ENSURE(tx.TxId != Max<ui64>(),
+            {"txId", tx.TxId});
 
         WriteTx(tx, NKikimrPQ::TTransaction::PREPARED);
         ScheduleProposeTransactionResult(tx);
@@ -4659,7 +4910,8 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         break;
 
     case NKikimrPQ::TTransaction::PREPARING:
-        PQ_ENSURE(!tx.WriteInProgress)("TxId", tx.TxId);
+        PQ_ENSURE(!tx.WriteInProgress,
+            {"txId", tx.TxId});
 
         // scheduled events will be sent to EndWriteTxs
 
@@ -4668,14 +4920,16 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         break;
 
     case NKikimrPQ::TTransaction::PREPARED:
-        PQ_ENSURE(tx.Step != Max<ui64>())("TxId", tx.TxId);
+        PQ_ENSURE(tx.Step != Max<ui64>(),
+            {"txId", tx.TxId});
 
         ChangeTxState(tx, NKikimrPQ::TTransaction::PLANNING);
 
         [[fallthrough]];
 
     case NKikimrPQ::TTransaction::PLANNING:
-        PQ_ENSURE(!tx.WriteInProgress)("TxId", tx.TxId);
+        PQ_ENSURE(!tx.WriteInProgress,
+            {"txId", tx.TxId});
 
         // scheduled events will be sent to EndWriteTxs
 
@@ -4688,7 +4942,9 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         [[fallthrough]];
 
     case NKikimrPQ::TTransaction::PLANNED:
-        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front())("TxId", tx.TxId)("FrontTxId", TxsOrder[tx.State].front());
+        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front(),
+            {"txId", tx.TxId},
+            {"frontTxId", TxsOrder[tx.State].front()});
         LOG_D("TxQueue.size",
             {"txQueueSize", TxQueue.size()});
 
@@ -4697,9 +4953,13 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         break;
 
     case NKikimrPQ::TTransaction::CALCULATING:
-        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front())("TxId", tx.TxId)("FrontTxId", TxsOrder[tx.State].front());
-        PQ_ENSURE(tx.PartitionRepliesCount <= tx.PartitionRepliesExpected)("TxId", tx.TxId)
-            ("PartitionRepliesCount", tx.PartitionRepliesCount)("PartitionRepliesExpected", tx.PartitionRepliesExpected);
+        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front(),
+            {"txId", tx.TxId},
+            {"frontTxId", TxsOrder[tx.State].front()});
+        PQ_ENSURE(tx.PartitionRepliesCount <= tx.PartitionRepliesExpected,
+            {"txId", tx.TxId},
+            {"partitionRepliesCount", tx.PartitionRepliesCount},
+            {"partitionRepliesExpected", tx.PartitionRepliesExpected});
 
         LOG_D("Responses received from the partitions ",
             {"txPartitionRepliesCount", tx.PartitionRepliesCount},
@@ -4723,7 +4983,9 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         [[fallthrough]];
 
     case NKikimrPQ::TTransaction::CALCULATED:
-        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front())("TxId", tx.TxId)("FrontTxId", TxsOrder[tx.State].front());
+        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front(),
+            {"txId", tx.TxId},
+            {"frontTxId", TxsOrder[tx.State].front()});
 
         TryChangeTxState(tx, NKikimrPQ::TTransaction::WAIT_RS);
 
@@ -4738,7 +5000,9 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         [[fallthrough]];
 
     case NKikimrPQ::TTransaction::WAIT_RS:
-        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front())("TxId", tx.TxId)("FrontTxId", TxsOrder[tx.State].front());
+        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front(),
+            {"txId", tx.TxId},
+            {"frontTxId", TxsOrder[tx.State].front()});
 
         LOG_D("HaveParticipantsDecision",
             {"txHaveParticipantsDecision", tx.HaveParticipantsDecision()});
@@ -4764,9 +5028,13 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         [[fallthrough]];
 
     case NKikimrPQ::TTransaction::EXECUTING:
-        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front())("TxId", tx.TxId)("FrontTxId", TxsOrder[tx.State].front());
-        PQ_ENSURE(tx.PartitionRepliesCount <= tx.PartitionRepliesExpected)("TxId", tx.TxId)
-            ("PartitionRepliesCount", tx.PartitionRepliesCount)("PartitionRepliesExpected", tx.PartitionRepliesExpected);
+        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front(),
+            {"txId", tx.TxId},
+            {"frontTxId", TxsOrder[tx.State].front()});
+        PQ_ENSURE(tx.PartitionRepliesCount <= tx.PartitionRepliesExpected,
+            {"txId", tx.TxId},
+            {"partitionRepliesCount", tx.PartitionRepliesCount},
+            {"partitionRepliesExpected", tx.PartitionRepliesExpected});
 
         LOG_D("Responses received from the partitions ",
             {"txPartitionRepliesCount", tx.PartitionRepliesCount},
@@ -4797,14 +5065,18 @@ void TPersQueue::CheckTxState(const TActorContext& ctx,
         [[fallthrough]];
 
     case NKikimrPQ::TTransaction::EXECUTED:
-        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front())("TxId", tx.TxId)("FrontTxId", TxsOrder[tx.State].front());
-        PQ_ENSURE(tx.TxId == TxQueue.front().second)("TxId", tx.TxId)("FrontTxId", TxQueue.front().second);
-        PQ_ENSURE(!tx.WriteInProgress)("TxId", tx.TxId);
+        PQ_ENSURE(tx.TxId == TxsOrder[tx.State].front(),
+            {"txId", tx.TxId},
+            {"frontTxId", TxsOrder[tx.State].front()});
+        PQ_ENSURE(tx.TxId == TxQueue.front().second,
+            {"txId", tx.TxId},
+            {"frontTxId", TxQueue.front().second});
+        PQ_ENSURE(!tx.WriteInProgress,
+            {"txId", tx.TxId});
 
-        TxQueue.pop_front();
-        SetTxCompleteLagCounter();
+        PopTxFromQueue();
 
-        SendPlanStepAcks(ctx, tx);
+        SendAcksForCompletedPlanSteps(ctx);
         SendEvReadSetAckToSenders(ctx, tx);
         TryReturnTabletStateAll(ctx);
 
@@ -4929,7 +5201,8 @@ void TPersQueue::CheckChangedTxStates(const TActorContext& ctx)
     for (const auto& p : ChangedTxs) {
         ui64 txId = p.second;
         auto tx = GetTransaction(ctx, txId);
-        PQ_ENSURE(tx)("TxId", txId);
+        PQ_ENSURE(tx,
+            {"txId", txId});
 
         tx->WriteInProgress = false;
 
@@ -5060,14 +5333,11 @@ void TPersQueue::SendProposeTransactionOverloaded(const TActorId& target,
 void TPersQueue::SendEvProposePartitionConfig(const TActorContext& ctx,
                                               TDistributedTransaction& tx)
 {
-    auto graph = MakePartitionGraph(tx.TabletConfig);
-
     for (auto& [partitionId, partition] : Partitions) {
         if (partitionId.IsSupportivePartition()) {
             continue;
         }
 
-        auto explicitMessageGroups = CreateExplicitMessageGroups(tx.BootstrapConfig, tx.PartitionsData, graph, partitionId.OriginalPartitionId);
         auto event = std::make_unique<TEvPQ::TEvProposePartitionConfig>(tx.Step, tx.TxId);
 
         event->TopicConverter = tx.TopicConverter;
@@ -5118,7 +5388,7 @@ IActor* TPersQueue::CreatePartitionActor(const TPartitionId& partitionId,
                           IsServerless,
                           config,
                           Counters,
-                          SubDomainOutOfSpace,
+                          SubDomainStatus,
                           (ui32)channels,
                           GetPartitionQuoter(partitionId),
                           BatchProcessorActor,
@@ -5132,7 +5402,8 @@ void TPersQueue::CreateNewPartitions(NKikimrPQ::TPQTabletConfig& config,
 {
     EnsurePartitionsAreNotDeleted(config);
 
-    PQ_ENSURE(ConfigInited)("ConfigInited", static_cast<int>(ConfigInited));
+    PQ_ENSURE(ConfigInited,
+        {"configInited", static_cast<int>(ConfigInited)});
 
     for (const auto& partition : config.GetPartitions()) {
         const TPartitionId partitionId(partition.GetPartitionId());
@@ -5156,7 +5427,8 @@ void TPersQueue::EnsurePartitionsAreNotDeleted(const NKikimrPQ::TPQTabletConfig&
     }
 
     for (const auto& partition : Config.GetPartitions()) {
-        PQ_ENSURE(was.contains(partition.GetPartitionId()))("partition_id", partition.GetPartitionId());
+        PQ_ENSURE(was.contains(partition.GetPartitionId()),
+            {"partitionId", partition.GetPartitionId()});
     }
 }
 
@@ -5218,7 +5490,8 @@ void TPersQueue::EndInitTransactions()
     }
 
     for (const auto& [_, txId] : TxQueue) {
-        PQ_ENSURE(Txs.contains(txId))("unknown TxId", txId);
+        PQ_ENSURE(Txs.contains(txId),
+            {"unknownTxId", txId});
         auto& tx = Txs.at(txId);
 
         PQ_ENSURE(txId == tx.TxId);
@@ -5273,7 +5546,8 @@ void TPersQueue::ResendEvReadSetToReceiversForState(const TActorContext& ctx, NK
 {
     for (ui64 txId : TxsOrder[state]) {
         auto tx = GetTransaction(ctx, txId);
-        PQ_ENSURE(tx)("unknown TxId", txId);
+        PQ_ENSURE(tx,
+            {"unknownTxId", txId});
 
         SendEvReadSetToReceivers(ctx, *tx);
     }
@@ -5283,7 +5557,8 @@ void TPersQueue::DeleteSupportivePartitions(const TActorContext& ctx)
 {
     for (ui64 txId : TxsOrder[NKikimrPQ::TTransaction::EXECUTED]) {
         auto tx = GetTransaction(ctx, txId);
-        PQ_ENSURE(tx)("unknown TxId", txId);
+        PQ_ENSURE(tx,
+            {"unknownTxId", txId});
 
         BeginDeletePartitions(*tx);
     }
@@ -5318,13 +5593,21 @@ NTabletPipe::TClientConfig TPersQueue::GetPipeClientConfig()
 
 void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext& ctx)
 {
+    const bool readBalancerChanged = ReadBalancerActorId != ev->Sender;
     ReadBalancerActorId = ev->Sender;
 
-    const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
-    SubDomainOutOfSpace = event.SubDomainOutOfSpace();
+    const bool spaceStatusKnown = ev->Get()->Record.GetSpaceStatusKnown();
+    if (spaceStatusKnown) {
+        SubDomainStatus.CopyFrom(ev->Get()->Record);
+    }
 
     for (auto& p : Partitions) {
-        ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(event.SubDomainOutOfSpace()));
+        if (spaceStatusKnown) {
+            ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(SubDomainStatus));
+        }
+        if (readBalancerChanged) {
+            ctx.Send(p.second.Actor, new TEvPQ::TEvReadBalancerChanged());
+        }
     }
 }
 
@@ -5471,6 +5754,15 @@ void TPersQueue::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
     }
 }
 
+void TPersQueue::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx) {
+    if (!AppData(ctx)->FeatureFlags.GetEnableTopicSchemaReplication()) {
+        return;
+    }
+    if (ReadBalancerActorId) {
+        ctx.Send(ReadBalancerActorId, ev->Release().Release());
+    }
+}
+
 void TPersQueue::Handle(TEvPQ::TBroadcastPartitionError::TPtr& ev, const TActorContext& ctx) {
     const TEvPQ::TBroadcastPartitionError& event = *ev->Get();
     for (auto& [partitionId, partitionInfo] : Partitions) {
@@ -5508,7 +5800,8 @@ void TPersQueue::Handle(TEvPQ::TEvDeletePartitionDone::TPtr& ev, const TActorCon
     auto* event = ev->Get();
     PQ_ENSURE(event->PartitionId.WriteId.Defined());
     const TWriteId& writeId = *event->PartitionId.WriteId;
-    PQ_ENSURE(TxWrites.contains(writeId))("WriteId", writeId.ToString());
+    PQ_ENSURE(TxWrites.contains(writeId),
+        {"writeId", writeId});
     TTxWriteInfo& writeInfo = TxWrites.at(writeId);
     PQ_ENSURE(writeInfo.Partitions.contains(event->PartitionId.OriginalPartitionId));
     const TPartitionId& partitionId = writeInfo.Partitions.at(event->PartitionId.OriginalPartitionId);
@@ -5797,10 +6090,11 @@ bool TPersQueue::HandleHook(STFUNC_SIG)
         HFuncTraced(TEvPQ::TEvSubDomainStatus, Handle);
         HFuncTraced(TEvPersQueue::TEvProposeTransactionAttach, Handle);
         HFuncTraced(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
-        HFuncTraced(TEvPersQueue::TEvCancelTransactionProposal, Handle);
+        HFuncTraced(TEvDataShard::TEvCancelTransactionProposal, Handle);
         HFuncTraced(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
         HFuncTraced(TEvPQ::TEvCheckPartitionStatusRequest, Handle);
         HFuncTraced(TEvPQ::TEvPartitionScaleStatusChanged, Handle);
+        HFuncTraced(TEvPQ::TEvApplyReplicationConfig, Handle);
         HFuncTraced(TEvPQ::TBroadcastPartitionError, Handle);
         hFuncTraced(NLongTxService::TEvLongTxService::TEvLockStatus, Handle);
         HFuncTraced(TEvPQ::TEvReadingPartitionStatusRequest, Handle);

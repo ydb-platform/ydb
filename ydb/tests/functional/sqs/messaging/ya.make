@@ -7,12 +7,12 @@ TEST_SRCS(
     test_polling.py
 )
 
+SIZE(LARGE)
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
+
 IF (SANITIZER_TYPE == "thread")
-    SIZE(LARGE)
-    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
     REQUIREMENTS(ram:32 cpu:1)
 ELSE()
-    SIZE(MEDIUM)
     REQUIREMENTS(cpu:2)
 ENDIF()
 

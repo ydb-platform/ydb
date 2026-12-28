@@ -8,22 +8,21 @@
 
 namespace NKikimr::NOlap::NReader::NTrivial {
 
-ISyncPoint::ESourceAction TSyncPointDistinctLimitControl::OnSourceReady(
-    const std::shared_ptr<NCommon::IDataSource>& source, TPlainReadData& /*reader*/)
-{
+ISyncPoint::ESourceAction TSyncPointDistinctLimitControl::OnSourceReady(const NCommon::TDataSourceLease& lease, TPlainReadData& /*reader*/) {
+    auto& source = lease.GetSource();
     if (Seen.size() >= Limit) {
         return ESourceAction::Finish;
     }
 
-    AFL_VERIFY(source->HasStageResult());
-    const auto& sr = source->GetStageResult();
+    YDB_LOG_VERIFY(source.HasStageResult());
+    const auto& sr = source.GetStageResult();
 
     if (sr.IsEmpty()) {
         // No rows to deduplicate; forward to RESULT (terminal Finish for empty is handled there).
         return ESourceAction::ProvideNext;
     }
 
-    const auto& resolver = *source->GetContext()->GetCommonContext()->GetResolver();
+    const auto& resolver = *source.GetContext()->GetCommonContext()->GetResolver();
     // Must match TAccessorsCollection::ToGeneralContainer (formats/arrow/program/collection.cpp, strictResolver=false):
     // storage columns use resolver names; SSA / projection columns fall back to ascii column id as field name.
     TString columnName = resolver.GetColumnName(KeyColumnId, false);
@@ -36,14 +35,16 @@ ISyncPoint::ESourceAction TSyncPointDistinctLimitControl::OnSourceReady(
     }
 
     const auto keyAccessor = batch->GetAccessorByNameOptional(std::string(columnName.data(), columnName.size()));
-    AFL_VERIFY(keyAccessor)("column", columnName)("key_column_id", KeyColumnId);
+    YDB_LOG_VERIFY(keyAccessor,
+        {"column", columnName},
+        {"keyColumnId", KeyColumnId});
 
     const ui32 recordsCount = keyAccessor->GetRecordsCount();
     if (!recordsCount) {
         return ESourceAction::ProvideNext;
     }
 
-    const auto existing = source->GetStageResult().GetNotAppliedFilter();
+    const auto existing = source.GetStageResult().GetNotAppliedFilter();
     const bool hasRowFilter = existing && !existing->IsTotalAllowFilter();
     // The key is either the fetched column itself or derived from it (JSON_VALUE over a sub-column). The SSA optimizer
     // enables dictionary-only fetching only when the whole request needs exactly one data column and the DISTINCT key
@@ -55,8 +56,10 @@ ISyncPoint::ESourceAction TSyncPointDistinctLimitControl::OnSourceReady(
         // Dictionary-only accessors are indexed by dictionary entries: portion-row deny filters (PK range, duplicates,
         // deletions) are excluded by the fetch guards, so a filter here was produced by the program over the same
         // entries (e.g. the projection cut to the requested limit) and its length must match the accessor.
-        AFL_VERIFY(existing->GetRecordsCountVerified() == recordsCount)("filter", existing->GetRecordsCountVerified())("records", recordsCount)(
-            "dictionary_only", isDictionaryOnlyFetch);
+        YDB_LOG_VERIFY(existing->GetRecordsCountVerified() == recordsCount,
+            {"filter", existing->GetRecordsCountVerified()},
+            {"records", recordsCount},
+            {"dictionaryOnly", isDictionaryOnlyFetch});
         applyRowFilter = true;
         filterIterator.emplace(existing->GetBegin(false, recordsCount));
     }
@@ -95,13 +98,13 @@ ISyncPoint::ESourceAction TSyncPointDistinctLimitControl::OnSourceReady(
         }
     }
 
-    AFL_VERIFY(distinctFilter.GetRecordsCountVerified() == recordsCount);
+    YDB_LOG_VERIFY(distinctFilter.GetRecordsCountVerified() == recordsCount);
 
     if (existing && applyRowFilter) {
         distinctFilter = existing->And(distinctFilter);
     }
-    source->MutableStageResult().SetNotAppliedFilter(std::make_shared<NArrow::TColumnFilter>(std::move(distinctFilter)));
-    source->GetContext()->GetCommonContext()->GetCounters().OnDistinctLimitSyncPointInvocation();
+    source.MutableStageResult().SetNotAppliedFilter(std::make_shared<NArrow::TColumnFilter>(std::move(distinctFilter)));
+    source.GetContext()->GetCommonContext()->GetCounters().OnDistinctLimitSyncPointInvocation();
 
     if (Seen.size() >= Limit) {
         if (Collection) {

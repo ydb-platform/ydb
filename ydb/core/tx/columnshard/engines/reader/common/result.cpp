@@ -34,7 +34,7 @@ std::vector<std::shared_ptr<TPartialReadResult>> TPartialReadResult::SplitResult
     std::vector<TCurrentBatch> resultBatches;
     TCurrentBatch currentBatch;
     for (auto&& i : resultsExt) {
-        AFL_VERIFY(i->GetRecordsCount());
+        YDB_LOG_VERIFY(i->GetRecordsCount());
         currentBatch.AddChunk(std::move(i));
         if (currentBatch.GetRecordsCount() >= maxRecordsInResult) {
             resultBatches.emplace_back(std::move(currentBatch));
@@ -55,13 +55,14 @@ std::vector<std::shared_ptr<TPartialReadResult>> TPartialReadResult::SplitResult
 TPartialReadResult::TPartialReadResult(const std::vector<std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>>& resourceGuards,
     const std::shared_ptr<NGroupedMemoryManager::TGroupGuard>& gGuard, NArrow::TShardedRecordBatch&& batch,
     std::shared_ptr<IScanCursor>&& scanCursor, const std::shared_ptr<TReadContext>& context,
-    const std::optional<TPartialSourceAddress> notFinishedInterval, const ui64 sourceId)
+    const std::optional<TPartialSourceAddress> notFinishedInterval, const ui64 sourceId, std::optional<NColumnShard::TScanStats> stepStatsDelta)
     : ResourceGuards(resourceGuards)
     , GroupGuard(gGuard)
     , ResultBatch(std::move(batch))
     , ScanCursor(std::move(scanCursor))
     , NotFinishedInterval(notFinishedInterval)
     , SourceId(sourceId)
+    , StepStatsDelta(std::move(stepStatsDelta))
     , Guard(TValidator::CheckNotNull(context)->GetCounters().GetResultsForReplyGuard())
 {
     Y_ABORT_UNLESS(ResultBatch.GetRecordsCount());

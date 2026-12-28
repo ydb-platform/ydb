@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
     ydb/library/yql/dq/expr_nodes
@@ -12,6 +12,8 @@ SRCS(
     dq_constraints.cpp
 )
 
-YQL_LAST_ABI_VERSION()
-
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

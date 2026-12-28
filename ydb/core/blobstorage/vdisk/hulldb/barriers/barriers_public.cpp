@@ -12,16 +12,7 @@ namespace NKikimr {
         /////////////////////////////////////////////////////////////////////////////////////////////
         TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
                 const THullCtxPtr &hullCtx) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this);
-        }
-
-        TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
-                const THullCtxPtr &hullCtx,
-                ui64 firstTabletId,
-                ui64 lastTabletId,
-                int debugLevel) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this,
-                firstTabletId, lastTabletId, debugLevel);
+            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, MemViewSnap);
         }
 
         /////////////////////////////////////////////////////////////////////////////////////////////
@@ -32,8 +23,8 @@ namespace NKikimr {
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
             , MemView(std::make_unique<TMemView>(
                 TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
-                settings.HullCtx->VCtx->VDiskLogPrefix,
-                settings.HullCtx->GCOnlySynced))
+                settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
+            , SoftBarriersSuspended(settings.HullCtx->WaitForMetadataOnStartup)
         {}
 
         TBarriersDs::TBarriersDs(
@@ -45,13 +36,13 @@ namespace NKikimr {
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
             , MemView(std::make_unique<TMemView>(
                 TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
-                settings.HullCtx->VCtx->VDiskLogPrefix,
-                settings.HullCtx->GCOnlySynced))
+                settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
+            , SoftBarriersSuspended(settings.HullCtx->WaitForMetadataOnStartup)
         {}
 
 
         void TBarriersDs::PutToFresh(ui64 lsn, const TKeyBarrier &key, const TMemRecBarrier &memRec) {
-            MemView->Update(key, memRec);
+            UpdateView(key, memRec);
             TBase::PutToFresh(lsn, key, memRec);
         }
 
@@ -62,7 +53,7 @@ namespace NKikimr {
              TFreshAppendix::TIterator it(Settings.HullCtx, a.get());
              it.SeekToFirst();
              while (it.Valid()) {
-                 MemView->Update(it.GetCurKey(), it.GetMemRec());
+                 UpdateView(it.GetCurKey(), it.GetMemRec());
                  it.Next();
              }
 
@@ -86,29 +77,51 @@ namespace NKikimr {
             Y_VERIFY_S(sst.IsLoaded(), VDiskLogPrefix);
             TBarriersSst::TMemIterator it(&sst);
             for (it.SeekToFirst(); it.Valid(); it.Next()) {
-                MemView->Update(it.GetCurKey(), it.GetMemRec());
+                UpdateView(it.GetCurKey(), it.GetMemRec());
             }
         }
 
-        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *as) {
-            return TBarriersDsSnapshot(TBase::GetSnapshot(as), MemView->GetSnapshot());
+        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *) {
+            return GetIndexSnapshot();
         }
 
         TBarriersDsSnapshot TBarriersDs::GetIndexSnapshot() {
-            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), MemView->GetSnapshot());
+            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), GetMemViewSnapshot());
         }
 
-        void TBarriersDs::BuildMemView() {
+        TMemViewSnap TBarriersDs::GetMemViewSnapshot() {
+            return MemView->GetSnapshot();
+        }
+
+        void TBarriersDs::UpdateView(const TKeyBarrier& key, const TMemRecBarrier& memRec) {
+            if (!key.Hard && SoftBarriersSuspended) {
+                // Preserve the applied cutoff. The index still receives all ingress updates.
+                DeferredSoftBarriers = true;
+                return;
+            }
+            MemView->Update(key, memRec);
+        }
+
+        void TBarriersDs::ResumeSoftBarriers() {
+            SoftBarriersSuspended = false;
+            if (std::exchange(DeferredSoftBarriers, false)) {
+                BuildMemView(/*softOnly=*/true);
+            }
+        }
+
+        void TBarriersDs::BuildMemView(bool softOnly) {
             TBase::TLevelIndexSnapshot snap = TBase::GetIndexSnapshot();
             TBase::TLevelIndexSnapshot::TForwardIterator it(Settings.HullCtx, &snap);
-            THeapIterator<TKeyBarrier, TMemRecBarrier, true> heapIt(&it);
+
             TIndexRecordMerger<TKeyBarrier, TMemRecBarrier> merger(Settings.HullCtx->VCtx->Top->GType);
             auto callback = [&] (TKeyBarrier key, auto* merger) -> bool {
                 const TMemRecBarrier& memRec = merger->GetMemRec();
-                MemView->Update(key, memRec);
+                if (!softOnly || !key.Hard) {
+                    UpdateView(key, memRec);
+                }
                 return true;
             };
-            heapIt.Walk(TKeyBarrier::First(), &merger, callback);
+            it.Walk(TKeyBarrier::First(), &merger, callback);
         }
 
     } // NBarriers

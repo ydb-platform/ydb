@@ -407,6 +407,23 @@
             ]
         },
         {
+            "Name": "TYtCreateSymlink",
+            "Base": "TYtIsolatedOpBase",
+            "Match": {"Type": "Callable", "Name": "YtCreateSymlink!"},
+            "Children": [
+                {"Index": 3, "Name": "Target", "Type": "TYtTable"},
+                {"Index": 4, "Name": "Settings", "Type": "TCoNameValueTupleList"}
+            ]
+        },
+        {
+            "Name": "TYtDropSymlink",
+            "Base": "TYtIsolatedOpBase",
+            "Match": {"Type": "Callable", "Name": "YtDropSymlink!"},
+            "Children": [
+                {"Index": 3, "Name": "Settings", "Type": "TCoNameValueTupleList"}
+            ]
+        },
+        {
             "Name": "TYtDropView",
             "Base": "TYtIsolatedOpBase",
             "Match": {"Type": "Callable", "Name": "YtDropView!"},
@@ -422,6 +439,15 @@
                 {"Index": 3, "Name": "Columns", "Type": "TExprList"},
                 {"Index": 4, "Name": "OrderBy", "Type": "TCoNameValueTupleList"},
                 {"Index": 5, "Name": "Settings", "Type": "TCoNameValueTupleList"}
+            ]
+        },
+        {
+            "Name": "TYtAlterTable",
+            "Base": "TYtIsolatedOpBase",
+            "Match": {"Type": "Callable", "Name": "YtAlterTable!"},
+            "Children": [
+                {"Index": 3, "Name": "Actions", "Type": "TCoNameValueTupleList"},
+                {"Index": 4, "Name": "Settings", "Type": "TCoNameValueTupleList"}
             ]
         },
         {
@@ -487,6 +513,11 @@
             "Name": "TYtMerge",
             "Base": "TYtTransientOpBase",
             "Match": {"Type": "Callable", "Name": "YtMerge!"}
+        },
+        {
+            "Name": "TYtAlter",
+            "Base": "TYtTransientOpBase",
+            "Match": {"Type": "Callable", "Name": "YtAlter!"}
         },
         {
             "Name": "TYtEquiJoin",

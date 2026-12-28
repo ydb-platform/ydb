@@ -39,7 +39,7 @@ struct TEvExternal {
             , ExternalProcessId(externalProcessId)
             , ExternalScopeId(externalScopeId)
             , ExternalGroupId(externalGroupId) {
-            AFL_VERIFY(Allocations.size());
+            YDB_LOG_VERIFY(Allocations.size());
         }
     };
 
@@ -62,12 +62,14 @@ struct TEvExternal {
         YDB_READONLY(ui64, ExternalProcessId, 0);
         YDB_READONLY(ui64, ExternalScopeId, 0);
         YDB_READONLY(ui64, AllocationId, 0);
+        YDB_READONLY(ui64, Volume, 0);
 
     public:
-        explicit TEvTaskUpdated(const ui64 externalProcessId, const ui64 externalScopeId, const ui64 allocationId)
+        explicit TEvTaskUpdated(const ui64 externalProcessId, const ui64 externalScopeId, const ui64 allocationId, const ui64 volume)
             : ExternalProcessId(externalProcessId)
             , ExternalScopeId(externalScopeId)
-            , AllocationId(allocationId) {
+            , AllocationId(allocationId)
+            , Volume(volume) {
         }
     };
 
@@ -113,10 +115,13 @@ struct TEvExternal {
     private:
         YDB_READONLY(ui64, ExternalProcessId, 0);
         YDB_READONLY_DEF(std::vector<std::shared_ptr<TStageFeatures>>, Stages);
+        YDB_READONLY(bool, Background, false);
     public:
-        explicit TEvStartProcess(const ui64 externalProcessId, const std::vector<std::shared_ptr<TStageFeatures>>& stages)
+        explicit TEvStartProcess(const ui64 externalProcessId, const std::vector<std::shared_ptr<TStageFeatures>>& stages,
+            const bool background = false)
             : ExternalProcessId(externalProcessId)
-            , Stages(stages) {
+            , Stages(stages)
+            , Background(background) {
         }
     };
 

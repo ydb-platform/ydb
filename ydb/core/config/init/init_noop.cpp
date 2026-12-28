@@ -71,8 +71,7 @@ public:
         const TVector<TString>&,
         const IEnv&,
         IInitLogger&,
-        const std::vector<TString>&,
-        int) const override
+        const TSeedNodeFetchSettings&) const override
     {
         return nullptr;
     }

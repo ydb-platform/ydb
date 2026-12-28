@@ -8,6 +8,7 @@
 #include <contrib/libs/grpc/src/core/lib/iomgr/executor.h>
 
 #include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/generic/size_literals.h>
 #include <util/system/env.h>
@@ -533,14 +534,20 @@ namespace NUnifiedAgent::NPrivate {
             if (NegotiatedProtocol.Defined() && *NegotiatedProtocol > 0 &&
                 ActiveGrpcCall &&
                 !CloseStarted &&
-                Counters->InflightMessages.Val() > 0 &&
+                (!WriteQueue.empty() || EventsBatchSize > 0) &&
                 (Now() - TInstant::MicroSeconds(LastGrpcCallActivityUsec.load())) >= timeout)
             {
-                YLOG_ERROR_T(
-                    "grpc call inactivity timeout reached [{}], cancelling active call for reconnect",
-                    timeout.ToString());
-                ++Counters->GrpcCallsClosedByInactivity;
-                ActiveGrpcCall->BeginClose(true);
+                if (EventsBatchSize > 0 ||
+                    AnyOf(WriteQueue, [](const auto& message) {
+                        return !message.Skipped;
+                    }))
+                {
+                    YLOG_ERROR_T(
+                        "grpc call inactivity timeout reached [{}], cancelling active call for reconnect",
+                        timeout.ToString());
+                    ++Counters->GrpcCallsClosedByInactivity;
+                    ActiveGrpcCall->BeginClose(true);
+                }
                 TouchGrpcCallActivity();
             }
             ScheduleGrpcCallWatchdog();
@@ -555,6 +562,10 @@ namespace NUnifiedAgent::NPrivate {
     }
 
     void TClientSession::Send(TClientMessage&& message) {
+        TrySend(std::move(message));
+    }
+
+    bool TClientSession::TrySend(TClientMessage&& message) {
         const size_t messageSize = SizeOf(message);
         ++Counters->ReceivedMessages;
         Counters->ReceivedBytes += messageSize;
@@ -564,14 +575,14 @@ namespace NUnifiedAgent::NPrivate {
             ++Counters->DroppedMessages;
             Counters->DroppedBytes += messageSize;
             ++Counters->ErrorsCount;
-            return;
+            return false;
         }
         if (message.Meta.Defined() && !IsUtf8(*message.Meta)) {
             YLOG_ERR("message meta contains non UTF-8 characters, message dropped");
             ++Counters->DroppedMessages;
             Counters->DroppedBytes += messageSize;
             ++Counters->ErrorsCount;
-            return;
+            return false;
         }
         if (!message.Timestamp.Defined()) {
             message.Timestamp = TInstant::Now();
@@ -593,7 +604,7 @@ namespace NUnifiedAgent::NPrivate {
                 ++Counters->DroppedMessages;
                 Counters->DroppedBytes += messageSize;
                 ++Counters->ErrorsCount;
-                return;
+                return false;
             }
             if (InflightBytes.load() + messageSize > MaxInflightBytes) {
                 g.Release();
@@ -617,7 +628,7 @@ namespace NUnifiedAgent::NPrivate {
                     }
                 }
 
-                return;
+                return false;
             }
             InflightBytes.fetch_add(messageSize);
             EventsBatch.push_back(TMessageReceivedEvent{std::move(message), messageSize});
@@ -630,6 +641,7 @@ namespace NUnifiedAgent::NPrivate {
                 EventNotification->Trigger();
             }
         }
+        return true;
     }
 
     TFuture<void> TClientSession::CloseAsync(TInstant deadline) {
@@ -960,7 +972,7 @@ namespace NUnifiedAgent::NPrivate {
         Counters->AcknowledgedBytes += bytesCount;
         Counters->InflightMessages -= (messagesCount + skippedMessagesCount);
         Counters->InflightBytes -= (bytesCount + skippedBytesCount);
-        InflightBytes.fetch_sub(bytesCount);
+        InflightBytes.fetch_sub(bytesCount + skippedBytesCount);
         Counters->GrpcInflightMessages -= messagesCount;
         Counters->GrpcInflightBytes -= bytesCount;
         GrpcInflightMessages -= messagesCount;

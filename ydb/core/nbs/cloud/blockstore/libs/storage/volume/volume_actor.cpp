@@ -1,270 +1,267 @@
 #include "volume_actor.h"
 
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/core/request_info.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/mount_validation.h>
+
+#include <ydb/core/nbs/cloud/storage/core/libs/actors/helpers.h>
 
 #include <ydb/core/base/tablet_pipe.h>
-#include <ydb/core/node_whiteboard/node_whiteboard.h>
+
+#include <ydb/library/actors/core/events.h>
+
+#include <util/system/hostname.h>
 
 namespace NYdb::NBS::NStorage {
 
 using namespace NActors;
 using namespace NKikimr;
 
+using TNbs1Volume = NNbs1CompatApi::NBlockStore::TEvVolume;
+using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
+
 TVolumeActor::TVolumeActor(
     const TActorId& tablet,
     NKikimr::TTabletStorageInfo* info)
-    : TTabletExecutedFlat(info, tablet, new NKikimr::NMiniKQL::TMiniKQLFactory)
+    : NBlockStore::NStorage::NPartitionDirect::TPartitionActor(tablet, info)
 {}
 
-void TVolumeActor::Bootstrap(const TActorContext& ctx)
+bool TVolumeActor::HandleVolumeEvent(TAutoPtr<IEventHandle>& ev)
 {
-    Become(&TThis::StateWork);
-
-    LOG_INFO(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Started NBS volume: tablet id %s",
-        SelfId().ToString().data());
-}
-
-void TVolumeActor::OnDetach(const TActorContext& ctx)
-{
-    LOG_DEBUG(ctx, NKikimrServices::NBS_VOLUME, "OnDetach");
-    Die(ctx);
-}
-
-void TVolumeActor::OnTabletDead(
-    TEvTablet::TEvTabletDead::TPtr& ev,
-    const TActorContext& ctx)
-{
-    Y_UNUSED(ev);
-    LOG_DEBUG(ctx, NKikimrServices::NBS_VOLUME, "OnTabletDead");
-    Die(ctx);
-}
-
-void TVolumeActor::OnActivateExecutor(const TActorContext& ctx)
-{
-    // RunTxInitSchema(ctx);
-    LOG_INFO(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "OnActivateExecutor: tablet id %lu",
-        TabletID());
-
-    // allow pipes to connect
-    SignalTabletActive(ctx);
-
-    ReportTabletState(ctx);
-}
-
-void TVolumeActor::DefaultSignalTabletActive(const TActorContext& ctx)
-{
-    LOG_DEBUG(ctx, NKikimrServices::NBS_VOLUME, "DefaultSignalTabletActive");
-}
-
-void TVolumeActor::ReportTabletState(const TActorContext& ctx)
-{
-    auto service =
-        NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId());
-
-    auto request =
-        std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvTabletStateUpdate>(
-            TabletID(),
-            STATE_WORK);
-
-    NYdb::NBS::Send(ctx, service, std::move(request));
-}
-
-STFUNC(TVolumeActor::StateWork)
-{
-    auto ctx = NActors::TActivationContext::AsActorContext();
-    LOG_DEBUG(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Processing event: %s from sender: %lu",
-        ev->GetTypeName().data(),
-        ev->Sender.LocalId());
+    const auto& ctx = TActivationContext::AsActorContext();
 
     switch (ev->GetTypeRewrite()) {
-        HFunc(TEvTabletPipe::TEvServerConnected, HandleServerConnected);
-        HFunc(TEvTabletPipe::TEvServerDisconnected, HandleServerDisconnected);
-        HFunc(TEvTabletPipe::TEvServerDestroyed, HandleServerDestroyed);
-
-        HFunc(
-            NKikimr::TEvBlockStore::TEvUpdateVolumeConfig,
-            HandleUpdateVolumeConfig);
-        HFunc(
-            NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse,
-            HandleUpdateVolumeConfigResponse);
-
+        case TNbs1Service::TEvStatVolumeRequest::EventType: {
+            auto event =
+                IEventHandle::Downcast<TNbs1Service::TEvStatVolumeRequest>(
+                    std::move(ev));
+            HandleStatVolume(event, ctx);
+            return true;
+        }
+        case TNbs1Volume::TEvWaitReadyRequest::EventType: {
+            auto event =
+                IEventHandle::Downcast<TNbs1Volume::TEvWaitReadyRequest>(
+                    std::move(ev));
+            HandleWaitReady(event, ctx);
+            return true;
+        }
+        case TNbs1Volume::TEvAddClientRequest::EventType: {
+            auto event =
+                IEventHandle::Downcast<TNbs1Volume::TEvAddClientRequest>(
+                    std::move(ev));
+            HandleAddClient(event, ctx);
+            return true;
+        }
+        case TNbs1Volume::TEvRemoveClientRequest::EventType: {
+            auto event =
+                IEventHandle::Downcast<TNbs1Volume::TEvRemoveClientRequest>(
+                    std::move(ev));
+            HandleRemoveClient(event, ctx);
+            return true;
+        }
+        case TNbs1Service::TEvReadBlocksRequest::EventType: {
+            auto event =
+                IEventHandle::Downcast<TNbs1Service::TEvReadBlocksRequest>(
+                    std::move(ev));
+            HandleReadBlocks(event, ctx);
+            return true;
+        }
+        case TNbs1Service::TEvWriteBlocksRequest::EventType: {
+            auto event =
+                IEventHandle::Downcast<TNbs1Service::TEvWriteBlocksRequest>(
+                    std::move(ev));
+            HandleWriteBlocks(event, ctx);
+            return true;
+        }
+        case TNbs1Service::TEvZeroBlocksRequest::EventType: {
+            auto event =
+                IEventHandle::Downcast<TNbs1Service::TEvZeroBlocksRequest>(
+                    std::move(ev));
+            HandleZeroBlocks(event, ctx);
+            return true;
+        }
+        case TEvTabletPipe::TEvServerDisconnected::EventType: {
+            const auto* msg = ev->Get<TEvTabletPipe::TEvServerDisconnected>();
+            RemoveClientPipe(msg->ServerId);
+            return false;
+        }
+        case TEvTabletPipe::TEvServerDestroyed::EventType: {
+            const auto* msg = ev->Get<TEvTabletPipe::TEvServerDestroyed>();
+            RemoveClientPipe(msg->ServerId);
+            return false;
+        }
         default:
-            if (!HandleDefaultEvents(ev, SelfId())) {
-                LOG_DEBUG_S(
-                    ctx,
-                    NKikimrServices::NBS_VOLUME,
-                    "Unhandled event type: " << ev->GetTypeRewrite()
-                                             << " event: " << ev->ToString());
-            }
-            break;
+            return false;
     }
 }
 
-void TVolumeActor::HandleServerConnected(
-    const TEvTabletPipe::TEvServerConnected::TPtr& ev,
-    const TActorContext& ctx)
+bool TVolumeActor::RemoveClientPipe(const TActorId& pipe)
 {
-    const auto* msg = ev->Get();
+    const bool removed = ClientPipes.erase(pipe) != 0;
+    if (removed && ClientPipes.empty()) {
+        RegisteredClientId.clear();
+    }
 
-    LOG_DEBUG(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Pipe client %s server %s connected to volume",
-        ToString(msg->ClientId).c_str(),
-        ToString(msg->ServerId).c_str());
+    return removed;
 }
 
-void TVolumeActor::HandleServerDisconnected(
-    const TEvTabletPipe::TEvServerDisconnected::TPtr& ev,
-    const TActorContext& ctx)
+NProto::TError TVolumeActor::CheckVolume(const TString& diskId) const
 {
-    const auto* msg = ev->Get();
+    if (diskId.empty()) {
+        return MakeError(E_ARGUMENT, "DiskId is required");
+    }
 
-    LOG_DEBUG(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Pipe client %s server %s disconnected from volume",
-        ToString(msg->ClientId).c_str(),
-        ToString(msg->ServerId).c_str());
+    if (GetVolumeConfig().PartitionsSize() == 0) {
+        return MakeError(E_REJECTED, "volume config is not loaded");
+    }
+
+    if (IsBeingDeleted()) {
+        return MakeError(E_REJECTED, "volume is being deleted");
+    }
+
+    if (diskId != GetVolumeConfig().GetDiskId()) {
+        return MakeError(
+            E_NOT_FOUND,
+            "DiskId does not match the volume tablet");
+    }
+
+    return {};
 }
 
-void TVolumeActor::HandleServerDestroyed(
-    const TEvTabletPipe::TEvServerDestroyed::TPtr& ev,
-    const TActorContext& ctx)
-{
-    const auto* msg = ev->Get();
-
-    LOG_INFO(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Pipe client %s server %s got destroyed for volume",
-        ToString(msg->ClientId).c_str(),
-        ToString(msg->ServerId).c_str());
-}
-
-void TVolumeActor::HandleUpdateVolumeConfig(
-    const NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
+void TVolumeActor::HandleStatVolume(
+    const NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest::TPtr&
+        ev,
     const NActors::TActorContext& ctx)
 {
-    auto* msg = ev->Get();
-    const ui64 txId = msg->Record.GetTxId();
+    LOG_DEBUG(ctx, NKikimrServices::NBS_VOLUME, "Handle StatVolume request");
 
-    LOG_INFO_S(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Handle UpdateVolumeConfig request"
-            << ", tabletId: " << TabletID() << ", txId: " << txId
-            << ", sender: " << ev->Sender
-            << ", partitions: " << msg->Record.PartitionsSize()
-            << ", version: " << msg->Record.GetVolumeConfig().GetVersion());
-
-    // Store request info
-    auto requestInfo = CreateRequestInfo(
-        ev->Sender,
-        ev->Cookie,
-        MakeIntrusive<NBlockStore::TCallContext>());
-
-    TUpdateVolumeConfigRequest& request = UpdateVolumeConfigRequests[txId];
-    request.RequestInfo = std::move(requestInfo);
-    request.TxId = txId;
-
-    Y_ABORT_UNLESS(msg->Record.GetPartitions().size() == 1);
-
-    // Forward the event to all partitions
-    for (const auto& partition: msg->Record.GetPartitions()) {
-        ui64 partitionTabletId = partition.GetTabletId();
-
-        LOG_INFO_S(
-            ctx,
-            NKikimrServices::NBS_VOLUME,
-            "Forwarding UpdateVolumeConfig to partition"
-                << ", partitionId: " << partition.GetPartitionId()
-                << ", tabletId: " << partitionTabletId);
-
-        auto forwardEvent =
-            std::make_unique<NKikimr::TEvBlockStore::TEvUpdateVolumeConfig>();
-        forwardEvent->Record.CopyFrom(msg->Record);
-
-        // Create pipe client and send the event
-        NTabletPipe::TClientConfig clientConfig;
-        clientConfig.RetryPolicy = {.RetryLimitCount = 3};
-        auto pipeClient = ctx.Register(NTabletPipe::CreateClient(
-            ctx.SelfID,
-            partitionTabletId,
-            clientConfig));
-        NTabletPipe::SendData(ctx, pipeClient, forwardEvent.release());
-
-        // Store pipe client for later cleanup
-        request.PartitionPipes[partitionTabletId] = pipeClient;
-        request.PendingPartitions.insert(partitionTabletId);
+    auto response = std::make_unique<TNbs1Service::TEvStatVolumeResponse>(
+        CheckVolume(ev->Get()->Record.GetDiskId()));
+    if (!HasError(response->GetError())) {
+        *response->Record.MutableVolume() =
+            NBlockStore::MakeClassicVolume(GetVolumeConfig());
     }
+
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
 }
 
-void TVolumeActor::HandleUpdateVolumeConfigResponse(
-    const NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse::TPtr& ev,
+void TVolumeActor::HandleWaitReady(
+    const NNbs1CompatApi::NBlockStore::TEvVolume::TEvWaitReadyRequest::TPtr& ev,
     const NActors::TActorContext& ctx)
 {
-    const auto* msg = ev->Get();
-    const ui64 txId = msg->Record.GetTxId();
-    const ui64 partitionTabletId = msg->Record.GetOrigin();
+    LOG_DEBUG(ctx, NKikimrServices::NBS_VOLUME, "Handle WaitReady request");
 
-    LOG_INFO_S(
-        ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Handle UpdateVolumeConfigResponse"
-            << ", tabletId: " << TabletID() << ", txId: " << txId
-            << ", partitionTabletId: " << partitionTabletId
-            << ", status: " << static_cast<int>(msg->Record.GetStatus()));
-
-    auto it = UpdateVolumeConfigRequests.find(txId);
-    if (it == UpdateVolumeConfigRequests.end()) {
-        LOG_WARN_S(
-            ctx,
-            NKikimrServices::NBS_VOLUME,
-            "Received UpdateVolumeConfigResponse for unknown txId" << ", txId: "
-                                                                   << txId);
-        return;
+    auto response = std::make_unique<TNbs1Volume::TEvWaitReadyResponse>(
+        CheckVolume(ev->Get()->Record.GetDiskId()));
+    if (!HasError(response->GetError())) {
+        *response->Record.MutableVolume() =
+            NBlockStore::MakeClassicVolume(GetVolumeConfig());
     }
 
-    TUpdateVolumeConfigRequest& request = it->second;
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
+}
 
-    // Remove partition from pending set
-    request.PendingPartitions.erase(partitionTabletId);
+void TVolumeActor::HandleAddClient(
+    const TNbs1Volume::TEvAddClientRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    const auto& record = ev->Get()->Record;
+    const auto& clientId = record.GetHeaders().GetClientId();
 
-    // Close pipe to this partition
-    auto pipeIt = request.PartitionPipes.find(partitionTabletId);
-    if (pipeIt != request.PartitionPipes.end()) {
-        NTabletPipe::CloseClient(ctx, pipeIt->second);
-        request.PartitionPipes.erase(pipeIt);
+    auto error = CheckVolume(record.GetDiskId());
+    if (clientId.empty()) {
+        error = MakeError(E_ARGUMENT, "AddClient requires ClientId");
     }
 
-    // Send response to original sender
-    auto response = std::make_unique<
-        NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse>();
-    response->Record.SetTxId(txId);
-    response->Record.SetOrigin(TabletID());
-    response->Record.SetStatus(msg->Record.GetStatus());
+    if (!HasError(error)) {
+        error = NBlockStore::ValidateMountParameters(record);
+    }
 
-    LOG_INFO_S(
+    if (!HasError(error) && !RegisteredClientId.empty() &&
+        RegisteredClientId != clientId)
+    {
+        error = MakeError(
+            E_BS_MOUNT_CONFLICT,
+            "NBS2 volume has another registered client");
+    }
+
+    auto response = std::make_unique<TNbs1Volume::TEvAddClientResponse>(error);
+    if (!HasError(error)) {
+        RegisteredClientId = clientId;
+
+        // The pipe server remains in Recipient after forwarding to the tablet.
+        ClientPipes.insert(ev->Recipient);
+
+        response->Record.SetTabletId(TabletID());
+        response->Record.SetClientId(clientId);
+        response->Record.SetTabletHost(FQDNHostName());
+        *response->Record.MutableVolume() =
+            NBlockStore::MakeClassicVolume(GetVolumeConfig());
+    }
+
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
+}
+
+void TVolumeActor::HandleRemoveClient(
+    const TNbs1Volume::TEvRemoveClientRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    const auto& record = ev->Get()->Record;
+    const auto& clientId = record.GetHeaders().GetClientId();
+
+    auto error = CheckVolume(record.GetDiskId());
+    if (clientId.empty()) {
+        error = MakeError(E_ARGUMENT, "RemoveClient requires ClientId");
+    }
+
+    if (!HasError(error) &&
+        (clientId != RegisteredClientId || !RemoveClientPipe(ev->Recipient)))
+    {
+        error = MakeError(S_ALREADY, "Client is not registered on this pipe");
+    }
+
+    auto response =
+        std::make_unique<TNbs1Volume::TEvRemoveClientResponse>(error);
+    response->Record.SetTabletId(TabletID());
+    response->Record.SetDiskId(record.GetDiskId());
+    response->Record.SetClientId(clientId);
+
+    NYdb::NBS::Reply(ctx, *ev, std::move(response));
+}
+
+void TVolumeActor::HandleReadBlocks(
+    const TNbs1Service::TEvReadBlocksRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    NYdb::NBS::Reply(
         ctx,
-        NKikimrServices::NBS_VOLUME,
-        "Sending UpdateVolumeConfig response"
-            << ", tabletId: " << TabletID() << ", txId: " << txId
-            << ", status: " << static_cast<int>(msg->Record.GetStatus()));
+        *ev,
+        std::make_unique<TNbs1Service::TEvReadBlocksResponse>(MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 volume tablet I/O events handling is not implemented")));
+}
 
-    NYdb::NBS::Reply(ctx, *request.RequestInfo, std::move(response));
+void TVolumeActor::HandleWriteBlocks(
+    const TNbs1Service::TEvWriteBlocksRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    NYdb::NBS::Reply(
+        ctx,
+        *ev,
+        std::make_unique<TNbs1Service::TEvWriteBlocksResponse>(MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 volume tablet I/O events handling is not implemented")));
+}
 
-    // Cleanup request
-    UpdateVolumeConfigRequests.erase(it);
+void TVolumeActor::HandleZeroBlocks(
+    const TNbs1Service::TEvZeroBlocksRequest::TPtr& ev,
+    const TActorContext& ctx)
+{
+    NYdb::NBS::Reply(
+        ctx,
+        *ev,
+        std::make_unique<TNbs1Service::TEvZeroBlocksResponse>(MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 volume tablet I/O events handling is not implemented")));
 }
 
 }   // namespace NYdb::NBS::NStorage

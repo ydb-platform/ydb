@@ -5,6 +5,7 @@
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <google/protobuf/io/tokenizer.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/message.h>
 #include <google/protobuf/text_format.h>
 
@@ -13,6 +14,8 @@
 #include <util/stream/str.h>
 #include <util/string/cast.h>
 #include <util/stream/mem.h>
+
+#include <limits>
 
 namespace NProtoBuf {
 
@@ -68,7 +71,11 @@ namespace NProtoBuf {
         printer.SetUseUtf8StringEscaping(true);
         TProtoStringType result;
         printer.PrintToString(message, &result);
-        return TString{result};
+        if constexpr (std::is_same_v<TProtoStringType, TString>) {
+            return result;
+        } else {
+            return TString{result};
+        }
     }
 
     bool MergePartialFromString(NProtoBuf::Message& m, const TStringBuf serializedProtoMessage) {
@@ -168,6 +175,18 @@ void SerializeToTextFormatPretty(const NProtoBuf::Message& m, IOutputStream& out
     }
 }
 
+TString SerializeToTextFormatString(const NProtoBuf::Message& m, const ESerializeToTextFormatOptions options) {
+    google::protobuf::TextFormat::Printer printer;
+    printer.SetHideUnknownFields(!options.HasFlag(ESerializeToTextFormatOption::PrintUnknownFields));
+    printer.SetExpandAny(options.HasFlag(ESerializeToTextFormatOption::ExpandAny));
+
+    TString result;
+    if (!printer.PrintToString(m, &result)) {
+        ythrow yexception() << "SerializeToTextFormatString failed on Print";
+    }
+    return result;
+}
+
 static void ConfigureParser(const EParseFromTextFormatOptions options,
                             NProtoBuf::TextFormat::Parser& p) {
     if (options & EParseFromTextFormatOption::AllowUnknownField) {
@@ -175,9 +194,8 @@ static void ConfigureParser(const EParseFromTextFormatOptions options,
     }
 }
 
-void ParseFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
-                         const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
-    NProtoBufUtil::TCopyingInputStreamAdaptor adaptor(&in);
+static void ParseTextFormat(NProtoBuf::io::ZeroCopyInputStream& input, NProtoBuf::Message& m,
+                            const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
     NProtoBuf::TextFormat::Parser p;
     ConfigureParser(options, p);
 
@@ -186,11 +204,17 @@ void ParseFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
     errorCollector = MakeHolder<TErrorCollector>(m, &errorLog, warningStream);
     p.RecordErrorsTo(errorCollector.Get());
 
-    if (!p.Parse(&adaptor, &m)) {
+    if (!p.Parse(&input, &m)) {
         // remove everything that may have been read
         m.Clear();
         ythrow yexception() << errorLog.Str();
     }
+}
+
+void ParseFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
+                         const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
+    NProtoBufUtil::TCopyingInputStreamAdaptor adaptor(&in);
+    ParseTextFormat(adaptor, m, options, warningStream);
 }
 
 void ParseFromTextFormat(const TString& fileName, NProtoBuf::Message& m,
@@ -266,12 +290,20 @@ bool TryMergeFromTextFormat(IInputStream& in, NProtoBuf::Message& m,
 
 void ParseTextFormatFromString(TStringBuf in, NProtoBuf::Message& m,
                                const EParseFromTextFormatOptions options, IOutputStream* warningStream) {
-    TMemoryInput inS(in);
-    return ParseFromTextFormat(inS, m, options, warningStream);
+    if (in.size() > std::numeric_limits<int>::max()) {
+        TMemoryInput stream(in);
+        return ParseFromTextFormat(stream, m, options, warningStream);
+    }
+    NProtoBuf::io::ArrayInputStream input(in.data(), static_cast<int>(in.size()));
+    ParseTextFormat(input, m, options, warningStream);
 }
 
 bool TryParseTextFormatFromString(TStringBuf in, NProtoBuf::Message& m, const EParseFromTextFormatOptions options,
                                   IOutputStream* warningStream) {
-    TMemoryInput inS(in);
-    return TryParseFromTextFormat(inS, m, options, warningStream);
+    try {
+        ParseTextFormatFromString(in, m, options, warningStream);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }

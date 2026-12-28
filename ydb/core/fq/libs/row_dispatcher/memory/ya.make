@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     memory_quota.cpp
@@ -8,8 +8,7 @@ PEERDIR(
     library/cpp/monlib/dynamic_counters
     ydb/library/yql/dq/actors/compute
     yql/essentials/minikql
+    yql/essentials/public/purecalc/interface
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()

@@ -7,10 +7,9 @@ ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
-FORK_SUBTESTS()
-
 SRCS(
     metric_buffer_ut.cpp
+    metric_exporter_ut.cpp
     metrics_ut.cpp
     spans_ut.cpp
 )

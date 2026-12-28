@@ -1,6 +1,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/actors/core/event_pb.h>
+#include <ydb/library/actors/interconnect/event_destructor.h>
 #include <ydb/library/actors/interconnect/v2_event_serializer.h>
 #include <ydb/library/actors/protos/unittests.pb.h>
 
@@ -13,6 +14,33 @@
 #include <initializer_list>
 
 using namespace NActors;
+
+namespace {
+
+    // Keeps completed objects alive so tests can verify when ownership is transferred.
+    class TCollectingEventDestructor final : public IEventDestructor {
+    public:
+        ui64 GetAndResetDestroyEventsCycles() override {
+            return 0;
+        }
+
+        void DestroyEvent(
+                std::unique_ptr<IEventBase> event,
+                TIntrusivePtr<TEventSerializedData> buffer) override {
+            UNIT_ASSERT(event || buffer);
+            if (event) {
+                Events.push_back(std::move(event));
+            }
+            if (buffer) {
+                Buffers.push_back(std::move(buffer));
+            }
+        }
+
+        std::vector<std::unique_ptr<IEventBase>> Events;
+        std::vector<TIntrusivePtr<TEventSerializedData>> Buffers;
+    };
+
+}
 
 struct TEvPrivate {
     enum {
@@ -134,6 +162,38 @@ void CheckSerializeThenDeserialize(bool withPayload, bool buffer, ui32 metaLengt
 }
 
 Y_UNIT_TEST_SUITE(EventSerializerV2) {
+
+    Y_UNIT_TEST(CommitReportsCompletedObjectBytes) {
+        for (bool preserialize : {false, true}) {
+            TEventSerializer serializer(false);
+            auto event = MakeIndexedEvent(1, 0, 128, false);
+            if (preserialize) {
+                event->Preserialize(false);
+            }
+            const size_t expectedBytes = event->HasBuffer()
+                ? event->GetChainBuffer()->GetSize()
+                : event->GetBase()->CalculateSerializedSizeCached();
+            serializer.Push(std::move(event));
+
+            TRcBuf buffer = TRcBuf::Uninitialized(65536);
+            std::vector<TContiguousSpan> spans;
+            const size_t produced = serializer.ProduceOutputStream(buffer, &spans);
+            UNIT_ASSERT_GT(produced, 1u);
+            UNIT_ASSERT(!serializer.IsTrafficPending());
+
+            TCollectingEventDestructor eventDestructor;
+            UNIT_ASSERT_VALUES_EQUAL(
+                serializer.CommitProducedBytes(produced - 1, 0, nullptr, &eventDestructor), 0u);
+            UNIT_ASSERT(eventDestructor.Events.empty());
+            UNIT_ASSERT(eventDestructor.Buffers.empty());
+            UNIT_ASSERT_VALUES_EQUAL(
+                serializer.CommitProducedBytes(1, 0, nullptr, &eventDestructor), expectedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(eventDestructor.Events.size() + eventDestructor.Buffers.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(
+                serializer.CommitProducedBytes(0, 0, nullptr, &eventDestructor), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(eventDestructor.Events.size() + eventDestructor.Buffers.size(), 1u);
+        }
+    }
 
     Y_UNIT_TEST(UnusedNonAlignedScratchIsNotTrimmed) {
         TEventSerializer ser(false);
@@ -774,6 +834,27 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         }
     }
 
+    Y_UNIT_TEST(XdcSendCreditOwnedByWireStager) {
+        TEventSerializer serializer(/*checksumming=*/true, /*useExternalDataChannel=*/true,
+            /*trackXdcSendCredit=*/false);
+        serializer.Push(MakeIndexedEvent(1, 7, 8192, true));
+
+        std::vector<TRcBuf> mainBufs;
+        std::vector<TRcBuf> xdcBufs;
+        auto [mainSpans, xdcSpans] = SerializeXdc(serializer, mainBufs, xdcBufs);
+        UNIT_ASSERT(!xdcSpans.empty());
+        serializer.IssueMainBytes(serializer.GetCumulativeProducedMain());
+        UNIT_ASSERT_VALUES_EQUAL(serializer.GetXdcAllowedToSend(), 0u);
+
+        TEventDeserializer deserializer(TScopeId{});
+        TEventProcessor processor;
+        deserializer.Push(TRcBuf::Copy(TContiguousSpan(ConcatSpans(mainSpans))), &processor, {});
+        size_t xdcPos = 0;
+        FeedXdc(deserializer, ConcatSpans(xdcSpans), xdcPos, processor);
+        UNIT_ASSERT_VALUES_EQUAL(processor.Events.size(), 1u);
+        CheckIndexedEvent(*processor.Events.front(), 1, 8192, true);
+    }
+
     Y_UNIT_TEST(XdcFragmentedMainAndXdc) {
         constexpr ui64 numEvents = 40;
         TEventSerializer ser(true, true);
@@ -1200,14 +1281,15 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         UNIT_ASSERT_GT(producedXdc, 0u);
 
         // Main drained, XDC still entirely in flight.
-        std::vector<std::unique_ptr<IEventBase>> events;
-        std::vector<TIntrusivePtr<TEventSerializedData>> buffers;
-        ser.CommitProducedBytes(producedMain, 0, nullptr, &events, &buffers);
-        UNIT_ASSERT_VALUES_EQUAL_C(events.size(), 1u,
+        TCollectingEventDestructor eventDestructor;
+        ser.CommitProducedBytes(producedMain, 0, nullptr, &eventDestructor);
+        UNIT_ASSERT_VALUES_EQUAL_C(eventDestructor.Events.size(), 1u,
             "the main-only event should be released as soon as the main stream is committed");
 
-        ser.CommitProducedBytes(0, producedXdc, nullptr, &events, &buffers);
-        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        ser.CommitProducedBytes(0, producedXdc, nullptr, &eventDestructor);
+        UNIT_ASSERT_VALUES_EQUAL(eventDestructor.Events.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(ser.CommitProducedBytes(0, 0, nullptr, &eventDestructor), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(eventDestructor.Events.size(), 2u);
     }
 
     Y_UNIT_TEST(XdcSectionGeometryHelper) {
@@ -1255,6 +1337,92 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         TEventDeserializer deser(TScopeId{});
         TEventProcessor processor;
         UNIT_ASSERT_EXCEPTION(deser.Push(MakeXdcDeclareChunk(recs), &processor, {}), TExEventFormatError);
+        UNIT_ASSERT(processor.Events.empty());
+    }
+
+    Y_UNIT_TEST(RejectsCorruptPayload) {
+        TEventSerializer ser(true);
+        ser.Push(MakeIndexedEvent(1, 0, 100, false));
+        std::vector<TRcBuf> bufs;
+        TString main = ConcatSpans(Serialize(ser, bufs));
+        UNIT_ASSERT(ExtractEventHeader(main).Checksum);
+        const auto pos = main.find(MakeSomeData(0, 100));
+        UNIT_ASSERT(pos != TString::npos);
+        main.Detach()[pos] ^= 1;
+
+        for (size_t split : {size_t(0), pos + 1}) {
+            TEventDeserializer deser(TScopeId{});
+            TEventProcessor processor;
+            if (split) {
+                deser.Push(TRcBuf::Copy(TContiguousSpan(main.data(), split)), &processor, {});
+            }
+            auto tail = TRcBuf::Copy(TContiguousSpan(main.data() + split, main.size() - split));
+            UNIT_ASSERT_EXCEPTION(deser.Push(std::move(tail), &processor, {}), TExEventFormatError);
+            UNIT_ASSERT(processor.Events.empty());
+        }
+    }
+
+    Y_UNIT_TEST(RejectsCorruptXdcPayload) {
+        TEventSerializer ser(true, true);
+        ser.Push(MakeIndexedEvent(1, 0, 8192, true));
+        std::vector<TRcBuf> mainBufs, xdcBufs;
+        auto [mainSpans, xdcSpans] = SerializeXdc(ser, mainBufs, xdcBufs);
+        const TString main = ConcatSpans(mainSpans);
+        TString xdc = ConcatSpans(xdcSpans);
+        UNIT_ASSERT(!xdc.empty());
+        xdc.Detach()[0] ^= 1;
+
+        TEventDeserializer deser(TScopeId{});
+        TEventProcessor processor;
+        deser.Push(TRcBuf::Copy(TContiguousSpan(main)), &processor, {});
+        size_t pos = 0;
+        UNIT_ASSERT_EXCEPTION(FeedXdc(deser, xdc, pos, processor), TExEventFormatError);
+        UNIT_ASSERT(processor.Events.empty());
+    }
+
+    Y_UNIT_TEST(RejectsMalformedChunks) {
+        using TChunk = TEventSerializer::TChunkHeader;
+        using TSection = TEventSerializer::TXdcSection;
+        auto chunk = [](ui16 type, ui16 length) {
+            const TChunk header{length, type};
+            TString bytes(header.GetMainChannelLength(), '\0');
+            memcpy(bytes.Detach(), &header, sizeof(header));
+            return TRcBuf::Copy(TContiguousSpan(bytes));
+        };
+        auto reject = [](std::initializer_list<TRcBuf> chunks) {
+            TEventDeserializer deser(TScopeId{});
+            TEventProcessor processor;
+            for (auto it = chunks.begin(); it + 1 != chunks.end(); ++it) {
+                deser.Push(*it, &processor, {});
+            }
+            UNIT_ASSERT_EXCEPTION(deser.Push(*(chunks.end() - 1), &processor, {}), TExEventFormatError);
+            UNIT_ASSERT(processor.Events.empty());
+        };
+        constexpr ui16 headerSize = sizeof(TEventSerializer::TEventHeader);
+        const auto header = chunk(TChunk::kEventHeader | 1, headerSize);
+        const auto partial = chunk(TChunk::kEventHeader | 1, 1);
+        const auto body = chunk(TChunk::kEventChunk | 1, 2);
+        const auto declare = MakeXdcDeclareChunk({TSection{.Size = 1}});
+        reject({chunk(TChunk::kSystem, 1)}); // zero is an invalid protobuf tag
+        reject({chunk(TChunk::kEventHeader | 1, headerSize + 1)});
+        reject({partial, header});
+        reject({partial, body});
+        reject({chunk(TChunk::kXdcDeclare | 1, 1)});
+        reject({body, declare});
+        reject({partial, declare});
+        reject({chunk(TChunk::kXdcPush | TChunk::ChannelMask, 1)});
+        reject({declare, chunk(TChunk::kXdcPush | 1, 2)});
+        reject({declare, header}); // missing PUSH
+        for (ui32 size : {1u, 3u}) {
+            reject({MakeXdcDeclareChunk({TSection{.Size = size, .Alignment = 8, .Flags = TSection::FlagInline}}),
+                body, header});
+        }
+    }
+
+    Y_UNIT_TEST(RejectsUnexpectedXdcBytes) {
+        TEventDeserializer deser(TScopeId{});
+        TEventProcessor processor;
+        UNIT_ASSERT_EXCEPTION(deser.CommitXdcBytes(1, &processor, {}), TExEventFormatError);
         UNIT_ASSERT(processor.Events.empty());
     }
 

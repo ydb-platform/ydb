@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flat_dbase_scheme.h"
+#include "flat_page_conf.h"
 #include "flat_sausage_solid.h"
 #include "flat_sausage_grind.h"
 #include "flat_page_iface.h"
@@ -8,6 +9,7 @@
 
 #include <util/system/types.h>
 #include <util/generic/vector.h>
+#include <optional>
 
 namespace NKikimr {
 namespace NTabletFlatExecutor {
@@ -32,12 +34,37 @@ namespace NWriter {
 
         TVector<ui8> BlobsChannels = {NTable::TScheme::DefaultChannel};   /* Channel for external blobs */
         ui8 OuterChannel = NTable::TScheme::DefaultChannel;   /* Channel for packed cell values */
+        // Named tiers keep page collection metadata on the descriptor channel.
+        // When unset, each collection stores its metadata alongside its data.
+        std::optional<ui8> PageTableChannel;
         ui8 ExtraChannel = NTable::TScheme::DefaultChannel;   /* Channel for storing additional data */
         NUtil::TChannelsShares ChannelsShares; /* Channels shares for data distribution */
-        TVector<TGroup> Groups; /* Per-group page collection settings */
+        TVector<TGroup> Groups; /* Per page collection settings, by slot of the part (see TPartSlots), except outer */
         TVector<TSlot> Slots;   /* Storage slots, referred by rooms */
         bool StickyFlatIndex = true;
+        bool WriteBTreeIndexV1 = true;
+        bool WriteBTreeIndexV2 = false;
     };
+
+    /**
+     * Descriptor pages are written to the main channel of the leader family room. A separate descriptor
+     * collection is used when the main group goes to another channel. Otherwise the descriptor
+     * shares the leading group's data collection. Returns true if a collection was added.
+     */
+    inline bool ApplyDescriptorChannel(NTable::NPage::TConf& layout, TConf& writer, ui8 descriptorChannel) {
+        Y_ENSURE(!writer.Groups.empty());
+
+        if (descriptorChannel == writer.Groups[0].Channel) {
+            return false;
+        }
+
+        layout.Layout.SeparateDescriptorCollection = true;
+
+        auto descriptor = writer.Groups[0];
+        descriptor.Channel = descriptorChannel;
+        writer.Groups.insert(writer.Groups.begin(), descriptor);
+        return true;
+    }
 
 }
 }

@@ -1,13 +1,15 @@
 #include "json_value_path.h"
-#include "types.h"
+#include <ydb/core/formats/arrow/accessor/common/types.h>
 
 #include <arrow/array/array_binary.h>
 #include <ydb/core/formats/arrow/accessor/common/json_value_view.h>
 #include <ydb/library/actors/core/log.h>
 #include <yql/essentials/minikql/jsonpath/jsonpath.h>
 #include <yql/essentials/types/binary_json/read.h>
+#include <util/charset/utf8.h>
 
 #include <algorithm>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -77,13 +79,25 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
         return TConclusionStatus::Fail(issues.ToOneLineString());
     }
 
+    TVector<size_t> codepointByteOffsets;
+    codepointByteOffsets.reserve(jsonPath.size());
+    TVector<size_t> lineStarts{0};
+    for (size_t bytePos = 0; bytePos < jsonPath.size(); ++bytePos) {
+        if (!IsUTF8ContinuationByte(static_cast<unsigned char>(jsonPath[bytePos]))) {
+            codepointByteOffsets.push_back(bytePos);
+            if (jsonPath[bytePos] == '\n') {
+                lineStarts.push_back(codepointByteOffsets.size());
+            }
+        }
+    }
+
     NYql::NJsonPath::TJsonPathReader reader(path);
     auto it = &reader.ReadFirst();
     auto prevPos = jsonPath.size();
     TSplittedJsonPath result;
 
     while (it->Type == NYql::NJsonPath::EJsonPathItemType::MemberAccess || it->Type == NYql::NJsonPath::EJsonPathItemType::ArrayAccess) {
-        auto currentPos = it->Pos.Column;
+        auto currentPos = codepointByteOffsets[lineStarts[it->Pos.Row - 1] + it->Pos.Column];
         if (settings.FillTypes) {
             result.PathTypes.push_back(it->Type);
         }
@@ -122,7 +136,7 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
 
 } // namespace
 
-TConclusion<TParsedJsonPath> ParseJsonPath(const TJsonPathBuf jsonPath) {
+TConclusion<TParsedJsonPath> ParseJsonPathAsSubcolumn(const TJsonPathBuf jsonPath) {
     auto result = SplitJsonPath(jsonPath, TJsonPathSplitSettings{.FillTypes = true, .FillStartPositions = true});
     if (result.IsFail()) {
         return TConclusionStatus::Fail(result.GetErrorMessage());
@@ -130,7 +144,7 @@ TConclusion<TParsedJsonPath> ParseJsonPath(const TJsonPathBuf jsonPath) {
     return TParsedJsonPath{jsonPath, result.DetachResult()};
 }
 
-TConclusionStatus ValidateJsonPath(TJsonPathBuf jsonPath) {
+TConclusionStatus ValidateSubcolumnPath(TJsonPathBuf jsonPath) {
     const auto result = SplitJsonPath(jsonPath, TJsonPathSplitSettings{.FillTypes = false, .FillStartPositions = false});
     if (result.IsSuccess()) {
         return TConclusionStatus::Success();
@@ -167,7 +181,9 @@ TJsonPathAccessor::TJsonPathAccessor(std::shared_ptr<IChunkedArray> accessor, TS
     if (!RemainingPath.empty()) {
         NYql::TIssues issues;
         RemainingPathPtr = NYql::NJsonPath::ParseJsonPath(RemainingPath, issues, 5);
-        AFL_VERIFY(issues.Empty())("RemainingPath", RemainingPath)("issues", issues.ToString());
+        YDB_LOG_VERIFY_OR_THROW(issues.Empty(),
+            {"remainingPath", RemainingPath},
+            {"issues", issues});
     }
 }
 
@@ -187,7 +203,7 @@ void TJsonPathAccessor::VisitValues(const TValuesVisitor& visitor) const {
     }
 
     ChunkedArrayAccessor->VisitValues([&](std::shared_ptr<arrow::Array> arr) {
-        AFL_VERIFY(arr);
+        YDB_LOG_VERIFY_OR_THROW(arr);
         for (int64_t i = 0; i < arr->length(); ++i) {
             if (arr->IsNull(i)) {
                 visitor(std::nullopt);

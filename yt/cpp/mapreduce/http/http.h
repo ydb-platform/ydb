@@ -69,6 +69,7 @@ public:
     void SetImpersonationUser(const TString& impersonationUser);
 
     void SetServiceTicket(const TString& ticket);
+    void SetUserTicket(const TString& ticket);
 
     void SetInputFormat(const TMaybe<TFormat>& format);
 
@@ -84,7 +85,10 @@ public:
     TString GetCommand() const;
     TString GetUrl(bool needProxy = false) const;
     TString GetHeaderAsString(const TString& hostName, const TString& requestId, bool includeParameters = true) const;
+
     NHttp::THeadersPtrWrapper GetHeader(const TString& hostName, const TString& requestId, bool includeParameters) const;
+
+    TMaybe<TString> GetRequestCompression() const;
 
     const TString& GetMethod() const;
 
@@ -100,6 +104,7 @@ private:
     TString ImpersonationUser_;
     TString Token_;
     TString ServiceTicket_;
+    TString UserTicket_;
     TNode Attributes_;
     TString ProxyAddress_;
     TString HostPort_;

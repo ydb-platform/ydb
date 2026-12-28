@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_yt_exec_ctx.cpp
@@ -23,6 +23,7 @@ PEERDIR(
     library/cpp/yson/node
     yt/cpp/mapreduce/common
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yql/essentials/ast
     yql/essentials/core/file_storage
     yql/essentials/minikql/comp_nodes
@@ -41,6 +42,7 @@ PEERDIR(
     yql/essentials/providers/common/schema/expr
     yql/essentials/providers/result/expr_nodes
     yt/yql/providers/yt/codec
+    yt/yql/providers/yt/codec/format
     yt/yql/providers/yt/common
     yt/yql/providers/yt/expr_nodes
     yt/yql/providers/yt/gateway/lib
@@ -65,8 +67,6 @@ PEERDIR(
     yt/yql/providers/yt/lib/config_clusters
     yt/yql/providers/yt/provider
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()
 

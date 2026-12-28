@@ -1,0 +1,5 @@
+SELECT
+    ListFold(ListFromRange(first, after_last), 0L, ($item, $state) -> ($state + $item)) AS value
+FROM
+    Input
+;

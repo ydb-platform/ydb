@@ -5,13 +5,28 @@
 
 #include <grpc++/server_context.h>
 
+#include <util/datetime/base.h>
+
+#include <optional>
+
 namespace grpc {
 class ByteBuffer;
 }
 
 namespace NYdbGrpc {
 
+struct ICounterBlock;
+
 extern const char* GRPC_USER_AGENT_HEADER;
+
+struct TGrpcErrorDetails {
+    static constexpr ui32 OverloadedIssueCode = 2006;
+
+    std::optional<ui32> IssueCode;
+    std::optional<TDuration> MinimalRetryDelay;
+};
+
+grpc::Status MakeGrpcStatus(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details);
 
 struct TAuthState {
     enum EAuthState {
@@ -77,6 +92,10 @@ public:
     //! Send grpc error
     virtual void ReplyError(grpc::StatusCode code, const TString& msg, const TString& details = "") = 0;
 
+    virtual void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const TGrpcErrorDetails&) {
+        ReplyError(code, msg);
+    }
+
     //! Returns deadline (server epoch related) if peer set it on its side, or Instanse::Max() otherwise
     virtual TInstant Deadline() const = 0;
 
@@ -101,6 +120,9 @@ public:
 
     //! Use validated database name for counters
     virtual void UseDatabase(const TString& database) = 0;
+
+    //! Returns a borrowed counter block owned by this context, if available
+    virtual ICounterBlock* GetCounterBlock() const { return nullptr; }
 
     // Streaming part
 

@@ -1,5 +1,6 @@
 #include <ydb/library/actors/core/events.h>
 #include <library/cpp/monlib/metrics/metric_registry.h>
+#include <util/generic/algorithm.h>
 #include <cctype>
 #include "http_proxy.h"
 
@@ -71,7 +72,7 @@ protected:
         if (handler) {
             Send(event->Forward(handler));
         } else {
-            Send(event->Sender, new TEvHttpProxy::TEvHttpOutgoingResponse(event->Get()->Request->CreateResponseNotFound()));
+            Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingResponse>(event->Get()->Request->CreateResponseNotFound()));
         }
     }
 
@@ -88,7 +89,8 @@ protected:
     template<typename TEventType>
     TAutoPtr<NActors::IEventHandle> Forward(const TActorId& dest, TAutoPtr<NActors::TEventHandle<TEventType>>&& event) {
         auto self(SelfId());
-        return new IEventHandle(dest, event->Sender, event->Release().Release(), event->Flags, event->Cookie, &self, std::move(event->TraceId));
+        const auto flags = event->Flags | IEventHandle::FlagForwardOnNondelivery;
+        return new IEventHandle(dest, event->Sender, event->Release().Release(), flags, event->Cookie, &self, std::move(event->TraceId));
     }
 
     void Handle(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {
@@ -185,7 +187,7 @@ protected:
                         ++pAddr;
                     }
                     if (pAddr == addr.End()) {
-                        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse("Invalid address family resolved"));
+                        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>("Invalid address family resolved"));
                         return;
                     }
                     THttpConfig::SocketAddressType address;
@@ -211,11 +213,11 @@ protected:
                 }
                 catch (const TNetworkResolutionError& e) {
                     if (it != Hosts.end()) {
-                        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(it->first, it->second.Address));
+                        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(it->first, it->second.Address));
                         return;
                     } else {
                         Send(event->Sender,
-                            new TEvHttpProxy::TEvResolveHostResponse(
+                            NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(
                                 TStringBuilder()
                                     << "Resolution failed and no stale cached value has been found to fallback.\n"
                                     << "Resolution error: "
@@ -226,12 +228,12 @@ protected:
                     }
                 }
                 catch (const yexception& e) {
-                    Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(e.what()));
+                    Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(e.what()));
                     return;
                 }
             }
         }
-        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(it->first, it->second.Address));
+        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(it->first, it->second.Address));
     }
 
     void Handle(TEvHttpProxy::TEvReportSensors::TPtr event) {
@@ -241,24 +243,8 @@ protected:
 
         std::shared_ptr<NMonitoring::IMetricFactory> registry = Registry.lock();
         if (registry) {
-            registry->Rate(NMonitoring::MakeLabels(
-                {
-                    {"sensor", "count"},
-                    {"direction", sensors.Direction},
-                    {"peer", sensors.Host},
-                    {"url", url},
-                    {"status", sensors.Status}
-                }))->Inc();
-            registry->HistogramRate(NMonitoring::MakeLabels(
-                {
-                    {"sensor", "time_us"},
-                    {"direction", sensors.Direction},
-                    {"peer", sensors.Host},
-                    {"url", url},
-                    {"status", sensors.Status}
-                }),
-                NMonitoring::ExplicitHistogram({1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000}))->Record(sensors.Time.MicroSeconds());
-            registry->HistogramRate(NMonitoring::MakeLabels(
+            // memOnly: monitoring stores only the aggregates over hosts, not the per-host series.
+            registry->HistogramRateWithOpts(NMonitoring::MakeLabels(
                 {
                     {"sensor", "time_ms"},
                     {"direction", sensors.Direction},
@@ -266,7 +252,7 @@ protected:
                     {"url", url},
                     {"status", sensors.Status}
                 }),
-                NMonitoring::ExplicitHistogram({1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000}))->Record(sensors.Time.MilliSeconds());
+                NMonitoring::ExplicitHistogram({1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000}), {.MemOnly = true})->Record(sensors.Time.MillisecondsFloat());
         }
     }
 
@@ -297,7 +283,7 @@ protected:
 };
 
 TEvHttpProxy::TEvReportSensors* BuildOutgoingRequestSensors(const THttpOutgoingRequestPtr& request, const THttpIncomingResponsePtr& response) {
-    return new TEvHttpProxy::TEvReportSensors(
+    return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(
             "out",
             request->Host,
             request->URL.Before('?'),
@@ -309,9 +295,9 @@ TEvHttpProxy::TEvReportSensors* BuildOutgoingRequestSensors(const THttpOutgoingR
 TEvHttpProxy::TEvReportSensors* BuildIncomingRequestSensors(const THttpIncomingRequestPtr& request, const THttpOutgoingResponsePtr& response) {
     const auto& sensors = response->Sensors;
     if (sensors) {
-        return new TEvHttpProxy::TEvReportSensors(*sensors);
+        return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(*sensors);
     }
-    return new TEvHttpProxy::TEvReportSensors(
+    return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(
             "in",
             request->Host,
             request->URL.Before('?'),
@@ -436,46 +422,64 @@ void TrimEnd(TString& target, char delim) {
     }
 }
 
-TString GetObfuscatedData(TString data, const THeaders& headers) {
-    TStringBuf authorization(headers["Authorization"]);
-    TStringBuf cookie(headers["Cookie"]);
-    TStringBuf set_cookie(headers["Set-Cookie"]);
-    TStringBuf x_ydb_auth_ticket(headers["x-ydb-auth-ticket"]);
-    TStringBuf x_yacloud_subjecttoken(headers["x-yacloud-subjecttoken"]);
-    if (!authorization.empty()) {
-        auto pos = data.find(authorization);
-        if (pos != TString::npos) {
-            data.replace(pos, authorization.size(), TString("<obfuscated>"));
+TString GetObfuscatedData(TStringBuf data) {
+    static constexpr TStringBuf SensitiveHeaders[] = {
+        "Authorization",
+        "Cookie",
+        "Set-Cookie",
+        "X-Ydb-Auth-Ticket",
+        "X-YaCloud-SubjectToken",
+    };
+
+    TString result;
+    result.reserve(data.size());
+    while (!data.empty()) {
+        const size_t lineEnd = data.find('\n');
+        TStringBuf line = data.substr(0, lineEnd);
+        if (lineEnd != TStringBuf::npos) {
+            // Match the parser's handling of LF and CRLF line endings.
+            line = TrimEnd(line, '\r');
         }
-    }
-    if (!cookie.empty()) {
-        auto pos = data.find(cookie);
-        if (pos != TString::npos) {
-            data.replace(pos, cookie.size(), TString("<obfuscated>"));
+        if (line.empty()) {
+            // The rest is the body and must not be interpreted as headers.
+            result += data;
+            break;
         }
-    }
-    if (!set_cookie.empty()) {
-        auto pos = data.find(set_cookie);
-        if (pos != TString::npos) {
-            data.replace(pos, set_cookie.size(), TString("<obfuscated>"));
+
+        const size_t colon = line.find(':');
+        const TStringBuf headerName = line.substr(0, colon);
+        const auto isSensitiveHeader = [headerName](TStringBuf sensitiveHeader) {
+            return TEqNoCase()(headerName, sensitiveHeader);
+        };
+
+        if (colon != TStringBuf::npos && AnyOf(SensitiveHeaders, isSensitiveHeader)) {
+            size_t valueBegin = colon + 1;
+            while (valueBegin < line.size() && (line[valueBegin] == ' ' || line[valueBegin] == '\t')) {
+                ++valueBegin;
+            }
+
+            result += line.substr(0, valueBegin);
+
+            if (valueBegin < line.size()) {
+                result += "<obfuscated>";
+            }
+        } else {
+            result += line;
         }
-    }
-    if (!x_ydb_auth_ticket.empty()) {
-        auto pos = data.find(x_ydb_auth_ticket);
-        if (pos != TString::npos) {
-            data.replace(pos, x_ydb_auth_ticket.size(), TString("<obfuscated>"));
+
+        if (lineEnd == TStringBuf::npos) {
+            break;
         }
+
+        result += data.substr(line.size(), lineEnd + 1 - line.size());
+        data.Skip(lineEnd + 1);
     }
-    if (!x_yacloud_subjecttoken.empty()) {
-        auto pos = data.find(x_yacloud_subjecttoken);
-        if (pos != TString::npos) {
-            data.replace(pos, x_yacloud_subjecttoken.size(), TString("<obfuscated>"));
-        }
+
+    if (result.size() > 2000) {
+        return result.substr(0, 1000) + " --- <truncated> --- " + result.substr(result.size() - 1000);
     }
-    if (data.size() > 2000) {
-        return data.substr(0, 1000) + " --- <truncated> --- " + data.substr(data.size() - 1000);
-    }
-    return data;
+
+    return result;
 }
 
 TString ToHex(size_t value) {

@@ -6,7 +6,6 @@
 /// Header containing options for @ref NYT::IClient methods.
 
 #include "common.h"
-#include "config.h"
 #include "format.h"
 #include "public.h"
 #include "retry_policy.h"
@@ -578,6 +577,17 @@ struct TFileReaderOptions
     ///
     /// By default file is read until the end.
     FLUENT_FIELD_OPTION(i64, Length);
+};
+
+/// Options for @ref NYT::IClient::CreateFilePartitionReader
+struct TFilePartitionReaderOptions
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TFilePartitionReaderOptions;
+    /// @endcond
+
+    /// @brief Advanced options for reader, see @ref NYT::TIOOptions::Config
+    FLUENT_FIELD_OPTION(TNode, Config);
 };
 
 /// @brief Options that control how server side of YT stores data.
@@ -1203,6 +1213,13 @@ struct TCreateClientOptions
     using TSelf = TCreateClientOptions;
     /// @endcond
 
+    TCreateClientOptions() noexcept;
+    TCreateClientOptions(const TCreateClientOptions&);
+    TCreateClientOptions(TCreateClientOptions&&) noexcept;
+    TCreateClientOptions& operator=(const TCreateClientOptions&);
+    TCreateClientOptions& operator=(TCreateClientOptions&&) noexcept;
+    ~TCreateClientOptions();
+
     /// @brief Impersonated user name.
     ///
     /// If authenticated user is allowed to impersonate other YT users (e.g. yql_agent), this field may be used to override user name.
@@ -1237,6 +1254,11 @@ struct TCreateClientOptions
     TSelf& ServiceTicketAuth(const NAuth::IServiceTicketAuthPtrWrapper& wrapper);
     /// @}
 
+    /// @brief User ticket for authentication on behalf of a user.
+    ///
+    /// A non-empty UserTicket requires ServiceTicketAuth to be set.
+    FLUENT_FIELD(TString, UserTicket);
+
     /// @brief Use tvm-only endpoints in cluster connection.
     FLUENT_FIELD_DEFAULT(bool, TvmOnly, false);
 
@@ -1259,7 +1281,8 @@ struct TCreateClientOptions
     /// The config contains implementation parameters such as connection timeouts,
     /// access token, api version and more.
     /// @see NYT::TConfig
-    FLUENT_FIELD_DEFAULT(TConfigPtr, Config, nullptr);
+    TConfigPtr Config_;
+    TSelf& Config(const TConfigPtr& value);
 
     /// @brief Proxy Address to be used for connection
     FLUENT_FIELD_OPTION(TString, ProxyAddress);
@@ -1626,23 +1649,21 @@ struct TGetTablePartitionsOptions
     ///
     /// @brief Approximate data weight of each output partition.
     ///
-    FLUENT_FIELD(i64, DataWeightPerPartition);
+    /// Omit this option and set `EnableCookies` to true to get one partition per input row range.
+    FLUENT_FIELD_OPTION(i64, DataWeightPerPartition);
 
     ///
     /// @brief Maximum output partition count.
     ///
-    /// Consider the situation when the `MaxPartitionCount` is given
-    /// and the total data weight exceeds `MaxPartitionCount * DataWeightPerPartition`.
-    /// If `AdjustDataWeightPerPartition` is |true|
-    /// `GetTablePartitions` will yield partitions exceeding the `DataWeightPerPartition`.
-    /// If `AdjustDataWeightPerPartition` is |false|
-    /// the partitioning will be aborted as soon as the output partition count exceeds this limit.
+    /// When partitioning by row ranges, exceeding this limit fails the request.
+    /// When partitioning by weight, `AdjustDataWeightPerPartition` controls whether
+    /// the server may increase the partition weight to meet this limit.
     FLUENT_FIELD_OPTION(int, MaxPartitionCount);
 
     ///
     /// @brief Allow the data weight per partition to exceed `DataWeightPerPartition` when `MaxPartitionCount` is set.
     ///
-    /// |True| by default.
+    /// Applies only when `DataWeightPerPartition` is set. Defaults to true.
     FLUENT_FIELD_DEFAULT(bool, AdjustDataWeightPerPartition, true);
 
     ///
@@ -1656,6 +1677,23 @@ struct TGetTablePartitionsOptions
     ///
     /// Increases cookie size but likely reduces read latency in @ref NYT::IClientBase::CreateTablePartitionReader method.
     FLUENT_FIELD_DEFAULT(bool, FetchCookieNodeDescriptors, false);
+};
+
+///
+/// @brief Options for @ref NYT::IClient::GetFilePartitions
+///
+struct TGetFilePartitionsOptions
+    : public TSuppressableAccessTrackingOptions<TGetFilePartitionsOptions>
+{
+    /// @cond Doxygen_Suppress
+    using TSelf = TGetFilePartitionsOptions;
+    /// @endcond
+
+    ///
+    /// @brief Enable partition node descriptors serialization in cookie.
+    ///
+    /// Increases cookie size but likely reduces read latency in @ref NYT::IClientBase::CreateFilePartitionReader method.
+    FLUENT_FIELD_DEFAULT(bool, FetchCookieNodeDescriptors, true);
 };
 
 ///

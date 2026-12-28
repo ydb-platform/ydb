@@ -1,11 +1,11 @@
 #include "clusters_from_connections.h"
+#include "nodes_manager.h"
 #include "proxy.h"
 #include "table_bindings_from_bindings.h"
 
-#include <ydb/core/fq/libs/actors/nodes_manager.h>
 #include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
-#include <ydb/core/fq/libs/checkpointing_common/defs.h>
 #include <ydb/core/fq/libs/checkpointing/checkpoint_coordinator.h>
+#include <ydb/core/fq/libs/checkpointing_common/defs.h>
 #include <ydb/core/fq/libs/common/entity_id.h>
 #include <ydb/core/fq/libs/common/util.h>
 #include <ydb/core/fq/libs/compute/common/pinger.h>
@@ -21,14 +21,15 @@
 #include <ydb/core/fq/libs/read_rule/read_rule_creator.h>
 #include <ydb/core/fq/libs/read_rule/read_rule_deleter.h>
 #include <ydb/core/fq/libs/tasks_packer/tasks_packer.h>
-#include <ydb/core/kqp/proxy_service/script_executions_utils/kqp_script_execution_compression.h>
+#include <ydb/core/fq/libs/wasm_services/query/query.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_execution_compression.h>
+
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
 #include <ydb/library/services/services.pb.h>
-#include <ydb/library/yql/providers/pq/common/yql_names.h>
 #include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/library/yql/dq/actors/dq.h>
 #include <ydb/library/yql/providers/dq/actors/events.h>
@@ -42,8 +43,11 @@
 #include <ydb/library/yql/providers/dq/provider/yql_dq_gateway.h>
 #include <ydb/library/yql/providers/dq/provider/yql_dq_provider.h>
 #include <ydb/library/yql/providers/dq/worker_manager/interface/events.h>
+#include <ydb/library/yql/providers/function/proto/dq_function.pb.h>
+#include <ydb/library/yql/providers/function/provider/dq_function_provider.h>
 #include <ydb/library/yql/providers/generic/provider/yql_generic_provider.h>
 #include <ydb/library/yql/providers/pq/common/pq_meta_fields.h>
+#include <ydb/library/yql/providers/pq/common/yql_names.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 #include <ydb/library/yql/providers/pq/provider/yql_pq_provider.h>
 #include <ydb/library/yql/providers/pq/task_meta/task_meta.h>
@@ -53,6 +57,13 @@
 #include <ydb/library/yql/providers/solomon/provider/yql_solomon_provider.h>
 #include <ydb/library/yql/utils/actor_log/log.h>
 
+#include <google/protobuf/util/time_util.h>
+#include <library/cpp/json/yson/json2yson.h>
+#include <library/cpp/protobuf/util/pb_io.h>
+#include <library/cpp/scheme/scheme.h>
+#include <library/cpp/yson/node/node_io.h>
+#include <util/string/split.h>
+#include <util/system/hostname.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/dq_integration/transform/yql_dq_task_transform.h>
 #include <yql/essentials/core/facade/yql_facade.h>
@@ -69,19 +80,9 @@
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/schema/mkql/yql_mkql_schema.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
-#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/public/issue/protos/issue_message.pb.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
-
-#include <google/protobuf/util/time_util.h>
-
-#include <library/cpp/json/yson/json2yson.h>
-#include <library/cpp/protobuf/util/pb_io.h>
-#include <library/cpp/scheme/scheme.h>
-#include <library/cpp/yson/node/node_io.h>
-
-#include <util/string/split.h>
-#include <util/system/hostname.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FQ_RUN_ACTOR
 
@@ -95,7 +96,7 @@ namespace {
 
 struct TEvPrivate {
     // Event ids
-    enum EEv : ui32 {
+    enum EEv: ui32 {
         EvBegin = EventSpaceBegin(NActors::TEvents::ES_PRIVATE),
 
         EvProgramFinished = EvBegin,
@@ -106,9 +107,13 @@ struct TEvPrivate {
     static_assert(EvEnd < EventSpaceEnd(NActors::TEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(NActors::TEvents::ES_PRIVATE)");
 
     // Events
-    struct TEvProgramFinished : public NActors::TEventLocal<TEvProgramFinished, EvProgramFinished> {
+    struct TEvProgramFinished: public NActors::TEventLocal<TEvProgramFinished, EvProgramFinished> {
         TEvProgramFinished(TIssues issues, const TString& plan, const TString& expr, NYql::TProgram::TStatus status, const TString& message)
-            : Issues(issues), Plan(plan), Expr(expr), Status(status), Message(message)
+            : Issues(issues)
+            , Plan(plan)
+            , Expr(expr)
+            , Status(status)
+            , Message(message)
         {
         }
 
@@ -120,7 +125,7 @@ struct TEvPrivate {
     };
 };
 
-class TTraceOptPipelineConfigurator : public IPipelineConfigurator {
+class TTraceOptPipelineConfigurator: public IPipelineConfigurator {
 public:
     TTraceOptPipelineConfigurator() = default;
 
@@ -129,14 +134,8 @@ public:
     }
 
     void AfterTypeAnnotation(TTransformationPipeline* pipeline) const final {
-        pipeline->Add(
-            TExprLogTransformer::Sync(
-                "OptimizedExpr",
-                NYql::NLog::EComponent::Core,
-                NYql::NLog::ELevel::TRACE),
-            "OptTrace",
-            TIssuesIds::CORE,
-            "OptTrace");
+        pipeline->Add(TExprLogTransformer::Sync("OptimizedExpr", NYql::NLog::EComponent::Core, NYql::NLog::ELevel::TRACE), "OptTrace",
+            TIssuesIds::CORE, "OptTrace");
     }
 
     void AfterOptimize(TTransformationPipeline* pipeline) const final {
@@ -146,21 +145,12 @@ public:
 
 static TTraceOptPipelineConfigurator TraceOptPipelineConfigurator;
 
-class TProgramRunnerActor : public NActors::TActorBootstrapped<TProgramRunnerActor> {
+class TProgramRunnerActor: public NActors::TActorBootstrapped<TProgramRunnerActor> {
 public:
-    TProgramRunnerActor(
-        const TActorId& runActorId,
-        const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
-        ui64 nextUniqueId,
-        TVector<TDataProviderInitializer> dataProvidersInit,
-        NYql::IModuleResolver::TPtr moduleResolver,
-        const NYql::TGatewaysConfig& gatewaysConfig,
-        const TString& sql,
-        const TString& sessionId,
-        const NSQLTranslation::TTranslationSettings& sqlSettings,
-        FederatedQuery::ExecuteMode executeMode,
-        const TString& queryId
-    )
+    TProgramRunnerActor(const TActorId& runActorId, const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, ui64 nextUniqueId,
+        TVector<TDataProviderInitializer> dataProvidersInit, NYql::IModuleResolver::TPtr moduleResolver,
+        const NYql::TGatewaysConfig& gatewaysConfig, const TString& sql, const TString& sessionId,
+        const NSQLTranslation::TTranslationSettings& sqlSettings, FederatedQuery::ExecuteMode executeMode, const TString& queryId)
         : RunActorId(runActorId)
         , FunctionRegistry(functionRegistry)
         , NextUniqueId(nextUniqueId)
@@ -218,23 +208,24 @@ public:
             // next phases can be async: optimize, validate, run
             TProgram::TFutureStatus futureStatus;
             switch (ExecuteMode) {
-            case FederatedQuery::ExecuteMode::EXPLAIN:
-                futureStatus = Program->OptimizeAsyncWithConfig("", TraceOptPipelineConfigurator);
-                break;
-            case FederatedQuery::ExecuteMode::VALIDATE:
-                futureStatus = Program->ValidateAsync("");
-                break;
-            case FederatedQuery::ExecuteMode::RUN:
-                futureStatus = Program->RunAsyncWithConfig("", TraceOptPipelineConfigurator);
-                break;
-            default:
-                SendStatusAndDie(TProgram::TStatus::Error, TStringBuilder() << "Unexpected execute mode " << static_cast<int>(ExecuteMode));
-                return;
+                case FederatedQuery::ExecuteMode::EXPLAIN:
+                    futureStatus = Program->OptimizeAsyncWithConfig("", TraceOptPipelineConfigurator);
+                    break;
+                case FederatedQuery::ExecuteMode::VALIDATE:
+                    futureStatus = Program->ValidateAsync("");
+                    break;
+                case FederatedQuery::ExecuteMode::RUN:
+                    futureStatus = Program->RunAsyncWithConfig("", TraceOptPipelineConfigurator);
+                    break;
+                default:
+                    SendStatusAndDie(TProgram::TStatus::Error, TStringBuilder() << "Unexpected execute mode " << static_cast<int>(ExecuteMode));
+                    return;
             }
 
-            futureStatus.Subscribe([actorSystem = NActors::TActivationContext::ActorSystem(), selfId = SelfId()](const TProgram::TFutureStatus& f) {
-                actorSystem->Send(selfId, new TEvents::TEvAsyncContinue(f));
-            });
+            futureStatus.Subscribe(
+                [actorSystem = NActors::TActivationContext::ActorSystem(), selfId = SelfId()](const TProgram::TFutureStatus& f) {
+                    actorSystem->Send(selfId, new TEvents::TEvAsyncContinue(f));
+                });
 
             Become(&TProgramRunnerActor::StateFunc);
         } catch (...) {
@@ -327,22 +318,22 @@ struct TEvaluationGraphInfo {
     TMaybe<NCommon::TResultFormatSettings> ResultFormatSettings;
 };
 
-class TRunActor : public NActors::TActorBootstrapped<TRunActor> {
+class TRunActor: public NActors::TActorBootstrapped<TRunActor> {
 public:
     using NActors::TActorBootstrapped<TRunActor>::Register;
     using NActors::TActorBootstrapped<TRunActor>::Send;
 
-    explicit TRunActor(
-        const TActorId& fetcherId
-        , const ::NYql::NCommon::TServiceCounters& queryCounters
-        , TRunActorParams&& params)
+    explicit TRunActor(const TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& queryCounters, TRunActorParams&& params,
+        std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules)
         : FetcherId(fetcherId)
         , Params(std::move(params))
+        , WasmModules(std::move(wasmModules))
         , CreatedAt(Params.CreatedAt)
         , QueryCounters(queryCounters)
         , MaxTasksPerStage(Params.Config.GetCommon().GetMaxTasksPerStage() ? Params.Config.GetCommon().GetMaxTasksPerStage() : 500)
         , MaxTasksPerOperation(Params.Config.GetCommon().GetMaxTasksPerOperation() ? Params.Config.GetCommon().GetMaxTasksPerOperation() : 40)
-        , Compressor(Params.Config.GetCommon().GetQueryArtifactsCompressionMethod(), Params.Config.GetCommon().GetQueryArtifactsCompressionMinSize())
+        , Compressor(
+              Params.Config.GetCommon().GetQueryArtifactsCompressionMethod(), Params.Config.GetCommon().GetQueryArtifactsCompressionMinSize())
     {
         QueryCounters.SetUptimePublicAndServiceCounter(0);
 
@@ -381,19 +372,8 @@ public:
         QueryCounters.SetUptimePublicAndServiceCounter((TInstant::Now() - CreatedAt).Seconds());
         QueryCounters.Counters->GetCounter("RetryCount", false)->Set(Params.RestartCount);
         LogReceivedParams();
-        Pinger = Register(
-            CreatePingerActor(
-                Params.TenantName,
-                Params.Scope,
-                Params.UserId,
-                Params.QueryId,
-                Params.Owner,
-                SelfId(),
-                Params.Config.GetPinger(),
-                Params.Deadline,
-                QueryCounters,
-                CreatedAt
-                ));
+        Pinger = Register(CreatePingerActor(Params.TenantName, Params.Scope, Params.UserId, Params.QueryId, Params.Owner, SelfId(),
+            Params.Config.GetPinger(), Params.Deadline, QueryCounters, CreatedAt));
 
         if (!Params.RequestStartedAt) {
             Params.RequestStartedAt = TInstant::Now();
@@ -414,12 +394,11 @@ public:
     }
 
 private:
-    enum RunActorWakeupTag : ui64 {
+    enum RunActorWakeupTag: ui64 {
         ExecutionTimeout = 1
     };
 
-
-    template <void (TRunActor::* DelegatedStateFunc)(STFUNC_SIG)>
+    template <void (TRunActor::*DelegatedStateFunc)(STFUNC_SIG)>
     STFUNC(StateFuncWrapper) {
         try {
             (this->*DelegatedStateFunc)(ev);
@@ -526,14 +505,16 @@ private:
         if (!EvalInfos.empty()) {
             for (auto& pair : EvalInfos) {
                 auto& info = pair.second;
-                Send(info.ControlId, new NDq::TEvDq::TEvAbortExecution(NYql::NDqProto::StatusIds::ABORTED, FederatedQuery::QueryMeta::ComputeStatus_Name(FinalQueryStatus)));
+                Send(info.ControlId, new NDq::TEvDq::TEvAbortExecution(
+                                         NYql::NDqProto::StatusIds::ABORTED, FederatedQuery::QueryMeta::ComputeStatus_Name(FinalQueryStatus)));
             }
         }
 
         if (ControlId) {
             YDB_LOG_DEBUG("Cancel running query",
                 {"queryId", Params.QueryId});
-            Send(ControlId, new NDq::TEvDq::TEvAbortExecution(NYql::NDqProto::StatusIds::ABORTED, FederatedQuery::QueryMeta::ComputeStatus_Name(FinalQueryStatus)));
+            Send(ControlId, new NDq::TEvDq::TEvAbortExecution(
+                                NYql::NDqProto::StatusIds::ABORTED, FederatedQuery::QueryMeta::ComputeStatus_Name(FinalQueryStatus)));
         } else {
             QueryResponseArrived = true;
         }
@@ -555,7 +536,7 @@ private:
         if (Params.ExecutionTtl != TDuration::Zero()) {
             auto currentTime = TInstant::Now();
             auto startedAt = Params.RequestStartedAt ? Params.RequestStartedAt : currentTime;
-            auto deadline = startedAt  + Params.ExecutionTtl;
+            auto deadline = startedAt + Params.ExecutionTtl;
 
             if (currentTime >= deadline) {
                 AbortByExecutionTimeout();
@@ -578,7 +559,8 @@ private:
             if (!RateLimiterResourceCreatorId) {
                 YDB_LOG_DEBUG("Start rate limiter resource creator",
                     {"queryId", Params.QueryId});
-                RateLimiterResourceCreatorId = Register(CreateRateLimiterResourceCreator(SelfId(), Params.Owner, Params.QueryId, Params.Scope, Params.TenantName));
+                RateLimiterResourceCreatorId =
+                    Register(CreateRateLimiterResourceCreator(SelfId(), Params.Owner, Params.QueryId, Params.Scope, Params.TenantName));
             }
             return;
         }
@@ -592,16 +574,9 @@ private:
 
         if (QueryStateUpdateRequest.resources().topic_consumers_state() == Fq::Private::TaskResources::PREPARE) {
             if (!ReadRulesCreatorId) {
-                ReadRulesCreatorId = Register(
-                    ::NFq::MakeReadRuleCreatorActor(
-                        SelfId(),
-                        Params.QueryId,
-                        Params.YqSharedResources->UserSpaceYdbDriver,
-                        Params.PqGatewayFactory->CreatePqGateway(),
-                        Params.Resources.topic_consumers(),
-                        PrepareReadRuleCredentials()
-                    )
-                );
+                ReadRulesCreatorId =
+                    Register(::NFq::MakeReadRuleCreatorActor(SelfId(), Params.QueryId, Params.YqSharedResources->UserSpaceYdbDriver,
+                        Params.PqGatewayFactory->CreatePqGateway(), Params.Resources.topic_consumers(), PrepareReadRuleCredentials()));
             }
             return;
         }
@@ -634,28 +609,29 @@ private:
         }
 
         switch (Params.Status) {
-        case FederatedQuery::QueryMeta::ABORTING_BY_USER:
-        case FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM:
-        case FederatedQuery::QueryMeta::FAILING:
-        case FederatedQuery::QueryMeta::COMPLETING:
-            FinalizingStatusIsWritten = true;
-            Finish(GetFinalStatusFromFinalizingStatus(Params.Status));
-            break;
-        case FederatedQuery::QueryMeta::STARTING:
-            QueryStateUpdateRequest.mutable_resources()->set_rate_limiter(
-                Params.Config.GetRateLimiter().GetEnabled() ? Fq::Private::TaskResources::PREPARE : Fq::Private::TaskResources::NOT_NEEDED);
-            QueryStateUpdateRequest.mutable_resources()->set_compilation(Fq::Private::TaskResources::PREPARE);
-            // know nothing about read rules yet
-            Params.Status = FederatedQuery::QueryMeta::RUNNING; // ???
-            QueryStateUpdateRequest.set_status(FederatedQuery::QueryMeta::RUNNING);
-            // DO NOT break here
-        case FederatedQuery::QueryMeta::RESUMING:
-        case FederatedQuery::QueryMeta::RUNNING:
-            ProcessQuery();
-            break;
-        default:
-            Abort("Fail to start query from unexpected status " + FederatedQuery::QueryMeta::ComputeStatus_Name(Params.Status), FederatedQuery::QueryMeta::FAILED);
-            break;
+            case FederatedQuery::QueryMeta::ABORTING_BY_USER:
+            case FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM:
+            case FederatedQuery::QueryMeta::FAILING:
+            case FederatedQuery::QueryMeta::COMPLETING:
+                FinalizingStatusIsWritten = true;
+                Finish(GetFinalStatusFromFinalizingStatus(Params.Status));
+                break;
+            case FederatedQuery::QueryMeta::STARTING:
+                QueryStateUpdateRequest.mutable_resources()->set_rate_limiter(
+                    Params.Config.GetRateLimiter().GetEnabled() ? Fq::Private::TaskResources::PREPARE : Fq::Private::TaskResources::NOT_NEEDED);
+                QueryStateUpdateRequest.mutable_resources()->set_compilation(Fq::Private::TaskResources::PREPARE);
+                // know nothing about read rules yet
+                Params.Status = FederatedQuery::QueryMeta::RUNNING;   // ???
+                QueryStateUpdateRequest.set_status(FederatedQuery::QueryMeta::RUNNING);
+                // DO NOT break here
+            case FederatedQuery::QueryMeta::RESUMING:
+            case FederatedQuery::QueryMeta::RUNNING:
+                ProcessQuery();
+                break;
+            default:
+                Abort("Fail to start query from unexpected status " + FederatedQuery::QueryMeta::ComputeStatus_Name(Params.Status),
+                    FederatedQuery::QueryMeta::FAILED);
+                break;
         }
     }
 
@@ -683,13 +659,16 @@ private:
 
         if (!ConsumersAreDeleted) {
             for (const Fq::Private::TopicConsumer& c : Params.Resources.topic_consumers()) {
-                TransientIssues.AddIssue(TStringBuilder() << "Created read rule `" << c.consumer_name() << "` for topic `" << c.topic_path() << "` (database id " << c.database_id() << ") maybe was left undeleted: internal error occurred");
+                TransientIssues.AddIssue(TStringBuilder()
+                                         << "Created read rule `" << c.consumer_name() << "` for topic `" << c.topic_path() << "` (database id "
+                                         << c.database_id() << ") maybe was left undeleted: internal error occurred");
                 TransientIssues.back().Severity = NYql::TSeverityIds::S_WARNING;
             }
         }
 
         // If target status was successful, change it to failed because we are in internal error handler.
-        if (QueryStateUpdateRequest.status() == FederatedQuery::QueryMeta::COMPLETED || QueryStateUpdateRequest.status() == FederatedQuery::QueryMeta::PAUSED) {
+        if (QueryStateUpdateRequest.status() == FederatedQuery::QueryMeta::COMPLETED ||
+            QueryStateUpdateRequest.status() == FederatedQuery::QueryMeta::PAUSED) {
             QueryStateUpdateRequest.set_status(FederatedQuery::QueryMeta::FAILED);
             QueryStateUpdateRequest.set_status_code(NYql::NDqProto::StatusIds::INTERNAL_ERROR);
         }
@@ -703,19 +682,21 @@ private:
             {"queryId", Params.QueryId},
             {"received", FederatedQuery::QueryAction_Name(Action)});
         switch (Action) {
-        case FederatedQuery::ABORT:
-        case FederatedQuery::ABORT_GRACEFULLY: // not fully implemented
-            // ignore issues in case of controlled abort
-            Finish(FederatedQuery::QueryMeta::ABORTED_BY_USER);
-            break;
-        case FederatedQuery::PAUSE: // not implemented
-        case FederatedQuery::PAUSE_GRACEFULLY: // not implemented
-        case FederatedQuery::RESUME: // not implemented
-            Abort(TStringBuilder() << "Unsupported query action: " << FederatedQuery::QueryAction_Name(Action), FederatedQuery::QueryMeta::FAILED);
-            break;
-        default:
-            Abort(TStringBuilder() << "Unknown query action: " << FederatedQuery::QueryAction_Name(Action), FederatedQuery::QueryMeta::FAILED);
-            break;
+            case FederatedQuery::ABORT:
+            case FederatedQuery::ABORT_GRACEFULLY:   // not fully implemented
+                // ignore issues in case of controlled abort
+                Finish(FederatedQuery::QueryMeta::ABORTED_BY_USER);
+                break;
+            case FederatedQuery::PAUSE:   // not implemented
+            case FederatedQuery::PAUSE_GRACEFULLY:   // not implemented
+            case FederatedQuery::RESUME:   // not implemented
+                Abort(TStringBuilder() << "Unsupported query action: " << FederatedQuery::QueryAction_Name(Action),
+                    FederatedQuery::QueryMeta::FAILED);
+                break;
+            default:
+                Abort(
+                    TStringBuilder() << "Unknown query action: " << FederatedQuery::QueryAction_Name(Action), FederatedQuery::QueryMeta::FAILED);
+                break;
         }
     }
 
@@ -727,12 +708,12 @@ private:
             };
 
             std::pair<TString, bool> AddPartitionsSet(const TMaybe<NYql::NPq::TTopicPartitionsSet>& set, const TString& consumerNamePrefix) {
-                if (!ConsumerNamePrefix) { // Init
+                if (!ConsumerNamePrefix) {   // Init
                     ConsumerNamePrefix = consumerNamePrefix;
                 }
 
                 if (!set) {
-                    return {AddNewConsumer(set), true};
+                    return { AddNewConsumer(set), true };
                 }
 
                 for (TTopicIndependentConsumer& consumer : IndependentConsumers) {
@@ -746,16 +727,17 @@ private:
                         }
                         if (!intersects) {
                             consumer.PartitionsSets.push_back(*set);
-                            return {consumer.ConsumerName, false};
+                            return { consumer.ConsumerName, false };
                         }
                     }
                 }
-                return {AddNewConsumer(set), true};
+                return { AddNewConsumer(set), true };
             }
 
             TString AddNewConsumer(const TMaybe<NYql::NPq::TTopicPartitionsSet>& set) {
                 TTopicIndependentConsumer& c = IndependentConsumers.emplace_back();
-                c.ConsumerName = IndependentConsumers.size() == 1 ? ConsumerNamePrefix : TStringBuilder() << ConsumerNamePrefix << '-' << IndependentConsumers.size();
+                c.ConsumerName = IndependentConsumers.size() == 1 ? ConsumerNamePrefix
+                                                                  : TStringBuilder() << ConsumerNamePrefix << '-' << IndependentConsumers.size();
                 if (set) {
                     c.PartitionsSets.push_back(*set);
                 }
@@ -773,7 +755,8 @@ private:
                 {"queryId", Params.QueryId},
                 {"graphIndex", graphIndex});
             graphIndex++;
-            const TString consumerNamePrefix = graphIndex == 1 ? Params.QueryId : TStringBuilder() << Params.QueryId << '-' << graphIndex; // Simple name in simple case
+            const TString consumerNamePrefix =
+                graphIndex == 1 ? Params.QueryId : TStringBuilder() << Params.QueryId << '-' << graphIndex;   // Simple name in simple case
             for (NYql::NDqProto::TDqTask& task : *graphParams.MutableTasks()) {
                 for (NYql::NDqProto::TTaskInput& taskInput : *task.MutableInputs()) {
                     if (taskInput.GetTypeCase() == NYql::NDqProto::TTaskInput::kSource && taskInput.GetSource().GetType() == NYql::PqSource) {
@@ -783,9 +766,8 @@ private:
                         YQL_ENSURE(settingsAny.UnpackTo(&srcDesc));
 
                         if (!srcDesc.GetConsumerName()) {
-                            const auto [consumerName, isNewConsumer] =
-                                topicToIndependentConsumers[srcDesc.GetTopicPath()]
-                                    .AddPartitionsSet(NYql::NPq::GetTopicPartitionsSet(task.GetMeta()), consumerNamePrefix);
+                            const auto [consumerName, isNewConsumer] = topicToIndependentConsumers[srcDesc.GetTopicPath()].AddPartitionsSet(
+                                NYql::NPq::GetTopicPartitionsSet(task.GetMeta()), consumerNamePrefix);
                             srcDesc.SetConsumerName(consumerName);
                             settingsAny.PackFrom(srcDesc);
                             if (isNewConsumer) {
@@ -864,7 +846,7 @@ private:
     }
 
     void Handle(NActors::TEvents::TEvWakeup::TPtr& ev) {
-        auto tag = (RunActorWakeupTag) ev->Get()->Tag;
+        auto tag = (RunActorWakeupTag)ev->Get()->Tag;
         switch (tag) {
             case RunActorWakeupTag::ExecutionTimeout: {
                 AbortByExecutionTimeout();
@@ -881,15 +863,16 @@ private:
             {"queryId", Params.QueryId},
             {"success", ev->Get()->Success},
             {"cookie", ev->Cookie});
-        if (!ev->Get()->Success) { // Failed setting new status or lease was lost
+        if (!ev->Get()->Success) {   // Failed setting new status or lease was lost
             ResignQuery(NYql::NDqProto::StatusIds::UNAVAILABLE);
             return;
         }
 
         if (ev->Cookie == SaveQueryInfoCookie) {
             QueryStateUpdateRequest.mutable_resources()->set_compilation(Fq::Private::TaskResources::READY);
-            QueryStateUpdateRequest.mutable_resources()->set_topic_consumers_state(
-                QueryStateUpdateRequest.resources().topic_consumers().size() ? Fq::Private::TaskResources::PREPARE : Fq::Private::TaskResources::NOT_NEEDED);
+            QueryStateUpdateRequest.mutable_resources()->set_topic_consumers_state(QueryStateUpdateRequest.resources().topic_consumers().size()
+                                                                                       ? Fq::Private::TaskResources::PREPARE
+                                                                                       : Fq::Private::TaskResources::NOT_NEEDED);
             ProcessQuery();
         } else if (ev->Cookie == SetLoadFromCheckpointModeCookie) {
             Send(CheckpointCoordinatorId, new TEvCheckpointCoordinator::TEvRunGraph());
@@ -903,7 +886,7 @@ private:
             {"queryId", Params.QueryId},
             {"success", ev->Get()->Success},
             {"cookie", ev->Cookie});
-        if (!ev->Get()->Success) { // Failed setting new status or lease was lost
+        if (!ev->Get()->Success) {   // Failed setting new status or lease was lost
             Fail("Failed to write finalizing status");
             return;
         }
@@ -990,7 +973,6 @@ private:
     }
 
     void Handle(TEvDqStats::TPtr& ev) {
-
         if (!CollectBasic() || PendingUpdateStatisticsPing) {
             return;
         }
@@ -1055,8 +1037,8 @@ private:
             request.mutable_plan_compressed()->set_method(planCompressionMethod);
             request.mutable_plan_compressed()->set_data(planCompressed);
         } else {
-            request.set_ast(expr); // todo: remove after migration
-            request.set_plan(plan); // todo: remove after migration
+            request.set_ast(expr);   // todo: remove after migration
+            request.set_plan(plan);   // todo: remove after migration
         }
 
         Send(Pinger, new TEvents::TEvForwardPingRequest(request));
@@ -1073,7 +1055,7 @@ private:
         QueryStateUpdateRequest.set_result_set_count(UpdateResultIndices());
         for (const auto& graphParams : DqGraphParams) {
             if (graphParams.GetResultType()) {
-                TProtoBuilder builder(graphParams.GetResultType(), {graphParams.GetColumns().begin(), graphParams.GetColumns().end()});
+                TProtoBuilder builder(graphParams.GetResultType(), { graphParams.GetColumns().begin(), graphParams.GetColumns().end() });
                 const auto emptyResultSet = builder.BuildResultSet({});
                 auto* header = QueryStateUpdateRequest.add_result_set_meta();
                 (*header->mutable_column()) = emptyResultSet.columns();
@@ -1097,7 +1079,7 @@ private:
                 dq_graph_compressed.set_method(method);
                 dq_graph_compressed.set_data(data);
             } else {
-                request.add_dq_graph(serializedGraph); // todo: remove after migration
+                request.add_dq_graph(serializedGraph);   // todo: remove after migration
             }
         }
 
@@ -1113,7 +1095,6 @@ private:
     }
 
     TString BuildNormalizedStatistics(const ::google::protobuf::RepeatedPtrField<::NYql::NDqProto::TMetric> metrics) {
-
         struct TStatisticsNode {
             std::map<TString, TStatisticsNode> Children;
             TString Name;
@@ -1122,18 +1103,20 @@ private:
             i64 Min;
             i64 Max;
             i64 Sum;
+
             void AssignStats(const TStatisticsNode& other) {
-                Name  = other.Name;
-                Avg   = other.Avg;
+                Name = other.Name;
+                Avg = other.Avg;
                 Count = other.Count;
-                Min   = other.Min;
-                Max   = other.Max;
-                Sum   = other.Sum;
+                Min = other.Min;
+                Max = other.Max;
+                Sum = other.Sum;
             }
+
             void Write(NYson::TYsonWriter& writer) {
                 writer.OnBeginMap();
                 if (Children.empty()) {
-                    if (Name.EndsWith("Us")) { // TDuration
+                    if (Name.EndsWith("Us")) {   // TDuration
                         writer.OnKeyedItem("sum");
                         writer.OnStringScalar(FormatDurationUs(Sum));
                         writer.OnKeyedItem("count");
@@ -1144,7 +1127,7 @@ private:
                         writer.OnStringScalar(FormatDurationUs(Max));
                         writer.OnKeyedItem("min");
                         writer.OnStringScalar(FormatDurationUs(Min));
-                    } else if (Name.EndsWith("Ms")) { // TInstant
+                    } else if (Name.EndsWith("Ms")) {   // TInstant
                         writer.OnKeyedItem("sum");
                         writer.OnStringScalar("N/A");
                         writer.OnKeyedItem("count");
@@ -1168,7 +1151,7 @@ private:
                         writer.OnInt64Scalar(Min);
                     }
                 } else {
-                    for (auto& [name, child]: Children) {
+                    for (auto& [name, child] : Children) {
                         writer.OnKeyedItem(name);
                         child.Write(writer);
                     }
@@ -1229,7 +1212,8 @@ private:
         return out.Str();
     }
 
-    bool SaveAndPackStatistics(const TString& graphKey, const ::google::protobuf::RepeatedPtrField<::NYql::NDqProto::TMetric> metrics, TString& statistics) {
+    bool SaveAndPackStatistics(
+        const TString& graphKey, const ::google::protobuf::RepeatedPtrField<::NYql::NDqProto::TMetric> metrics, TString& statistics) {
         // Yson routines are very strict, so it's better to try-catch them
         try {
             Statistics[graphKey] = BuildNormalizedStatistics(metrics);
@@ -1276,7 +1260,8 @@ private:
             {"issuesCount", result.IssuesSize()},
             {"rowsCount", result.GetRowsCount()});
 
-        if (ev->Get()->Record.GetStatusCode() == NYql::NDqProto::StatusIds::INTERNAL_ERROR && !Params.Config.GetCommon().GetKeepInternalErrors()) {
+        if (ev->Get()->Record.GetStatusCode() == NYql::NDqProto::StatusIds::INTERNAL_ERROR &&
+            !Params.Config.GetCommon().GetKeepInternalErrors()) {
             TIssues issues;
             IssuesFromMessage(result.issues(), issues);
             Issues.AddIssue(WrapInternalIssues(issues));
@@ -1284,7 +1269,8 @@ private:
             AddIssues(result.issues());
         }
 
-        if (Finishing && !result.issues_size()) { // Race between abort and successful finishing. Override with success and provide results to user.
+        if (Finishing &&
+            !result.issues_size()) {   // Race between abort and successful finishing. Override with success and provide results to user.
             FinalQueryStatus = FederatedQuery::QueryMeta::COMPLETED;
             TransientIssues.AddIssues(Issues);
             Issues.Clear();
@@ -1395,17 +1381,17 @@ private:
         }
 
         if (ev->Sender != ExecuterId) {
-           YDB_LOG_ERROR("TEvQueryResponse received from UNKNOWN Actor (TDqExecuter?)",
+            YDB_LOG_ERROR("TEvQueryResponse received from UNKNOWN Actor (TDqExecuter?)",
                {"queryId", Params.QueryId},
                {"sender", ev->Sender});
-           return;
+            return;
         }
 
         SaveQueryResponse(ev);
 
         auto statusCode = ev->Get()->Record.GetStatusCode();
         if (statusCode == NYql::NDqProto::StatusIds::UNSPECIFIED) {
-           YDB_LOG_ERROR("StatusCode == NYql::NDqProto::StatusIds::UNSPECIFIED, it is not expected, the query will be failed",
+            YDB_LOG_ERROR("StatusCode == NYql::NDqProto::StatusIds::UNSPECIFIED, it is not expected, the query will be failed",
                {"queryId", Params.QueryId});
         }
 
@@ -1443,10 +1429,10 @@ private:
         }
 
         if (ev->Sender != ExecuterId) {
-           YDB_LOG_ERROR("TEvQueryResponse received from UNKNOWN Actor (TDqExecuter?) when FINISHED",
+            YDB_LOG_ERROR("TEvQueryResponse received from UNKNOWN Actor (TDqExecuter?) when FINISHED",
                {"queryId", Params.QueryId},
                {"sender", ev->Sender});
-           return;
+            return;
         }
 
         YDB_LOG_DEBUG("TEvQueryResponse received on finish",
@@ -1488,7 +1474,7 @@ private:
     }
 
     void HandleFinish(TEvents::TEvDataStreamsReadRulesDeletionResult::TPtr& ev) {
-        ConsumersAreDeleted = true; // Don't print extra warnings.
+        ConsumersAreDeleted = true;   // Don't print extra warnings.
 
         if (ev->Get()->TransientIssues) {
             for (const auto& issue : ev->Get()->TransientIssues) {
@@ -1500,8 +1486,8 @@ private:
     }
 
     bool NeedDeleteReadRules() const {
-        return Params.Resources.topic_consumers_state() == Fq::Private::TaskResources::PREPARE
-            || Params.Resources.topic_consumers_state() == Fq::Private::TaskResources::READY;
+        return Params.Resources.topic_consumers_state() == Fq::Private::TaskResources::PREPARE ||
+               Params.Resources.topic_consumers_state() == Fq::Private::TaskResources::READY;
     }
 
     bool CanRunReadRulesDeletionActor() const {
@@ -1513,8 +1499,7 @@ private:
         credentials.reserve(Params.Resources.topic_consumers().size());
         for (const Fq::Private::TopicConsumer& c : Params.Resources.topic_consumers()) {
             if (const TString& tokenName = c.token_name()) {
-                credentials.emplace_back(
-                    Params.CredentialsFactory->Create(FindTokenByName(tokenName), c.add_bearer_to_token()));
+                credentials.emplace_back(Params.CredentialsFactory->Create(FindTokenByName(tokenName), c.add_bearer_to_token()));
             } else {
                 credentials.emplace_back(NYdb::CreateInsecureCredentialsProviderFactory());
             }
@@ -1523,16 +1508,8 @@ private:
     }
 
     void RunReadRulesDeletionActor() {
-        Register(
-            ::NFq::MakeReadRuleDeleterActor(
-                SelfId(),
-                Params.QueryId,
-                Params.YqSharedResources->UserSpaceYdbDriver,
-                Params.PqGatewayFactory->CreatePqGateway(),
-                Params.Resources.topic_consumers(),
-                PrepareReadRuleCredentials()
-            )
-        );
+        Register(::NFq::MakeReadRuleDeleterActor(SelfId(), Params.QueryId, Params.YqSharedResources->UserSpaceYdbDriver,
+            Params.PqGatewayFactory->CreatePqGateway(), Params.Resources.topic_consumers(), PrepareReadRuleCredentials()));
     }
 
     void Handle(NFq::TEvInternalService::TEvCreateRateLimiterResourceResponse::TPtr& ev) {
@@ -1576,17 +1553,59 @@ private:
     }
 
     bool StartRateLimiterResourceDeleterIfCan() {
-        if (!RateLimiterResourceDeleterId && !RateLimiterResourceCreatorId && FinalizingStatusIsWritten && QueryResponseArrived && Params.Config.GetRateLimiter().GetEnabled()) {
+        if (!RateLimiterResourceDeleterId && !RateLimiterResourceCreatorId && FinalizingStatusIsWritten && QueryResponseArrived &&
+            Params.Config.GetRateLimiter().GetEnabled()) {
             YDB_LOG_DEBUG("Start rate limiter resource deleter",
                 {"queryId", Params.QueryId});
-            RateLimiterResourceDeleterId = Register(CreateRateLimiterResourceDeleter(SelfId(), Params.Owner, Params.QueryId, Params.Scope, Params.TenantName));
+            RateLimiterResourceDeleterId =
+                Register(CreateRateLimiterResourceDeleter(SelfId(), Params.Owner, Params.QueryId, Params.Scope, Params.TenantName));
             return true;
         }
         return false;
     }
 
-    TEvaluationGraphInfo RunEvalDqGraph(NFq::NProto::TGraphParams& dqGraphParams) {
+    void ConfigureServiceGraph(const NFq::NProto::TGraphParams& graph, TDqConfiguration& settings) const {
+        if (!WasmModules) {
+            return;
+        }
+        // Only the sync compute actor wires output transforms to their downstream
+        // consumers. The service actor continues to wait for I/O asynchronously.
+        for (const auto& task : graph.GetTasks()) {
+            for (const auto& output : task.GetOutputs()) {
+                if (output.HasTransform() && output.GetTransform().GetType() == NWasmServices::ServiceTransformType) {
+                    settings.EnableComputeActor = true;
+                    settings.ComputeActorType = TString("sync");
+                    return;
+                }
+            }
+        }
+    }
 
+    void FillServiceConnectionParams(Yql::DqsProto::ExecuteGraphRequest& request) {
+        if (!Params.Config.GetWasmServices().GetEnabled()) {
+            return;
+        }
+        for (const auto& task : request.GetTask()) {
+            for (const auto& output : task.GetOutputs()) {
+                if (!output.HasTransform() || output.GetTransform().GetType() != NWasmServices::ServiceTransformType) {
+                    continue;
+                }
+                NYql::NProto::TFunctionTransform settings;
+                if (!output.GetTransform().GetSettings().UnpackTo(&settings)) {
+                    continue;
+                }
+                const auto id = NWasmServices::ServiceInvocationConnection(settings.GetInvokeUrl());
+                const auto connection = YqConnections.find(id);
+                Y_ENSURE(connection != YqConnections.end(), "External service connection is inaccessible");
+                // Credentials are added only to the private execution request,
+                // never to persisted graph metadata or public function settings.
+                (*request.MutableSecureParams())[NWasmServices::ServiceConnectionKey(id)] =
+                    NWasmServices::PrepareServiceConnection(connection->second, Params.AuthToken);
+            }
+        }
+    }
+
+    TEvaluationGraphInfo RunEvalDqGraph(NFq::NProto::TGraphParams& dqGraphParams) {
         YDB_LOG_DEBUG("RunEvalDqGraph",
             {"queryId", Params.QueryId});
 
@@ -1594,13 +1613,15 @@ private:
 
         TDqConfiguration::TPtr dqConfiguration = MakeIntrusive<TDqConfiguration>();
         dqConfiguration->Dispatch(dqGraphParams.GetSettings());
+        ConfigureServiceGraph(dqGraphParams, *dqConfiguration);
         dqConfiguration->FreezeDefaults();
         dqConfiguration->FallbackPolicy = EFallbackPolicy::Never;
 
         TEvaluationGraphInfo info;
 
         info.Index = DqEvalIndex++;
-        info.ExecuterId = Register(NYql::NDq::MakeDqExecuter(MakeNodesManagerId(), SelfId(), Params.QueryId, "", dqConfiguration, QueryCounters.Counters, TInstant::Now(), false));
+        info.ExecuterId = Register(NYql::NDq::MakeDqExecuter(
+            MakeNodesManagerId(), SelfId(), Params.QueryId, "", dqConfiguration, QueryCounters.Counters, TInstant::Now(), false));
 
         if (dqGraphParams.GetResultType()) {
             TVector<TString> columns;
@@ -1609,11 +1630,10 @@ private:
             }
 
             NActors::TActorId empty = {};
-            THashMap<TString, TString> emptySecureParams; // NOT USED in RR
-            info.ResultId = Register(
-                    MakeResultReceiver(
-                        columns, info.ExecuterId, dqGraphParams.GetSession(), dqConfiguration, emptySecureParams,
-                        dqGraphParams.GetResultType(), empty, false).Release());
+            THashMap<TString, TString> emptySecureParams;   // NOT USED in RR
+            info.ResultId = Register(MakeResultReceiver(columns, info.ExecuterId, dqGraphParams.GetSession(), dqConfiguration, emptySecureParams,
+                dqGraphParams.GetResultType(), empty, false)
+                                         .Release());
 
         } else {
             YDB_LOG_DEBUG("ResultReceiver was NOT CREATED since ResultType is empty",
@@ -1621,7 +1641,9 @@ private:
             info.ResultId = info.ExecuterId;
         }
 
-        info.ControlId = Register(NYql::MakeTaskController(SessionId, info.ExecuterId, info.ResultId, CheckpointCoordinatorId, dqConfiguration, QueryCounters, TDuration::Seconds(3)).Release());
+        info.ControlId = Register(NYql::MakeTaskController(
+            SessionId, info.ExecuterId, info.ResultId, CheckpointCoordinatorId, dqConfiguration, QueryCounters, TDuration::Seconds(3))
+                                      .Release());
 
         Yql::DqsProto::ExecuteGraphRequest request;
         request.SetSourceId(dqGraphParams.GetSourceId());
@@ -1632,6 +1654,7 @@ private:
         *request.MutableColumns() = dqGraphParams.GetColumns();
         PrepareResultFormatSettings(info.ResultFormatSettings, dqGraphParams, *dqConfiguration);
         NTasksPacker::UnPack(*request.MutableTask(), dqGraphParams.GetTasks(), dqGraphParams.GetStageProgram());
+        FillServiceConnectionParams(request);
         Send(info.ExecuterId, new NYql::NDqs::TEvGraphRequest(request, info.ControlId, info.ResultId));
         YDB_LOG_DEBUG("Evaluation",
             {"queryId", Params.QueryId},
@@ -1645,15 +1668,16 @@ private:
         auto& dqGraphParams = DqGraphParams.at(DqGraphIndex);
         TDqConfiguration::TPtr dqConfiguration = MakeIntrusive<TDqConfiguration>();
         dqConfiguration->Dispatch(dqGraphParams.GetSettings());
+        ConfigureServiceGraph(dqGraphParams, *dqConfiguration);
         dqConfiguration->FreezeDefaults();
         dqConfiguration->FallbackPolicy = EFallbackPolicy::Never;
 
-        bool enableCheckpointCoordinator =
-            Params.QueryType == FederatedQuery::QueryContent::STREAMING &&
-            Params.Config.GetCheckpointCoordinator().GetEnabled() &&
-            !dqConfiguration->DisableCheckpoints.Get().GetOrElse(false);
+        bool enableCheckpointCoordinator = Params.QueryType == FederatedQuery::QueryContent::STREAMING &&
+                                           Params.Config.GetCheckpointCoordinator().GetEnabled() &&
+                                           !dqConfiguration->DisableCheckpoints.Get().GetOrElse(false);
 
-        ExecuterId = Register(NYql::NDq::MakeDqExecuter(MakeNodesManagerId(), SelfId(), Params.QueryId, "", dqConfiguration, QueryCounters.Counters, TInstant::Now(), enableCheckpointCoordinator));
+        ExecuterId = Register(NYql::NDq::MakeDqExecuter(MakeNodesManagerId(), SelfId(), Params.QueryId, "", dqConfiguration,
+            QueryCounters.Counters, TInstant::Now(), enableCheckpointCoordinator));
 
         NActors::TActorId resultId;
         if (dqGraphParams.GetResultType()) {
@@ -1668,10 +1692,8 @@ private:
             for (const auto& column : dqGraphParams.GetColumns()) {
                 columns.emplace_back(column);
             }
-            resultId = Register(
-                    CreateResultWriter(
-                        ExecuterId, dqGraphParams.GetResultType(),
-                        writerResultId, columns, dqGraphParams.GetSession(), Params.Deadline, Params.ResultBytesLimit));
+            resultId = Register(CreateResultWriter(ExecuterId, dqGraphParams.GetResultType(), writerResultId, columns,
+                dqGraphParams.GetSession(), Params.Deadline, Params.ResultBytesLimit));
 
             PrepareResultFormatSettings(ResultFormatSettings, dqGraphParams, *dqConfiguration);
         } else {
@@ -1694,27 +1716,17 @@ private:
         }
 
         if (enableCheckpointCoordinator) {
-            CheckpointCoordinatorId = Register(MakeCheckpointCoordinator(
-                ::NFq::TCoordinatorId(Params.QueryId + "-" + ToString(DqGraphIndex), Params.PreviousQueryRevision),
-                NYql::NDq::MakeCheckpointStorageID(),
-                SelfId(),
-                Params.Config.GetCheckpointCoordinator(),
-                QueryCounters.Counters,
-                dqGraphParams,
-                Params.StateLoadMode,
-                Params.StreamingDisposition).Release());
+            CheckpointCoordinatorId = Register(
+                MakeCheckpointCoordinator(::NFq::TCoordinatorId(Params.QueryId + "-" + ToString(DqGraphIndex), Params.PreviousQueryRevision),
+                    NYql::NDq::MakeCheckpointStorageID(), SelfId(), Params.Config.GetCheckpointCoordinator(), QueryCounters.Counters,
+                    dqGraphParams, Params.StateLoadMode, Params.StreamingDisposition,
+                    Params.StateLoadMode == FederatedQuery::StateLoadMode::EMPTY && Params.StreamingDisposition.has_from_last_checkpoint())
+                    .Release());
         }
 
         ControlId = Register(NYql::MakeTaskController(
-                SessionId,
-                ExecuterId,
-                resultId,
-                CheckpointCoordinatorId,
-                dqConfiguration,
-                QueryCounters,
-                pingPeriod,
-                aggrPeriod
-            ).Release());
+            SessionId, ExecuterId, resultId, CheckpointCoordinatorId, dqConfiguration, QueryCounters, pingPeriod, aggrPeriod)
+                                 .Release());
 
         Yql::DqsProto::ExecuteGraphRequest request;
         request.SetSourceId(dqGraphParams.GetSourceId());
@@ -1729,6 +1741,7 @@ private:
         request.SetStatsMode(StatsMode);
 
         NTasksPacker::UnPack(*request.MutableTask(), dqGraphParams.GetTasks(), dqGraphParams.GetStageProgram());
+        FillServiceConnectionParams(request);
         Send(ExecuterId, new NYql::NDqs::TEvGraphRequest(request, ControlId, resultId));
         YDB_LOG_DEBUG("Dump queryId, executer, controller, resultIdActor",
             {"queryId", Params.QueryId},
@@ -1737,7 +1750,8 @@ private:
             {"resultIdActor", resultId});
     }
 
-    void PrepareResultFormatSettings(TMaybe<NCommon::TResultFormatSettings>& resultFormatSettings, NFq::NProto::TGraphParams& dqGraphParams, const TDqConfiguration& dqConfiguration) {
+    void PrepareResultFormatSettings(TMaybe<NCommon::TResultFormatSettings>& resultFormatSettings, NFq::NProto::TGraphParams& dqGraphParams,
+        const TDqConfiguration& dqConfiguration) {
         resultFormatSettings.ConstructInPlace();
         for (const auto& c : dqGraphParams.GetColumns()) {
             resultFormatSettings->Columns.push_back(c);
@@ -1798,22 +1812,22 @@ private:
         apply("WorkerFilter", stream.Str());
 
         switch (Params.QueryType) {
-        case FederatedQuery::QueryContent::STREAMING: {
-            // - turn on check that query has one graph.
-            apply("_OneGraphPerQuery", "1");
-            apply("_TableTimeout", "0");
-            apply("_LiteralTimeout", "0");
-            break;
-        }
-        case FederatedQuery::QueryContent::ANALYTICS: {
-            apply("AnalyticsHopping", "1");
-            const TString queryTimeoutMs = ToString(TDuration::Days(7).MilliSeconds());
-            apply("_TableTimeout", queryTimeoutMs);
-            apply("_LiteralTimeout", queryTimeoutMs);
-            break;
-        }
-        default:
-            Y_UNREACHABLE();
+            case FederatedQuery::QueryContent::STREAMING: {
+                // - turn on check that query has one graph.
+                apply("_OneGraphPerQuery", "1");
+                apply("_TableTimeout", "0");
+                apply("_LiteralTimeout", "0");
+                break;
+            }
+            case FederatedQuery::QueryContent::ANALYTICS: {
+                apply("AnalyticsHopping", "1");
+                const TString queryTimeoutMs = ToString(TDuration::Days(7).MilliSeconds());
+                apply("_TableTimeout", queryTimeoutMs);
+                apply("_LiteralTimeout", queryTimeoutMs);
+                break;
+            }
+            default:
+                Y_UNREACHABLE();
         }
     }
 
@@ -1837,64 +1851,64 @@ private:
         }
 
         switch (Action) {
-        case FederatedQuery::PAUSE:
-        case FederatedQuery::PAUSE_GRACEFULLY:
-        case FederatedQuery::ABORT:
-        case FederatedQuery::ABORT_GRACEFULLY:
-            return FederatedQuery::QueryMeta::ABORTED_BY_USER;
-        case FederatedQuery::RESUME:
-            return FederatedQuery::QueryMeta::ABORTED_BY_SYSTEM;
-        case FederatedQuery::QUERY_ACTION_UNSPECIFIED:
-        case FederatedQuery::QueryAction_INT_MIN_SENTINEL_DO_NOT_USE_:
-        case FederatedQuery::QueryAction_INT_MAX_SENTINEL_DO_NOT_USE_:
-            return FederatedQuery::QueryMeta::FAILED;
+            case FederatedQuery::PAUSE:
+            case FederatedQuery::PAUSE_GRACEFULLY:
+            case FederatedQuery::ABORT:
+            case FederatedQuery::ABORT_GRACEFULLY:
+                return FederatedQuery::QueryMeta::ABORTED_BY_USER;
+            case FederatedQuery::RESUME:
+                return FederatedQuery::QueryMeta::ABORTED_BY_SYSTEM;
+            case FederatedQuery::QUERY_ACTION_UNSPECIFIED:
+            case FederatedQuery::QueryAction_INT_MIN_SENTINEL_DO_NOT_USE_:
+            case FederatedQuery::QueryAction_INT_MAX_SENTINEL_DO_NOT_USE_:
+                return FederatedQuery::QueryMeta::FAILED;
         }
     }
 
-    FederatedQuery::QueryMeta::ComputeStatus GetFinalizingStatus() { // Status before final. "*ING" one.
+    FederatedQuery::QueryMeta::ComputeStatus GetFinalizingStatus() {   // Status before final. "*ING" one.
         switch (FinalQueryStatus) {
-        case FederatedQuery::QueryMeta_ComputeStatus_QueryMeta_ComputeStatus_INT_MIN_SENTINEL_DO_NOT_USE_:
-        case FederatedQuery::QueryMeta_ComputeStatus_QueryMeta_ComputeStatus_INT_MAX_SENTINEL_DO_NOT_USE_:
-        case FederatedQuery::QueryMeta::COMPUTE_STATUS_UNSPECIFIED:
-        case FederatedQuery::QueryMeta::STARTING:
-        case FederatedQuery::QueryMeta::ABORTING_BY_USER:
-        case FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM:
-        case FederatedQuery::QueryMeta::RESUMING:
-        case FederatedQuery::QueryMeta::RUNNING:
-        case FederatedQuery::QueryMeta::COMPLETING:
-        case FederatedQuery::QueryMeta::FAILING:
-        case FederatedQuery::QueryMeta::PAUSING: {
-            TStringBuilder msg;
-            msg << "\"" << FederatedQuery::QueryMeta::ComputeStatus_Name(FinalQueryStatus) << "\" is not a final status for query";
-            Issues.AddIssue(msg);
-            throw yexception() << msg;
-        }
+            case FederatedQuery::QueryMeta_ComputeStatus_QueryMeta_ComputeStatus_INT_MIN_SENTINEL_DO_NOT_USE_:
+            case FederatedQuery::QueryMeta_ComputeStatus_QueryMeta_ComputeStatus_INT_MAX_SENTINEL_DO_NOT_USE_:
+            case FederatedQuery::QueryMeta::COMPUTE_STATUS_UNSPECIFIED:
+            case FederatedQuery::QueryMeta::STARTING:
+            case FederatedQuery::QueryMeta::ABORTING_BY_USER:
+            case FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM:
+            case FederatedQuery::QueryMeta::RESUMING:
+            case FederatedQuery::QueryMeta::RUNNING:
+            case FederatedQuery::QueryMeta::COMPLETING:
+            case FederatedQuery::QueryMeta::FAILING:
+            case FederatedQuery::QueryMeta::PAUSING: {
+                TStringBuilder msg;
+                msg << "\"" << FederatedQuery::QueryMeta::ComputeStatus_Name(FinalQueryStatus) << "\" is not a final status for query";
+                Issues.AddIssue(msg);
+                throw yexception() << msg;
+            }
 
-        case FederatedQuery::QueryMeta::ABORTED_BY_USER:
-            return FederatedQuery::QueryMeta::ABORTING_BY_USER;
-        case FederatedQuery::QueryMeta::ABORTED_BY_SYSTEM:
-            return FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM;
-        case FederatedQuery::QueryMeta::COMPLETED:
-            return FederatedQuery::QueryMeta::COMPLETING;
-        case FederatedQuery::QueryMeta::FAILED:
-            return FederatedQuery::QueryMeta::FAILING;
-        case FederatedQuery::QueryMeta::PAUSED:
-            return FederatedQuery::QueryMeta::PAUSING;
+            case FederatedQuery::QueryMeta::ABORTED_BY_USER:
+                return FederatedQuery::QueryMeta::ABORTING_BY_USER;
+            case FederatedQuery::QueryMeta::ABORTED_BY_SYSTEM:
+                return FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM;
+            case FederatedQuery::QueryMeta::COMPLETED:
+                return FederatedQuery::QueryMeta::COMPLETING;
+            case FederatedQuery::QueryMeta::FAILED:
+                return FederatedQuery::QueryMeta::FAILING;
+            case FederatedQuery::QueryMeta::PAUSED:
+                return FederatedQuery::QueryMeta::PAUSING;
         }
     }
 
     static FederatedQuery::QueryMeta::ComputeStatus GetFinalStatusFromFinalizingStatus(FederatedQuery::QueryMeta::ComputeStatus status) {
         switch (status) {
-        case FederatedQuery::QueryMeta::ABORTING_BY_USER:
-            return FederatedQuery::QueryMeta::ABORTED_BY_USER;
-        case FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM:
-            return FederatedQuery::QueryMeta::ABORTED_BY_SYSTEM;
-        case FederatedQuery::QueryMeta::COMPLETING:
-            return FederatedQuery::QueryMeta::COMPLETED;
-        case FederatedQuery::QueryMeta::FAILING:
-            return FederatedQuery::QueryMeta::FAILED;
-        default:
-            return FederatedQuery::QueryMeta::COMPUTE_STATUS_UNSPECIFIED;
+            case FederatedQuery::QueryMeta::ABORTING_BY_USER:
+                return FederatedQuery::QueryMeta::ABORTED_BY_USER;
+            case FederatedQuery::QueryMeta::ABORTING_BY_SYSTEM:
+                return FederatedQuery::QueryMeta::ABORTED_BY_SYSTEM;
+            case FederatedQuery::QueryMeta::COMPLETING:
+                return FederatedQuery::QueryMeta::COMPLETED;
+            case FederatedQuery::QueryMeta::FAILING:
+                return FederatedQuery::QueryMeta::FAILED;
+            default:
+                return FederatedQuery::QueryMeta::COMPUTE_STATUS_UNSPECIFIED;
         }
     }
 
@@ -1916,11 +1930,13 @@ private:
         Finishing = true;
         FinalQueryStatus = status;
 
-        QueryStateUpdateRequest.set_status(FinalQueryStatus); // Can be changed later.
-        if (FinalQueryStatus == FederatedQuery::QueryMeta::COMPLETED && QueryStateUpdateRequest.status_code() == NYql::NDqProto::StatusIds::UNSPECIFIED) {
+        QueryStateUpdateRequest.set_status(FinalQueryStatus);   // Can be changed later.
+        if (FinalQueryStatus == FederatedQuery::QueryMeta::COMPLETED &&
+            QueryStateUpdateRequest.status_code() == NYql::NDqProto::StatusIds::UNSPECIFIED) {
             QueryStateUpdateRequest.set_status_code(NYql::NDqProto::StatusIds::SUCCESS);
         }
-        *QueryStateUpdateRequest.mutable_finished_at() = google::protobuf::util::TimeUtil::MillisecondsToTimestamp(TInstant::Now().MilliSeconds());
+        *QueryStateUpdateRequest.mutable_finished_at() =
+            google::protobuf::util::TimeUtil::MillisecondsToTimestamp(TInstant::Now().MilliSeconds());
         Become(&TRunActor::StateFuncWrapper<&TRunActor::FinishStateFunc>);
 
         if (!FinalizingStatusIsWritten) {
@@ -1947,16 +1963,13 @@ private:
                     }
                 }
 
-                Register(Params.S3ActorsFactory->CreateS3ApplicatorActor(SelfId()
-                                            , Params.S3Gateway
-                                            , Params.QueryId
-                                            , Params.JobId
-                                            , QueryStateUpdateRequest.resources().final_run_no()
-                                            , Params.Status == FederatedQuery::QueryMeta::COMPLETING || Params.Status == FederatedQuery::QueryMeta::ABORTING_BY_USER
-                                            , mergedSecureParams
-                                            , Params.CredentialsFactory
-                                            , externalEffect).Release()
-                );
+                Register(Params.S3ActorsFactory
+                             ->CreateS3ApplicatorActor(SelfId(), Params.S3Gateway, Params.QueryId, Params.JobId,
+                                 QueryStateUpdateRequest.resources().final_run_no(),
+                                 Params.Status == FederatedQuery::QueryMeta::COMPLETING ||
+                                     Params.Status == FederatedQuery::QueryMeta::ABORTING_BY_USER, mergedSecureParams, Params.CredentialsFactory,
+                                 externalEffect)
+                             .Release());
 
                 if (Params.Status == FederatedQuery::QueryMeta::ABORTING_BY_USER) {
                     for (auto& prefix : S3Prefixes) {
@@ -1974,7 +1987,7 @@ private:
         }
     }
 
-     void ContinueFinish() {
+    void ContinueFinish() {
         bool notFinished = false;
         if (NeedDeleteReadRules() && !ConsumersAreDeleted) {
             if (CanRunReadRulesDeletionActor()) {
@@ -2016,7 +2029,7 @@ private:
             {"queryId", Params.QueryId},
             {"finalQueryStatus", FederatedQuery::QueryMeta::ComputeStatus_Name(FinalQueryStatus)});
         // Run ping.
-        if (QueryStateUpdateRequest.resign_query()) { // Retry state => all issues are not fatal.
+        if (QueryStateUpdateRequest.resign_query()) {   // Retry state => all issues are not fatal.
             TransientIssues.AddIssues(Issues);
             Issues.Clear();
         }
@@ -2034,7 +2047,8 @@ private:
             issue.set_severity(NYql::TSeverityIds::S_ERROR);
         }
 
-        if (!QueryStateUpdateRequest.has_result_id() && FinalQueryStatus != FederatedQuery::QueryMeta::COMPLETED && FinalQueryStatus != FederatedQuery::QueryMeta::COMPLETING) {
+        if (!QueryStateUpdateRequest.has_result_id() && FinalQueryStatus != FederatedQuery::QueryMeta::COMPLETED &&
+            FinalQueryStatus != FederatedQuery::QueryMeta::COMPLETING) {
             QueryStateUpdateRequest.mutable_result_id()->set_value("");
         }
 
@@ -2085,44 +2099,35 @@ private:
 
         //todo: consider cluster name clashes
         AddClustersFromConfig(gatewaysConfig, clusters);
-        AddClustersFromConnections(Params.Config.GetCommon(),
-            YqConnections,
-            monitoringEndpoint,
-            Params.AuthToken,
-            Params.AccountIdSignatures,
+        AddClustersFromConnections(Params.Config.GetCommon(), YqConnections, monitoringEndpoint, Params.AuthToken, Params.AccountIdSignatures,
             // out params:
-            gatewaysConfig,
-            clusters);
+            gatewaysConfig, clusters);
 
         TVector<TDataProviderInitializer> dataProvidersInit;
+        if (WasmModules && Params.QueryType == FederatedQuery::QueryContent::ANALYTICS) {
+            dataProvidersInit.push_back(GetDqFunctionDataProviderInitializer(
+                nullptr, NWasmServices::CreateServiceGatewayFactory(*WasmModules, Params.Config.GetWasmServices(), YqConnections)));
+        }
         const std::shared_ptr<IDatabaseAsyncResolver> dbResolver = std::make_shared<TDatabaseAsyncResolverImpl>(
-            NActors::TActivationContext::ActorSystem(),
-            Params.DatabaseResolver,
-            Params.Config.GetCommon().GetYdbMvpCloudEndpoint(),
-            Params.Config.GetCommon().GetMdbGateway(),
-            Params.MdbEndpointGenerator,
-            Params.QueryId);
+            NActors::TActivationContext::ActorSystem(), Params.DatabaseResolver, Params.Config.GetCommon().GetYdbMvpCloudEndpoint(),
+            Params.Config.GetCommon().GetMdbGateway(), Params.MdbEndpointGenerator, Params.QueryId);
         {
             // TBD: move init to better place
             QueryStateUpdateRequest.set_scope(Params.Scope.ToString());
             QueryStateUpdateRequest.mutable_query_id()->set_value(Params.QueryId);
             QueryStateUpdateRequest.set_owner_id(Params.Owner);
-            dataProvidersInit.push_back(GetDqDataProviderInitializer(&CreateDqExecTransformer, NFq::CreateEmptyGateway(SelfId()), Params.DqCompFactory, {}, nullptr));
+            dataProvidersInit.push_back(
+                GetDqDataProviderInitializer(&CreateDqExecTransformer, NFq::CreateEmptyGateway(SelfId()), Params.DqCompFactory, {}, nullptr));
         }
 
-        {
-           dataProvidersInit.push_back(GetGenericDataProviderInitializer(Params.ConnectorClient, dbResolver, Params.CredentialsFactory));
-        }
+        { dataProvidersInit.push_back(GetGenericDataProviderInitializer(Params.ConnectorClient, dbResolver, Params.CredentialsFactory)); }
 
         {
-           dataProvidersInit.push_back(GetS3DataProviderInitializer(
-                Params.S3Gateway,
-                Params.CredentialsFactory,
-                TActivationContext::ActorSystem(),
-                [](TS3Configuration& configuration) {
-                    configuration.DisablePragma(configuration.UseRuntimeListing, false, "Runtime listing is not allowed for federated queries, pragma value was ignored");
-                }
-            ));
+            dataProvidersInit.push_back(GetS3DataProviderInitializer(
+                Params.S3Gateway, Params.CredentialsFactory, TActivationContext::ActorSystem(), [](TS3Configuration& configuration) {
+                    configuration.DisablePragma(configuration.UseRuntimeListing, false,
+                        "Runtime listing is not allowed for federated queries, pragma value was ignored");
+                }));
         }
 
         {
@@ -2148,35 +2153,25 @@ private:
                 case FederatedQuery::StreamingDisposition::DISPOSITION_NOT_SET:
                     break;
             }
-            dataProvidersInit.push_back(GetPqDataProviderInitializer(
-                pqGateway,
-                /* supportRtmrMode */ false,
-                dbResolver,
-                std::move(disposition),
-                Params.TaskSensorLabels,
-                Params.NodeIds,
-                Params.Config.GetCommon().GetUseActorSystemThreadsInTopicClient()
-            ));
+            dataProvidersInit.push_back(GetPqDataProviderInitializer(pqGateway, dbResolver, std::move(disposition), Params.TaskSensorLabels,
+                Params.NodeIds, Params.Config.GetCommon().GetUseActorSystemThreadsInTopicClient()));
         }
 
         {
             auto solomonConfig = gatewaysConfig.GetSolomon();
             auto solomonGateway = NYql::CreateSolomonGateway(solomonConfig);
-            dataProvidersInit.push_back(GetSolomonDataProviderInitializer(solomonGateway, Params.CredentialsFactory, false));
+            dataProvidersInit.push_back(GetSolomonDataProviderInitializer(solomonGateway, Params.CredentialsFactory));
         }
 
-        SessionId = TStringBuilder()
-            << Params.QueryId << '#'
-            << Params.ResultId << '#'
-            << Params.Scope.ToString() << '#'
-            << Params.Owner << '#'
-            << Params.CloudId;
+        SessionId = TStringBuilder() << Params.QueryId << '#' << Params.ResultId << '#' << Params.Scope.ToString() << '#' << Params.Owner << '#'
+                                     << Params.CloudId;
 
         NSQLTranslation::TTranslationSettings sqlSettings;
         sqlSettings.ClusterMapping = clusters;
         sqlSettings.SyntaxVersion = 1;
         sqlSettings.PgParser = (Params.QuerySyntax == FederatedQuery::QueryContent::PG);
-        sqlSettings.Flags.insert({ "DqEngineEnable", "DqEngineForce", "DisableAnsiOptionalAs", "FlexibleTypes", "AnsiInForEmptyOrNullableItemsCollections" });
+        sqlSettings.Flags.insert(
+            { "DqEngineEnable", "DqEngineForce", "DisableAnsiOptionalAs", "FlexibleTypes", "AnsiInForEmptyOrNullableItemsCollections" });
         // PQ topic metadata is exposed as __ydb_-prefixed system columns (e.g. __ydb_offset,
         // __ydb_write_time). They must stay readable when named explicitly but must not leak into
         // SELECT * (otherwise INSERT INTO topic SELECT * would carry them as data).
@@ -2192,19 +2187,9 @@ private:
             return;
         }
 
-        ProgramRunnerId = Register(new NYql::NDq::TLogWrapReceive(new TProgramRunnerActor(
-            SelfId(),
-            Params.FunctionRegistry,
-            Params.NextUniqueId,
-            dataProvidersInit,
-            Params.ModuleResolver,
-            gatewaysConfig,
-            Params.Sql,
-            SessionId,
-            sqlSettings,
-            Params.ExecuteMode,
-            Params.QueryId
-        ), Params.QueryId));
+        ProgramRunnerId = Register(new NYql::NDq::TLogWrapReceive(
+            new TProgramRunnerActor(SelfId(), Params.FunctionRegistry, Params.NextUniqueId, dataProvidersInit, Params.ModuleResolver,
+                gatewaysConfig, Params.Sql, SessionId, sqlSettings, Params.ExecuteMode, Params.QueryId), Params.QueryId));
     }
 
     void Handle(TEvPrivate::TEvProgramFinished::TPtr& ev) {
@@ -2249,12 +2234,11 @@ private:
             for (auto& graphParams : DqGraphParams) {
                 FillGraphMemoryInfo(graphParams);
             }
-            PrepareGraphs(); // will compress and seal graphs
+            PrepareGraphs();   // will compress and seal graphs
         } else {
             AddIssueWithSubIssues(message ? message : TStringBuilder() << "Run query failed: " << ToString(status), issues);
             ResignQuery(
-                QueryEvalStatusCode != NYql::NDqProto::StatusIds::UNSPECIFIED ? QueryEvalStatusCode : NYql::NDqProto::StatusIds::ABORTED
-            );
+                QueryEvalStatusCode != NYql::NDqProto::StatusIds::UNSPECIFIED ? QueryEvalStatusCode : NYql::NDqProto::StatusIds::ABORTED);
         }
     }
 
@@ -2275,18 +2259,18 @@ private:
             html << "<th>Checkpoint Coord</th>";
             html << "</tr></thead><tbody>";
             html << "<tr>";
-                for (auto& pair : EvalInfos) {
-                    html << "<td>" << "Evaluation" << "</td>";
-                    auto& info = pair.second;
-                    html << "<td> Executer" << info.ExecuterId << "</td>";
-                    html << "<td> Control" << info.ControlId << "</td>";
-                    html << "<td> Result" << info.ResultId << "</td>";
-                }
-                if (!DqGraphParams.empty()) {
-                    html << "<td>" << DqGraphIndex << " of " << DqGraphParams.size() << "</td>";
-                    html << "<td> Executer" << ExecuterId << "</td>";
-                    html << "<td> Control" << ControlId << "</td>";
-                }
+            for (auto& pair : EvalInfos) {
+                html << "<td>" << "Evaluation" << "</td>";
+                auto& info = pair.second;
+                html << "<td> Executer" << info.ExecuterId << "</td>";
+                html << "<td> Control" << info.ControlId << "</td>";
+                html << "<td> Result" << info.ResultId << "</td>";
+            }
+            if (!DqGraphParams.empty()) {
+                html << "<td>" << DqGraphIndex << " of " << DqGraphParams.size() << "</td>";
+                html << "<td> Executer" << ExecuterId << "</td>";
+                html << "<td> Control" << ControlId << "</td>";
+            }
             html << "</tr>";
             html << "</tbody></table>";
         }
@@ -2296,26 +2280,26 @@ private:
         html << "<th>Param</th>";
         html << "<th>Value</th>";
         html << "</tr></thead><tbody>";
-        html << "<tr><td>Cloud ID</td><td>"     << Params.CloudId                                              << "</td></tr>";
-        html << "<tr><td>Scope</td><td>"        << Params.Scope.ToString()                                     << "</td></tr>";
-        html << "<tr><td>Query ID</td><td>"     << Params.QueryId                                              << "</td></tr>";
-        html << "<tr><td>User ID</td><td>"      << Params.UserId                                               << "</td></tr>";
-        html << "<tr><td>Owner</td><td>"        << Params.Owner                                                << "</td></tr>";
-        html << "<tr><td>Result ID</td><td>"    << Params.ResultId                                             << "</td></tr>";
-        html << "<tr><td>Prev Rev</td><td>"     << Params.PreviousQueryRevision                                << "</td></tr>";
-        html << "<tr><td>Query Type</td><td>"   << FederatedQuery::QueryContent::QueryType_Name(Params.QueryType) << "</td></tr>";
-        html << "<tr><td>Exec Mode</td><td>"    << FederatedQuery::ExecuteMode_Name(Params.ExecuteMode)           << "</td></tr>";
-        html << "<tr><td>St Load Mode</td><td>" << FederatedQuery::StateLoadMode_Name(Params.StateLoadMode)       << "</td></tr>";
-        html << "<tr><td>Disposition</td><td>"  << Params.StreamingDisposition                                 << "</td></tr>";
-        html << "<tr><td>Status</td><td>"       << FederatedQuery::QueryMeta::ComputeStatus_Name(Params.Status)   << "</td></tr>";
-        html << "<tr><td>Finishing</td><td>"    << Finishing   << "</td></tr>";
-        html << "<tr><td>Consumers are deleted</td><td>"         << ConsumersAreDeleted << "</td></tr>";
-        html << "<tr><td>Rate limiter enabled</td><td>"          << Params.Config.GetRateLimiter().GetEnabled() << "</td></tr>";
+        html << "<tr><td>Cloud ID</td><td>" << Params.CloudId << "</td></tr>";
+        html << "<tr><td>Scope</td><td>" << Params.Scope.ToString() << "</td></tr>";
+        html << "<tr><td>Query ID</td><td>" << Params.QueryId << "</td></tr>";
+        html << "<tr><td>User ID</td><td>" << Params.UserId << "</td></tr>";
+        html << "<tr><td>Owner</td><td>" << Params.Owner << "</td></tr>";
+        html << "<tr><td>Result ID</td><td>" << Params.ResultId << "</td></tr>";
+        html << "<tr><td>Prev Rev</td><td>" << Params.PreviousQueryRevision << "</td></tr>";
+        html << "<tr><td>Query Type</td><td>" << FederatedQuery::QueryContent::QueryType_Name(Params.QueryType) << "</td></tr>";
+        html << "<tr><td>Exec Mode</td><td>" << FederatedQuery::ExecuteMode_Name(Params.ExecuteMode) << "</td></tr>";
+        html << "<tr><td>St Load Mode</td><td>" << FederatedQuery::StateLoadMode_Name(Params.StateLoadMode) << "</td></tr>";
+        html << "<tr><td>Disposition</td><td>" << Params.StreamingDisposition << "</td></tr>";
+        html << "<tr><td>Status</td><td>" << FederatedQuery::QueryMeta::ComputeStatus_Name(Params.Status) << "</td></tr>";
+        html << "<tr><td>Finishing</td><td>" << Finishing << "</td></tr>";
+        html << "<tr><td>Consumers are deleted</td><td>" << ConsumersAreDeleted << "</td></tr>";
+        html << "<tr><td>Rate limiter enabled</td><td>" << Params.Config.GetRateLimiter().GetEnabled() << "</td></tr>";
         html << "<tr><td>RateLimiterResourceCreator ID</td><td>" << RateLimiterResourceCreatorId << "</td></tr>";
         html << "<tr><td>RateLimiterResourceDeleter ID</td><td>" << RateLimiterResourceDeleterId << "</td></tr>";
-        html << "<tr><td>FinalizingStatusIsWritten</td><td>"     << FinalizingStatusIsWritten << "</td></tr>";
-        html << "<tr><td>QueryResponseArrived</td><td>"          << QueryResponseArrived << "</td></tr>";
-        html << "<tr><td>PendingUpdateStatisticsPing</td><td>"   << PendingUpdateStatisticsPing << "</td></tr>";
+        html << "<tr><td>FinalizingStatusIsWritten</td><td>" << FinalizingStatusIsWritten << "</td></tr>";
+        html << "<tr><td>QueryResponseArrived</td><td>" << QueryResponseArrived << "</td></tr>";
+        html << "<tr><td>PendingUpdateStatisticsPing</td><td>" << PendingUpdateStatisticsPing << "</td></tr>";
         html << "</tbody></table>";
 
         if (Params.Connections.size()) {
@@ -2331,27 +2315,27 @@ private:
                 html << "<td>" << connection.content().name() << "</td>";
                 html << "<td>";
                 switch (connection.content().setting().connection_case()) {
-                case FederatedQuery::ConnectionSetting::kYdbDatabase:
-                    html << "YDB";
-                    break;
-                case FederatedQuery::ConnectionSetting::kClickhouseCluster:
-                    html << "CLICKHOUSE";
-                    break;
-                case FederatedQuery::ConnectionSetting::kObjectStorage:
-                    html << "OBJECT STORAGE";
-                    break;
-                case FederatedQuery::ConnectionSetting::kDataStreams:
-                    html << "DATA STREAMS";
-                    break;
-                case FederatedQuery::ConnectionSetting::kMonitoring:
-                    html << "MONITORING";
-                    break;
-                case FederatedQuery::ConnectionSetting::kPostgresqlCluster:
-                    html << "POSTGRESQL";
-                    break;
-                default:
-                    html << "UNDEFINED";
-                    break;
+                    case FederatedQuery::ConnectionSetting::kYdbDatabase:
+                        html << "YDB";
+                        break;
+                    case FederatedQuery::ConnectionSetting::kClickhouseCluster:
+                        html << "CLICKHOUSE";
+                        break;
+                    case FederatedQuery::ConnectionSetting::kObjectStorage:
+                        html << "OBJECT STORAGE";
+                        break;
+                    case FederatedQuery::ConnectionSetting::kDataStreams:
+                        html << "DATA STREAMS";
+                        break;
+                    case FederatedQuery::ConnectionSetting::kMonitoring:
+                        html << "MONITORING";
+                        break;
+                    case FederatedQuery::ConnectionSetting::kPostgresqlCluster:
+                        html << "POSTGRESQL";
+                        break;
+                    default:
+                        html << "UNDEFINED";
+                        break;
                 }
                 html << "</td>";
                 html << "<td>" << connection.meta().id() << "</td>";
@@ -2375,15 +2359,15 @@ private:
                 html << "<td>" << binding.content().name() << "</td>";
                 html << "<td>";
                 switch (binding.content().setting().binding_case()) {
-                case FederatedQuery::BindingSetting::kDataStreams:
-                    html << "DATA STREAMS";
-                    break;
-                case FederatedQuery::BindingSetting::kObjectStorage:
-                    html << "OBJECT STORAGE";
-                    break;
-                default:
-                    html << "UNDEFINED";
-                    break;
+                    case FederatedQuery::BindingSetting::kDataStreams:
+                        html << "DATA STREAMS";
+                        break;
+                    case FederatedQuery::BindingSetting::kObjectStorage:
+                        html << "OBJECT STORAGE";
+                        break;
+                    default:
+                        html << "UNDEFINED";
+                        break;
                 }
                 html << "</td>";
                 html << "<td>" << binding.meta().id() << "</td>";
@@ -2445,6 +2429,7 @@ private:
     TActorId FetcherId;
     TActorId ProgramRunnerId;
     TRunActorParams Params;
+    std::shared_ptr<const NWasmServices::IServiceModuleSource> WasmModules;
     THashMap<TString, FederatedQuery::Connection> YqConnections;
 
     TProgramPtr Program;
@@ -2490,7 +2475,8 @@ private:
     bool ConsumersAreDeleted = false;
     bool FinalizingStatusIsWritten = false;
     bool QueryResponseArrived = false;
-    FederatedQuery::QueryMeta::ComputeStatus FinalQueryStatus = FederatedQuery::QueryMeta::COMPUTE_STATUS_UNSPECIFIED; // Status that will be assigned to query after it finishes.
+    FederatedQuery::QueryMeta::ComputeStatus FinalQueryStatus =
+        FederatedQuery::QueryMeta::COMPUTE_STATUS_UNSPECIFIED;   // Status that will be assigned to query after it finishes.
     NYql::NDqProto::StatusIds::StatusCode QueryEvalStatusCode = NYql::NDqProto::StatusIds::UNSPECIFIED;
 
     ui64 EffectApplicatorCount = 0;
@@ -2510,15 +2496,12 @@ private:
     };
 };
 
-} // anonymous namespace
+}   // anonymous namespace
 
-IActor* CreateRunActor(
-    const NActors::TActorId& fetcherId,
-    const ::NYql::NCommon::TServiceCounters& serviceCounters,
-    TRunActorParams&& params
-) {
+IActor* CreateRunActor(const NActors::TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& serviceCounters, TRunActorParams&& params,
+    std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules) {
     auto queryId = params.QueryId;
-    return new NYql::NDq::TLogWrapReceive(new TRunActor(fetcherId, serviceCounters, std::move(params)), queryId);
+    return new NYql::NDq::TLogWrapReceive(new TRunActor(fetcherId, serviceCounters, std::move(params), std::move(wasmModules)), queryId);
 }
 
-} // namespace NFq
+}   // namespace NFq

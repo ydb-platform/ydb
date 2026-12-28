@@ -1,5 +1,353 @@
 # Changelog
 
+## [23.4.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v23.3.1...v23.4.0) (2026-12-15)
+
+
+### Features
+
+* **bridge:** show database counts and pile sync details ([#4729](https://github.com/ydb-platform/ydb-embedded-ui/issues/4729)) ([fc25935](https://github.com/ydb-platform/ydb-embedded-ui/commit/fc25935c894b610b1c3f7f4895f2bc644af2e033))
+
+## [23.3.1](https://github.com/ydb-platform/ydb-embedded-ui/compare/v23.3.0...v23.3.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **PDisk:** use PDisk slot size as VDisk size limit on PDisk page ([#4688](https://github.com/ydb-platform/ydb-embedded-ui/issues/4688)) ([d1a89b8](https://github.com/ydb-platform/ydb-embedded-ui/commit/d1a89b88e2bd83686392d26d2a1b0814daa1b778))
+* **query:** keep partial rows reachable after a stream error ([#4727](https://github.com/ydb-platform/ydb-embedded-ui/issues/4727)) ([37181f2](https://github.com/ydb-platform/ydb-embedded-ui/commit/37181f23d44bdc3e44b434887a6bcfe064d04afe))
+* **TableWithControlsLayout:** keep column setup and controls reachable ([#4667](https://github.com/ydb-platform/ydb-embedded-ui/issues/4667)) ([c126d73](https://github.com/ydb-platform/ydb-embedded-ui/commit/c126d738a90b0faf21977206fb24e37c6a136285))
+
+## [23.3.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v23.2.0...v23.3.0) (2026-12-11)
+
+
+### Features
+
+* add document tables support ([#4651](https://github.com/ydb-platform/ydb-embedded-ui/issues/4651)) ([53db8dc](https://github.com/ydb-platform/ydb-embedded-ui/commit/53db8dc5398e13b20fcf19c9e8ce001f455358dd))
+
+## [23.2.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v23.1.0...v23.2.0) (2026-12-10)
+
+
+### Features
+
+* **changefeed:** show state and initial scan progress ([#4683](https://github.com/ydb-platform/ydb-embedded-ui/issues/4683)) ([98173e6](https://github.com/ydb-platform/ydb-embedded-ui/commit/98173e6548654b060d30a7e6d13319116e4601a2))
+* **query:** add assistant action to the query failed state ([#4713](https://github.com/ydb-platform/ydb-embedded-ui/issues/4713)) ([67270ea](https://github.com/ydb-platform/ydb-embedded-ui/commit/67270eaa8c2a000fec1ba80aa60cda57302570fb))
+
+## [23.1.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v23.0.0...v23.1.0) (2026-12-09)
+
+
+### Features
+
+* **access:** refine permissions table and drawer ([#4712](https://github.com/ydb-platform/ydb-embedded-ui/issues/4712)) ([fd91ddc](https://github.com/ydb-platform/ydb-embedded-ui/commit/fd91ddca4151ebad1e992ee3f77bc63d006bbdc5))
+
+## [23.0.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.15.0...v23.0.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* **database:** show control plane data when runtime is unavailable ([#4560](https://github.com/ydb-platform/ydb-embedded-ui/issues/4560))
+
+### Features
+
+* **database:** show control plane data when runtime is unavailable ([#4560](https://github.com/ydb-platform/ydb-embedded-ui/issues/4560)) ([bc32a13](https://github.com/ydb-platform/ydb-embedded-ui/commit/bc32a1396470d904006b6344bb9fa4356fa7bc63))
+* **query:** redesign query settings dialog ([#4592](https://github.com/ydb-platform/ydb-embedded-ui/issues/4592)) ([7d4e179](https://github.com/ydb-platform/ydb-embedded-ui/commit/7d4e1799f4bf090de23482d7ece4b44573b2fbba))
+
+
+### Bug Fixes
+
+* **access:** prevent clipped permission chips in firefox ([#4698](https://github.com/ydb-platform/ydb-embedded-ui/issues/4698)) ([feaae09](https://github.com/ydb-platform/ydb-embedded-ui/commit/feaae09d4eed0e85b34187af9e13e8b38b14354d))
+
+## [22.15.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.14.1...v22.15.0) (2026-12-03)
+
+
+### Features
+
+* add a database replications tab extension ([#4662](https://github.com/ydb-platform/ydb-embedded-ui/issues/4662)) ([ffd525d](https://github.com/ydb-platform/ydb-embedded-ui/commit/ffd525dd757f10f38ba327e7a20b08ce92d15fe7))
+* **Clusters:** show meta database clusters while full list loads ([#4668](https://github.com/ydb-platform/ydb-embedded-ui/issues/4668)) ([19aef55](https://github.com/ydb-platform/ydb-embedded-ui/commit/19aef55c91d24f85bc624180fe4cdbb0ef2db877))
+* **schema:** show dictionary encoding in column schemas ([#4447](https://github.com/ydb-platform/ydb-embedded-ui/issues/4447)) ([8632e68](https://github.com/ydb-platform/ydb-embedded-ui/commit/8632e681e809304b7a6285297c5ac0f173652180))
+* **Tenants:** search databases by id ([#4686](https://github.com/ydb-platform/ydb-embedded-ui/issues/4686)) ([e855347](https://github.com/ydb-platform/ydb-embedded-ui/commit/e855347090f44ad58351b9e782720f0f991664ff))
+
+
+### Bug Fixes
+
+* **database:** resolve shared links using the Meta database list ([#4676](https://github.com/ydb-platform/ydb-embedded-ui/issues/4676)) ([a55e374](https://github.com/ydb-platform/ydb-embedded-ui/commit/a55e374077ac03e4c9e0905eedf12bd2bda13745))
+* give clusters and databases lists their own search ([#4657](https://github.com/ydb-platform/ydb-embedded-ui/issues/4657)) ([77024c0](https://github.com/ydb-platform/ydb-embedded-ui/commit/77024c0b645cfa9c278b3fe6b8ef8b797a14afa2))
+* **Tenants:** sort databases without a value as zero ([#4681](https://github.com/ydb-platform/ydb-embedded-ui/issues/4681)) ([85ce4c7](https://github.com/ydb-platform/ydb-embedded-ui/commit/85ce4c747f8b8790aa955cac95e072902c4bc3c3))
+
+## [22.14.1](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.14.0...v22.14.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **drawer:** keep drawers open when dismissing toasts ([#4666](https://github.com/ydb-platform/ydb-embedded-ui/issues/4666)) ([027f9a9](https://github.com/ydb-platform/ydb-embedded-ui/commit/027f9a9448891d0ae2530a7655679f76002e3d5d))
+
+## [22.14.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.13.0...v22.14.0) (2026-12-01)
+
+
+### Features
+
+* **storage:** enable capacity metrics and expert mode button ([#4665](https://github.com/ydb-platform/ydb-embedded-ui/issues/4665)) ([a22514f](https://github.com/ydb-platform/ydb-embedded-ui/commit/a22514fa278b79563e1dbe655e8881f7aaaa7163))
+
+## [22.13.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.12.0...v22.13.0) (2026-11-28)
+
+
+### Features
+
+* add filters, grouping and allocated resources to databases list ([#4638](https://github.com/ydb-platform/ydb-embedded-ui/issues/4638)) ([7191b77](https://github.com/ydb-platform/ydb-embedded-ui/commit/7191b77a6add305e65407f6868bd08e1d6d5f25e))
+* **Clusters:** sync search with URL ([#4649](https://github.com/ydb-platform/ydb-embedded-ui/issues/4649)) ([d884671](https://github.com/ydb-platform/ydb-embedded-ui/commit/d88467155c98e555e4c8b6950d0e3ff023a36abd))
+
+## [22.12.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.11.2...v22.12.0) (2026-11-26)
+
+
+### Features
+
+* **access:** add configurable access page and reusable table ([#4588](https://github.com/ydb-platform/ydb-embedded-ui/issues/4588)) ([af5473d](https://github.com/ydb-platform/ydb-embedded-ui/commit/af5473d307efdb9b9237549f856116c376c08e46))
+* **access:** allow custom access drawer content ([#4646](https://github.com/ydb-platform/ydb-embedded-ui/issues/4646)) ([463b150](https://github.com/ydb-platform/ydb-embedded-ui/commit/463b1503bc0eb0a39527c80c817a5b798af849e8))
+* **access:** customize access errors and subject avatars ([#4631](https://github.com/ydb-platform/ydb-embedded-ui/issues/4631)) ([8333812](https://github.com/ydb-platform/ydb-embedded-ui/commit/8333812bf95fdc1d2d479f37d0cf1aad99d391b8))
+* **storage:** add help mark to Allocation Units column ([#4647](https://github.com/ydb-platform/ydb-embedded-ui/issues/4647)) ([34dd214](https://github.com/ydb-platform/ydb-embedded-ui/commit/34dd21468719b16db549e8719e47fd609a5b42cf))
+
+## [22.11.2](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.11.1...v22.11.2) (2026-11-24)
+
+
+### Bug Fixes
+
+* **bridge:** restore group status labels and node pile names ([#4641](https://github.com/ydb-platform/ydb-embedded-ui/issues/4641)) ([e507288](https://github.com/ydb-platform/ydb-embedded-ui/commit/e50728826b7044052e378cc3fe02936029a654f6))
+
+## [22.11.1](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.11.0...v22.11.1) (2026-11-23)
+
+
+### Bug Fixes
+
+* **GetUser:** keep the page mounted while whoami revalidates ([#4606](https://github.com/ydb-platform/ydb-embedded-ui/issues/4606)) ([81cc4ea](https://github.com/ydb-platform/ydb-embedded-ui/commit/81cc4eaa63c33300342c1e4f377773334ae211ee))
+* **query:** enforce saved query and history size limits ([#4615](https://github.com/ydb-platform/ydb-embedded-ui/issues/4615)) ([e7b1a2f](https://github.com/ydb-platform/ydb-embedded-ui/commit/e7b1a2f4c6f75becb4dabbf50c8788a9684f350a))
+* **storage:** keep scroll position when sync details open ([#4627](https://github.com/ydb-platform/ydb-embedded-ui/issues/4627)) ([ca83a33](https://github.com/ydb-platform/ydb-embedded-ui/commit/ca83a336a97dfe3d08a07bb4e5b646bcd6050672))
+
+## [22.11.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.10.0...v22.11.0) (2026-11-19)
+
+
+### Features
+
+* **bridge:** add database and storage group sync columns ([#4602](https://github.com/ydb-platform/ydb-embedded-ui/issues/4602)) ([7262968](https://github.com/ydb-platform/ydb-embedded-ui/commit/7262968c8aa18a6eeb834b04042749273c565662))
+* **cluster:** update bridge pile cards ([#4590](https://github.com/ydb-platform/ydb-embedded-ui/issues/4590)) ([7cc919c](https://github.com/ydb-platform/ydb-embedded-ui/commit/7cc919cdea3fc1449627cd074d1a195b78fb98d4))
+* **storage:** show bridge sync details on the group page ([#4605](https://github.com/ydb-platform/ydb-embedded-ui/issues/4605)) ([ed91f20](https://github.com/ydb-platform/ydb-embedded-ui/commit/ed91f20c49e77848cb454655e868461ac9243570))
+
+
+### Bug Fixes
+
+* preserve backslashes in streaming query actions ([#4612](https://github.com/ydb-platform/ydb-embedded-ui/issues/4612)) ([0881423](https://github.com/ydb-platform/ydb-embedded-ui/commit/0881423ab4c2ed9ed442d292ae7dfb1d60b8652f))
+* **query:** correct result rates and fit narrow editor toolbars ([#4613](https://github.com/ydb-platform/ydb-embedded-ui/issues/4613)) ([94749c8](https://github.com/ydb-platform/ydb-embedded-ui/commit/94749c8f6332fcb8f30c2975d7200f2942531a3b))
+* **query:** keep editor controls and resize divider accessible ([#4601](https://github.com/ydb-platform/ydb-embedded-ui/issues/4601)) ([cca4e65](https://github.com/ydb-platform/ydb-embedded-ui/commit/cca4e65f1ffe33769c2ded08e57d5378d5f223ca))
+* **tenants:** gate bridge columns by viewer capability ([#4616](https://github.com/ydb-platform/ydb-embedded-ui/issues/4616)) ([882e494](https://github.com/ydb-platform/ydb-embedded-ui/commit/882e4941ae67744a71d6de8d777bf618747d96e7))
+
+## [22.10.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.9.0...v22.10.0) (2026-11-17)
+
+
+### Features
+
+* **CreateDirectoryDialog:** suggest existing directories ([#4599](https://github.com/ydb-platform/ydb-embedded-ui/issues/4599)) ([4de2059](https://github.com/ydb-platform/ydb-embedded-ui/commit/4de2059dab61f4425a8e1fe5781882056771425d))
+* **operations:** add control plane operations ([#4586](https://github.com/ydb-platform/ydb-embedded-ui/issues/4586)) ([a6e3683](https://github.com/ydb-platform/ydb-embedded-ui/commit/a6e3683c3eef5fceaf34d430a5219d8acf08ddd2))
+* **query:** redesign editor toolbar and result views ([#4506](https://github.com/ydb-platform/ydb-embedded-ui/issues/4506)) ([a684753](https://github.com/ydb-platform/ydb-embedded-ui/commit/a684753fc5e11d197f2dc1356cbc78c79a5fa31a))
+
+
+### Bug Fixes
+
+* **clusters:** build filter options from clusters matching availability ([#4583](https://github.com/ydb-platform/ydb-embedded-ui/issues/4583)) ([7a8fa9f](https://github.com/ydb-platform/ydb-embedded-ui/commit/7a8fa9f4e05114e91f88165a734985a8c0009aca))
+* **dc:** clip datacenter labels without ellipsis ([#4575](https://github.com/ydb-platform/ydb-embedded-ui/issues/4575)) ([ba991a1](https://github.com/ydb-platform/ydb-embedded-ui/commit/ba991a1d898345554e658ea2aadf0537054112b5))
+* **Storage:** warn about incomplete data of groups and nodes ([#4579](https://github.com/ydb-platform/ydb-embedded-ui/issues/4579)) ([294f8e9](https://github.com/ydb-platform/ydb-embedded-ui/commit/294f8e9cea68d90450dfdd9334fdd27469ad54d2))
+
+
+### Performance Improvements
+
+* avoid repeated shared database lookups ([#4587](https://github.com/ydb-platform/ydb-embedded-ui/issues/4587)) ([500cf47](https://github.com/ydb-platform/ydb-embedded-ui/commit/500cf4795673b3766843126f71d56ba0d64a9ad7))
+
+## [22.9.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.8.0...v22.9.0) (2026-11-11)
+
+
+### Features
+
+* **database:** show copyable database id in header ([#4577](https://github.com/ydb-platform/ydb-embedded-ui/issues/4577)) ([b9532e4](https://github.com/ydb-platform/ydb-embedded-ui/commit/b9532e4fc59171c9ff2bf1b12242e36c724cf3b7))
+
+
+### Bug Fixes
+
+* **backups:** keep tab visible when control plane fails ([#4572](https://github.com/ydb-platform/ydb-embedded-ui/issues/4572)) ([84c7ca2](https://github.com/ydb-platform/ydb-embedded-ui/commit/84c7ca2ff6a061f557770b55ea1e6966ae980b6d))
+* rename replication destination column ([#4581](https://github.com/ydb-platform/ydb-embedded-ui/issues/4581)) ([adea948](https://github.com/ydb-platform/ydb-embedded-ui/commit/adea948ad2a729bad92f4348b8b70ae1317d9b53))
+* **styles:** load rubik only in single-cluster mode ([#4578](https://github.com/ydb-platform/ydb-embedded-ui/issues/4578)) ([6066195](https://github.com/ydb-platform/ydb-embedded-ui/commit/60661957d511e4b0adfc5bbde654c6b031b38f34))
+* **vdisk:** show location fields without detailed storage view ([#4573](https://github.com/ydb-platform/ydb-embedded-ui/issues/4573)) ([a6f55fd](https://github.com/ydb-platform/ydb-embedded-ui/commit/a6f55fd80bdf8e77baaefe892b8fe268e7c95f97))
+
+## [22.8.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.7.0...v22.8.0) (2026-11-09)
+
+
+### Features
+
+* **database:** show node counts by datacenter ([#4553](https://github.com/ydb-platform/ydb-embedded-ui/issues/4553)) ([6c50649](https://github.com/ydb-platform/ydb-embedded-ui/commit/6c5064969c0c7885cc12880caac1baa47d7a62c9))
+* **nodes:** add shared datacenter colors ([#4523](https://github.com/ydb-platform/ydb-embedded-ui/issues/4523)) ([15f8ba0](https://github.com/ydb-platform/ydb-embedded-ui/commit/15f8ba0120c10ab045316c0faa0858e13c3206fb))
+* **query:** add word wrap setting ([#4545](https://github.com/ydb-platform/ydb-embedded-ui/issues/4545)) ([1ac4b2a](https://github.com/ydb-platform/ydb-embedded-ui/commit/1ac4b2ae12c73dfeb43308f0463f581de48fd345))
+* **storage:** add datacenter disk views ([#4535](https://github.com/ydb-platform/ydb-embedded-ui/issues/4535)) ([96aa26f](https://github.com/ydb-platform/ydb-embedded-ui/commit/96aa26fe414dd53f20a46c567d05b2e7abde66c0))
+* **storage:** add hidden Roles column to nodes table in expert mode ([#4561](https://github.com/ydb-platform/ydb-embedded-ui/issues/4561)) ([ce125a6](https://github.com/ydb-platform/ydb-embedded-ui/commit/ce125a63ab0334247227e8c9fc2d326b540db228))
+* **storage:** color datacenters in disk tooltips ([#4551](https://github.com/ydb-platform/ydb-embedded-ui/issues/4551)) ([5c57772](https://github.com/ydb-platform/ydb-embedded-ui/commit/5c5777256a0a38ddc614b4f5e0e27080f399b3b0))
+* **storage:** label datacenters on disk detail pages ([#4548](https://github.com/ydb-platform/ydb-embedded-ui/issues/4548)) ([ab00fef](https://github.com/ydb-platform/ydb-embedded-ui/commit/ab00fef6ee3b1fe49fa4371d959fab6b2f118157))
+* **storage:** support structured group state labels ([#4558](https://github.com/ydb-platform/ydb-embedded-ui/issues/4558)) ([c6306fa](https://github.com/ydb-platform/ydb-embedded-ui/commit/c6306fa18493fbe66306d3bbbf70d22656c311ba))
+
+
+### Bug Fixes
+
+* **describe:** preserve expanded fields between objects ([#4521](https://github.com/ydb-platform/ydb-embedded-ui/issues/4521)) ([89efe84](https://github.com/ydb-platform/ydb-embedded-ui/commit/89efe84cad3deb60bfbad870776cac9c3ee5daf0))
+* hide cluster healthcheck without monitoring permission ([#4541](https://github.com/ydb-platform/ydb-embedded-ui/issues/4541)) ([6966563](https://github.com/ydb-platform/ydb-embedded-ui/commit/6966563085619832abc48b3d77424b92e966b885))
+* **nodes:** preserve search fields when grouping ([#4533](https://github.com/ydb-platform/ydb-embedded-ui/issues/4533)) ([6681765](https://github.com/ydb-platform/ydb-embedded-ui/commit/6681765f288eafc44244b5a704fa5163b21180a0))
+
+## [22.7.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.6.0...v22.7.0) (2026-10-29)
+
+
+### Features
+
+* **databases:** use control plane ids from database records ([#4540](https://github.com/ydb-platform/ydb-embedded-ui/issues/4540)) ([62b2db3](https://github.com/ydb-platform/ydb-embedded-ui/commit/62b2db392f70fa02df2b46a2def61304aa860fd8))
+
+
+### Bug Fixes
+
+* preserve debounced search input across list updates ([#4530](https://github.com/ydb-platform/ydb-embedded-ui/issues/4530)) ([215fa6e](https://github.com/ydb-platform/ydb-embedded-ui/commit/215fa6e5abb19c3fcefac797225c971044597db8))
+
+## [22.6.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.5.0...v22.6.0) (2026-10-23)
+
+
+### Features
+
+* **nodes:** add capability-gated unavailable nodes filter ([#4510](https://github.com/ydb-platform/ydb-embedded-ui/issues/4510)) ([4d63ab2](https://github.com/ydb-platform/ydb-embedded-ui/commit/4d63ab2c4d6fe1c92bdd1b5506b89292a958e5a4))
+
+
+### Bug Fixes
+
+* keep entity page refresh controls visible ([#4489](https://github.com/ydb-platform/ydb-embedded-ui/issues/4489)) ([1296973](https://github.com/ydb-platform/ydb-embedded-ui/commit/1296973459caf945c0ff5893eecb215c275156e8))
+
+## [22.5.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.4.0...v22.5.0) (2026-10-22)
+
+
+### Features
+
+* **clusters:** add availability filtering and unavailable labels ([#4505](https://github.com/ydb-platform/ydb-embedded-ui/issues/4505)) ([4a1a6a3](https://github.com/ydb-platform/ydb-embedded-ui/commit/4a1a6a3ae5433b783aa59bcf37c7f26fce5e4e8c))
+* compact Healthcheck issue rows ([#4463](https://github.com/ydb-platform/ydb-embedded-ui/issues/4463)) ([74b270f](https://github.com/ydb-platform/ydb-embedded-ui/commit/74b270fa17a1d09f63af70c8e694ee6e6d24eecb))
+* redesign pdisk page ([#4497](https://github.com/ydb-platform/ydb-embedded-ui/issues/4497)) ([bbcfffb](https://github.com/ydb-platform/ydb-embedded-ui/commit/bbcfffbb797d6abe3673902ae2e2c07d75591c30))
+* redesign vdisk page ([#4476](https://github.com/ydb-platform/ydb-embedded-ui/issues/4476)) ([2a7fb43](https://github.com/ydb-platform/ydb-embedded-ui/commit/2a7fb43357d6bf91e8761ff74285aeee72dda09a))
+
+
+### Bug Fixes
+
+* **nodes:** keep search input stable during list updates ([#4496](https://github.com/ydb-platform/ydb-embedded-ui/issues/4496)) ([7f98709](https://github.com/ydb-platform/ydb-embedded-ui/commit/7f98709562b406e768845d1ea4e8b98e49ea7136))
+* restrict database healthcheck to monitoring users ([#4508](https://github.com/ydb-platform/ydb-embedded-ui/issues/4508)) ([f4d18ab](https://github.com/ydb-platform/ydb-embedded-ui/commit/f4d18aba1305a243e2a6ef5d40c358ddb339b06f))
+* **storage:** preserve missing group latency values ([#4500](https://github.com/ydb-platform/ydb-embedded-ui/issues/4500)) ([af4accd](https://github.com/ydb-platform/ydb-embedded-ui/commit/af4accd649572146dbb3418498dda4caa9eb101e))
+* **storage:** restore pdisk slot limits in groups ([#4488](https://github.com/ydb-platform/ydb-embedded-ui/issues/4488)) ([31fa39b](https://github.com/ydb-platform/ydb-embedded-ui/commit/31fa39b66fcecc4df6cbbffd9ed6a05115cd913a))
+* **storage:** show unavailable disk statuses in popups ([#4491](https://github.com/ydb-platform/ydb-embedded-ui/issues/4491)) ([1be9d03](https://github.com/ydb-platform/ydb-embedded-ui/commit/1be9d032801261807586540f572196f672c15308))
+* **storage:** stabilize disk popup hover and eviction dialogs ([#4493](https://github.com/ydb-platform/ydb-embedded-ui/issues/4493)) ([592c579](https://github.com/ydb-platform/ydb-embedded-ui/commit/592c579f8da0d5521dd7894a347bef82f6085509))
+* **storage:** support structured node location ([#4487](https://github.com/ydb-platform/ydb-embedded-ui/issues/4487)) ([3ba97a5](https://github.com/ydb-platform/ydb-embedded-ui/commit/3ba97a566a458e0669812107dc8d28d1ddca1561))
+* use system memory limits consistently in node views ([#4417](https://github.com/ydb-platform/ydb-embedded-ui/issues/4417)) ([edf1666](https://github.com/ydb-platform/ydb-embedded-ui/commit/edf16667b59255e0cf1da05b670d25aee4ace7d4))
+
+## [22.4.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.3.0...v22.4.0) (2026-10-09)
+
+
+### Features
+
+* add streaming query lifecycle fields (YQ-4756) ([#4472](https://github.com/ydb-platform/ydb-embedded-ui/issues/4472)) ([a2659a0](https://github.com/ydb-platform/ydb-embedded-ui/commit/a2659a05cf93c6cf863294e7f534e74371736abd))
+* **healthcheck:** expose drawer target to extensions ([#4421](https://github.com/ydb-platform/ydb-embedded-ui/issues/4421)) ([6afd63a](https://github.com/ydb-platform/ydb-embedded-ui/commit/6afd63a351af22856f71fb698b7ed9b4d1b0c0cd))
+* implement colored state labels for storage groups ([#4458](https://github.com/ydb-platform/ydb-embedded-ui/issues/4458)) ([460eed1](https://github.com/ydb-platform/ydb-embedded-ui/commit/460eed14a922e3a3f430702e30b72eadb45bccee))
+* implement PDisk & VDisk info tooltips ([#4397](https://github.com/ydb-platform/ydb-embedded-ui/issues/4397)) ([558de75](https://github.com/ydb-platform/ydb-embedded-ui/commit/558de75d18c460aeda99f3afead9657e31de0676))
+* **storage:** redesign storage group page header and details ([#4473](https://github.com/ydb-platform/ydb-embedded-ui/issues/4473)) ([052f8d9](https://github.com/ydb-platform/ydb-embedded-ui/commit/052f8d9663885f40027f46b887c6ac8bf6726cc7))
+
+## [22.3.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.2.0...v22.3.0) (2026-09-30)
+
+
+### Features
+
+* show running/queued query counts for resource pool ([#4377](https://github.com/ydb-platform/ydb-embedded-ui/issues/4377)) ([02ac0d0](https://github.com/ydb-platform/ydb-embedded-ui/commit/02ac0d07a7f4d8df43eaf24f529e26b43c944197))
+* **StreamingQuery:** add Computation Graph tab ([#4314](https://github.com/ydb-platform/ydb-embedded-ui/issues/4314)) ([f570252](https://github.com/ydb-platform/ydb-embedded-ui/commit/f57025262ab7353dc79fc9598060d7479be095cd))
+
+
+### Bug Fixes
+
+* **diagnostics:** accept numeric system view type from describe ([#4435](https://github.com/ydb-platform/ydb-embedded-ui/issues/4435)) ([479ff0e](https://github.com/ydb-platform/ydb-embedded-ui/commit/479ff0ea9fd3179c092df63172acdad7690b886b))
+* preserve keyboard selection during partial polling ([#4422](https://github.com/ydb-platform/ydb-embedded-ui/issues/4422)) ([9819618](https://github.com/ydb-platform/ydb-embedded-ui/commit/98196184c949f26c662eeb4c4518904fd7c041ef))
+* **query:** focus editor after loading completes ([#4420](https://github.com/ydb-platform/ydb-embedded-ui/issues/4420)) ([f655d79](https://github.com/ydb-platform/ydb-embedded-ui/commit/f655d790e5b3b0ce5637a48a628272e6ec480fde))
+* reload data after login ([#4416](https://github.com/ydb-platform/ydb-embedded-ui/issues/4416)) ([22af11b](https://github.com/ydb-platform/ydb-embedded-ui/commit/22af11b1b1ea40f76dc6c43ea787e994e5d6368f))
+* show tiered ttl settings in column table info ([#4413](https://github.com/ydb-platform/ydb-embedded-ui/issues/4413)) ([7d1c5a4](https://github.com/ydb-platform/ydb-embedded-ui/commit/7d1c5a4b0e435610d85afbf122c514a0198db397))
+
+## [22.2.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.1.0...v22.2.0) (2026-09-24)
+
+
+### Features
+
+* **storage:** add drive type to groups expert mode ([#4385](https://github.com/ydb-platform/ydb-embedded-ui/issues/4385)) ([62338cf](https://github.com/ydb-platform/ydb-embedded-ui/commit/62338cfb0e86a83b3311b1bb68431718d852ba1a))
+* track table and topic creation metrics ([#4409](https://github.com/ydb-platform/ydb-embedded-ui/issues/4409)) ([fd217f5](https://github.com/ydb-platform/ydb-embedded-ui/commit/fd217f5657e3da5d23420d5cde8992b20845e25b))
+
+## [22.1.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v22.0.0...v22.1.0) (2026-09-24)
+
+
+### Features
+
+* add expert mode for nodes ([#4364](https://github.com/ydb-platform/ydb-embedded-ui/issues/4364)) ([4ed00d4](https://github.com/ydb-platform/ydb-embedded-ui/commit/4ed00d44fee912238dc52e0b2875dff30a63da10))
+* add keyboard navigation to filtered tables ([#4365](https://github.com/ydb-platform/ydb-embedded-ui/issues/4365)) ([fada4d7](https://github.com/ydb-platform/ydb-embedded-ui/commit/fada4d7f2e34643dfc17c67f321bef5ca144186d))
+* add resource pool info to diagnostics overview ([#4350](https://github.com/ydb-platform/ydb-embedded-ui/issues/4350)) ([24379e2](https://github.com/ydb-platform/ydb-embedded-ui/commit/24379e24e2e9c1925773cfbd7c3077baad92be14))
+* display superlemmer in fulltext index settings ([#4387](https://github.com/ydb-platform/ydb-embedded-ui/issues/4387)) ([2a7d11e](https://github.com/ydb-platform/ydb-embedded-ui/commit/2a7d11e9bc633efdbc946231ea780c7798ac4a87))
+* **node:** display ram usage below load average ([#4373](https://github.com/ydb-platform/ydb-embedded-ui/issues/4373)) ([e17771b](https://github.com/ydb-platform/ydb-embedded-ui/commit/e17771b843f955b4cd68b49fb5964256e73a38bd))
+* **nodes:** add optional ic port column ([#4381](https://github.com/ydb-platform/ydb-embedded-ui/issues/4381)) ([22a2542](https://github.com/ydb-platform/ydb-embedded-ui/commit/22a2542a78ea65d2f3f769e37a58aa951701dc09))
+
+
+### Bug Fixes
+
+* align storage expert mode controls and columns ([#4375](https://github.com/ydb-platform/ydb-embedded-ui/issues/4375)) ([5fc9b2b](https://github.com/ydb-platform/ydb-embedded-ui/commit/5fc9b2b549b7382f7cab3bd1049cecbb78e41395))
+* **ci:** retry release e2e tests like pull requests ([#4401](https://github.com/ydb-platform/ydb-embedded-ui/issues/4401)) ([71b800f](https://github.com/ydb-platform/ydb-embedded-ui/commit/71b800f1d788ce7cbb339984ee3541999026ea18))
+* **ci:** run release ui from sources against local-ydb ([#4376](https://github.com/ydb-platform/ydb-embedded-ui/issues/4376)) ([c8ff028](https://github.com/ydb-platform/ydb-embedded-ui/commit/c8ff028effe29c796bd1a29e926b4b994129d8b3))
+* **ci:** support manual release e2e runs and report recovery ([#4372](https://github.com/ydb-platform/ydb-embedded-ui/issues/4372)) ([f5ce64f](https://github.com/ydb-platform/ydb-embedded-ui/commit/f5ce64f9baef456da777d7e660aa3ba098b6ddce))
+* **ci:** verify local-ydb cleanup in release e2e ([#4396](https://github.com/ydb-platform/ydb-embedded-ui/issues/4396)) ([092108e](https://github.com/ydb-platform/ydb-embedded-ui/commit/092108eba90990d58ea0ee6211eb91088dbe03de))
+* distinguish followers in top shards ([#4371](https://github.com/ydb-platform/ydb-embedded-ui/issues/4371)) ([b039b91](https://github.com/ydb-platform/ydb-embedded-ui/commit/b039b91cf132d811a8af5645024b59125040c3f1))
+* respect secure tablet devui paths ([#4362](https://github.com/ydb-platform/ydb-embedded-ui/issues/4362)) ([3328371](https://github.com/ydb-platform/ydb-embedded-ui/commit/332837153d936d975a78e9fddd6baa25a60315ea))
+* **storage:** honor backend whiteboard data markers ([#4393](https://github.com/ydb-platform/ydb-embedded-ui/issues/4393)) ([8edb63a](https://github.com/ydb-platform/ydb-embedded-ui/commit/8edb63a30909893359e233c7143e8f7867d80a46))
+* **topic:** handle missing partition config in topic info ([#4358](https://github.com/ydb-platform/ydb-embedded-ui/issues/4358)) ([f9cba2d](https://github.com/ydb-platform/ydb-embedded-ui/commit/f9cba2d8edf9b109d88d8b6b9869c156ceba2fba))
+
+
+### Performance Improvements
+
+* **storage:** virtualize disk lists and reduce rerenders ([#4386](https://github.com/ydb-platform/ydb-embedded-ui/issues/4386)) ([62e3d4c](https://github.com/ydb-platform/ydb-embedded-ui/commit/62e3d4c19393bcaf195f627a27663c500b31545d))
+
+## [22.0.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v21.1.0...v22.0.0) (2026-09-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* register chat panel through ui factory ([#4361](https://github.com/ydb-platform/ydb-embedded-ui/issues/4361))
+* **storage:** remove legacy storage api ([#4323](https://github.com/ydb-platform/ydb-embedded-ui/issues/4323))
+
+### Features
+
+* add database and cluster data tags ([#4300](https://github.com/ydb-platform/ydb-embedded-ui/issues/4300)) ([38b6856](https://github.com/ydb-platform/ydb-embedded-ui/commit/38b68563b4574fb7ab4718ddfd8b622752b00dc1))
+* clarify allocated storage groups in cluster overview ([#4311](https://github.com/ydb-platform/ydb-embedded-ui/issues/4311)) ([d461e9f](https://github.com/ydb-platform/ydb-embedded-ui/commit/d461e9f1f1a17b44cf460da3cfebde39a3640baa))
+* register chat panel through ui factory ([#4361](https://github.com/ydb-platform/ydb-embedded-ui/issues/4361)) ([33e8dd7](https://github.com/ydb-platform/ydb-embedded-ui/commit/33e8dd782639da6d7419cc498ebdd45ac992e3b7))
+
+
+### Bug Fixes
+
+* match nodes virtualization height to the pdisks column ([#4351](https://github.com/ydb-platform/ydb-embedded-ui/issues/4351)) ([4e03d76](https://github.com/ydb-platform/ydb-embedded-ui/commit/4e03d768da8677445845554dbd6804bcba200ef7))
+* preserve page scrolling over popups ([#4353](https://github.com/ydb-platform/ydb-embedded-ui/issues/4353)) ([7071af0](https://github.com/ydb-platform/ydb-embedded-ui/commit/7071af021bef9f92e2ad6b2c7707344877cc3b54))
+* preserve redux cache when updating url state ([#4349](https://github.com/ydb-platform/ydb-embedded-ui/issues/4349)) ([26f8c81](https://github.com/ydb-platform/ydb-embedded-ui/commit/26f8c81cd881ea57f190657fa374202a467c86d1))
+* **storage:** prevent disk popups from expanding the page ([#4342](https://github.com/ydb-platform/ydb-embedded-ui/issues/4342)) ([f967fa6](https://github.com/ydb-platform/ydb-embedded-ui/commit/f967fa6b167e57911898ebe35d7b1d15298d805e))
+
+
+### Code Refactoring
+
+* **storage:** remove legacy storage api ([#4323](https://github.com/ydb-platform/ydb-embedded-ui/issues/4323)) ([668a1b3](https://github.com/ydb-platform/ydb-embedded-ui/commit/668a1b33c2151aec04c4d572381cf8db7a0d8903))
+
+## [21.1.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v21.0.0...v21.1.0) (2026-09-10)
+
+
+### Features
+
+* add a stable healthcheck drawer extension ([#4324](https://github.com/ydb-platform/ydb-embedded-ui/issues/4324)) ([7e95f0d](https://github.com/ydb-platform/ydb-embedded-ui/commit/7e95f0d17d29833bd96804026a94a9009ad4f385))
+* enable query editor tabs by default ([#4320](https://github.com/ydb-platform/ydb-embedded-ui/issues/4320)) ([be85fd5](https://github.com/ydb-platform/ydb-embedded-ui/commit/be85fd579b50731e2b70fc631f1df03e3a410205))
+
+
+### Bug Fixes
+
+* align critical action confirmation dialogs ([#4306](https://github.com/ydb-platform/ydb-embedded-ui/issues/4306)) ([766531e](https://github.com/ydb-platform/ydb-embedded-ui/commit/766531ee7f86da034b77b89ad35b7ff597edb9e0))
+* **Header:** show loading for link to shared DB ([#4316](https://github.com/ydb-platform/ydb-embedded-ui/issues/4316)) ([bb0952a](https://github.com/ydb-platform/ydb-embedded-ui/commit/bb0952a77cfa8d0ff28c70503af9dc35a0a650e8))
+* prevent pdisk popups from opening without selection ([#4330](https://github.com/ydb-platform/ydb-embedded-ui/issues/4330)) ([fec1403](https://github.com/ydb-platform/ydb-embedded-ui/commit/fec1403fd02123257e26c27c1dbcba2ba516645c))
+
 ## [21.0.0](https://github.com/ydb-platform/ydb-embedded-ui/compare/v20.5.0...v21.0.0) (2026-09-07)
 
 

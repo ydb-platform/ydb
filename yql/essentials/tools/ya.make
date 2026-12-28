@@ -15,10 +15,12 @@ RECURSE(
     udf_dep_stub
     udf_probe
     udf_resolver
+    udf_resolver/impl
     yql_complete
     yql_facade_run
     yql_highlight
     yql_language_server
     yql_linter
+    yql_linter/impl
     ysondiff
 )

@@ -5,11 +5,16 @@
 #include "flat_fwd_misc.h"
 #include "flat_part_screen.h"
 #include "flat_part_slice.h"
+#include "flat_sausage_gut.h"
 #include "util_fmt_abort.h"
+
+#include <util/generic/hash_set.h>
 
 namespace NKikimr {
 namespace NTable {
 namespace NFwd {
+
+    using TPageOffset = NPage::TPageOffset;
 
     class TBlobs : public IPageLoadingLogic {
         using THoles = TScreen::TCook;
@@ -17,10 +22,14 @@ namespace NFwd {
     public:
         using TEdges = TVector<ui32>;
 
-        TBlobs(TIntrusiveConstPtr<NPage::TFrames> frames, TIntrusiveConstPtr<TSlices> slices, TEdges edge, bool trace)
+        TBlobs(TIntrusiveConstPtr<NPage::TFrames> frames, TIntrusiveConstPtr<TSlices> slices, TEdges edge, bool trace,
+                TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+                const THashSet<ui32>* forceMaterializeGroups = nullptr)
             : Edge(std::move(edge))
             , Frames(std::move(frames))
+            , PageCollection(std::move(pageCollection))
             , Filter(std::move(slices))
+            , ForceMaterializeGroups(forceMaterializeGroups)
             , Trace(trace ? new THoles{ } : nullptr)
         {
             Tags.resize(Frames->Stats().Tags.size(), 0);
@@ -32,21 +41,29 @@ namespace NFwd {
         {
         }
 
-        TResult Get(IPageLoadingQueue *head, ui32 ref, EPage, ui64 lower) override
+        TResult Get(IPageLoadingQueue *head, TPageOffset offset, EPage, ui64 lower) override
         {
-            Y_ENSURE(ref >= Lower, "Cannot handle backward blob reads");
+            auto pageId = offset.AsPageIndex(); // blob pages are always page-index-addressed
 
-            auto again = (std::exchange(Tags.at(FrameTo(ref)), 1) == 0);
+            Y_ENSURE(pageId >= RowBegin, "Cannot handle backward blob reads across rows");
 
-            Grow = again ? Lower : Max(Lower, Grow);
+            auto again = (std::exchange(Tags.at(FrameTo(pageId)), 1) == 0);
 
-            Rewind(Lower).Shrink(false); /* points Offset to current frame */
+            Rewind(RowBegin).Shrink(false); /* keep every frame of the current row */
+            Propagate(Lower);
+
+            auto &page = Lookup(pageId);
+            const bool need = NeedMaterialize(page);
+            // An older frame may not have been loaded when entering this row at
+            // a historical version. Already loaded shared blobs need no rewind.
+            Grow = again || (page.Fetch == EFetch::None && need)
+                ? Lower : Max(Lower, Grow);
 
             bool more = Grow < Max<TPageId>() && (OnHold + OnFetch < lower);
 
-            auto &page = Preload(head, 0).Lookup(ref);
+            Preload(head, 0);
 
-            return { page.Touch(ref, Stat), more, page.Size < Edge[page.Tag] };
+            return { page.Touch(offset, Stat), more, need };
         }
 
         void Forward(IPageLoadingQueue *head, ui64 upper) override
@@ -54,11 +71,22 @@ namespace NFwd {
             Preload(head, upper);
         }
 
+        void ReleaseRowHistory()
+        {
+            if (Row != Max<TRowId>()) {
+                RowBegin = Frames->Lower(Row + 1, RowBegin, Frames->Stats().Items);
+                Lower = Upper = RowBegin;
+                Grow = Max(Grow, RowBegin);
+                Rewind(RowBegin).Shrink(false);
+                Row = Max<TRowId>();
+            }
+        }
+
         void Fill(NPageCollection::TLoadedPage& page, NSharedCache::TSharedPageRef sharedPageRef, EPage) override
         {
-            if (!Pages || page.PageId < Pages.front().PageId) {
+            if (!Pages || page.Location.Offset < Pages.front().Offset) {
                 Y_TABLET_ERROR("Blobs fwd cache got page below queue");
-            } else if (page.PageId > Pages.back().PageId) {
+            } else if (page.Location.Offset > Pages.back().Offset) {
                 Y_TABLET_ERROR("Blobs fwd cache got page above queue");
             } else if (page.Data.size() > OnFetch) {
                 Y_TABLET_ERROR("Blobs fwd cache ahead counters is out of sync");
@@ -66,7 +94,8 @@ namespace NFwd {
 
             Stat.Saved += page.Data.size();
             OnFetch -= page.Data.size();
-            OnHold += Lookup(page.PageId).Settle(page, std::move(sharedPageRef));
+            // blob pages are always page-index-addressed
+            OnHold += Lookup(page.Location.Offset.AsPageIndex()).Settle(page, std::move(sharedPageRef));
 
             Shrink(false /* do not drop loading pages */);
         }
@@ -88,17 +117,32 @@ namespace NFwd {
             return Filter.GetSlices();
         }
 
-    private:
-        TPage& Lookup(ui32 ref)
+        EBlobRelocation GetRelocation(TPageId ref) const
         {
-            const auto end = Pages.begin() + Offset;
+            // Preserve the source of every materialized external during MoveData.
+            // A tier-aware pass can rewrite a blob already moved by the memory pass.
+            const auto& entry = Frames->Relation(ref);
+            return entry.Size < Edge.at(entry.Tag) ? EBlobRelocation::Repack : EBlobRelocation::KeepExternal;
+        }
 
-            if (ref >= end->PageId) {
-                return Pages.at(Offset + (ref - end->PageId));
+    private:
+        bool NeedMaterialize(const TPage& page) const
+        {
+            return page.Size < Edge.at(page.Tag)
+                || (ForceMaterializeGroups && ForceMaterializeGroups->contains(PageCollection->Glob(page.Offset.AsPageIndex()).Group));
+        }
+
+        TPage& Lookup(TPageId id)
+        {
+            const auto end = Pages.begin() + Position;
+            auto offset = TPageOffset::FromPageIndex(id);
+
+            if (Position < Pages.size() && offset >= end->Offset) {
+                return Pages.at(Position + (id - end->Offset.AsPageIndex()));
             } else {
-                auto it = std::lower_bound(Pages.begin(), end, ref);
+                auto it = std::lower_bound(Pages.begin(), end, offset);
 
-                Y_ENSURE(it != end && it->PageId == ref);
+                Y_ENSURE(it != end && it->Offset == offset);
 
                 return *it;
             }
@@ -108,22 +152,17 @@ namespace NFwd {
         {
             if (ref >= Lower && ref < Upper) {
                 return Lookup(ref).Tag;
-            } else if (!Pages || Pages.back().PageId < ref) {
-                return FrameTo(ref, Frames->Relation(ref));
-            } else {
-                const auto &page = Lookup(ref);
-                Y_ENSURE(page.Size < Max<ui32>(), "Unexpected huge page");
-
-                i16 refer = ref - page.Refer; /* back to relative refer */
-
-                return FrameTo(ref, { 0, page.Tag, refer, static_cast<ui32>(page.Size) });
             }
-        }
 
-        ui32 FrameTo(TPageId ref, NPage::TFrames::TEntry rel)
-        {
+            const auto &rel = Frames->Relation(ref);
+            Y_ENSURE(rel, "Invalid blob reference");
             Lower = Min(ref, rel.AbsRef(ref));
-            Upper = ref + 1; /* will be extended eventually */
+            Upper = Frames->Relation(Lower).AbsRef(Lower);
+
+            if (Row != rel.Row) {
+                Row = rel.Row;
+                RowBegin = Frames->Lower(Row, RowBegin, Lower);
+            }
 
             return rel.Tag;
         }
@@ -143,11 +182,10 @@ namespace NFwd {
                     auto &page = Lookup(Grow);
                     const auto rel = Frames->Relation(Grow);
 
-                    if (!Tags.at(page.Tag) || page.Size >= Edge.at(page.Tag) || !Filter.Has(rel.Row)) {
+                    if (!Tags.at(page.Tag) || !NeedMaterialize(page) || !Filter.Has(rel.Row)) {
                         /* Page doesn't fits to load criteria   */
                     } else if (page.Fetch == EFetch::None) {
-                        auto size = head->AddToQueue(Grow, EPage::Opaque);
-
+                         auto size = head->AddToQueue(TPageOffset::FromPageIndex(Grow), EPage::Opaque, page.Size, page.Crc32);
                         Y_ENSURE(size == page.Size, "Inconsistent page sizes");
 
                         page.Fetch = EFetch::Wait;
@@ -162,20 +200,24 @@ namespace NFwd {
 
         TPageId Propagate(const TPageId base)
         {
-            if (Pages && base <= Pages.back().PageId) {
+            if (Pages && TPageOffset::FromPageIndex(base) <= Pages.back().Offset) {
                 return Lookup(base).Refer;
-            } else if (Pages && base != Lower && base - Pages.back().PageId != 1) {
-                Y_TABLET_ERROR("Cannot do so long jumps around of frames");
             } else {
                 const auto end = Frames->Relation(base).AbsRef(base);
+                // Keep a contiguous descriptor range for this row, but let
+                // Preload fetch only the requested frame and read-ahead window.
+                const auto begin = Pages
+                    ? Max(RowBegin, Pages.back().Offset.AsPageIndex() + 1) : RowBegin;
+                Y_ENSURE(begin <= base, "Invalid blob frame order");
 
-                Upper = (base == Lower ? end : Lower);
-
-                for (auto page = base; page < end; page++) {
+                for (auto page = begin; page < end; page++) {
                     const auto rel = Frames->Relation(page);
                     const auto ref = rel.AbsRef(page);
+                    const auto crc32 = PageCollection
+                        ? PageCollection->GetLocation(page).Crc32
+                        : ui32(0);
 
-                    Pages.emplace_back(page, rel.Size, rel.Tag, ref);
+                    Pages.emplace_back(TPageOffset::FromPageIndex(page), rel.Size, rel.Tag, ref, crc32);
                 }
 
                 return end == base ? Max<TPageId>() : end;
@@ -184,10 +226,10 @@ namespace NFwd {
 
         TBlobs& Rewind(TPageId until)
         {
-            for (; Offset < Pages.size(); Offset++) {
-                auto &page = Pages.at(Offset);
+            for (; Position < Pages.size(); Position++) {
+                auto &page = Pages.at(Position);
 
-                if (page.PageId >= until) {
+                if (page.Offset >= TPageOffset::FromPageIndex(until)) {
                     break;
                 } else if (page.Size == 0) {
                     Y_TABLET_ERROR("Dropping page that hasn't been propagated");
@@ -204,7 +246,7 @@ namespace NFwd {
 
         TBlobs& Shrink(bool force = false)
         {
-            for (; Offset && (Pages[0].Ready() || force); Offset--) {
+            for (; Position && (Pages[0].Ready() || force); Position--) {
 
                 if (Trace && Pages.front().Usage == EUsage::Seen) {
                     /* Trace mode is used to track entities that was used by
@@ -213,7 +255,7 @@ namespace NFwd {
                         resource lifetime prolongation.
                      */
 
-                    Trace->Pass(Pages.front().PageId);
+                    Trace->Pass(Pages.front().Offset.AsPageIndex());
                 }
 
                 Y_ENSURE(Pages.front().Released(), "Forward cache page still holds data");
@@ -226,19 +268,22 @@ namespace NFwd {
     private:
         const TVector<ui32> Edge;       /* Desired bytes limit of blobs */
         const TIntrusiveConstPtr<NPage::TFrames> Frames;
+        const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         const TSlicesRowFilter Filter;
+        const THashSet<ui32>* const ForceMaterializeGroups;
         TVector<ui8> Tags;              /* Ever used col tags on env    */
-        TPageId Lower = 0;              /* Pinned frame lower bound ref */
-        TPageId Upper = 0;              /* Pinned frame upper bound ref */
+        TRowId Row = Max<TRowId>();     /* Logical row across MVCC frames */
+        TPageId RowBegin = 0;           /* Retained row lower bound ref */
+        TPageId Lower = 0;              /* Requested frame lower bound */
+        TPageId Upper = 0;              /* Requested frame upper bound */
         TPageId Grow = Max<TPageId>();  /* Edge page of loading process */
-
         TAutoPtr<THoles> Trace;
 
         /*_ Forward cache line state */
 
         ui64 OnHold = 0;
         ui64 OnFetch = 0;
-        ui32 Offset = 0;
+        ui32 Position = 0;
         TDeque<TPage> Pages;
     };
 

@@ -45,6 +45,8 @@ public:
     virtual const TSkiffSchemaList& GetChildren() const;
     virtual i64 GetSize() const;
 
+    virtual TSkiffSchemaPtr Clone() const = 0;
+
 protected:
     explicit TSkiffSchema(EWireType type);
 
@@ -63,6 +65,8 @@ class TSimpleTypeSchema
 {
 public:
     explicit TSimpleTypeSchema(EWireType type);
+
+    TSkiffSchemaPtr Clone() const override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -75,6 +79,8 @@ public:
     explicit TComplexSchema(TSkiffSchemaList elements);
 
     const TSkiffSchemaList& GetChildren() const override;
+
+    TSkiffSchemaPtr Clone() const override;
 
 private:
     const TSkiffSchemaList Elements_;
@@ -90,15 +96,26 @@ public:
 
     i64 GetSize() const override;
 
+    TSkiffSchemaPtr Clone() const override;
+
 private:
     const i64 Size_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
-bool IsSimpleType(EWireType type);
-TString GetShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema);
-void PrintShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema, IOutputStream* out);
+enum class ESchemaKind
+{
+    Simple,
+    StringFixed,
+    Complex,
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+ESchemaKind GetSchemaKind(EWireType type);
+TString GetShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema, bool includeNames = false);
+void PrintShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema, IOutputStream* out, bool includeNames = false);
 
 std::shared_ptr<TSimpleTypeSchema> CreateSimpleTypeSchema(EWireType type);
 std::shared_ptr<TStringFixedSchema> CreateStringFixedSchema(i64 size);
@@ -108,7 +125,7 @@ std::shared_ptr<TVariant16Schema> CreateVariant16Schema(TSkiffSchemaList childre
 std::shared_ptr<TVariantVarSchema> CreateVariantVarSchema(TSkiffSchemaList children);
 std::shared_ptr<TRepeatedVariant8Schema> CreateRepeatedVariant8Schema(TSkiffSchemaList children);
 std::shared_ptr<TRepeatedVariant16Schema> CreateRepeatedVariant16Schema(TSkiffSchemaList children);
-std::shared_ptr<TRepeatedBlockVarSchema> CreateRepeatedBlockVarSchema(TSkiffSchemaList children);
+std::shared_ptr<TRepeatedBlockVarSchema> CreateRepeatedBlockVarSchema(TSkiffSchemaPtr child);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -1,0 +1,5 @@
+SELECT
+    ListFromRange(index * 32L, index * 32L + 32L) AS values
+FROM
+    Input
+;

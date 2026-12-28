@@ -1,8 +1,8 @@
 #include "yql_pq_datasource_constraints.h"
 #include "yql_pq_helpers.h"
 #include "yql_pq_provider_impl.h"
-#include "yql_pq_topic_key_parser.h"
 #include "yql_pq_settings.h"
+#include "yql_pq_topic_key_parser.h"
 
 #include <ydb/library/yql/dq/expr_nodes/dq_expr_nodes.h>
 #include <ydb/library/yql/dq/opt/dq_opt.h>
@@ -14,8 +14,8 @@
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/providers/common/config/transformer/yql_configuration_transformer.h>
 #include <yql/essentials/providers/common/provider/yql_data_provider_impl.h>
-#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/providers/common/transform/yql_lazy_init.h>
 #include <yql/essentials/utils/log/log.h>
 
@@ -25,7 +25,7 @@ using namespace NNodes;
 
 namespace {
 
-class TPqDataSourceProvider : public TDataProviderBase {
+class TPqDataSourceProvider: public TDataProviderBase {
 public:
     TPqDataSourceProvider(TPqState::TPtr state, IPqGateway::TPtr gateway)
         : State_(state)
@@ -37,7 +37,8 @@ public:
         , TypeAnnotationTransformer_(CreatePqDataSourceTypeAnnotationTransformer(State_))
         , IODiscoveryTransformer_(CreatePqIODiscoveryTransformer(State_))
         , ConstraintsTransformer_(CreatePqDataSourceConstraintTransformer(State_))
-    {}
+    {
+    }
 
     TStringBuf GetName() const override {
         return PqProviderName;
@@ -49,8 +50,7 @@ public:
                 auto clusterName = node.Child(1)->Content();
                 const auto& clusterSettings = State_->Configuration->ClustersConfigurationSettings;
                 if (clusterName != NCommon::ALL_CLUSTERS && !clusterSettings.FindPtr(clusterName)) {
-                    ctx.AddError(TIssue(ctx.GetPosition(node.Child(1)->Pos()), TStringBuilder() <<
-                        "Unknown cluster name: " << clusterName));
+                    ctx.AddError(TIssue(ctx.GetPosition(node.Child(1)->Pos()), TStringBuilder() << "Unknown cluster name: " << clusterName));
                     return false;
                 }
                 cluster = clusterName;
@@ -90,10 +90,6 @@ public:
         return *ConstraintsTransformer_;
     }
 
-    bool EnableDqSource() const {
-        return !State_->IsRtmrMode();
-    }
-
     TExprNode::TPtr RewriteIO(const TExprNode::TPtr& node, TExprContext& ctx) override {
         Y_UNUSED(ctx);
         YQL_CLOG(INFO, ProviderPq) << "RewriteIO";
@@ -110,31 +106,27 @@ public:
         const TString cluster(read.DataSource().Cluster().Value());
         const auto* topicMeta = State_->FindTopicMeta(cluster, topicKeyParser.GetTopicPath());
         if (!topicMeta) {
-            ctx.AddError(TIssue(ctx.GetPosition(read.Pos()), TStringBuilder() << "Unknown topic `" << cluster << "`.`" << topicKeyParser.GetTopicPath() << "`"));
+            ctx.AddError(TIssue(
+                ctx.GetPosition(read.Pos()), TStringBuilder() << "Unknown topic `" << cluster << "`.`" << topicKeyParser.GetTopicPath() << "`"));
             return nullptr;
         }
 
         TVector<TCoNameValueTuple> sourceMetadata;
         if (!State_->ForbidYqlSysColumnsAndSystemMetadata) {
             for (auto sysColumn : GetAllowedPqMetaSysColumns(
-                     State_->AddTransparentPrefixToTransparentSystemColumns,
-                     State_->EnableUserAttributesInTopicQuery))
-            {
-                sourceMetadata.push_back(Build<TCoNameValueTuple>(ctx, read.Pos())
-                    .Name().Build("system")
-                    .Value<TCoAtom>().Build(sysColumn)
-                    .Done());
+                     State_->ShouldAddTransparentPrefixToTransparentSystemColumns(), State_->EnableUserAttributesInTopicQuery)) {
+                sourceMetadata.push_back(
+                    Build<TCoNameValueTuple>(ctx, read.Pos()).Name().Build("system") .Value<TCoAtom>().Build(sysColumn) .Done());
             }
         }
 
         // Also register __ydb_-prefixed system columns
-        for (auto ydbColumn : GetAllowedYdbSysColumns(State_->EnableUserAttributesInTopicQuery)) {
-            sourceMetadata.push_back(Build<TCoNameValueTuple>(ctx, read.Pos())
-                .Name().Build("system")
-                .Value<TCoAtom>().Build(ydbColumn)
-                .Done());
+        for (auto ydbColumn : GetAllowedYdbSysColumns(State_->EnableUserAttributesInTopicQuery, State_->AllowYdbSysColumns())) {
+            sourceMetadata.push_back(
+                Build<TCoNameValueTuple>(ctx, read.Pos()).Name().Build("system") .Value<TCoAtom>().Build(ydbColumn) .Done());
         }
 
+        // clang-format off
         auto topicNode = Build<TPqTopic>(ctx, read.Pos())
             .Cluster().Value(cluster).Build()
             .Database().Value(State_->Configuration->GetDatabaseForTopic(cluster)).Build()
@@ -143,6 +135,7 @@ public:
             .Props(BuildTopicPropsList(*topicMeta, read.Pos(), ctx))
             .Metadata().Add(sourceMetadata).Build()
             .Done();
+        // clang-format on
 
         TExprNode::TPtr columns = topicKeyParser.GetColumnOrder();
 
@@ -154,13 +147,46 @@ public:
         // csv: physical field order only as explicit atom list in userschema (third argument / tail), same as S3 ColumnOrder.
         if (format == "csv"sv) {
             if (!columns || !columns->IsList() || columns->ChildrenSize() == 0) {
-                ctx.AddError(TIssue(ctx.GetPosition(read.Pos()),
-                    "csv format requires SCHEMA with explicitly listed column names to determine column order"));
+                ctx.AddError(TIssue(
+                    ctx.GetPosition(read.Pos()), "csv format requires SCHEMA with explicitly listed column names to determine column order"));
                 return nullptr;
             }
         }
 
         auto settings = Build<TCoNameValueTupleList>(ctx, read.Pos());
+
+        auto consumerName = State_->Configuration->Consumer.Get();
+        if (auto consumer = topicKeyParser.GetConsumer()) {
+            if (!State_->EnableConsumerHint) {
+                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER hint is not supported"));
+                return nullptr;
+            }
+            if (!EnsureTupleSize(*consumer, 2, ctx) || !EnsureAtom(*consumer->Child(1), ctx)) {
+                return nullptr;
+            }
+            if (consumer->Child(1)->Content().empty()) {
+                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER must not be empty"));
+                return nullptr;
+            }
+            consumerName = TString(consumer->Child(1)->Content());
+            settings.Add(std::move(consumer));
+        }
+
+        // Metadata is shared by all reads of a topic, but each read can select its own consumer.
+        if (consumerName && !consumerName->empty() && topicMeta->FederatedTopic) {
+            for (const auto& topic : *topicMeta->FederatedTopic) {
+                // A zero partition count means that topic description failed or the physical cluster is unavailable for read.
+                if (topic.PartitionsCount && !topic.Consumers.contains(*consumerName)) {
+                    TStringBuilder message;
+                    message << "Consumer `" << *consumerName << "` does not exist in topic `" << topicKeyParser.GetTopicPath() << '`';
+                    if (!topic.Info.Name.empty()) {
+                        message << " on cluster `" << topic.Info.Name << '`';
+                    }
+                    ctx.AddError(TIssue(ctx.GetPosition(read.Pos()), message));
+                    return nullptr;
+                }
+            }
+        }
 
         bool hasDateTimeFormat = false;
         bool hasDateTimeFormatName = false;
@@ -183,10 +209,7 @@ public:
         }
 
         if (!hasDateTimeFormat && !hasDateTimeFormatName) {
-            settings.Add<TExprList>()
-                .Add<TCoAtom>().Build("data.datetime.formatname")
-                .Add<TCoAtom>().Build("POSIX")
-                .Build();
+            settings.Add<TExprList>().Add<TCoAtom>().Build("data.datetime.formatname") .Add<TCoAtom>().Build("POSIX") .Build();
         }
 
         bool hasTimestampFormat = false;
@@ -210,10 +233,7 @@ public:
         }
 
         if (!hasTimestampFormat && !hasTimestampFormatName) {
-            settings.Add<TExprList>()
-                .Add<TCoAtom>().Build("data.timestamp.formatname")
-                .Add<TCoAtom>().Build("POSIX")
-                .Build();
+            settings.Add<TExprList>().Add<TCoAtom>().Build("data.timestamp.formatname") .Add<TCoAtom>().Build("POSIX") .Build();
         }
 
         if (auto dateFormat = topicKeyParser.GetDateFormat()) {
@@ -260,6 +280,7 @@ public:
             watermarkArg = Build<TCoVoid>(ctx, read.Pos()).Done().Ptr();
         }
 
+        // clang-format off
         auto builder = Build<TPqReadTopic>(ctx, read.Pos())
             .World(read.World())
             .DataSource(read.DataSource())
@@ -271,10 +292,9 @@ public:
             .Settings(settings.Done())
             .Watermark(std::move(watermarkArg))
             .UserSchemaColumns(std::move(userSchemaColumnsList));
+        // clang-format on
 
-        return Build<TCoRight>(ctx, read.Pos())
-            .Input(builder.Done())
-            .Done().Ptr();
+        return Build<TCoRight>(ctx, read.Pos()).Input(builder.Done()).Done().Ptr();
     }
 
     const THashMap<TString, TString>* GetClusterTokens() override {
@@ -358,10 +378,10 @@ private:
     const TAutoPtr<IGraphTransformer> ConstraintsTransformer_;
 };
 
-} // anonymous namespace
+}   // anonymous namespace
 
 TIntrusivePtr<IDataProvider> CreatePqDataSource(TPqState::TPtr state, IPqGateway::TPtr gateway) {
     return new TPqDataSourceProvider(state, gateway);
 }
 
-} // namespace NYql
+}   // namespace NYql

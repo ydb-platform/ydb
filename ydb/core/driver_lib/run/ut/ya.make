@@ -1,11 +1,13 @@
 UNITTEST_FOR(ydb/core/driver_lib/run)
 
-FORK_SUBTESTS()
-
 SIZE(SMALL)
 
 PEERDIR(
+    ydb/core/cms/console/validators
+    ydb/core/driver_lib/columnshard/init
+    ydb/core/mind
     ydb/core/testlib/default
+    ydb/library/actors/core
 )
 
 YQL_LAST_ABI_VERSION()

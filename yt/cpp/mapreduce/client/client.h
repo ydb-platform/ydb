@@ -10,6 +10,9 @@
 #include <yt/cpp/mapreduce/http/context.h>
 #include <yt/cpp/mapreduce/http/requests.h>
 
+#include <util/generic/hash.h>
+#include <util/system/mutex.h>
+
 namespace NYT {
 namespace NDetail {
 
@@ -113,6 +116,11 @@ public:
         const TVector<TRichYPath>& paths,
         const TGetTablePartitionsOptions& options) override;
 
+    TFilePartitions GetFilePartitions(
+        const TYPath& path,
+        const TVector<TFileReadRange>& ranges,
+        const TGetFilePartitionsOptions& options) override;
+
     TMaybe<TYPath> GetFileFromCache(
         const TString& md5Signature,
         const TYPath& cachePath,
@@ -127,6 +135,10 @@ public:
     IFileReaderPtr CreateFileReader(
         const TRichYPath& path,
         const TFileReaderOptions& options) override;
+
+    IFileReaderPtr CreateFilePartitionReader(
+        const TString& cookie,
+        const TFilePartitionReaderOptions& options) override;
 
     IFileWriterPtr CreateFileWriter(
         const TRichYPath& path,
@@ -574,6 +586,8 @@ protected:
 private:
     void CheckShutdown() const;
 
+    const TNode& GetCachedCypressValue(const TString& path) override;
+
 private:
     ITransactionPingerPtr TransactionPinger_;
 
@@ -581,9 +595,13 @@ private:
     TMutex Lock_;
     std::unique_ptr<TYtPoller> YtPoller_;
 
-    // Cached cluster configuration to be returned from |GetClusterConfig|.
+    // Cached cluster configuration returned by |GetDynamicConfiguration|.
     TMutex ClusterConfigLock_;
     std::optional<TNode::TMapType> ClusterConfig_;
+
+    // Shared by patchable fields that read the same Cypress path.
+    TMutex CypressValueCacheLock_;
+    THashMap<TString, TNode> CypressValueCache_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -27,18 +27,17 @@ public:
     }
 
     bool ApplyOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const TNormalizationController& normController) const override {
-        NOlap::TBlobManagerDb blobManagerDb(txc.DB);
-
         TDbWrapper db(txc.DB, nullptr);
         for (auto&& [_, portionInfo] : BrokenPortions) {
             auto schema = Schemas->FindPtr(portionInfo.GetPortionInfo().GetPortionId());
-            AFL_VERIFY(!!schema)("portion_id", portionInfo.GetPortionInfo().GetPortionId());
+            YDB_LOG_VERIFY(!!schema,
+                {"portionId", portionInfo.GetPortionInfo().GetPortionId()});
             YDB_LOG_CRIT("",
                 {"event", "portion_removed_as_broken"},
                 {"portionId", portionInfo.GetPortionInfo().GetAddress().DebugString()});
             auto copy = portionInfo.GetPortionInfo().MakeCopy();
             copy->SetRemoveSnapshot(TSnapshot(1, 1));
-            db.WritePortion({}, *copy);
+            db.WritePortion(portionInfo.GetBlobIds(), *copy);
         }
         if (BrokenPortions.size()) {
             NIceDb::TNiceDb db(txc.DB);
@@ -101,7 +100,7 @@ protected:
             for (auto&& [_, p] : i.second) {
                 if (readyPortions.emplace(p.GetPortionInfo().GetPortionId()).second) {
                     auto it = Schemas->find(p.GetPortionInfo().GetPortionId());
-                    AFL_VERIFY(it != Schemas->end());
+                    YDB_LOG_VERIFY(it != Schemas->end());
                     auto restored = TReadPortionInfoWithBlobs::RestorePortion(p, blobs, it->second->GetIndexInfo());
                     auto restoredBatch = restored.RestoreBatch(*it->second, *it->second, {});
                     if (restoredBatch.IsFail()) {
@@ -126,11 +125,12 @@ protected:
             {"status", status.GetStatus()},
             {"event", "broken_blob_found"},
             {"storageId", storageId});
-        AFL_VERIFY(status.GetStatus() == NKikimrProto::EReplyStatus::NODATA)("status", status.GetStatus());
+        YDB_LOG_VERIFY(status.GetStatus() == NKikimrProto::EReplyStatus::NODATA,
+            {"status", status.GetStatus()});
         auto itStorage = PortionsByBlobId.find(storageId);
-        AFL_VERIFY(itStorage != PortionsByBlobId.end());
+        YDB_LOG_VERIFY(itStorage != PortionsByBlobId.end());
         auto it = itStorage->second.find(range.GetBlobId());
-        AFL_VERIFY(it != itStorage->second.end());
+        YDB_LOG_VERIFY(it != itStorage->second.end());
         YDB_LOG_CRIT("",
             {"portion", it->second.GetPortionInfo().GetAddress().DebugString()});
         BrokenPortions.emplace(it->second.GetPortionInfo().GetPortionId(), it->second);
@@ -174,10 +174,6 @@ public:
     }
 };
 
-bool TNormalizer::CheckPortion(const NColumnShard::TTablesManager& /*tablesManager*/, const TPortionDataAccessor& /*portionInfo*/) const {
-    return false;
-}
-
 INormalizerTask::TPtr TNormalizer::BuildTask(
     std::vector<TPortionDataAccessor>&& portions, std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>> schemas) const {
     THashMap<TString, THashSet<TBlobRange>> blobIds;
@@ -190,10 +186,12 @@ INormalizerTask::TPtr TNormalizer::BuildTask(
             continue;
         }
         for (auto&& i : blobsByStorage) {
-            AFL_VERIFY(i.first == NBlobOperations::TGlobal::DefaultStorageId)("details", "Invalid storage for normalizer")("storage_id", i.first);
+            YDB_LOG_VERIFY(i.first == NBlobOperations::TGlobal::DefaultStorageId,
+                {"details", "Invalid storage for normalizer"},
+                {"storageId", i.first});
             for (auto&& b : i.second) {
                 portionByBlobId[i.first].emplace(b.BlobId, portion);
-                AFL_VERIFY(blobIds[i.first].emplace(b).second);
+                YDB_LOG_VERIFY(blobIds[i.first].emplace(b).second);
             }
         }
     }
@@ -201,10 +199,6 @@ INormalizerTask::TPtr TNormalizer::BuildTask(
         return nullptr;
     }
     return std::make_shared<TBrokenBlobsTask>(std::move(blobIds), std::move(portionByBlobId), schemas);
-}
-
-TConclusion<bool> TNormalizer::DoInitImpl(const TNormalizationController&, NTabletFlatExecutor::TTransactionContext&) {
-    return true;
 }
 
 }   // namespace NKikimr::NOlap::NNormalizer::NBrokenBlobs

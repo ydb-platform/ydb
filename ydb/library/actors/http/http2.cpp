@@ -397,7 +397,9 @@ void TSession::ProcessSettingsFrame(const TFrameHeader& header, TStringBuf paylo
         if (static_cast<ESettingsId>(id) == ESettingsId::INITIAL_WINDOW_SIZE) {
             int32_t delta = static_cast<int32_t>(val) - static_cast<int32_t>(oldInitialWindowSize);
             for (auto& [sid, s] : Streams) {
-                s.SendWindowSize += delta;
+                if (!s.TryAdjustSendWindow(delta)) {
+                    return ConnectionError(EErrorCode::FLOW_CONTROL_ERROR);
+                }
             }
         }
 

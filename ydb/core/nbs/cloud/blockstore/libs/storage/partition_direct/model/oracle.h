@@ -53,6 +53,11 @@ public:
 
     virtual TDuration GetHostReconnectDelay(THostIndex hostIndex) = 0;
 
+    // A PBuffer may live on another node than the DDisk of its host, so its
+    // reconnects back off independently.
+    virtual void OnPBufferConnected(THostIndex hostIndex) = 0;
+    virtual TDuration GetPBufferReconnectDelay(THostIndex hostIndex) = 0;
+
     // Picks the best host (by lowest inflight count) out of the provided set
     // of hosts. Ties are broken uniformly at random.
     [[nodiscard]] virtual THostIndex SelectBestPBufferHost(
@@ -121,6 +126,9 @@ public:
     void OnDDiskConnected(THostIndex hostIndex, TInstant now) override;
     [[nodiscard]] TDuration GetHostReconnectDelay(
         THostIndex hostIndex) override;
+    void OnPBufferConnected(THostIndex hostIndex) override;
+    [[nodiscard]] TDuration GetPBufferReconnectDelay(
+        THostIndex hostIndex) override;
     // Device is permanently broken, so force the host offline.
     void OnDDiskBroken(THostIndex hostIndex) override;
 
@@ -150,6 +158,10 @@ public:
 
     [[nodiscard]] const THostStat& GetHostStatistics(
         THostIndex hostIndex) const override;
+
+    // Returns the current group-wide state of a host.
+    [[nodiscard]] EHostState GetHostState(THostIndex hostIndex) const;
+
     [[nodiscard]] TString Dump() const override;
 
     // The FastPath service that owns the disk-wide in-flight write count.
@@ -190,6 +202,7 @@ private:
     TVector<THostState> HostStates;
     TVector<EHostHealth> HostsHealths;
     TVector<TBackoffDelayProvider> HostsReconnectDelays;
+    TVector<TBackoffDelayProvider> PBuffersReconnectDelays;
     TVector<TTimePredictor> TimePredictors;
     std::unique_ptr<IHostHealthPolicy> HealthPolicy;
 };

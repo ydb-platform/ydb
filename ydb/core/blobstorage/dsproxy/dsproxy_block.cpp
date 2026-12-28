@@ -18,6 +18,7 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     const TInstant Deadline;
     const ui64 IssuerGuid;
     const TWriteSource WriteSource;
+    const bool IsIdempotent;
     bool SeenAlready = false;
     bool SeenObsoleteVersion = false;
     ui32 ActualGeneration = 0;
@@ -27,21 +28,14 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     void Handle(TEvBlobStorage::TEvVBlockResult::TPtr &ev) {
         ProcessReplyFromQueue(ev->Get());
         const NKikimrBlobStorage::TEvVBlockResult &record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
-        Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
-        const TVDiskIdShort shortId(ev->Cookie);
+        if (ev->Cookie != TVDiskIdShort(vdisk).GetRaw()) {
+            ErrorReason = "Invalid TEvVBlockResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         SeenObsoleteVersion |= record.GetIsTabletStorageInfoVersionObsolete();
         ActualGeneration = Max(ActualGeneration, record.GetGeneration());
-
-        Y_ABORT_UNLESS(shortId.FailRealm == vdisk.FailRealm &&
-                shortId.FailDomain == vdisk.FailDomain &&
-                shortId.VDisk == vdisk.VDisk,
-                "VDiskId does not match the cookie, cookie# %s VDiskId# %s",
-                shortId.ToString().c_str(), vdisk.ToString().c_str());
-        // You can't call GetActorId before calling IsValidId
-        Y_ABORT_UNLESS(Info->IsValidId(shortId), "Invalid VDiskId VDiskId# %s", shortId.ToString().c_str());
 
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "DSPB01", "Handle TEvVBlockResult"
             << " status# " << NKikimrProto::EReplyStatus_Name(status).data()
@@ -54,23 +48,30 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     void Handle(TEvBlobStorage::TEvVStatusResult::TPtr &ev) {
         ProcessReplyFromQueue(ev->Get());
         const auto& record = ev->Get()->Record;
-        if (record.HasStatus() && record.HasVDiskID()) {
-            Process(record.GetStatus(), VDiskIDFromVDiskID(record.GetVDiskID()), record.HasIncarnationGuid()
-                ? std::make_optional(record.GetIncarnationGuid()) : std::nullopt);
+        const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (ev->Cookie != TVDiskIdShort(vdisk).GetRaw()) {
+            ErrorReason = "Invalid TEvVStatusResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
         }
+        Process(record.GetStatus(), vdisk, record.HasIncarnationGuid()
+            ? std::make_optional(record.GetIncarnationGuid()) : std::nullopt);
     }
 
     void Process(NKikimrProto::EReplyStatus status, const TVDiskID& vdisk, std::optional<ui64> incarnationGuid) {
         std::vector<TVDiskID> queryStatus, resend;
         if (status == NKikimrProto::ALREADY) {
-            // ALREADY means that newly arrived Block is the same or older than existing one; we treat it as ERROR here
-            // and reply with ALREADY only when no quorum could be obtained during the whole operation
-            SeenAlready = true;
+            SeenAlready = !IsIdempotent;
+            status = IsIdempotent ? NKikimrProto::OK : NKikimrProto::ERROR;
+        }
+        if (IsIdempotent && status == NKikimrProto::OK && !incarnationGuid) {
             status = NKikimrProto::ERROR;
         }
-        switch (NKikimrProto::EReplyStatus newStatus = incarnationGuid
-                ? QuorumTracker.ProcessReplyWithCooldown(vdisk, status, TActivationContext::Now(), *incarnationGuid, queryStatus, resend)
-                : QuorumTracker.ProcessReply(vdisk, status)) {
+        if (!TGroupQuorumTracker::IsValidStatus(status)) {
+            ErrorReason = TStringBuilder() << "Unexpected VDisk status " << status << " from " << vdisk;
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
+        switch (NKikimrProto::EReplyStatus newStatus = QuorumTracker.ProcessReplyWithCooldown(vdisk, status,
+                TActivationContext::Monotonic(), incarnationGuid, queryStatus, resend, NumRecoveryEpochMismatches)) {
             case NKikimrProto::OK:
                 return ReplyAndDie(newStatus);
 
@@ -94,7 +95,8 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
                 Y_ABORT("unexpected newStatus# %s", NKikimrProto::EReplyStatus_Name(newStatus).data());
         }
         for (const TVDiskID& vdiskId : queryStatus) {
-            SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), 0);
+            QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic(), NumRecoveryEpochMismatches);
+            SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), TVDiskIdShort(vdiskId).GetRaw());
         }
         for (const TVDiskID& vdiskId : resend) {
             SendBlockRequest(vdiskId);
@@ -102,7 +104,7 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        std::unique_ptr<TEvBlobStorage::TEvBlockResult> result(new TEvBlobStorage::TEvBlockResult(status));
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvBlockResult>(status);
         result->ErrorReason = ErrorReason;
         result->IsTabletStorageInfoVersionObsolete = status != NKikimrProto::OK && SeenObsoleteVersion;
         result->ActualGeneration = ActualGeneration;
@@ -121,13 +123,15 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
 
         auto msg = std::make_unique<TEvBlobStorage::TEvVBlock>(TabletId, Generation, vdiskId, Deadline, WriteSource,
             IssuerGuid, Version);
+        QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic(), NumRecoveryEpochMismatches);
         SendToQueue(std::move(msg), cookie);
     }
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartBlock;
-        auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(TabletId, Generation, Deadline, IssuerGuid, WriteSource,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(TabletId, Generation, Deadline, IssuerGuid, WriteSource,
             Version);
+        ev->IsIdempotent = IsIdempotent;
         ev->RestartCounter = counter;
         return ev;
     }
@@ -150,8 +154,11 @@ public:
         , Deadline(params.Common.Event->Deadline)
         , IssuerGuid(params.Common.Event->IssuerGuid)
         , WriteSource(params.Common.Event->WriteSource)
+        , IsIdempotent(params.Common.Event->IsIdempotent)
         , QuorumTracker(Info.Get())
-    {}
+    {
+        TrackRecoveryEpochs = true;
+    }
 
     void Bootstrap() override {
         DSP_LOG_DEBUG_S("DSPB05", "bootstrap"
@@ -163,7 +170,12 @@ public:
             << " RestartCounter# " << RestartCounter);
 
         for (const auto& vdisk : Info->GetVDisks()) {
-            SendBlockRequest(Info->GetVDiskId(vdisk.OrderNumber));
+            const auto vd = Info->GetVDiskId(vdisk.OrderNumber);
+            if (!Info->IsWriteTargetRealm(vd.FailRealm)) {
+                QuorumTracker.ExcludeDisk(vd);
+                continue;
+            }
+            SendBlockRequest(vd);
         }
 
         Become(&TBlobStorageGroupBlockRequest::StateWait);

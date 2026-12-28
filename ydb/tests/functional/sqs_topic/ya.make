@@ -26,18 +26,21 @@ TEST_SRCS(
     test_list_message_move_tasks.py
     test_list_dead_letter_source_queues.py
     test_list_queue_tags.py
+    test_java_sdk_v1.py
 )
 
 ENV(YDB_USE_IN_MEMORY_PDISKS=true)
 
 SIZE(MEDIUM)
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 
 PEERDIR(
     ydb/tests/library
     ydb/tests/library/sqs_topic
     contrib/python/boto3
     contrib/python/botocore
+    contrib/python/grpcio
+    ydb/public/api/client/yc_private/accessservice
 )
 
 FORK_SUBTESTS()

@@ -45,7 +45,8 @@ PEERDIR(
     ydb/core/fq/libs/result_formatter
     ydb/core/fq/libs/shared_resources
     ydb/core/fq/libs/signer
-    ydb/core/kqp/proxy_service/script_executions_utils
+    ydb/core/fq/libs/wasm_services/query
+    ydb/core/kqp/script_executions/common
     ydb/core/protos
     ydb/core/util
     ydb/library/actors/core
@@ -62,6 +63,7 @@ PEERDIR(
     ydb/library/yql/providers/dq/worker_manager/interface
     ydb/library/yql/providers/generic/connector/libcpp
     ydb/library/yql/providers/generic/provider
+    ydb/library/yql/providers/function/provider
     ydb/library/yql/providers/pq/cm_client
     ydb/library/yql/providers/pq/gateway/abstract
     ydb/library/yql/providers/pq/provider
@@ -71,8 +73,8 @@ PEERDIR(
     ydb/library/yql/utils/actor_log
     ydb/public/api/protos
     ydb/public/lib/fq
-    ydb/public/sdk/cpp/src/client/query
     ydb/public/sdk/cpp/src/client/operation
+    ydb/public/sdk/cpp/src/client/query
     ydb/public/sdk/cpp/src/client/table
     yql/essentials/ast
     yql/essentials/core/dq_integration/transform

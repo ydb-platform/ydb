@@ -1,6 +1,7 @@
 #include "dirty_map.h"
 
 #include "pbuffer_key_test_helpers.h"
+#include "write_hosts_test_helpers.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_roles.h>
@@ -97,6 +98,457 @@ void EraseAll(const TEraseHints& eraseHints, TBlocksDirtyMap& dirtyMap)
 
 Y_UNIT_TEST_SUITE(TDirtyMapTest)
 {
+    Y_UNIT_TEST(ShouldWaitForHedgedWriteBeforeErasingConfirmedCopy)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto newerKey = MakeKey(6);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts().Exclude(pending)});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H1:1:5;H2:1:5;", eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT(dirtyMap->GetTargetRestoreBarrier() < key);
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+
+        dirtyMap->RegisterInflightWrite(newerKey, range);
+        dirtyMap->WriteFinished(
+            newerKey,
+            range,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
+
+        dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, pending));
+        eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0:1:6;H1:1:6;H2:1:6;",
+            eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    // A late error does not prove that the copy is absent, so that host is
+    // left to the restore barrier instead of an erase by lsn.
+    Y_UNIT_TEST(ShouldCoverHostWithLateWriteErrorByRestoreBarrier)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{3});
+        const auto requested = MakePrimaryHosts().Union(pending);
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = requested,
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts()});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, THostMask{}));
+        UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    // One write to H0 succeeded and another failed before the reply. The
+    // failed one may still land, so H0 is left to the restore barrier.
+    Y_UNIT_TEST(ShouldCoverHostWithEarlyWriteErrorByRestoreBarrier)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto uncertain = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts().Exclude(uncertain),
+             .Uncertain = uncertain});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H1:1:5;H2:1:5;", eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+
+        UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    // H0 has a copy, and its other write fails after the reply. No erase
+    // follows, so the belated response itself has to move the restore
+    // barrier.
+    Y_UNIT_TEST(ShouldAdvanceRestoreBarrierOnBelatedWriteError)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts().Exclude(pending)});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT(dirtyMap->GetTargetRestoreBarrier() < key);
+
+        dirtyMap->OnBelatedWrite(
+            key,
+            {.Requested = pending, .WithCopy = pending, .Uncertain = pending});
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    // The same, but the persisted restore barrier is already above the
+    // record: the belated error forgets it at once.
+    Y_UNIT_TEST(ShouldForgetRecordUnderRestoreBarrierOnBelatedWriteError)
+    {
+        auto dirtyMap = MakeDirtyMap(MakeTestVChunkConfig());
+        const auto key = MakeKey(5);
+        const auto newerKey = MakeKey(6);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto newerRange = TBlockRange16::WithLength(30, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+        const auto silent = THostMask::MakeOne(THostIndex{3});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts().Exclude(pending)});
+
+        // The newer record leaves H3 to the restore barrier.
+        dirtyMap->RegisterInflightWrite(newerKey, newerRange);
+        dirtyMap->WriteFinished(
+            newerKey,
+            newerRange,
+            {.Requested = MakePrimaryHosts().Union(silent),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts()});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+
+        UNIT_ASSERT(newerKey <= dirtyMap->GetTargetRestoreBarrier());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->OnBelatedWrite(
+            key,
+            {.Requested = pending, .WithCopy = pending, .Uncertain = pending});
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldEraseBelatedCopyBeforeForgettingRecord)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        // The quorum is reached without H3, which has not responded yet.
+        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        dirtyMap->WriteFinished(
+            MakeKey(5),
+            range,
+            {.Requested = MakeHostMask(true, true, true, true, false),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts()});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0:1:5;"
+            "H1:1:5;"
+            "H2:1:5;",
+            eraseHints.DebugPrint());
+
+        EraseAll(eraseHints, *dirtyMap);
+
+        // H3 has not responded to the write, so it is not erased. The record
+        // stays until the restore barrier is persisted.
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->OnBelatedWrite(
+            MakeKey(5),
+            MakeAnsweredHosts(
+                THostMask::MakeMask({THostIndex{3}}),
+                THostMask::MakeMask({THostIndex{3}})));
+
+        // H3 confirmed after the others were erased. This is its first erase.
+        eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H3:1:5;", eraseHints.DebugPrint());
+
+        dirtyMap->EraseFinished(THostIndex{3}, {MakeKey(5)}, {});
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldEraseCopyOfWriteWithoutQuorum)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        // The write got no quorum and the client got an error, but H0 did
+        // write the data.
+        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        dirtyMap->WriteFinished(
+            MakeKey(5),
+            range,
+            MakeAnsweredHosts(
+                MakePrimaryHosts(),
+                MakeHostMask(true, false, false, false, false)));
+
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        // A newer overlapping write is written and flushed.
+        dirtyMap->RegisterInflightWrite(MakeKey(12), range);
+        dirtyMap->WriteFinished(
+            MakeKey(12),
+            range,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+
+        // The copy of the write without quorum is erased first, the newer
+        // record waits for it.
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
+
+        dirtyMap->EraseFinished(THostIndex{0}, {MakeKey(5)}, {});
+
+        // H1 and H2 never confirmed the write, so they are not erased. The
+        // restore barrier forgets the record, and only then the newer write
+        // may be erased.
+        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(5).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0:1:12;"
+            "H1:1:12;"
+            "H2:1:12;",
+            eraseHints.DebugPrint());
+    }
+
+    // A write rejected before any request is sent has no copy anywhere.
+    Y_UNIT_TEST(ShouldForgetWriteWithoutRequests)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->WriteFinished(MakeKey(5), range, TWriteHostsState{});
+
+        // The record does not stay and does not hold the PBuffer cleanup.
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+        UNIT_ASSERT(!dirtyMap->GetSafeBarrierForErase().has_value());
+    }
+
+    Y_UNIT_TEST(ShouldEraseConfirmedCopiesOfWriteWithoutQuorum)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        // H0 responded before the request timed out, H1 and H2 have not
+        // responded yet: the client got an error, but H0 holds a copy.
+        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        dirtyMap->WriteFinished(
+            MakeKey(5),
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakeHostMask(true, false, false, false, false),
+             .Confirmed = MakeHostMask(true, false, false, false, false)});
+
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+
+        // H1 and H2 have not responded to the write: nothing more is erased.
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+
+        // H1 responds OK. The erase is sent now, after the confirmation.
+        dirtyMap->OnBelatedWrite(
+            MakeKey(5),
+            MakeAnsweredHosts(
+                THostMask::MakeMask({THostIndex{1}}),
+                THostMask::MakeMask({THostIndex{1}})));
+        eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H1:1:5;", eraseHints.DebugPrint());
+        dirtyMap->EraseFinished(THostIndex{1}, {MakeKey(5)}, {});
+
+        // H2 is still silent.
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        // H2 responds with an error. That does not prove that nothing landed,
+        // and it does not make H2 eligible for erase.
+        dirtyMap->OnBelatedWrite(
+            MakeKey(5),
+            MakeAnsweredHosts(
+                THostMask::MakeMask({THostIndex{2}}),
+                THostMask{}));
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(5).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    // An error is not a confirmed write, so that host is not erased. A success
+    // that arrives before the barrier is committed is erased; a success that
+    // arrives after it is ignored, and recovery does not restore the copy.
+    Y_UNIT_TEST(ShouldCoverUnconfirmedHostByRestoreBarrier)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        // H0 confirmed the write. H1 and H2 have not responded yet.
+        dirtyMap->RegisterInflightWrite(MakeKey(5), range);
+        dirtyMap->WriteFinished(
+            MakeKey(5),
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakeHostMask(true, false, false, false, false),
+             .Confirmed = MakeHostMask(true, false, false, false, false)});
+
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;", eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(5).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        // H1's write lands before the barrier is committed: erase it.
+        dirtyMap->OnBelatedWrite(
+            MakeKey(5),
+            MakeAnsweredHosts(
+                THostMask::MakeMask({THostIndex{1}}),
+                THostMask::MakeMask({THostIndex{1}})));
+        eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H1:1:5;", eraseHints.DebugPrint());
+        dirtyMap->EraseFinished(THostIndex{1}, {MakeKey(5)}, {});
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+
+        // H2's write lands after the record was forgotten.
+        dirtyMap->OnBelatedWrite(
+            MakeKey(5),
+            MakeAnsweredHosts(
+                THostMask::MakeMask({THostIndex{2}}),
+                THostMask::MakeMask({THostIndex{2}})));
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+
+        dirtyMap->RestorePBuffer(MakeKey(5), range, THostIndex{2});
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldCoverDisabledHostWithHedgedWriteByRestoreBarrier)
+    {
+        auto config = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(config);
+        const auto key = MakeKey(5);
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto pending = THostMask::MakeOne(THostIndex{0});
+
+        dirtyMap->RegisterInflightWrite(key, range);
+        dirtyMap->WriteFinished(
+            key,
+            range,
+            {.Requested = MakePrimaryHosts(),
+             .WithCopy = MakePrimaryHosts(),
+             .Confirmed = MakePrimaryHosts().Exclude(pending)});
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT(dirtyMap->GetTargetRestoreBarrier() < key);
+
+        config.DisableHost(THostIndex{0});
+        dirtyMap->UpdateConfig(config, true);
+        UNIT_ASSERT(dirtyMap->MakeEraseHint(1).GetAllHints().empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT(key <= dirtyMap->GetTargetRestoreBarrier());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+
+        dirtyMap->OnBelatedWrite(key, MakeAnsweredHosts(pending, pending));
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedErase());
+    }
+
     Y_UNIT_TEST(ShouldKeepTotalPBufferCountersAfterRelease)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();
@@ -389,8 +841,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // After write, we should be able to get read hints (read from
         // confirmed PBuffers — hosts {0, 1, 2}).
@@ -405,7 +856,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->UpdateConfig(vchunkConfig, true);
 
         readHint = dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 10));
-        // WriteConfirmed mask is {0, 1, 2}; host 0 is disabled, so it is
+        // WriteHosts.WithCopy mask is {0, 1, 2}; host 0 is disabled, so it is
         // excluded from the read mask.
         UNIT_ASSERT_VALUES_EQUAL(
             "1:123{[H1,H2][10..19][0..9]};",
@@ -437,8 +888,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(124),
@@ -446,8 +896,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(124),
             TBlockRange16::WithLength(10, 10),
-            MakeHostMask(true, true, false, true, false),
-            MakeHostMask(true, true, false, true, false));
+            MakeAnsweredHosts(
+                MakeHostMask(true, true, false, true, false),
+                MakeHostMask(true, true, false, true, false)));
 
         // After write, we should be able to get read hints
         auto readHint =
@@ -515,8 +966,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         // WriteFinished should generate one inflight item
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
@@ -530,8 +980,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(124),
             TBlockRange16::WithLength(20, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         // Second writeFinished should generate one more inflight item
         UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
@@ -647,8 +1096,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // No inflight writes mean no safe barrier.
         UNIT_ASSERT(!dirtyMap->GetSafeBarrierForErase().has_value());
 
-        // A write counts towards the barrier from the moment it is registered
-        // (pending), before any PBuffer acknowledges it.
+        // A write counts towards the barrier from the moment it is
+        // registered (pending), before any PBuffer acknowledges it.
         dirtyMap->RegisterInflightWrite(MakeKey(123), range1);
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(123).Print(),
@@ -662,8 +1111,14 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // The lsn stays inflight through the written and flushed states, so the
         // barrier does not advance past a not-yet-erased write.
-        dirtyMap->WriteFinished(MakeKey(123), range1, requested, confirmed);
-        dirtyMap->WriteFinished(MakeKey(124), range2, requested, confirmed);
+        dirtyMap->WriteFinished(
+            MakeKey(123),
+            range1,
+            MakeAnsweredHosts(requested, confirmed));
+        dirtyMap->WriteFinished(
+            MakeKey(124),
+            range2,
+            MakeAnsweredHosts(requested, confirmed));
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(123).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
@@ -703,7 +1158,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
-    Y_UNIT_TEST(ShouldNotHoldSafeBarrierForSubQuorumWrite)
+    Y_UNIT_TEST(ShouldHoldSafeBarrierForSubQuorumWriteUntilRestoreBarrier)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();
         auto dirtyMap = MakeDirtyMap(vchunkConfig);
@@ -716,13 +1171,42 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(123).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
 
-        // A write that fails to reach a quorum of PBuffers drops its pending
-        // entry and stops holding the barrier.
+        // A write that fails to reach a quorum of PBuffers keeps holding the
+        // barrier: its copies are still on the PBuffers.
         dirtyMap->WriteFinished(
             MakeKey(123),
             range,
-            MakePrimaryHosts(),
-            MakeHostMask(true, true, false, false, false));   // 2 < quorum 3
+            MakeAnsweredHosts(
+                MakePrimaryHosts(),
+                // 2 < quorum 3
+                MakeHostMask(true, true, false, false, false)));
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(123).Print(),
+            dirtyMap->GetSafeBarrierForErase()->Print());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0:1:123;"
+            "H1:1:123;",
+            eraseHints.DebugPrint());
+
+        EraseAll(eraseHints, *dirtyMap);
+
+        // H2 responded with an error and is not erased by lsn. The record
+        // keeps holding the cleanup barrier until the restore barrier
+        // is committed.
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(123).Print(),
+            dirtyMap->GetSafeBarrierForErase()->Print());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(123).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT(!dirtyMap->GetSafeBarrierForErase().has_value());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
@@ -742,8 +1226,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             range,
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT(!flushHint.Empty());
@@ -775,8 +1258,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             range,
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT(!flushHint.Empty());
@@ -791,12 +1273,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->EraseFinished(THostIndex{2}, {}, {MakeKey(100)});
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
-        // The host gets disabled; the re-queued erase is confirmed on its
-        // behalf and the record leaves the inflight map.
+        // The host gets disabled: nothing is sent to it, the record waits
+        // for the barrier.
         vchunkConfig.DisableHost(2);
         dirtyMap->UpdateConfig(vchunkConfig, true);
         auto retryHints = dirtyMap->MakeEraseHint(1);
         UNIT_ASSERT(retryHints.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(100).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
 
         // The genuine response from the disabled host finally arrives.
@@ -832,8 +1322,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -888,8 +1377,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            requested);
+            MakeAnsweredHosts(requested, requested));
 
         // Finish flushes to every DDisk.
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -931,8 +1419,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -985,8 +1472,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1034,8 +1520,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1052,7 +1537,14 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             "H2:1:123;",
             eraseHints.DebugPrint());
         EraseAll(eraseHints, *dirtyMap);
-        // Should remove inflight items
+        // The copy on the disabled host 0 is left to the restore barrier.
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(123).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
@@ -1078,8 +1570,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
         // Range crosses readable prefix. Should be flushed to 3 enabled ddisks.
         dirtyMap->RegisterInflightWrite(
             MakeKey(124),
@@ -1087,8 +1578,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(124),
             TBlockRange16::WithLength(95, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
         // Range beyond readable prefix. Should be flushed to 3 enabled ddisks.
         // Because it overlaps 124, this record must be flushed after 124.
         dirtyMap->RegisterInflightWrite(
@@ -1097,8 +1587,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(125),
             TBlockRange16::WithLength(100, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         auto flushHint = dirtyMap->MakeFlushHint(3);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1130,15 +1619,13 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(20),
             range,
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(MakeKey(30), disjointRange);
         dirtyMap->WriteFinished(
             MakeKey(30),
             disjointRange,
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto hint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_C(
@@ -1154,8 +1641,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(10),
             range,
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         auto olderHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_C(
             olderHint.DebugPrint().find(":10[") != TString::npos,
@@ -1190,8 +1676,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->WriteFinished(
                 MakeKey(lsn),
                 writeRange,
-                MakePrimaryHosts(),
-                MakePrimaryHosts());
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
             FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
         };
         writeAndFlush(5, range);
@@ -1238,8 +1723,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_EQUAL(false, flushHint.Empty());
@@ -1277,8 +1761,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Flush hints should not be generated when DDisk is locked.
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -1418,8 +1901,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(0, 100),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1444,8 +1926,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(124),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // lsn 123 is post-flush (FromDDisk) over [0..99]; lsn 124 is in
         // PBuffer over [10..19]. The read should be split into three hints:
@@ -1509,8 +1990,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1518,8 +1998,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(30, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(0, 50));
@@ -1545,8 +2024,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 41),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1554,8 +2032,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(20, 11),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 41));
@@ -1573,8 +2050,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(300),
             TBlockRange16::WithLength(0, 50),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         readHint = dirtyMap->MakeReadHint(TBlockRange16::WithLength(5, 40));
 
         UNIT_ASSERT_VALUES_EQUAL(1, readHint.RangeHints.size());
@@ -1594,8 +2070,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 21),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1603,8 +2078,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(25, 21),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 36));
@@ -1627,8 +2101,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 41),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(150),
@@ -1636,8 +2109,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(150),
             TBlockRange16::WithLength(20, 21),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1645,8 +2117,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(30, 6),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 41));
@@ -1672,8 +2143,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 10));
@@ -1695,8 +2165,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 100),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1704,8 +2173,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(10, 40),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(0, 100));
@@ -1731,8 +2199,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap->WriteFinished(
                 MakeKey(i),
                 TBlockRange16::WithLength(i, 1),
-                MakePrimaryHosts(),
-                MakePrimaryHosts());
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         }
 
         auto readHint =
@@ -1766,8 +2233,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 21),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1775,8 +2241,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(25, 21),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(300),
@@ -1784,8 +2249,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(300),
             TBlockRange16::WithLength(40, 21),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 51));
@@ -1809,8 +2273,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 6),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1818,8 +2281,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(25, 6),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(300),
@@ -1827,8 +2289,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(300),
             TBlockRange16::WithLength(45, 6),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(0, 61));
@@ -1856,8 +2317,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 91),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(200),
@@ -1865,8 +2325,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(20, 6),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(300),
@@ -1874,8 +2333,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(300),
             TBlockRange16::WithLength(40, 6),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         dirtyMap->RegisterInflightWrite(
             MakeKey(400),
@@ -1883,8 +2341,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(400),
             TBlockRange16::WithLength(70, 6),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         auto readHint =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 91));
@@ -1913,12 +2370,14 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 41),
-            MakePrimaryHosts(),
-            MakeHostMask(true, true, false, false, false));
+            MakeAnsweredHosts(
+                MakePrimaryHosts(),
+                MakeHostMask(true, true, false, false, false)));
 
-        // write result with no quorum is skipped
+        // The record without quorum is kept until its copies are erased, but
+        // it is invisible to reads.
         UNIT_ASSERT_VALUES_EQUAL(
-            inflightCounterBeforeWrite,
+            inflightCounterBeforeWrite + 1,
             dirtyMap->GetInflightCount());
 
         auto readHint =
@@ -1935,8 +2394,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(10, 41),
-            MakePrimaryHosts(),
-            MakeHostMask(true, true, true, false, false));
+            MakeAnsweredHosts(
+                MakePrimaryHosts(),
+                MakeHostMask(true, true, true, false, false)));
         auto readHint1 =
             dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 41));
         UNIT_ASSERT_VALUES_EQUAL(1, readHint1.RangeHints.size());
@@ -1968,8 +2428,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         readHint = dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 10));
         UNIT_ASSERT_VALUES_EQUAL(
@@ -1989,8 +2448,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         // Second write overlaps and is pending.
         dirtyMap->RegisterInflightWrite(
@@ -2010,8 +2468,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
 
         readHint = dirtyMap->MakeReadHint(TBlockRange16::WithLength(10, 10));
         UNIT_ASSERT_VALUES_EQUAL(
@@ -2019,7 +2476,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             readHint.DebugPrint());
     }
 
-    Y_UNIT_TEST(ShouldEraseDisabledHostsAutomatically)
+    Y_UNIT_TEST(ShouldLeaveDisabledHostToRestoreBarrier)
     {
         auto vchunkConfig = MakeTestVChunkConfig();
         auto dirtyMap = MakeDirtyMap(vchunkConfig);
@@ -2033,8 +2490,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         // Flush all hosts.
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -2052,9 +2508,251 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             eraseHints.DebugPrint());
         EraseAll(eraseHints, *dirtyMap);
 
-        // The disabled host's erase was auto-confirmed, so inflight should be
-        // clear.
+        // The disabled host's copy is left to the restore barrier: the record
+        // stays until the restore barrier is persisted.
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(123).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+        UNIT_ASSERT_VALUES_EQUAL(true, dirtyMap->NeedPersist());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldSkipRestoredCopiesBelowRestoreBarrier)
+    {
+        const auto vchunkConfig = MakeTestVChunkConfig();
+
+        TDirtyMapStateProto state;
+        state.MutableRestoreBarrier()->SetGeneration(MakeKey(5).Generation);
+        state.MutableRestoreBarrier()->SetLsn(MakeKey(5).Lsn);
+        auto dirtyMap = std::make_shared<TBlocksDirtyMap>(
+            CreateArenaAllocatorPool(),
+            vchunkConfig,
+            true,
+            state,
+            DefaultBlockSize,
+            GetVChunkBlockCount(DefaultBlockSize, DefaultVChunkSize));
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+
+        // Copies at or below the restore barrier are garbage and are not
+        // restored.
+        dirtyMap->RestorePBuffer(MakeKey(4), range, THostIndex{0});
+        dirtyMap->RestorePBuffer(MakeKey(5), range, THostIndex{2});
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+
+        // A copy above the restore barrier is restored as usual.
+        dirtyMap->RestorePBuffer(MakeKey(6), range, THostIndex{0});
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldNotRaiseRestoreBarrierAboveUnflushedRecord)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto otherRange = TBlockRange16::WithLength(100, 10);
+
+        // lsn 3 is pending: its data may live only in PBuffers.
+        dirtyMap->RegisterInflightWrite(MakeKey(3), range);
+
+        // lsn 5 is written and flushed, then H2 gets disabled before the
+        // erase: its copy is left to the restore barrier.
+        dirtyMap->RegisterInflightWrite(MakeKey(5), otherRange);
+        dirtyMap->WriteFinished(
+            MakeKey(5),
+            otherRange,
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        FlushAll(dirtyMap->MakeFlushHint(1), *dirtyMap);
+        vchunkConfig.DisableHost(2);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        auto eraseHints = dirtyMap->MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL("H0:1:5;H1:1:5;", eraseHints.DebugPrint());
+        EraseAll(eraseHints, *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
+
+        // A barrier over lsn 5 would drop lsn 3 on restore: no target yet.
+        UNIT_ASSERT_VALUES_EQUAL(
+            TPBufferKey{}.Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        // lsn 3 got no quorum. It is discarded, so it does not block the
+        // barrier, and it stays until its copies are erased.
+        dirtyMap->WriteFinished(
+            MakeKey(3),
+            range,
+            MakeAnsweredHosts(
+                MakePrimaryHosts(),
+                MakeHostMask(true, false, false, false, false)));
+        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(5).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldCoalesceTargetRestoreBarriers)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto otherRange = TBlockRange16::WithLength(100, 10);
+
+        for (const auto [lsn, r]: {std::pair{5, range}, {7, otherRange}}) {
+            dirtyMap->RegisterInflightWrite(MakeKey(lsn), r);
+            dirtyMap->WriteFinished(
+                MakeKey(lsn),
+                r,
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        }
+        FlushAll(dirtyMap->MakeFlushHint(2), *dirtyMap);
+
+        // H2 is disabled before the erase: both records wait for the restore
+        // barrier.
+        vchunkConfig.DisableHost(2);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
+
+        // One target covers both.
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(7).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldApplyPersistedRestoreBarrierBelowTarget)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto otherRange = TBlockRange16::WithLength(100, 10);
+
+        for (const auto [lsn, r]: {std::pair{5, range}, {7, otherRange}}) {
+            dirtyMap->RegisterInflightWrite(MakeKey(lsn), r);
+            dirtyMap->WriteFinished(
+                MakeKey(lsn),
+                r,
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        }
+        FlushAll(dirtyMap->MakeFlushHint(2), *dirtyMap);
+
+        // A read holds lsn 7, so only lsn 5 goes under the target.
+        dirtyMap->LockPBuffer(MakeKey(7));
+        vchunkConfig.DisableHost(2);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        const ui32 generation = dirtyMap->GetCurrentGeneration();
+        const TPBufferKey barrier = dirtyMap->GetTargetRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(MakeKey(5).Print(), barrier.Print());
+
+        // The target moves while the persist of lsn 5 is in flight.
+        dirtyMap->UnlockPBuffer(MakeKey(7));
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(7).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
+
+        // The older persist covers lsn 5 only.
+        dirtyMap->StatePersisted(generation, barrier);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+    }
+
+    Y_UNIT_TEST(ShouldForgetRecordCoveredByPersistedRestoreBarrier)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto otherRange = TBlockRange16::WithLength(100, 10);
+
+        for (const auto [lsn, r]: {std::pair{5, range}, {7, otherRange}}) {
+            dirtyMap->RegisterInflightWrite(MakeKey(lsn), r);
+            dirtyMap->WriteFinished(
+                MakeKey(lsn),
+                r,
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        }
+        FlushAll(dirtyMap->MakeFlushHint(2), *dirtyMap);
+
+        // A read holds lsn 5, the barrier goes over it and covers lsn 7 only.
+        dirtyMap->LockPBuffer(MakeKey(5));
+        vchunkConfig.DisableHost(2);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(7).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+
+        // lsn 5 becomes coverable under the persisted barrier and leaves.
+        dirtyMap->UnlockPBuffer(MakeKey(5));
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedPersist());
+    }
+
+    Y_UNIT_TEST(ShouldRaiseRestoreBarrierUpToUnflushedRecord)
+    {
+        auto vchunkConfig = MakeTestVChunkConfig();
+        auto dirtyMap = MakeDirtyMap(vchunkConfig);
+
+        const auto range = TBlockRange16::WithLength(10, 10);
+        const auto otherRange = TBlockRange16::WithLength(100, 10);
+
+        for (const auto [lsn, r]: {std::pair{3, range}, {7, otherRange}}) {
+            dirtyMap->RegisterInflightWrite(MakeKey(lsn), r);
+            dirtyMap->WriteFinished(
+                MakeKey(lsn),
+                r,
+                MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
+        }
+        FlushAll(dirtyMap->MakeFlushHint(2), *dirtyMap);
+
+        // lsn 5 is pending: its data may live only in PBuffers.
+        dirtyMap->RegisterInflightWrite(
+            MakeKey(5),
+            TBlockRange16::WithLength(200, 10));
+
+        vchunkConfig.DisableHost(2);
+        dirtyMap->UpdateConfig(vchunkConfig, true);
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+
+        // lsn 7 waits for lsn 5, lsn 3 goes under the target.
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(3).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap->GetInflightCount());
     }
 
     Y_UNIT_TEST(ShouldHandleSafeBarrierWithPendingWrite)
@@ -2065,7 +2763,8 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // No writes yet — no barrier.
         UNIT_ASSERT(!dirtyMap->GetSafeBarrierForErase().has_value());
 
-        // Pending write holds the barrier from the moment of registration.
+        // Pending write holds the barrier from the moment of
+        // registration.
         dirtyMap->RegisterInflightWrite(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10));
@@ -2081,12 +2780,26 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeKey(100).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
 
-        // Completing write 100 with sub-quorum drops it.
+        // Completing write 100 without quorum keeps it until the confirmed
+        // copies are erased and the restore barrier is committed. H2 responded
+        // with an error and is not erased by lsn, so the cleanup barrier
+        // stays on this record.
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
-            MakePrimaryHosts(),
-            MakeHostMask(true, true, false, false, false));
+            MakeAnsweredHosts(
+                MakePrimaryHosts(),
+                MakeHostMask(true, true, false, false, false)));
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(100).Print(),
+            dirtyMap->GetSafeBarrierForErase()->Print());
+        EraseAll(dirtyMap->MakeEraseHint(1), *dirtyMap);
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(100).Print(),
+            dirtyMap->GetSafeBarrierForErase()->Print());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(200).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
@@ -2095,8 +2808,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(200),
             TBlockRange16::WithLength(20, 10),
-            MakePrimaryHosts(),
-            MakePrimaryHosts());
+            MakeAnsweredHosts(MakePrimaryHosts(), MakePrimaryHosts()));
         UNIT_ASSERT_VALUES_EQUAL(
             MakeKey(200).Print(),
             dirtyMap->GetSafeBarrierForErase()->Print());
@@ -2116,8 +2828,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
@@ -2164,7 +2875,14 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Erase should only cover hosts that still have write data (0 and 2).
         UNIT_ASSERT_VALUES_EQUAL("H0:1:123;H2:1:123;", eraseHints.DebugPrint());
         EraseAll(eraseHints, *dirtyMap);
-        // Inflight should be fully cleaned up.
+        // The copy on the evacuated host 1 is left to the restore barrier.
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(123).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
@@ -2182,8 +2900,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         // Flush all hosts.
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -2207,11 +2924,22 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Inflight item still present — host 1 erase pending.
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
-        // Evacuate host 1
+        // Evacuate host 1: its erase in flight may never answer, so it does
+        // not hold the record. The copy is left to the restore barrier.
         vchunkConfig.EvacuateHost(1);
         dirtyMap->UpdateConfig(vchunkConfig, true);
+        UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(123).Print(),
+            dirtyMap->GetTargetRestoreBarrier().Print());
 
-        // The inflight item should be fully erased and removed from the map.
+        dirtyMap->StatePersisted(
+            dirtyMap->GetCurrentGeneration(),
+            dirtyMap->GetTargetRestoreBarrier());
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
+
+        // The late erase answer from the evacuated host is ignored.
+        dirtyMap->EraseFinished(THostIndex{1}, {MakeKey(123)}, {});
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap->GetInflightCount());
     }
 
@@ -2229,8 +2957,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         // Verify all 3 primary hosts have byte counters.
         for (THostIndex h: MakePrimaryHosts()) {
@@ -2275,8 +3002,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_EQUAL(false, flushHint.Empty());
@@ -2328,7 +3054,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Host 0 is evacuated after the write is registered but before the
         // write response arrives. EvacuateHost disables host 0 and demotes it
         // out of the DDisk set (promoting host 3 as replacement). The write is
-        // still pending (WriteRequested is empty), so UpdateConfig's
+        // still pending (WriteHosts.Requested is empty), so UpdateConfig's
         // RemoveHosts is a no-op and the inflight item survives.
         vchunkConfig.EvacuateHost(0);
         dirtyMap->UpdateConfig(vchunkConfig, true);
@@ -2339,8 +3065,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         // Quorum is still held by the two remaining hosts, so the inflight item
         // survives.
@@ -2395,8 +3120,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            confirmed);
+            MakeAnsweredHosts(requested, confirmed));
 
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
@@ -2605,8 +3329,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            requested);
+            MakeAnsweredHosts(requested, requested));
 
         // Flush all DDisks; H3's Behind field changes → generation increments.
         auto flushHint = dirtyMap->MakeFlushHint(1);
@@ -2626,7 +3349,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(5, state.DDiskStatesSize());
 
         // StatePersisted() resets the persist flag.
-        dirtyMap->StatePersisted(gen);
+        dirtyMap->StatePersisted(gen, dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedPersist());
 
         // Persisted Behind state no longer blocks erase.
@@ -2663,8 +3386,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         source->WriteFinished(
             MakeKey(100),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            requested);
+            MakeAnsweredHosts(requested, requested));
 
         // Flush all DDisks so H3's Behind field drops the flushed range.
         auto flushHint = source->MakeFlushHint(1);
@@ -2742,7 +3464,10 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const auto range = TBlockRange16::WithLength(10, 10);
         const auto requested = MakePrimaryHosts();
         dirtyMap->RegisterInflightWrite(pBufferKey, range);
-        dirtyMap->WriteFinished(pBufferKey, range, requested, requested);
+        dirtyMap->WriteFinished(
+            pBufferKey,
+            range,
+            MakeAnsweredHosts(requested, requested));
 
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedPersist());
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->MakeFlushHint(1).Empty());
@@ -2797,8 +3522,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         dirtyMap->WriteFinished(
             MakeKey(123),
             TBlockRange16::WithLength(10, 10),
-            requested,
-            requested);
+            MakeAnsweredHosts(requested, requested));
 
         auto flushHint = dirtyMap->MakeFlushHint(1);
         UNIT_ASSERT_EQUAL(false, flushHint.Empty());
@@ -2817,7 +3541,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap->GetInflightCount());
 
         // Persist generation 1.
-        dirtyMap->StatePersisted(1);
+        dirtyMap->StatePersisted(1, dirtyMap->GetTargetRestoreBarrier());
         UNIT_ASSERT_VALUES_EQUAL(false, dirtyMap->NeedPersist());
 
         // Can erase since red blocks persisted.

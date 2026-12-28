@@ -1,4 +1,4 @@
-PROGRAM()
+G_BENCHMARK()
 
 PEERDIR(
     yql/essentials/minikql/comp_nodes/llvm16
@@ -12,5 +12,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     mt_param.cpp
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

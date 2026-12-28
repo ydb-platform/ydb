@@ -27,19 +27,19 @@ class TBoardReplicaPublishActor : public TActorBootstrapped<TBoardReplicaPublish
     void Cleanup() {
         Send(Replica, new TEvStateStorage::TEvReplicaBoardCleanup(ClusterStateGeneration, ClusterStateGuid));
         if (Replica.NodeId() != SelfId().NodeId())
-            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), new TEvents::TEvUnsubscribe());
+            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         PassAway();
     }
 
     void NotAvailable() {
-        Send(PublishActor, new TEvStateStorage::TEvPublishActorGone(Replica));
+        Send(PublishActor, NActors::NewEvent<TEvStateStorage::TEvPublishActorGone>(Replica));
         PassAway();
     }
 
     void NotAvailableUnsubscribe() {
         if (Replica.NodeId() != SelfId().NodeId())
-            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), new TEvents::TEvUnsubscribe());
-        Send(PublishActor, new TEvents::TEvGone());
+            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
+        Send(PublishActor, NActors::NewEvent<TEvStateStorage::TEvPublishActorGone>(Replica));
         PassAway();
     }
 
@@ -59,11 +59,10 @@ public:
     {}
 
     void Bootstrap() {
-        // Note: we don't track delivery, and instead treat undelivery as some
-        // form of silent "permanent" failure, waiting for disconnection. On
-        // disconnection we assume the node may be restarted with a new
-        // configuration and the actor become valid.
-        Send(Replica, new TEvStateStorage::TEvReplicaBoardPublish(Path, Payload, 0, true, PublishActor, ClusterStateGeneration, ClusterStateGuid), IEventHandle::FlagSubscribeOnSession, ++Round);
+        Send(Replica,
+            new TEvStateStorage::TEvReplicaBoardPublish(Path, Payload, 0, true, PublishActor, ClusterStateGeneration, ClusterStateGuid),
+            IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
+            ++Round);
 
         Become(&TThis::StatePublish);
     }
@@ -73,6 +72,7 @@ public:
             cFunc(TEvents::TEvPoisonPill::EventType, Cleanup);
             cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, NotAvailable); // no cleanup on node disconnect
             cFunc(TEvStateStorage::TEvReplicaShutdown::EventType, NotAvailableUnsubscribe);
+            cFunc(TEvents::TEvUndelivered::EventType, NotAvailableUnsubscribe);
         }
     }
 };
@@ -211,7 +211,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
 
             if (now - retryState.LastRetryAt < GetCurrentDelay(retryState)) {
                 auto at = retryState.LastRetryAt + GetRetryDelay(retryState);
-                Schedule(at - now, new TEvPrivate::TEvRetryPublishActor(replica));
+                Schedule(at - now, NActors::NewEvent<TEvPrivate::TEvRetryPublishActor>(replica));
                 return;
             }
 
@@ -231,7 +231,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
             auto delay = TDuration::Seconds(2);
             delay *= AppData()->RandomProvider->Uniform(50, 200);
             delay /= 100;
-            Schedule(delay, new TEvPrivate::TEvRetryPublishActor(replica));
+            Schedule(delay, NActors::NewEvent<TEvPrivate::TEvRetryPublishActor>(replica));
             return;
        }
 
@@ -271,7 +271,7 @@ public:
 
     void Bootstrap() {
         const TActorId proxyId = MakeStateStorageProxyID();
-        Send(proxyId, new TEvStateStorage::TEvResolveBoard(Path, true), IEventHandle::FlagTrackDelivery);
+        Send(proxyId, NActors::NewEvent<TEvStateStorage::TEvResolveBoard>(Path, true), IEventHandle::FlagTrackDelivery);
 
         Become(&TThis::StateResolve);
     }

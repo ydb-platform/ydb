@@ -1,7 +1,6 @@
 #include "keyvalue_flat_impl.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
-#include <ydb/core/util/stlog.h>
 
 namespace NKikimr {
 namespace NKeyValue {
@@ -197,6 +196,11 @@ public:
 
         CheckYellow(ev->Get()->StatusFlags, newGroupId);
 
+        if (!YellowStopChannels.empty()) {
+            ReplyYellowStop();
+            return;
+        }
+
         ReplySuccess();
     }
 
@@ -210,6 +214,13 @@ public:
     void ReplyNodata() {
         Send(KeyValueActorId, new TEvKeyValue::TEvBlobCopied(
             TEvKeyValue::TEvBlobCopied::EResult::NODATA, BlobId, NewBlobId, RequestUid,
+            std::move(YellowMoveChannels), std::move(YellowStopChannels)));
+        PassAway();
+    }
+
+    void ReplyYellowStop() {
+        Send(KeyValueActorId, new TEvKeyValue::TEvBlobCopied(
+            TEvKeyValue::TEvBlobCopied::EResult::YELLOW_STOP, BlobId, NewBlobId, RequestUid,
             std::move(YellowMoveChannels), std::move(YellowStopChannels)));
         PassAway();
     }

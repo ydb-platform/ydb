@@ -132,10 +132,12 @@ Y_UNIT_TEST(SpillingPragmaParseError) {
     UNIT_ASSERT_VALUES_EQUAL_C(planres.GetStatus(), EStatus::GENERIC_ERROR, planres.GetIssues().ToString());
 }
 
-Y_UNIT_TEST_TWIN(SpillingInRuntimeNodes, EnabledSpilling) {
+Y_UNIT_TEST_QUAD(SpillingInRuntimeNodes, EnabledSpilling, EnableComputeSchedulerMemory) {
     double reasonableTreshold = EnabledSpilling ? 0.01 : 100;
     Cerr << "cwd: " << NFs::CurrentWorkingDirectory() << Endl;
-    TKikimrRunner kikimr(AppCfgLowComputeLimits(reasonableTreshold));
+    auto appCfg = AppCfgLowComputeLimits(reasonableTreshold);
+    appCfg.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
+    TKikimrRunner kikimr(appCfg);
 
     auto db = kikimr.GetQueryClient();
 
@@ -160,9 +162,40 @@ Y_UNIT_TEST_TWIN(SpillingInRuntimeNodes, EnabledSpilling) {
     }
 }
 
-Y_UNIT_TEST(HandleErrorsCorrectly) {
+Y_UNIT_TEST(AggregateListDistinctSpilling) {
+    auto config = AppCfgLowComputeLimits(0.001);
+    config.MutableTableServiceConfig()->SetEnableNewRBO(false);
+    TKikimrRunner kikimr(config);
+    auto db = kikimr.GetQueryClient();
+    const auto write = db.ExecuteQuery(R"(
+        REPLACE INTO `/Root/KeyValue` (Key, Value) VALUES (3u, "One"), (4u, NULL)
+    )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+    UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+
+    TKqpCounters counters(kikimr.GetTestServer().GetRuntime()->GetAppData().Counters);
+    const auto writes = counters.ComputeSpilling.WriteBlobs->Val();
+    const auto reads = counters.ComputeSpilling.ReadBlobs->Val();
+    const auto result = db.ExecuteQuery(R"(
+        PRAGMA ydb.UseDqHashCombine = "true";
+        PRAGMA ydb.UseDqHashAggregate = "true";
+        PRAGMA ydb.OptUseFinalizeByKey = "true";
+        SELECT ListSort(AGGREGATE_LIST_DISTINCT(Value)), COUNT(*),
+               ListLength(AGGREGATE_LIST_DISTINCT((Value, Key))),
+               ListLength(AGGREGATE_LIST_DISTINCT(IF(Key > 7u, Value))),
+               ListSort(AGGREGATE_LIST_DISTINCT(COALESCE(CAST(Value AS Utf8), "One"u)))
+        FROM `/Root/KeyValue` GROUP BY (Key < 10u) AS k
+    )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    CompareYson(R"([[["One";"Two"];4u;4u;0u;["One";"Two"]]])", FormatResultSetYson(result.GetResultSet(0)));
+    UNIT_ASSERT(counters.ComputeSpilling.WriteBlobs->Val() > writes);
+    UNIT_ASSERT(counters.ComputeSpilling.ReadBlobs->Val() > reads);
+}
+
+Y_UNIT_TEST_TWIN(HandleErrorsCorrectly, EnableComputeSchedulerMemory) {
     Cerr << "cwd: " << NFs::CurrentWorkingDirectory() << Endl;
-    TKikimrRunner kikimr(AppCfgLowComputeLimits(0.01, true, true));
+    auto appCfg = AppCfgLowComputeLimits(0.01, true, true);
+    appCfg.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
+    TKikimrRunner kikimr(appCfg);
 
     auto db = kikimr.GetQueryClient();
 
@@ -329,11 +362,12 @@ Y_UNIT_TEST(WideSortSpillingPragmaParseError) {
     UNIT_ASSERT_VALUES_EQUAL_C(planres.GetStatus(), EStatus::GENERIC_ERROR, planres.GetIssues().ToString());
 }
 
-Y_UNIT_TEST_TWIN(WideSortSpillingInRuntimeNodes, EnabledSpilling) {
+Y_UNIT_TEST_QUAD(WideSortSpillingInRuntimeNodes, EnabledSpilling, EnableComputeSchedulerMemory) {
     double reasonableTreshold = EnabledSpilling ? 0.01 : 100;
     Cerr << "cwd: " << NFs::CurrentWorkingDirectory() << Endl;
     auto appCfg = AppCfgLowComputeLimits(reasonableTreshold);
     appCfg.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(true);
+    appCfg.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
     TKikimrRunner kikimr(appCfg);
 
     auto db = kikimr.GetQueryClient();

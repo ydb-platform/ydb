@@ -2,6 +2,8 @@
 
 #include "kqp_compute_actor_impl.h"
 
+#include <ydb/core/kqp/tracing/kqp_task_rendering.h>
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/services/udf_store/wasm/query_compartment_scope.h>
@@ -16,16 +18,17 @@ bool TKqpComputeActor::IsDebugLogEnabled(const TActorSystem* actorSystem) {
 }
 
 TKqpComputeActor::TKqpComputeActor(
-    const TActorId& executerId, ui64 txId, NDqProto::TDqTask* task, IDqAsyncIoFactory::TPtr asyncIoFactory,
+    const TActorId& executerId, ui64 txId, TDqTaskSettings&& task, IDqAsyncIoFactory::TPtr asyncIoFactory,
     const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
-    NWilson::TTraceId traceId, TIntrusivePtr<NActors::TProtoArenaHolder> arena,
+    NWilson::TTraceId traceId,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup, const TGUCSettings::TPtr& GUCSettings,
     NScheduler::TSchedulableOptions schedulableOptions,
     NKikimrConfig::TTableServiceConfig::EBlockTrackingMode mode,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     const TString& database
 )
-    : TBase(std::move(schedulableOptions), executerId, txId, task, std::move(asyncIoFactory), AppData()->FunctionRegistry, settings, memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /*taskCounters = */ nullptr, std::move(traceId), std::move(arena), GUCSettings)
+    : TBase(std::move(schedulableOptions), executerId, txId, std::move(task), std::move(asyncIoFactory), AppData()->FunctionRegistry,
+        settings, memoryLimits, /* ownMemoryQuota = */ true, /* passExceptions = */ true, /*taskCounters = */ nullptr, std::move(traceId), GUCSettings)
     , ComputeCtx(settings.StatsMode)
     , FederatedQuerySetup(federatedQuerySetup)
     , BlockTrackingMode(mode)
@@ -34,24 +37,26 @@ TKqpComputeActor::TKqpComputeActor(
     , Database(database)
 {
     ComputeCtx.SetQueryContext(Database, UserToken);
+    ComputeCtx.SetCheckpointContext(CheckpointContext);
     InitializeTask();
     if (GetTask().GetMeta().Is<NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta>()) {
         Meta.ConstructInPlace();
         YQL_ENSURE(GetTask().GetMeta().UnpackTo(Meta.Get()), "Invalid task meta: " << GetTask().GetMeta().DebugString());
         YQL_ENSURE(Meta->GetReads().size() == 1);
-        YQL_ENSURE(!Meta->GetReads()[0].GetKeyRanges().empty());
         YQL_ENSURE(!Meta->GetTable().GetSysViewInfo().empty() || Meta->GetTable().HasSysViewInfo());
     }
+
+    TTaskTraceDescription::Annotate(ComputeActorSpan, *GetTask().GetTask());
+    ComputeActorSpan.Attribute("ydb.actor.type", TString("TKqpComputeActor"));
 }
 
 void TKqpComputeActor::DoBootstrap() {
     const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
 
-    const auto& taskParams = GetTask().GetTaskParams();
-    if (const auto it = taskParams.find(TString(NUdfStore::NWasm::WasmUdfModulesTaskParam)); it != taskParams.end()) {
+    if (const auto* modules = GetTask().FindTaskParam(NUdfStore::NWasm::WasmUdfModulesTaskParam)) {
         try {
             WasmQueryCompartment_.emplace(
-                NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(it->second),
+                NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(*modules),
                 GetAllocatorPtr());
         } catch (const std::exception& e) {
             ErrorFromIssue(TIssuesIds::DEFAULT_ERROR, TStringBuilder()
@@ -93,9 +98,7 @@ void TKqpComputeActor::DoBootstrap() {
     settings.OptLLVM = (GetTask().HasUseLlvm() && GetTask().GetUseLlvm()) ? "--compile-options=disable-opt" : "OFF";
     settings.UseCacheForLLVM = AppData()->FeatureFlags.GetEnableLLVMCache();
 
-    for (const auto& [paramsName, paramsValue] : GetTask().GetTaskParams()) {
-        settings.TaskParams[paramsName] = paramsValue;
-    }
+    GetTask().CopyTaskParamsTo(settings.TaskParams);
 
     for (const auto& [paramsName, paramsValue] : GetTask().GetSecureParams()) {
         settings.SecureParams[paramsName] = paramsValue;
@@ -121,7 +124,8 @@ void TKqpComputeActor::DoBootstrap() {
         actorSystem->Send(selfId, new TEvDq::TEvAbortExecution(NYql::NDqProto::StatusIds::INTERNAL_ERROR, error));
     };
     try {
-        PrepareTaskRunner(TKqpTaskRunnerExecutionContext(std::get<ui64>(TxId), RuntimeSettings.UseSpilling, ArrayBufferMinFillPercentage, std::move(wakeupCallback), std::move(errorCallback)));
+        PrepareTaskRunner(TKqpTaskRunnerExecutionContext(std::get<ui64>(TxId), RuntimeSettings.UseSpilling,
+            ArrayBufferMinFillPercentage, std::move(wakeupCallback), std::move(errorCallback), ComputeCtx, selfId));
     } catch (const NMiniKQL::TKqpEnsureFail& e) {
         ErrorFromIssue((TIssuesIds::EIssueCode) e.GetCode(), e.GetMessage());
         return;
@@ -193,6 +197,7 @@ STFUNC(TKqpComputeActor::StateFunc) {
             hFunc(TEvKqpCompute::TEvScanInitActor, HandleExecute);
             hFunc(TEvKqpCompute::TEvScanData, HandleExecute);
             hFunc(TEvKqpCompute::TEvScanError, HandleExecute);
+            hFunc(TEvKqpCompute::TEvScanWarning, HandleExecute);
             default:
                 BaseStateFuncBody(ev);
         }
@@ -237,6 +242,10 @@ void TKqpComputeActor::PollSources(ui64 prevFreeSpace) {
 }
 
 void TKqpComputeActor::FillExtraStats(NDqProto::TDqComputeActorStats* dst, bool last) {
+    if (last) {
+        AddKqpTaskTraceAttributes(ComputeActorSpan, *dst,
+            RuntimeSettings.StatsMode >= NYql::NDqProto::DQ_STATS_MODE_FULL);
+    }
     if (last && SysViewActorId && ScanData && dst->TasksSize() > 0) {
         YQL_ENSURE(dst->TasksSize() == 1);
 
@@ -363,6 +372,12 @@ void TKqpComputeActor::HandleExecute(TEvKqpCompute::TEvScanError::TPtr& ev) {
     ReportStateAndMaybeDie(YdbStatusToDqStatus(status, EStatusCompatibilityLevel::WithUnauthorized), issues);
 }
 
+void TKqpComputeActor::HandleExecute(TEvKqpCompute::TEvScanWarning::TPtr& ev) {
+    YDB_LOG_WARN_COMP(NKikimrServices::KQP_COMPUTE, "Got system view scan warning",
+        {"logPrefix", this->LogPrefix},
+        {"issues", ev->Get()->Issues.ToOneLineString()});
+}
+
 ui64 TKqpComputeActor::CalculateFreeSpace() const {
     YQL_ENSURE(ScanData);
     const auto storedBytes = ScanData->GetStoredBytes();
@@ -370,10 +385,10 @@ ui64 TKqpComputeActor::CalculateFreeSpace() const {
     return channelBufferSize > storedBytes ? channelBufferSize - storedBytes : 0;
 }
 
-IActor* CreateKqpComputeActor(const TActorId& executerId, ui64 txId, NDqProto::TDqTask* task,
+IActor* CreateKqpComputeActor(const TActorId& executerId, ui64 txId, TDqTaskSettings&& task,
     IDqAsyncIoFactory::TPtr asyncIoFactory,
     const TComputeRuntimeSettings& settings, const TComputeMemoryLimits& memoryLimits,
-    NWilson::TTraceId traceId, TIntrusivePtr<NActors::TProtoArenaHolder> arena,
+    NWilson::TTraceId traceId,
     const std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
     const TGUCSettings::TPtr& GUCSettings,
     NScheduler::TSchedulableOptions schedulableOptions,
@@ -381,8 +396,8 @@ IActor* CreateKqpComputeActor(const TActorId& executerId, ui64 txId, NDqProto::T
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     const TString& database
 ) {
-    return new TKqpComputeActor(executerId, txId, task, std::move(asyncIoFactory),
-        settings, memoryLimits, std::move(traceId), std::move(arena), federatedQuerySetup, GUCSettings, std::move(schedulableOptions), mode, std::move(userToken), database);
+    return new TKqpComputeActor(executerId, txId, std::move(task), std::move(asyncIoFactory),
+        settings, memoryLimits, std::move(traceId), federatedQuerySetup, GUCSettings, std::move(schedulableOptions), mode, std::move(userToken), database);
 }
 
 } // namespace NKikimr::NKqp

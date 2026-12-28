@@ -37,6 +37,11 @@ public:
         SetYsonStringBufs(std::move(ysonStringBufs));
     }
 
+    void Flush()
+    {
+        YsonWriter_.Flush();
+    }
+
     void OnMyStringScalar(TStringBuf /*value*/) override
     {
         YT_ABORT();
@@ -92,7 +97,7 @@ public:
     {
         YsonWriter_.OnKeyedItem(key);
         PathStack_.Pop();
-        PathStack_.Push(std::string{key});
+        PathStack_.Push(key);
         auto path = PathStack_.GetPath();
         auto it = PathToIndex_.find(path);
         if (it != PathToIndex_.end()) {
@@ -121,7 +126,7 @@ private:
     const std::vector<NYPath::TYPath> Paths_;
     const THashMap<NYPath::TYPath, ui64> PathToIndex_;
 
-    TYsonWriter YsonWriter_;
+    TBufferedYsonWriter YsonWriter_;
     NYPath::TYPathStack PathStack_;
     std::vector<TYsonStringBuf> YsonStringBufs_;
 
@@ -187,6 +192,7 @@ TYsonString MergeYsonStrings(
     TStdStringOutput outputStream{result};
     TYsonStringMerger merger(&outputStream, std::move(paths), std::move(ysonStringBufs), format);
     NYTree::VisitTree(rootNode, &merger, /*stable*/ true);
+    merger.Flush();
     return TYsonString{result, EYsonType::Node};
 }
 

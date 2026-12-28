@@ -123,8 +123,8 @@ class TFlatLocalMiniKQL : public NTabletFlatExecutor::ITransaction {
             }
 
             TAlignedPagePoolCounters counters(appData->Counters, "local_tx");
-            TScopedAlloc alloc(__LOCATION__, counters, appData->FunctionRegistry->SupportsSizedAllocators());
-            TTypeEnvironment typeEnv(alloc);
+            TScopedAlloc alloc(__LOCATION__, counters);
+            TTypeEnvironment typeEnv(alloc, /*voidWithEffects=*/true);
             auto future = ConvertToMiniKQL(expr, appData->FunctionRegistry, &typeEnv, nullptr);
             future.Wait();
             NYql::TConvertResult compileResult = future.GetValue();
@@ -156,8 +156,8 @@ class TFlatLocalMiniKQL : public NTabletFlatExecutor::ITransaction {
         }
 
         TAlignedPagePoolCounters counters(appData->Counters, "local_tx");
-        TScopedAlloc alloc(__LOCATION__, counters, appData->FunctionRegistry->SupportsSizedAllocators());
-        TTypeEnvironment typeEnv(alloc);
+        TScopedAlloc alloc(__LOCATION__, counters);
+        TTypeEnvironment typeEnv(alloc, /*voidWithEffects=*/true);
         TLocalDbSchemeResolver dbResolver(txc.DB.GetScheme(), TabletId);
         const auto unguard = Unguard(alloc);
         auto future = ConvertToMiniKQL(expr, appData->FunctionRegistry, &typeEnv, &dbResolver);

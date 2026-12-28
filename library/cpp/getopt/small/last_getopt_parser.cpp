@@ -29,6 +29,7 @@ namespace NLastGetopt {
         Stopped_ = false;
         OptsSeen_.clear();
         OptsDefault_.clear();
+        DefaultsCollected_ = false;
     }
 
     void TOptsParser::Init(const TOpts* opts, int argc, char* argv[]) {
@@ -48,6 +49,7 @@ namespace NLastGetopt {
         DoSwap(CurrentValue_, that.CurrentValue_);
         DoSwap(GotMinusMinus_, that.GotMinusMinus_);
         DoSwap(OptsSeen_, that.OptsSeen_);
+        DoSwap(FreeArgsSeen_, that.FreeArgsSeen_);
     }
 
     bool TOptsParser::Commit(const TOpt* currentOpt, const TStringBuf& currentValue, size_t pos, size_t sop) {
@@ -55,8 +57,11 @@ namespace NLastGetopt {
         Sop_ = sop;
         CurrentOpt_ = currentOpt;
         CurrentValue_ = currentValue;
-        if (nullptr != currentOpt)
+        if (nullptr != currentOpt) {
             OptsSeen_.insert(currentOpt);
+        } else {
+            FreeArgsSeen_ = true;
+        }
         return true;
     }
 
@@ -69,6 +74,18 @@ namespace NLastGetopt {
         Y_ASSERT(!Stopped_);
 
         const size_t freeArgCount = Argc_ - Pos_;
+        // PERMUTE and REQUIRE_ORDER leave free arguments in argv;
+        // RETURN_IN_ORDER has already consumed them, so FreeArgsSeen_ records their presence.
+        if (freeArgCount > 0 || FreeArgsSeen_) {
+            for (const TOpt* opt : Opts_->ExclusiveWithFreeArgs_) {
+                if (Seen(opt)) {
+                    throw TUsageException()
+                        << "option " << opt->ToShortString()
+                        << " can't appear together with free arguments";
+                }
+            }
+        }
+
         if (Opts_->ShowFreeArgTitlesInErrors_ && freeArgCount < Opts_->FreeArgsMin_) {
             TVector<TStringBuf> missingArguments;
             for (size_t index = freeArgCount; index < Opts_->FreeArgsMin_; ++index) {
@@ -309,8 +326,49 @@ namespace NLastGetopt {
         }
     }
 
+    void TOptsParser::CollectDefaults() {
+        if (DefaultsCollected_) {
+            return;
+        }
+        DefaultsCollected_ = true;
+
+        // Find out which options are present without firing any handlers.
+        // The scan works on its own copy of argv, as parsing may permute the arguments.
+        // Errors are ignored here: the actual parsing reports them at the proper moment.
+        TVector<const char*> argv(Argv_, Argv_ + Argc_);
+        TOptsParser scan = *this;
+        scan.Argv_ = argv.data();
+        try {
+            do {
+                scan.CurrentOpt_ = nullptr;
+                scan.TempCurrentOpt_.Destroy();
+                scan.CurrentValue_ = nullptr;
+            } while (scan.DoNext());
+        } catch (...) {
+        }
+
+        for (const auto& optPtr : Opts_->Opts_) {
+            const TOpt* opt = optPtr.Get();
+            if (nullptr == opt || scan.OptsSeen_.contains(opt)) {
+                continue;
+            }
+            // A missing required option is an error, it is reported by Finish().
+            if (!opt->IsRequired() && opt->HasDefaultValue()) {
+                OptsDefault_.push_back(opt);
+            }
+        }
+    }
+
     bool TOptsParser::Next() {
         bool r = false;
+
+        // Default values of the absent options are applied before the options from the command line.
+        // Otherwise a default value would overwrite the value stored by a present option,
+        // if both options store into the same variable.
+        //
+        // NB: if two absent options store different default values into the same variable,
+        // the option registered last wins.
+        CollectDefaults();
 
         if (OptsDefault_.empty()) {
             CurrentOpt_ = nullptr;
@@ -376,9 +434,6 @@ namespace NLastGetopt {
                 }
                 continue;
             }
-
-            if (opt->HasDefaultValue())
-                OptsDefault_.push_back(opt);
         }
 
         // also indicates subsequent options, if any, haven't been seen actually

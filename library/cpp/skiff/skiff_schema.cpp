@@ -4,6 +4,8 @@
 
 #include <util/generic/hash.h>
 
+#include <util/string/escape.h>
+
 namespace NSkiff {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -30,35 +32,43 @@ bool operator!=(const TSkiffSchema& lhs, const TSkiffSchema& rhs)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void PrintShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema, IOutputStream* out)
+void PrintShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema, IOutputStream* out, bool includeNames)
 {
-    (*out) << ToString(schema->GetWireType());
-    if (schema->GetWireType() == EWireType::StringFixed) {
-        (*out) << '(' << schema->GetSize() << ')';
+    if (includeNames && !schema->GetName().empty()) {
+        (*out) << '"' << EscapeC(schema->GetName()) << "\": ";
     }
-    if (!IsSimpleType(schema->GetWireType())) {
-        auto children = schema->GetChildren();
-        if (!children.empty()) {
-            (*out) << '<';
-            for (const auto& child : children) {
-                PrintShortDebugString(child, out);
-                (*out) << ';';
+    (*out) << ToString(schema->GetWireType());
+    switch (GetSchemaKind(schema->GetWireType())) {
+        case ESchemaKind::Simple:
+            break;
+        case ESchemaKind::StringFixed:
+            (*out) << '(' << schema->GetSize() << ')';
+            break;
+        case ESchemaKind::Complex: {
+            auto children = schema->GetChildren();
+            if (!children.empty()) {
+                (*out) << '<';
+                for (const auto& child : children) {
+                    PrintShortDebugString(child, out, includeNames);
+                    (*out) << ';';
+                }
+                (*out) << '>';
             }
-            (*out) << '>';
+            break;
         }
     }
 }
 
-TString GetShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema)
+TString GetShortDebugString(const std::shared_ptr<const TSkiffSchema>& schema, bool includeNames)
 {
     TStringStream out;
-    PrintShortDebugString(schema, &out);
+    PrintShortDebugString(schema, &out, includeNames);
     return out.Str();
 }
 
 std::shared_ptr<TSimpleTypeSchema> CreateSimpleTypeSchema(EWireType type)
 {
-    if (!IsSimpleType(type)) {
+    if (GetSchemaKind(type) != ESchemaKind::Simple) {
         ythrow TSkiffException() << "WireType must be Simple, got \"" << ToString(type) << "\"";
     }
     return std::make_shared<TSimpleTypeSchema>(type);
@@ -98,7 +108,7 @@ std::shared_ptr<TVariant16Schema> CreateVariant16Schema(TSkiffSchemaList childre
 
 std::shared_ptr<TVariantVarSchema> CreateVariantVarSchema(TSkiffSchemaList children)
 {
-    VerifyNonemptyChildren(children, EWireType::VariantVar);
+    // Even though empty VariantVar can't be encoded, it's allowed.
     return std::make_shared<TVariantVarSchema>(std::move(children));
 }
 
@@ -114,12 +124,9 @@ std::shared_ptr<TRepeatedVariant16Schema> CreateRepeatedVariant16Schema(TSkiffSc
     return std::make_shared<TRepeatedVariant16Schema>(std::move(children));
 }
 
-std::shared_ptr<TRepeatedBlockVarSchema> CreateRepeatedBlockVarSchema(TSkiffSchemaList children)
+std::shared_ptr<TRepeatedBlockVarSchema> CreateRepeatedBlockVarSchema(TSkiffSchemaPtr child)
 {
-    if (std::ssize(children) != 1) {
-        ythrow TSkiffException() << "\"" << ToString(EWireType::RepeatedBlockVar) << "\" must have exactly one child";
-    }
-    return std::make_shared<TRepeatedBlockVarSchema>(std::move(children));
+    return std::make_shared<TRepeatedBlockVarSchema>(TSkiffSchemaList{std::move(child)});
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -160,7 +167,12 @@ i64 TSkiffSchema::GetSize() const
 TSimpleTypeSchema::TSimpleTypeSchema(EWireType type)
     : TSkiffSchema(type)
 {
-    Y_ABORT_UNLESS(IsSimpleType(type));
+    Y_ABORT_UNLESS(GetSchemaKind(type) == ESchemaKind::Simple);
+}
+
+TSkiffSchemaPtr TSimpleTypeSchema::Clone() const
+{
+    return std::make_shared<TSimpleTypeSchema>(*this);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -175,6 +187,11 @@ TStringFixedSchema::TStringFixedSchema(i64 size)
 i64 TStringFixedSchema::GetSize() const
 {
     return Size_;
+}
+
+TSkiffSchemaPtr TStringFixedSchema::Clone() const
+{
+    return std::make_shared<TStringFixedSchema>(*this);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

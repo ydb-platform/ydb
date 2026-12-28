@@ -19,10 +19,9 @@ resource "yandex_lockbox_secret_iam_binding" "gh-runner-iam-binding" {
   ]
 }
 
-resource "yandex_lockbox_secret_iam_binding" "gh-runner-iam-github-binding" {
-  secret_id = yandex_lockbox_secret.github-secrets.id
-  for_each  = toset(["lockbox.payloadViewer", "lockbox.viewer"])
-  role      = each.value
+resource "yandex_lockbox_secret_iam_binding" "webhook-hmac-access" {
+  secret_id = data.yandex_lockbox_secret.github-webhook-version.id
+  role      = "lockbox.payloadViewer"
   members = [
     "serviceAccount:${yandex_iam_service_account.gh-runner-webhook-sa.id}"
   ]
@@ -40,6 +39,7 @@ resource "yandex_serverless_container" "gh-runner-webhook" {
   execution_timeout = "90s"
 
   service_account_id = yandex_iam_service_account.gh-runner-webhook-sa.id
+  depends_on         = [yandex_lockbox_secret_iam_binding.webhook-hmac-access]
 
   dynamic "secrets" {
     for_each = yandex_lockbox_secret_version.clickhouse.entries
@@ -52,9 +52,9 @@ resource "yandex_serverless_container" "gh-runner-webhook" {
   }
   secrets {
     environment_variable = "GH_WEBHOOK_SECRET"
-    id                   = yandex_lockbox_secret.github-secrets.id
+    id                   = data.yandex_lockbox_secret.github-webhook-version.id
     key                  = "GH_WEBHOOK_SECRET"
-    version_id           = data.yandex_lockbox_secret.github-secrets-version.current_version.0.id
+    version_id           = data.yandex_lockbox_secret.github-webhook-version.current_version[0].id
   }
 
   connectivity {

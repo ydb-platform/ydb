@@ -13,25 +13,14 @@
 
 namespace NKikimr::NOlap {
 class TPortionInfo;
-class TPortionDataAccessor;
 
 class TSimplePortionsGroupInfo {
 private:
-    using TCountByChannel = THashMap<ui16, i64>;
     TPositiveControlInteger BlobBytes;
     TPositiveControlInteger IndexBlobBytes;
     TPositiveControlInteger RawBytes;
     TPositiveControlInteger Count;
     TPositiveControlInteger RecordsCount;
-
-protected:
-    void Add(const TSimplePortionsGroupInfo& item) {
-        BlobBytes.Add(item.BlobBytes);
-        IndexBlobBytes.Add(item.IndexBlobBytes);
-        RawBytes.Add(item.RawBytes);
-        Count.Add(item.Count);
-        RecordsCount.Add(item.RecordsCount);
-    }
 
 public:
     ui64 GetCount() const {
@@ -53,7 +42,9 @@ public:
     ui64 GetDataBlobBytes() const {
         const ui64 blob = BlobBytes.Val();
         const ui64 index = IndexBlobBytes.Val();
-        AFL_VERIFY(blob >= index)("blob", blob)("index", index);
+        YDB_LOG_VERIFY(blob >= index,
+            {"blob", blob},
+            {"index", index});
         return blob - index;
     }
 
@@ -85,7 +76,20 @@ public:
     }
 
     TSimplePortionsGroupInfo& operator+=(const TSimplePortionsGroupInfo& item) {
-        Add(item);
+        BlobBytes.Add(item.BlobBytes);
+        IndexBlobBytes.Add(item.IndexBlobBytes);
+        RawBytes.Add(item.RawBytes);
+        Count.Add(item.Count);
+        RecordsCount.Add(item.RecordsCount);
+        return *this;
+    }
+
+    TSimplePortionsGroupInfo& operator-=(const TSimplePortionsGroupInfo& item) {
+        BlobBytes.Sub(item.BlobBytes);
+        IndexBlobBytes.Sub(item.IndexBlobBytes);
+        RawBytes.Sub(item.RawBytes);
+        Count.Sub(item.Count);
+        RecordsCount.Sub(item.RecordsCount);
         return *this;
     }
 
@@ -96,14 +100,14 @@ public:
     }
 
     void AddPortion(const std::shared_ptr<const NOlap::TPortionInfo>& p) {
-        AFL_VERIFY(p);
+        YDB_LOG_VERIFY(p);
         AddPortion(*p);
     }
 
     void AddPortion(const TPortionInfo& p);
 
     void RemovePortion(const std::shared_ptr<const NOlap::TPortionInfo>& p) {
-        AFL_VERIFY(p);
+        YDB_LOG_VERIFY(p);
         RemovePortion(*p);
     }
 
@@ -111,67 +115,14 @@ public:
 
     bool IsEmpty() const {
         if (!Count.Val()) {
-            AFL_VERIFY(!BlobBytes.Val())("this", DebugString());
-            AFL_VERIFY(!IndexBlobBytes.Val())("this", DebugString());
-            AFL_VERIFY(!RawBytes.Val())("this", DebugString());
-            AFL_VERIFY(!RecordsCount.Val())("this", DebugString());
-            return true;
-        }
-        return false;
-    }
-};
-
-class TFullPortionsGroupInfo: public TSimplePortionsGroupInfo {
-private:
-    using TBase = TSimplePortionsGroupInfo;
-    using TCountByChannel = THashMap<ui16, i64>;
-    TPositiveControlInteger Blobs;
-    YDB_READONLY_DEF(TCountByChannel, BytesByChannel);
-
-    void Add(const TFullPortionsGroupInfo& item) {
-        TBase::Add(item);
-        Blobs.Add(item.Blobs);
-        for (const auto& [channel, bytes] : item.BytesByChannel) {
-            BytesByChannel[channel] += bytes;
-        }
-    }
-
-public:
-    NJson::TJsonValue SerializeToJson() const {
-        NJson::TJsonValue result = TBase::SerializeToJson();
-        result.InsertValue("blobs", Blobs.Val());
-        {
-            NJson::TJsonValue bytesByChannel = NJson::JSON_MAP;
-            for (const auto& [channel, bytes] : BytesByChannel) {
-                bytesByChannel.InsertValue(ToString(channel), bytes);
-            }
-            result.InsertValue("bytes_by_channel", std::move(bytesByChannel));
-        }
-        return result;
-    }
-
-    TString DebugString() const {
-        return TBase::DebugString();
-    }
-
-    TFullPortionsGroupInfo& operator+=(const TFullPortionsGroupInfo& item) {
-        Add(item);
-        return *this;
-    }
-
-    TFullPortionsGroupInfo operator+(const TFullPortionsGroupInfo& item) const {
-        TFullPortionsGroupInfo result = *this;
-        result += item;
-        return result;
-    }
-
-    void AddPortion(const TPortionDataAccessor& p);
-    void RemovePortion(const TPortionDataAccessor& p);
-
-    bool IsEmpty() const {
-        if (TBase::IsEmpty()) {
-            AFL_VERIFY(!Blobs)("this", DebugString());
-            AFL_VERIFY(BytesByChannel.empty())("this", DebugString());
+            YDB_LOG_VERIFY(!BlobBytes.Val(),
+                {"this", DebugString()});
+            YDB_LOG_VERIFY(!IndexBlobBytes.Val(),
+                {"this", DebugString()});
+            YDB_LOG_VERIFY(!RawBytes.Val(),
+                {"this", DebugString()});
+            YDB_LOG_VERIFY(!RecordsCount.Val(),
+                {"this", DebugString()});
             return true;
         }
         return false;

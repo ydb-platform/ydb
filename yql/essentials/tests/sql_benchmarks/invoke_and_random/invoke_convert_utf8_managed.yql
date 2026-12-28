@@ -1,0 +1,5 @@
+SELECT
+    YQL::Convert(value, String) AS value
+FROM
+    Input
+;

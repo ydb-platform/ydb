@@ -142,7 +142,8 @@ protected:
 #define IMPLEMENT_SUPPORTS_METHOD_RESOLVE(method, onPathError) \
     DEFINE_RPC_SERVICE_METHOD(TSupports##method, method) \
     { \
-        NYPath::TTokenizer tokenizer(GetRequestTargetYPath(context->RequestHeader())); \
+        const auto& targetPath = GetRequestTargetYPath(context->RequestHeader()); \
+        NYPath::TTokenizerWithoutDecoding tokenizer(targetPath); \
         tokenizer.Advance(); \
         tokenizer.Skip(NYPath::ETokenType::Ampersand); \
         if (tokenizer.GetType() == NYPath::ETokenType::EndOfStream) { \
@@ -285,6 +286,10 @@ protected:
     //! Can be |nullptr|.
     virtual ISystemAttributeProvider* GetBuiltinAttributeProvider();
 
+    virtual void ValidateBuiltinAttributeUpdate(
+        TInternedAttributeKey key,
+        const NYson::TYsonString& value);
+
     TResolveResult ResolveAttributes(
         const NYPath::TYPath& path,
         const IYPathServiceContextPtr& context) override;
@@ -387,7 +392,7 @@ public:
 
 private:
     std::atomic<bool> Initialized_ = false;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, InitializationLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InitializationLock_);
 
     THashSet<TInternedAttributeKey> BuiltinKeys_;
 };
@@ -401,7 +406,7 @@ public:
 
 private:
     std::atomic<bool> Initialized_ = false;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, InitializationLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InitializationLock_);
 
     THashSet<std::string> CustomKeys_;
 };
@@ -415,7 +420,7 @@ public:
 
 private:
     std::atomic<bool> Initialized_ = false;
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, InitializationLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, InitializationLock_);
 
     THashSet<std::string> OpaqueKeys_;
 };

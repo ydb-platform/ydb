@@ -89,7 +89,7 @@ private:
 
     const TPromise<void> InitializedPromise_ = NewPromise<void>();
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, KeyMappingSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, KeyMappingSpinLock_);
     using TKeyMappingOrError = TErrorOr<THashMap<std::string, IYPathServicePtr>>;
     TKeyMappingOrError KeyMapping_;
 
@@ -193,7 +193,7 @@ private:
         }
 
         TStringStream stream;
-        TYsonWriter writer(&stream);
+        TBufferedYsonWriter writer(&stream);
         if (incomplete) {
             writer.OnBeginAttributes();
             writer.OnKeyedItem("incomplete");
@@ -253,7 +253,7 @@ private:
         }
 
         TStringStream stream;
-        TYsonWriter writer(&stream);
+        TBufferedYsonWriter writer(&stream);
         if (incomplete) {
             writer.OnBeginAttributes();
             writer.OnKeyedItem("incomplete");

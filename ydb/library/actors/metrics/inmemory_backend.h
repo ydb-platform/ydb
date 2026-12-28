@@ -12,10 +12,19 @@ namespace NActors {
     template<class TFrontend>
     class TLine;
 
-    template<class TValue>
+    struct TUncompressedLineStorage;
+    template<class TValue, class TStoragePolicy>
     struct TRawLineFrontend;
-    template<class TValue>
+    template<class TValue, class TStoragePolicy>
     struct TOnChangeLineFrontend;
+
+    struct TMetricPoolUsage {
+        TString Name;
+        ui32 ChunkSize;
+        ui32 TotalChunks;
+        ui32 FreeChunks;
+        ui32 MaxLines;
+    };
 
     class TInMemoryMetricsBackend {
     public:
@@ -37,12 +46,13 @@ namespace NActors {
         ~TInMemoryMetricsBackend();
 
         // Owner-only registration convenience, never called by client threads.
-        template<class TFrontend = TRawLineFrontend<ui64>>
+        template<class TFrontend = TRawLineFrontend<ui64, TUncompressedLineStorage>>
         TLine<TFrontend> CreateLine(TStringBuf name, std::span<const TLabel> labels, const typename TFrontend::TConfig& config = {});
 
         void SetCommonLabels(std::span<const TLabel> labels);
         TVector<TLabel> GetCommonLabels() const;
         TInMemoryMetricsStats GetStats() const;
+        TVector<TMetricPoolUsage> GetPoolUsage() const;
         void UpdateSelfMetrics();
         // Common labels and line views are borrowing objects and are valid only during cb().
         void ReadSnapshot(const TReadSnapshotCallback& cb) const;
@@ -68,16 +78,18 @@ namespace NActors {
         void CloseLineNow(TLineWriterState* state) noexcept;
         void RequestLineMaintenance(TLineWriterState* state) noexcept;
         void DrainLineRequests();
-        TChunk* TryAcquireFreeChunk();
-        TChunk* TryStealOldestChunk();
-        bool RetireOldestChunk();
-        void DrainSealedChunks();
-        void ReplenishFreeReserve();
+        void Refill(TMetricPool& pool);
+        void RecoverPool(TMetricPool& pool);
+        void BindRecoveredLines(const TLineReader& line);
+        TChunk* TryStealOldestChunk(TMetricPool& pool);
+        bool RetireOldestChunk(TMetricPool& pool);
+        void DrainSealedChunks(TMetricPool& pool);
+        void ReplenishFreeReserve(TMetricPool& pool);
         void PublishSealedChunk(TChunk* chunk);
         void RetireChunk(TChunk* chunk);
         void ReturnChunkToFree(TChunk* chunk);
         void DrainClosedLines(size_t budget);
-        bool TryDropClosedLine();
+        bool TryDropClosedLine(TMetricPool& pool);
         void DropClosedLine(TLineReader* line);
         void MaybeDropClosedLine(TLineReader* line);
         bool IsMetricAllowed(TStringBuf name) const noexcept;
@@ -89,3 +101,10 @@ namespace NActors {
 } // namespace NActors
 
 #include "line.h"
+
+namespace NActors {
+    template<class TFrontend>
+    TLine<TFrontend> TInMemoryMetricsBackend::CreateLine(TStringBuf name, std::span<const TLabel> labels, const typename TFrontend::TConfig& config) {
+        return TLine<TFrontend>(CreateLineWithMeta(name, labels, TFrontend::MakeMeta(config)));
+    }
+}

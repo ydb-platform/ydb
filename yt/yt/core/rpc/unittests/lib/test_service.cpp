@@ -14,6 +14,8 @@
 
 #include <yt/yt/core/tracing/trace_context.h>
 
+#include <yt/yt/library/profiling/testing.h>
+
 #include <library/cpp/yt/memory/blob.h>
 
 #include <random>
@@ -27,7 +29,7 @@ using NYT::ToProto;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static YT_DEFINE_LEAKY_GLOBAL(std::unique_ptr<NThreading::TEvent>, Latch);
+static YT_DEFINE_LEAKY_GLOBAL(std::unique_ptr<TEvent>, Latch);
 static YT_DEFINE_LEAKY_GLOBAL(std::atomic<int>, ConcurrentCalls);
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -113,6 +115,8 @@ public:
         RegisterMethod(RPC_SERVICE_METHOD_DESC(ServerNotWriting)
             .SetStreamingEnabled(true)
             .SetCancelable(true));
+        RegisterMethod(RPC_SERVICE_METHOD_DESC(StreamingStatistics)
+            .SetStreamingEnabled(true));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetTraceBaggage));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(CustomMetadata));
         RegisterMethod(RPC_SERVICE_METHOD_DESC(GetChannelFailureError));
@@ -256,6 +260,34 @@ public:
         }
     }
 
+    void HandleRequest(
+        std::unique_ptr<NProto::TRequestHeader> header,
+        TSharedRefArray message,
+        NBus::IBusPtr replyBus,
+        NBus::IDirectPlacementTransferPtr requestAttachmentsTransfer) override
+    {
+        if (RequestTimeoutDisabled_.load()) {
+            header->clear_timeout();
+        }
+        TServiceBase::HandleRequest(
+            std::move(header),
+            std::move(message),
+            std::move(replyBus),
+            std::move(requestAttachmentsTransfer));
+    }
+
+    void DisableRequestTimeout() override
+    {
+        RequestTimeoutDisabled_.store(true);
+    }
+
+    i64 GetErrorCodeCount(TStringBuf method, TErrorCode code) override
+    {
+        auto* methodInfo = GetMethodInfoOrThrow(method);
+        const auto* counter = methodInfo->BasePerformanceCounters->ErrorCodeCounters.GetCounter(code);
+        return NProfiling::TTesting::ReadCounter(*counter);
+    }
+
     TFuture<void> GetSlowCallCanceled() const override
     {
         return SlowCallCanceled_.ToFuture();
@@ -386,6 +418,23 @@ public:
         }
     }
 
+    DECLARE_RPC_SERVICE_METHOD(NTestRpc, StreamingStatistics)
+    {
+        int remainingBlockCount = request->block_count();
+        HandleInputStreamingRequest(
+            context,
+            [&] {
+                if (remainingBlockCount == 0) {
+                    return TSharedRef();
+                }
+                --remainingBlockCount;
+                return TSharedRef::FromString(std::string("abacaba"));
+            },
+            [&] {
+                StreamingStatistics_.Set(*context->GetResponseAttachmentsStreamStatistics());
+            });
+    }
+
     DECLARE_RPC_SERVICE_METHOD(NTestRpc, FlakyCall)
     {
         static std::atomic<int> callCount;
@@ -456,12 +505,20 @@ public:
         return ServerStreamsAborted_.ToFuture();
     }
 
+    TFuture<TAttachmentsOutputStreamStatistics> GetStreamingStatistics() const override
+    {
+        return StreamingStatistics_.ToFuture();
+    }
+
 private:
     const bool Secure_;
     const TTestCreateChannelCallback CreateChannel_;
 
+    std::atomic<bool> RequestTimeoutDisabled_ = false;
+
     TPromise<void> SlowCallCanceled_ = NewPromise<void>();
     TPromise<void> ServerStreamsAborted_ = NewPromise<void>();
+    TPromise<TAttachmentsOutputStreamStatistics> StreamingStatistics_ = NewPromise<TAttachmentsOutputStreamStatistics>();
 
 
     void BeforeInvoke(IServiceContext* context) override
@@ -505,7 +562,7 @@ void ReleaseLatchedCalls()
 void MaybeInitLatch()
 {
     if (!Latch()) {
-        Latch() = std::make_unique<NThreading::TEvent>();
+        Latch() = std::make_unique<TEvent>();
     }
 }
 

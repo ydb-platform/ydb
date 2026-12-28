@@ -5,6 +5,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -19,10 +20,12 @@ public:
 
     void AddSerializerWithBorder(const ui32 upperBorder, const NArrow::NSerialization::TSerializerContainer& serializer) {
         if (Serializer.IsCompatibleForExchange(serializer)) {
-            AFL_VERIFY(SerializerBySizeUpperBorder.emplace(upperBorder, serializer).second);
+            YDB_LOG_VERIFY_OR_THROW(SerializerBySizeUpperBorder.emplace(upperBorder, serializer).second);
         } else {
-            AFL_WARN(NKikimrServices::TX_COLUMNSHARD)("event", "cannot_add_serializer")("reason", "incompatible_serializers")(
-                "border", upperBorder);
+            YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
+                {"event", "cannot_add_serializer"},
+                {"reason", "incompatible_serializers"},
+                {"border", upperBorder});
         }
     }
 

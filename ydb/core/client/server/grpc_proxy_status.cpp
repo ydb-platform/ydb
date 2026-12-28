@@ -323,6 +323,7 @@ class TChooseProxyActor : public NMsgBusProxy::TMessageBusCancellableRequest<TCh
 
     using TBase = NMsgBusProxy::TMessageBusCancellableRequest<TChooseProxyActor>;
     THolder<NMsgBusProxy::TBusChooseProxy> Request;
+    const TString Authority;
     THashMap<ui32, TString> NodeNames;
     THashMap<ui32, TString> NodeDataCenter;
     THashMap<ui32, std::shared_ptr<TEvGRpcProxyStatus::TEvGetStatusResponse>> PerNodeResponse;
@@ -334,9 +335,10 @@ public:
     }
 
     //
-    TChooseProxyActor(NMsgBusProxy::TBusMessageContext &msg)
+    TChooseProxyActor(NMsgBusProxy::TBusMessageContext &msg, TString authority)
         : TBase(msg)
         , Request(static_cast<NMsgBusProxy::TBusChooseProxy*>(msg.ReleaseMessage()))
+        , Authority(std::move(authority))
     {
     }
 
@@ -379,6 +381,21 @@ public:
             record.HasDataCenterNum() ? std::make_optional(DataCenterToString(record.GetDataCenterNum())) : std::nullopt;
         const bool preferLocalProxy = Request->Record.GetPreferLocalProxy();
         const ui32 localNodeId = ctx.SelfID.NodeId();
+
+        TString hostnamePrefix;
+        if (AppData(ctx)->FeatureFlags.GetEnableBalancerNodeSplit()) {
+            const auto& config = AppData(ctx)->PQConfig;
+            const auto matchesAuthority = [this](const auto& balancers) {
+                return std::any_of(balancers.begin(), balancers.end(), [this](const auto& balancer) {
+                    return balancer == Authority;
+                });
+            };
+            if (matchesAuthority(config.GetTemporaryBalancers())) {
+                hostnamePrefix = "tmp-";
+            } else if (!matchesAuthority(config.GetGoodBalancers())) {
+                hostnamePrefix = "bad-";
+            }
+        }
         //choose random proxy
         TStringBuilder s;
         for (auto& resp : PerNodeResponse) {
@@ -396,6 +413,10 @@ public:
                 cookie = resp.first;
             }
             totalWeight += weight;
+        }
+
+        if (!name.empty() && !hostnamePrefix.empty()) {
+            name = TStringBuilder() << hostnamePrefix << name;
         }
 
         YDB_LOG_DEBUG_CTX(ctx, "ChooseProxyResponses",
@@ -426,8 +447,8 @@ IActor* CreateGRpcProxyStatus() {
 }
 namespace NMsgBusProxy {
 
-    IActor* CreateMessageBusChooseProxy(NMsgBusProxy::TBusMessageContext &msg) {
-        return new TChooseProxyActor(msg);
+    IActor* CreateMessageBusChooseProxy(NMsgBusProxy::TBusMessageContext &msg, TString authority) {
+        return new TChooseProxyActor(msg, std::move(authority));
     }
 
 }

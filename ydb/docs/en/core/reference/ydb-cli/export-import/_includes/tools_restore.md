@@ -35,8 +35,6 @@ A [cluster configuration](../../../../devops/configuration-management/configurat
 
 The `admin database restore` command restores the database from a backup on the file system. The backup must have been previously exported with the `admin database dump` command or prepared manually as described in the [{#T}](../file-structure.md) article:
 
-{% include [limitation](./limitation-restore-column-tables.md) %}
-
 {% include [limitation](./limitation-restore-secrets.md) %}
 
 ```bash
@@ -64,11 +62,9 @@ Restoring database schema objects follows the same process described in [Schema 
 
 `--wait-nodes-duration <DURATION>`: The period of time that the restore command waits for available database nodes. Example: `10s`, `5m`, `1h`, `1.5d`, `30`. Duration can be expressed in weeks, days, hours, minutes, seconds, microseconds, nanoseconds. If no suffix is specified, the duration is seconds. The duration can be fractional. Combined duration like `1h30m` is not supported. If the duration is `0`, the restore command does not wait for available nodes.
 
-## Schema objets {#schema-objects}
+## Schema objects {#schema-objects}
 
 The `tools restore` command creates the items of the database schema in the database, and populates them with the data previously exported there with the `tools dump` command or prepared manually as per the rules from the [{#T}](../file-structure.md) article:
-
-{% include [limitation](./limitation-restore-column-tables.md) %}
 
 {% include [limitation](./limitation-restore-secrets.md) %}
 
@@ -114,6 +110,12 @@ To import data to the table, use the [YQL `REPLACE` command](../../../../yql/ref
 - `--verify-existence`: Use with `--replace` option to report an error if an object in the backup is missing from the database instead of silently skipping its removal.
 
 - `--retries`: Number of retries for every upload data request. By default: `10`.
+
+{% note warning "Experimental API" %}
+
+With `--replace`, `tools restore` uses a draft {{ ydb-short-name }} API to check whether existing asynchronous replications depend on the tables being replaced. This check may change in incompatible ways.
+
+{% endnote %}
 
 ### Workload restriction parameters {#limiters}
 
@@ -164,7 +166,7 @@ From the specified file system directory:
 {{ ydb-cli }} -e <endpoint> -d <database> admin database restore -i ~/backup_db
 ```
 
-### Importing schema objets to the database root
+### Importing schema objects to the database root
 
 From the current file system directory:
 

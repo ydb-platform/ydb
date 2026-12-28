@@ -114,8 +114,15 @@ BELONGS ya.make
         plugins/plain.c [8:43]
         plugins/sasldb.c [8:43]
         plugins/scram.c [7:42]
-        sasldb/db_none.c [8:43]
+        sasldb/allockey.c [8:43]
         sasldb/sasldb.h [8:43]
+    Scancode info:
+        Original SPDX id: LicenseRef-scancode-cmu-computing-services
+        Score           : 91.67
+        Match type      : TEXT
+        Links           : http://cyrusimap.org/mediawiki/index.php/Downloads#Licensing, http://www.cmu.edu/computing/, https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/cmu-computing-services.LICENSE
+    Files with this license:
+        sasldb/db_lmdb.c [7:42]
 
 KEEP     Cmu-Computing-Services 6a7baf2f2195a1e7483de02e8e883469
 BELONGS ya.make
@@ -128,7 +135,6 @@ BELONGS ya.make
     Files with this license:
         COPYING [9:43]
         config-linux.h [9:43]
-        config-win.h [7:41]
 
 KEEP     IBM-pibs             761fa317372a2ed6fdb6b26a3d8023a9
 BELONGS ya.make

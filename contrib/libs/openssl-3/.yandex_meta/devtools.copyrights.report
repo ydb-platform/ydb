@@ -1,0 +1,4420 @@
+# File format ($ symbol means the beginning of a line):
+#
+# $ # this message
+# $ # =======================
+# $     # comments (all commentaries should starts with some number of spaces and # symbol)
+# $ IGNORE_FILES {file1.ext1} {file2.ext2} - (optional) ignore listed files when generating license macro and credits
+# $ RENAME {original license id} TO {new license id} # user comments - (optional) use {new license id} instead {original license id} in ya.make files
+# $ # user comments
+# $
+# ${action} {license id} {license text hash}
+# $BELONGS ./ya/make/file/relative/path/1/ya.make ./ya/make/2/ya.make
+# ${all_file_action} filename
+# $ # user commentaries (many lines)
+# $ generated description - files with this license, license text... (some number of lines that starts with some number of spaces, do not modify)
+# ${action} {license spdx} {license text hash}
+# $BELONGS ./ya/make/file/relative/path/3/ya.make
+# ${all_file_action} filename
+# $    #    user commentaries
+# $ generated description
+# $ ...
+#
+# You can modify action, all_file_action and add commentaries
+# Available actions:
+# keep - keep license in contrib and use in credits
+# skip - skip license
+# remove - remove all files with this license
+# rename - save license text/links into licenses texts file, but not store SPDX into LINCENSE macro. You should store correct license id into devtools.license.spdx.txt file
+#
+# {all file action} records will be generated when license text contains filename that exists on filesystem (in contrib directory)
+# We suppose that that files can contain some license info
+# Available all file actions:
+# FILE_IGNORE - ignore file (do nothing)
+# FILE_INCLUDE - include all file data into licenses text file
+# =======================
+
+KEEP     COPYRIGHT_SERVICE_LABEL 005d5eddba43f8d71d9c6794e3b905d5
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2001-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/ocsp.c [2:2]
+        crypto/ec/ec_lib.c [2:2]
+        crypto/evp/e_aes.c [2:2]
+        crypto/http/http_client.c [2:2]
+        crypto/http/http_lib.c [2:2]
+        include/openssl/types.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 008a9f0145bd008b4949a19c89dba982
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright (C) 2017 National Security Research Institute. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aria/aria.c [12:12]
+        include/crypto/aria.h [11:11]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 00ad392f3f1df46d62c8937a8f749c19
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/apps_ui.c [2:2]
+        crypto/asn1/x_info.c [2:2]
+        crypto/asn1/x_pkey.c [2:2]
+        crypto/bf/bf_ecb.c [2:2]
+        crypto/bf/bf_enc.c [2:2]
+        crypto/bf/bf_skey.c [2:2]
+        crypto/bn/bn_mpi.c [2:2]
+        crypto/buffer/buffer.c [2:2]
+        crypto/cast/c_ecb.c [2:2]
+        crypto/cast/c_enc.c [2:2]
+        crypto/cast/c_skey.c [2:2]
+        crypto/des/cbc_cksm.c [2:2]
+        crypto/des/cbc_enc.c [2:2]
+        crypto/des/des_enc.c [2:2]
+        crypto/des/ecb3_enc.c [2:2]
+        crypto/des/ecb_enc.c [2:2]
+        crypto/des/fcrypt_b.c [2:2]
+        crypto/des/ofb_enc.c [2:2]
+        crypto/des/pcbc_enc.c [2:2]
+        crypto/des/qud_cksm.c [2:2]
+        crypto/des/str2key.c [2:2]
+        crypto/des/xcbc_enc.c [2:2]
+        crypto/dh/dh_prn.c [2:2]
+        crypto/dsa/dsa_vrf.c [2:2]
+        crypto/evp/p_open.c [2:2]
+        crypto/idea/i_cbc.c [2:2]
+        crypto/idea/i_ecb.c [2:2]
+        crypto/idea/i_skey.c [2:2]
+        crypto/md4/md4_dgst.c [2:2]
+        crypto/md4/md4_one.c [2:2]
+        crypto/md5/md5_dgst.c [2:2]
+        crypto/md5/md5_one.c [2:2]
+        crypto/mdc2/mdc2_one.c [2:2]
+        crypto/mdc2/mdc2dgst.c [2:2]
+        crypto/pem/pem_oth.c [2:2]
+        crypto/rc2/rc2_cbc.c [2:2]
+        crypto/rc2/rc2_ecb.c [2:2]
+        crypto/rc4/rc4_enc.c [2:2]
+        crypto/rc4/rc4_skey.c [2:2]
+        crypto/ripemd/rmd_dgst.c [2:2]
+        crypto/ripemd/rmd_one.c [2:2]
+        crypto/rsa/rsa_crpt.c [2:2]
+        crypto/rsa/rsa_none.c [2:2]
+        crypto/rsa/rsa_saos.c [2:2]
+        crypto/sha/sha_local.h [2:2]
+        crypto/x509/x509_r2x.c [2:2]
+        crypto/x509/x509name.c [2:2]
+        include/openssl/blowfish.h [2:2]
+        include/openssl/cast.h [2:2]
+        include/openssl/des.h [2:2]
+        include/openssl/idea.h [2:2]
+        include/openssl/md2.h [2:2]
+        include/openssl/md4.h [2:2]
+        include/openssl/md5.h [2:2]
+        include/openssl/mdc2.h [2:2]
+        include/openssl/rc2.h [2:2]
+        include/openssl/rc4.h [2:2]
+        include/openssl/rc5.h [2:2]
+        include/openssl/ripemd.h [2:2]
+        providers/implementations/ciphers/cipher_tdes_default.h [2:2]
+        providers/implementations/ciphers/cipher_tdes_hw.c [2:2]
+        providers/implementations/ciphers/cipher_tdes_wrap_hw.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 04cecc1df68d72027d7355d714a17662
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright (c) 2017, Oracle and/or its affiliates.  All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aria/aria.c [3:3]
+        crypto/evp/e_aria.c [3:3]
+        include/crypto/aria.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 052e9c6f5e4319c121dd64275f63a624
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2006-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/pkeyparam.c [2:2]
+        crypto/asn1/bio_asn1.c [2:2]
+        crypto/dsa/dsa_prn.c [2:2]
+        crypto/ec/ec_ameth.c [2:2]
+        crypto/ec/ec_pmeth.c [2:2]
+        crypto/ec/eck_prn.c [2:2]
+        crypto/engine/tb_pkmeth.c [2:2]
+        crypto/evp/pmeth_check.c [2:2]
+        crypto/rsa/rsa_prn.c [2:2]
+        include/crypto/aria.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 05d96a184c503cb1e2fea72eefc0c677
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2001-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_mont.c [2:2]
+        crypto/engine/eng_openssl.c [2:2]
+        crypto/ui/ui_lib.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 05f70f1cc20aef02cb0a02625f527cad
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2020-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/ec_common.h [2:2]
+        apps/lib/app_x509.c [2:2]
+        crypto/err/err_all_legacy.c [2:2]
+        crypto/evp/dh_ctrl.c [2:2]
+        crypto/evp/dsa_ctrl.c [2:2]
+        crypto/sm2/sm2_key.c [2:2]
+        include/crypto/asn1err.h [2:3]
+        include/crypto/asyncerr.h [2:3]
+        include/crypto/buffererr.h [2:3]
+        include/crypto/comperr.h [2:3]
+        include/crypto/crmferr.h [2:3]
+        include/crypto/cterr.h [2:3]
+        include/crypto/decodererr.h [2:3]
+        include/crypto/encodererr.h [2:3]
+        include/crypto/engineerr.h [2:3]
+        include/crypto/esserr.h [2:3]
+        include/crypto/objectserr.h [2:3]
+        include/crypto/ocsperr.h [2:3]
+        include/crypto/pemerr.h [2:3]
+        include/crypto/pkcs7.h [2:2]
+        include/crypto/pkcs7err.h [2:3]
+        include/crypto/rsaerr.h [2:3]
+        include/crypto/sm2err.h [2:3]
+        include/crypto/storeerr.h [2:3]
+        include/crypto/tserr.h [2:3]
+        include/crypto/uierr.h [2:3]
+        include/crypto/x509v3err.h [2:3]
+        include/internal/asn1.h [2:2]
+        include/internal/dsoerr.h [2:3]
+        include/internal/passphrase.h [2:2]
+        include/internal/propertyerr.h [2:3]
+        include/openssl/core_object.h [2:2]
+        include/openssl/cryptoerr_legacy.h [2:2]
+        include/openssl/decoder.h [2:2]
+        include/openssl/kdferr.h [2:2]
+        providers/common/der/der_digests_gen.c [5:5]
+        providers/common/der/der_dsa_gen.c [5:5]
+        providers/common/der/der_ec_gen.c [5:5]
+        providers/common/der/der_ecx_gen.c [5:5]
+        providers/common/der/der_rsa_gen.c [5:5]
+        providers/common/der/der_rsa_key.c [2:2]
+        providers/common/der/der_rsa_sig.c [2:2]
+        providers/common/der/der_sm2_gen.c [5:5]
+        providers/common/der/der_sm2_key.c [2:2]
+        providers/common/der/der_sm2_sig.c [2:2]
+        providers/common/der/der_wrap_gen.c [5:5]
+        providers/common/include/prov/der_digests.h [5:5]
+        providers/common/include/prov/der_dsa.h [5:5]
+        providers/common/include/prov/der_ec.h [5:5]
+        providers/common/include/prov/der_ecx.h [5:5]
+        providers/common/include/prov/der_rsa.h [5:5]
+        providers/common/include/prov/der_sm2.h [5:5]
+        providers/common/include/prov/der_wrap.h [5:5]
+        providers/implementations/ciphers/cipher_aes_cts.inc [2:2]
+        providers/implementations/encode_decode/endecoder_local.h [2:2]
+        providers/implementations/include/prov/seeding.h [2:2]
+        providers/implementations/storemgmt/file_store_local.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 060b4401be2867044b73647d1892f29c
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2009-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cms/cms_pwri.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 09f307449bb558104bc23c309fd91517
+BELONGS apps/ya.make
+    License text:
+         * Copyright (c) 2013-2014 Timo Teräs <timo.teras@gmail.com>
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/rehash.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0a2225eb0c18d378d1f5c766ba31cb7b
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2006-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/genpkey.c [2:2]
+        crypto/asn1/standard_methods.h [2:2]
+        crypto/dh/dh_pmeth.c [2:2]
+        crypto/evp/pmeth_lib.c [2:2]
+        crypto/rsa/rsa_pmeth.c [2:2]
+        crypto/ts/ts_conf.c [2:2]
+        crypto/ts/ts_rsp_sign.c [2:2]
+        crypto/x509/v3_addr.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0c5bcef7fd862483daceb9e4ca086d6c
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2005-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bio_local.h [2:2]
+        crypto/whrlpool/wp_dgst.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0e48ec32f2c6397bcbe48211a33ebe2a
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2019-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/names.c [2:2]
+        crypto/context.c [2:2]
+        crypto/core_fetch.c [2:2]
+        crypto/core_namemap.c [2:2]
+        crypto/encode_decode/encoder_lib.c [2:2]
+        crypto/encode_decode/encoder_local.h [2:2]
+        crypto/encode_decode/encoder_meth.c [2:2]
+        crypto/encode_decode/encoder_pkey.c [2:2]
+        crypto/evp/evp_fetch.c [2:2]
+        crypto/evp/kdf_meth.c [2:2]
+        crypto/evp/keymgmt_meth.c [2:2]
+        crypto/evp/legacy_sha.c [2:2]
+        crypto/info.c [2:2]
+        crypto/params.c [2:2]
+        crypto/params_from_text.c [2:2]
+        crypto/property/property.c [2:2]
+        crypto/property/property_parse.c [2:2]
+        crypto/provider.c [2:2]
+        crypto/provider_conf.c [2:2]
+        crypto/provider_core.c [2:2]
+        include/crypto/rsa.h [2:2]
+        include/internal/cms.h [2:2]
+        include/internal/provider.h [2:2]
+        include/openssl/core_names.h [5:5]
+        include/openssl/provider.h [2:2]
+        include/openssl/self_test.h [2:2]
+        providers/common/capabilities.c [2:2]
+        providers/common/include/prov/provider_ctx.h [2:2]
+        providers/common/include/prov/provider_util.h [2:2]
+        providers/common/provider_util.c [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_hw_armv8.inc [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_siv.c [2:2]
+        providers/implementations/ciphers/cipher_aes_siv_hw.c [2:2]
+        providers/implementations/ciphers/cipher_aes_xts_hw.c [2:2]
+        providers/implementations/digests/sha3_prov.c [2:2]
+        providers/implementations/include/prov/ciphercommon.h [2:2]
+        providers/implementations/keymgmt/rsa_kmgmt.c [2:2]
+        providers/legacyprov.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0e83cde69b9be57e8a8ebce30c32b2b3
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2004, 2018, Richard Levitte <richard@levitte.org>
+         * All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/LPdir_unix.c [14:15]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0ec74a4b813ee7cb145c213480654c5d
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/hashtable/hashtable.c [2:2]
+        crypto/ml_dsa/ml_dsa_encoders.c [2:2]
+        crypto/ml_dsa/ml_dsa_key.c [2:2]
+        crypto/ml_dsa/ml_dsa_matrix.c [2:2]
+        crypto/ml_dsa/ml_dsa_sample.c [2:2]
+        crypto/ml_dsa/ml_dsa_sign.c [2:2]
+        crypto/ml_dsa/ml_dsa_vector.h [2:2]
+        crypto/ml_kem/ml_kem.c [2:2]
+        crypto/slh_dsa/slh_dsa.c [2:2]
+        crypto/slh_dsa/slh_dsa_hash_ctx.c [2:2]
+        crypto/slh_dsa/slh_dsa_key.c [2:2]
+        crypto/slh_dsa/slh_dsa_local.h [2:2]
+        crypto/slh_dsa/slh_fors.c [2:2]
+        crypto/slh_dsa/slh_hash.c [2:2]
+        crypto/slh_dsa/slh_hypertree.c [2:2]
+        crypto/slh_dsa/slh_wots.c [2:2]
+        crypto/slh_dsa/slh_xmss.c [2:2]
+        crypto/x509/v3_timespec.c [2:2]
+        include/internal/hashtable.h [2:2]
+        providers/implementations/kem/ml_kem_kem.c [2:2]
+        providers/implementations/kem/mlx_kem.c [2:2]
+        providers/implementations/keymgmt/ml_dsa_kmgmt.c [2:2]
+        providers/implementations/keymgmt/ml_kem_kmgmt.c [2:2]
+        providers/implementations/keymgmt/mlx_kmgmt.c [2:2]
+        providers/implementations/keymgmt/slh_dsa_kmgmt.c [2:2]
+        providers/implementations/signature/slh_dsa_sig.c [2:2]
+        ssl/rio/poll_builder.c [2:2]
+        ssl/rio/poll_builder.h [2:2]
+        ssl/rio/poll_immediate.c [2:2]
+        ssl/rio/rio_notifier.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0fa4d00a59a44aebba6c43baf4c5bfbf
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2017 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ui/ui_null.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 0fcf2d5cb6eb8d9cda594ecb639fa4e4
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2020-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ec_backend.c [2:2]
+        crypto/ec/ecx_backend.c [2:2]
+        crypto/evp/dh_support.c [2:2]
+        crypto/pkcs7/pk7_local.h [2:2]
+        crypto/rsa/rsa_schemes.c [2:2]
+        include/crypto/cryptoerr.h [2:3]
+        include/crypto/ecx.h [2:2]
+        include/crypto/evperr.h [2:3]
+        include/crypto/randerr.h [2:3]
+        include/openssl/fipskey.h [5:5]
+        include/openssl/sslerr_legacy.h [2:2]
+        providers/common/digest_to_nid.c [2:2]
+        providers/common/securitycheck.c [2:2]
+        providers/common/securitycheck_default.c [2:2]
+        providers/implementations/ciphers/cipher_cts.c [2:2]
+        providers/implementations/ciphers/cipher_null.c [2:2]
+        providers/implementations/exchange/ecdh_exch.c [2:2]
+        providers/implementations/exchange/ecx_exch.c [2:2]
+        providers/implementations/exchange/kdf_exch.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 13087b5b5e588a1735ef967dc245130f
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1999-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/smime.c [2:2]
+        crypto/asn1/a_strnid.c [2:2]
+        crypto/asn1/a_time.c [2:2]
+        crypto/asn1/p8_pkey.c [2:2]
+        crypto/evp/evp_pbe.c [2:2]
+        crypto/pkcs12/p12_crt.c [2:2]
+        crypto/x509/ext_dat.h [2:2]
+        crypto/x509/standard_exts.h [2:2]
+        crypto/x509/v3_crld.c [2:2]
+        crypto/x509/v3_lib.c [2:2]
+        crypto/x509/v3_purp.c [2:2]
+        include/openssl/opensslv.h [5:5]
+        include/openssl/x509v3.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 131e76e0cc10aa90b5443df96177e1b8
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2017-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ctype.c [2:2]
+        crypto/ec/curve448/scalar.c [2:2]
+        crypto/ec/curve448/word.h [2:2]
+        crypto/evp/e_aria.c [2:2]
+        crypto/evp/e_sm4.c [2:2]
+        crypto/sm2/sm2_crypt.c [2:2]
+        crypto/sm2/sm2_sign.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 157d65fca7df091c375791df201716c0
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2002-2018 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/asm/x86_64-gcc.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 15fbcee13f7f86dc3dcf92a248999d62
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2004-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/x509/x509_vpm.c [2:2]
+        ssl/tls_srp.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 18d506265770580c8fec58236387690b
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 1998-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/des/ncbc_enc.c [2:2]
+        crypto/rc4/rc4_local.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 19b7910c05660250bfd40ba793918bc3
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2008-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cms/cms_att.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 1a7b8d99d51501da81331de79d08d266
+BELONGS apps/ya.make
+    License text:
+         * Copyright 2017-2019 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/columns.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 1e8e2f1f1efadd14cc151897e9cccb53
+BELONGS crypto/ya.make ya.make
+    License text:
+        // Copyright 2020-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        asm-kept/aarch64/crypto/sm4/vpsm4-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm4/vpsm4-armv8.S [1:1]
+        crypto/bn/rsaz_exp_x2.c [2:2]
+        crypto/encode_decode/decoder_lib.c [2:2]
+        crypto/encode_decode/decoder_meth.c [2:2]
+        crypto/encode_decode/decoder_pkey.c [2:2]
+        crypto/evp/evp_rand.c [2:2]
+        crypto/sslerr.h [2:3]
+        crypto/store/store_meth.c [2:2]
+        crypto/store/store_result.c [2:2]
+        include/crypto/cmserr.h [2:3]
+        include/crypto/decoder.h [2:2]
+        include/crypto/dh.h [2:2]
+        include/crypto/types.h [2:2]
+        include/internal/sizes.h [2:2]
+        providers/common/include/prov/proverr.h [2:3]
+        providers/common/provider_ctx.c [2:2]
+        providers/decoders.inc [2:2]
+        providers/encoders.inc [2:2]
+        providers/implementations/encode_decode/decode_der2key.c [2:2]
+        providers/implementations/encode_decode/decode_epki2pki.c [2:2]
+        providers/implementations/encode_decode/decode_pem2der.c [2:2]
+        providers/implementations/encode_decode/decode_spki2typespki.c [2:2]
+        providers/implementations/encode_decode/encode_key2any.c [2:2]
+        providers/implementations/encode_decode/encode_key2text.c [2:2]
+        providers/implementations/keymgmt/mac_legacy_kmgmt.c [2:2]
+        providers/implementations/signature/eddsa_sig.c [2:2]
+        ssl/ssl_err_legacy.c [2:2]
+        ssl/tls_depr.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 1ef040b1a04f41f0558d943668ebcf43
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2007-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmp/cmp_asn.c [2:2]
+        crypto/cmp/cmp_http.c [2:2]
+        crypto/cmp/cmp_msg.c [2:2]
+        crypto/cmp/cmp_server.c [2:2]
+        crypto/crmf/crmf_asn.c [2:2]
+        crypto/crmf/crmf_local.h [2:2]
+        include/openssl/crmf.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 1f2c759f229099020da0a89d90222f99
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2006-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/pkeyutl.c [2:2]
+        apps/ts.c [2:2]
+        crypto/cms/cms_dh.c [2:2]
+        crypto/cms/cms_ec.c [2:2]
+        crypto/cms/cms_rsa.c [2:2]
+        crypto/evp/asymcipher.c [2:2]
+        crypto/evp/e_camellia.c [2:2]
+        crypto/evp/m_sigver.c [2:2]
+        crypto/evp/signature.c [2:2]
+        crypto/ts/ts_asn1.c [2:2]
+        crypto/ts/ts_rsp_verify.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 214480ee6a5fc1509397bf672ccbeafb
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/s_lib.c [2:2]
+        crypto/evp/skeymgmt_meth.c [2:2]
+        crypto/hashtable/hashfunc.c [2:2]
+        include/internal/encoder.h [2:2]
+        include/internal/fips.h [2:2]
+        include/internal/hashfunc.h [2:2]
+        include/internal/skey.h [2:2]
+        include/openssl/byteorder.h [2:2]
+        providers/common/der/SLH_DSA.asn1 [1:1]
+        providers/common/der/der_ml_dsa_gen.c [5:5]
+        providers/common/der/der_ml_dsa_key.c [2:2]
+        providers/common/der/der_slh_dsa_gen.c [5:5]
+        providers/common/der/der_slh_dsa_key.c [2:2]
+        providers/common/include/prov/der_ml_dsa.h [5:5]
+        providers/common/include/prov/der_slh_dsa.h [5:5]
+        providers/implementations/encode_decode/ml_common_codecs.c [2:2]
+        providers/implementations/encode_decode/ml_common_codecs.h [2:2]
+        providers/implementations/encode_decode/ml_kem_codecs.c [2:2]
+        providers/implementations/include/prov/decoders.h [2:2]
+        providers/implementations/skeymgmt/aes_skmgmt.c [2:2]
+        providers/implementations/skeymgmt/generic.c [2:2]
+        providers/implementations/skeymgmt/skeymgmt_lcl.h [2:2]
+    Belongs difference:
+        + apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 241d85ac880dc747993b4faa01743bdb
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2006 NTT (Nippon Telegraph and Telephone Corporation) .
+         * ALL RIGHTS RESERVED.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/camellia/camellia.c [11:12]
+        crypto/camellia/cmll_local.h [11:12]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 24422182a4b43eb5e9b4b4f8ba6efaaf
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 1999-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/p5_pbev2.c [2:2]
+        crypto/evp/p5_crpt.c [2:2]
+        crypto/pkcs12/p12_key.c [2:2]
+        crypto/pkcs12/p12_npas.c [2:2]
+        crypto/pkcs7/pk7_attr.c [2:2]
+        crypto/pkcs7/pk7_mime.c [2:2]
+        crypto/rsa/rsa_oaep.c [2:2]
+        crypto/x509/v3_authattid.c [2:2]
+        crypto/x509/v3_battcons.c [2:2]
+        crypto/x509/v3_extku.c [2:2]
+        crypto/x509/v3_genn.c [2:2]
+        crypto/x509/v3_sxnet.c [2:2]
+        crypto/x509/v3_usernotice.c [2:2]
+        include/openssl/pkcs12.h [5:5]
+        providers/implementations/kdfs/pbkdf1.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 254008ccc73c39d1d1e1c429b32c948d
+BELONGS crypto/ya.make
+    License text:
+           Copyright (c) 2012-2016 Jean-Philippe Aumasson
+           Copyright (c) 2012-2014 Daniel J. Bernstein
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/siphash/siphash.c [14:15]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 26970260f65342173d3d1d06c82158c9
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/apps_opt_printf.c [2:2]
+        crypto/modes/xts128gb.c [2:2]
+        include/internal/bio_addr.h [2:2]
+        include/internal/deterministic_nonce.h [2:2]
+        include/internal/e_winsock.h [2:2]
+        include/internal/hpke_util.h [2:2]
+        include/internal/priority_queue.h [2:2]
+        include/internal/uint_set.h [2:2]
+        providers/common/der/DIGESTS.asn1 [1:1]
+        providers/common/der/DSA.asn1 [1:1]
+        providers/common/der/ECX.asn1 [1:1]
+        providers/common/der/NIST.asn1 [1:1]
+        providers/common/der/RSA.asn1 [1:1]
+        providers/implementations/include/prov/ecx.h [2:2]
+        providers/implementations/include/prov/hmac_drbg.h [2:2]
+        providers/implementations/kem/eckem.h [2:2]
+        providers/implementations/kem/kem_util.c [2:2]
+        providers/implementations/keymgmt/ec_kmgmt_imexport.inc [2:2]
+        ssl/quic/quic_record_shared.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2707480153ae32d001bb776a76a3d47f
+BELONGS ya.make
+    License text:
+         * Copyright 2010-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/crypto/modes.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 275b267af4520eede6e0354fe5573057
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2005-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/asn1_local.h [2:2]
+        crypto/evp/legacy_wp.c [2:2]
+        crypto/whrlpool/wp_block.c [2:2]
+        include/openssl/dtls1.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 286a8f480b73c9bb978ae7585eaf3e5e
+BELONGS ya.make
+    License text:
+        Copyright
+        =========
+        Copyright (c) 1998-2026 The OpenSSL Project Authors
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        README.md [196:199]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2974ac6ae99a8588a9bb6688177e4479
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 1998-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/testdsa.h [2:2]
+        crypto/bn/bn_mod.c [2:2]
+        crypto/comp/c_zlib.c [2:2]
+        crypto/des/fcrypt.c [2:2]
+    Belongs difference:
+        - apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2b5c031227cbf70e9537679803c4378b
+BELONGS ya.make
+    License text:
+         * Copyright (C) 2006, Network Resonance, Inc. Copyright (C) 2011, RTFM, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/openssl/srtp.h [13:13]
+        ssl/d1_srtp.c [13:13]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2b94a6c4eb39a1d60b6a5f11fbfce660
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2018-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/rsa/rsa_sp800_56b_check.c [2:2]
+        crypto/rsa/rsa_sp800_56b_gen.c [2:2]
+        include/internal/ktls.h [2:2]
+        providers/implementations/kdfs/pbkdf2.c [2:2]
+        providers/implementations/kdfs/sshkdf.c [2:2]
+        providers/implementations/macs/kmac_prov.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2c81cd032b740c68c69f83bdb7d10688
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2002-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aes/aes_core.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2d8553d5cdbbf3ed3c3c2cce2184f61c
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/app_libctx.h [2:2]
+        crypto/property/property_query.c [2:2]
+        include/internal/unicode.h [2:2]
+        providers/implementations/ciphers/cipher_camellia_cts.inc [2:2]
+        providers/implementations/ciphers/cipher_sm4_ccm.h [2:2]
+        providers/implementations/ciphers/cipher_sm4_gcm.h [2:2]
+        providers/implementations/digests/null_prov.c [2:2]
+        providers/implementations/rands/seeding/rand_cpu_arm64.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2f387596a68f3e9128ec50159510a215
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright Siemens AG 2018-2020
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/cmp_mock_srv.h [3:3]
+        apps/lib/cmp_mock_srv.c [3:3]
+        crypto/http/http_client.c [3:3]
+        include/openssl/http.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 2f5783e8957d5d91d593b62cbd742060
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2002-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_nist.c [2:2]
+        crypto/conf/conf_sap.c [2:2]
+        crypto/ec/ec_print.c [2:2]
+        crypto/ec/ecdsa_ossl.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 306c9ff78d837bb7f7cdeb8e050cc8fc
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2017 BaishanCloud. All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/rsa/rsa_mp.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 324a740d3bc443e85f6f61335771001e
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2004-2014, Akamai Technologies. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/mem_sec.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 3343a73212888b5f84f02eb43ff92ab9
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2010-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_nistp224.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 348944e69d0704cef0926679ff8efbc2
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2017-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/internal/tlsgroups.h [2:2]
+        providers/implementations/kdfs/scrypt.c [2:2]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 3500ef5fa63716875475ad66e9b9e1c1
+BELONGS crypto/ya.make
+    License text:
+         * Copyright Nokia 2007-2018
+         * Copyright Siemens AG 2015-2019
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/crmf/crmf_lib.c [3:4]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 377cb65914d21e2be5d98be4ba18acec
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright (c) 2007 KISA(Korea Information Security Agency). All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/seed/seed.c [11:11]
+        crypto/seed/seed_local.h [11:11]
+        include/openssl/seed.h [11:11]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 37b7a51c8c15edeb04fef4be48a8f864
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2016-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/dso/dso_local.h [2:2]
+        crypto/pkcs12/p12_local.h [2:2]
+        crypto/store/store_local.h [2:2]
+        include/openssl/store.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 396d90540511de3f398317a01d52d5a2
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2000-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/tasn_typ.c [2:2]
+        crypto/asn1/x_bignum.c [2:2]
+        crypto/bn/bn_kron.c [2:2]
+        crypto/dso/dso_openssl.c [2:2]
+        crypto/ebcdic.c [2:2]
+        crypto/ocsp/ocsp_asn.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 3a5caeea40dfb69dbc2b2646b6b84cfa
+BELONGS apps/ya.make ya.make
+    License text:
+         * Copyright 2019-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/app_params.h [2:2]
+        apps/include/function.h [2:2]
+        apps/lib/app_params.c [2:2]
+        providers/implementations/ciphers/cipher_aes.c [2:2]
+        providers/implementations/ciphers/cipher_aes_cbc_hmac_sha.h [2:2]
+        providers/implementations/ciphers/cipher_aes_ccm.h [2:2]
+        providers/implementations/ciphers/cipher_aes_ocb.h [2:2]
+        providers/implementations/ciphers/cipher_aria.c [2:2]
+        providers/implementations/ciphers/cipher_aria.h [2:2]
+        providers/implementations/ciphers/cipher_aria_ccm.h [2:2]
+        providers/implementations/ciphers/cipher_aria_gcm.h [2:2]
+        providers/implementations/ciphers/cipher_blowfish.h [2:2]
+        providers/implementations/ciphers/cipher_blowfish_hw.c [2:2]
+        providers/implementations/ciphers/cipher_cast.h [2:2]
+        providers/implementations/ciphers/cipher_cast5_hw.c [2:2]
+        providers/implementations/ciphers/cipher_desx.c [2:2]
+        providers/implementations/ciphers/cipher_idea.c [2:2]
+        providers/implementations/ciphers/cipher_idea.h [2:2]
+        providers/implementations/ciphers/cipher_idea_hw.c [2:2]
+        providers/implementations/ciphers/cipher_rc2.h [2:2]
+        providers/implementations/ciphers/cipher_rc2_hw.c [2:2]
+        providers/implementations/ciphers/cipher_rc4.h [2:2]
+        providers/implementations/ciphers/cipher_rc4_hmac_md5_hw.c [2:2]
+        providers/implementations/ciphers/cipher_rc4_hw.c [2:2]
+        providers/implementations/ciphers/cipher_seed.c [2:2]
+        providers/implementations/ciphers/cipher_seed.h [2:2]
+        providers/implementations/ciphers/cipher_seed_hw.c [2:2]
+        providers/implementations/ciphers/cipher_sm4.c [2:2]
+        providers/implementations/digests/md4_prov.c [2:2]
+        providers/implementations/digests/md5_prov.c [2:2]
+        providers/implementations/digests/ripemd_prov.c [2:2]
+        providers/implementations/digests/wp_prov.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 3cec698093a9bfcc15e3b6d7cfa2a816
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2015-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/async/async_local.h [2:2]
+        crypto/ec/ecdsa_sign.c [2:2]
+        crypto/md5/md5_sha1.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 3cf4adbc2c20b5b828fafce4343a091a
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2016-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/store/store_init.c [2:2]
+        crypto/store/store_register.c [2:2]
+        include/crypto/async.h [2:2]
+        include/crypto/bn_conf-linux.h [6:6]
+        include/crypto/cryptlib.h [2:2]
+        include/crypto/dso_conf-linux.h [6:6]
+        include/crypto/err.h [2:2]
+        include/crypto/objects.h [2:2]
+        include/crypto/store.h [2:2]
+        include/internal/conf.h [2:2]
+        include/internal/deprecated.h [2:2]
+        include/internal/err.h [2:2]
+        include/openssl/configuration.h [6:6]
+        include/openssl/kdf.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 3e7ea2dfc5094f4c288e162e1373098c
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2008-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cms/cms_cd.c [2:2]
+        crypto/cms/cms_io.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 3ea015dc19faced324178d408c620ca4
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright (c) 2004, Richard Levitte <richard@levitte.org>
+         * All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/internal/o_dir.h [14:15]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 4537d2afc18a619988bd5c31a076dc9a
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2006-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/camellia/cmll_local.h [2:2]
+        crypto/pkcs7/bio_pk7.c [2:2]
+        crypto/ts/ts_req_print.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 47bb986cda42588e94c3a6c6056bef84
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2006-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aes/aes_ige.c [2:2]
+        crypto/camellia/cmll_cbc.c [2:2]
+        crypto/camellia/cmll_cfb.c [2:2]
+        crypto/camellia/cmll_ctr.c [2:2]
+        crypto/camellia/cmll_ecb.c [2:2]
+        crypto/camellia/cmll_misc.c [2:2]
+        crypto/camellia/cmll_ofb.c [2:2]
+        crypto/ts/ts_req_utils.c [2:2]
+        crypto/ts/ts_rsp_print.c [2:2]
+        crypto/ts/ts_rsp_utils.c [2:2]
+        include/openssl/camellia.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 486e9549e647450aae5e5f281731661a
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/objects/obj_local.h [2:2]
+        engines/e_afalg.h [2:2]
+        include/crypto/engine.h [2:2]
+    Belongs difference:
+        + apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 4a441768852013786137b51425431606
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2012, Intel Corporation. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/rsaz_exp.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 4ae705ba367e07567d5624856e5225f3
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright Nokia 2007-2019
+         * Copyright Siemens AG 2015-2019
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/cmp.c [3:4]
+        crypto/cmp/cmp_asn.c [3:4]
+        crypto/cmp/cmp_client.c [3:4]
+        crypto/cmp/cmp_ctx.c [3:4]
+        crypto/cmp/cmp_hdr.c [3:4]
+        crypto/cmp/cmp_http.c [3:4]
+        crypto/cmp/cmp_local.h [3:4]
+        crypto/cmp/cmp_msg.c [3:4]
+        crypto/cmp/cmp_protect.c [3:4]
+        crypto/cmp/cmp_server.c [3:4]
+        crypto/cmp/cmp_status.c [3:4]
+        crypto/cmp/cmp_util.c [3:4]
+        crypto/crmf/crmf_asn.c [3:4]
+        crypto/crmf/crmf_lib.c [3:4]
+        crypto/crmf/crmf_local.h [3:4]
+        crypto/crmf/crmf_pbm.c [3:4]
+        include/openssl/cmp.h [6:7]
+        include/openssl/cmp_util.h [3:4]
+        include/openssl/crmf.h [6:7]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5297a3d77dcea6e595d45a304948a8d1
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2011-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_x931p.c [2:2]
+        crypto/ec/ec_oct.c [2:2]
+        crypto/ec/ecp_nistputil.c [2:2]
+        crypto/ec/ecp_oct.c [2:2]
+        crypto/evp/e_rc4_hmac_md5.c [2:2]
+        crypto/rand/rand_meth.c [2:2]
+        providers/implementations/ciphers/cipher_aes_cbc_hmac_sha1_hw.c [2:2]
+        providers/implementations/ciphers/cipher_aes_cbc_hmac_sha256_hw.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5445f775dfe3b14544ad08a299fd9c3f
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2004-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/x509/v3_pcia.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 54adebab64253387626b0370bb880aff
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2002-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aes/aes_local.h [2:2]
+        crypto/bn/bn_depr.c [2:2]
+        crypto/bn/bn_gf2m.c [2:2]
+        crypto/conf/conf_mall.c [2:2]
+        crypto/dsa/dsa_depr.c [2:2]
+        crypto/ec/ec2_smpl.c [2:2]
+        crypto/ec/ecdh_ossl.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 54d15effe99d62d0e63ee904ea386482
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2018-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/apps_ui.h [2:2]
+        apps/lib/fmt.c [2:2]
+        crypto/x509/x509_meth.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 552248b20296cb6331b7c35889d4ff97
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2017-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aria/aria.c [2:2]
+        crypto/asn1/x_int64.c [2:2]
+        crypto/ec/curve448/curve448_tables.c [2:2]
+        crypto/ec/curve448/curve448utils.h [2:2]
+        crypto/ec/curve448/ed448.h [2:2]
+        crypto/sm3/legacy_sm3.c [2:2]
+        crypto/sm3/sm3.c [2:2]
+        include/crypto/siphash.h [2:2]
+        include/crypto/sm2.h [2:2]
+        include/crypto/sm4.h [2:2]
+        include/internal/nelem.h [2:2]
+        include/internal/sm3.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 56dfd2959a2df3880415390c1c6ee913
+BELONGS ya.make
+    License text:
+                Copyright 20xx-20yy The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        CONTRIBUTING.md [108:108]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 577a18d2505f97be675f166c67973ee1
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2010-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmac/cmac.c [2:2]
+        crypto/modes/gcm128.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 58a67965ad6d8b8322a4eebf99d6937c
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2014-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        ssl/ssl_utst.c [2:2]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5af476fa9ffca532b0d79db807dd1c8b
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2002-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/ec.c [2:2]
+        crypto/ui/ui_util.c [2:2]
+        include/openssl/ec.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5b8f8a5c0d5f774cf815351a4949dca0
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2001-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_smpl.c [2:2]
+        crypto/engine/eng_dyn.c [2:2]
+        crypto/ui/ui_openssl.c [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_hw_aesni.inc [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5b9f55978ace49da165ee903ff1fc46b
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2023-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_nistp384.c [2:2]
+        include/internal/json_enc.h [2:2]
+        include/internal/quic_engine.h [2:2]
+        include/internal/quic_lcidm.h [2:2]
+        include/internal/quic_predef.h [2:2]
+        include/internal/quic_thread_assist.h [2:2]
+        include/internal/ssl.h [2:2]
+        providers/fips/include/fips/fipsindicator.h [2:2]
+        ssl/quic/json_enc.c [2:2]
+        ssl/quic/qlog_event_helpers.c [2:2]
+        ssl/quic/quic_engine.c [2:2]
+        ssl/quic/quic_thread_assist.c [2:2]
+        ssl/quic/quic_trace.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5bbb7903782c2f9e1f5d157274141802
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1999-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/timeouts.h [2:2]
+        crypto/asn1/nsseq.c [2:2]
+        crypto/asn1/t_bitst.c [2:2]
+        include/openssl/ebcdic.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5bedac737eb102707bae882d1aa06e7f
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2008-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aes/aes_wrap.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5d321d77bb6d8a7df1856d7d57952f0a
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2002-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/openssl/ecdh.h [2:2]
+        include/openssl/ecdsa.h [2:2]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5d3e60abc8fbae0379193f914f919684
+BELONGS ya.make
+    License text:
+         * Copyright 2012-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        ssl/record/methods/ssl3_cbc.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5df2b8fcc4b53f93a2ef2239bd43c304
+BELONGS crypto/ya.make
+    License text:
+         * Copyright Nokia 2007-2020
+         * Copyright Siemens AG 2015-2020
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmp/cmp_vfy.c [3:4]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5e47c9de9a6f37fe5032d3c00e0263e4
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 1998-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_prime.h [5:5]
+    Belongs difference:
+        + apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 5ea4996fdea266aa429a0144fb1ed7c1
+BELONGS ya.make
+    License text:
+         * Copyright 2021-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/internal/safe_math.h [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_hw_vaes_avx512.inc [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 62670d3285924cc87df7a85bf3352f42
+BELONGS crypto/ya.make ya.make
+    License text:
+        // Copyright 2022-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        asm-kept/aarch64/crypto/sm4/vpsm4_ex-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm4/vpsm4_ex-armv8.S [1:1]
+        crypto/bio/bss_dgram_pair.c [2:2]
+        crypto/cmp/cmp_genm.c [2:2]
+        crypto/hpke/hpke_util.c [2:2]
+        include/crypto/riscv_arch.h [2:2]
+        include/internal/list.h [2:2]
+        include/internal/quic_ackm.h [2:2]
+        include/internal/quic_cfq.h [2:2]
+        include/internal/quic_channel.h [2:2]
+        include/internal/quic_fifd.h [2:2]
+        include/internal/quic_record_rx.h [2:2]
+        include/internal/quic_ssl.h [2:2]
+        include/internal/quic_stream_map.h [2:2]
+        include/internal/time.h [2:2]
+        include/openssl/x509_acert.h [5:5]
+        ssl/quic/quic_ackm.c [2:2]
+        ssl/quic/quic_cfq.c [2:2]
+        ssl/quic/quic_channel.c [2:2]
+        ssl/quic/quic_fifd.c [2:2]
+        ssl/quic/quic_impl.c [2:2]
+        ssl/quic/quic_reactor.c [2:2]
+        ssl/quic/quic_record_rx.c [2:2]
+        ssl/quic/quic_record_tx.c [2:2]
+        ssl/quic/quic_rx_depack.c [2:2]
+        ssl/quic/quic_stream_map.c [2:2]
+        ssl/quic/quic_txp.c [2:2]
+        ssl/quic/uint_set.c [2:2]
+        ssl/record/methods/recmethod_local.h [2:2]
+        ssl/record/methods/tls_common.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 62c5a81ea9711dbcb60986c9212893e5
+BELONGS crypto/ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bio_print.c [19:22]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6424ac42364a2d9f3fdb78c38d07448d
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/comp_methods.c [2:2]
+        crypto/indicator_core.c [2:2]
+        crypto/x509/v3_attrmap.c [2:2]
+        crypto/x509/v3_audit_id.c [2:2]
+        crypto/x509/v3_iobo.c [2:2]
+        crypto/x509/v3_rolespec.c [2:2]
+        crypto/x509/v3_sda.c [2:2]
+        include/crypto/cmac.h [2:2]
+        include/internal/to_hex.h [2:2]
+        include/openssl/indicator.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 65065adab5597ca0f2c51137c909a527
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2015-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/conf/conf_ssl.c [2:2]
+        crypto/ec/ecdh_kdf.c [2:2]
+        crypto/engine/tb_eckey.c [2:2]
+        crypto/evp/legacy_md4.c [2:2]
+        crypto/evp/legacy_md5.c [2:2]
+        crypto/evp/legacy_md5_sha1.c [2:2]
+        crypto/evp/legacy_mdc2.c [2:2]
+        crypto/evp/pbe_scrypt.c [2:2]
+        crypto/ocsp/ocsp_local.h [2:2]
+        crypto/ts/ts_local.h [2:2]
+        include/crypto/bn_dh.h [2:2]
+        include/crypto/chacha.h [2:2]
+        include/crypto/poly1305.h [2:2]
+        include/internal/dane.h [2:2]
+    Belongs difference:
+        + apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6549f3ee497f2a28459ddd47d041dbc3
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/ca.c [2:2]
+        apps/crl.c [2:2]
+        apps/lib/http_server.c [2:2]
+        apps/lib/tlssrp_depr.c [2:2]
+        apps/req.c [2:2]
+        apps/version.c [2:2]
+        crypto/asn1/a_dup.c [2:2]
+        crypto/asn1/a_i2d_fp.c [2:2]
+        crypto/asn1/a_object.c [2:2]
+        crypto/asn1/a_verify.c [2:2]
+        crypto/asn1/asn1_err.c [2:3]
+        crypto/asn1/f_int.c [2:2]
+        crypto/asn1/f_string.c [2:2]
+        crypto/bio/bio_lib.c [2:2]
+        crypto/bn/bn_conv.c [2:2]
+        crypto/bn/bn_gcd.c [2:2]
+        crypto/bn/bn_rand.c [2:2]
+        crypto/bn/bn_shift.c [2:2]
+        crypto/conf/conf_def.c [2:2]
+        crypto/cpt_err.c [2:3]
+        crypto/des/set_key.c [2:2]
+        crypto/dsa/dsa_check.c [2:2]
+        crypto/dsa/dsa_ossl.c [2:2]
+        crypto/dsa/dsa_sign.c [2:2]
+        crypto/evp/bio_b64.c [2:2]
+        crypto/evp/evp_key.c [2:2]
+        crypto/evp/names.c [2:2]
+        crypto/hmac/hmac_local.h [2:2]
+        crypto/idea/idea_local.h [2:2]
+        crypto/lhash/lhash.c [2:2]
+        crypto/lhash/lhash_local.h [2:2]
+        crypto/mem.c [2:2]
+        crypto/pem/pem_pkey.c [2:2]
+        crypto/rand/rand_err.c [2:3]
+        crypto/rsa/rsa_lib.c [2:2]
+        crypto/stack/stack.c [2:2]
+        crypto/x509/x509_att.c [2:2]
+        crypto/x509/x509_d2.c [2:2]
+        crypto/x509/x509_def.c [2:2]
+        crypto/x509/x509_obj.c [2:2]
+        crypto/x509/x509_req.c [2:2]
+        crypto/x509/x509_set.c [2:2]
+        crypto/x509/x509_v3.c [2:2]
+        crypto/x509/x509rset.c [2:2]
+        crypto/x509/x_all.c [2:2]
+        crypto/x509/x_attrib.c [2:2]
+        crypto/x509/x_name.c [2:2]
+        include/openssl/asn1err.h [2:3]
+        include/openssl/cryptoerr.h [2:3]
+        include/openssl/e_os2.h [2:2]
+        include/openssl/lhash.h [2:2]
+        include/openssl/objects.h [2:2]
+        include/openssl/randerr.h [2:3]
+        include/openssl/tls1.h [2:2]
+        include/openssl/x509.h [5:5]
+        providers/implementations/ciphers/cipher_desx_hw.c [2:2]
+        providers/implementations/ciphers/cipher_tdes_wrap.c [2:2]
+        ssl/record/record.h [2:2]
+        ssl/record/record_local.h [2:2]
+        ssl/ssl_txt.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 665b9df6b8a4ffa2606e1ba1143a70fa
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2017-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/curve448/arch_32/f_impl32.c [2:2]
+        crypto/ec/curve448/curve448_local.h [2:2]
+        crypto/ec/curve448/f_generic.c [2:2]
+        crypto/ec/curve448/field.h [2:2]
+        crypto/ec/curve448/point_448.h [2:2]
+        crypto/x509/v3_admis.c [2:2]
+        ssl/ssl_cert_table.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 67bf5428331cf7d96b561d7d8555f747
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2008-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cms/cms_dd.c [2:2]
+        crypto/cms/cms_ess.c [2:2]
+        crypto/modes/cbc128.c [2:2]
+        crypto/modes/cfb128.c [2:2]
+        crypto/modes/ctr128.c [2:2]
+        crypto/modes/ofb128.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 689fdef4e5de978da2278e6bb95dc850
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/app_libctx.c [2:2]
+        apps/sess_id.c [2:2]
+        crypto/asn1/a_digest.c [2:2]
+        crypto/asn1/a_gentm.c [2:2]
+        crypto/asn1/a_int.c [2:2]
+        crypto/asn1/a_print.c [2:2]
+        crypto/asn1/a_type.c [2:2]
+        crypto/asn1/a_utctm.c [2:2]
+        crypto/asn1/a_utf8.c [2:2]
+        crypto/async/async_err.c [2:3]
+        crypto/bio/bf_nbio.c [2:2]
+        crypto/bio/bf_null.c [2:2]
+        crypto/bio/bio_cb.c [2:2]
+        crypto/bio/bss_fd.c [2:2]
+        crypto/bio/bss_null.c [2:2]
+        crypto/buffer/buf_err.c [2:3]
+        crypto/comp/comp_err.c [2:3]
+        crypto/conf/conf_def.h [5:5]
+        crypto/dh/dh_gen.c [2:2]
+        crypto/dsa/dsa_gen.c [2:2]
+        crypto/dso/dso_err.c [2:3]
+        crypto/encode_decode/decoder_err.c [2:3]
+        crypto/encode_decode/encoder_err.c [2:3]
+        crypto/engine/eng_err.c [2:3]
+        crypto/err/err_prn.c [2:2]
+        crypto/ess/ess_err.c [2:3]
+        crypto/evp/bio_md.c [2:2]
+        crypto/evp/e_bf.c [2:2]
+        crypto/evp/e_cast.c [2:2]
+        crypto/evp/e_null.c [2:2]
+        crypto/evp/e_rc2.c [2:2]
+        crypto/evp/e_rc4.c [2:2]
+        crypto/evp/e_rc5.c [2:2]
+        crypto/evp/e_xcbc_d.c [2:2]
+        crypto/evp/legacy_ripemd.c [2:2]
+        crypto/evp/m_null.c [2:2]
+        crypto/evp/p_dec.c [2:2]
+        crypto/evp/p_enc.c [2:2]
+        crypto/objects/obj_err.c [2:3]
+        crypto/ocsp/ocsp_err.c [2:3]
+        crypto/pem/pem_all.c [2:2]
+        crypto/pem/pem_info.c [2:2]
+        crypto/pem/pem_sign.c [2:2]
+        crypto/pkcs7/pkcs7err.c [2:3]
+        crypto/property/property_err.c [2:3]
+        crypto/rand/rand_local.h [2:2]
+        crypto/rand/rand_pool.c [2:2]
+        crypto/rsa/rsa_err.c [2:3]
+        crypto/sha/sha1_one.c [2:2]
+        crypto/sm2/sm2_err.c [2:3]
+        crypto/store/store_err.c [2:3]
+        crypto/ts/ts_err.c [2:3]
+        crypto/ui/ui_err.c [2:3]
+        crypto/x509/x509type.c [2:2]
+        crypto/x509/x_req.c [2:2]
+        crypto/x509/x_x509.c [2:2]
+        include/crypto/rand_pool.h [2:2]
+        include/internal/thread_once.h [2:2]
+        include/openssl/asyncerr.h [2:3]
+        include/openssl/buffererr.h [2:3]
+        include/openssl/comperr.h [2:3]
+        include/openssl/conf.h [5:5]
+        include/openssl/conftypes.h [2:2]
+        include/openssl/cterr.h [2:3]
+        include/openssl/decodererr.h [2:3]
+        include/openssl/dsa.h [2:2]
+        include/openssl/encodererr.h [2:3]
+        include/openssl/engineerr.h [2:3]
+        include/openssl/esserr.h [2:3]
+        include/openssl/hmac.h [2:2]
+        include/openssl/objectserr.h [2:3]
+        include/openssl/ocsperr.h [2:3]
+        include/openssl/pkcs7.h [5:5]
+        include/openssl/pkcs7err.h [2:3]
+        include/openssl/rsaerr.h [2:3]
+        include/openssl/stack.h [2:2]
+        include/openssl/storeerr.h [2:3]
+        include/openssl/tserr.h [2:3]
+        include/openssl/uierr.h [2:3]
+        providers/implementations/ciphers/cipher_des_hw.c [2:2]
+        providers/implementations/ciphers/cipher_tdes_default_hw.c [2:2]
+        providers/implementations/include/prov/md5_sha1.h [2:2]
+        providers/implementations/rands/seeding/rand_cpu_x86.c [2:2]
+        providers/implementations/rands/seeding/rand_tsc.c [2:2]
+        providers/implementations/rands/seeding/rand_win.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 696918b4b9fb782da07e3897d89769cb
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2000-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/tasn_dec.c [2:2]
+        crypto/conf/conf_lib.c [2:2]
+        crypto/dh/dh_asn1.c [2:2]
+        crypto/dso/dso_win32.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6b946b17263fc793939b1c86a09b7e04
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2005-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/rsa/rsa_pss.c [2:2]
+        crypto/rsa/rsa_x931.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6bb15a22dc916382590212ac4039caa0
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2015 Cryptography Research, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/curve448/curve448utils.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6be713cd7a84d3919ff4a4819af180a4
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2014 Cryptography Research, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/curve448/arch_32/f_impl32.c [3:3]
+        crypto/ec/curve448/arch_64/f_impl64.c [3:3]
+        crypto/ec/curve448/field.h [3:3]
+        crypto/ec/curve448/word.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6d27389887f32a542cbbe908103071a9
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2003-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/x509/v3_pcons.c [2:2]
+        crypto/x509/v3_pmaps.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6faed4733ba141edbfbc822cb393e0df
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2024-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ml_dsa/ml_dsa_hash.h [2:2]
+        crypto/ml_dsa/ml_dsa_key.h [2:2]
+        crypto/ml_dsa/ml_dsa_key_compress.c [2:2]
+        crypto/ml_dsa/ml_dsa_local.h [2:2]
+        crypto/ml_dsa/ml_dsa_matrix.h [2:2]
+        crypto/ml_dsa/ml_dsa_ntt.c [2:2]
+        crypto/ml_dsa/ml_dsa_params.c [2:2]
+        crypto/ml_dsa/ml_dsa_poly.h [2:2]
+        crypto/ml_dsa/ml_dsa_sign.h [2:2]
+        crypto/slh_dsa/slh_adrs.c [2:2]
+        crypto/slh_dsa/slh_adrs.h [2:2]
+        crypto/slh_dsa/slh_dsa_key.h [2:2]
+        crypto/slh_dsa/slh_hash.h [2:2]
+        crypto/slh_dsa/slh_params.c [2:2]
+        crypto/slh_dsa/slh_params.h [2:2]
+        crypto/x509/v3_aaa.c [2:2]
+        crypto/x509/v3_attrdesc.c [2:2]
+        include/crypto/ml_dsa.h [2:2]
+        include/crypto/ml_kem.h [2:2]
+        include/crypto/slh_dsa.h [2:2]
+        include/internal/quic_reactor_wait_ctx.h [2:2]
+        include/internal/quic_trace.h [2:2]
+        include/internal/rio_notifier.h [2:2]
+        include/internal/ssl_unwrap.h [2:2]
+        include/openssl/ml_kem.h [2:2]
+        providers/implementations/include/prov/ml_dsa.h [2:2]
+        providers/implementations/include/prov/ml_kem.h [2:2]
+        providers/implementations/include/prov/mlx_kem.h [2:2]
+        providers/implementations/rands/seed_src_jitter.c [2:2]
+        providers/implementations/signature/ml_dsa_sig.c [2:2]
+        ssl/quic/quic_obj.c [2:2]
+        ssl/quic/quic_obj_local.h [2:2]
+        ssl/quic/quic_reactor_wait_ctx.c [2:2]
+        ssl/quic/quic_tls_api.c [2:2]
+        ssl/rio/poll_method.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 6fc482cfd37ffe3fb2475076d377facc
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2020, Intel Corporation. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/rsaz_exp.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 701b3e2970f7f0a68aec137cb5c980e6
+BELONGS ya.make
+    License text:
+         * Copyright 2012-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        ssl/ssl_conf.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 78bcb96e801184cd5d27df9fde53e68c
+BELONGS apps/ya.make ya.make
+    License text:
+         * Copyright 2019 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/names.h [2:2]
+        include/openssl/ossl_typ.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 792be06b23a3572ab9ae97b8773a1295
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2015-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/p5_scrypt.c [2:2]
+        include/crypto/evp.h [2:2]
+        ssl/statem/statem.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7a1c1308004318ff32c128cc29cd11e4
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2020-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/app_provider.c [2:2]
+        crypto/dh/dh_backend.c [2:2]
+        crypto/evp/kem.c [2:2]
+        crypto/param_build_set.c [2:2]
+        crypto/rsa/rsa_backend.c [2:2]
+        crypto/x509/v3_ist.c [2:2]
+        include/crypto/httperr.h [2:3]
+        providers/baseprov.c [2:2]
+        providers/implementations/encode_decode/encode_key2ms.c [2:2]
+        providers/implementations/kem/rsa_kem.c [2:2]
+        providers/implementations/keymgmt/ec_kmgmt.c [2:2]
+        providers/implementations/keymgmt/ecx_kmgmt.c [2:2]
+        providers/implementations/rands/test_rng.c [2:2]
+        providers/implementations/signature/ecdsa_sig.c [2:2]
+        providers/implementations/signature/sm2_sig.c [2:2]
+        providers/implementations/storemgmt/file_store.c [2:2]
+        providers/implementations/storemgmt/file_store_any2obj.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7b0dfd61df8911aff7f7960c2e92a5d2
+BELONGS ya.make
+    License text:
+         * Copyright 2014-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/crypto/ppc_arch.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7b3f3e5e21c0b438153f9294dbda059d
+BELONGS crypto/ya.make
+    License text:
+         * Generated by util/mkerr.pl DO NOT EDIT
+         * Copyright 1995-2019 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/kdf/kdf_err.c [2:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7b715397bb29673a48bee09c54b31dfa
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2004-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/e_old.c [2:2]
+        crypto/x509/pcy_lib.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7becaa72aa434e3ffd95aed5d18b3376
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2021-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/ossl_core_bio.c [2:2]
+        include/openssl/prov_ssl.h [2:2]
+        providers/implementations/ciphers/cipher_sm4_ccm.c [2:2]
+        providers/implementations/ciphers/cipher_sm4_gcm.c [2:2]
+        providers/implementations/encode_decode/encode_key2blob.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7db546f0fd6c4e7f4c36396a5641afa4
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2001-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ec_mult.c [2:2]
+        crypto/engine/eng_ctrl.c [2:2]
+        crypto/engine/eng_init.c [2:2]
+        crypto/engine/eng_lib.c [2:2]
+        crypto/engine/eng_local.h [2:2]
+        crypto/uid.c [2:2]
+        crypto/x509/x509cset.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7dd367633446ec98d8cc7ea927230b45
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 1999-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/tbl_standard.h [2:2]
+        crypto/pkcs12/p12_attr.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7e1724b8402b7946ad8f2c8a92df19c3
+BELONGS crypto/ya.make
+    License text:
+        /* Copyright 2011 Google Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_nistp224.c [10:10]
+        crypto/ec/ecp_nistp256.c [10:10]
+        crypto/ec/ecp_nistp521.c [10:10]
+        crypto/ec/ecp_nistputil.c [10:10]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 7e7db9aca4481e2485e6319de59f07f4
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2015, CloudFlare, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_nistz256.c [4:4]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 802c9a12b514e4c7ed869c97fad0a95f
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2007-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmp/cmp_util.c [2:2]
+        crypto/crmf/crmf_pbm.c [2:2]
+        crypto/dsa/dsa_local.h [2:2]
+        crypto/seed/seed_local.h [2:2]
+        include/openssl/cmp_util.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 807d177344cd1ccdb06201f05e511440
+BELONGS ya.make
+    License text:
+         * Copyright (c) 2021, Intel Corporation. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        providers/implementations/ciphers/cipher_aes_gcm_hw_vaes_avx512.inc [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 82763fbb30fdfa80e813b41b80bd390a
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2019-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/fipsinstall.c [2:2]
+        apps/include/platform.h [2:2]
+        apps/info.c [2:2]
+        crypto/ess/ess_lib.c [2:2]
+        crypto/evp/keymgmt_lib.c [2:2]
+        crypto/self_test_core.c [2:2]
+        crypto/sparse_array.c [2:2]
+        include/internal/crmf.h [2:2]
+        include/internal/namemap.h [2:2]
+        include/internal/sha3.h [2:2]
+        include/internal/thread_arch.h [2:2]
+        include/openssl/fips_names.h [2:2]
+        providers/common/include/prov/securitycheck.h [2:2]
+        providers/implementations/ciphers/cipher_aes.h [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_hw.c [2:2]
+        providers/implementations/ciphers/cipher_aes_ocb_hw.c [2:2]
+        providers/implementations/ciphers/cipher_rc2.c [2:2]
+        providers/implementations/ciphers/cipher_sm4_hw.c [2:2]
+        providers/implementations/ciphers/cipher_tdes.h [2:2]
+        providers/implementations/ciphers/cipher_tdes_common.c [2:2]
+        providers/implementations/ciphers/ciphercommon_gcm.c [2:2]
+        providers/implementations/kdfs/kbkdf.c [2:2]
+        providers/implementations/kdfs/sskdf.c [2:2]
+        providers/implementations/kdfs/x942kdf.c [2:2]
+        providers/implementations/keymgmt/dsa_kmgmt.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 837e0b7706fc63d606b1e22a9738bd10
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2003-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/o_str.c [2:2]
+        crypto/x509/v3_ncons.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 84d55c6188dc028e346b52acd3547f63
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 1999-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bss_bio.c [2:2]
+        include/crypto/md32_common.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8618b1fe638c1877b6a1beb80f3b091a
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2006-2018 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ts/ts_lib.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 863fcdbc726a10cd65ba18376d91bd71
+BELONGS apps/ya.make
+    License text:
+         * Copyright 1995-1980 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/progs.c [5:5]
+        apps/progs.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 88aafef81171d2d911b1b9fa316c6865
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2004-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/sha/sha256.c [2:2]
+        crypto/sha/sha512.c [2:2]
+        crypto/x509/v3_pci.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 89527e34c1300b93cac9e3724ce614e7
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2011-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/arm_arch.h [2:2]
+        crypto/ec/ecp_nistp256.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 89853664b1f1ce80a35f6fc69e198302
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2005-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/whrlpool/wp_local.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 89a3cfec68a4f8afedc5bee364fa6e97
+BELONGS ya.make
+    License text:
+         * Copyright 2015-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/crypto/x509.h [2:2]
+        include/internal/statem.h [2:2]
+        ssl/statem/statem_local.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 89fddf5d212b956e54c0598044dcee74
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2004 Kungliga Tekniska Högskolan
+         * (Royal Institute of Technology, Stockholm, Sweden).
+         * All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/x509/v3_pci.c [14:16]
+        crypto/x509/v3_pcia.c [14:16]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8a192121c6e5c403c11757c7741645ff
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2018-2019, Oracle and/or its affiliates.  All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_rsa_fips186_4.c [3:3]
+        crypto/evp/kdf_lib.c [3:3]
+        crypto/rsa/rsa_sp800_56b_check.c [3:3]
+        crypto/rsa/rsa_sp800_56b_gen.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8aaf21121e93f232ba3a358d92556eab
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2000-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/rsautl.c [2:2]
+        crypto/asn1/tasn_utl.c [2:2]
+        crypto/dso/dso_lib.c [2:2]
+        crypto/ocsp/ocsp_prn.c [2:2]
+        crypto/pkcs12/p12_asn.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8b96e6d3ee7d526c4a9d9e53ffe3fd03
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2013-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/dh/dh_kdf.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8ca78cf441d0b7611603b5895eb0cae1
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2006-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/pkey.c [2:2]
+        crypto/ec/ecx_meth.c [2:2]
+        crypto/engine/tb_asnmth.c [2:2]
+        crypto/evp/pmeth_gn.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8dbc074356409bbfc4c1b6816c32108f
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2014-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_intern.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8e85955461e8133061a33d89fa52396c
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2001-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/pem/pem_x509.c [2:2]
+        crypto/pem/pem_xaux.c [2:2]
+        crypto/ui/ui_local.h [2:2]
+        crypto/x509/v3_akeya.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8f54b215e0aec8fb664b12fd1dffb7e7
+BELONGS crypto/ya.make
+    License text:
+           Copyright (c) 2012-2016 Jean-Philippe Aumasson
+           Copyright (c) 2012-2014 Daniel J. Bernstein
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/siphash/siphash.c [14:15]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8f877bdc3e0e2661f8b3d8896bfc3fb6
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2011-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_nistp521.c [2:2]
+        crypto/engine/eng_rdrand.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8faf6e6303a6f47efcc91e18c093038f
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2020-2021, Intel Corporation. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/rsaz_exp_x2.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 8fb6c3e1fb5a88a28bc7a88240c6c4a5
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2017 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_print.c [2:2]
+        include/openssl/txt_db.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 90bf93ffb23d83fc83adddce1b0c8b5e
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2010-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/tasn_scn.c [2:2]
+        include/openssl/cmac.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 93d7e85104ddbd10ae3d8a6fcea95c8f
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2018-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/opt.h [2:2]
+        crypto/evp/mac_lib.c [2:2]
+        crypto/modes/siv128.c [2:2]
+        crypto/x509/by_store.c [2:2]
+        include/crypto/pem.h [2:2]
+        providers/implementations/kdfs/krb5kdf.c [2:2]
+        providers/implementations/macs/hmac_prov.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 94ca3a06b74724b4a608cb31323169f6
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2016-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/storeutl.c [2:2]
+        crypto/bio/bio_addr.c [2:2]
+        engines/e_afalg.c [2:2]
+        include/crypto/rand.h [2:2]
+        providers/implementations/kdfs/hkdf.c [2:2]
+        ssl/ssl_init.c [2:2]
+        ssl/statem/extensions_clnt.c [2:2]
+        ssl/tls13_enc.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 9544999e3a5dcfbdad0b3018eb10d3b9
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/engine.c [2:2]
+        crypto/der_writer.c [2:2]
+        crypto/ec/ecx_backend.h [2:2]
+        crypto/rsa/rsa_mp_names.c [2:2]
+        crypto/threads_lib.c [2:2]
+        providers/common/der/der_dsa_key.c [2:2]
+        providers/common/der/der_dsa_sig.c [2:2]
+        providers/common/der/der_ec_key.c [2:2]
+        providers/common/der/der_ec_sig.c [2:2]
+        providers/common/der/der_ecx_key.c [2:2]
+        providers/prov_running.c [2:2]
+        providers/stores.inc [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 95c99f971e5c2fb2e22309232e6fc4d7
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2014-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_dh.c [2:2]
+        crypto/modes/ocb128.c [2:2]
+        ssl/statem/extensions_cust.c [2:2]
+    Belongs difference:
+        - ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 980540e5e222f6951c48295255c51bf5
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2015-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/opt.c [2:2]
+        apps/rehash.c [2:2]
+        crypto/async/arch/async_posix.h [2:2]
+        crypto/mem_sec.c [2:2]
+        crypto/poly1305/poly1305.c [2:2]
+        include/crypto/asn1.h [2:2]
+        include/internal/packet.h [2:2]
+        include/openssl/comp.h [2:2]
+        ssl/ssl_mcnf.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 99514202e54eb9b0b79da9e44b83ad9e
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2002-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/ecparam.c [2:2]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL 999683c32907668a935e89ef23c198d2
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2006-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/dsa/dsa_ameth.c [2:2]
+        crypto/dsa/dsa_pmeth.c [2:2]
+        crypto/rsa/rsa_ameth.c [2:2]
+        crypto/rsa/rsa_local.h [2:2]
+        crypto/ts/ts_verify_ctx.c [2:2]
+        crypto/x509/v3_asid.c [2:2]
+        include/openssl/ts.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 9a45c8b90178a30ff9a57cc794548012
+BELONGS crypto/ya.make
+    License text:
+         * Copyright Siemens AG 2022
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmp/cmp_genm.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 9b8dad3c3d7e04ee0d0510f68b4d4cdf
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/dhparam.c [2:2]
+        apps/dsa.c [2:2]
+        apps/dsaparam.c [2:2]
+        apps/gendsa.c [2:2]
+        apps/genrsa.c [2:2]
+        apps/include/s_apps.h [2:2]
+        apps/lib/app_rand.c [2:2]
+        apps/openssl.c [2:2]
+        apps/rsa.c [2:2]
+        crypto/asn1/a_bitstr.c [2:2]
+        crypto/asn1/asn1_parse.c [2:2]
+        crypto/asn1/i2d_evp.c [2:2]
+        crypto/bio/bf_buff.c [2:2]
+        crypto/bio/bss_mem.c [2:2]
+        crypto/bio/bss_sock.c [2:2]
+        crypto/bn/bn_asm.c [2:2]
+        crypto/bn/bn_recp.c [2:2]
+        crypto/cast/cast_local.h [2:2]
+        crypto/conf/conf_err.c [2:3]
+        crypto/des/des_local.h [2:2]
+        crypto/dh/dh_err.c [2:3]
+        crypto/dh/dh_lib.c [2:2]
+        crypto/dsa/dsa_err.c [2:3]
+        crypto/dsa/dsa_lib.c [2:2]
+        crypto/ec/ec_err.c [2:3]
+        crypto/err/err.c [2:2]
+        crypto/err/err_local.h [2:2]
+        crypto/evp/p_sign.c [2:2]
+        crypto/evp/p_verify.c [2:2]
+        crypto/ex_data.c [2:2]
+        crypto/pkcs12/pk12err.c [2:3]
+        crypto/rc2/rc2_local.h [2:2]
+        crypto/rsa/rsa_pk1.c [2:2]
+        crypto/rsa/rsa_x931g.c [2:2]
+        crypto/txt_db/txt_db.c [2:2]
+        crypto/x509/x509_txt.c [2:2]
+        include/openssl/conferr.h [2:3]
+        include/openssl/dh.h [2:2]
+        include/openssl/dherr.h [2:3]
+        include/openssl/dsaerr.h [2:3]
+        include/openssl/ecerr.h [2:3]
+        include/openssl/err.h [2:2]
+        include/openssl/sha.h [2:2]
+        include/openssl/thread.h [2:2]
+        ssl/record/methods/tls_pad.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 9c0b653ebe566554c6c11844b5383f23
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1999-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/pkcs12.c [2:2]
+        crypto/asn1/a_mbstr.c [2:2]
+        crypto/dsa/dsa_asn1.c [2:2]
+        crypto/pkcs12/p12_add.c [2:2]
+        crypto/pkcs12/p12_decr.c [2:2]
+        crypto/pkcs12/p12_kiss.c [2:2]
+        crypto/pkcs12/p12_mutl.c [2:2]
+        crypto/pkcs12/p12_utl.c [2:2]
+        crypto/pkcs7/pk7_smime.c [2:2]
+        crypto/x509/v3_ac_tgt.c [2:2]
+        crypto/x509/v3_akid.c [2:2]
+        crypto/x509/v3_cpols.c [2:2]
+        crypto/x509/v3_prn.c [2:2]
+        crypto/x509/v3_san.c [2:2]
+        crypto/x509/v3_utl.c [2:2]
+        providers/implementations/kdfs/pkcs12kdf.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 9cce0c764d835a8f917d7df0bf8c6afa
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2001-2018 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/engine/eng_all.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 9d74ae991229d9a1542f641e7eac32dc
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        providers/implementations/digests/blake2_impl.h [11:14]
+        providers/implementations/digests/blake2b_prov.c [11:14]
+        providers/implementations/digests/blake2s_prov.c [11:14]
+
+KEEP     COPYRIGHT_SERVICE_LABEL 9fdfa597d79eb750719f225806fcb387
+BELONGS ya.make
+    License text:
+         * Copyright 2023-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_sm2p256.c [2:2]
+        include/internal/quic_port.h [2:2]
+        include/internal/rcu.h [2:2]
+        ssl/quic/quic_lcidm.c [2:2]
+        ssl/quic/quic_port.c [2:2]
+        ssl/quic/quic_port_local.h [2:2]
+        ssl/quic/quic_srtm.c [2:2]
+    Belongs difference:
+        - crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL a10a39b471e28ef1974869706a4fac5b
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright (c) 2004, EdelKey Project. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/srp.c [3:3]
+        crypto/srp/srp_lib.c [3:3]
+        crypto/srp/srp_vfy.c [3:3]
+        include/openssl/srp.h [6:6]
+        ssl/tls_srp.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a14b48e2c4e547c43493cd0cf2e1bccb
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/legacy_blake2.c [2:2]
+        crypto/ffc/ffc_key_validate.c [2:2]
+        crypto/provider_child.c [2:2]
+        crypto/thread/arch.c [2:2]
+        crypto/thread/arch/thread_none.c [2:2]
+        crypto/thread/arch/thread_posix.c [2:2]
+        crypto/thread/arch/thread_win.c [2:2]
+        crypto/thread/internal.c [2:2]
+        crypto/trace.c [2:2]
+        include/crypto/punycode.h [2:2]
+        include/internal/endian.h [2:2]
+        include/internal/ffc.h [2:2]
+        include/openssl/core.h [2:2]
+        include/openssl/trace.h [2:2]
+        providers/implementations/ciphers/cipher_aes_cbc_hmac_sha.c [2:2]
+        providers/implementations/ciphers/cipher_aes_ccm.c [2:2]
+        providers/implementations/ciphers/cipher_aes_ccm_hw.c [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm.c [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_siv_polyval.c [2:2]
+        providers/implementations/ciphers/cipher_aes_wrp.c [2:2]
+        providers/implementations/ciphers/cipher_aes_xts.c [3:3]
+        providers/implementations/ciphers/cipher_aria_ccm.c [2:2]
+        providers/implementations/ciphers/cipher_aria_gcm.c [2:2]
+        providers/implementations/ciphers/cipher_chacha20.c [2:2]
+        providers/implementations/ciphers/cipher_chacha20_poly1305.h [2:2]
+        providers/implementations/ciphers/cipher_des.c [2:2]
+        providers/implementations/ciphers/cipher_rc4.c [2:2]
+        providers/implementations/ciphers/cipher_rc4_hmac_md5.c [2:2]
+        providers/implementations/ciphers/cipher_rc4_hmac_md5.h [2:2]
+        providers/implementations/ciphers/ciphercommon_block.c [2:2]
+        providers/implementations/digests/blake2_prov.c [2:2]
+        providers/implementations/digests/sha2_prov.c [2:2]
+        providers/implementations/include/prov/blake2.h [2:2]
+        providers/implementations/include/prov/ciphercommon_aead.h [2:2]
+        providers/implementations/keymgmt/kdf_legacy_kmgmt.c [2:2]
+        providers/implementations/signature/mac_legacy_sig.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a2154f78a93a358e867d490166a73582
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2013-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cms/cms_kari.c [2:2]
+        crypto/modes/wrap128.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a3c459a3254c96b15082dc8a7366fc26
+BELONGS ya.make
+    License text:
+         * Copyright 2018-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/crypto/sha.h [2:2]
+        providers/implementations/kdfs/pvkkdf.c [2:2]
+        providers/implementations/macs/blake2_mac_impl.c [2:2]
+        providers/implementations/macs/gmac_prov.c [2:2]
+        providers/implementations/macs/siphash_prov.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a41bdba9c2547688e1850a0f55c527a6
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/ecparam.c [3:3]
+        apps/s_server.c [3:3]
+        apps/speed.c [3:3]
+        crypto/bn/bn_gf2m.c [3:3]
+        crypto/cryptlib.c [3:3]
+        crypto/ec/ec2_oct.c [3:3]
+        crypto/ec/ec2_smpl.c [3:3]
+        crypto/ec/ec_curve.c [3:3]
+        crypto/ec/ec_cvt.c [3:3]
+        crypto/ec/ec_key.c [3:3]
+        crypto/ec/ec_lib.c [3:3]
+        crypto/ec/ec_local.h [3:3]
+        crypto/ec/ec_mult.c [3:3]
+        crypto/ec/ec_oct.c [3:3]
+        crypto/ec/ecdh_ossl.c [3:3]
+        crypto/ec/eck_prn.c [3:3]
+        crypto/ec/ecp_mont.c [3:3]
+        crypto/ec/ecp_nist.c [3:3]
+        crypto/ec/ecp_oct.c [3:3]
+        crypto/ec/ecp_smpl.c [3:3]
+        crypto/engine/eng_fat.c [3:3]
+        crypto/engine/eng_list.c [3:3]
+        crypto/engine/eng_local.h [3:3]
+        crypto/engine/eng_openssl.c [3:3]
+        include/openssl/bn.h [3:3]
+        include/openssl/crypto.h [6:6]
+        include/openssl/ec.h [3:3]
+        include/openssl/engine.h [3:3]
+        include/openssl/ssl.h [6:6]
+        include/openssl/ssl3.h [3:3]
+        include/openssl/thread.h [3:3]
+        include/openssl/tls1.h [3:3]
+        include/openssl/x509.h [6:6]
+        ssl/s3_lib.c [3:3]
+        ssl/ssl_cert.c [3:3]
+        ssl/ssl_ciph.c [3:3]
+        ssl/ssl_lib.c [3:3]
+        ssl/ssl_local.h [3:3]
+        ssl/statem/statem_clnt.c [3:3]
+        ssl/statem/statem_lib.c [3:3]
+        ssl/statem/statem_srvr.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a4a3ff9903cdf7bcfa9654095cf47722
+BELONGS ya.make
+    License text:
+         * Copyright 2005-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/openssl/whrlpool.h [2:2]
+        ssl/pqueue.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a4f7062a2ed5b9e7559bf3561ba602e0
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2017-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/curve448/arch_64/f_impl64.c [2:2]
+        crypto/ec/curve448/curve448.c [2:2]
+        crypto/ec/curve448/eddsa.c [2:2]
+        crypto/rsa/rsa_mp.c [2:2]
+        crypto/sha/sha3.c [2:2]
+        crypto/sm3/sm3_local.h [2:2]
+        crypto/sm4/sm4.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a55cec7c794574e1d94e9e0675a99ded
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/ciphers.c [2:2]
+        apps/include/http_server.h [2:2]
+        apps/include/log.h [2:2]
+        apps/pkcs7.c [2:2]
+        apps/verify.c [2:2]
+        crypto/asn1/a_sign.c [2:2]
+        crypto/asn1/d2i_pu.c [2:2]
+        crypto/bio/bio_err.c [2:3]
+        crypto/bn/bn_div.c [2:2]
+        crypto/bn/bn_err.c [2:3]
+        crypto/bn/bn_exp2.c [2:2]
+        crypto/conf/conf_api.c [2:2]
+        crypto/des/cfb_enc.c [2:2]
+        crypto/evp/c_allc.c [2:2]
+        crypto/lhash/lh_stats.c [2:2]
+        crypto/md5/md5_local.h [2:2]
+        crypto/pem/pem_pk8.c [2:2]
+        crypto/rand/rand_deprecated.c [2:2]
+        crypto/sha/sha1dgst.c [2:2]
+        engines/e_afalg_err.c [2:3]
+        engines/e_afalg_err.h [2:3]
+        include/openssl/bioerr.h [2:3]
+        include/openssl/bnerr.h [2:3]
+        include/openssl/pkcs12err.h [2:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a6a34a9cfafea9a3cc6367c586291b92
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2006-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/ameth_lib.c [2:2]
+        crypto/camellia/camellia.c [2:2]
+        crypto/dh/dh_ameth.c [2:2]
+        crypto/objects/obj_xref.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a74524cba47e5ae22059015969d08fbf
+BELONGS crypto/ya.make
+    License text:
+         * Copyright (c) 2014, Intel Corporation. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_nistz256.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a74db7d297537569d7439cca3a21236e
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2011-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        providers/implementations/rands/drbg.c [2:2]
+        ssl/d1_srtp.c [2:2]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL a75077005b72b7a9ec7bbb493ad5d68b
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2016-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bio_meth.c [2:2]
+        crypto/ec/curve25519.c [2:2]
+        crypto/o_fopen.c [2:2]
+        crypto/store/store_strings.c [2:2]
+        include/internal/comp.h [2:2]
+        include/internal/refcount.h [2:2]
+        providers/implementations/digests/blake2b_prov.c [2:2]
+        providers/implementations/digests/blake2s_prov.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL a80ad12d78b67bf418528f780a2f0e27
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2004-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/prime.c [2:2]
+        crypto/o_dir.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL aa7e626d39f61f03c520aa8f4fa20a64
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2022-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/time.c [2:2]
+        include/internal/bio_tfo.h [2:2]
+        include/internal/packet_quic.h [2:2]
+        include/internal/quic_cc.h [2:2]
+        include/internal/quic_record_util.h [2:2]
+        include/internal/quic_rx_depack.h [2:2]
+        include/internal/quic_sf_list.h [2:2]
+        include/internal/quic_statm.h [2:2]
+        include/internal/quic_stream.h [2:2]
+        include/internal/quic_vlint.h [2:2]
+        include/internal/quic_wire.h [2:2]
+        include/internal/ring_buf.h [2:2]
+        include/internal/ssl3_cbc.h [2:2]
+        providers/implementations/ciphers/cipher_sm4_xts.c [3:3]
+        providers/implementations/ciphers/cipher_sm4_xts.h [2:2]
+        providers/implementations/kdfs/argon2.c [2:2]
+        ssl/quic/quic_rstream.c [2:2]
+        ssl/quic/quic_sf_list.c [2:2]
+        ssl/quic/quic_sstream.c [2:2]
+        ssl/quic/quic_statm.c [2:2]
+        ssl/quic/quic_txpim.c [2:2]
+        ssl/record/methods/tls_multib.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL abd65dad2d91623a03e167195504c060
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2018-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/engine_loader.h [2:2]
+        apps/lib/engine_loader.c [2:2]
+        crypto/getenv.c [2:2]
+        include/internal/tsan_assist.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ac498b5a0e6e6985d5952b26c9c38833
+BELONGS ya.make
+    License text:
+         * Copyright 1999-2018 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/openssl/pem2.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL adab246d8d997cf0e184430d7e2b1469
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2019-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/kdf.c [2:2]
+        crypto/asn1/d2i_param.c [2:2]
+        crypto/asn1_dsa.c [2:2]
+        crypto/core_algorithm.c [2:2]
+        crypto/err/err_blocks.c [2:2]
+        crypto/evp/evp_utils.c [2:2]
+        crypto/evp/legacy_meth.h [2:2]
+        crypto/ffc/ffc_key_generate.c [2:2]
+        crypto/ffc/ffc_params_validate.c [2:2]
+        crypto/pem/pem_local.h [2:2]
+        crypto/property/property_local.h [2:2]
+        crypto/provider_local.h [2:2]
+        crypto/provider_predefined.c [2:2]
+        crypto/thread/api.c [2:2]
+        include/crypto/asn1_dsa.h [2:2]
+        include/crypto/cmll_platform.h [2:2]
+        include/crypto/des_platform.h [2:2]
+        include/crypto/encoder.h [2:2]
+        include/crypto/ess.h [2:2]
+        include/crypto/security_bits.h [2:2]
+        include/crypto/siv.h [2:2]
+        include/internal/property.h [2:2]
+        include/internal/symhacks.h [2:2]
+        include/internal/thread.h [2:2]
+        include/openssl/encoder.h [2:2]
+        include/openssl/ess.h [5:5]
+        include/openssl/opensslconf-linux.h [2:2]
+        include/openssl/param_build.h [2:2]
+        include/openssl/params.h [2:2]
+        providers/common/bio_prov.c [2:2]
+        providers/common/include/prov/bio.h [2:2]
+        providers/common/include/prov/providercommon.h [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm.h [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_siv.h [2:2]
+        providers/implementations/ciphers/cipher_aes_siv.h [2:2]
+        providers/implementations/ciphers/cipher_aes_xts.h [2:2]
+        providers/implementations/ciphers/cipher_aes_xts_fips.c [2:2]
+        providers/implementations/ciphers/cipher_aria_ccm_hw.c [2:2]
+        providers/implementations/ciphers/cipher_aria_gcm_hw.c [2:2]
+        providers/implementations/ciphers/cipher_blowfish.c [2:2]
+        providers/implementations/ciphers/cipher_camellia.c [2:2]
+        providers/implementations/ciphers/cipher_camellia.h [2:2]
+        providers/implementations/ciphers/cipher_cast5.c [2:2]
+        providers/implementations/ciphers/cipher_chacha20.h [2:2]
+        providers/implementations/ciphers/cipher_chacha20_hw.c [2:2]
+        providers/implementations/ciphers/cipher_des.h [2:2]
+        providers/implementations/ciphers/ciphercommon_ccm_hw.c [2:2]
+        providers/implementations/ciphers/ciphercommon_hw.c [2:2]
+        providers/implementations/ciphers/ciphercommon_local.h [2:2]
+        providers/implementations/digests/digestcommon.c [2:2]
+        providers/implementations/digests/md5_sha1_prov.c [2:2]
+        providers/implementations/digests/mdc2_prov.c [2:2]
+        providers/implementations/digests/sm3_prov.c [2:2]
+        providers/implementations/include/prov/digestcommon.h [2:2]
+        providers/implementations/kdfs/pbkdf2.h [2:2]
+        providers/implementations/kdfs/pbkdf2_fips.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ae687cb1867fd113afbe062e505d9897
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2007-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmp/cmp_status.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ae7ee2464ed017761c1ed52b88f3c623
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2000-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/passwd.c [2:2]
+        crypto/asn1/a_strex.c [2:2]
+        crypto/asn1/asn1_item_list.c [2:2]
+        crypto/asn1/asn1_item_list.h [2:2]
+        crypto/asn1/tasn_fre.c [2:2]
+        crypto/dso/dso_dl.c [2:2]
+        crypto/dso/dso_dlfcn.c [2:2]
+        crypto/x509/x_exten.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b192579fac047c54ad3ab69f41d9f68f
+BELONGS crypto/ya.make ya.make
+    License text:
+        // Copyright 2014-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S [1:1]
+        crypto/buildinf-linux.h [5:5]
+        crypto/buildinf-osx-arm64.h [5:5]
+        crypto/ec/ecp_nistz256.c [2:2]
+        crypto/x509/x509_local.h [2:2]
+        include/crypto/bn.h [2:2]
+        include/internal/constant_time.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b3b5abb839fd0c2a61609c34431ba89f
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2015-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/comp/comp_local.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b57c1f4d5be7e9d80e58a75137beea16
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2015-2016 Cryptography Research, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/curve448/curve448.c [3:3]
+        crypto/ec/curve448/curve448_tables.c [3:3]
+        crypto/ec/curve448/ed448.h [3:3]
+        crypto/ec/curve448/eddsa.c [3:3]
+        crypto/ec/curve448/f_generic.c [3:3]
+        crypto/ec/curve448/point_448.h [3:3]
+        crypto/ec/curve448/scalar.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b5be478d6d94b3291f6e9981b81362f5
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 1998-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/comp/comp_lib.c [2:2]
+        crypto/des/rand_key.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b5c068f26a7cb465652851612083f54f
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2016 Cryptography Research, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/curve448/arch_64/arch_intrinsics.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b75a5b9d59460092eb7d18cb3d6398a8
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2002-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/asn1_gen.c [2:2]
+        crypto/conf/conf_mod.c [2:2]
+        crypto/ec/ec_asn1.c [2:2]
+        crypto/ec/ec_check.c [2:2]
+        crypto/ec/ec_curve.c [2:2]
+        crypto/ec/ec_key.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL b927722bd5a4d84f421d1bec0b74ae47
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2011-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/modes/ccm128.c [2:2]
+        crypto/modes/xts128.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ba21382874074f0976acb76e12260e6f
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2004-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/x509/pcy_cache.c [2:2]
+        crypto/x509/pcy_tree.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ba9918480b14651b831db4f894cd1422
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2013-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/rsaz_exp.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL bb3b128327ed3d6798210aa6d358d335
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2020-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/ec_support.c [2:2]
+        crypto/ffc/ffc_dh.c [2:2]
+        crypto/passphrase.c [2:2]
+        crypto/x509/v3_utf8.c [2:2]
+        include/crypto/bioerr.h [2:3]
+        include/crypto/bnerr.h [2:3]
+        include/crypto/pkcs12err.h [2:3]
+        include/crypto/x509err.h [2:3]
+        include/internal/der.h [2:2]
+        include/internal/param_build_set.h [2:2]
+        providers/implementations/encode_decode/endecoder_common.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL bb8850c55c29869a721639b1c1e97c2b
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2014-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_srp.c [2:2]
+        include/crypto/bn_srp.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL beea0aae0d735f32d905cc9edbb4e145
+BELONGS ya.make
+    License text:
+        Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        README.md [201:201]
+
+KEEP     COPYRIGHT_SERVICE_LABEL c20cd7eaadd33b5fabe8edfbe66fe2d0
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2017 Ribose Inc. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/e_sm4.c [3:3]
+        crypto/sm2/sm2_crypt.c [3:3]
+        crypto/sm2/sm2_sign.c [3:3]
+        crypto/sm3/legacy_sm3.c [3:3]
+        crypto/sm3/sm3.c [3:3]
+        crypto/sm3/sm3_local.h [3:3]
+        crypto/sm4/sm4.c [3:3]
+        include/crypto/sm2.h [3:3]
+        include/crypto/sm4.h [3:3]
+        include/internal/sm3.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL c375ce97be046391a8a950c21a279085
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2011-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/openssl/srtp.h [2:2]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL c5134c720a3a8edfeb71a2a728cf91db
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2005-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        ssl/d1_lib.c [2:2]
+        ssl/d1_msg.c [2:2]
+        ssl/record/rec_layer_d1.c [2:2]
+    Belongs difference:
+        + crypto/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL c52737143f23ea35cf12fdf6fed34f3f
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2015-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/async/arch/async_null.c [2:2]
+        crypto/async/arch/async_null.h [2:2]
+        crypto/async/arch/async_posix.c [2:2]
+        crypto/async/arch/async_win.c [2:2]
+        crypto/async/arch/async_win.h [2:2]
+        crypto/async/async.c [2:2]
+        crypto/x509/v3_tlsf.c [2:2]
+        include/openssl/async.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL c53dc2464634b858694cd0134376967f
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2020-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/log.c [2:2]
+        crypto/dsa/dsa_backend.c [2:2]
+        crypto/ec/ecx_key.c [2:2]
+        crypto/evp/ec_ctrl.c [2:2]
+        crypto/ffc/ffc_backend.c [2:2]
+        crypto/rand/prov_seed.c [2:2]
+        include/crypto/cmperr.h [2:3]
+        include/crypto/conferr.h [2:3]
+        include/crypto/dherr.h [2:3]
+        include/crypto/dsaerr.h [2:3]
+        include/crypto/ecerr.h [2:3]
+        providers/common/provider_seeding.c [2:2]
+        providers/implementations/asymciphers/sm2_enc.c [2:2]
+        providers/implementations/ciphers/cipher_cts.h [2:2]
+        providers/implementations/encode_decode/decode_msblob2key.c [2:2]
+        providers/implementations/encode_decode/decode_pvk2key.c [2:2]
+        providers/implementations/include/prov/kdfexchange.h [2:2]
+        providers/implementations/include/prov/macsignature.h [2:2]
+        providers/implementations/rands/seed_src.c [2:2]
+        providers/nullprov.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL c5a055efd2db143e0951f3870af72a8e
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2011-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ec2_oct.c [2:2]
+        crypto/evp/e_aes_cbc_hmac_sha1.c [2:2]
+        crypto/o_init.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL c9983c5e153b04c589cc08a64d51be33
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright (c) 2019, Oracle and/or its affiliates.  All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/param_build.c [3:3]
+        crypto/params.c [3:3]
+        crypto/params_from_text.c [3:3]
+        crypto/property/defn_cache.c [3:3]
+        crypto/property/property.c [3:3]
+        crypto/property/property_local.h [3:3]
+        crypto/property/property_parse.c [3:3]
+        crypto/property/property_string.c [3:3]
+        crypto/sparse_array.c [3:3]
+        include/crypto/sparse_array.h [3:3]
+        include/internal/property.h [3:3]
+        include/openssl/param_build.h [3:3]
+        include/openssl/params.h [3:3]
+        providers/implementations/kdfs/sskdf.c [3:3]
+        providers/implementations/kdfs/x942kdf.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ca36176951be9bf9c1e60ef0aa447aa8
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2007-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/e_seed.c [2:2]
+        crypto/seed/seed.c [2:2]
+        crypto/seed/seed_cbc.c [2:2]
+        crypto/seed/seed_cfb.c [2:2]
+        crypto/seed/seed_ecb.c [2:2]
+        crypto/seed/seed_ofb.c [2:2]
+        include/openssl/seed.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL cf3aed0445e2cbbc9b0637fa5dacb357
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2000-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/engine.c [2:2]
+        crypto/asn1/tasn_enc.c [2:2]
+        crypto/evp/evp_local.h [2:2]
+        crypto/ocsp/ocsp_ext.c [2:2]
+        include/openssl/http.h [2:2]
+        include/openssl/obj_mac.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL cf3c468f31271854355cc7bca4485433
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2022-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/deterministic_nonce.c [2:2]
+        crypto/hpke/hpke.c [2:2]
+        include/crypto/context.h [2:2]
+        include/crypto/sm4_platform.h [2:2]
+        include/internal/quic_demux.h [2:2]
+        include/internal/quic_error.h [2:2]
+        include/internal/quic_fc.h [2:2]
+        include/internal/quic_record_tx.h [2:2]
+        include/internal/quic_txpim.h [2:2]
+        include/openssl/hpke.h [2:2]
+        providers/implementations/ciphers/cipher_sm4_xts_hw.c [2:2]
+        providers/implementations/kdfs/hmacdrbg_kdf.c [2:2]
+        ssl/priority_queue.c [2:2]
+        ssl/quic/quic_fc.c [2:2]
+        ssl/quic/quic_record_util.c [2:2]
+        ssl/quic/quic_wire.c [2:2]
+        ssl/record/methods/ssl3_meth.c [2:2]
+        ssl/record/methods/tls13_meth.c [2:2]
+        ssl/record/methods/tls1_meth.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL cfffa66a53e1f3265c0521a0db5fb938
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2007-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmp/cmp_hdr.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d081fc1500ad8e513e496f7dca0653e8
+BELONGS crypto/ya.make
+    License text:
+        /* Copyright 2023 IBM Corp.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_nistp384.c [10:10]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d21cf6b500a5971b7bad3f205d257a03
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2008-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/cms.c [2:2]
+        crypto/cms/cms_lib.c [2:2]
+        crypto/cms/cms_sd.c [2:2]
+        engines/e_capi.c [2:2]
+        include/openssl/cms.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d2d109f09d4e02ab07a3fefddac4cae6
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2021-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bf_readbuff.c [2:2]
+        crypto/x509/x509_acert.c [2:2]
+        crypto/x509/x509_acert.h [2:2]
+        crypto/x509/x509aset.c [2:2]
+        crypto/x509/x_ietfatt.c [2:2]
+        include/crypto/x509_acert.h [2:2]
+        providers/implementations/ciphers/cipher_sm4_ccm_hw.c [2:2]
+        providers/implementations/ciphers/cipher_sm4_gcm_hw.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d3adaafa70a4fec280f9308d1c0fa838
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/init.c [2:2]
+        crypto/store/store_lib.c [2:2]
+        crypto/threads_none.c [2:2]
+        crypto/threads_pthread.c [2:2]
+        crypto/threads_win.c [2:2]
+        providers/implementations/kdfs/tls1_prf.c [2:2]
+        ssl/statem/extensions.c [2:2]
+        ssl/statem/extensions_srvr.c [2:2]
+    Belongs difference:
+        + apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL d3d60874643bb76c49433099073c939b
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2015-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ec_kmeth.c [2:2]
+        crypto/evp/cmeth_lib.c [2:2]
+        crypto/evp/e_chacha20_poly1305.c [2:2]
+        crypto/packet.c [2:2]
+        include/internal/numbers.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d4c3190884e0b2f4478beebd92050ff5
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2012-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/asn_mstbl.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d4c563e66a83adde8c7e41d5d79274c6
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2017-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/dh/dh_group_params.c [2:2]
+        crypto/ec/curve448/arch_64/arch_intrinsics.h [2:2]
+        crypto/ec/curve448/arch_64/f_impl.h [2:2]
+        crypto/siphash/siphash.c [2:2]
+        include/crypto/ctype.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d501b19050f9b40c17b71ee97005c730
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2000-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/charmap.h [5:5]
+        crypto/asn1/tasn_new.c [2:2]
+        crypto/asn1/tasn_prn.c [2:2]
+        crypto/bn/bn_ctx.c [2:2]
+        crypto/dso/dso_vms.c [2:2]
+        crypto/ocsp/ocsp_lib.c [2:2]
+        crypto/ocsp/v3_ocsp.c [2:2]
+        crypto/pkcs7/pk7_asn1.c [2:2]
+        crypto/rsa/rsa_asn1.c [2:2]
+        include/internal/dso.h [2:2]
+        include/openssl/asn1t.h [5:5]
+        include/openssl/ocsp.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d55f3627d54c57a0968ebbfcf97ce81b
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2013-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/rsaz_exp.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d5e1950f6675fbbb2a97d927986cac9b
+BELONGS crypto/ya.make ya.make
+    License text:
+        // Copyright 2022-2025  The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        asm-kept/aarch64/crypto/chacha/chacha-armv8-sve.S [1:1]
+        asm-kept/aarch64/crypto/sm4/sm4-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/chacha/chacha-armv8-sve.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm4/sm4-armv8.S [1:1]
+        crypto/evp/mac_meth.c [2:2]
+        crypto/sleep.c [2:2]
+        include/internal/quic_reactor.h [2:2]
+        include/internal/quic_tls.h [2:2]
+        include/internal/quic_tserver.h [2:2]
+        include/internal/quic_txp.h [2:2]
+        include/internal/quic_types.h [2:2]
+        include/internal/quic_wire_pkt.h [2:2]
+        include/internal/recordmethod.h [2:2]
+        include/openssl/quic.h [2:2]
+        providers/implementations/kem/ec_kem.c [2:2]
+        providers/implementations/kem/ecx_kem.c [2:2]
+        ssl/quic/quic_demux.c [2:2]
+        ssl/quic/quic_local.h [2:2]
+        ssl/quic/quic_method.c [2:2]
+        ssl/quic/quic_tls.c [2:2]
+        ssl/quic/quic_tserver.c [2:2]
+        ssl/quic/quic_wire_pkt.c [2:2]
+        ssl/record/methods/tlsany_meth.c [2:2]
+        ssl/ssl_cert_comp.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d76cd0cf58c15276561b909c13362b46
+BELONGS crypto/ya.make ya.make
+    License text:
+        // Copyright 2021-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        asm-kept/aarch64/crypto/aes/bsaes-armv8.S [1:1]
+        asm-kept/aarch64/crypto/sm3/sm3-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/aes/bsaes-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm3/sm3-armv8.S [1:1]
+        crypto/evp/ctrl_params_translate.c [2:2]
+        crypto/params_dup.c [2:2]
+        providers/implementations/include/prov/names.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d8216b4cebc2b28084f2bf6f4f2ecaa2
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 1998-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_blind.c [2:2]
+        crypto/comp/c_brotli.c [2:2]
+        crypto/comp/c_zstd.c [2:2]
+        crypto/cpuid.c [2:2]
+        crypto/cryptlib.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL d9ee68e7b5f6f1256897cc694327b9e5
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2023-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/rcu_internal.h [2:2]
+        include/internal/qlog.h [2:2]
+        include/internal/qlog_event_helpers.h [2:2]
+        include/internal/qlog_events.h [2:2]
+        include/internal/quic_rcidm.h [2:2]
+        ssl/quic/qlog.c [2:2]
+        ssl/quic/quic_rcidm.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL da64fba91feee45e0152ea6396457670
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2001-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/engine/eng_fat.c [2:2]
+        include/openssl/ui.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL dad2b328d4459e78ed5af5cfe3562b08
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2016-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bio_sock2.c [2:2]
+        include/internal/bio.h [2:2]
+    Belongs difference:
+        + apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL db3ce8c830e63a7e58517e343fc8970f
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/a_octet.c [2:2]
+        crypto/asn1/t_pkey.c [2:2]
+        crypto/asn1/x_sig.c [2:2]
+        crypto/asn1/x_spki.c [2:2]
+        crypto/asn1/x_val.c [2:2]
+        crypto/bf/bf_local.h [2:2]
+        crypto/bf/bf_pi.h [2:2]
+        crypto/bn/bn_word.c [2:2]
+        crypto/des/spr.h [2:2]
+        crypto/md4/md4_local.h [2:2]
+        crypto/ripemd/rmd_local.h [2:2]
+        crypto/ripemd/rmdconst.h [2:2]
+        include/openssl/conf_api.h [2:2]
+        include/openssl/ssl2.h [2:2]
+        ssl/methods.c [2:2]
+    Belongs difference:
+        + apps/ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL dd22b584cd9146220596467f3cb99011
+BELONGS ya.make
+    License text:
+         * Copyright 2019 Red Hat, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        providers/implementations/kdfs/kbkdf.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ddbe2832da588a10cee228423d62844e
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2018-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/fmt.h [2:2]
+        apps/mac.c [2:2]
+        crypto/bio/bf_prefix.c [2:2]
+        crypto/conf/conf_local.h [2:2]
+        crypto/evp/kdf_lib.c [2:2]
+        include/crypto/ec.h [2:2]
+        include/crypto/lhash.h [2:2]
+        include/internal/sslconf.h [2:2]
+        providers/implementations/macs/blake2b_mac.c [2:2]
+        providers/implementations/macs/blake2s_mac.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL dfe6021f0268d29ffa5dc577b1a88d26
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright Nokia 2007-2019
+         * Copyright Siemens AG 2015-2019
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/cmp.c [3:4]
+        crypto/cmp/cmp_asn.c [3:4]
+        crypto/cmp/cmp_client.c [3:4]
+        crypto/cmp/cmp_ctx.c [3:4]
+        crypto/cmp/cmp_hdr.c [3:4]
+        crypto/cmp/cmp_http.c [3:4]
+        crypto/cmp/cmp_local.h [3:4]
+        crypto/cmp/cmp_msg.c [3:4]
+        crypto/cmp/cmp_protect.c [3:4]
+        crypto/cmp/cmp_server.c [3:4]
+        crypto/cmp/cmp_status.c [3:4]
+        crypto/cmp/cmp_util.c [3:4]
+        crypto/crmf/crmf_asn.c [3:4]
+        crypto/crmf/crmf_local.h [3:4]
+        crypto/crmf/crmf_pbm.c [3:4]
+        include/openssl/cmp.h [6:7]
+        include/openssl/cmp_util.h [3:4]
+        include/openssl/crmf.h [6:7]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e0f9959486a5f131571712dcbae1ba37
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2007-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/cmp.c [2:2]
+        crypto/cmp/cmp_client.c [2:2]
+        crypto/cmp/cmp_ctx.c [2:2]
+        crypto/cmp/cmp_local.h [2:2]
+        crypto/cmp/cmp_protect.c [2:2]
+        crypto/cmp/cmp_vfy.c [2:2]
+        crypto/crmf/crmf_lib.c [2:2]
+        include/openssl/cmp.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e1ef49d9dccfb013da73a9dc7b514289
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2018 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/errstr.c [2:2]
+        crypto/bn/bn_mul.c [2:2]
+        crypto/bn/bn_sqr.c [2:2]
+        crypto/evp/c_alld.c [2:2]
+        include/openssl/buffer.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e2be149baa8a9d404b88c7d07fa33453
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2004-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/LPdir_unix.c [2:2]
+        crypto/srp/srp_vfy.c [2:2]
+        crypto/x509/pcy_local.h [2:2]
+        crypto/x509/pcy_node.c [2:2]
+        engines/e_padlock.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e30eba8e6532f5052d4c4bc0d5bfdbb3
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bsearch.c [2:2]
+        crypto/ess/ess_asn1.c [2:2]
+        crypto/evp/exchange.c [2:2]
+        crypto/ffc/ffc_params.c [2:2]
+        crypto/ffc/ffc_params_generate.c [2:2]
+        crypto/initthread.c [2:2]
+        crypto/param_build.c [2:2]
+        crypto/punycode.c [2:2]
+        include/crypto/aes_platform.h [2:2]
+        include/crypto/sparse_array.h [2:2]
+        include/openssl/core_dispatch.h [2:2]
+        include/openssl/macros.h [2:2]
+        providers/defltprov.c [2:2]
+        providers/implementations/asymciphers/rsa_enc.c [2:2]
+        providers/implementations/ciphers/cipher_aes_gcm_siv_hw.c [2:2]
+        providers/implementations/ciphers/cipher_aes_ocb.c [2:2]
+        providers/implementations/ciphers/cipher_aes_siv.c [2:2]
+        providers/implementations/ciphers/cipher_chacha20_poly1305.c [2:2]
+        providers/implementations/ciphers/cipher_chacha20_poly1305_hw.c [2:2]
+        providers/implementations/ciphers/ciphercommon.c [2:2]
+        providers/implementations/ciphers/ciphercommon_ccm.c [2:2]
+        providers/implementations/exchange/dh_exch.c [2:2]
+        providers/implementations/include/prov/ciphercommon_ccm.h [2:2]
+        providers/implementations/include/prov/ciphercommon_gcm.h [3:3]
+        providers/implementations/include/prov/implementations.h [2:2]
+        providers/implementations/keymgmt/dh_kmgmt.c [2:2]
+        providers/implementations/signature/dsa_sig.c [2:2]
+        providers/implementations/signature/rsa_sig.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e56bc2ee97b0d5e48feeb882d7a08615
+BELONGS ya.make
+    License text:
+         * Copyright (C) 2006, Network Resonance, Inc. Copyright (C) 2011, RTFM, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/openssl/srtp.h [13:13]
+        ssl/d1_srtp.c [13:13]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e5fbd518858efc8ff309b5a636b06982
+BELONGS ya.make
+    License text:
+         * Copyright (c) 2018, Oracle and/or its affiliates.  All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/crypto/sha.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e639a1287a5c0a2f90a053669fad8554
+BELONGS apps/ya.make ya.make
+    License text:
+         * Copyright 2025-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/skeyutl.c [2:2]
+        providers/implementations/encode_decode/ml_dsa_codecs.c [2:2]
+        providers/implementations/encode_decode/ml_dsa_codecs.h [2:2]
+        providers/implementations/encode_decode/ml_kem_codecs.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e6897fbad93d1b0887ac714df1bd4eb8
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2012-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/evp_cnf.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e72e63fb636510a3100ab1d91a7424c3
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 1998-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/rand.c [2:2]
+        crypto/objects/obj_xref.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e768f7856a10483e6109b7fc339cd6c0
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2014-2016 Cryptography Research, Inc.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/curve448/arch_64/f_impl.h [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e796c4ac5c27e3dd7bf07dbd394dda39
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2000-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bn/bn_sqrt.c [2:2]
+        include/openssl/engine.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e819add78ad1837207533e27624d4648
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2002-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/aes/aes_cbc.c [2:2]
+        crypto/aes/aes_cfb.c [2:2]
+        crypto/aes/aes_ecb.c [2:2]
+        crypto/aes/aes_misc.c [2:2]
+        crypto/aes/aes_ofb.c [2:2]
+        crypto/asn1/asn_moid.c [2:2]
+        crypto/dh/dh_depr.c [2:2]
+        crypto/ec/ec_deprecated.c [2:2]
+        crypto/ec/ecdsa_vrf.c [2:2]
+        crypto/engine/eng_cnf.c [2:2]
+        crypto/rsa/rsa_depr.c [2:2]
+        include/openssl/aes.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e900d7291e4dfe27500196ca515b153b
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/dgst.c [2:2]
+        apps/enc.c [2:2]
+        apps/include/apps.h [2:2]
+        apps/lib/apps.c [2:2]
+        apps/lib/s_cb.c [2:2]
+        apps/lib/s_socket.c [2:2]
+        apps/list.c [2:2]
+        apps/s_client.c [2:2]
+        apps/speed.c [2:2]
+        apps/testrsa.h [2:2]
+        crypto/asn1/a_d2i_fp.c [2:2]
+        crypto/asn1/asn1_lib.c [2:2]
+        crypto/asn1/evp_asn1.c [2:2]
+        crypto/asn1/n_pkey.c [2:2]
+        crypto/bf/bf_cfb64.c [2:2]
+        crypto/bf/bf_ofb64.c [2:2]
+        crypto/bio/bf_lbuf.c [2:2]
+        crypto/bio/bss_acpt.c [2:2]
+        crypto/bio/bss_conn.c [2:2]
+        crypto/bio/bss_file.c [2:2]
+        crypto/bn/bn_add.c [2:2]
+        crypto/bn/bn_exp.c [2:2]
+        crypto/bn/bn_lib.c [2:2]
+        crypto/bn/bn_local.h [2:2]
+        crypto/bn/bn_mont.c [2:2]
+        crypto/bn/bn_prime.c [2:2]
+        crypto/cast/c_cfb64.c [2:2]
+        crypto/cast/c_ofb64.c [2:2]
+        crypto/cast/cast_s.h [2:2]
+        crypto/des/cfb64ede.c [2:2]
+        crypto/des/cfb64enc.c [2:2]
+        crypto/des/ofb64ede.c [2:2]
+        crypto/des/ofb64enc.c [2:2]
+        crypto/dh/dh_check.c [2:2]
+        crypto/dsa/dsa_key.c [2:2]
+        crypto/err/err_all.c [2:2]
+        crypto/evp/digest.c [2:2]
+        crypto/evp/e_des.c [2:2]
+        crypto/evp/e_des3.c [2:2]
+        crypto/evp/e_idea.c [2:2]
+        crypto/evp/encode.c [2:2]
+        crypto/evp/evp_enc.c [2:2]
+        crypto/evp/evp_lib.c [2:2]
+        crypto/hmac/hmac.c [2:2]
+        crypto/http/http_err.c [2:3]
+        crypto/idea/i_cfb64.c [2:2]
+        crypto/idea/i_ofb64.c [2:2]
+        crypto/objects/obj_dat.c [2:2]
+        crypto/objects/obj_lib.c [2:2]
+        crypto/pkcs7/pk7_doit.c [2:2]
+        crypto/pkcs7/pk7_lib.c [2:2]
+        crypto/rand/rand_lib.c [2:2]
+        crypto/rc2/rc2_skey.c [2:2]
+        crypto/rc2/rc2cfb64.c [2:2]
+        crypto/rc2/rc2ofb64.c [2:2]
+        crypto/rsa/rsa_gen.c [2:2]
+        crypto/rsa/rsa_ossl.c [2:2]
+        crypto/x509/by_dir.c [2:2]
+        crypto/x509/x509_err.c [2:3]
+        crypto/x509/x509_lu.c [2:2]
+        crypto/x509/x509_vfy.c [2:2]
+        crypto/x509/x_crl.c [2:2]
+        crypto/x509/x_pubkey.c [2:2]
+        include/internal/cryptlib.h [2:2]
+        include/openssl/bn.h [2:2]
+        include/openssl/httperr.h [2:3]
+        include/openssl/rsa.h [2:2]
+        include/openssl/ssl.h [5:5]
+        include/openssl/x509err.h [2:3]
+        providers/implementations/rands/seeding/rand_unix.c [2:2]
+        ssl/record/rec_layer_s3.c [2:2]
+        ssl/s3_lib.c [2:2]
+        ssl/ssl_asn1.c [2:2]
+        ssl/ssl_cert.c [2:2]
+        ssl/ssl_ciph.c [2:2]
+        ssl/ssl_lib.c [2:2]
+        ssl/ssl_local.h [2:2]
+        ssl/ssl_rsa.c [2:2]
+        ssl/ssl_sess.c [2:2]
+        ssl/statem/statem_clnt.c [2:2]
+        ssl/statem/statem_lib.c [2:2]
+        ssl/statem/statem_srvr.c [2:2]
+        ssl/t1_lib.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL e95f01215ef3ccbc09e09621d6d117cd
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 2004-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/srp.c [2:2]
+        crypto/srp/srp_lib.c [2:2]
+        crypto/x509/pcy_data.c [2:2]
+        crypto/x509/pcy_map.c [2:2]
+        include/internal/o_dir.h [2:2]
+        include/openssl/srp.h [5:5]
+
+KEEP     COPYRIGHT_SERVICE_LABEL eb0bddf91d34d8586fd40af5ab299945
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2005-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bss_dgram.c [2:2]
+        crypto/bn/bn_const.c [2:2]
+        crypto/pem/pvkfmt.c [2:2]
+        ssl/statem/statem_dtls.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ebbcf509213067931c4e4518fc4e29a3
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2003-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/err/err_mark.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ee2ebc9d8d106916c2c8967b680f8c35
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 1999-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/pkcs8.c [2:2]
+        apps/spkac.c [2:2]
+        crypto/asn1/asn_pack.c [2:2]
+        crypto/asn1/p5_pbe.c [2:2]
+        crypto/bio/bss_log.c [2:2]
+        crypto/evp/evp_pkey.c [2:2]
+        crypto/evp/p5_crpt2.c [2:2]
+        crypto/pkcs12/p12_init.c [2:2]
+        crypto/pkcs12/p12_sbag.c [2:2]
+        crypto/rsa/rsa_chk.c [2:2]
+        crypto/x509/x509_trust.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ee89797b4d92169949000cd5a18e3716
+BELONGS crypto/ya.make
+    License text:
+         * Copyright Nokia 2007-2020
+         * Copyright Siemens AG 2015-2020
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/cmp/cmp_vfy.c [3:4]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ef66603a5e5023e935eb61ff3a52cda6
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1995-2025 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/asn1parse.c [2:2]
+        apps/crl2pkcs7.c [2:2]
+        apps/s_server.c [2:2]
+        apps/s_time.c [2:2]
+        apps/x509.c [2:2]
+        crypto/asn1/d2i_pr.c [2:2]
+        crypto/bio/bio_dump.c [2:2]
+        crypto/bio/bio_print.c [2:2]
+        crypto/bio/bio_sock.c [2:2]
+        crypto/cmp/cmp_err.c [2:3]
+        crypto/cms/cms_err.c [2:3]
+        crypto/crmf/crmf_err.c [2:3]
+        crypto/cversion.c [2:2]
+        crypto/defaults.c [2:2]
+        crypto/dh/dh_key.c [2:2]
+        crypto/evp/bio_enc.c [2:2]
+        crypto/evp/bio_ok.c [2:2]
+        crypto/evp/evp_err.c [2:3]
+        crypto/evp/p_legacy.c [2:2]
+        crypto/evp/p_lib.c [2:2]
+        crypto/evp/p_seal.c [2:2]
+        crypto/objects/obj_dat.h [5:5]
+        crypto/pem/pem_err.c [2:3]
+        crypto/pem/pem_lib.c [2:2]
+        crypto/rand/randfile.c [2:2]
+        crypto/rsa/rsa_sign.c [2:2]
+        crypto/ssl_err.c [2:3]
+        crypto/x509/by_file.c [2:2]
+        crypto/x509/t_req.c [2:2]
+        crypto/x509/t_x509.c [2:2]
+        crypto/x509/v3err.c [2:3]
+        crypto/x509/x509_cmp.c [2:2]
+        crypto/x509/x509_ext.c [2:2]
+        include/internal/common.h [2:2]
+        include/internal/e_os.h [2:2]
+        include/internal/sockets.h [2:2]
+        include/openssl/asn1.h [5:5]
+        include/openssl/bio.h [5:5]
+        include/openssl/cmperr.h [2:3]
+        include/openssl/cmserr.h [2:3]
+        include/openssl/crmferr.h [2:3]
+        include/openssl/crypto.h [5:5]
+        include/openssl/evp.h [2:2]
+        include/openssl/evperr.h [2:3]
+        include/openssl/pem.h [2:2]
+        include/openssl/pemerr.h [2:3]
+        include/openssl/proverr.h [2:3]
+        include/openssl/rand.h [2:2]
+        include/openssl/ssl3.h [2:2]
+        include/openssl/sslerr.h [2:3]
+        include/openssl/x509_vfy.h [5:5]
+        include/openssl/x509v3err.h [2:3]
+        providers/common/provider_err.c [2:3]
+        providers/implementations/rands/drbg_local.h [2:2]
+        ssl/bio_ssl.c [2:2]
+        ssl/s3_enc.c [2:2]
+        ssl/s3_msg.c [2:2]
+        ssl/ssl_rsa_legacy.c [2:2]
+        ssl/ssl_stat.c [2:2]
+        ssl/t1_enc.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL f02593ba034d62ec25cdc59aed5f6fac
+BELONGS ya.make
+    License text:
+         * Copyright 2012-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        include/crypto/sparc_arch.h [2:2]
+        ssl/t1_trce.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL f0ae1ae31c2881a427ffb341fdefe052
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2013-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/evp/e_aes_cbc_hmac_sha256.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL f16d247210fce40c483378c4c1c83a56
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2008-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/asn_mime.c [2:2]
+        crypto/cms/cms_asn1.c [2:2]
+        crypto/cms/cms_enc.c [2:2]
+        crypto/cms/cms_env.c [2:2]
+        crypto/cms/cms_local.h [2:2]
+        crypto/cms/cms_smime.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL f49199564e7f1c6cc294d59de67f5092
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2016-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/async/async_wait.c [2:2]
+        crypto/dh/dh_local.h [2:2]
+        crypto/dh/dh_meth.c [2:2]
+        crypto/dsa/dsa_meth.c [2:2]
+        crypto/rsa/rsa_meth.c [2:2]
+        include/openssl/ct.h [5:5]
+        providers/implementations/digests/blake2_impl.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL f5379da892df78bc71a9021e4a45e1cc
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ecp_sm2p256_table.c [2:2]
+        crypto/err/err_save.c [2:2]
+        crypto/params_idx.c [5:5]
+        crypto/rand/rand_uniform.c [2:2]
+        crypto/x509/v3_group_ac.c [2:2]
+        crypto/x509/v3_ind_iss.c [2:2]
+        crypto/x509/v3_no_ass.c [2:2]
+        crypto/x509/v3_no_rev_avail.c [2:2]
+        crypto/x509/v3_single_use.c [2:2]
+        crypto/x509/v3_soa_id.c [2:2]
+        include/internal/param_names.h [5:5]
+        include/internal/params.h [2:2]
+        include/internal/quic_srt_gen.h [2:2]
+        include/internal/quic_srtm.h [2:2]
+        include/openssl/e_ostime.h [2:2]
+        providers/implementations/ciphers/cipher_aes_hw_armv8.inc [2:2]
+        ssl/quic/quic_engine_local.h [2:2]
+        ssl/quic/quic_srt_gen.c [2:2]
+        ssl/quic/quic_types.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL f54454b47ad8dedde8b2e85e3398d5af
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2008-2023 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/bio_ndef.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL f9919cb5ddc28136fe873f25334eb394
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 1998-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/x_algor.c [2:2]
+        crypto/objects/o_names.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fb3028c2a8fa370ee70d2b4f34b264b1
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2019-2022 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/bio/bss_core.c [2:2]
+        crypto/property/defn_cache.c [2:2]
+        crypto/property/property_string.c [2:2]
+        include/crypto/dsa.h [2:2]
+        include/internal/core.h [2:2]
+        providers/implementations/ciphers/cipher_sm4.h [2:2]
+        providers/implementations/ciphers/cipher_tdes.c [2:2]
+        providers/implementations/ciphers/cipher_tdes_default.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fb8aca2c26ab96ca9aa4d398c690e34f
+BELONGS apps/ya.make ya.make
+    License text:
+         * Copyright 2005 Nokia. All rights reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/lib/tlssrp_depr.c [3:3]
+        apps/s_client.c [3:3]
+        apps/s_server.c [4:4]
+        include/openssl/ssl.h [7:7]
+        include/openssl/tls1.h [4:4]
+        ssl/s3_enc.c [3:3]
+        ssl/s3_lib.c [4:4]
+        ssl/ssl_asn1.c [3:3]
+        ssl/ssl_ciph.c [4:4]
+        ssl/ssl_lib.c [4:4]
+        ssl/ssl_local.h [4:4]
+        ssl/ssl_sess.c [3:3]
+        ssl/ssl_stat.c [3:3]
+        ssl/ssl_txt.c [3:3]
+        ssl/statem/statem_clnt.c [4:4]
+        ssl/statem/statem_srvr.c [4:4]
+        ssl/t1_enc.c [3:3]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fb8e0e648dd97479ede31ff57d03cad9
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2021-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/x509/t_acert.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fbd428ddea80a50c4d70117aaac4f9e6
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2000-2020 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/asn1/x_long.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fbe8c60f4734d5b07e9b782613450d36
+BELONGS crypto/ya.make
+    License text:
+         * Copyright 2017-2018 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/x509/v3_admis.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fc6a987babffdf58f2ab6a97b35b2779
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2008-2016 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/modes/cts128.c [2:2]
+        include/openssl/modes.h [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fc6e6ab975895d10d71f9f38bbd9f460
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2011-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/armcap.c [2:2]
+        crypto/dh/dh_rfc5114.c [2:2]
+        providers/implementations/rands/drbg_ctr.c [2:2]
+        providers/implementations/rands/drbg_hash.c [2:2]
+        providers/implementations/rands/drbg_hmac.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fd23302974e1a6e6d05d3a0b8764accb
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2001-2024 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ec_local.h [2:2]
+        crypto/engine/eng_list.c [2:2]
+        crypto/engine/eng_pkey.c [2:2]
+        crypto/engine/eng_table.c [2:2]
+        crypto/ocsp/ocsp_vfy.c [2:2]
+        providers/implementations/ciphers/cipher_aes_hw.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL fd9a9f0acd7b90f0ee4b747679aa3b4e
+BELONGS apps/ya.make crypto/ya.make
+    License text:
+         * Copyright 2018-2026 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/include/cmp_mock_srv.h [2:2]
+        apps/lib/cmp_mock_srv.c [2:2]
+        crypto/bn/bn_rsa_fips186_4.c [2:2]
+        providers/implementations/macs/cmac_prov.c [2:2]
+        providers/implementations/macs/poly1305_prov.c [2:2]
+        ssl/record/methods/dtls_meth.c [2:2]
+        ssl/record/methods/ktls_meth.c [2:2]
+    Belongs difference:
+        - ya.make
+
+KEEP     COPYRIGHT_SERVICE_LABEL fdcf93bb2878a830e0f6509349559159
+BELONGS crypto/ya.make ya.make
+    License text:
+         * Copyright 2001-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        crypto/ec/ec_cvt.c [2:2]
+        crypto/ec/ecp_nist.c [2:2]
+        crypto/engine/tb_cipher.c [2:2]
+        crypto/engine/tb_dh.c [2:2]
+        crypto/engine/tb_digest.c [2:2]
+        crypto/engine/tb_dsa.c [2:2]
+        crypto/engine/tb_rand.c [2:2]
+        crypto/engine/tb_rsa.c [2:2]
+        crypto/o_time.c [2:2]
+        crypto/ocsp/ocsp_cl.c [2:2]
+        crypto/ocsp/ocsp_http.c [2:2]
+        crypto/ocsp/ocsp_srv.c [2:2]
+        crypto/pkcs12/p12_p8d.c [2:2]
+        crypto/pkcs12/p12_p8e.c [2:2]
+        providers/implementations/ciphers/cipher_aes_ccm_hw_aesni.inc [2:2]
+        providers/implementations/ciphers/cipher_aes_hw_aesni.inc [2:2]
+        providers/implementations/ciphers/cipher_aria_hw.c [2:2]
+        providers/implementations/ciphers/cipher_camellia_hw.c [2:2]
+        providers/implementations/ciphers/ciphercommon_gcm_hw.c [2:2]
+
+KEEP     COPYRIGHT_SERVICE_LABEL ff0bae5a813cfcffbe9a117a32c514a6
+BELONGS apps/ya.make crypto/ya.make ya.make
+    License text:
+         * Copyright 1999-2021 The OpenSSL Project Authors. All Rights Reserved.
+    Scancode info:
+        Original SPDX id: COPYRIGHT_SERVICE_LABEL
+        Score           : 100.00
+        Match type      : COPYRIGHT
+    Files with this license:
+        apps/nseq.c [2:2]
+        crypto/asn1/t_spki.c [2:2]
+        crypto/pkcs12/p12_crpt.c [2:2]
+        crypto/x509/t_crl.c [2:2]
+        crypto/x509/v3_bcons.c [2:2]
+        crypto/x509/v3_bitst.c [2:2]
+        crypto/x509/v3_conf.c [2:2]
+        crypto/x509/v3_enum.c [2:2]
+        crypto/x509/v3_ia5.c [2:2]
+        crypto/x509/v3_info.c [2:2]
+        crypto/x509/v3_int.c [2:2]
+        crypto/x509/v3_pku.c [2:2]
+        crypto/x509/v3_skid.c [2:2]
+        crypto/x509/x509spki.c [2:2]
+        crypto/x509/x_x509a.c [2:2]
+        include/openssl/safestack.h [5:5]
+        include/openssl/symhacks.h [2:2]

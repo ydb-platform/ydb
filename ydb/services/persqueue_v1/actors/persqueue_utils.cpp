@@ -1,11 +1,17 @@
 #include "persqueue_utils.h"
+#include "fill_batched_data_offset.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/core/protos/msgbus_pq.pb.h>
 
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_persqueue_v1.pb.h>
 #include <ydb/public/api/protos/ydb_topic.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
+
+#include <google/protobuf/util/time_util.h>
 
 #include <library/cpp/string_utils/base64/base64.h>
 #include <util/charset/utf8.h>
@@ -16,13 +22,13 @@ namespace NKikimr::NGRpcProxy::V1 {
 TAclWrapper::TAclWrapper(THolder<NACLib::TSecurityObject> acl)
     : AclOldSchemeCache(std::move(acl))
 {
-    AFL_ENSURE(AclOldSchemeCache);
+    YDB_LOG_ENSURE(AclOldSchemeCache);
 }
 
 TAclWrapper::TAclWrapper(TIntrusivePtr<TSecurityObject> acl)
     : AclNewSchemeCache(std::move(acl))
 {
-    AFL_ENSURE(AclNewSchemeCache);
+    YDB_LOG_ENSURE(AclNewSchemeCache);
 }
 
 bool TAclWrapper::CheckAccess(NACLib::EAccessRights rights, const NACLib::TUserToken& userToken) {
@@ -37,7 +43,7 @@ using namespace NSchemeCache;
 
 TProcessingResult ProcessMetaCacheTopicResponse(const TSchemeCacheNavigate::TEntry& entry) {
     auto fullPath = JoinPath(entry.Path);
-    auto& topicName = entry.Path.back();
+    const auto& topicName = entry.Path.empty() ? fullPath : entry.Path.back();
     switch (entry.Status) {
         case TSchemeCacheNavigate::EStatus::RootUnknown : {
             return TProcessingResult {
@@ -181,12 +187,12 @@ Ydb::PersQueue::ErrorCode::ErrorCode ConvertNavigateStatus(NSchemeCache::TScheme
 }
 
 void SetBatchSourceId(Ydb::PersQueue::V1::MigrationStreamingReadServerMessage_DataBatch_Batch* batch, TString value) {
-    AFL_ENSURE(batch);
+    YDB_LOG_ENSURE(batch);
     batch->set_source_id(std::move(value));
 }
 
 void SetBatchSourceId(Ydb::Topic::StreamReadMessage_ReadResponse_Batch* batch, TString value) {
-    AFL_ENSURE(batch);
+    YDB_LOG_ENSURE(batch);
     if (IsUtf(value)) {
         batch->set_producer_id(std::move(value));
     } else {
@@ -194,6 +200,34 @@ void SetBatchSourceId(Ydb::Topic::StreamReadMessage_ReadResponse_Batch* batch, T
         batch->set_producer_id(encoded);
         (*batch->mutable_write_session_meta())["_encoded_producer_id"] = encoded;
     }
+}
+
+void AddTopicReadResult(Ydb::Topic::StreamReadMessage_ReadResponse_Batch* batch,
+                        const NKikimrClient::TCmdReadResult_TResult& result,
+                        const NKikimrPQClient::TDataChunk& data) {
+    if (NYdb::NTopic::IsBatchCodec(static_cast<NYdb::NTopic::ECodec>(batch->codec()))) {
+        const ui64 messageCount = BatchedResultMessageCount(result.GetLogicalMessageCount());
+        auto* encodedBatch = batch->add_encoded_batch();
+        encodedBatch->set_uncompressed_size(result.GetUncompressedSize());
+        encodedBatch->set_data(data.GetData());
+        encodedBatch->set_messages_count(messageCount);
+        *encodedBatch->mutable_created_at() =
+            ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(result.GetCreateTimestampMS());
+        auto* offsets = encodedBatch->mutable_offsets();
+        offsets->set_start(result.GetOffset());
+        offsets->set_end(result.GetOffset() + messageCount);
+        return;
+    }
+
+    auto* message = batch->add_message_data();
+    message->set_seq_no(result.GetSeqNo());
+    message->set_offset(result.GetOffset());
+    message->set_data(data.GetData());
+    message->set_uncompressed_size(result.GetUncompressedSize());
+    *message->mutable_created_at() =
+        ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(result.GetCreateTimestampMS());
+    message->set_message_group_id(batch->producer_id());
+    *message->mutable_metadata_items() = data.GetMessageMeta();
 }
 
 } // namespace NKikimr::NGRpcProxy::V1

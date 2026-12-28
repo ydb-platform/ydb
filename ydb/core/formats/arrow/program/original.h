@@ -12,16 +12,10 @@ private:
 
     THashMap<ui32, IDataSource::TDataAddress> DataAddresses;
     THashMap<ui32, IDataSource::TFetchIndexContext> IndexContext;
-    THashMap<ui32, IDataSource::TFetchHeaderContext> HeaderContext;
 
     virtual bool HasSubColumns() const override {
         for (auto&& i : IndexContext) {
             if (i.second.GetOperationsBySubColumn().HasSubColumns()) {
-                return true;
-            }
-        }
-        for (auto&& i : HeaderContext) {
-            if (i.second.GetSubColumnNames().size()) {
                 return true;
             }
         }
@@ -47,16 +41,10 @@ private:
                 indexesArr.AppendValue(i.second.DebugJson());
             }
         }
-        if (HeaderContext.size()) {
-            auto& headersArr = result.InsertValue("headers", NJson::JSON_ARRAY);
-            for (auto&& i : HeaderContext) {
-                headersArr.AppendValue(i.second.DebugJson());
-            }
-        }
         return result;
     }
 
-    virtual TConclusion<EExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
+    virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
 
     virtual bool IsAggregation() const override {
         return false;
@@ -68,9 +56,6 @@ private:
             w += i.second.GetWeight();
         }
         for (auto&& i : IndexContext) {
-            w += i.second.GetWeight();
-        }
-        for (auto&& i : HeaderContext) {
             w += i.second.GetWeight();
         }
         return w;
@@ -98,23 +83,11 @@ public:
     const THashMap<ui32, IDataSource::TFetchIndexContext>& GetIndexContext() const {
         return IndexContext;
     }
-    const THashMap<ui32, IDataSource::TFetchHeaderContext>& GetHeaderContext() const {
-        return HeaderContext;
-    }
 
     void Add(const IDataSource::TFetchIndexContext& indexContext) {
         auto it = IndexContext.find(indexContext.GetColumnId());
         if (it == IndexContext.end()) {
             IndexContext.emplace(indexContext.GetColumnId(), indexContext);
-        } else {
-            it->second.MergeFrom(indexContext);
-        }
-    }
-
-    void Add(const IDataSource::TFetchHeaderContext& indexContext) {
-        auto it = HeaderContext.find(indexContext.GetColumnId());
-        if (it == HeaderContext.end()) {
-            HeaderContext.emplace(indexContext.GetColumnId(), indexContext);
         } else {
             it->second.MergeFrom(indexContext);
         }
@@ -133,18 +106,13 @@ public:
         : TBase({}, TColumnChainInfo::BuildVector({ outputId }), EProcessorType::FetchOriginalData) {
         IndexContext.emplace(indexContext.GetColumnId(), indexContext);
     }
-
-    TOriginalColumnDataProcessor(const ui32 outputId, const IDataSource::TFetchHeaderContext& indexContext)
-        : TBase({}, TColumnChainInfo::BuildVector({ outputId }), EProcessorType::FetchOriginalData) {
-        HeaderContext.emplace(indexContext.GetColumnId(), indexContext);
-    }
 };
 
 class TOriginalColumnAccessorProcessor: public IResourceProcessor {
 private:
     using TBase = IResourceProcessor;
     IDataSource::TDataAddress DataAddress;
-    virtual TConclusion<EExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
+    virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const override;
 
     virtual bool HasSubColumns() const override {
         return DataAddress.GetSubColumnNames(false).size();

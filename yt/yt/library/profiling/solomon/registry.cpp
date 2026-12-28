@@ -53,6 +53,14 @@ void TSolomonRegistry::Configure(const TSolomonRegistryConfigPtr& config)
     RseqEnabled_.store(enabled, std::memory_order::relaxed);
 }
 
+void TSolomonRegistry::ReconfigureWindowSize(int newWindowSize)
+{
+    WindowSize_ = newWindowSize;
+    for (auto& [_, set] : Sensors_) {
+        set.ReconfigureWindowSize(newWindowSize);
+    }
+}
+
 bool TSolomonRegistry::IsRseqEnabled() const
 {
     return RseqEnabled_.load(std::memory_order::relaxed);
@@ -578,7 +586,12 @@ TSensorSet* TSolomonRegistry::FindSet(TStringBuf name, const TSensorOptions& opt
             gridFactor = GridFactor_(name);
         }
 
-        it = Sensors_.emplace(name, TSensorSet{options, Iteration_ / gridFactor, GetWindowSize(), gridFactor}).first;
+        it = Sensors_.try_emplace(
+            std::string(name),
+            options,
+            Iteration_ / gridFactor,
+            GetWindowSize(),
+            gridFactor).first;
         it->second.Profile(SelfProfiler_.WithTag("metric_name", name));
         SensorCount_.Update(Sensors_.size());
         return &it->second;

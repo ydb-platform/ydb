@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     saver.cpp
@@ -6,6 +6,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/conclusion/verify
     ydb/library/actors/core
     contrib/libs/apache/arrow
     ydb/library/accessor

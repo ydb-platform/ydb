@@ -3,42 +3,34 @@
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/path.h>
 
+#include <ydb/services/workload_manager/events.h>
 
 namespace NKikimr::NWorkloadManager {
-
-TString CreateDatabaseId(const TString& database, bool serverless, TPathId pathId) {
-    TString databasePath = CanonizePath(database);
-    TString tennantPath = CanonizePath(AppData()->TenantName);
-    if (databasePath.empty() || databasePath == tennantPath) {
-        return tennantPath;
-    }
-
-    if (serverless) {
-        databasePath = TStringBuilder() << pathId.OwnerId << ":" << pathId.LocalPathId << ":" << databasePath;
-    }
-    return databasePath;
-}
 
 TString DatabaseIdToDatabase(TStringBuf databaseId) {
     TStringBuf id;
     TStringBuf database;
-    return databaseId.TrySplit("/", id, database)
-        ? CanonizePath(TString(database))     // Serverless
-        : CanonizePath(TString(databaseId));  // Dedicated
+    return databaseId.TrySplit("/", id, database) ? CanonizePath(TString(database))   // Serverless
+                                                  : CanonizePath(TString(databaseId));   // Dedicated
+}
+
+bool IsServerlessDatabaseId(TStringBuf databaseId) {
+    const TStringBuf prefix = databaseId.Before('/');
+    return prefix.size() < databaseId.size() && prefix.EndsWith(':');
 }
 
 NYql::TIssues GroupIssues(const NYql::TIssues& issues, const TString& message) {
     NYql::TIssue rootIssue(message);
 
     if (issues.Empty()) {
-        return {rootIssue};
+        return { rootIssue };
     }
 
     if (issues.Size() == 1) {
         const auto& issue = *issues.begin();
         rootIssue.SetCode(issue.GetCode(), issue.GetSeverity());
         rootIssue.AddSubIssue(MakeIntrusive<NYql::TIssue>(issue));
-        return {rootIssue};
+        return { rootIssue };
     }
 
     rootIssue.SetCode(0, NYql::ESeverity::TSeverityIds_ESeverityId_S_INFO);
@@ -50,7 +42,18 @@ NYql::TIssues GroupIssues(const NYql::TIssues& issues, const TString& message) {
         rootIssue.AddSubIssue(MakeIntrusive<NYql::TIssue>(issue));
     }
 
-    return {rootIssue};
+    // Admission may tolerate a space error only when all failing operations ran out of space.
+    // Check the original issues, since a tablet can attach other codes as details.
+    if (TEvContinueRequest::IsDiskFullIssue(rootIssue)) {
+        for (const auto& issue : issues) {
+            if (issue.GetSeverity() <= NYql::TSeverityIds::S_ERROR && !TEvContinueRequest::IsDiskFullIssue(issue)) {
+                rootIssue.SetCode(issue.GetCode(), rootIssue.GetSeverity());
+                break;
+            }
+        }
+    }
+
+    return { rootIssue };
 }
 
 void ParsePoolSettings(const NKikimrSchemeOp::TResourcePoolDescription& description, NResourcePool::TPoolSettings& poolConfig) {
@@ -93,4 +96,4 @@ NResourcePool::TPoolSettings PoolSettingsFromConfig(const NKikimrConfig::TWorklo
     return poolSettings;
 }
 
-}  // NKikimr::NWorkloadManager
+}   // namespace NKikimr::NWorkloadManager

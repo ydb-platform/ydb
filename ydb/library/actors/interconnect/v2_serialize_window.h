@@ -6,8 +6,9 @@
 namespace NActors {
 
     // Per-socket cap on serialized-but-not-CQE'd bytes. The max is taken from the configured
-    // send-buffer bound; a short write trims that socket only, and a full write of the current
-    // target grows it back. Underfilled writes do not shrink. Main and XDC are independent so
+    // send-buffer bound. A short write trims that socket only. A successful write can grow a
+    // saturated window, including when a compressed session splits it across pipelined writes.
+    // Underfilled writes do not shrink. Main and XDC are independent so
     // payload congestion cannot collapse command batching (and the reverse).
     class TSerializeWindow {
     public:
@@ -31,10 +32,10 @@ namespace NActors {
                 return unsent < Target ? Target - unsent : 0;
             }
 
-            void OnWriteComplete(size_t num, size_t requested) {
+            void OnWriteComplete(size_t num, size_t requested, size_t windowUsage) {
                 if (num != requested) {
                     Target = Max(Target - MinSize, MinSize);
-                } else if (requested >= Target) {
+                } else if (Max(requested, windowUsage) >= Target) {
                     Target = Min(Target + MinSize, MaxSize);
                 }
             }
@@ -74,8 +75,8 @@ namespace NActors {
             return GetMainSize() + GetXdcSize();
         }
 
-        void CompleteWrite(size_t num, size_t requested, bool xdc) {
-            (xdc && HasXdc ? Xdc : Main).OnWriteComplete(num, requested);
+        void CompleteWrite(size_t num, size_t requested, bool xdc, size_t windowUsage = 0) {
+            (xdc && HasXdc ? Xdc : Main).OnWriteComplete(num, requested, windowUsage);
         }
     };
 

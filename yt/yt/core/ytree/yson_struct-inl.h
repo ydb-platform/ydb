@@ -97,6 +97,12 @@ TSerializer TExternalizedYsonStruct::CreateReadOnly(const TStruct& readOnly)
 template <std::default_initializable TStruct>
 YT_PREVENT_TLS_CACHING TStruct* TExternalizedYsonStruct::GetDefault() noexcept
 {
+    // During metadata discovery, constructing the external object here would
+    // register its nested YSON fields before the serializer's base constructor runs.
+    if (TYsonStructRegistry::InitializationInProgress()) {
+        return nullptr;
+    }
+
     thread_local TStruct defaultThat = {};
     //! NB: We reset default after every invocation
     //! so that different constructions of the same class
@@ -340,7 +346,7 @@ namespace NYT::NYson {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <NYTree::CExternallySerializable T>
-void Serialize(const T& value, NYson::IYsonConsumer* consumer)
+void Serialize(const T& value, IYsonConsumer* consumer)
 {
     using TSerializer = typename NYTree::TGetExternalizedYsonStructTraits<T>::TExternalSerializer;
     auto serializer = TSerializer::template CreateReadOnly<T, TSerializer>(value);
@@ -350,7 +356,7 @@ void Serialize(const T& value, NYson::IYsonConsumer* consumer)
 template <NYTree::CExternallySerializable T>
 void Deserialize(
     T& value,
-    NYson::TYsonPullParserCursor* cursor,
+    TYsonPullParserCursor* cursor,
     bool postprocess,
     bool setDefaults,
     std::optional<NYTree::EUnrecognizedStrategy> strategy)

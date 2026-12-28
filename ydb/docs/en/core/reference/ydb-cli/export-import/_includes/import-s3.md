@@ -51,7 +51,7 @@ The S3 import command requires specifying [S3 connection parameters](../auth-s3.
 | --- | --- |
 | `--description STRING` | Text description of the operation, saved in the operation history. |
 | `--retries NUM` | Number of retry attempts the server will make.<br/>Default value: `10`. |
-| `--skip-checksum-validation` | Skip the validation stage of [checksums](../file-structure.md#checksums) of imported objects. |
+| `--skip-checksum-validation` | Skip validation of {% if feature_flags.enable_backup_table_checksum == true %}[table checksums](../file-structure.md#backup-table-checksums) and {% endif %}[file checksums](../file-structure.md#file-checksums) for individual objects. When importing from a common prefix, YDB verifies the checksums of [`SchemaMapping/mapping.json`](../file-structure.md#schema-mapping) and `SchemaMapping/metadata.json` if the root `metadata.json` contains `"checksum": "sha256"`. |
 | `--encryption-key-file PATH` | Path to the file containing the encryption key (only for encrypted exports). This file is binary and must contain the exact number of bytes corresponding to the key length in the selected encryption algorithm (16 bytes for `AES-128-GCM`, 32 bytes for `AES-256-GCM` and `ChaCha20-Poly1305`). The key can also be passed via the `YDB_ENCRYPTION_KEY` environment variable, in hexadecimal string representation. |
 | `--list` | List objects in an existing export. |
 | `--format STRING` | Output format.<br/>Allowed values:<br/><ul><li>`pretty` — human-readable format (default);</li><li>`proto-json-base64` — [Protocol Buffers](https://en.wikipedia.org/wiki/Protocol_Buffers) in [JSON](https://en.wikipedia.org/wiki/JSON) format, binary strings encoded in [Base64](https://en.wikipedia.org/wiki/Base64).</li></ul> |
@@ -121,6 +121,8 @@ To get a list of import operations, use the `operation list import/s3` command:
 {% include [import-operation-list-tail.md](import-operation-list-tail.md) %}
 
 ## Examples {#examples}
+
+To restore the initial data before starting asynchronous replication, follow the [step-by-step guide to initial synchronization using backup and restore](../../../../devops/async-replication-initial-sync.md). Start replication after all target tables have been imported successfully.
 
 {% include [ydb-cli-profile.md](../../../../_includes/ydb-cli-profile.md) %}
 

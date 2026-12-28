@@ -1,6 +1,7 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
+    ydb/library/conclusion/verify
     contrib/libs/apache/arrow
     ydb/core/formats/arrow/serializer
     ydb/core/scheme
@@ -13,8 +14,6 @@ PEERDIR(
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
 )
-
-YQL_LAST_ABI_VERSION()
 
 SRCS(
     arrow_batch_builder.cpp

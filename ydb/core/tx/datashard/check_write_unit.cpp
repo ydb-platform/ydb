@@ -4,6 +4,8 @@
 
 #include "ydb/core/tx/datashard/datashard_write_operation.h"
 #include <ydb/core/tablet/tablet_exception.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
@@ -59,8 +61,11 @@ EExecutionStatus TCheckWriteUnit::Execute(TOperation::TPtr op,
 
     // Check if we are out of space and tx wants to update user
     // or system table.
+    // Unsafe truncate is exempt: it only frees space, and it is needed most exactly when the shard
+    // has run out of it.
     if (DataShard.IsAnyChannelYellowStop()
-        && (writeTx->HasWrites() || !op->IsImmediate())) {
+        && (writeTx->HasWrites() || !op->IsImmediate())
+        && !writeTx->HasUnsafeTruncate()) {
         TString err = TStringBuilder()
             << "Cannot perform transaction: out of disk space at tablet "
             << DataShard.TabletID() << " txId " << op->GetTxId();
@@ -72,8 +77,9 @@ EExecutionStatus TCheckWriteUnit::Execute(TOperation::TPtr op,
 
         DataShard.SetOverloadSubscribed(writeOp->GetWriteTx()->GetOverloadSubscribe(), writeOp->GetRecipient(), op->GetTarget(), ERejectReasons::YellowChannels, writeOp->GetWriteResult()->Record);
 
-        LOG_LOG_S_THROTTLE(DataShard.GetLogThrottler(TDataShard::ELogThrottlerType::CheckWriteUnit_Execute), ctx, NActors::NLog::PRI_ERROR, NKikimrServices::TX_DATASHARD, err);
-
+        if (DataShard.GetLogThrottler(TDataShard::ELogThrottlerType::CheckWriteUnit_Execute).Kick()) {
+            YDB_LOG_ERROR_CTX(ctx, err);
+        }
         return EExecutionStatus::Executed;
     }
 
@@ -88,17 +94,21 @@ EExecutionStatus TCheckWriteUnit::Execute(TOperation::TPtr op,
                             break;
 
                         default: {
-                            // Updates are not allowed when database is out of space
-                            TString err = "Cannot perform writes: database is out of disk space";
-
-                            DataShard.IncCounter(COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-
-                            writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, err);
+                            const bool quota = DataShard.IsSubDomainDiskQuotaExceeded();
+                            const bool storage = DataShard.IsSubDomainStorageSpaceExhausted();
+                            const TString err = DataShard.RecordSubDomainSpaceRejection(/*dataEvent=*/true);
+                            writeOp->SetError(storage && !quota
+                                ? NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED
+                                : NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, err);
+                            if (quota && storage) {
+                                NYql::IssuesToMessage(NKikimr::NEvWrite::NErrorCodes::DatabaseSpaceIssues(quota, storage),
+                                    writeOp->GetWriteResult()->Record.MutableIssues());
+                            }
                             op->Abort(EExecutionUnitKind::FinishProposeWrite);
 
-                            DataShard.SetOverloadSubscribed(writeOp->GetWriteTx()->GetOverloadSubscribe(), writeOp->GetRecipient(), op->GetTarget(), ERejectReasons::YellowChannels, writeOp->GetWriteResult()->Record);
-
-                            LOG_LOG_S_THROTTLE(DataShard.GetLogThrottler(TDataShard::ELogThrottlerType::CheckWriteUnit_Execute), ctx, NActors::NLog::PRI_ERROR, NKikimrServices::TX_DATASHARD, err);
+                            if (DataShard.GetLogThrottler(TDataShard::ELogThrottlerType::CheckWriteUnit_Execute).Kick()) {
+                               YDB_LOG_ERROR_CTX(ctx, err);
+                            }
 
                             return EExecutionStatus::Executed;
                         }

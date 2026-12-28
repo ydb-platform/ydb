@@ -1,5 +1,6 @@
 #include "datashard_txs.h"
 #include "datashard_locks_db.h"
+#include "datashard_locks_schema.h"
 #include "memory_state_migration.h"
 #include "build_index/build_index_scan_manager.h"
 #include "build_index/common_helper.h"
@@ -25,6 +26,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext &ctx) override;
 
@@ -41,6 +44,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_RESTORED; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
@@ -81,7 +86,7 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
         bool done = ReadEverything(txc);
 
         if (done && Self->State != TShardState::Offline) {
-            Self->SnapshotManager.Fix_KIKIMR_14259(txc.DB);
+            Self->SnapshotManager.CleanupRowVersionsBelowLowWatermark(txc.DB);
             for (const auto& pr : Self->TableInfos) {
                 pr.second->Fix_KIKIMR_17222(txc.DB);
             }
@@ -149,6 +154,11 @@ bool TDataShard::TTxInitRestored::Execute(TTransactionContext& txc, const TActor
         }
     }
 
+    if (Self->SubDomainSpaceReasons) {
+        NIceDb::TNiceDb db(txc.DB);
+        Self->PersistSys(db, Schema::Sys_SubDomainSpaceReasonsGeneration, Self->Generation());
+    }
+
     InMemoryStateActorStarted = Self->StartInMemoryStateActor();
 
     // We persist the state actor id when either we started it, or decided
@@ -187,6 +197,12 @@ void TDataShard::TTxInitRestored::Complete(const TActorContext& ctx) {
         if (!Self->SplitSrcSnapshotSender.AllAcked()) {
             Self->SplitSrcSnapshotSender.DoSend(ctx);
         }
+    } else if (Self->State == TShardState::SplitDstReceivingSnapshot && Self->ReceiveSnapshotsFrom.empty()) {
+        // ReceiveSnapshotsFrom contains sources whose snapshots are still missing;
+        // init subtracts durable SplitDstReceivedSnapshots from all source ids.
+        // An empty set means reception finished before reboot. Finish activation,
+        // since no further snapshot will arrive to trigger the transition to Ready.
+        Self->Execute(Self->CreateTxSplitLastSnapshotReceived(), ctx);
     } else if (Self->State == TShardState::Offline) {
         // Remind the schemeshard that this shard is in Offline state and can be deleted
         Self->ReportState(ctx, Self->State);
@@ -196,6 +212,10 @@ void TDataShard::TTxInitRestored::Complete(const TActorContext& ctx) {
     }
 
     Self->SwitchToWork(ctx);
+    if (Self->State != TShardState::SplitDstReceivingSnapshot) {
+        // In-memory migration adds subscriptions after ReadEverything has run.
+        Self->SubscribeNewLocks(ctx);
+    }
     Self->SendRegistrationRequestTimeCast(ctx);
 
     // Notify SchemeShard about any index build scans that were in progress before reboot.
@@ -321,6 +341,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::ReplicationSources);
         PRECHARGE_SYS_TABLE(Schema::ReplicationSourceOffsets);
         PRECHARGE_SYS_TABLE(Schema::DstReplicationSourceOffsetsReceived);
+        PRECHARGE_SYS_TABLE(Schema::LockChangeRecordsTransfers);
         PRECHARGE_SYS_TABLE(Schema::UserTablesStats);
         PRECHARGE_SYS_TABLE(Schema::SchemaSnapshots);
         PRECHARGE_SYS_TABLE(Schema::Locks);
@@ -330,6 +351,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::LockWriteSeqNums);
         PRECHARGE_SYS_TABLE(Schema::AncestorShardsLocks);
         PRECHARGE_SYS_TABLE(Schema::AncestorLockWriteSeqNums);
+        PRECHARGE_SYS_TABLE(Schema::AncestorLockBranches);
         PRECHARGE_SYS_TABLE(Schema::LockChangeRecords);
         PRECHARGE_SYS_TABLE(Schema::ChangeRecordCommits);
         PRECHARGE_SYS_TABLE(Schema::TxVolatileDetails);
@@ -373,6 +395,14 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         Self->SubDomainPathId.emplace(subDomainOwnerId, subDomainLocalPathId);
     }
     LOAD_SYS_BOOL(db, Schema::Sys_SubDomainOutOfSpace, Self->SubDomainOutOfSpace);
+    if (Self->SubDomainOutOfSpace) {
+        // An intervening generation running older code can change just the boolean.
+        ui32 generation = 0;
+        LOAD_SYS_UI64(db, Schema::Sys_SubDomainSpaceReasonsGeneration, generation);
+        if (generation == Self->Generation() - 1) {
+            LOAD_SYS_UI64(db, Schema::Sys_SubDomainSpaceReasons, Self->SubDomainSpaceReasons);
+        }
+    }
 
     {
         ui64 subDomainTablesMetricsLevel = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
@@ -666,6 +696,10 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     Self->ReceiveReplicationSourceOffsetsFrom.clear();
+    if (!Self->LoadLockChangeRecordsTransfers(db)) {
+        return false;
+    }
+
     if (Self->State == TShardState::SplitDstReceivingSnapshot && txc.DB.GetScheme().GetTableInfo(Schema::DstReplicationSourceOffsetsReceived::TableId)) {
         auto rowset = db.Table<Schema::DstReplicationSourceOffsetsReceived>().Select();
         if (!rowset.IsReady()) {
@@ -722,9 +756,13 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         }
     }
 
-    Self->SubscribeNewLocks();
+    // Owner notifications may remove data before asynchronous LoanTable finishes.
+    // Start subscriptions when the destination transitions to Ready.
+    if (Self->State != TShardState::SplitDstReceivingSnapshot) {
+        Self->SubscribeNewLocks();
+    }
 
-    Self->ScheduleRemoveAbandonedLockChanges();
+    Self->ScheduleRemoveAbandonedLockChanges(txc.DB);
     Self->ScheduleRemoveAbandonedSchemaSnapshots();
 
     return true;
@@ -738,6 +776,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         Y_UNUSED(txc);
@@ -761,6 +801,10 @@ public:
             Schema::SchemaTables<Schema::ScanProgress>::Materialize(txc.DB, NIceDb::EMaterializationMode::NonExisting);
         } else {
             db.Materialize<Schema>();
+        }
+
+        if (!UpdateLocksSchema(txc.DB)) {
+            return false;
         }
 
         if (isCreate) {
@@ -820,6 +864,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA_DEFAULTS; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         YDB_LOG_DEBUG_CTX(ctx, "TxInitSchemaDefaults.Execute");
@@ -919,13 +965,22 @@ bool TDataShard::SyncSchemeOnFollower(TTransactionContext &txc, const TActorCont
             {"prev", FollowerState.LastSysUpdate},
             {"current", lastSysUpdate});
 
+        // Followers never watch the subdomain, the database default comes
+        // from the row persisted by the leader
+        ui64 subDomainTablesMetricsLevel = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
+
         bool ready = true;
         ready &= SysGetUi64(db, Schema::Sys_PathOwnerId, PathOwnerId);
         ready &= SysGetUi64(db, Schema::Sys_CurrentSchemeShardId, CurrentSchemeShardId);
+        ready &= SysGetUi64(db, Schema::Sys_StatisticsDisabled, StatisticsDisabled);
+        ready &= SysGetUi64(db, Schema::Sys_SubDomainTablesMetricsLevel, subDomainTablesMetricsLevel);
         ready &= SnapshotManager.ReloadSys(db);
         if (!ready) {
             return false;
         }
+
+        SubDomainTablesMetricsLevel =
+            static_cast<NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel>(subDomainTablesMetricsLevel);
 
         FollowerState.LastSysUpdate = lastSysUpdate;
     }
@@ -992,6 +1047,7 @@ bool TDataShard::SyncSchemeOnFollower(TTransactionContext &txc, const TActorCont
             }
         }
 
+        InvalidateHnswIndexes();
         TableInfos.clear();
         for (auto& table : tables) {
             AddUserTable(table.TableId, std::move(table.Table));
@@ -1018,8 +1074,57 @@ bool TDataShard::SyncSchemeOnFollower(TTransactionContext &txc, const TActorCont
     return true;
 }
 
+// Requests sync the scheme of a follower on their own, while an idle follower
+// needs this periodic sync to learn its tables and their metrics levels.
+// It runs only after the leader's changes have reached the follower
+class TDataShard::TTxSyncSchemeOnFollower : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
+public:
+    TTxSyncSchemeOnFollower(TDataShard* self)
+        : TTransactionBase(self)
+    { }
+
+    TTxType GetTxType() const override { return TXTYPE_SYNC_SCHEME_ON_FOLLOWER; }
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        // The follower might have been promoted to the leader meanwhile
+        if (!Self->IsFollower()) {
+            return true;
+        }
+
+        NKikimrTxDataShard::TError::EKind status;
+        TString errMessage;
+        if (!Self->SyncSchemeOnFollower(txc, ctx, status, errMessage)) {
+            return false;
+        }
+
+        // An error means the follower has not been initialized yet, the next tick retries
+        if (status != NKikimrTxDataShard::TError::OK) {
+            Self->SyncSchemeOnFollowerNeeded = true;
+        }
+
+        return true;
+    }
+
+    void Complete(const TActorContext&) override {
+        Self->SyncSchemeOnFollowerPending = false;
+    }
+};
+
+ITransaction* TDataShard::CreateTxSyncSchemeOnFollower() {
+    return new TTxSyncSchemeOnFollower(this);
+}
+
+// The sync loads rows of Sys, UserTables and Snapshots only, and every local
+// scheme change writes the UserTables row in the same commit. The executor
+// cannot tell which tables have changed, so any data update of the follower
+// triggers the next periodic sync. Note that the leader keeps persisting its
+// low watermark for KeepSnapshotTimeout after its last write
+void TDataShard::OnFollowerDataUpdated() {
+    SyncSchemeOnFollowerNeeded = true;
+}
+
 }}
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

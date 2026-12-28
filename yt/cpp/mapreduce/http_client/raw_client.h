@@ -102,7 +102,7 @@ public:
         const TYPath& linkPath,
         const TLinkOptions& options = {}) override;
 
-    TLockId Lock(
+    TRawLockResult Lock(
         TMutationId& mutationId,
         const TTransactionId& transactionId,
         const TYPath& path,
@@ -215,6 +215,10 @@ public:
         const TTransactionId& transactionId,
         const TRichYPath& path,
         const TFileReaderOptions& options = {}) override;
+
+    std::unique_ptr<IAbortableInputStream> ReadFilePartition(
+        const TString& cookie,
+        const TFilePartitionReaderOptions& options = {}) override;
 
     std::unique_ptr<IOutputStream> WriteFile(
         const TTransactionId& transactionId,
@@ -400,6 +404,12 @@ public:
         const TVector<TRichYPath>& paths,
         const TGetTablePartitionsOptions& options = {}) override;
 
+    TFilePartitions GetFilePartitions(
+        const TTransactionId& transactionId,
+        const TYPath& path,
+        const TVector<TFileReadRange>& ranges,
+        const TGetFilePartitionsOptions& options = {}) override;
+
     void CheckClusterLiveness(
         const TCheckClusterLivenessOptions& options = {}) override;
 
@@ -410,6 +420,8 @@ public:
     IRawClientPtr Clone() override;
 
     IRawClientPtr Clone(const TClientContext& context) override;
+
+    bool SupportsIOStatistics(EIOStatistics statistics) const override;
 
 private:
     void InitPingClient();

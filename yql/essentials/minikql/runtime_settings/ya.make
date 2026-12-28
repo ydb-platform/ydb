@@ -1,13 +1,15 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     runtime_settings_configuration.cpp
     runtime_settings_hash.cpp
     runtime_settings_serialization.cpp
     runtime_settings.cpp
+    runtime_settings_reflection.cpp
 )
 
 PEERDIR(
+    yql/essentials/utils/meta
     yql/essentials/minikql/runtime_settings/proto
     yql/essentials/providers/common/config
     yql/essentials/providers/common/activation
@@ -15,8 +17,14 @@ PEERDIR(
     library/cpp/hyperloglog
 )
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(
+    ALLOW
+    yt/spark/yql-udf-plugin/native$
+)
 
 END()
 
-RECURSE_FOR_TESTS(ut)
+RECURSE_FOR_TESTS(
+    benchmark
+    ut
+)

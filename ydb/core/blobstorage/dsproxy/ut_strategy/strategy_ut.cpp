@@ -1,6 +1,8 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy_blackboard.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy_strategy_restore.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy_strategy_get_m3dc_restore.h>
+#include <ydb/core/blobstorage/dsproxy/dsproxy_strategy_get_bold.h>
+#include <ydb/core/blobstorage/dsproxy/dsproxy_strategy_get_min_iops_block.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/stream/null.h>
 #include <util/generic/overloaded.h>
@@ -181,10 +183,10 @@ void RunStrategyTest(TBlobStorageGroupType type) {
             }
 
             if (outcome == EStrategyOutcome::DONE) {
-                Y_ABORT_UNLESS(info.GetQuorumChecker().CheckFailModelForGroup(sureFailedDisks));
+                Y_ABORT_UNLESS(TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(sureFailedDisks));
                 break;
             } else if (outcome == EStrategyOutcome::ERROR) {
-                Y_ABORT_UNLESS(!info.GetQuorumChecker().CheckFailModelForGroup(failedDisks));
+                Y_ABORT_UNLESS(!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failedDisks));
                 break;
             } else if (outcome != EStrategyOutcome::IN_PROGRESS) {
                 Y_ABORT("unexpected EStrategyOutcome");
@@ -291,7 +293,7 @@ void RunTestLevel(const TBlobStorageGroupInfo& info, TBlackboard& blackboard,
         if (outcome == EStrategyOutcome::DONE) {
             TBlobStorageGroupInfo::TOrderNums nums;
             info.GetTopology().PickSubgroup(id.Hash(), nums);
-            UNIT_ASSERT(info.GetQuorumChecker().GetBlobState(myPresenceMask, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL);
+            UNIT_ASSERT(TBlobStorageGroupInfo::GetGeometryBlobState(myPresenceMask, {&info.GetTopology()}) == TBlobStorageGroupInfo::EBS_FULL);
             ++terminals;
         } else {
             RunTestLevel(info, branch, runStrategies, id, stock, myPresenceMask, nonWorkingDomain, context, terminals);
@@ -309,7 +311,154 @@ void RunTestLevel(const TBlobStorageGroupInfo& info, TBlackboard& blackboard,
     stock.resize(stockSizeOnEntry);
 }
 
+// block-4-2 blob read when more disks are not replicated yet (answer NOT_YET) than the group has handoff ones, which is
+// beyond its failure model; the blob is restored from the parts read, if they are enough, and it is reported absent
+// otherwise, as disks being replicated rely on that to get rid of phantom blobs
+template<typename T>
+void RunLostDisksTest(bool restorable, T&& strategy) {
+    const TBlobStorageGroupType type(TBlobStorageGroupType::Erasure4Plus2Block);
+    TBlobStorageGroupInfo info(type);
+    info.Ref();
+    TGroupQueues groupQueues(info.GetTopology());
+    groupQueues.Ref();
+
+    TString data(1000, 'x');
+    const TLogoBlobID id(1'000'000'000, 1, 1, 0, data.size(), 0);
+    std::vector<TRope> parts(type.TotalPartCount());
+    ErasureSplit(TBlobStorageGroupType::CrcModeNone, type, TRope(data), parts, nullptr, GetDefaultRcBufAllocator());
+
+    TBlackboard blackboard(&info, &groupQueues, NKikimrBlobStorage::UserData, NKikimrBlobStorage::FastRead);
+    blackboard.AddNeeded(id, 0, id.BlobSize());
+    auto& state = blackboard[id];
+
+    // disks 0-2 are not replicated yet, disks 3-5 have their parts 4-6, the first handoff disk has part 3 when the blob
+    // is restorable, and the rest answer NODATA
+    for (ui32 idxInSubgroup = 0; idxInSubgroup < type.BlobSubgroupSize(); ++idxInSubgroup) {
+        const ui32 orderNumber = state.Disks[idxInSubgroup].OrderNumber;
+        for (ui32 partIdx = 0; partIdx < type.TotalPartCount(); ++partIdx) {
+            if (!type.PartFits(partIdx + 1, idxInSubgroup)) {
+                continue;
+            }
+            const TLogoBlobID partId(id, partIdx + 1);
+            if (idxInSubgroup < 3) {
+                blackboard.AddNotYetResponse(partId, orderNumber);
+            } else if (idxInSubgroup < 6 || (restorable && idxInSubgroup == 6 && partIdx == 2)) {
+                blackboard.AddResponseData(partId, orderNumber, 0, TRope(parts[partIdx]));
+            } else {
+                blackboard.AddNoDataResponse(partId, orderNumber);
+            }
+        }
+    }
+
+    TLogContext logCtx(NKikimrServices::BS_PROXY, false);
+    logCtx.SuppressLog = true;
+    const auto outcome = blackboard.RunStrategy(logCtx, strategy, TAccelerationParams{});
+    UNIT_ASSERT_C(outcome == EStrategyOutcome::DONE, outcome.ErrorReason);
+    if (restorable) {
+        UNIT_ASSERT_EQUAL_C(state.WholeSituation, TBlobState::ESituation::Present, state.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(state.Whole.Data.Read(0, data.size()).ConvertToString(), data);
+    } else {
+        UNIT_ASSERT_EQUAL_C(state.WholeSituation, TBlobState::ESituation::Absent, state.ToString());
+    }
+}
+
+// the same blob read while the disks answer one by one in different orders: disks 0-2 are not replicated yet, disks 3-5
+// have their parts 4-6, and the first handoff disk has part 3; when the last main disk fails, there are not enough parts to
+// restore the blob, but it is not known to be absent either
+template<typename T>
+void RunLostDisksPendingRepliesTest(bool failLastMainDisk, T&& strategy) {
+    const TBlobStorageGroupType type(TBlobStorageGroupType::Erasure4Plus2Block);
+    TBlobStorageGroupInfo info(type);
+    info.Ref();
+    TGroupQueues groupQueues(info.GetTopology());
+    groupQueues.Ref();
+
+    TString data(1000, 'x');
+    const TLogoBlobID id(1'000'000'000, 1, 1, 0, data.size(), 0);
+    std::vector<TRope> parts(type.TotalPartCount());
+    ErasureSplit(TBlobStorageGroupType::CrcModeNone, type, TRope(data), parts, nullptr, GetDefaultRcBufAllocator());
+
+    TLogContext logCtx(NKikimrServices::BS_PROXY, false);
+    logCtx.SuppressLog = true;
+
+    for (ui32 seed = 0; seed < 1000; ++seed) {
+        SetRandomSeed(seed);
+
+        TBlackboard blackboard(&info, &groupQueues, NKikimrBlobStorage::UserData, NKikimrBlobStorage::FastRead);
+        blackboard.AddNeeded(id, 0, id.BlobSize());
+        auto& state = blackboard[id];
+
+        auto& requests = blackboard.GroupDiskRequests.GetsPending;
+        auto outcome = blackboard.RunStrategy(logCtx, strategy, TAccelerationParams{});
+        while (outcome == EStrategyOutcome::IN_PROGRESS) {
+            UNIT_ASSERT_C(!requests.empty(), "seed# " << seed << " nothing to wait for " << state.ToString());
+            std::swap(requests[RandomNumber(requests.size())], requests.back());
+            const auto get = requests.back();
+            requests.pop_back();
+
+            const ui32 idxInSubgroup = info.GetIdxInSubgroup(info.GetVDiskId(get.OrderNumber), id.Hash());
+            const ui32 partIdx = get.Id.PartId() - 1;
+            if (idxInSubgroup < 3) {
+                blackboard.AddNotYetResponse(get.Id, get.OrderNumber);
+            } else if (idxInSubgroup == 5 && failLastMainDisk) {
+                blackboard.AddErrorResponse(get.Id, get.OrderNumber, "failed disk");
+            } else if (idxInSubgroup < 6 || (idxInSubgroup == 6 && partIdx == 2)) {
+                const auto begin = parts[partIdx].begin() + get.Shift;
+                blackboard.AddResponseData(get.Id, get.OrderNumber, get.Shift, TRope(begin, begin + get.Size));
+            } else {
+                blackboard.AddNoDataResponse(get.Id, get.OrderNumber);
+            }
+            outcome = blackboard.RunStrategy(logCtx, strategy, TAccelerationParams{});
+        }
+
+        if (failLastMainDisk) {
+            UNIT_ASSERT_C(outcome == EStrategyOutcome::ERROR, "seed# " << seed << ' ' << state.ToString());
+        } else {
+            UNIT_ASSERT_C(outcome == EStrategyOutcome::DONE, "seed# " << seed << ' ' << outcome.ErrorReason);
+            UNIT_ASSERT_EQUAL_C(state.WholeSituation, TBlobState::ESituation::Present, "seed# " << seed << ' '
+                << state.ToString());
+            UNIT_ASSERT_VALUES_EQUAL(state.Whole.Data.Read(0, data.size()).ConvertToString(), data);
+        }
+    }
+}
+
 Y_UNIT_TEST_SUITE(DSProxyStrategyTest) {
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffRestorable_Bold) {
+        RunLostDisksTest(true, TBoldStrategy(false));
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffRestorable_PhantomCheck) {
+        RunLostDisksTest(true, TBoldStrategy(true));
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffUnrecoverable_PhantomCheck) {
+        RunLostDisksTest(false, TBoldStrategy(true));
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffPendingReplies_MinIops) {
+        RunLostDisksPendingRepliesTest(false, TMinIopsBlockStrategy());
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffPendingReplies_Bold) {
+        RunLostDisksPendingRepliesTest(false, TBoldStrategy(false));
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffPendingReplies_PhantomCheck) {
+        RunLostDisksPendingRepliesTest(false, TBoldStrategy(true));
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffWithFailedDisk_MinIops) {
+        RunLostDisksPendingRepliesTest(true, TMinIopsBlockStrategy());
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffWithFailedDisk_Bold) {
+        RunLostDisksPendingRepliesTest(true, TBoldStrategy(false));
+    }
+
+    Y_UNIT_TEST(LostDisksBeyondHandoffWithFailedDisk_PhantomCheck) {
+        RunLostDisksPendingRepliesTest(true, TBoldStrategy(true));
+    }
 
     Y_UNIT_TEST(Restore_block42) {
         RunStrategyTest<TRestoreStrategy>(TBlobStorageGroupType::Erasure4Plus2Block);

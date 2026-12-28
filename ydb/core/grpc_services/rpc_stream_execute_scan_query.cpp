@@ -8,8 +8,7 @@
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
-#include <ydb/core/kqp/executer_actor/kqp_executer.h>
-#include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/common/events/stream.h>
 
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/protos/ydb_table_impl.pb.h>
@@ -196,11 +195,11 @@ public:
         auto as = TActivationContext::ActorSystem();
 
         Request_->SetFinishAction([selfId, as]() {
-            as->Send(selfId, new TEvents::TEvWakeup(EWakeupTag::ClientLostTag));
+            as->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::ClientLostTag));
         });
 
         Request_->SetStreamingNotify([selfId, as](size_t left) {
-            as->Send(selfId, new TRpcServices::TEvGrpcNextReply(left));
+            as->Send(selfId, NActors::NewEvent<TRpcServices::TEvGrpcNextReply>(left));
         });
 
         Proceed(ctx);
@@ -213,7 +212,7 @@ private:
             HFunc(TRpcServices::TEvGrpcNextReply, Handle);
             HFunc(NKqp::TEvKqp::TEvQueryResponse, Handle);
             HFunc(NKqp::TEvKqp::TEvAbortExecution, Handle);
-            HFunc(NKqp::TEvKqpExecuter::TEvStreamData, Handle);
+            HFunc(NKqp::TEvKqpExecuterStreamData, Handle);
             default: {
                 auto issue = MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, TStringBuilder()
                     << "Unexpected event received in TStreamExecuteScanQueryRPC::StateWork: " << ev->GetTypeRewrite());
@@ -236,7 +235,7 @@ private:
             : NKikimrKqp::QUERY_ACTION_EXPLAIN;
 
         auto text = req->query().yql_text();
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>(
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>(
             action,
             NKikimrKqp::QUERY_TYPE_SQL_SCAN,
             SelfId(),
@@ -253,7 +252,7 @@ private:
 
         ev->Record.MutableRequest()->SetCollectDiagnostics(NeedCollectDiagnostics(*req));
 
-        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release())) {
+        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.release(), 0, 0, Request_->GetWilsonTraceId())) {
             NYql::TIssues issues;
             issues.AddIssue(MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, "Internal error"));
             ReplyFinishStream(Ydb::StatusIds::INTERNAL_ERROR, issues);
@@ -292,7 +291,7 @@ private:
                 {"to", ExecuterActorId_});
 
             // scan query has single result set, so it's ok to put zero as channelId here.
-            auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(*LastSeqNo_, 0);
+            auto resp = MakeHolder<NKqp::TEvKqpExecuterStreamDataAck>(*LastSeqNo_, 0);
             resp->Record.SetFreeSpace(freeSpaceBytes);
             ctx.Send(ExecuterActorId_, resp.Release());
             AckedFreeSpaceBytes_ = freeSpaceBytes;
@@ -320,10 +319,10 @@ private:
 
             if (reportStats) {
                 if (kqpResponse.HasQueryStats()) {
-
-                    record.MutableResponse()->SetQueryPlan(reportPlan
-                        ? SerializeAnalyzePlan(kqpResponse.GetQueryStats(), false)
-                        : "");
+                    // The session actor serializes the plan using the optimizer that compiled the query.
+                    if (!reportPlan) {
+                        record.MutableResponse()->ClearQueryPlan();
+                    }
 
                     FillQueryStats(*response.mutable_result()->mutable_query_stats(), kqpResponse);
                 } else if (reportPlan) {
@@ -359,7 +358,7 @@ private:
         ReplyFinishStream(NYql::NDq::DqStatusToYdbStatus(record.GetStatusCode()), issues);
     }
 
-    void Handle(NKqp::TEvKqpExecuter::TEvStreamData::TPtr& ev, const TActorContext& ctx) {
+    void Handle(NKqp::TEvKqpExecuterStreamData::TPtr& ev, const TActorContext& ctx) {
         if (!ExecuterActorId_) {
             ExecuterActorId_ = ev->Sender;
         }
@@ -398,7 +397,7 @@ private:
             {"to", ev->Sender},
             {"queue", FlowControl_.QueueSize()});
 
-        auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(evRecord.GetSeqNo(), evRecord.GetChannelId());
+        auto resp = MakeHolder<NKqp::TEvKqpExecuterStreamDataAck>(evRecord.GetSeqNo(), evRecord.GetChannelId());
         resp->Record.SetFreeSpace(freeSpaceBytes);
 
         ctx.Send(ev->Sender, resp.Release());
@@ -410,7 +409,7 @@ private:
             {"selfId", this->SelfId()},
             {"timeout", timeout});
 
-        auto *ev = new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup(EWakeupTag::TimeoutTag));
+        auto *ev = IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::TimeoutTag));
         TimeoutTimerCookieHolder_.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, timeout, ev, 0, TimeoutTimerCookieHolder_.Get());
     }

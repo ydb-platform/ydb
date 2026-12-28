@@ -67,7 +67,7 @@ IYPathService::TResolveResult TYPathServiceBase::Resolve(
     const TYPath& path,
     const IYPathServiceContextPtr& context)
 {
-    NYPath::TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     tokenizer.Advance();
     tokenizer.Skip(NYPath::ETokenType::Ampersand);
     if (tokenizer.GetType() == NYPath::ETokenType::EndOfStream) {
@@ -227,7 +227,7 @@ void TSupportsMultisetAttributes::DoSetAttributes(
     TRspMultisetAttributes* response,
     const TCtxMultisetAttributesPtr& context)
 {
-    NYPath::TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
 
     tokenizer.Advance();
     tokenizer.Skip(NYPath::ETokenType::Ampersand);
@@ -361,6 +361,7 @@ void TSupportsAttributes::TCombinedAttributeDictionary::SetYson(TKeyView key, co
         if (internedKey != InvalidInternedAttribute) {
             const auto& builtinKeys = provider->GetBuiltinAttributeKeys();
             if (builtinKeys.find(internedKey) != builtinKeys.end()) {
+                Owner_->ValidateBuiltinAttributeUpdate(internedKey, value);
                 if (!provider->SetBuiltinAttribute(internedKey, value, false)) {
                     ThrowCannotSetBuiltinAttribute(key);
                 }
@@ -481,8 +482,9 @@ TFuture<TYsonString> TSupportsAttributes::DoGetAttribute(
                 std::vector<ISystemAttributeProvider::TAttributeDescriptor> builtinDescriptors;
                 builtinAttributeProvider->ListBuiltinAttributes(&builtinDescriptors);
                 for (const auto& descriptor : builtinDescriptors) {
-                    if (!descriptor.Present)
+                    if (!descriptor.Present) {
                         continue;
+                    }
 
                     auto key = descriptor.InternedKey.Unintern();
                     TAttributeValueConsumer attributeValueConsumer(&writer, key);
@@ -814,6 +816,7 @@ void TSupportsAttributes::DoSetAttribute(const TYPath& path, const TYsonString& 
 
                         permissionValidator.Validate(descriptor.ModifyPermission);
 
+                        ValidateBuiltinAttributeUpdate(internedKey, newAttributeYson);
                         if (!GuardedSetBuiltinAttribute(internedKey, newAttributeYson, force)) {
                             ThrowCannotSetBuiltinAttribute(key);
                         }
@@ -854,6 +857,7 @@ void TSupportsAttributes::DoSetAttribute(const TYPath& path, const TYsonString& 
 
                 permissionValidator.Validate(descriptor->ModifyPermission);
 
+                ValidateBuiltinAttributeUpdate(internedKey, newYson);
                 if (tokenizer.Advance() == NYPath::ETokenType::EndOfStream) {
                     if (!GuardedSetBuiltinAttribute(internedKey, newYson, force)) {
                         ThrowCannotSetBuiltinAttribute(key);
@@ -1107,6 +1111,11 @@ ISystemAttributeProvider* TSupportsAttributes::GetBuiltinAttributeProvider()
 {
     return nullptr;
 }
+
+void TSupportsAttributes::ValidateBuiltinAttributeUpdate(
+    TInternedAttributeKey /*key*/,
+    const TYsonString& /*value*/)
+{ }
 
 bool TSupportsAttributes::GuardedGetBuiltinAttribute(TInternedAttributeKey key, NYson::IYsonConsumer* consumer)
 {
@@ -1652,19 +1661,19 @@ protected:
 
         delimitedBuilder->AppendFormat("Retry: %v", IsRetry());
 
-        for (const auto& info : RequestInfos_){
-            delimitedBuilder->AppendString(info);
+        if (!RequestLoggingTags_.IsEmpty()) {
+            delimitedBuilder->AppendFormat("%v", RequestLoggingTags_);
         }
 
         auto logMessage = builder.Flush();
         NTracing::AnnotateTraceContext([&] (const auto& traceContext) {
-            traceContext->AddTag(RequestInfoAnnotation, logMessage);
+            traceContext->AddTag(RequestAnnotationsTraceTag, logMessage);
         });
         YT_LOG_DEBUG(logMessage);
 
         Timer_.emplace();
 
-        RequestInfoState_ = ERequestInfoState::Flushed;
+        RequestAnnotationState_ = ERequestAnnotationState::Flushed;
     }
 
     void LogResponse() override
@@ -1697,8 +1706,8 @@ protected:
                 usage.ResultSize);
         }
 
-        for (const auto& info : ResponseInfos_) {
-            delimitedBuilder->AppendString(info);
+        if (!ResponseLoggingTags_.IsEmpty()) {
+            delimitedBuilder->AppendFormat("%v", ResponseLoggingTags_);
         }
 
         if (Timer_) {
@@ -1709,7 +1718,7 @@ protected:
 
         auto logMessage = builder.Flush();
         NTracing::AnnotateTraceContext([&] (const auto& traceContext) {
-            traceContext->AddTag(ResponseInfoAnnotation, logMessage);
+            traceContext->AddTag(ResponseAnnotationsTraceTag, logMessage);
         });
         YT_LOG_DEBUG(logMessage);
     }
@@ -1766,7 +1775,7 @@ public:
         const TYPath& path,
         const IYPathServiceContextPtr& /*context*/) override
     {
-        NYPath::TTokenizer tokenizer(path);
+        TTokenizerWithoutDecoding tokenizer(path);
         if (tokenizer.Advance() != NYPath::ETokenType::Slash) {
             THROW_ERROR_EXCEPTION("YPath must start with \"/\"");
         }

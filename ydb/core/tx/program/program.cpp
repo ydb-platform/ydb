@@ -1,9 +1,12 @@
 #include "builder.h"
 #include "program.h"
 
+#include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/program/collection.h>
 #include <ydb/core/formats/arrow/program/execution.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -28,7 +31,7 @@ const THashSet<ui32>& TProgramContainer::GetEarlyFilterColumns() const {
 }
 
 TConclusionStatus TProgramContainer::Init(
-    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TProgram& programProto) noexcept {
+    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TProgram& programProto) try {
     ProgramProto = programProto;
     if (IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD)) {
         TString out;
@@ -59,10 +62,12 @@ TConclusionStatus TProgramContainer::Init(
         {"event", "program_parsed"},
         {"result", DebugString()});
     return TConclusionStatus::Success();
+} catch (const NConclusion::TVerifyFailedException& e) {
+    return TConclusionStatus::Fail(e.what());
 }
 
 TConclusionStatus TProgramContainer::Init(
-    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TOlapProgram& olapProgramProto) noexcept {
+    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TOlapProgram& olapProgramProto) try {
     NKikimrSSA::TProgram programProto;
     if (!programProto.ParseFromString(olapProgramProto.GetProgram())) {
         return TConclusionStatus::Fail("Can't parse TProgram protobuf");
@@ -82,10 +87,12 @@ TConclusionStatus TProgramContainer::Init(
         return initStatus;
     }
     return TConclusionStatus::Success();
+} catch (const NConclusion::TVerifyFailedException& e) {
+    return TConclusionStatus::Fail(e.what());
 }
 
 TConclusionStatus TProgramContainer::Init(
-    const NArrow::NSSA::IColumnResolver& columnResolver, NKikimrSchemeOp::EOlapProgramType programType, TString serializedProgram) noexcept {
+    const NArrow::NSSA::IColumnResolver& columnResolver, NKikimrSchemeOp::EOlapProgramType programType, TString serializedProgram) {
     Y_ABORT_UNLESS(serializedProgram);
     Y_ABORT_UNLESS(!OverrideProcessingColumnsVector);
 
@@ -111,6 +118,12 @@ TConclusionStatus TProgramContainer::ParseProgram(const NArrow::NSSA::IColumnRes
     YDB_LOG_DEBUG("",
         {"parseProtoProgram", program.DebugString()});
     NArrow::NSSA::TProgramBuilder programBuilder(columnResolver, KernelsRegistry);
+    if (PatternIndexHintsEnabled || (HasAppData() && AppData()->FeatureFlags.GetEnableCsPatternIndexHints())) {
+        programBuilder.EnablePatternIndexHints();
+    }
+    if (DeduplicationEnabled) {
+        programBuilder.EnableDeduplication();
+    }
     bool hasProjection = false;
     for (auto& cmd : program.GetCommand()) {
         switch (cmd.GetLineCase()) {
@@ -157,6 +170,9 @@ TConclusionStatus TProgramContainer::ParseProgram(const NArrow::NSSA::IColumnRes
     if (!hasProjection) {
         return TConclusionStatus::Fail("program has no projections");
     }
+    if (HasAppData() && AppData()->FeatureFlags.GetEnableCsIndexReadMemoryTracking()) {
+        programBuilder.EnableIndexMemoryReserve();
+    }
     auto programStatus = programBuilder.Finish();
     if (programStatus.IsFail()) {
         return programStatus;
@@ -176,9 +192,10 @@ const THashSet<ui32>& TProgramContainer::GetProcessingColumns() const {
 }
 
 TConclusion<std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>> TProgramContainer::ApplyProgram(
-    std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>&& collection, const std::shared_ptr<NArrow::NSSA::IDataSource>& source) const {
+    std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>&& collection) const {
     if (Program) {
-        return Program->Apply(source, std::move(collection));
+        NArrow::NSSA::TFakeDataSource fakeSource;
+        return Program->Apply(fakeSource, std::move(collection));
     } else if (OverrideProcessingColumnsVector) {
         collection->RemainOnly(*OverrideProcessingColumnsVector, true);
     }
@@ -188,7 +205,7 @@ TConclusion<std::unique_ptr<NArrow::NAccessor::TAccessorsCollection>> TProgramCo
 TConclusion<std::shared_ptr<arrow::RecordBatch>> TProgramContainer::ApplyProgram(
     const std::shared_ptr<arrow::RecordBatch>& batch, const NArrow::NSSA::IColumnResolver& resolver) const {
     auto resources = std::make_unique<NArrow::NAccessor::TAccessorsCollection>(batch, resolver);
-    auto status = ApplyProgram(std::move(resources), std::make_shared<NArrow::NSSA::TFakeDataSource>());
+    auto status = ApplyProgram(std::move(resources));
     if (status.IsFail()) {
         return status;
     }

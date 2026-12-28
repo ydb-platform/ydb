@@ -62,12 +62,13 @@ TColumnShardScan::TColumnShardScan(const TActorId& columnShardActorId, const TAc
     ui32 scanId, ui64 txId, ui32 scanGen, ui64 requestCookie, ui64 tabletId, TDuration timeout,
     const TReadMetadataBase::TConstPtr& readMetadataRange, NKikimrDataEvents::EDataFormat dataFormat,
     const NColumnShard::TScanCounters& scanCountersPool, const NConveyorComposite::TCPULimitsConfig& cpuLimits,
-    std::shared_ptr<NLWTrace::TOrbit> orbit, ui64 pathId)
+    std::shared_ptr<NLWTrace::TOrbit> orbit, ui64 pathId, std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> schedulerPool)
     : StoragesManager(storagesManager)
     , DataAccessorsManager(dataAccessorsManager)
     , ColumnDataManager(columnDataManager)
     , ScanOrbit(std::move(orbit))
     , PathId(pathId)
+    , SchedulerPool(std::move(schedulerPool))
     , ColumnShardActorId(columnShardActorId)
     , ScanComputeActorId(scanComputeActorId)
     , ScanDiagnosticsActorId(scanDiagnosticsActorId)
@@ -79,13 +80,12 @@ TColumnShardScan::TColumnShardScan(const TActorId& columnShardActorId, const TAc
     , DataFormat(dataFormat)
     , TabletId(tabletId)
     , CPULimits(cpuLimits)
-    , ReadMetadataRange(readMetadataRange)
+    , ReadMetadataRange(TValidator::CheckNotNull(readMetadataRange))
     , Timeout(timeout ? timeout : COMPUTE_HARD_TIMEOUT)
-    , ScanCountersPool(scanCountersPool, TValidator::CheckNotNull(ReadMetadataRange)->GetProgram().GetGraphOptional())
+    , ScanCountersPool(scanCountersPool, ReadMetadataRange->GetProgram().GetGraphOptional())
     , Stats(NTracing::TTraceClient::GetLocalClient("SHARD", ::ToString(TabletId) /*, "SCAN_TXID:" + ::ToString(TxId)*/))
     , ComputeShardingPolicy(computeShardingPolicy)
 {
-    AFL_VERIFY(ReadMetadataRange);
     KeyYqlSchema = ReadMetadataRange->GetKeyYqlSchema();
 }
 
@@ -98,8 +98,9 @@ void TColumnShardScan::Bootstrap(const TActorContext& ctx) {
     Y_ABORT_UNLESS(!ScanIterator);
     ResourceSubscribeActorId = ctx.Register(new NResourceBroker::NSubscribe::TActor(TabletId, SelfId()));
 
-    std::shared_ptr<TReadContext> context = std::make_shared<TReadContext>(StoragesManager, DataAccessorsManager, ColumnDataManager,
-        ScanCountersPool, ReadMetadataRange, SelfId(), ResourceSubscribeActorId, ComputeShardingPolicy, ScanId, CPULimits, ScanOrbit);
+    std::shared_ptr<TReadContext> context =
+        std::make_shared<TReadContext>(StoragesManager, DataAccessorsManager, ColumnDataManager, ScanCountersPool, ReadMetadataRange, SelfId(),
+            ResourceSubscribeActorId, ComputeShardingPolicy, ScanId, CPULimits, ScanOrbit, TxId, SchedulerPool);
     ScanIterator = ReadMetadataRange->StartScan(context);
     auto startResult = ScanIterator->Start();
     StartInstant = TMonotonic::Now();
@@ -162,13 +163,15 @@ void TColumnShardScan::HandleScan(NKqp::TEvKqpCompute::TEvScanDataAck::TPtr& ev)
     LWTRACK(AckReceived, *ScanOrbit, PathId, TabletId, TxId, ScanId,
         LastResultInstant ? TDuration::MilliSeconds((TMonotonic::Now() - *LastResultInstant).MilliSeconds()) : TDuration::Zero());
 
-    AFL_VERIFY(!AckReceivedInstant);
+    YDB_LOG_VERIFY(!AckReceivedInstant);
     AckReceivedInstant = TMonotonic::Now();
 
-    AFL_VERIFY(ev->Get()->Generation == ScanGen)("ev_gen", ev->Get()->Generation)("scan_gen", ScanGen);
+    YDB_LOG_VERIFY(ev->Get()->Generation == ScanGen,
+        {"evGen", ev->Get()->Generation},
+        {"scanGen", ScanGen});
 
     ChunksLimiter = TChunksLimiter(ev->Get()->FreeSpace, ev->Get()->MaxChunksCount);
-    AFL_VERIFY(ev->Get()->MaxChunksCount == 1);
+    YDB_LOG_VERIFY(ev->Get()->MaxChunksCount == 1);
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
         {"event", "TEvScanDataAck"},
         {"info", ChunksLimiter.DebugString()});
@@ -191,7 +194,8 @@ void TColumnShardScan::HandleScan(NKqp::TEvKqpCompute::TEvScanPing::TPtr&) {
 }
 
 void TColumnShardScan::HandleScan(NActors::TEvents::TEvPoison::TPtr& /*ev*/) noexcept {
-    PassAway();
+    AbortReason = "poisoned";
+    Finish(NColumnShard::TScanCounters::EStatusFinish::Poisoned);
 }
 
 void TColumnShardScan::HandleScan(NKqp::TEvKqp::TEvAbortExecution::TPtr& ev) noexcept {
@@ -254,9 +258,15 @@ void TColumnShardScan::CheckHanging(const bool logging) const {
             {"last", LastResultInstant});
     }
     const bool ok = !!FinishInstant || !ScanIterator || !ChunksLimiter.HasMore() || ScanCountersPool.InWaiting();
-    AFL_VERIFY_DEBUG(ok)
-    ("finished", ScanIterator->Finished())("scan_actor_id", ScanActorId)("tx_id", TxId)("scan_id", ScanId)("gen", ScanGen)("tablet", TabletId)(
-        "debug", ScanIterator->DebugString())("counters", ScanCountersPool.DebugString());
+    YDB_LOG_VERIFY_DEBUG(ok,
+        {"finished", ScanIterator->Finished()},
+        {"scanActorId", ScanActorId},
+        {"txId", TxId},
+        {"scanId", ScanId},
+        {"gen", ScanGen},
+        {"tablet", TabletId},
+        {"debug", ScanIterator->DebugString()},
+        {"counters", ScanCountersPool.DebugString()});
     if (!ok) {
         YDB_LOG_CRIT_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
             {"error", "CheckHanging"},
@@ -294,6 +304,29 @@ void TColumnShardScan::HandleScan(TEvents::TEvWakeup::TPtr& /*ev*/) {
 }
 
 bool TColumnShardScan::ProduceResults() noexcept {
+    try {
+        return ProduceResultsImpl();
+    } catch (...) {
+        OnUnexpectedException(CurrentExceptionMessage());
+        return false;
+    }
+}
+
+void TColumnShardScan::OnUnexpectedException(const TString& message) {
+    YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
+        {"event", "exception_on_scan"},
+        {"message", message},
+        {"finished", Finished});
+    if (FinishInstant) {
+        return;
+    }
+    if (!Finished) {
+        SendScanError("exception on scan: " + message);
+    }
+    Finish(NColumnShard::TScanCounters::EStatusFinish::IteratorInternalErrorResult);
+}
+
+bool TColumnShardScan::ProduceResultsImpl() {
     auto g = Stats->MakeGuard("ProduceResults", IS_INFO_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN));
     //    TLogContextGuard gLogging(NActors::TLogContextBuilder::Build()("method", "produce result"));
 
@@ -307,7 +340,6 @@ bool TColumnShardScan::ProduceResults() noexcept {
     // detected while the scan runs, so this has to be re-checked as results come, not only once.
     if (ReadMetadataRange->HasWritesAndBroken()) {
         SendScanAborted();
-        ScanIterator.reset();
         Finish(NColumnShard::TScanCounters::EStatusFinish::BrokenLock);
         return false;
     }
@@ -334,8 +366,6 @@ bool TColumnShardScan::ProduceResults() noexcept {
             {"iterator", ScanIterator->DebugString()},
             {"message", resultConclusion.GetErrorMessage()});
         SendScanError(resultConclusion.GetErrorMessage());
-
-        ScanIterator.reset();
         Finish(NColumnShard::TScanCounters::EStatusFinish::IteratorInternalErrorResult);
         return false;
     }
@@ -366,7 +396,7 @@ bool TColumnShardScan::ProduceResults() noexcept {
             {"columns", batch->num_columns()},
             {"rows", batch->num_rows()});
 
-        AFL_VERIFY(DataFormat == NKikimrDataEvents::FORMAT_ARROW);
+        YDB_LOG_VERIFY(DataFormat == NKikimrDataEvents::FORMAT_ARROW);
 
         MakeResult(0);
         if (shardedBatch.IsSharded()) {
@@ -397,9 +427,13 @@ bool TColumnShardScan::ProduceResults() noexcept {
         auto pNew = result.GetScanCursor()->GetPKCursor();
         auto pOld = CurrentLastReadKey->GetPKCursor();
         if (ReadMetadataRange->IsAscSorted()) {
-            AFL_VERIFY(*pOld <= *pNew)("old", pOld->DebugString())("new", pNew->DebugString());
+            YDB_LOG_VERIFY(*pOld <= *pNew,
+                {"old", pOld->DebugString()},
+                {"new", pNew->DebugString()});
         } else if (ReadMetadataRange->IsDescSorted()) {
-            AFL_VERIFY(*pNew <= *pOld)("old", pOld->DebugString())("new", pNew->DebugString());
+            YDB_LOG_VERIFY(*pNew <= *pOld,
+                {"old", pOld->DebugString()},
+                {"new", pNew->DebugString()});
         }
     }
     CurrentLastReadKey = result.GetScanCursor();
@@ -408,6 +442,7 @@ bool TColumnShardScan::ProduceResults() noexcept {
         Result->LastKey = ConvertLastKey(CurrentLastReadKey->GetPKCursor()->ToBatch());
     }
     Result->LastCursorProto = CurrentLastReadKey->SerializeToProto();
+    Result->CsScanStats = result.ExtractStepStatsDelta();
     SendResult(false, false, result.GetSourceId());
     ScanIterator->OnSentDataFromInterval(result.GetNotFinishedInterval());
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
@@ -436,9 +471,8 @@ void TColumnShardScan::ContinueProcessing() {
             if (ChunksLimiter.HasMore()) {
                 auto g = Stats->MakeGuard("Finish");
                 MakeResult();
-                Finish(NColumnShard::TScanCounters::EStatusFinish::Success);
                 SendResult(false, true);
-                ScanIterator.reset();
+                Finish(NColumnShard::TScanCounters::EStatusFinish::Success);
             }
         } else {
             while (true) {
@@ -447,7 +481,6 @@ void TColumnShardScan::ContinueProcessing() {
                     YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
                         {"event", "ContinueProcessing"},
                         {"error", hasMoreData.GetErrorMessage()});
-                    ScanIterator.reset();
                     SendScanError("iterator_error:" + hasMoreData.GetErrorMessage());
                     return Finish(NColumnShard::TScanCounters::EStatusFinish::IteratorInternalErrorScan);
                 } else if (!*hasMoreData) {
@@ -523,8 +556,7 @@ bool TColumnShardScan::SendResult(bool pageFault, bool lastBatch, ui64 sourceId)
         {"finished", Result->Finished},
         {"fault", Result->PageFault},
         {"schema", (Result->ArrowBatch ? Result->ArrowBatch->schema()->ToString() : "")});
-    Finished = Result->Finished;
-    if (Finished) {
+    if (lastBatch) {
         YDB_LOG_INFO_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
             {"event", "scan_finished"},
             {"computeActorId", ScanComputeActorId},
@@ -539,10 +571,11 @@ bool TColumnShardScan::SendResult(bool pageFault, bool lastBatch, ui64 sourceId)
             {"stats", Stats->ToJson()},
             {"iterator", (ScanIterator ? ScanIterator->DebugString(false) : "NO")});
         Result->StatsOnFinished = std::make_shared<TScanStatsOwner>(ScanIterator->GetStats());
+        Result->CsScanStats = ScanIterator->ExtractPendingStats();
     } else {
-        AFL_VERIFY(ChunksLimiter.Take(Bytes));
+        YDB_LOG_VERIFY(ChunksLimiter.Take(Bytes));
         Result->RequestedBytesLimitReached = !ChunksLimiter.HasMore();
-        AFL_VERIFY(AckReceivedInstant);
+        YDB_LOG_VERIFY(AckReceivedInstant);
         ScanCountersPool.AckWaitingInfo(TMonotonic::Now() - *AckReceivedInstant);
     }
     ReadMetadataRange->OnReplyConstruction(TabletId, *Result);
@@ -569,6 +602,7 @@ bool TColumnShardScan::SendResult(bool pageFault, bool lastBatch, ui64 sourceId)
         (Result->ArrowBatch ? NArrow::GetTableDataSize(Result->ArrowBatch) : 0), Result->CpuTime, Result->WaitTime, TInstant::Now() - LastSend,
         Result->Finished);
     Send(ScanComputeActorId, Result.Release(), IEventHandle::FlagTrackDelivery);   // TODO: FlagSubscribeOnSession ?
+    Finished = lastBatch;
     LastSend = TInstant::Now();
 
     if (Finished || ++BuildResultCounter % 100 == 0) {
@@ -579,7 +613,7 @@ bool TColumnShardScan::SendResult(bool pageFault, bool lastBatch, ui64 sourceId)
 }
 
 void TColumnShardScan::SendScanError(const TString& reason) {
-    AFL_VERIFY(reason);
+    YDB_LOG_VERIFY(reason);
     const TString msg = TStringBuilder() << "Scan failed at tablet " << TabletId << ", reason: " + reason;
 
     auto ev = MakeHolder<NKqp::TEvKqpCompute::TEvScanError>(ScanGen, TabletId);
@@ -594,6 +628,7 @@ void TColumnShardScan::SendScanError(const TString& reason) {
         {"reason", reason});
 
     Send(ScanComputeActorId, ev.Release());
+    Finished = true;
 }
 
 void TColumnShardScan::SendScanAborted() {
@@ -610,6 +645,7 @@ void TColumnShardScan::SendScanAborted() {
         {"reason", msg});
 
     Send(ScanComputeActorId, ev.Release());
+    Finished = true;
 }
 
 void TColumnShardScan::Finish(const NColumnShard::TScanCounters::EStatusFinish status) {
@@ -618,11 +654,13 @@ void TColumnShardScan::Finish(const NColumnShard::TScanCounters::EStatusFinish s
         Send(ScanDiagnosticsActorId,
             std::make_unique<NColumnShard::TEvPrivate::TEvReportScanIteratorDiagnostics>(RequestCookie, std::move(scanIteratorDiagnostics)));
     }
+    const TString iteratorDebugString = ScanIterator ? ScanIterator->DebugString(false) : "NO";
+    ScanIterator.reset();
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "Scan finished for tablet",
         {"scanActorId", ScanActorId},
         {"tabletId", TabletId});
     Send(ColumnShardActorId, new NColumnShard::TEvPrivate::TEvReadFinished(RequestCookie, TxId));
-    AFL_VERIFY(StartInstant);
+    YDB_LOG_VERIFY(StartInstant);
     FinishInstant = TMonotonic::Now();
     ScanCountersPool.OnScanFinished(status, *FinishInstant - *StartInstant);
     ReportStats();
@@ -630,7 +668,7 @@ void TColumnShardScan::Finish(const NColumnShard::TScanCounters::EStatusFinish s
         {"event", "scan_finish"},
         {"computeActorId", ScanComputeActorId},
         {"stats", Stats->ToJson()},
-        {"iterator", (ScanIterator ? ScanIterator->DebugString(false) : "NO")});
+        {"iterator", iteratorDebugString});
     PassAway();
 }
 
@@ -647,13 +685,13 @@ void TColumnShardScan::ScheduleWakeup(const TMonotonic deadline) {
 }
 
 TMonotonic TColumnShardScan::GetScanDeadline() const {
-    AFL_VERIFY(!!AckReceivedInstant);
+    YDB_LOG_VERIFY(!!AckReceivedInstant);
     return *AckReceivedInstant + SCAN_HARD_TIMEOUT;
 }
 
 TMonotonic TColumnShardScan::GetComputeDeadline() const {
     auto result = GetComputeDeadlineOptional();
-    AFL_VERIFY(!!result);
+    YDB_LOG_VERIFY(!!result);
     return *result;
 }
 

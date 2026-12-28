@@ -89,9 +89,20 @@ public:
         if (HedgingOptions_.HedgingDelay == TDuration::Zero()) {
             OnDeadlineReached(false);
         } else {
-            DeadlineCookie_ = TDelayedExecutor::Submit(
+            if (auto guard = Guard(SpinLock_); !ResponseHandler_) {
+                return;
+            }
+
+            auto cookie = TDelayedExecutor::Submit(
                 BIND(&THedgingSession::OnDeadlineReached, MakeWeak(this)),
                 HedgingOptions_.HedgingDelay);
+
+            if (auto guard = Guard(SpinLock_); ResponseHandler_) {
+                DeadlineCookie_ = std::move(cookie);
+                return;
+            }
+
+            TDelayedExecutor::Cancel(cookie);
         }
     }
 
@@ -210,7 +221,7 @@ private:
 
     TDelayedExecutorCookie DeadlineCookie_;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, SpinLock_);
     bool Acknowledged_ = false;
     bool Responded_ = false;
     bool PrimaryCanceled_ = false;
@@ -223,7 +234,7 @@ private:
         RequestControls_.push_back(std::move(requestControl));
     }
 
-    void CancelSentRequests(TGuard<NThreading::TSpinLock>&& guard)
+    void CancelSentRequests(TGuard<TSpinLock>&& guard)
     {
         TCompactVector<IClientRequestControlPtr, 2> requestControls;
         std::swap(RequestControls_, requestControls);

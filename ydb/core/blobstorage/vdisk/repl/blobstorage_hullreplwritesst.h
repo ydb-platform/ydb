@@ -83,7 +83,7 @@ namespace NKikimr {
 
             // ensure that we have no pending message and create new one to allocate some chunks for replicated SST
             Y_VERIFY_S(!PendingPDiskMsg, ReplCtx->VCtx->VDiskLogPrefix);
-            PendingPDiskMsg = std::make_unique<NPDisk::TEvChunkReserve>(ReplCtx->PDiskCtx->Dsk->Owner,
+            PendingPDiskMsg = NActors::MakeEventUnique<NPDisk::TEvChunkReserve>(ReplCtx->PDiskCtx->Dsk->Owner,
                 ReplCtx->PDiskCtx->Dsk->OwnerRound, MinReservedChunksCount - ReservedChunks.size());
             State = EState::PDISK_MESSAGE_PENDING;
 
@@ -159,7 +159,8 @@ namespace NKikimr {
             Writer = std::make_unique<TWriter>(ReplCtx->VCtx, EWriterDataType::Replication, 1, ReplCtx->PDiskCtx->Dsk->Owner,
                 ReplCtx->PDiskCtx->Dsk->OwnerRound, ReplCtx->PDiskCtx->Dsk->ChunkSize,
                 ReplCtx->PDiskCtx->Dsk->AppendBlockSize, ReplCtx->PDiskCtx->Dsk->BulkWriteBlockSize,
-                HullDs->LogoBlobs->AllocSstId(), true, ReservedChunks, Arena, ReplCtx->VDiskCfg->BlobHeaderMode);
+                HullDs->LogoBlobs->AllocSstId(), true, ReservedChunks, Arena, ReplCtx->VDiskCfg->BlobHeaderMode, 0,
+                ReplCtx->PDiskCtx.get());
 
             // start collecting blobs
             State = EState::COLLECT;
@@ -287,7 +288,7 @@ namespace NKikimr {
             Y_VERIFY_S(FlushFinished, ReplCtx->VCtx->VDiskLogPrefix);
             const auto& conclusion = Writer->GetConclusion();
             TVector<ui32> usedChunks = conclusion.UsedChunks;
-            PendingCommitMsg = std::make_unique<TEvAddBulkSst>(TVector<ui32>(ReservedChunks.begin(), ReservedChunks.end()),
+            PendingCommitMsg = NActors::MakeEventUnique<TEvAddBulkSst>(TVector<ui32>(ReservedChunks.begin(), ReservedChunks.end()),
                     std::move(usedChunks), TLogoBlobsSstPtr(conclusion.LevelSegment), NumRecoveredBlobs);
             Writer.reset();
             State = EState::COMMIT_PENDING;

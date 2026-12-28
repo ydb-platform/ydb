@@ -13,10 +13,36 @@
 #include <library/cpp/yt/misc/enum.h>
 #include <library/cpp/yt/misc/property.h>
 
-#include <library/cpp/yt/threading/copyable_atomic.h>
-#include <library/cpp/yt/threading/rw_spin_lock.h>
+#include <library/cpp/yt/system/copyable_atomic.h>
+#include <library/cpp/yt/system/rw_spin_lock.h>
+
+#include <string_view>
 
 namespace NYT::NNodeTrackerClient {
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Read-only node information borrowing addresses, topology names, and tags.
+//! Borrowed data must remain alive and unchanged while the view is used.
+//! LastSeenTime is captured by value. |TTags| may be either a vector or a hash set.
+template <class TTags>
+struct TNodeDescriptorView
+{
+    const TAddressMap& Addresses;
+    const std::optional<std::string_view> Host;
+    const std::optional<std::string_view> Rack;
+    const std::optional<std::string_view> DataCenter;
+    const TTags& Tags;
+    const std::optional<TInstant> LastSeenTime;
+
+    TNodeDescriptorView(
+        const TAddressMap& addresses Y_LIFETIME_BOUND,
+        std::optional<std::string_view> host,
+        std::optional<std::string_view> rack,
+        std::optional<std::string_view> dataCenter,
+        const TTags& tags Y_LIFETIME_BOUND,
+        std::optional<TInstant> lastSeenTime);
+};
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -37,8 +63,13 @@ public:
         const std::vector<std::string>& tags = {},
         std::optional<TInstant> lastSeenTime = {});
 
+    template <class TTags>
+    explicit TNodeDescriptor(const TNodeDescriptorView<TTags>& descriptor);
+
     TNodeDescriptor& operator=(const TNodeDescriptor& other) = default;
     TNodeDescriptor& operator=(TNodeDescriptor&& other) noexcept = default;
+
+    TNodeDescriptorView<std::vector<std::string>> GetView() const Y_LIFETIME_BOUND;
 
     bool IsNull() const;
 
@@ -78,7 +109,7 @@ private:
     std::vector<std::string> Tags_;
 
     // Not persisted.
-    mutable NThreading::TCopyableAtomic<TCpuInstant> LastSeenTime_;
+    mutable TCopyableAtomic<TCpuInstant> LastSeenTime_;
 };
 
 const std::string& NullNodeAddress();
@@ -88,6 +119,10 @@ const TNodeDescriptor& NullNodeDescriptor();
 
 bool operator==(const TNodeDescriptor& lhs, const TNodeDescriptor& rhs);
 bool operator==(const TNodeDescriptor& lhs, const NProto::TNodeDescriptor& rhs);
+
+void Serialize(
+    const TNodeDescriptor& descriptor,
+    NYson::IYsonConsumer* consumer);
 
 void FormatValue(TStringBuilderBase* builder, const TNodeDescriptor& descriptor, TStringBuf spec);
 
@@ -119,7 +154,15 @@ void FromProto(NNodeTrackerClient::TAddressMap* addresses, const NNodeTrackerCli
 void ToProto(NNodeTrackerClient::NProto::TNodeAddressMap* proto, const NNodeTrackerClient::TNodeAddressMap& nodeAddresses);
 void FromProto(NNodeTrackerClient::TNodeAddressMap* nodeAddresses, const NNodeTrackerClient::NProto::TNodeAddressMap& proto);
 
+//! Replaces the destination descriptor contents.
 void ToProto(NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor, const NNodeTrackerClient::TNodeDescriptor& descriptor);
+
+//! Replaces the destination descriptor contents.
+template <class TTags>
+void ToProto(
+    NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor,
+    const NNodeTrackerClient::TNodeDescriptorView<TTags>& descriptor);
+
 void FromProto(NNodeTrackerClient::TNodeDescriptor* descriptor, const NNodeTrackerClient::NProto::TNodeDescriptor& protoDescriptor);
 
 } // namespace NProto
@@ -168,7 +211,7 @@ public:
     void Load(TStreamLoadContext& context);
 
 private:
-    YT_DECLARE_SPIN_LOCK(NThreading::TReaderWriterSpinLock, SpinLock_);
+    YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);
     THashMap<TNodeId, const TNodeDescriptor*> IdToDescriptor_;
     THashMap<std::string, const TNodeDescriptor*> AddressToDescriptor_;
     THashSet<TNodeDescriptor> Descriptors_;
@@ -191,3 +234,7 @@ DEFINE_REFCOUNTED_TYPE(TNodeDirectory)
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NNodeTrackerClient
+
+#define NODE_DIRECTORY_INL_H_
+#include "node_directory-inl.h"
+#undef NODE_DIRECTORY_INL_H_

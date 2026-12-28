@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 import typing
+import warnings
 
 from typing import (
     Any,
@@ -19,6 +20,7 @@ from ydb import issues, settings as settings_impl, table
 from ydb.table import (
     BaseSession,
     BaseTableClient,
+    _SCAN_QUERY_DEPRECATION_MESSAGE,
     _scan_query_request_factory,
     _wrap_scan_query_response,
     BaseTxContext,
@@ -62,7 +64,13 @@ class Session(BaseSession):
             _apis.TableService.StreamReadTable,
             settings=settings,
         )
-        return _utilities.AsyncResponseIterator(stream_it, _session_impl.wrap_read_table_response)
+        return _utilities.AsyncResponseIterator(
+            stream_it,
+            lambda response: _session_impl.wrap_read_table_response(
+                response,
+                self._state.type_mapping,
+            ),
+        )
 
     async def keep_alive(self, settings=None):  # pylint: disable=W0236
         return await super().keep_alive(settings)
@@ -171,13 +179,24 @@ class TableClient(BaseTableClient["AsyncDriver"]):
     def session(self):
         return Session(self._driver, self._table_client_settings)
 
-    async def bulk_upsert(self, *args, **kwargs):  # pylint: disable=W0236
-        return await super().bulk_upsert(*args, **kwargs)
+    async def bulk_upsert(self, table_path, rows, column_types=None, settings=None, *, model=None):  # pylint: disable=W0236
+        return await super().bulk_upsert(table_path, rows, column_types, settings, model=model)
+
+    async def read_rows(self, *args, **kwargs):  # pylint: disable=W0236
+        return await super().read_rows(*args, **kwargs)
 
     async def describe_system_view(self, path, settings=None):  # pylint: disable=W0236
         return await super().describe_system_view(path, settings)
 
     async def scan_query(self, query, parameters=None, settings=None):  # pylint: disable=W0236
+        """
+        Deprecated: use QueryService (:class:`ydb.aio.QuerySessionPool`) instead.
+        """
+        warnings.warn(
+            _SCAN_QUERY_DEPRECATION_MESSAGE.format(method="scan_query", pool="ydb.aio.QuerySessionPool"),
+            DeprecationWarning,
+            stacklevel=2,
+        )
         request = _scan_query_request_factory(query, parameters, settings)
         response = await self._driver(
             request,
@@ -187,7 +206,7 @@ class TableClient(BaseTableClient["AsyncDriver"]):
         )
         return _utilities.AsyncResponseIterator(
             response,
-            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings),
+            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings, self._type_mapping),
         )
 
     def _init_pool_if_needed(self) -> None:
@@ -525,7 +544,7 @@ class SessionPool:
             self._min_pool_tasks.append(asyncio.ensure_future(self._init_and_put(self._init_session_timeout)))
 
     async def retry_operation(
-        self, callee: typing.Callable, *args, retry_settings: table.RetrySettings = None, **kwargs
+        self, callee: typing.Callable, *args, retry_settings: typing.Optional[table.RetrySettings] = None, **kwargs
     ):
 
         if retry_settings is None:
@@ -558,7 +577,9 @@ class SessionPool:
 
         return None
 
-    async def _init_session(self, session: ydb.ISession, retry_num: int = None) -> typing.Optional[ydb.ISession]:
+    async def _init_session(
+        self, session: ydb.ISession, retry_num: typing.Optional[int] = None
+    ) -> typing.Optional[ydb.ISession]:
         """
         :param retry_num: Number of retries. If None - retries until success.
         :return:
@@ -625,7 +646,7 @@ class SessionPool:
 
         if self._active_count < self._size:
             self._logger.debug(
-                "Session pool is not large enough (active_count < size: %d < %d). " "will create a new session.",
+                "Session pool is not large enough (active_count < size: %d < %d). will create a new session.",
                 self._active_count,
                 self._size,
             )
@@ -715,8 +736,8 @@ class SessionPool:
         if self._should_stop.is_set():
             self._destroy(session)
             return False
-        await session.keep_alive(self._req_settings)
         try:
+            await session.keep_alive(self._req_settings)
             await self.release(typing.cast(Session, session))
         except BaseException:  # pylint: disable=W0703
             self._destroy(session)
@@ -769,5 +790,5 @@ class SessionPool:
     async def wait_until_min_size(self):
         await asyncio.gather(*self._min_pool_tasks)
 
-    def checkout(self, timeout: float = None, retry_timeout: float = None):
+    def checkout(self, timeout: typing.Optional[float] = None, retry_timeout: typing.Optional[float] = None):
         return SessionCheckout(self, timeout, retry_timeout=retry_timeout)

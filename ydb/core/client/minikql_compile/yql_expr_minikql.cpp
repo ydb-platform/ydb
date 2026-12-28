@@ -1594,7 +1594,7 @@ private:
         }
         IGraphTransformer::TStatus status(IGraphTransformer::TStatus::Ok);
         do {
-            status = ExpandApply(Expr->Root, Expr->Root, Expr->Context);
+            status = ExpandApply(Expr->Root, Expr->Root, Expr->Context, Expr->TypeContext);
         } while (status.Level == IGraphTransformer::TStatus::Repeat);
         Y_DEBUG_ABORT_UNLESS(status.Level == IGraphTransformer::TStatus::Ok ||
                      status.Level == IGraphTransformer::TStatus::Error);
@@ -1613,10 +1613,10 @@ private:
 
     void SendResponseAndDie(const TMiniKQLCompileResult& result, THashMap<TString, ui64> &&resolveCookies, const TActorContext& ctx) {
         ctx.Send(
-            new IEventHandle(
+            IEventHandle::Create(
                 ResponseTo,
                 ctx.SelfID,
-                new TMiniKQLCompileActorEvents::TEvCompileResult(result, std::move(resolveCookies))
+                NActors::NewEvent<TMiniKQLCompileActorEvents::TEvCompileResult>(result, std::move(resolveCookies))
             ));
         Die(ctx);
     }

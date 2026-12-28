@@ -68,6 +68,10 @@ public:
         StreamProcessor_->Cancel();
     }
 
+    void Cancel() {
+        StreamProcessor_->Cancel();
+    }
+
     bool IsFinished() const {
         return Finished_;
     }
@@ -149,6 +153,12 @@ TAsyncExecuteQueryPart TExecuteQueryIterator::ReadNext() {
     }
 
     return ReaderImpl_->ReadNext(ReaderImpl_);
+}
+
+void TExecuteQueryIterator::Cancel() {
+    if (ReaderImpl_) {
+        ReaderImpl_->Cancel();
+    }
 }
 
 using TExecuteQueryProcessorPtr = TExecuteQueryIterator::TReaderImpl::TStreamProcessorPtr;
@@ -254,7 +264,7 @@ struct TExecuteQueryBuffer : public TThrRefBase, TNonCopyable {
                     }
                     case Ydb::ResultSet::FORMAT_ARROW: {
                         resultSet.set_format(inRsProto.format());
-                        self->CollectArrowBytes(resultSet, inRsProto, part.GetResultSetIndex());
+                        self->CollectArrowBytes(resultSet, std::move(inRs), resultSetIndex);
                         break;
                     }
                     default:
@@ -283,26 +293,18 @@ private:
         }
     }
 
-    void CollectArrowBytes(Ydb::ResultSet& resultSet, Ydb::ResultSet& mutableInRsProto, uint64_t index) {
+    void CollectArrowBytes(Ydb::ResultSet& resultSet, TResultSet&& part, uint64_t index) {
         if (resultSet.columns().empty()) {
-            resultSet.mutable_columns()->CopyFrom(mutableInRsProto.columns());
+            resultSet.mutable_columns()->CopyFrom(part.GetProto().columns());
         }
+        resultSet.set_truncated(resultSet.truncated() || part.Truncated());
 
         if (ArrowSchemas_.size() <= index) {
             ArrowSchemas_.resize(index + 1);
             BytesData_.resize(index + 1);
         }
 
-        auto& arrowSchema = ArrowSchemas_[index];
-        auto& bytesData = BytesData_[index];
-
-        if (arrowSchema.empty()) {
-            arrowSchema = std::move(*mutableInRsProto.mutable_arrow_format_meta()->mutable_schema());
-        }
-
-        if (auto* data = mutableInRsProto.mutable_data(); data && !data->empty()) {
-            bytesData.emplace_back(std::move(*data));
-        }
+        std::move(part).AppendArrowDataTo(ArrowSchemas_[index], BytesData_[index]);
     }
 };
 

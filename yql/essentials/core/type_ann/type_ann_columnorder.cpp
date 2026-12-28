@@ -41,6 +41,32 @@ void AddPrefix(TColumnOrder& columnOrder, const TString& prefix) {
 
 } // namespace
 
+IGraphTransformer::TStatus ColumnOrderOfWrapper(const TExprNode::TPtr& node, TExprNode::TPtr& output, TExtContext& ctx) {
+    if (!EnsureArgsCount(*node, 1, ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    if (node->Head().GetTypeAnn() && node->Head().GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        node->SetTypeAnn(node->Head().GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
+    }
+    const auto* stringType = ctx.Expr.MakeType<TDataExprType>(EDataSlot::String);
+    const auto* pairType = ctx.Expr.MakeType<TTupleExprType>(TTypeAnnotationNode::TListType{stringType, stringType});
+    const auto* listType = ctx.Expr.MakeType<TListExprType>(pairType);
+    const auto order = ctx.Types.LookupColumnOrder(node->Head());
+    if (!order) {
+        const auto* optionalType = ctx.Expr.MakeType<TOptionalExprType>(listType);
+        output = ctx.Expr.NewCallable(node->Pos(), "Nothing", {ExpandType(node->Pos(), *optionalType, ctx.Expr)});
+    } else {
+        TExprNode::TListType items{ExpandType(node->Pos(), *listType, ctx.Expr)};
+        for (const auto& [logical, physical] : *order) {
+            items.push_back(ctx.Expr.NewList(node->Pos(), {ctx.Expr.NewCallable(node->Pos(), "String", {ctx.Expr.NewAtom(node->Pos(), logical)}),
+                                                           ctx.Expr.NewCallable(node->Pos(), "String", {ctx.Expr.NewAtom(node->Pos(), physical)})}));
+        }
+        output = ctx.Expr.NewCallable(node->Pos(), "Just", {ctx.Expr.NewCallable(node->Pos(), "List", std::move(items))});
+    }
+    return IGraphTransformer::TStatus::Repeat;
+}
+
 TMaybe<TColumnOrder> InferOrderForUnionAll(
     const TTypeAnnotationNode* resultType,
     const TExprNode::TListType& children,
@@ -91,9 +117,10 @@ TMaybe<TColumnOrder> InferOrderForUnionAll(
     return Nothing();
 }
 
-IGraphTransformer::TStatus OrderForPgSetItem(const TExprNode::TPtr& node, TExprNode::TPtr& output, TExtContext& ctx) {
+IGraphTransformer::TStatus OrderForSqlSetItem(const TExprNode::TPtr& node, TExprNode::TPtr& output, TExtContext& ctx) {
     Y_UNUSED(output);
-    if (node->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Unit) {
+    if (node->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Unit ||
+        node->GetTypeAnn()->GetKind() == ETypeAnnotationKind::EmptyList) {
         return IGraphTransformer::TStatus::Ok;
     }
 
@@ -101,11 +128,12 @@ IGraphTransformer::TStatus OrderForPgSetItem(const TExprNode::TPtr& node, TExprN
     auto result = GetSetting(node->Tail(), "result");
     auto emitPgStar = GetSetting(node->Tail(), "emit_pg_star");
     if (result) {
+        const bool allowEmptyNames = HasSetting(node->Tail(), "allow_empty_column_names");
         for (size_t i = 0; i < result->Tail().ChildrenSize(); i++) {
             auto col = result->Tail().Child(i);
             if (col->Head().IsAtom()) {
                 auto alias = TString(col->Head().Content());
-                YQL_ENSURE(!alias.empty());
+                YQL_ENSURE(allowEmptyNames || !alias.empty());
                 if (!emitPgStar) {
                     columnOrder.AddColumn(alias);
                 }
@@ -113,11 +141,11 @@ IGraphTransformer::TStatus OrderForPgSetItem(const TExprNode::TPtr& node, TExprN
                 YQL_ENSURE(col->Head().IsList());
                 for (const auto& x : col->Head().Children()) {
                     if (x->IsList()) {
-                        YQL_ENSURE(!x->Head().Content().empty());
+                        YQL_ENSURE(allowEmptyNames || !x->Head().Content().empty());
                         columnOrder.AddColumn(TString(x->Head().Content()));
                     } else {
                         auto alias = TString(x->Content());
-                        YQL_ENSURE(!alias.empty());
+                        YQL_ENSURE(allowEmptyNames || !alias.empty());
                         columnOrder.AddColumn(alias);
                     }
                 }
@@ -133,6 +161,8 @@ IGraphTransformer::TStatus OrderForPgSetItem(const TExprNode::TPtr& node, TExprN
             columnOrder.AddColumn(alias);
         }
     }
+
+    FilterColumnOrderByType(columnOrder, *node->GetTypeAnn());
 
     return ctx.Types.SetColumnOrder(*node, columnOrder, ctx.Expr);
 }

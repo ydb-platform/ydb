@@ -23,7 +23,7 @@
 * внешний источник данных должен быть доступен по сети для запросов со стороны {{ ydb-short-name }} или со стороны коннектора (при его наличии);
 * коннектор должен быть доступен по сети для запросов со стороны {{ ydb-short-name }} (что достигается тривиальным образом благодаря работе этих процессов на одном и том же хосте).
 
-![Инсталляция {{ ydb-short-name }} FQ](_images/ydb_fq_onprem.png "Инсталляция {{ ydb-short-name }} FQ" =1024x)
+![Инсталляция {{ ydb-short-name }} FQ](_images/ydb_fq_onprem.png "Инсталляция {{ ydb-short-name }} FQ"){width=1024}
 
 {% note info %}
 
@@ -35,7 +35,7 @@
 
 1. Выполните шаги инструкции по развёртыванию динамического узла {{ ydb-short-name }} до [подготовки конфигурационных файлов](../initial-deployment/deployment-configuration-v1.md#config) включительно.
 2. Если для доступа к нужному вам источнику требуется развернуть коннектор, сделайте это [согласно инструкции](./connector-deployment.md).
-3. [В конфигурационном файле](../../../../reference/configuration/index.md) {{ ydb-short-name }} в секции `feature_flags` включите флаг `enable_external_data_sources`:
+3. [В конфигурационном файле](../../../../reference/configuration/index.md) {{ ydb-short-name }} в секции [`feature_flags`](../../../../reference/configuration/feature_flags.md) включите флаг `enable_external_data_sources`:
 
 ```yaml
 feature_flags:

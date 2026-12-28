@@ -74,6 +74,59 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TJson2ProtoTest) {
+    Y_UNIT_TEST(FieldTraversalModes) {
+        using EMode = TJson2ProtoConfig::EFieldTraversalMode;
+        UNIT_ASSERT(TJson2ProtoConfig().FieldTraversalMode == EMode::Auto);
+        for (auto mode : {EMode::Auto, EMode::ByDescriptors, EMode::ByInputKeys}) {
+            auto config = TJson2ProtoConfig().SetFieldTraversalMode(mode);
+            TStrictValidation proto;
+            MergeJson2Proto(TStringBuf(R"({"Text":"last","Number":1,"Child":{"Flag":false}})"), proto, config);
+            UNIT_ASSERT_VALUES_EQUAL(proto.GetText(), "last");
+            UNIT_ASSERT(proto.GetChild().HasFlag());
+
+            // Both fields of this oneof are present, so Auto takes the dense path.
+            TFlatOneOfDefault dense;
+            MergeJson2Proto(TStringBuf(R"({"ChoiceTwo":"winner","ChoiceOne":"first"})"), dense, config);
+            UNIT_ASSERT_VALUES_EQUAL(dense.GetChoiceTwo(), "winner");
+
+            TFlatRequired required;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(MergeJson2Proto(TStringBuf("{}"), required, config), yexception, "I32");
+            config.SetAllowFieldNameAliases(true);
+            MergeJson2Proto(TStringBuf(R"({"textValue":"alias"})"), proto, config);
+            UNIT_ASSERT_VALUES_EQUAL(proto.GetText(), "alias");
+        }
+    }
+
+    Y_UNIT_TEST(SparseMergePreservesDeclarationOrder) {
+        TStrictValidation proto;
+        MergeJson2Proto(TStringBuf(R"({"Text":"last","Number":1,"Flag":true,"unknown":0})"), proto);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetText(), "last");
+        UNIT_ASSERT(!proto.HasNumber());
+
+        UNIT_ASSERT_EXCEPTION(MergeJson2Proto(TStringBuf(R"({"Text":"ignored","Flag":123,"Number":42})"), proto), yexception);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetNumber(), 42);
+    }
+
+    Y_UNIT_TEST(SparseMergeChecksMissingRequiredFields) {
+        TFlatRequired proto;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(MergeJson2Proto(TStringBuf(R"({"I64":2})"), proto), yexception, "I32");
+        UNIT_ASSERT(!proto.HasI64());
+        proto.SetI32(1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(MergeJson2Proto(TStringBuf(R"({"I32":null,"I64":2})"), proto), yexception, "UI32");
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetI64(), 2);
+    }
+
+    Y_UNIT_TEST(SparseMergeNestedAndRepeated) {
+        TStrictValidation proto;
+        proto.AddChildren()->SetNumber(1);
+        const auto config = TJson2ProtoConfig().SetMapAsObject(true).SetReplaceRepeatedFields(true);
+        MergeJson2Proto(TStringBuf(R"({"Children":[{"Flag":false}],"Items":{"k":{"Number":3}},"Child":{"Text":"s"}})"), proto, config);
+        UNIT_ASSERT_VALUES_EQUAL(proto.ChildrenSize(), 1);
+        UNIT_ASSERT(proto.GetChildren(0).HasFlag());
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetItems().at("k").GetNumber(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetChild().GetText(), "s");
+    }
+
     Y_UNIT_TEST(TestFlatOptional){
         {const NJson::TJsonValue& json = CreateFlatJson();
     TFlatOptional proto;
@@ -1308,6 +1361,66 @@ Y_UNIT_TEST(TestValue) {
         UNIT_ASSERT_EQUAL(fields.at("int").number_value(), 2.0);
     }
 } // TestValue
+
+Y_UNIT_TEST(TestValueMergeSpecialCases) {
+    google::protobuf::Value value;
+    value.set_string_value("keep");
+    MergeJson2Proto(NJson::TJsonValue(NJson::JSON_NULL), value);
+    UNIT_ASSERT(value.has_string_value());
+    UNIT_ASSERT_VALUES_EQUAL(value.string_value(), "keep");
+
+    MergeJson2Proto(NJson::TJsonValue(), value);
+    UNIT_ASSERT(value.kind_case() == google::protobuf::Value::KIND_NOT_SET);
+
+    MergeJson2Proto(NJson::TJsonValue(false), value);
+    UNIT_ASSERT(value.has_bool_value());
+    UNIT_ASSERT(!value.bool_value());
+
+    MergeJson2Proto(NJson::TJsonValue(NJson::JSON_MAP), value);
+    UNIT_ASSERT(value.has_struct_value());
+    UNIT_ASSERT(value.struct_value().fields().empty());
+
+    MergeJson2Proto(NJson::TJsonValue(NJson::JSON_ARRAY), value);
+    UNIT_ASSERT(value.has_list_value());
+    UNIT_ASSERT(value.list_value().values().empty());
+}
+
+Y_UNIT_TEST(TestValueNested) {
+    NJson::TJsonValue json(NJson::JSON_MAP);
+    json["numbers"].AppendValue(1LL << 53);
+    json["numbers"].AppendValue(Max<i64>());
+    json["numbers"].AppendValue(Max<ui64>());
+    json["numbers"].AppendValue(1.25);
+    json["string"] = TString("a\0b", 3);
+    json["null"] = NJson::TJsonValue(NJson::JSON_NULL);
+    json["undefined"] = NJson::TJsonValue();
+    json["nested"].AppendValue(NJson::TJsonValue(NJson::JSON_MAP));
+    json["nested"].AppendValue(NJson::TJsonValue(NJson::JSON_ARRAY));
+
+    google::protobuf::Value expected;
+    auto& fields = *expected.mutable_struct_value()->mutable_fields();
+    auto* numbers = fields["numbers"].mutable_list_value();
+    numbers->add_values()->set_number_value(static_cast<double>(1LL << 53));
+    // GetDouble() returns zero for integers outside its supported conversion range.
+    numbers->add_values()->set_number_value(0.0);
+    numbers->add_values()->set_number_value(0.0);
+    numbers->add_values()->set_number_value(1.25);
+    fields["string"].set_string_value(TString("a\0b", 3));
+    fields["null"];
+    fields["undefined"];
+    auto* nested = fields["nested"].mutable_list_value();
+    nested->add_values()->mutable_struct_value();
+    nested->add_values()->mutable_list_value();
+
+    google::protobuf::Value value;
+    value.set_string_value("replace");
+    MergeJson2Proto(json, value);
+    UNIT_ASSERT_PROTOS_EQUAL(value, expected);
+
+    google::protobuf::Struct structProto;
+    Json2Proto(json, structProto);
+    UNIT_ASSERT_PROTOS_EQUAL(structProto, expected.struct_value());
+}
 
 Y_UNIT_TEST(TestStruct) {
     NJson::TJsonValue json;

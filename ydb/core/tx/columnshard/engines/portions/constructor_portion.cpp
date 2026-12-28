@@ -14,7 +14,7 @@
 namespace NKikimr::NOlap {
 
 std::shared_ptr<TPortionInfo> TPortionInfoConstructor::Build() {
-    AFL_VERIFY(!Constructed);
+    YDB_LOG_VERIFY(!Constructed);
     Constructed = true;
     std::shared_ptr<TPortionInfo> result;
     const bool enableGranularMemoryProfile = IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD_SCAN_MEMORY);
@@ -27,16 +27,11 @@ std::shared_ptr<TPortionInfo> TPortionInfoConstructor::Build() {
     }
     {
         TMemoryProfileGuard mGuard1("portion_construct/others::" + ::ToString(GetType()), enableGranularMemoryProfile);
-        AFL_VERIFY(PathId);
+        YDB_LOG_VERIFY(PathId);
         result->PathId = PathId;
         result->PortionId = GetPortionIdVerified();
 
-        if (RemoveSnapshot) {
-            AFL_VERIFY(RemoveSnapshot->Valid());
-            result->SetRemoveSnapshot(*RemoveSnapshot);
-        }
-
-        AFL_VERIFY(SchemaVersion && *SchemaVersion);
+        YDB_LOG_VERIFY(SchemaVersion && *SchemaVersion);
         result->SchemaVersion = *SchemaVersion;
         result->ShardingVersion = ShardingVersion;
     }
@@ -48,31 +43,40 @@ std::shared_ptr<TPortionInfo> TPortionInfoConstructor::Build() {
         {"dataSize", result->GetDataSize()},
         {"sum", sumValues.Add(result->GetMemorySize())},
         {"count", countValues.Inc()},
-        {"sizeOfPortion", sizeof(TPortionInfo)});
+        {"sizeOfPortion", result->GetFixedSize()});
     return result;
 }
 
 ISnapshotSchema::TPtr TPortionInfoConstructor::GetSchema(const TVersionedIndex& index) const {
-    AFL_VERIFY(SchemaVersion);
+    YDB_LOG_VERIFY(SchemaVersion);
     auto schema = index.GetSchemaVerified(SchemaVersion.value());
-    AFL_VERIFY(!!schema)("details", TStringBuilder() << "cannot find schema for version " << SchemaVersion.value());
+    YDB_LOG_VERIFY(!!schema,
+        {"details", TStringBuilder() << "cannot find schema for version " << SchemaVersion.value()});
     return schema;
 }
 
 std::shared_ptr<TPortionInfo> TWrittenPortionInfoConstructor::BuildPortionImpl(TPortionMeta&& meta) {
-    auto result = std::make_shared<TWrittenPortionInfo>(std::move(meta));
-    if (CommitSnapshot) {
-        result->CommitSnapshot.Set(*CommitSnapshot);
+    auto result = std::make_shared<TWrittenPortionInfo>(std::move(meta), GetInsertWriteIdVerified());
+    // Equal commit and removal snapshots encode an aborted write in LocalDB.
+    if (CommitSnapshot && CommitSnapshot == RemoveSnapshot) {
+        result->Abort(*CommitSnapshot);
+        return result;
     }
-    AFL_VERIFY(InsertWriteId);
-    result->InsertWriteId = *InsertWriteId;
+    if (CommitSnapshot) {
+        result->Commit(*CommitSnapshot);
+    }
+    if (RemoveSnapshot) {
+        result->SetRemoveSnapshot(*RemoveSnapshot);
+    }
     return result;
 }
 
 std::shared_ptr<TPortionInfo> TCompactedPortionInfoConstructor::BuildPortionImpl(TPortionMeta&& meta) {
-    auto result = std::make_shared<TCompactedPortionInfo>(std::move(meta));
-    AFL_VERIFY(AppearanceSnapshot);
-    result->AppearanceSnapshot = *AppearanceSnapshot;
+    YDB_LOG_VERIFY(AppearanceSnapshot);
+    auto result = std::make_shared<TCompactedPortionInfo>(std::move(meta), *AppearanceSnapshot);
+    if (RemoveSnapshot) {
+        result->SetRemoveSnapshot(*RemoveSnapshot);
+    }
     return result;
 }
 

@@ -17,7 +17,7 @@
 ]
 ```
 
-Despite the fact that the `age` field in the first object is of the `Number` type (`"age": 21`) and in the second object its type is `String` (`"age": "twenty years old"`), this is a fully valid JSON object.
+Despite the fact that the `age` field in the first object is of the `Number` type (`"age": 30`) and in the second object its type is `String` (`"age": "twenty years old"`), this is a fully valid JSON object.
 
 To work with JSON, YQL implements a subset of the [SQL support for JavaScript Object Notation (JSON)](https://www.iso.org/standard/67367.html) standard, which is part of the common ANSI SQL standard.
 
@@ -69,7 +69,7 @@ In this query:
 | Unary operations | `- 1` |
 | Binary operations | `(12 * 3) % 4 + 8` |
 | Accessing a variable | `$variable` |
-| Logical operations | `(1 > 2) &#124;&#124; (3 <= 4) && ("string" == "another")&#124; |
+| Logical operations | `(1 > 2) &#124;&#124; (3 <= 4) && ("string" == "another")` |
 | Matching a regular expression | `$.name like_regex "^[A-Za-z]+$"` |
 | Checking the string prefix | `$.name starts with "Bobbie"` |
 | Checking if a path exists | `exists ($.profile.name)` |
@@ -153,7 +153,7 @@ Values of some types can be specified in a JsonPath query using literals:
 | Numbers | `42`, `-1.23e-5` |
 | Boolean values | `false`, `true` |
 | Null | `Null` |
-| Stings | `"Belt"` |
+| Strings | `"Belt"` |
 
 ### Accessing JSON object keys
 
@@ -454,18 +454,18 @@ Let's take a JSON document as an example
 
 and analyze the steps for executing the `lax $.left < $.right` query:
 
-1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Iranos"`
+1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Inaros"`
 2. Let's take the pair `(1, 4)`. The comparison is successful as `1 < 4` is true. Set the flag `FOUND`
 3. Since the query is executed in `lax` mode and the `FOUND` flag is set, we aren't analyzing any more pairs.
 4. Since we have the `FOUND` flag set, the operator returns true.
 
 Let's take the same query in a different execution mode: `strict $.left < $.right`:
 
-1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Iranos"`
+1. Auto unpacking of arrays in the left and right arguments. As a result, the left argument is the sequence `1, 2` and the right argument is `4, "Inaros"`
 2. Let's take the pair `(1, 4)`. The comparison is successful as `1 < 4` is true. Set the flag `FOUND`
 3. Let's take the pair `(2, 4)`. The comparison is successful as `2 < 4` is true. Set the flag `FOUND`
-4. Let's take the pair `(1, "Iranos")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
-5. Let's take the pair `(2, "Iranos")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
+4. Let's take the pair `(1, "Inaros")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
+5. Let's take the pair `(2, "Inaros")`. The comparison fails as a number can't be compared with a string. Set the flag `ERROR`
 6. Since we have the `ERROR` flag set, the operator returns `null`
 
 ### Predicates
@@ -474,7 +474,7 @@ JsonPath supports predicates which are expressions that return a Boolean value a
 
 #### `like_regex`
 
-The `like_regex` predicate lets you check if a string matches a regular expression. The syntax of regular expressions is the same as in [Hyperscan UDF](../udf/list/hyperscan.md) and [REGEXP](../syntax/expressions.md#regexp).
+The `like_regex` predicate lets you check if a string matches a regular expression. The syntax of regular expressions is the same as in [Hyperscan UDF](../udf/list/hyperscan.md) and [REGEXP](../syntax/expressions.md#check-match).
 
 ##### Syntax
 
@@ -874,12 +874,42 @@ Unlike many programming languages, JsonPath doesn't support creating new variabl
 All functions for JSON accept:
 
 1. A JSON value (can be an arbitrary `Json` or `Json?` expression)
-2. A JsonPath query (must be explicitly specified with a string literal)
+2. A JsonPath query (must be explicitly specified with a string literal; a
+   query parameter or another expression cannot be used here)
 3. **(Optional)** `PASSING` section
+
+{% note warning %}
+
+The JsonPath query itself cannot be passed as a YQL query parameter, including
+a parameter bound by an SDK. `JsonPath` is not a YQL data type. Therefore,
+neither `$path` nor `CAST($path AS JsonPath)` can be used as the second argument
+of a JSON function.
+
+To pass dynamic values into a fixed JsonPath query, use the `PASSING` section.
+If an application must choose between different paths, choose a query template
+from an application-defined allowlist. Do not insert an untrusted path into YQL
+query text.
+
+{% endnote %}
 
 ### PASSING section
 
 Lets you pass values to a JsonPath query as variables.
+A YQL query parameter can be used as the expression in this section:
+
+```yql
+DECLARE $increment AS Int64;
+
+$json = CAST(@@{"catalog":{"price":10}}@@ AS Json);
+
+SELECT JSON_VALUE(
+    $json,
+    "$.catalog.price + $value"
+    PASSING $increment AS value
+    RETURNING Int64
+);
+-- With $increment = 5, the result is 15.
+```
 
 #### Syntax
 

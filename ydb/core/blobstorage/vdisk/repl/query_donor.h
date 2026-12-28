@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/blobstorage/vdisk/common/vdisk_query_result.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
 
 namespace NKikimr {
@@ -92,13 +93,22 @@ namespace NKikimr {
             auto& result = Result->Record;
             for (const auto& item : ev->Get()->Record.GetResult()) {
                 const ui64 index = item.GetCookie();
-                Y_DEBUG_ABORT_UNLESS(UnresolvedItems[index]);
+                if (!item.HasCookie() || index >= result.ResultSize() || !UnresolvedItems.Get(index)) {
+                    continue;
+                }
 
-                if (item.GetStatus() == NKikimrProto::OK /* || item.GetStatus() == NKikimrProto::ERROR */) {
-                    auto *res = result.MutableResult(index);
+                auto *res = result.MutableResult(index);
+                if (LogoBlobIDFromLogoBlobID(item.GetBlobID()) != LogoBlobIDFromLogoBlobID(res->GetBlobID()) ||
+                        !ev->Get()->IsPayloadIdValid(item)) {
+                    continue;
+                }
 
+                if (item.GetStatus() == NKikimrProto::OK) {
+                    const bool keep = res->GetKeep();
+                    const bool doNotKeep = res->GetDoNotKeep();
                     std::optional<ui64> cookie = res->HasCookie() ? std::make_optional(res->GetCookie()) : std::nullopt;
                     res->CopyFrom(item);
+                    MergeVGetKeepFlags(*res, keep, doNotKeep);
                     res->ClearPayload();
                     if (ev->Get()->HasBlob(item)) {
                         Result->SetBlobData(*res, ev->Get()->GetBlobData(item));
@@ -109,9 +119,9 @@ namespace NKikimr {
                         res->ClearCookie();
                     }
 
-                    if (res->GetStatus() == NKikimrProto::OK) {
-                        UnresolvedItems[index] = false;
-                    }
+                    UnresolvedItems[index] = false;
+                } else {
+                    MergeVGetKeepFlags(*res, item.GetKeep(), item.GetDoNotKeep());
                 }
             }
             Step();
@@ -120,7 +130,7 @@ namespace NKikimr {
         void PassAway() override {
             YDB_LOG_DEBUG_COMP(NKikimrServices::BS_VDISK_GET, "Finished query",
                 {"selfId", SelfId()});
-            Send(ParentId, new TEvents::TEvGone);
+            Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             SendVDiskResponse(TActivationContext::AsActorContext(), Sender, Result.release(), Cookie, VCtx, Query->Record.GetHandleClass());
             TActorBootstrapped::PassAway();
         }

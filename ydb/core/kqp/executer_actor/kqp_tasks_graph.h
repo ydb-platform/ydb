@@ -4,7 +4,7 @@
 
 #include <memory>
 
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 
@@ -111,11 +111,12 @@ struct TStageInfoMeta {
     std::vector<TShardIdToInfoMap> PrunedPartitions;
     // Estimated row counts per table op (indexed as PrunedPartitions), from query optimizer statistics.
     std::vector<double> EstimatedRowsPerTableOp;
-    // Actual row counts per shard from SchemeShard, populated only for "heavy" reads.
-    THashMap<ui64 /* shardId */, ui64 /* rowCount */> PartitionRowCounts;
 
     // Used for single-partitioned stage and sequential inflight optimization.
     std::optional<TShardInfoWithId> VirtualPartition;
+
+    // This stage's share of the query-wide sampled shard concurrency budget.
+    ui32 SamplingMaxInFlightShards = 0;
 
     struct TIndexMeta {
         TTableId TableId;
@@ -357,7 +358,7 @@ struct TTaskInputMeta {
 };
 
 struct TTaskOutputMeta {
-    NKikimrKqp::TKqpTableSinkSettings* SinkSettings = nullptr;
+    bool SinkUsesBufferActor = false;
     THashMap<ui64, const TKeyDesc::TPartitionInfo*> ShardPartitions;
 };
 
@@ -399,6 +400,7 @@ struct TTaskMeta {
             Blocks
         };
         ui64 ItemsLimit = 0;
+        bool RequireSortedRead = false;
         EReadType ReadType = EReadType::Rows;
         TKqpOlapProgram OlapProgram;
         TVector<NScheme::TTypeInfo> ResultColumnsTypes;
@@ -439,8 +441,12 @@ public:
 
     size_t BuildAllTasks(std::optional<TLlvmSettings> llvmSettings, const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot, TQueryExecutionStats* stats, const TPlacementParams& placementParams = {});
     void BuildLiteralTasks();
+    NKikimrTxDataShard::TKqpVectorSearchSettings* CreateVectorSearchSettings(
+        const TStageInfo& stageInfo, const NKqpProto::TKqpPhyCnVectorSearch& vectorSearch);
 
-    NYql::NDqProto::TDqTask* ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings);
+
+    NYql::NDqProto::TDqTask* ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings,
+        NYql::NDqProto::TDqTask* sharedProgram = nullptr);
     void PersistTasksGraphInfo(NKikimrKqp::TQueryPhysicalGraph& result) const;
     void RestoreTasksGraphInfo(const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot, const NKikimrKqp::TQueryPhysicalGraph& graphInfo);
 
@@ -467,6 +473,7 @@ public:
 
 private:
     void FillStages();
+    void AllocateSamplingShardBudget();
 
     // Groups the stage's already-placed tasks (stageInfo.Tasks) by their Meta.ExpectedNodeId. Used by Build* methods
     // that fill tasks per node. Every task must already have ExpectedNodeId set (done by the placement pipeline).
@@ -523,7 +530,8 @@ private:
     void FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const TTaskInput& input,
         bool serializeAsyncIoSettings, bool& enableMetering) const;
 
-    void SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings) const;
+    void SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings,
+        NYql::NDqProto::TDqTask* sharedProgram = nullptr) const;
 
     std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> GetMaxTasksAggregation(const TStageInfo& stageInfo, ui32 previousTasksCount, ui32 nodesCount);
     std::pair<ui32, TKqpTasksGraph::TTaskType::ECreateReason> GetScanTasksPerNode(const TStageInfo& stageInfo, bool isOlapScan, ui64 nodeId, bool enableShuffleElimination = false) const;

@@ -39,5 +39,5 @@ void TNodeWardenMockActor::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev) {
 void TNodeWardenMockActor::ScheduleReconnect() {
     Y_ABORT_UNLESS(!IsPipeConnected);
     PipeId = {};
-    Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+    Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
 }

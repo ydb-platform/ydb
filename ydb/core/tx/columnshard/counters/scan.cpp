@@ -3,17 +3,16 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/formats/arrow/program/graph_execute.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
+
+#include <algorithm>
+#include <functional>
+#include <utility>
 
 namespace NKikimr::NColumnShard {
 
 TScanCounters::TScanCounters(const TString& module)
     : TBase(module)
-    , ProcessingOverload(TBase::GetDeriviative("ProcessingOverload"))
-    , ReadingOverload(TBase::GetDeriviative("ReadingOverload"))
-    , PriorityFetchBytes(TBase::GetDeriviative("PriorityFetch/Bytes"))
-    , PriorityFetchCount(TBase::GetDeriviative("PriorityFetch/Count"))
-    , GeneralFetchBytes(TBase::GetDeriviative("GeneralFetch/Bytes"))
-    , GeneralFetchCount(TBase::GetDeriviative("GeneralFetch/Count"))
     , HasResultsAckRequest(TBase::GetDeriviative("HasResultsAckRequest"))
     , NoResultsAckRequest(TBase::GetDeriviative("NoResultsAckRequest"))
     , AckWaitingDuration(TBase::GetDeriviative("AckWaitingDuration"))
@@ -38,41 +37,6 @@ TScanCounters::TScanCounters(const TString& module)
 
     , HistogramReadMetadataDurationMs(TBase::GetHistogram("Portions/ReadMetadataDurationMs", NMonitoring::ExponentialHistogram(15, 2, 8)))
 
-    , PortionBytes(TBase::GetDeriviative("PortionBytes"))
-    , FilterBytes(TBase::GetDeriviative("FilterBytes"))
-    , PostFilterBytes(TBase::GetDeriviative("PostFilterBytes"))
-
-    , AssembleFilterCount(TBase::GetDeriviative("AssembleFilterCount"))
-
-    , FilterOnlyCount(TBase::GetDeriviative("FilterOnlyCount"))
-    , FilterOnlyFetchedBytes(TBase::GetDeriviative("FilterOnlyFetchedBytes"))
-    , FilterOnlyUsefulBytes(TBase::GetDeriviative("FilterOnlyUsefulBytes"))
-
-    , EmptyFilterCount(TBase::GetDeriviative("EmptyFilterCount"))
-    , EmptyFilterFetchedBytes(TBase::GetDeriviative("EmptyFilterFetchedBytes"))
-
-    , OriginalRowsCount(TBase::GetDeriviative("OriginalRowsCount"))
-    , FilteredRowsCount(TBase::GetDeriviative("FilteredRowsCount"))
-    , SkippedBytes(TBase::GetDeriviative("SkippedBytes"))
-
-    , TwoPhasesCount(TBase::GetDeriviative("TwoPhasesCount"))
-    , TwoPhasesFilterFetchedBytes(TBase::GetDeriviative("TwoPhasesFilterFetchedBytes"))
-    , TwoPhasesFilterUsefulBytes(TBase::GetDeriviative("TwoPhasesFilterUsefulBytes"))
-    , TwoPhasesPostFilterFetchedBytes(TBase::GetDeriviative("TwoPhasesPostFilterFetchedBytes"))
-    , TwoPhasesPostFilterUsefulBytes(TBase::GetDeriviative("TwoPhasesPostFilterUsefulBytes"))
-
-    , Hanging(TBase::GetDeriviative("Hanging"))
-
-    , HistogramCacheBlobsCountDuration(TBase::GetHistogram("CacheBlobsCountDurationMs", NMonitoring::ExponentialHistogram(18, 2, 8)))
-    , HistogramMissCacheBlobsCountDuration(TBase::GetHistogram("MissCacheBlobsCountDurationMs", NMonitoring::ExponentialHistogram(18, 2, 8)))
-    , HistogramCacheBlobBytesDuration(TBase::GetHistogram("CacheBlobBytesDurationMs", NMonitoring::ExponentialHistogram(18, 2, 8)))
-    , HistogramMissCacheBlobBytesDuration(TBase::GetHistogram("MissCacheBlobBytesDurationMs", NMonitoring::ExponentialHistogram(18, 2, 8)))
-
-    , BlobsWaitingDuration(TBase::GetDeriviative("BlobsWaitingDuration"))
-    , HistogramBlobsWaitingDuration(TBase::GetHistogram("BlobsWaitingDuration", NMonitoring::ExponentialHistogram(20, 2, 256)))
-
-    , BlobsReceivedCount(TBase::GetDeriviative("BlobsReceivedCount"))
-    , BlobsReceivedBytes(TBase::GetDeriviative("BlobsReceivedBytes"))
     , ProcessedSourceCount(TBase::GetDeriviative("ProcessedSource/Count"))
     , ProcessedSourceRawBytes(TBase::GetDeriviative("ProcessedSource/RawBytes"))
     , ProcessedSourceRecords(TBase::GetDeriviative("ProcessedSource/Records"))
@@ -85,33 +49,6 @@ TScanCounters::TScanCounters(const TString& module)
     DuplicateFilteringCounters = std::make_shared<TDuplicateFilteringCounters>();
     SimpleDuplicateFilteringCounters = std::make_shared<TSimpleDuplicateFilteringCounters>();
 
-    HistogramIntervalMemoryRequiredOnFail = TBase::GetHistogram("IntervalMemory/RequiredOnFail/Gb", NMonitoring::LinearHistogram(10, 1, 1));
-    HistogramIntervalMemoryReduceSize = TBase::GetHistogram("IntervalMemory/Reduce/Gb", NMonitoring::ExponentialHistogram(8, 2, 1));
-    HistogramIntervalMemoryRequiredAfterReduce =
-        TBase::GetHistogram("IntervalMemory/RequiredAfterReduce/Mb", NMonitoring::ExponentialHistogram(10, 2, 64));
-    /*
-    {
-        const std::map<i64, TString> borders = {{0, "0"}, {512LLU * 1024 * 1024, "0.5Gb"}, {1LLU * 1024 * 1024 * 1024, "1Gb"},
-            {2LLU * 1024 * 1024 * 1024, "2Gb"}, {3LLU * 1024 * 1024 * 1024, "3Gb"},
-            {4LLU * 1024 * 1024 * 1024, "4Gb"}, {5LLU * 1024 * 1024 * 1024, "5Gb"},
-            {6LLU * 1024 * 1024 * 1024, "6Gb"}, {7LLU * 1024 * 1024 * 1024, "7Gb"}, {8LLU * 1024 * 1024 * 1024, "8Gb"}};
-        HistogramIntervalMemoryRequiredOnFail = std::make_shared<TDeriviativeHistogram>(module, "IntervalMemory/RequiredOnFail/Bytes", "", borders);
-    }
-    {
-        const std::map<i64, TString> borders = {{0, "0"}, {512LLU * 1024 * 1024, "0.5Gb"}, {1LLU * 1024 * 1024 * 1024, "1Gb"},
-            {2LLU * 1024 * 1024 * 1024, "2Gb"},
-            {4LLU * 1024 * 1024 * 1024, "4Gb"},
-            {8LLU * 1024 * 1024 * 1024, "8Gb"}, {16LLU * 1024 * 1024 * 1024, "16Gb"}, {32LLU * 1024 * 1024 * 1024, "32Gb"}};
-        HistogramIntervalMemoryReduceSize = std::make_shared<TDeriviativeHistogram>(module, "IntervalMemory/Reduce/Bytes", "", borders);
-    }
-    {
-        const std::map<i64, TString> borders = {{0, "0"}, {64LLU * 1024 * 1024, "64Mb"},
-            {128LLU * 1024 * 1024, "128Mb"}, {256LLU * 1024 * 1024, "256Mb"}, {512LLU * 1024 * 1024, "512Mb"},
-            {1024LLU * 1024 * 1024, "1024Mb"}, {2LLU * 1024 * 1024 * 1024, "2Gb"}, {3LLU * 1024 * 1024 * 1024, "3Gb"}
-            };
-        HistogramIntervalMemoryRequiredAfterReduce = std::make_shared<TDeriviativeHistogram>(module, "IntervalMemory/RequiredAfterReduce/Bytes", "", borders);
-    }
-*/
     ScanIntervalState = std::make_shared<TScanIntervalState>(*this);
     ResourcesSubscriberCounters = std::make_shared<NOlap::NResourceBroker::NSubscribe::TSubscriberCounters>();
     ScanDurationByStatus.resize((ui32)EStatusFinish::COUNT);
@@ -124,13 +61,9 @@ TScanCounters::TScanCounters(const TString& module)
         ScanDurationByStatus[(ui32)i] =
             TBase::GetHistogram("ScanDuration/" + ::ToString(i) + "/Milliseconds", NMonitoring::ExponentialHistogram(18, 2, 1));
         ScansFinishedByStatus[(ui32)i] = TBase::GetDeriviative("ScansFinished/" + ::ToString(i));
-        AFL_VERIFY(idx == (ui32)i);
+        YDB_LOG_VERIFY(idx == (ui32)i);
         ++idx;
     }
-}
-
-NKikimr::NColumnShard::TScanAggregations TScanCounters::BuildAggregations() {
-    return TScanAggregations(GetModuleId());
 }
 
 void TScanCounters::FillStats(::NKikimrTableStats::TTableStats& output) const {
@@ -140,7 +73,6 @@ void TScanCounters::FillStats(::NKikimrTableStats::TTableStats& output) const {
 TConcreteScanCounters::TConcreteScanCounters(
     const TScanCounters& counters, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program)
     : TBase(counters)
-    , Aggregations(TBase::BuildAggregations())
 {
     if (program) {
         for (auto&& i : program->GetNodes()) {
@@ -188,6 +120,133 @@ TString TConcreteScanCounters::StepsCountersDebugString() const {
     bld << "counters_summ_across_all_steps:(";
     bld << "[StepName: AllSteps; " << sum.DebugString() << "])\n";
     return bld;
+}
+
+namespace {
+
+TStep& AddStep(TMetastep& metastep, const char* name) {
+    auto& step = *metastep.AddSteps();
+    step.SetName(name);
+    return step;
+}
+
+void InitMetastep(TMetastep& metastep, EMetastepKind kind) {
+    metastep.SetKind(kind);
+    // Keep this order aligned with TSpecialReadContext::BuildColumnsFetchingPlan.
+    switch (kind) {
+        case PREPARE_SOURCE:
+            AddStep(metastep, "INITIALIZE_SOURCE");
+            AddStep(metastep, "DETECT_IN_MEM_FLAG");
+            break;
+        case SHARDING_FILTER:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
+            AddStep(metastep, "ASSEMBLER::SPEC_SHARDING").MutableAssemble();
+            AddStep(metastep, "SHARDING").MutableShardingFilter();
+            break;
+        case FETCH_FILTER_INPUTS:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
+            break;
+        case DELETION_FILTER:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "ASSEMBLER::SPEC_DELETION").MutableAssemble();
+            AddStep(metastep, "DELETION").MutableDeletionFilter();
+            break;
+        case PK_FILTER:
+            AddStep(metastep, "ALLOCATE_MEMORY::FILTER").MutableReserveMemory();
+            AddStep(metastep, "ASSEMBLER::PREDICATE").MutableAssemble();
+            AddStep(metastep, "PREDICATE").MutablePKFilter();
+            break;
+        case CONFLICT_CHECK:
+            AddStep(metastep, "CONFLICT_DETECTOR");
+            break;
+        case DUPLICATE_FILTER:
+            AddStep(metastep, "DUPLICATE").MutableDuplicateFilter();
+            break;
+        case PROGRAM:
+            AddStep(metastep, "PROGRAM_EXECUTION").MutableProgram();
+            break;
+        case FETCH_PROJECTION_COLUMNS:
+            AddStep(metastep, "ALLOCATE_MEMORY::FETCHING").MutableReserveMemory();
+            AddStep(metastep, "FETCHING_COLUMNS").MutableFetchColumns();
+            AddStep(metastep, "ASSEMBLER::LAST").MutableAssemble();
+            break;
+        case BUILD_RESULT:
+            AddStep(metastep, "BUILD_STAGE_RESULT");
+            AddStep(metastep, "PREPARE_RESULT");
+            AddStep(metastep, "BUILD_RESULT");
+            break;
+        default:
+            Y_ABORT("Unexpected metastep %d", kind);
+    }
+}
+
+void MergeSourceStepDetails(TStep& target, const TStep& source) {
+    Y_ABORT_UNLESS(source.GetDetailsCase() == TStep::DETAILS_NOT_SET || target.GetDetailsCase() == source.GetDetailsCase(),
+        "Inconsistent details type for step %s", target.GetName().c_str());
+    NKqp::MergeStepDetails(target, source);
+}
+
+TStep& GetStep(TMetastep& metastep, TStringBuf name) {
+    Y_ABORT_UNLESS(!name.empty());
+    auto& steps = *metastep.MutableSteps();
+    const auto position = std::ranges::find_if(steps, [name](const TStep& step) {
+        return TStringBuf(step.GetName()) == name;
+    });
+    Y_ABORT_UNLESS(
+        position != steps.end(), "Unexpected step %.*s for metastep %d", static_cast<int>(name.size()), name.data(), metastep.GetKind());
+    return *position;
+}
+
+}   // namespace
+
+TMetastep& TMetastepCounters::GetMetastep(EMetastepKind kind) {
+    Y_ABORT_UNLESS(kind > UNSPECIFIED && kind < EMetastepKind_ARRAYSIZE);
+    auto& metasteps = *Stats.MutableMetasteps();
+    const auto it = std::ranges::lower_bound(metasteps, kind, {}, &TMetastep::GetKind);
+    const int index = it - metasteps.begin();
+    if (it == metasteps.end() || it->GetKind() != kind) {
+        InitMetastep(*metasteps.Add(), kind);
+        for (int i = metasteps.size() - 1; i > index; --i) {
+            metasteps.SwapElements(i, i - 1);
+        }
+    }
+    return *metasteps.Mutable(index);
+}
+
+void TMetastepCounters::AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime) {
+    activeTime -= std::exchange(ActiveTimeReduction, TDuration::Zero());
+    auto& metastep = GetMetastep(kind);
+    if (!EnteredMetasteps[kind]) {
+        metastep.SetCalls(1);
+        EnteredMetasteps.set(kind);
+    }
+    auto& step = GetStep(metastep, description.GetName());
+    MergeSourceStepDetails(step, description);
+    step.SetCalls(step.GetCalls() + 1);
+    step.SetActiveTimeUs((TDuration::MicroSeconds(step.GetActiveTimeUs()) + activeTime).MicroSeconds());
+}
+
+void TMetastepCounters::AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime) {
+    auto& step = GetStep(GetMetastep(kind), name);
+    step.SetWaitTimeUs((TDuration::MicroSeconds(step.GetWaitTimeUs()) + waitTime).MicroSeconds());
+}
+
+void TMetastepCounters::AddStepDetails(EMetastepKind kind, const TStep& description) {
+    MergeSourceStepDetails(GetStep(GetMetastep(kind), description.GetName()), description);
+}
+
+std::optional<TScanStats> TMetastepCounters::TakeStepStats(std::optional<TScanStats> pending) {
+    if (Stats.GetMetasteps().empty()) {
+        return pending;
+    }
+    if (!pending) {
+        return std::exchange(Stats, {});
+    }
+    NKqp::MergeScanStats(*pending, Stats);
+    Stats.Clear();
+    return pending;
 }
 
 TConcreteScanCounters::TPerStepAtomicCounters TConcreteScanCounters::CountersForStep(TStringBuf stepName) const {

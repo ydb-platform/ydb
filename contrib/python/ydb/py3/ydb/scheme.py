@@ -37,6 +37,7 @@ class SchemeEntryType(enum.IntEnum):
     TRANSFER = 23
     SYS_VIEW = 24
     SECRET = 25
+    STREAMING_QUERY = 26
 
     @classmethod
     def _missing_(cls, value):
@@ -172,6 +173,14 @@ class SchemeEntryType(enum.IntEnum):
         """
         return entry == SchemeEntryType.SECRET
 
+    @staticmethod
+    def is_streaming_query(entry):
+        """
+        :param entry: A scheme entry to check
+        :return: True if scheme entry is a streaming query and False otherwise
+        """
+        return entry == SchemeEntryType.STREAMING_QUERY
+
 
 class SchemeEntry(object):
     __slots__ = (
@@ -194,7 +203,7 @@ class SchemeEntry(object):
         size_bytes,
         *args,
         interrupt_permission_inheritance=False,
-        **kwargs
+        **kwargs,
     ):
         """
         Represents a scheme entry.
@@ -303,6 +312,12 @@ class SchemeEntry(object):
         :return: True if scheme entry is a secret and False otherwise
         """
         return SchemeEntryType.is_secret(self.type)
+
+    def is_streaming_query(self):
+        """
+        :return: True if scheme entry is a streaming query and False otherwise
+        """
+        return SchemeEntryType.is_streaming_query(self.type)
 
 
 class Directory(SchemeEntry):
@@ -458,7 +473,7 @@ def _wrap_scheme_entry(entry_pb, scheme_entry_cls=None, *args, **kwargs):
         entry_pb.size_bytes,
         *args,
         interrupt_permission_inheritance=entry_pb.interrupt_permission_inheritance,
-        **kwargs
+        **kwargs,
     )
 
 

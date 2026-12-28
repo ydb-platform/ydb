@@ -1,12 +1,15 @@
 #include "mirror_describer.h"
 
+#include <ydb/core/persqueue/common/proxy/mirror_credentials.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
 #include <google/protobuf/util/message_differencer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT Service
 
-#define PQ_ENSURE(condition) AFL_ENSURE(condition)("topic", TopicName)
+#define PQ_ENSURE(condition, ...) YDB_LOG_ENSURE(condition, \
+    {"topic", TopicName},                                   \
+    __VA_ARGS__)
 
 using namespace NPersQueue;
 
@@ -17,11 +20,15 @@ TMirrorDescriber::TMirrorDescriber(
     ui64 tabletId,
     TActorId readBalancerActorId,
     TString topicName,
-    const NKikimrPQ::TMirrorPartitionConfig& config
+    const NKikimrPQ::TMirrorPartitionConfig& config,
+    const TString& database,
+    const TString& topicPath
 )
     : TBaseTabletActor(tabletId, readBalancerActorId, NKikimrServices::PQ_MIRROR_DESCRIBER)
     , TopicName(std::move(topicName))
     , Config(config)
+    , Database(database)
+    , TopicPath(topicPath)
 {
 }
 
@@ -35,26 +42,36 @@ void TMirrorDescriber::StartInit(const TActorContext& ctx) {
     ++DescribeGeneration;
     DescribeTopicRequestInFlight = false;
     CredentialsRequestInFlight = false;
-    ctx.Send(SelfId(), new TEvPQ::TEvInitCredentials, 0, DescribeGeneration);
+    if (auto initializer = std::exchange(CredentialsInitializer, {})) {
+        ctx.Send(initializer, new TEvents::TEvPoisonPill());
+    }
+    ctx.Send(SelfId(), NActors::NewEvent<TEvPQ::TEvInitCredentials>(), 0, DescribeGeneration);
 }
 
 void TMirrorDescriber::Handle(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx) {
     LOG_N("Killed");
+    if (auto initializer = std::exchange(CredentialsInitializer, {})) {
+        ctx.Send(initializer, new TEvents::TEvPoisonPill());
+    }
     CredentialsProvider = nullptr;
     Die(ctx);
 }
 
 void TMirrorDescriber::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
+    const auto& tabletConfig = ev->Get()->Config;
     bool equalConfigs = google::protobuf::util::MessageDifferencer::Equals(
         Config,
-        ev->Get()->Config.GetPartitionConfig().GetMirrorFrom()
+        tabletConfig.GetPartitionConfig().GetMirrorFrom()
     );
+    const bool equalPathsContext = Database == tabletConfig.GetYdbDatabasePath() && TopicPath == tabletConfig.GetTopicPath();
     LOG_D(
         "Got new config, equal with",
-        {"previous", equalConfigs}
+        {"previous", equalConfigs && equalPathsContext}
     );
-    if (!equalConfigs) {
-        Config = ev->Get()->Config.GetPartitionConfig().GetMirrorFrom();
+    if (!equalConfigs || !equalPathsContext) {
+        Config = tabletConfig.GetPartitionConfig().GetMirrorFrom();
+        Database = tabletConfig.GetYdbDatabasePath();
+        TopicPath = tabletConfig.GetTopicPath();
         LOG_I("Changing config");
         StartInit(ctx);
     }
@@ -99,7 +116,7 @@ void TMirrorDescriber::HandleDescriptionResult(TEvPQ::TEvMirrorTopicDescription:
         {"description", debugTopicDescriptionString(description.value().GetTopicDescription())}
     );
     ctx.Send(TabletActorId, ev->Release());
-    ctx.Schedule(DESCRIBE_RETRY_TIMEOUT_MAX, new TEvents::TEvWakeup());
+    ctx.Schedule(DESCRIBE_RETRY_TIMEOUT_MAX, NActors::NewEvent<TEvents::TEvWakeup>());
 }
 
 void TMirrorDescriber::DescribeTopic(const TActorContext& ctx) {
@@ -121,16 +138,16 @@ void TMirrorDescriber::DescribeTopic(const TActorContext& ctx) {
             const bool hasValue = result.HasValue();
             if (hasValue) {
                 const auto& value = result.GetValue();
-                ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(value);
-                actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release(), 0, generation));
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(value));
+                actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
                 return;
             }
             try {
-                ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(result.GetValue());
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(result.GetValue()));
             } catch (...) {
-                ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(CurrentExceptionMessage());
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(CurrentExceptionMessage()));
             }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release(), 0, generation));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
         }
     );
     DescribeTopicRequestInFlight = true;
@@ -154,28 +171,9 @@ void TMirrorDescriber::HandleInitCredentials(TEvPQ::TEvInitCredentials::TPtr& ev
 
     auto factory = AppData(ctx)->PersQueueMirrorReaderFactory;
     PQ_ENSURE(factory);
-    auto future = factory->GetCredentialsProvider(Config.GetCredentials());
-    future.Subscribe(
-        [
-            actorSystem = ctx.ActorSystem(),
-            selfId = SelfId(),
-            generation = DescribeGeneration
-        ](const NThreading::TFuture<NYdb::TCredentialsProviderFactoryPtr>& result) {
-            THolder<TEvPQ::TEvCredentialsCreated> ev;
-            if (result.HasException()) {
-                TString error;
-                try {
-                    result.TryRethrow();
-                } catch(...) {
-                    error = CurrentExceptionMessage();
-                }
-                ev = MakeHolder<TEvPQ::TEvCredentialsCreated>(error);
-            } else {
-                ev = MakeHolder<TEvPQ::TEvCredentialsCreated>(result.GetValue());
-            }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release(), 0, generation));
-        }
-    );
+    CredentialsInitializer = ctx.Register(CreateMirrorCredentialsInitializer(
+        SelfId(), DescribeGeneration, Config.GetCredentials(), Database, TopicPath, factory
+    ));
     CredentialsRequestInFlight = true;
 }
 
@@ -189,13 +187,17 @@ void TMirrorDescriber::HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TP
         );
         return;
     }
+    CredentialsInitializer = {};
     CredentialsRequestInFlight = false;
     if (ev->Get()->Error) {
         LOG_W(
             "Cannot initialize credentials",
             {"provider", ev->Get()->Error.value()}
         );
-        ScheduleWithIncreasingTimeout<TEvPQ::TEvInitCredentials>(SelfId(), CredentialsInitInterval, INIT_INTERVAL_MAX, ctx);
+        ctx.Schedule(CredentialsInitInterval, IEventHandle::CreateUnique(
+            SelfId(), SelfId(), NActors::NewEvent<TEvPQ::TEvInitCredentials>(), 0, DescribeGeneration
+        ));
+        CredentialsInitInterval = Min(CredentialsInitInterval * 2, INIT_INTERVAL_MAX);
         return;
     }
 
@@ -225,9 +227,11 @@ NActors::IActor* CreateMirrorDescriber(
     const ui64 tabletId,
     const NActors::TActorId& readBalancerActorId,
     const TString& topicName,
-    const NKikimrPQ::TMirrorPartitionConfig& config
+    const NKikimrPQ::TMirrorPartitionConfig& config,
+    const TString& database,
+    const TString& topicPath
 ) {
-    return new TMirrorDescriber(tabletId, readBalancerActorId, topicName, config);
+    return new TMirrorDescriber(tabletId, readBalancerActorId, topicName, config, database, topicPath);
 }
 
 

@@ -1069,6 +1069,33 @@
 
   {% endlist %}
 
+  Для записи по ключу в несколько партиций используйте `topic_client.multiwriter()` (Python SDK 3.37.0 и выше). Передавайте строковый ключ в параметре `key` каждого сообщения. SDK выбирает партицию по ключу и сохраняет порядок сообщений с одинаковым ключом.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    with driver.topic_client.multiwriter(topic_path) as writer:
+        writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  - Native SDK (Asyncio)
+
+    ```python
+    async with driver.topic_client.multiwriter(topic_path) as writer:
+        await writer.write(ydb.TopicWriterMessage(data="order-created", key="user-42"))
+    ```
+
+  {% endlist %}
+
+  Обычный `topic_client.writer()` отклоняет сообщения с ключом.
+
+  Чтобы выбрать стратегию явно, передайте её в параметре `partition_chooser` метода `multiwriter()`, например `partition_chooser=ydb.TopicWriterPartitionByKeyBound()`.
+
+  - `ydb.TopicWriterPartitionByKeyBound()` выбирает партицию, в диапазон которой попадает хеш ключа. SDK использует эту стратегию по умолчанию, если включено автопартиционирование или в описании топика указаны диапазоны ключей.
+  - `ydb.TopicWriterPartitionByKeyKafka()` использует совместимый с Kafka хеш ключа и выбирает партицию по остатку от деления на число партиций. Это стратегия по умолчанию для топиков с фиксированным числом партиций без диапазонов ключей. Эта стратегия отклоняет партиции с диапазонами ключей. Для топиков с автопартиционированием используйте `ydb.TopicWriterPartitionByKeyBound()`.
+
 - Java
 
   {% list tabs %}
@@ -3652,6 +3679,20 @@
 {% endlist %}
 
 ### Поддержка автомасштабирования топиков {#autoscaling}
+
+{% note warning %}
+
+Параметры `min_active_partitions` и `max_active_partitions` сами по себе не
+включают автомасштабирование топика. Если не передать
+`auto_partitioning_settings`, останется стратегия `DISABLED`, а число активных
+партиций будет фиксированным. В YDB 26.2 метод `describe_topic()` в этом случае
+возвращает эффективное значение `max_active_partitions`, равное
+`min_active_partitions`.
+
+Чтобы настроить разные минимальную и максимальную границы, дополнительно
+задайте стратегию `TopicAutoPartitioningStrategy.SCALE_UP`, как в примере ниже.
+
+{% endnote %}
 
 {% list tabs group=lang %}
 

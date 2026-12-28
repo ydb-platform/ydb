@@ -114,8 +114,30 @@ class TNeumannJoinTable : public NNonCopyable::TMoveOnly {
         return Table_.Empty();
     }
 
+    const IBlockLayoutConverter::TPackResult& BuildData() const {
+        return BuildData_;
+    }
+
     ui64 RequiredMemoryForBuild(int nTuples) const {
         return Table_.RequiredMemoryForBuild(nTuples);
+    }
+
+    void PrefetchDirectory(const ui8* packed) const {
+        if (!Empty()) {
+            Table_.PrefetchDirectory(packed);
+        }
+    }
+
+    void PrefetchBuffer(const ui8* packed) const {
+        if (!Empty()) {
+            Table_.PrefetchBuffer(packed);
+        }
+    }
+
+    void PrefetchTuple(const ui8* packed) const {
+        if (!Empty()) {
+            Table_.PrefetchTuple(packed);
+        }
     }
 
     // resumeIndex is where the scan of this probe continues, 0 once every match was consumed
@@ -157,7 +179,8 @@ class TNeumannJoinTable : public NNonCopyable::TMoveOnly {
         const size_t nTuples = static_cast<size_t>(BuildData_.NTuples);
         for (; resumeIndex < nTuples; ++resumeIndex) {
             consume(TSingleTuple{
-                BuildData_.PackedTuples.data() + resumeIndex * RowWidth_,
+                // MarkUsed and the unmatched-row scan use the table's order, including inline rows.
+                Table_.PackedRow(resumeIndex),
                 BuildData_.Overflow.data()
             });
             if (isFull()) {

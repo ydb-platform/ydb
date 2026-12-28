@@ -1,5 +1,7 @@
 #include "storage_transport_mock.h"
 
+#include "ddisk_helpers.h"
+
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
@@ -89,9 +91,11 @@ void TStorageTransportMock::FireDisconnect(
     if (auto it = StoredDisconnectFutures.find(key);
         it != StoredDisconnectFutures.end())
     {
-        auto disconnectPromise = std::move(it->second);
+        auto disconnectPromises = std::move(it->second);
         StoredDisconnectFutures.erase(it);
-        disconnectPromise.SetValue(nodeId);
+        for (auto& disconnectPromise: disconnectPromises) {
+            disconnectPromise.SetValue(nodeId);
+        }
     }
 
     if (auto it = PendingReadsFromDDisk.find(key);
@@ -143,18 +147,19 @@ IStorageTransport::TConnectResultFutures TStorageTransportMock::Connect(
     const auto key = MakeKey(connection);
     ConnectCredentials[key].push_back(connection.Credentials);
 
-    StoredDisconnectFutures[key] = NThreading::NewPromise<ui32>();
+    auto disconnectPromise = NThreading::NewPromise<ui32>();
+    StoredDisconnectFutures[key].push_back(disconnectPromise);
 
     if (auto it = PendingConnects.find(key); it != PendingConnects.end()) {
         return IStorageTransport::TConnectResultFutures{
             .ConnectFuture = it->second.GetFuture(),
-            .DisconnectFuture = StoredDisconnectFutures[key]};
+            .DisconnectFuture = disconnectPromise.GetFuture()};
     }
 
     return IStorageTransport::TConnectResultFutures{
         .ConnectFuture = NThreading::MakeFuture(
             MakeConnectResult(DefaultDDiskInstanceGuid, DefaultConnectStatus)),
-        .DisconnectFuture = StoredDisconnectFutures[key]};
+        .DisconnectFuture = disconnectPromise.GetFuture()};
 }
 
 NThreading::TFuture<TEvReadPersistentBufferResult>
@@ -205,9 +210,11 @@ TStorageTransportMock::WriteToPBuffer(
     const ui64 lsn,
     const NKikimr::NDDisk::TWriteInstruction instruction,
     const TGuardedSgList& data,
+    const TBlockChecksums& checksums,
     NWilson::TSpan* span)
 {
     Y_UNUSED(connection, selector, lsn, instruction, data, span);
+    LastWriteChecksums = checksums;
 
     TEvWritePersistentBufferResult result;
     result.SetStatus(WriteToPBufferStatus);
@@ -222,12 +229,14 @@ void TStorageTransportMock::WriteToManyPBuffers(
     TVector<NKikimrBlobStorage::NDDisk::TDDiskId> persistentBufferIds,
     TDuration replyTimeout,
     const TGuardedSgList& data,
+    const TBlockChecksums& checksums,
     std::shared_ptr<NWilson::TSpan> span,
     TWriteToManyPBuffersCallback callback)
 {
     Y_UNUSED(connection, selector, lsn, instruction, replyTimeout, data);
 
     LastWriteToManyPBuffersDiskIds = persistentBufferIds;
+    LastWriteChecksums = checksums;
 
     TEvWriteToManyPersistentBuffersResult result;
     auto addResult = [&](const NKikimrBlobStorage::NDDisk::TDDiskId& ddiskId,
@@ -240,14 +249,13 @@ void TStorageTransportMock::WriteToManyPBuffers(
         r.MutablePersistentBufferId()->SetDDiskSlotId(ddiskId.GetDDiskSlotId());
     };
 
-    if (WriteToManyPBufferCoordinatorOnlyStatus) {
-        // Emulate the node-disconnection / undelivery path: the actor replies
-        // only for the coordinator (first DDisk in the request).
-        if (!persistentBufferIds.empty()) {
-            addResult(
-                persistentBufferIds.front(),
-                *WriteToManyPBufferCoordinatorOnlyStatus);
-        }
+    if (WriteToManyPBuffersUndelivered) {
+        result = MakeFailedIndirectWriteResult(
+                     TReplyStatus::ERROR,
+                     UndeliveryErrorMessage,
+                     persistentBufferIds.front(),
+                     {persistentBufferIds.begin(), persistentBufferIds.end()})
+                     ->Record;
     } else {
         for (const auto& ddiskId: persistentBufferIds) {
             addResult(ddiskId, WriteToManyPBufferStatus);
@@ -262,9 +270,11 @@ NThreading::TFuture<TEvWriteResult> TStorageTransportMock::WriteToDDisk(
     const NKikimr::NDDisk::TBlockSelector& selector,
     const NKikimr::NDDisk::TWriteInstruction instruction,
     const TGuardedSgList& data,
+    const TBlockChecksums& checksums,
     NWilson::TSpan* span)
 {
     Y_UNUSED(selector, instruction, data, span);
+    LastWriteChecksums = checksums;
 
     const auto key = MakeKey(connection);
     if (auto it = PendingWritesToDDisk.find(key);
@@ -325,7 +335,15 @@ TStorageTransportMock::BarrierEraseFromPBuffer(
 NThreading::TFuture<TEvListPersistentBufferResult>
 TStorageTransportMock::ListPBufferEntries(const THostConnection& connection)
 {
-    Y_UNUSED(connection);
+    RequestedPBufferIds.push_back(connection.DDiskId);
+    LastListRequestTokens[connection.DDiskId] =
+        connection.Credentials.ConnectionToken;
+
+    if (const auto it = ListResponsesByPBufferId.find(connection.DDiskId);
+        it != ListResponsesByPBufferId.end())
+    {
+        return it->second;
+    }
 
     if (ListPBufferEntriesResult.Initialized()) {
         return ListPBufferEntriesResult;

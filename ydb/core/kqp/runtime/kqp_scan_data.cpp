@@ -1,5 +1,7 @@
 #include "kqp_scan_data.h"
 
+#include "kqp_arrow_memory_pool.h"
+
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -14,7 +16,13 @@
 #include <util/generic/guid.h>
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/concatenate.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_scalar.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <utility>
 
 namespace NKikimr {
 namespace NMiniKQL {
@@ -351,10 +359,13 @@ TBytesStatistics WriteColumnValuesFromArrowSpecImpl(TAccessor editAccessor,
         bool changed = false;
         if (!currentIdxFrom) {
             address = reader.GetReadChunk(rowIndexFrom);
-            AFL_ENSURE(rowIndexFrom == 0)("real", rowIndexFrom);
+            YDB_LOG_ENSURE(rowIndexFrom == 0,
+                {"real", rowIndexFrom});
             changed = true;
         } else {
-            AFL_ENSURE(rowIndexFrom == *currentIdxFrom + 1)("next", rowIndexFrom)("current", *currentIdxFrom);
+            YDB_LOG_ENSURE(rowIndexFrom == *currentIdxFrom + 1,
+                {"next", rowIndexFrom},
+                {"current", *currentIdxFrom});
             if (!address->NextPosition()) {
                 address = reader.GetReadChunk(rowIndexFrom);
                 changed = true;
@@ -720,6 +731,15 @@ TBytesStatistics TKqpScanComputeContext::TScanData::TRowBatchReader::AddData(con
 std::shared_ptr<arrow::Array> AdoptArrowTypeToYQL(const std::shared_ptr<arrow::Array>& original,
     const TKqpComputeContextBase::TColumn& column, std::optional<NYql::TColumnConverter>& cachedPgConverter)
 {
+    const auto& buffers = original->data()->buffers;
+    if (column.Type.GetTypeId() == NScheme::NTypeIds::Decimal && buffers.size() > 1) {
+        const auto& values = buffers[1];
+        // Uncompressed IPC can leave Decimal values at an 8-byte boundary.
+        if (values && reinterpret_cast<std::uintptr_t>(values->data()) % alignof(NYql::NDecimal::TInt128) != 0) {
+            return NArrow::TStatusValidator::GetValid(arrow::Concatenate({original}, GetArrowMemoryPool()));
+        }
+    }
+
     if (original->type_id() == arrow::Type::TIMESTAMP) {
         auto timestamps = std::static_pointer_cast<arrow::TimestampArray>(original);
         auto ui64Data = std::make_shared<arrow::ArrayData>(arrow::TypeTraits<arrow::UInt64Type>::type_singleton(), original->length(), timestamps->data()->buffers);

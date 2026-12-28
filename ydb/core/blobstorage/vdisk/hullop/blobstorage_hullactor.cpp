@@ -74,7 +74,7 @@ namespace NKikimr {
             if (bool(FullCompactionAttrs) && FullCompactionAttrs == info.first && info.second) {
                 // full compaction finished
                 for (const auto &x : Requests) {
-                    ctx.Send(x.Recipient, new TEvHullCompactResult(x.Type, x.RequestId));
+                    ctx.Send(x.Recipient, NActors::NewEvent<TEvHullCompactResult>(x.Type, x.RequestId));
                 }
                 Requests.clear();
                 FullCompactionAttrs.reset();
@@ -118,23 +118,18 @@ namespace NKikimr {
         TIntrusivePtr<TFreshSegment> freshSegment = rtCtx->LevelIndex->FindFreshSegmentForCompaction();
         Y_VERIFY_S(freshSegment, hullCtx->VCtx->VDiskLogPrefix);
 
-        // prepare snapshots
-        std::optional<TBarriersSnapshot> barriersSnap;
-        if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
-            barriersSnap.emplace(hullDs->Barriers->GetIndexSnapshot());
-        }
-        auto levelSnap = rtCtx->LevelIndex->GetIndexSnapshot();
-
         // prepare iterator and first/last lsns
-        auto freshSegmentSnap = std::make_shared<TFreshSegmentSnapshot>(freshSegment->GetSnapshot());
+        auto freshSegmentSnap = std::make_shared<TFreshSegmentSnapshot>(freshSegment->GetSnapshot(EFreshSnapshot::Data));
         TIterator it(hullCtx, freshSegmentSnap.get());
         it.SeekToFirst();
         ui64 firstLsn = freshSegment->GetFirstLsn();
         ui64 lastLsn = freshSegment->GetLastLsn();
         std::unique_ptr<TFreshCompaction> compaction(new TFreshCompaction(
-            hullCtx, rtCtx, std::move(hugeBlobCtx), minHugeBlobInBytes, freshSegment, freshSegmentSnap,
-            std::move(barriersSnap), std::move(levelSnap), it, firstLsn, lastLsn, TDuration::Max(), {},
-            allowGarbageCollection, false));
+            *hullDs, rtCtx, std::move(hugeBlobCtx), minHugeBlobInBytes, freshSegment, freshSegmentSnap,
+            it, firstLsn, lastLsn, TDuration::Max(), {}, allowGarbageCollection, false));
+        // It writes into the chunks reserved for this segment before its records were admitted. A retry after an
+        // abort finds none left, since the aborted attempt forgot them, and reserves for itself.
+        compaction->AddPreReservedChunks(freshSegment->TakeReservedChunks());
 
         YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(hullCtx->VCtx->VDiskLogPrefix, "%s: fresh scheduled", PDiskSignatureForHullDbKey<TKey>().ToString().data()));
 
@@ -145,7 +140,7 @@ namespace NKikimr {
         auto actorId = RunInBatchPool(ctx, compaction.release());
         rtCtx->LevelIndex->ActorCtx->ActiveActors.Insert(actorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
 
-        ctx.Send(rtCtx->SkeletonId, new TEvFreshCompactionStarted);
+        ctx.Send(rtCtx->SkeletonId, NActors::NewEvent<TEvFreshCompactionStarted>());
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -158,7 +153,6 @@ namespace NKikimr {
         typedef ::NKikimr::TFreshAppendixCompactionDone<TKey, TMemRec> TFreshAppendixCompactionDone;
         typedef ::NKikimr::TLevelIndexActor<TKey, TMemRec> TThis;
         typedef ::NKikimr::NHullComp::TTask<TKey, TMemRec> TCompactionTask;
-        typedef ::NKikimr::NHullComp::TSelectorActor<TKey, TMemRec> TSelectorActor;
         typedef ::NKikimr::NHullComp::TSelected<TKey, TMemRec> TSelected;
 
         typedef ::NKikimr::TLevelSlice<TKey, TMemRec> TLevelSlice;
@@ -219,6 +213,19 @@ namespace NKikimr {
         TMonotonic CompactionWaitingStartTime;
         TMonotonic CompactionWorkingStartTime;
 
+        // Planned compaction (EnableVDiskPlannedCompaction). While PDisk says its shared pool is short of space, this
+        // actor runs a level compaction only when PDisk leases it the disk; PDisk picks whom to lease it to from what
+        // every level-index actor on the disk bids when asked (see NPDisk::TCompactionArbiter). A leased job plans
+        // itself, reserves exactly what it will write, and writes into that only.
+        struct TPlanned {
+            bool Enabled = false; // registered with PDisk
+            bool Pressure = false; // PDisk leases the disk
+            std::optional<ui64> BidRound; // a call for bids not answered yet
+            bool Leased = false;
+            bool LeaseUsed = false; // the selector has run for the lease
+            bool DirtyArmed = false; // has bid; tell PDisk once, when there may be something new to bid
+        } Planned;
+
         friend class TActorBootstrapped<TThis>;
 
         void UpdateTimingMetrics(const TActorContext& ctx) {
@@ -246,7 +253,134 @@ namespace NKikimr {
         void Bootstrap(const TActorContext &ctx) {
             TThis::Become(&TThis::StateFunc);
             RTCtx->LevelIndex->UpdateLevelStat(LevelStat);
+            if (AppData()->FeatureFlags.GetEnableVDiskPlannedCompaction() && Config->LevelCompaction &&
+                    !Config->BaseInfo.DonorMode && !Config->BaseInfo.ReadOnly) {
+                Planned.Enabled = true;
+                SendToArbiter(ctx, NPDisk::TEvCompactionBidder::EKind::Register);
+            }
             ScheduleCompaction(ctx);
+        }
+
+        ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+        // Planned compaction
+
+        bool InPlannedMode() const {
+            return Planned.Enabled && Planned.Pressure;
+        }
+
+        std::unique_ptr<NPDisk::TEvCompactionBidder> MakeBidderMessage(NPDisk::TEvCompactionBidder::EKind kind) const {
+            const auto& dsk = RTCtx->PDiskCtx->Dsk;
+            return NActors::MakeEventUnique<NPDisk::TEvCompactionBidder>(kind, dsk->Owner, dsk->OwnerRound,
+                static_cast<ui32>(TKeyToEHullDbType<TKey>()));
+        }
+
+        void SendToArbiter(const TActorContext& ctx, NPDisk::TEvCompactionBidder::EKind kind) {
+            ctx.Send(RTCtx->PDiskCtx->PDiskId, MakeBidderMessage(kind).release());
+        }
+
+        // what the selected job is expected to take and give back, as the arbiter weighs it
+        void SendBid(const TActorContext& ctx, const typename TCompactionTask::TSpaceForecast *forecast) {
+            Y_VERIFY_S(Planned.BidRound, HullDs->HullCtx->VCtx->VDiskLogPrefix);
+            auto msg = MakeBidderMessage(NPDisk::TEvCompactionBidder::EKind::Bid);
+            msg->RoundId = *Planned.BidRound;
+            if (forecast) {
+                msg->HasCandidate = true;
+                if (forecast->Valid) {
+                    const ui32 chunkSize = RTCtx->PDiskCtx->Dsk->ChunkSize;
+                    msg->NeedChunks = forecast->OutputChunks;
+                    msg->FreeChunks = forecast->InputChunks + forecast->HugeGarbageBytes / chunkSize;
+                }
+            }
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, "Compaction bid",
+                {"VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix},
+                {"signature", PDiskSignatureForHullDbKey<TKey>()},
+                {"msg", msg->ToString()});
+            ctx.Send(RTCtx->PDiskCtx->PDiskId, msg.release());
+            Planned.BidRound.reset();
+            // A bid is as good as the round it was made in: whatever changes afterwards -- more to compact, or a
+            // smaller job where the one bid did not fit -- is worth a new round.
+            Planned.DirtyArmed = true;
+        }
+
+        // The level index may have got something to compact since this actor last bid.
+        void NotifyDirty(const TActorContext& ctx) {
+            if (InPlannedMode() && Planned.DirtyArmed) {
+                Planned.DirtyArmed = false;
+                SendToArbiter(ctx, NPDisk::TEvCompactionBidder::EKind::Dirty);
+            }
+        }
+
+        void ReleaseLease(const TActorContext& ctx) {
+            if (Planned.Leased) {
+                Planned.Leased = false;
+                Planned.LeaseUsed = false;
+                SendToArbiter(ctx, NPDisk::TEvCompactionBidder::EKind::Release);
+            }
+        }
+
+        // Called whenever the level index may be idle: answer a call for bids, or use a lease, once no level job
+        // runs. A job that runs when the call comes is answered for when it is done, which is what makes the
+        // arbiter wait for it.
+        void ServePlanned(const TActorContext& ctx) {
+            if (RTCtx->LevelIndex->GetCompState() != TLevelIndexBase::StateNoComp) {
+                return;
+            }
+            if (Planned.Leased) {
+                if (Planned.LeaseUsed) {
+                    ReleaseLease(ctx);
+                } else if (RunLevelCompactionSelector(ctx)) {
+                    Planned.LeaseUsed = true;
+                } else {
+                    ReleaseLease(ctx);
+                }
+            } else if (Planned.BidRound && !RunLevelCompactionSelector(ctx)) {
+                SendBid(ctx, nullptr);
+            }
+        }
+
+        void Handle(NPDisk::TEvCompactionArbiter::TPtr& ev, const TActorContext& ctx) {
+            using EKind = NPDisk::TEvCompactionArbiter::EKind;
+            const auto *msg = ev->Get();
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, "Compaction arbiter message",
+                {"VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix},
+                {"signature", PDiskSignatureForHullDbKey<TKey>()},
+                {"msg", msg->ToString()});
+            if (!Planned.Enabled) {
+                return;
+            }
+            switch (msg->Kind) {
+                case EKind::Pressure:
+                    if (Planned.Pressure == msg->Pressure) {
+                        break;
+                    }
+                    Planned.Pressure = msg->Pressure;
+                    Planned.BidRound.reset();
+                    Planned.DirtyArmed = false;
+                    if (Planned.Pressure) {
+                        // The lease stands in for the compaction token from now on; a job that already holds one
+                        // gives it back when it is done.
+                        if (CompactionTokenState == ECompactionTokenState::Requested ||
+                                CompactionTokenState == ECompactionTokenState::Acquired) {
+                            CancelOrReleaseCompactionTokenIfNeeded(ctx);
+                        }
+                    } else {
+                        ScheduleCompaction(ctx); // back to compacting on its own
+                    }
+                    break;
+
+                case EKind::CallForBids:
+                    if (Planned.Pressure) {
+                        Planned.BidRound = msg->RoundId;
+                        ServePlanned(ctx);
+                    }
+                    break;
+
+                case EKind::Lease:
+                    Planned.Leased = true;
+                    Planned.LeaseUsed = false;
+                    ServePlanned(ctx);
+                    break;
+            }
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -262,11 +396,19 @@ namespace NKikimr {
 
             //////////////////////// CHOOSE WHAT TO COMPACT ///////////////////////////////
             RTCtx->LevelIndex->SetCompState(TLevelIndexBase::StateCompPolicyAtWork);
-            auto barriersSnap = HullDs->Barriers->GetIndexSnapshot();
-            auto levelSnap = RTCtx->LevelIndex->GetIndexSnapshot();
             const double rateThreshold = Config->HullCompLevelRateThreshold;
             auto fullCompactionAttrs = FullCompactionState.GetFullCompactionAttrsForLevelCompactionSelector(RTCtx);
             NHullComp::TSelectorParams params = {Boundaries, rateThreshold, TInstant::Seconds(0), fullCompactionAttrs};
+            params.AppendBlockSize = RTCtx->PDiskCtx->Dsk->AppendBlockSize;
+            // Same placement as THullCompaction::UseStripeSst: Blocks and Barriers go into
+            // the stripe heap, LogoBlobs stay in exclusive chunks.
+            // A planned compaction writes exclusive chunks only.
+            if constexpr (!std::is_same_v<TKey, TKeyLogoBlob>) {
+                if (Config->HeapAllocatorMaxSstInBytes > 0 &&
+                        Config->UseHeapAllocator && !InPlannedMode() && !Planned.Leased) {
+                    params.StripeSstBytes = Config->HeapAllocatorMaxSstInBytes;
+                }
+            }
             {
                 const auto& oos = HullDs->HullCtx->VCtx->GetOutOfSpaceState();
                 const ui32 reserve = ui32(Config->HullCompEmergencyChunkReserve);
@@ -290,9 +432,9 @@ namespace NKikimr {
                 params.EmergencyMode = oos.GetLocalColor() >= static_cast<ESpaceColor>(
                     ui64(Config->HullCompEmergencyEnableAtColor));
             }
-            auto selector = std::make_unique<TSelectorActor>(HullDs->HullCtx, params, std::move(levelSnap),
-                std::move(barriersSnap), ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
-            auto aid = RunInBatchPool(ctx, selector.release());
+            IActor* selector = NHullComp::CreateSelectorActor(AppData()->FeatureFlags.GetEnableCoroutineCompactionSelector(),
+                *HullDs, *RTCtx->LevelIndex, params, ctx.SelfID, std::move(CompactionTask), AllowGarbageCollection);
+            auto aid = RunInBatchPool(ctx, selector);
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             return true;
         }
@@ -300,7 +442,7 @@ namespace NKikimr {
         void ScheduleCompactionWakeup(const TActorContext& ctx) {
             NextCompactionWakeup = ctx.Monotonic() + Config->HullCompSchedulingInterval;
             if (!CompactionScheduled) {
-                ctx.Schedule(NextCompactionWakeup, new TEvents::TEvWakeup);
+                ctx.Schedule(NextCompactionWakeup, NActors::NewEvent<TEvents::TEvWakeup>());
                 CompactionScheduled = true;
             }
         }
@@ -324,13 +466,27 @@ namespace NKikimr {
             // schedule fresh if required
             const bool res = CompactFreshSegmentIfRequired<TKey, TMemRec>(HullDs, HugeBlobCtx, MinHugeBlobInBytes, RTCtx,
                 ctx, !RTCtx->LevelIndex->IsWrittenToSstBeforeLsn(ForceFreshCompactLsn), AllowGarbageCollection);
-            if (level && !Config->BaseInfo.ReadOnly && !RunLevelCompactionSelector(ctx)) {
-                ScheduleCompactionWakeup(ctx);
+            if (level && !Config->BaseInfo.ReadOnly) {
+                if (InPlannedMode() || Planned.Leased) {
+                    // level compactions start on calls for bids and leases only; the wakeup keeps Fresh going
+                    ServePlanned(ctx);
+                    // A bid can be empty because the last space-headroom observation did not leave enough
+                    // budget.  Headroom is refreshed asynchronously by CheckSpace, so a PDisk space event can
+                    // arrive before the VDisk has learned about the newly available budget.  Keep the regular
+                    // wakeup as a retry point instead of leaving an empty bid cached indefinitely.
+                    if (InPlannedMode()) {
+                        NotifyDirty(ctx);
+                    }
+                    ScheduleCompactionWakeup(ctx);
+                } else if (!RunLevelCompactionSelector(ctx)) {
+                    ScheduleCompactionWakeup(ctx);
+                }
             }
             return res;
         }
 
-        void RunLevelCompaction(const TActorContext &ctx, TVector<TOrderedLevelSegmentsPtr> &vec, bool isFullCompaction) {
+        void RunLevelCompaction(const TActorContext &ctx, TVector<TOrderedLevelSegmentsPtr> &vec, bool isFullCompaction,
+                bool planned = false) {
             RTCtx->LevelIndex->SetCompState(TLevelIndexBase::StateCompInProgress);
 
             CompactionWorkingStartTime = ctx.Monotonic();
@@ -343,21 +499,18 @@ namespace NKikimr {
                 lastLsn = Max(lastLsn, seg->GetLastLsn());
             }
 
-            // prepare snapshots
-            std::optional<TBarriersSnapshot> barriersSnap;
-            if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
-                barriersSnap.emplace(HullDs->Barriers->GetIndexSnapshot());
-            }
-            auto levelSnap = RTCtx->LevelIndex->GetIndexSnapshot();
             // set up iterator
             TLevelSliceForwardIterator it(HullDs->HullCtx, vec);
             it.SeekToFirst();
             // set using throttler, enable only for full compaction
             bool useThrottler = isFullCompaction;
+            // The emergency strategy budgets the chunks a job writes, and a new huge slot can take a heap chunk on
+            // top of them: such a job leaves the data it would move there inline, as a planned one does.
+            const bool noNewHugeSlots = CompactionTask->SelectStrategy == NHullComp::ESelectStrategy::Emergency;
 
-            std::unique_ptr<TLevelCompaction> compaction(new TLevelCompaction(HullDs->HullCtx, RTCtx, HugeBlobCtx,
-                MinHugeBlobInBytes, nullptr, nullptr, std::move(barriersSnap), std::move(levelSnap),
-                it, firstLsn, lastLsn, TDuration::Minutes(2), {}, AllowGarbageCollection, useThrottler));
+            std::unique_ptr<TLevelCompaction> compaction(new TLevelCompaction(*HullDs, RTCtx, HugeBlobCtx,
+                MinHugeBlobInBytes, nullptr, nullptr, it, firstLsn, lastLsn, TDuration::Minutes(2), {},
+                AllowGarbageCollection, useThrottler, planned, noNewHugeSlots));
             NActors::TActorId actorId = RunInBatchPool(ctx, compaction.release());
             ActiveActors.Insert(actorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
@@ -443,6 +596,11 @@ namespace NKikimr {
             switch (action) {
                 case NHullComp::ActNothing: {
                     CancelOrReleaseCompactionTokenIfNeeded(ctx);
+                    if (Planned.Leased) {
+                        ReleaseLease(ctx);
+                    } else if (Planned.BidRound) {
+                        SendBid(ctx, nullptr);
+                    }
                     // notify compaction completed
                     FullCompactionState.Compacted(ctx, CompactionTask->FullCompactionInfo);
                     // nothing to merge, try later
@@ -456,7 +614,7 @@ namespace NKikimr {
                         HullDs->HullCtx->VCtx->VDiskLogPrefix);
                     CancelOrReleaseCompactionTokenIfNeeded(ctx);
                     if (CompactionTask->GetHugeBlobsToDelete().Empty() && CompactionTask->GetHugeBlobsAllocated().Empty()
-                            && CompactionTask->GetHugeBlobsAllocatedStripe().Empty()) {
+                            && CompactionTask->GetHugeBlobsAllocatedStripe().Empty() && !HasDeletedSstStripes()) {
                         AccountSelectedStrategy();
                         ApplyCompactionResult(ctx, {}, {}, 0);
                     } else {
@@ -466,7 +624,7 @@ namespace NKikimr {
                         const ui64 cookie = NextPreCompactCookie++;
                         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, "Requesting PreCompact for ActDeleteSsts",
                             {"VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix});
-                        ctx.Send(HullLogCtx->HugeKeeperId, new TEvHugePreCompact, 0, cookie);
+                        ctx.Send(HullLogCtx->HugeKeeperId, NActors::NewEvent<TEvHugePreCompact>(), 0, cookie);
                         PreCompactCallbacks.emplace(cookie, [this, ev](ui64 wId, const TActorContext& ctx) mutable {
                             Y_VERIFY_S(RTCtx->LevelIndex->GetCompState() == TLevelIndexBase::StateWaitPreCompact,
                                 HullDs->HullCtx->VCtx->VDiskLogPrefix);
@@ -474,7 +632,7 @@ namespace NKikimr {
 
                             Y_VERIFY_S(wId, HullDs->HullCtx->VCtx->VDiskLogPrefix);
                             YDB_LOG_DEBUG_CTX(ctx, "Got PreCompactResult for ActDeleteSsts,",
-                                {"#_HullDs->HullCtx->VCtx->VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix},
+                                {"VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix},
                                 {"wId", wId});
                             AccountSelectedStrategy();
                             ApplyCompactionResult(ctx, {}, {}, wId);
@@ -493,6 +651,26 @@ namespace NKikimr {
                     break;
                 }
                 case NHullComp::ActCompactSsts: {
+                    if (Planned.Leased) {
+                        YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "%s: planned level scheduled", PDiskSignatureForHullDbKey<TKey>().ToString().data()));
+                        AccountSelectedStrategy();
+                        RunLevelCompaction(ctx, CompactionTask->CompactSsts.CompactionChains, CompactionTask->IsFullCompaction,
+                            /*planned=*/true);
+                        break;
+                    }
+                    if (InPlannedMode()) {
+                        // it runs once PDisk leases the disk to it, and it is selected again then
+                        if (Planned.BidRound) {
+                            SendBid(ctx, &CompactionTask->Forecast);
+                        } else {
+                            NotifyDirty(ctx);
+                        }
+                        CompactionTask->Clear();
+                        ScheduleCompactionWakeup(ctx);
+                        UpdateStorageRatio(RTCtx->LevelIndex->CurSlice);
+                        break;
+                    }
+
                     // start compaction
                     YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "%s: level scheduled", PDiskSignatureForHullDbKey<TKey>().ToString().data()));
 
@@ -514,7 +692,7 @@ namespace NKikimr {
                         RunLevelCompaction(ctx, CompactionTask->CompactSsts.CompactionChains, CompactionTask->IsFullCompaction);
                     } else {
                         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "%s: requesting compaction token", PDiskSignatureForHullDbKey<TKey>().ToString().data()));
-                        TryStartCompaction(ctx, CompactionTask->MaxRatio);
+                        TryStartCompaction(ctx, CompactionTask->Priority);
                         CompactionTask->Clear();
                         ScheduleCompactionWakeup(ctx);
                         UpdateStorageRatio(RTCtx->LevelIndex->CurSlice);
@@ -534,7 +712,7 @@ namespace NKikimr {
                 case ECompactionTokenState::Acquired:
                 case ECompactionTokenState::InProgress:
                     YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "%s: cancelling or releasing compaction token", PDiskSignatureForHullDbKey<TKey>().ToString().data()));
-                    ctx.Send(MakeBlobStorageCompBrokerID(), new TEvReleaseCompactionToken(
+                    ctx.Send(MakeBlobStorageCompBrokerID(), NActors::NewEvent<TEvReleaseCompactionToken>(
                         Config->BaseInfo.PDiskId, HullLogCtx->VCtx->GroupId, HullLogCtx->VCtx->ShortSelfVDisk, true));
                     CompactionTokenState = ECompactionTokenState::Idle;
                     CompactionToken = 0;
@@ -545,7 +723,7 @@ namespace NKikimr {
             }
         }
 
-        void TryStartCompaction(const TActorContext &ctx, double maxRatio) {
+        void TryStartCompaction(const TActorContext &ctx, TCompactionPriority priority) {
             Y_VERIFY_S(CompactionTokenState == ECompactionTokenState::Idle ||
                        CompactionTokenState == ECompactionTokenState::Requested,
                 HullDs->HullCtx->VCtx->VDiskLogPrefix << " Unexpected compaction token state: " << (int)CompactionTokenState);
@@ -555,10 +733,10 @@ namespace NKikimr {
             }
 
             CompactionTokenState = ECompactionTokenState::Requested;
-            ctx.Send(MakeBlobStorageCompBrokerID(), new TEvCompactionTokenRequest(
-                Config->BaseInfo.PDiskId, HullLogCtx->VCtx->GroupId, HullLogCtx->VCtx->ShortSelfVDisk, maxRatio),
+            ctx.Send(MakeBlobStorageCompBrokerID(), NActors::NewEvent<TEvCompactionTokenRequest>(
+                Config->BaseInfo.PDiskId, HullLogCtx->VCtx->GroupId, HullLogCtx->VCtx->ShortSelfVDisk, priority),
                 IEventHandle::FlagTrackDelivery);
-            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "%s: compaction requested with ratio %f", PDiskSignatureForHullDbKey<TKey>().ToString().data(), maxRatio));
+            YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "%s: compaction requested with priority %s", PDiskSignatureForHullDbKey<TKey>().ToString().data(), priority.ToString().data()));
 
         }
 
@@ -581,7 +759,7 @@ namespace NKikimr {
 
         void Handle(typename TEvCompactionTokenResult::TPtr &ev, const TActorContext &ctx) {
             if (CompactionTokenState == ECompactionTokenState::Idle) {
-                ctx.Send(MakeBlobStorageCompBrokerID(), new TEvReleaseCompactionToken(
+                ctx.Send(MakeBlobStorageCompBrokerID(), NActors::NewEvent<TEvReleaseCompactionToken>(
                     Config->BaseInfo.PDiskId, HullLogCtx->VCtx->GroupId, HullLogCtx->VCtx->ShortSelfVDisk, true));
                 return;
             }
@@ -633,6 +811,18 @@ namespace NKikimr {
                     YDB_LOG_CRIT_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "HUGE BLOBS REMOVAL INCONSISTENCY: ctask# %s level# %s" " calcVec# %s checkVec# %s", CompactionTask->ToString().data(), (level ? "true" : "false"), calcVec.ToString().data(), checkVec.ToString().data()));
                 }
             }
+        }
+
+        bool HasDeletedSstStripes() const {
+            if (CompactionTask->CollectDeletedSsts()) {
+                TLeveledSstsIterator it(&CompactionTask->GetSstsToDelete());
+                for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                    if (!it.Get().SstPtr->HeapStripe.Empty()) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         void ApplyCompactionResult(const TActorContext &ctx, TVector<ui32> chunksAdded, TVector<ui32> reservedChunksLeft,
@@ -725,8 +915,8 @@ namespace NKikimr {
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_CHUNKS,
                 VDISKP(HullDs->HullCtx->VCtx->VDiskLogPrefix, "FORGET: PDiskId# %s ChunksToForget# %s",
                     pdisk.PDiskIdString.data(), FormatList(chunks).data()));
-            TActivationContext::Send(new IEventHandle(pdisk.PDiskId, RTCtx->SkeletonId,
-                new NPDisk::TEvChunkForget(pdisk.Dsk->Owner, pdisk.Dsk->OwnerRound, std::move(chunks))));
+            TActivationContext::Send(IEventHandle::Create(pdisk.PDiskId, RTCtx->SkeletonId,
+                NActors::NewEvent<NPDisk::TEvChunkForget>(pdisk.Dsk->Owner, pdisk.Dsk->OwnerRound, std::move(chunks))));
             chunks.clear(); // released now; whoever looks at them next must see nothing left
         }
 
@@ -742,12 +932,14 @@ namespace NKikimr {
             }
             THullChange *msg = ev->Get();
 
-            if ((!msg->FreedHugeBlobs.Empty() || !msg->AllocatedHugeBlobs.Empty() ||
-                    !msg->AllocatedStripeBlobs.Empty()) && !wId && !msg->Aborted) {
+            // Input SST stripes are added to the removal list in ApplyCompactionResult, not by the worker.
+            // They need a write ID even when the output uses ordinary chunks or the compaction writes nothing.
+            if (!wId && !msg->Aborted && (!msg->FreedHugeBlobs.Empty() || !msg->AllocatedHugeBlobs.Empty() ||
+                    !msg->AllocatedStripeBlobs.Empty() || (!msg->FreshCompaction && HasDeletedSstStripes()))) {
                 const ui64 cookie = NextPreCompactCookie++;
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, "Requesting PreCompact for THullChange",
                     {"VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix});
-                ctx.Send(HullLogCtx->HugeKeeperId, new TEvHugePreCompact, 0, cookie);
+                ctx.Send(HullLogCtx->HugeKeeperId, NActors::NewEvent<TEvHugePreCompact>(), 0, cookie);
                 PreCompactCallbacks.emplace(cookie, [this, ev](ui64 wId, const TActorContext& ctx) mutable {
                     Y_VERIFY_S(wId, HullDs->HullCtx->VCtx->VDiskLogPrefix);
                     YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, "Got PreCompactResult for THullChange,",
@@ -947,13 +1139,14 @@ namespace NKikimr {
         void FinishLevelCompaction(const TActorContext &ctx, bool committed) {
             if (CompactionTokenState == ECompactionTokenState::InProgress) {
                 Y_VERIFY_S(CompactionToken != 0, HullDs->HullCtx->VCtx->VDiskLogPrefix);
-                ctx.Send(MakeBlobStorageCompBrokerID(), new TEvReleaseCompactionToken(
+                ctx.Send(MakeBlobStorageCompBrokerID(), NActors::NewEvent<TEvReleaseCompactionToken>(
                     Config->BaseInfo.PDiskId, HullLogCtx->VCtx->GroupId, HullLogCtx->VCtx->ShortSelfVDisk, CompactionToken));
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx, "%s: compaction token# %" PRIu64 " released", PDiskSignatureForHullDbKey<TKey>().ToString().data(), CompactionToken));
                 CompactionTokenState = ECompactionTokenState::Idle;
                 CompactionToken = 0;
             }
             CompactionWorkingStartTime = TMonotonic();
+            ReleaseLease(ctx); // the leased job is over, whatever it was
             Y_VERIFY_DEBUG_S(RTCtx->LevelIndex->GetCompState() == (committed
                     ? TLevelIndexBase::StateWaitCommit
                     : TLevelIndexBase::StateCompInProgress),
@@ -982,6 +1175,7 @@ namespace NKikimr {
                     FinishLevelCompaction(ctx, true);
                     break;
                 case THullCommitFinished::CommitFresh:
+                    NotifyDirty(ctx);
                     ProcessFreshOnlyCompactQ(ctx);
                     ScheduleCompaction(ctx, FullCompactionState.Enabled());
                     break;
@@ -989,6 +1183,9 @@ namespace NKikimr {
                     AdvanceCommitInProgress = false;
                     break;
                 case THullCommitFinished::CommitReplSst:
+                    // Replication may add a level-0 SST after the last planned bid. Let the arbiter
+                    // re-evaluate this bidder even when no fresh compaction event follows.
+                    NotifyDirty(ctx);
                     break;
                 case THullCommitFinished::CommitSyncSst:
                     break;
@@ -997,10 +1194,10 @@ namespace NKikimr {
             }
 
             // notify skeleton about finished compaction
-            ctx.Send(RTCtx->SkeletonId, new TEvCompactionFinished());
+            ctx.Send(RTCtx->SkeletonId, NActors::NewEvent<TEvCompactionFinished>());
 
             // notify HullLogCutterNotifier
-            ctx.Send(RTCtx->GetLogNotifierActorId(), new TEvents::TEvCompleted());
+            ctx.Send(RTCtx->GetLogNotifierActorId(), NActors::NewEvent<TEvents::TEvCompleted>());
         }
 
         void Handle(NPDisk::TEvCutLog::TPtr &ev, const TActorContext &ctx) {
@@ -1034,7 +1231,7 @@ namespace NKikimr {
             if (!freshCompStarted && !AdvanceCommitInProgress && !moveEntryPointStarted) {
                 // notify HullLogCutterNotifier
                 justNotifyLogCutter = true;
-                ctx.Send(RTCtx->GetLogNotifierActorId(), new TEvents::TEvCompleted());
+                ctx.Send(RTCtx->GetLogNotifierActorId(), NActors::NewEvent<TEvents::TEvCompleted>());
             }
 
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_LOGCUTTER, VDISKP(HullDs->HullCtx->VCtx, "TLevelIndexActor::Handle(NPDisk::TEvCutLog): freshCompStarted# %d" " moveEntryPointStarted# %d justNotifyLogCutter# %d freeUpToLsn# %" PRIu64 " CurEntryPointLsn# %" PRIu64 " PrevEntryPointLsn# %" PRIu64, int(freshCompStarted), int(moveEntryPointStarted), int(justNotifyLogCutter), freeUpToLsn, RTCtx->LevelIndex->CurEntryPointLsn, RTCtx->LevelIndex->PrevEntryPointLsn));
@@ -1062,6 +1259,7 @@ namespace NKikimr {
                 case E::FULL:
                     FullCompactionState.FullCompactionTask(confirmedLsn, AppData()->TimeProvider->Now(), msg->Type, msg->RequestId, ev->Sender,
                         std::move(msg->TablesToCompact), msg->Force);
+                    NotifyDirty(ctx);
                     ScheduleCompaction(ctx);
                     break;
 
@@ -1076,7 +1274,7 @@ namespace NKikimr {
         void ProcessFreshOnlyCompactQ(const TActorContext& ctx) {
             for (; !FreshOnlyCompactQ.empty(); FreshOnlyCompactQ.pop_front()) {
                 if (auto& [lsn, ev] = FreshOnlyCompactQ.front(); RTCtx->LevelIndex->IsWrittenToSstBeforeLsn(lsn)) {
-                    ctx.Send(ev->Sender, new TEvHullCompactResult(ev->Get()->Type, ev->Get()->RequestId), 0, ev->Cookie);
+                    ctx.Send(ev->Sender, NActors::NewEvent<TEvHullCompactResult>(ev->Get()->Type, ev->Get()->RequestId), 0, ev->Cookie);
                 } else {
                     break;
                 }
@@ -1088,18 +1286,20 @@ namespace NKikimr {
             if (CompactionTokenState == ECompactionTokenState::Requested ||
                 CompactionTokenState == ECompactionTokenState::Acquired ||
                 CompactionTokenState == ECompactionTokenState::InProgress) {
-                ctx.Send(MakeBlobStorageCompBrokerID(), new TEvReleaseCompactionToken(
+                ctx.Send(MakeBlobStorageCompBrokerID(), NActors::NewEvent<TEvReleaseCompactionToken>(
                     Config->BaseInfo.PDiskId, HullLogCtx->VCtx->GroupId, HullLogCtx->VCtx->ShortSelfVDisk, true));
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLCOMP, VDISKP(HullDs->HullCtx->VCtx,
                     "Cancelling compaction token request on shutdown; state# %d token# %" PRIu64,
                     static_cast<int>(CompactionTokenState), CompactionToken));
             }
+            ReleaseLease(ctx);
             ActiveActors.KillAndClear(ctx);
             TThis::Die(ctx);
         }
 
-        void HandlePermitGarbageCollection(const TActorContext& /*ctx*/) {
+        void HandlePermitGarbageCollection(const TActorContext& ctx) {
             AllowGarbageCollection = true;
+            NotifyDirty(ctx);
         }
 
         void Handle(TEvMinHugeBlobSizeUpdate::TPtr ev, const TActorContext& /*ctx*/) {
@@ -1122,6 +1322,7 @@ namespace NKikimr {
             HFunc(TEvMinHugeBlobSizeUpdate, Handle)
             HFunc(TEvCompactionTokenResult, Handle)
             HFunc(TEvents::TEvUndelivered, HandleBrokerUndelivered)
+            HFunc(NPDisk::TEvCompactionArbiter, Handle)
         )
 
     public:

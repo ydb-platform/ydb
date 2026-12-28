@@ -1,6 +1,6 @@
 #pragma once
 
-#include "value_type.h"
+#include <ydb/core/formats/arrow/accessor/common/value_type.h>
 
 #include <ydb/core/formats/arrow/accessor/abstract/accessor.h>
 #include <ydb/library/conclusion/result.h>
@@ -36,12 +36,12 @@ struct TParsedJsonPath {
     TSplittedJsonPath Items;
 };
 
-TConclusion<TParsedJsonPath> ParseJsonPath(TJsonPathBuf jsonPath);
+TConclusion<TParsedJsonPath> ParseJsonPathAsSubcolumn(TJsonPathBuf jsonPath);
 
-TConclusionStatus ValidateJsonPath(TJsonPathBuf jsonPath);
+TConclusionStatus ValidateSubcolumnPath(TJsonPathBuf jsonPath);
 
-inline bool IsValidJsonPath(TJsonPathBuf jsonPath) {
-    return ValidateJsonPath(jsonPath).IsSuccess();
+inline bool IsValidSubcolumnPath(TJsonPathBuf jsonPath) {
+    return ValidateSubcolumnPath(jsonPath).IsSuccess();
 }
 
 TString ToSubcolumnName(TStringBuf path);

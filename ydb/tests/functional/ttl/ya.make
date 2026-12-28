@@ -6,12 +6,13 @@ TEST_SRCS(
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 SIZE(MEDIUM)
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 
 DEPENDS(
 )
 
 PEERDIR(
+    ydb/tests/datashard/lib
     ydb/tests/library
     ydb/tests/oss/ydb_sdk_import
     ydb/public/sdk/python
@@ -19,6 +20,6 @@ PEERDIR(
 )
 
 FORK_SUBTESTS()
-FORK_TEST_FILES()
+SPLIT_FACTOR(5)
 
 END()

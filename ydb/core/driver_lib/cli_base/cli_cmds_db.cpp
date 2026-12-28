@@ -177,6 +177,30 @@ public:
     }
 };
 
+class TToolsSchemeExecute final : public TClientCommandSchemaExec {
+public:
+    explicit TToolsSchemeExecute(TClientCommandRootKikimrBase& root)
+        : Root(root)
+    {}
+
+    void Config(TConfig& config) override {
+        TClientCommandSchemaExec::Config(config);
+        Root.AddConnectionOptions(config);
+    }
+
+    void Parse(TConfig& config) override {
+        TClientCommandSchemaExec::Parse(config);
+        Root.ParseConnection(config);
+    }
+
+private:
+    TClientCommandRootKikimrBase& Root;
+};
+
+std::unique_ptr<TClientCommand> CreateToolsSchemeExecute(TClientCommandRootKikimrBase& root) {
+    return std::make_unique<TToolsSchemeExecute>(root);
+}
+
 class TClientCommandSchemaDescribe : public TClientCommand {
 public:
     TClientCommandSchemaDescribe()
@@ -319,8 +343,11 @@ public:
             switch(entry.GetPathType()) {
             case NKikimrSchemeOp::EPathTypeSysView: {
                 const NKikimrSchemeOp::TSysViewDescription& sysView(path.GetSysViewDescription());
-                TString typeNumValue(Sprintf("%lu", sysView.GetType()));
-                TString typeStringValue(NKikimrSysView::ESysViewType_Name(sysView.GetType()));
+                const auto sysViewType = sysView.GetType();
+                TString typeNumValue(ToString(sysViewType));
+                TString typeStringValue = NKikimrSysView::ESysViewType_IsValid(sysViewType)
+                    ? NKikimrSysView::ESysViewType_Name(static_cast<NKikimrSysView::ESysViewType>(sysViewType))
+                    : "UnknownType";
                 PadString(typeNumValue, 10);
                 PadString(typeStringValue, 50);
                 Cout << typeNumValue << typeStringValue << Endl;

@@ -7,6 +7,7 @@
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/http_database_param.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/mon_auth.h>
 #include <ydb/core/base/monitoring_provider.h>
 #include <ydb/core/base/ticket_parser.h>
@@ -14,6 +15,7 @@
 #include <ydb/core/grpc_services/base/http_database_access_verdict.h>
 #include <ydb/core/grpc_services/counters/proxy_counters.h>
 #include <ydb/core/mon/audit/audit.h>
+#include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/protos/mon.pb.h>
 #include <ydb/core/util/wildcard.h>
 
@@ -49,6 +51,16 @@ namespace {
 using namespace NKikimr;
 using NMonitoring::TEvMon;
 
+using TPathNormalizer = std::shared_ptr<const std::function<TString(TStringBuf)>>;
+
+TPathNormalizer MakePathNormalizer(std::shared_ptr<const NPathAliasing::TPathNormalizer> normalizer) {
+    if (!normalizer || !normalizer->HasRules()) {
+        return {};
+    }
+    return std::make_shared<const std::function<TString(TStringBuf)>>(
+        [normalizer = std::move(normalizer)](TStringBuf path) { return normalizer->NormalizePath(path); });
+}
+
 struct TIssueInfo {
     const Ydb::Issue::IssueMessage* Issue = nullptr;
     ui64 Depth = 0;
@@ -65,6 +77,13 @@ TString ExtractMonDatabaseParam(const NHttp::THttpIncomingRequest* request) {
 
 void InitMonHttpIncomingRequest(NHttp::TEvHttpProxy::TEvHttpIncomingRequest* event) {
     event->Database = ExtractMonDatabaseParam(event->Request.Get());
+    if (!event->Database.empty() && HasAppData() && AppData()->FeatureFlags.GetEnableRelativePaths()
+        && AppData()->DomainsInfo && AppData()->DomainsInfo->Domain) {
+        event->Database = PrependDomainIfNeeded("/" + AppData()->DomainsInfo->GetDomain()->Name, event->Database);
+    }
+    if (!event->Database.empty() && event->PathNormalizer && *event->PathNormalizer) {
+        event->Database = (**event->PathNormalizer)(CanonizePath(event->Database));
+    }
 }
 
 void LogAuthorizedHttpRequest(
@@ -199,7 +218,7 @@ void ReplyCsrfError(const TActorContext& ctx, NHttp::TEvHttpProxy::TEvHttpIncomi
     headers.Set("Access-Control-Allow-Headers", "Content-Type,Authorization,Origin,Accept,X-CSRF-Token");
     headers.Set("Access-Control-Allow-Methods", "OPTIONS,GET,POST,PUT,DELETE");
     TString body = R"({"status":"FORBIDDEN","error":"CSRF token mismatch"})";
-    ctx.Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(
+    ctx.Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(
         request->CreateResponse("403", "Forbidden", headers, body)));
 }
 
@@ -210,7 +229,8 @@ IEventHandle* GetRequestAuthAndCheckHandle(
     const TString& database,
     const TString& ticket,
     TString peerName,
-    TString requestId)
+    TString requestId,
+    TString clientCertificate)
 {
     if (requestId.empty()) {
         requestId = CreateGuidAsString();
@@ -220,16 +240,17 @@ IEventHandle* GetRequestAuthAndCheckHandle(
             {"database", database});
     }
 
-    return new NActors::IEventHandle(
+    return NActors::IEventHandle::Create(
         NGRpcService::CreateGRpcRequestProxyId(),
         owner,
-        new NKikimr::NGRpcService::TEvRequestAuthAndCheck(
+        NActors::NewEvent<NKikimr::NGRpcService::TEvHttpRequestAuthAndCheck>(
             database,
             ticket ? TMaybe<TString>(ticket) : Nothing(),
             owner,
             NGRpcService::TAuditMode::Modifying(NGRpcService::TAuditMode::TLogClassConfig::ClusterAdmin),
             std::move(peerName),
-            std::move(requestId)),
+            std::move(requestId),
+            std::move(clientCertificate)),
         IEventHandle::FlagTrackDelivery
     );
 }
@@ -245,14 +266,26 @@ NActors::IEventHandle* SelectAuthorizationScheme(
     TStringBuf authorization = headers["Authorization"];
     TString requestId(headers["x-request-id"]);
     if (!authorization.empty()) {
-        return GetRequestAuthAndCheckHandle(owner, database, TString(authorization), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
+        return GetRequestAuthAndCheckHandle(owner, database, TString(authorization), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId, /* clientCertificate */ {});
     } else if (!ydbSessionId.empty()) {
-        return GetRequestAuthAndCheckHandle(owner, database, TString("Login ") + TString(ydbSessionId), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
+        return GetRequestAuthAndCheckHandle(owner, database, TString("Login ") + TString(ydbSessionId), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId, /* clientCertificate */ {});
     } else if (!request->MTlsClientCertificate.empty()) {
-        return GetRequestAuthAndCheckHandle(owner, database, request->MTlsClientCertificate, NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
+        return GetRequestAuthAndCheckHandle(owner, database, /* ticket */ {}, NMonitoring::NAudit::ExtractRemoteAddress(request), requestId, request->MTlsClientCertificate);
     } else {
         return nullptr;
     }
+}
+
+TString GetRelativeRoot(TStringBuf path) {
+    path = path.Before('?').Before('#');
+    path.SkipPrefix("/");
+    TString root;
+    for (char c : path) {
+        if (c == '/') {
+            root += "../";
+        }
+    }
+    return root;
 }
 
 void MakeJsonErrorReply(NJson::TJsonValue& jsonResponse, TString& message, const NYdb::TStatus& status) {
@@ -328,9 +361,10 @@ NActors::IEventHandle* TMon::DefaultAuthorizer(const NActors::TActorId& owner, N
     return GetRequestAuthAndCheckHandle(
         owner,
         event->Database,
-        "",
+        /* ticket */ {},
         NMonitoring::NAudit::ExtractRemoteAddress(request),
-        TString(NHttp::THeaders(request->Headers)["x-request-id"]));
+        TString(NHttp::THeaders(request->Headers)["x-request-id"]),
+        /* clientCertificate */ {});
 }
 
 // compatibility layer
@@ -516,7 +550,7 @@ public:
     void ReplyWith(NHttp::THttpOutgoingResponsePtr response) {
         response = WithCsrfCookie(Event->Get()->Request, std::move(response));
         AuditCtx.LogOnCompleted(response);
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
     }
 
     void ReplyOptionsAndPassAway() {
@@ -534,7 +568,7 @@ public:
             if (IsMatchesWildcards(requestOrigin, allowOrigin)) {
                 origin = requestOrigin;
             } else {
-                Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(request->CreateResponseBadRequest("Invalid CORS origin")));
+                Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(request->CreateResponseBadRequest("Invalid CORS origin")));
                 return PassAway();
             }
         } else if (requestOrigin) {
@@ -552,7 +586,7 @@ public:
                     "Access-Control-Allow-Methods: OPTIONS,GET,POST,PUT,DELETE\r\n"
                     "Content-Type: " << type << "\r\n"
                     "Connection: keep-alive\r\n\r\n";
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(request->CreateResponseString(response)));
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(request->CreateResponseString(response)));
         PassAway();
     }
 
@@ -654,8 +688,9 @@ public:
             LogAuthorizedHttpRequest(AppData(), ActorMonPage->GrpcProxyCounters, result, *request, Event->Get()->Database);
         }
         TString serializedToken = result && result->UserToken ? result->UserToken->GetSerializedToken() : TString();
-        Send(ActorMonPage->TargetActorId, new NMon::TEvHttpInfo(
-            Container, serializedToken, Event->Get()->Database), IEventHandle::FlagTrackDelivery);
+        auto* requestEvent = NActors::NewEvent<NMon::TEvHttpInfo>(Container, serializedToken, Event->Get()->Database);
+        requestEvent->PathNormalizer = Event->Get()->PathNormalizer;
+        Send(ActorMonPage->TargetActorId, requestEvent, IEventHandle::FlagTrackDelivery);
     }
 
     void HandleUndelivered(TEvents::TEvUndelivered::TPtr&) {
@@ -726,8 +761,9 @@ public:
 // receives all requests for one actor page and converts them to request-actors
 class THttpMonServiceLegacyActor : public TActorBootstrapped<THttpMonServiceLegacyActor> {
 public:
-    THttpMonServiceLegacyActor(TIntrusivePtr<TActorMonPage> actorMonPage)
+    THttpMonServiceLegacyActor(TIntrusivePtr<TActorMonPage> actorMonPage, TPathNormalizer pathNormalizer)
         : ActorMonPage(std::move(actorMonPage))
+        , PathNormalizer(std::move(pathNormalizer))
     {
     }
 
@@ -740,17 +776,28 @@ public:
     }
 
     void Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev) {
+        if (!ev->Get()->PathNormalizer) {
+            ev->Get()->PathNormalizer = PathNormalizer;
+        }
         Register(new THttpMonLegacyActorRequest(std::move(ev), ActorMonPage));
+    }
+
+    void Handle(TEvMon::TEvUpdatePathNormalizer::TPtr& ev) {
+        PathNormalizer = ev->Get()->PathNormalizer;
     }
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NHttp::TEvHttpProxy::TEvHttpIncomingRequest, Handle);
+            hFunc(TEvMon::TEvUpdatePathNormalizer, Handle);
             cFunc(TEvents::TSystem::Poison, PassAway);
         }
     }
 
     TIntrusivePtr<TActorMonPage> ActorMonPage;
+
+private:
+    TPathNormalizer PathNormalizer;
 };
 
 inline TActorId MakeNodeProxyId(ui32 node) {
@@ -814,7 +861,7 @@ public:
         TStringBuilder prefix;
         prefix << "/node/" << TActivationContext::ActorSystem()->NodeId;
         if (request->URL.SkipPrefix(prefix)) {
-            Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(std::move(request)));
+            Send(HttpProxyActorId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(std::move(request)));
             Become(&THttpMonServiceNodeRequest::StateWork);
         } else {
             auto response = std::make_unique<TEvMon::TEvMonitoringResponse>();
@@ -886,13 +933,13 @@ public:
 
     void Handle(NHttp::TEvHttpProxy::TEvRequestCancelled::TPtr& /* ev */) {
         if (CancelSubscriber) {
-            Send(CancelSubscriber->Sender, new NHttp::TEvHttpProxy::TEvRequestCancelled(), 0, CancelSubscriber->Cookie);
+            Send(CancelSubscriber->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRequestCancelled>(), 0, CancelSubscriber->Cookie);
         }
         PassAway();
     }
 
     void PassAway() {
-        Send(OwnerActorId, new TEvMon::TEvCleanupProxy(Address));
+        Send(OwnerActorId, NActors::NewEvent<TEvMon::TEvCleanupProxy>(Address));
         TBase::PassAway();
     }
 
@@ -949,7 +996,7 @@ public:
     }
 
     void Bootstrap() {
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvSubscribeForCancel>(), IEventHandle::FlagTrackDelivery);
         TActorId monServiceNodeProxy = MakeNodeProxyId(NodeId);
         auto request = std::make_unique<TEvMon::TEvMonitoringRequest>();
         request->Record.SetHttpRequest(Event->Get()->Request->AsString());
@@ -974,7 +1021,7 @@ public:
                 reason = "Disconnected";
                 break;
         }
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(Event->Get()->Request->CreateResponseServiceUnavailable(reason)), 0, Event->Cookie);
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(Event->Get()->Request->CreateResponseServiceUnavailable(reason)), 0, Event->Cookie);
         PassAway();
     }
 
@@ -1003,7 +1050,7 @@ public:
                 responseObj = new NHttp::THttpOutgoingResponse(Event->Get()->Request);
                 responseObj->Assign(responseTxt);
             }
-            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(responseObj), 0, Event->Cookie);
+            Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(responseObj), 0, Event->Cookie);
 
             if (responseObj->IsDone()) {
                 return PassAway();
@@ -1026,21 +1073,21 @@ public:
                 endOfData = true;
                 dataChunk->EndOfData = true;
             }
-            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk(dataChunk), 0, Event->Cookie);
+            Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk>(dataChunk), 0, Event->Cookie);
             if (endOfData) {
                 return PassAway();
             }
         } else if (ev->Get()->Record.HasError() && CurrentResponse) {
-            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk(ev->Get()->Record.GetError()), 0, Event->Cookie);
+            Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk>(ev->Get()->Record.GetError()), 0, Event->Cookie);
             return PassAway();
         }
     }
 
     void Disconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& /* ev */) {
         if (CurrentResponse) {
-            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk("NodeDisconnected"), 0, Event->Cookie);
+            Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk>("NodeDisconnected"), 0, Event->Cookie);
         } else {
-            Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(Event->Get()->Request->CreateResponseServiceUnavailable("NodeDisconnected")), 0, Event->Cookie);
+            Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(Event->Get()->Request->CreateResponseServiceUnavailable("NodeDisconnected")), 0, Event->Cookie);
         }
         PassAway();
     }
@@ -1053,7 +1100,7 @@ public:
     }
 
     void PassAway() override {
-        Send(TActivationContext::InterconnectProxy(NodeId), new TEvents::TEvUnsubscribe());
+        Send(TActivationContext::InterconnectProxy(NodeId), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         TBase::PassAway();
     }
 
@@ -1089,7 +1136,7 @@ public:
             Register(new THttpMonServiceMonRequest(std::move(ev), nodeId));
             return;
         }
-        Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(ev->Get()->Request->CreateResponseBadRequest("bad request")), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(ev->Get()->Request->CreateResponseBadRequest("bad request")), 0, ev->Cookie);
     }
 
     static TString GetAddress(const NKikimrMonProto::TSockAddr& addr) {
@@ -1106,7 +1153,7 @@ public:
         auto address = GetAddress(ev->Get()->Record.GetAddress());
         auto itProxy = RequestProxies.find(address);
         if (itProxy != RequestProxies.end()) {
-            Send(itProxy->second, new NHttp::TEvHttpProxy::TEvRequestCancelled());
+            Send(itProxy->second, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRequestCancelled>());
         }
     }
 
@@ -1193,7 +1240,11 @@ public:
     void Bootstrap() {
         InitMonHttpIncomingRequest(Event->Get());
         AuditCtx.InitAudit(Event);
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvSubscribeForCancel>(), IEventHandle::FlagTrackDelivery);
+        if (Fields.AuthMode == TMon::EAuthMode::Disabled && Fields.ExtractDatabaseUserToken && !Event->Get()->Database.empty() &&
+                (CredentialsProvided() || !AppData()->DefaultUserSIDs.empty())) {
+            Fields.AuthMode = TMon::EAuthMode::Relaxed;
+        }
         if (Fields.AuthMode != TMon::EAuthMode::Disabled && Authorizer) {
             NActors::IEventHandle* handle = Authorizer(SelfId(), Event->Get());
             if (handle) {
@@ -1210,7 +1261,7 @@ public:
     void ReplyWith(NHttp::THttpOutgoingResponsePtr response) {
         response = WithCsrfCookie(Event->Get()->Request, std::move(response));
         AuditCtx.LogOnCompleted(response);
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
     }
 
     bool CredentialsProvided() {
@@ -1315,7 +1366,7 @@ public:
 
     void Cancelled() {
         if (CancelSubscriber) {
-            Send(CancelSubscriber->Sender, new NHttp::TEvHttpProxy::TEvRequestCancelled(), 0, CancelSubscriber->Cookie);
+            Send(CancelSubscriber->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRequestCancelled>(), 0, CancelSubscriber->Cookie);
         }
         PassAway();
     }
@@ -1323,6 +1374,10 @@ public:
     void HandleUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == NHttp::TEvHttpProxy::EvSubscribeForCancel) {
             return Cancelled();
+        }
+        if (Fields.AuthMode == TMon::EAuthMode::Relaxed && ev->Get()->SourceType == NKikimr::NGRpcService::TEvHttpRequestAuthAndCheck::EventType) {
+            AuditCtx.LogOnReceived();
+            return SendRequest();
         }
         ReplyWith(Request->CreateResponseServiceUnavailable(
             TStringBuilder() << "Actor is not available"));
@@ -1362,7 +1417,7 @@ public:
             CsrfCookieSet = true;
         }
         AuditCtx.LogOnCompleted(response);
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response), ev->Flags, ev->Cookie);
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response), ev->Flags, ev->Cookie);
         if (endOfData) {
             return PassAway();
         }
@@ -1436,7 +1491,7 @@ public:
     void ReplyWith(NHttp::THttpOutgoingResponsePtr response) {
         response = WithCsrfCookie(Event->Get()->Request, std::move(response));
         AuditCtx.LogOnCompleted(response);
-        Send(Event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+        Send(Event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
     }
 
     bool CredentialsProvided() {
@@ -1572,9 +1627,10 @@ class THttpMonPageService : public TActor<THttpMonPageService> {
     TMon::TRequestAuthorizer Authorizer;
     TVector<TString> AllowedSIDs;
     TMon::EAuthMode AuthMode;
+    TPathNormalizer PathNormalizer;
 
 public:
-THttpMonPageService(const TActorId& httpProxyActorId, TIntrusivePtr<NMonitoring::IMonPage> page,
+THttpMonPageService(const TActorId& httpProxyActorId, TIntrusivePtr<NMonitoring::IMonPage> page, TPathNormalizer pathNormalizer,
     TMon::TRequestAuthorizer authorizer = {}, TVector<TString> allowedSIDs = {},
     TMon::EAuthMode authMode = TMon::EAuthMode::Enforce
 )
@@ -1584,6 +1640,7 @@ THttpMonPageService(const TActorId& httpProxyActorId, TIntrusivePtr<NMonitoring:
         , Authorizer(std::move(authorizer))
         , AllowedSIDs(std::move(allowedSIDs))
         , AuthMode(authMode)
+        , PathNormalizer(std::move(pathNormalizer))
     {
     }
 
@@ -1611,10 +1668,13 @@ THttpMonPageService(const TActorId& httpProxyActorId, TIntrusivePtr<NMonitoring:
                     "Access-Control-Allow-Methods: OPTIONS,GET,POST,PUT,DELETE\r\n"
                     "Content-Type: " << type << "\r\n"
                     "Connection: keep-alive\r\n\r\n";
-        Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(request->CreateResponseString(response)));
+        Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(request->CreateResponseString(response)));
     }
 
     void Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev) {
+        if (!ev->Get()->PathNormalizer) {
+            ev->Get()->PathNormalizer = PathNormalizer;
+        }
         if (ev->Get()->Request->Method == "OPTIONS") {
             return ReplyWithOptions(ev);
         }
@@ -1626,9 +1686,14 @@ THttpMonPageService(const TActorId& httpProxyActorId, TIntrusivePtr<NMonitoring:
         );
     }
 
+    void Handle(TEvMon::TEvUpdatePathNormalizer::TPtr& ev) {
+        PathNormalizer = ev->Get()->PathNormalizer;
+    }
+
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NHttp::TEvHttpProxy::TEvHttpIncomingRequest, Handle);
+            hFunc(TEvMon::TEvUpdatePathNormalizer, Handle);
             cFunc(TEvents::TSystem::Poison, PassAway);
         }
     }
@@ -1643,6 +1708,7 @@ public:
         TVector<TString> allowedSIDs,
         TMon::TRequestAuthorizer authorizer,
         NKikimr::NGRpcService::IGRpcProxyCounters::TPtr grpcProxyCounters,
+        TPathNormalizer pathNormalizer,
         const TString& redirectRoot = {},
         bool needMonLegacyAudit = true)
         : TActor(&THttpMonIndexService::StateWork)
@@ -1653,6 +1719,7 @@ public:
         , GrpcProxyCounters(std::move(grpcProxyCounters))
         , RedirectRoot(redirectRoot)
         , NeedMonLegacyAudit(needMonLegacyAudit)
+        , PathNormalizer(std::move(pathNormalizer))
     {
     }
 
@@ -1680,10 +1747,13 @@ public:
                     "Access-Control-Allow-Methods: OPTIONS,GET,POST,PUT,DELETE\r\n"
                     "Content-Type: " << type << "\r\n"
                     "Connection: keep-alive\r\n\r\n";
-        Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(request->CreateResponseString(response)));
+        Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(request->CreateResponseString(response)));
     }
 
     void Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev) {
+        if (!ev->Get()->PathNormalizer) {
+            ev->Get()->PathNormalizer = PathNormalizer;
+        }
         if (ev->Get()->Request->Method == "OPTIONS") {
             return ReplyWithOptions(ev);
         }
@@ -1700,7 +1770,7 @@ public:
         if (redirect) {
             TStringBuilder response;
             response << "HTTP/1.1 302 Found\r\nLocation: " << RedirectRoot << "\r\n\r\n";
-            Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(ev->Get()->Request->CreateResponseString(response)));
+            Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(ev->Get()->Request->CreateResponseString(response)));
             return;
         }
 
@@ -1725,7 +1795,7 @@ public:
                 }
                 url += '/';
                 response << "HTTP/1.1 302 Found\r\nLocation: " << url << "\r\n\r\n";
-                Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(ev->Get()->Request->CreateResponseString(response)));
+                Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(ev->Get()->Request->CreateResponseString(response)));
                 return;
             }
         }
@@ -1755,13 +1825,18 @@ public:
 
     void Handle(TEvMon::TEvRegisterHandler::TPtr& ev) {
         Handlers[ev->Get()->Fields.Path] = ev->Get()->Fields;
-        Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler(ev->Get()->Fields.Path, SelfId()));
+        Send(HttpProxyActorId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>(ev->Get()->Fields.Path, SelfId()));
+    }
+
+    void Handle(TEvMon::TEvUpdatePathNormalizer::TPtr& ev) {
+        PathNormalizer = ev->Get()->PathNormalizer;
     }
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NHttp::TEvHttpProxy::TEvHttpIncomingRequest, Handle);
             hFunc(TEvMon::TEvRegisterHandler, Handle);
+            hFunc(TEvMon::TEvUpdatePathNormalizer, Handle);
             cFunc(TEvents::TSystem::Poison, PassAway);
         }
     }
@@ -1775,6 +1850,9 @@ public:
     NKikimr::NGRpcService::IGRpcProxyCounters::TPtr GrpcProxyCounters;
     TString RedirectRoot;
     bool NeedMonLegacyAudit;
+
+private:
+    TPathNormalizer PathNormalizer;
 };
 
 class THttpMonPingService : public TActor<THttpMonPingService> {
@@ -1785,7 +1863,7 @@ public:
     }
 
     void Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev) {
-        Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(ev->Get()->Request->CreateResponseOK("ok /ping", "text/plain")));
+        Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(ev->Get()->Request->CreateResponseOK("ok /ping", "text/plain")));
     }
 
     STATEFN(StateWork) {
@@ -1840,6 +1918,10 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
     Y_ABORT_UNLESS(actorSystem);
     TGuard<TMutex> g(Mutex);
     ActorSystem = actorSystem;
+    if (!PathNormalizer) {
+        auto* appData = ActorSystem->AppData<NKikimr::TAppData>();
+        PathNormalizer = MakePathNormalizer(appData ? appData->GetPathNormalizer() : nullptr);
+    }
     if (auto* appData = ActorSystem->AppData<NKikimr::TAppData>()) {
         GrpcProxyCounters = NKikimr::NGRpcService::CreateGRpcProxyCounters(appData->Counters);
     }
@@ -1866,11 +1948,11 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
         TMailboxType::ReadAsFilled,
         executorPool);
     HttpMonServiceActorId = ActorSystem->Register(
-        new THttpMonIndexService(HttpProxyActorId, IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, Config.RedirectMainPageTo),
+        new THttpMonIndexService(HttpProxyActorId, IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, *PathNormalizer, Config.RedirectMainPageTo),
         TMailboxType::ReadAsFilled,
         executorPool);
     HttpAuthMonServiceActorId = ActorSystem->Register(
-        new THttpMonIndexService(HttpMonServiceActorId, IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, Config.RedirectMainPageTo, false),
+        new THttpMonIndexService(HttpMonServiceActorId, IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, *PathNormalizer, Config.RedirectMainPageTo, false),
         TMailboxType::ReadAsFilled,
         executorPool);
     RegisterLwtrace();
@@ -1886,12 +1968,14 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
         countersMonPageServiceActor = new THttpMonPageService(
             HttpProxyActorId,
             CountersMonPage,
+            *PathNormalizer,
             Config.Authorizer,
             GetCountersAllowedSIDs(ActorSystem->AppData<NKikimr::TAppData>()));
     } else {
         countersMonPageServiceActor = new THttpMonPageService(
             HttpProxyActorId,
-            CountersMonPage);
+            CountersMonPage,
+            *PathNormalizer);
     }
     CountersServiceActorId = ActorSystem->Register(countersMonPageServiceActor, TMailboxType::ReadAsFilled, executorPool);
     ActorSystem->RegisterLocalService(CountersServiceActorId, CountersServiceActorId);
@@ -1899,7 +1983,7 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
 
     TStringBuilder workerName;
     workerName << FQDNHostName() << ":" << Config.Port;
-    auto addPort = std::make_unique<NHttp::TEvHttpProxy::TEvAddListeningPort>();
+    auto addPort = NActors::MakeEventUnique<NHttp::TEvHttpProxy::TEvAddListeningPort>();
     addPort->Port = Config.Port;
     addPort->WorkerName = workerName;
     addPort->Address = Config.Address;
@@ -1915,21 +1999,34 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
     std::promise<void> promise;
     std::future<void> future = promise.get_future();
     ActorSystem->Register(new THttpMonInitializator(HttpProxyActorId, std::move(addPort), std::move(promise)));
-    ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler("/", HttpMonServiceActorId));
-    ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler("/node", NodeProxyServiceActorId));
+    ActorSystem->Send(HttpProxyActorId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/", HttpMonServiceActorId));
+    ActorSystem->Send(HttpProxyActorId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/node", NodeProxyServiceActorId));
     if (CountersMonPage) {
-        ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler(TStringBuilder() << "/" << CountersMonPage->GetPath(), CountersServiceActorId));
+        ActorSystem->Send(HttpProxyActorId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>(TStringBuilder() << "/" << CountersMonPage->GetPath(), CountersServiceActorId));
     }
-    ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler("/ping", PingServiceActorId));
+    ActorSystem->Send(HttpProxyActorId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/ping", PingServiceActorId));
     for (auto& pageInfo : ActorMonPages) {
         if (pageInfo.Page) {
             RegisterActorMonPage(pageInfo);
         } else if (pageInfo.Handler) {
-            ActorSystem->Send(HttpMonServiceActorId, new TEvMon::TEvRegisterHandler(pageInfo.Handler.value()));
+            ActorSystem->Send(HttpMonServiceActorId, NActors::NewEvent<TEvMon::TEvRegisterHandler>(pageInfo.Handler.value()));
         }
     }
     ActorMonPages.clear();
     return future;
+}
+
+void TMon::UpdatePathNormalizer(std::shared_ptr<const NKikimr::NPathAliasing::TPathNormalizer> normalizer) {
+    TGuard<TMutex> g(Mutex);
+    PathNormalizer = MakePathNormalizer(std::move(normalizer));
+    if (ActorSystem) {
+        for (const auto& actorId : {HttpMonServiceActorId, HttpAuthMonServiceActorId, CountersServiceActorId}) {
+            ActorSystem->Send(actorId, NActors::NewEvent<TEvMon::TEvUpdatePathNormalizer>(*PathNormalizer));
+        }
+        for (const auto& [path, actorId] : ActorServices) {
+            ActorSystem->Send(actorId, NActors::NewEvent<TEvMon::TEvUpdatePathNormalizer>(*PathNormalizer));
+        }
+    }
 }
 
 void TMon::Stop() {
@@ -1967,10 +2064,10 @@ void TMon::RegisterActorMonPage(const TActorMonPageInfo& pageInfo) {
             ActorSystem->Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
         }
         actorId = ActorSystem->Register(
-            new THttpMonServiceLegacyActor(actorMonPage),
+            new THttpMonServiceLegacyActor(actorMonPage, *PathNormalizer),
             TMailboxType::ReadAsFilled,
             ActorSystem->AppData<NKikimr::TAppData>()->UserPoolId);
-        ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler(pageInfo.Path, actorId));
+        ActorSystem->Send(HttpProxyActorId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>(pageInfo.Path, actorId));
     }
 }
 
@@ -2020,7 +2117,7 @@ NMonitoring::IMonPage* TMon::RegisterCountersPage(const TString& path, const TSt
 void TMon::RegisterActorHandler(const TRegisterHandlerFields& fields) {
     TGuard<TMutex> g(Mutex);
     if (ActorSystem) {
-        ActorSystem->Send(HttpMonServiceActorId, new TEvMon::TEvRegisterHandler(fields));
+        ActorSystem->Send(HttpMonServiceActorId, NActors::NewEvent<TEvMon::TEvRegisterHandler>(fields));
     } else {
         ActorMonPages.emplace_back(TActorMonPageInfo{
             .Handler = fields,

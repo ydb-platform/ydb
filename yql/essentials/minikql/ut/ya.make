@@ -15,6 +15,8 @@ SRCS(
     aligned_page_pool_ut.cpp
     compact_hash_ut.cpp
     mkql_alloc_ut.cpp
+    mkql_function_registry_ut.cpp
+    mkql_mem_info_ut.cpp
     mkql_node_builder_ut.cpp
     mkql_node_cast_ut.cpp
     mkql_node_printer_ut.cpp
@@ -26,6 +28,7 @@ SRCS(
     mkql_type_builder_ut.cpp
     mkql_type_ops_ut.cpp
     mkql_unboxed_value_stream_ut.cpp
+    mkql_core_win_frames_collector_test_helper.cpp
     mkql_core_win_frames_collector_ut_part1.cpp
     mkql_core_win_frames_collector_ut_part2.cpp
     mkql_core_win_frames_collector_ut_part3.cpp
@@ -41,10 +44,17 @@ ADDINCL(
 PEERDIR(
     contrib/libs/apache/arrow
     yql/essentials/minikql/invoke_builtins/llvm16
+    yql/essentials/minikql/datetime
     yql/essentials/parser/pg_wrapper
     yql/essentials/public/udf/service/exception_policy
 )
 
 YQL_LAST_ABI_VERSION()
+
+IF (OS_LINUX AND ARCH_X86_64)
+    DEPENDS(
+        yql/essentials/minikql/codegen/ut/udf
+    )
+ENDIF()
 
 END()

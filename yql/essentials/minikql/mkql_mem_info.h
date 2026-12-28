@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/public/mkql_alloc/memory_usage_api.h>
+
 #include <util/stream/output.h>
 #include <util/string/builder.h>
 #include <util/system/src_location.h>
@@ -21,17 +23,13 @@ using TMkqlLocation = TSourceLocation;
         ::NKikimr::NMiniKQL::Take(MemInfo, (Mem), (Size), Location)
     #define MKQL_MEM_RETURN(MemInfo, Mem, Size) \
         ::NKikimr::NMiniKQL::Return(MemInfo, (Mem), (Size))
-    #define MKQL_MEM_RETURN_PTR(MemInfo, Mem) \
-        ::NKikimr::NMiniKQL::Return(MemInfo, (Mem))
 #else
 
-namespace NKikimr {
-namespace NMiniKQL {
+namespace NKikimr::NMiniKQL {
 
 using TMkqlLocation = int;
 
-} // namespace NMiniKQL
-} // namespace NKikimr
+} // namespace NKikimr::NMiniKQL
 
     #define __MKQL_LOCATION__ 0
     #define MKQL_MEM_TAKE3(MemInfo, Mem, Size) \
@@ -47,9 +45,6 @@ using TMkqlLocation = int;
         Y_UNUSED(MemInfo);                      \
         Y_UNUSED(Mem);                          \
         Y_UNUSED(Size);
-    #define MKQL_MEM_RETURN_PTR(MemInfo, Mem) \
-        Y_UNUSED(MemInfo);                    \
-        Y_UNUSED(Mem);
 #endif
 
 #define GET_MKQL_MEM_TAKE(_1, _2, _3, _4, IMPL, ...) IMPL
@@ -57,7 +52,9 @@ using TMkqlLocation = int;
 
 namespace NKikimr::NMiniKQL {
 
-class TMemoryUsageInfo: public TThrRefBase {
+void ValidateMemoryUsageApi(const TMemoryUsageApiV1& memoryUsageApi);
+
+class TMemoryUsageHolder: public TThrRefBase, public TMemoryUsageApiV1 {
 public:
 #if !defined(NDEBUG)
     using TAllocatorLocation = std::variant<TMkqlLocation, THolder<TBackTrace>>;
@@ -69,8 +66,11 @@ public:
     };
 #endif // NDEBUG
 
-    explicit TMemoryUsageInfo(const TStringBuf& title);
-    ~TMemoryUsageInfo() override;
+    explicit TMemoryUsageHolder(const TStringBuf& title);
+    TMemoryUsageHolder(const TMemoryUsageHolder&) = delete;
+    ~TMemoryUsageHolder() override;
+
+    TMemoryUsageApiV1& GetApi();
 
     void AllowMissing();
     void CheckOnExit(bool check);
@@ -81,10 +81,6 @@ public:
 
 #ifndef NDEBUG
     void Return(const void* mem, ui64 size);
-#endif
-
-#ifndef NDEBUG
-    void Return(const void* mem);
 #endif
 
     i64 GetUsage() const;
@@ -111,43 +107,25 @@ private:
 };
 
 #ifndef NDEBUG
-inline void Take(TMemoryUsageInfo& memInfo, const void* mem, ui64 size, TMkqlLocation location)
-{
-    memInfo.Take(mem, size, location);
+void Take(const TMemoryUsageApiV1& memInfo, const void* mem, ui64 size, TMkqlLocation location);
+void Return(const TMemoryUsageApiV1& memInfo, const void* mem, ui64 size);
+
+inline void Take(const TMemoryUsageApiV1* memInfo, const void* mem, ui64 size, TMkqlLocation location) {
+    Take(*memInfo, mem, size, location);
 }
 
-inline void Take(TMemoryUsageInfo* memInfo, const void* mem, ui64 size, TMkqlLocation location)
-{
-    memInfo->Take(mem, size, location);
+inline void Return(const TMemoryUsageApiV1* memInfo, const void* mem, ui64 size) {
+    Return(*memInfo, mem, size);
 }
 
-inline void Return(TMemoryUsageInfo& memInfo, const void* mem, ui64 size)
-{
-    memInfo.Return(mem, size);
-}
-
-inline void Return(TMemoryUsageInfo* memInfo, const void* mem, ui64 size)
-{
-    memInfo->Return(mem, size);
-}
-
-inline void Return(TMemoryUsageInfo& memInfo, const void* mem)
-{
-    memInfo.Return(mem);
-}
-
-inline void Return(TMemoryUsageInfo* memInfo, const void* mem)
-{
-    memInfo->Return(mem);
-}
 #endif
 
 } // namespace NKikimr::NMiniKQL
 
 template <>
-inline void Out<NKikimr::NMiniKQL::TMemoryUsageInfo>(
+inline void Out<NKikimr::NMiniKQL::TMemoryUsageHolder>(
     IOutputStream& out,
-    const NKikimr::NMiniKQL::TMemoryUsageInfo& value)
+    const NKikimr::NMiniKQL::TMemoryUsageHolder& value)
 {
     value.PrintTo(out);
 }

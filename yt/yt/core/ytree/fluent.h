@@ -634,6 +634,7 @@ public:
 
     NYson::TYsonString GetValue()
     {
+        Writer_.Flush();
         return NYson::TYsonString(Output_.Str(), Type_);
     }
 
@@ -644,7 +645,7 @@ public:
 
 private:
     TStringStream Output_;
-    NYson::TYsonWriter Writer_;
+    NYson::TBufferedYsonWriter Writer_;
     NYson::EYsonType Type_;
 };
 

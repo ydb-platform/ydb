@@ -5,8 +5,9 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <library/cpp/digest/crc32c/crc32c.h>
 
-#define MAX_TOTAL_PARTS 8
-#define MAX_LINES_IN_BLOCK 8
+// EVENODD 8+2 uses p=11, including the imaginary zero row in syndromes.
+static constexpr ui32 MaxPrime = 11;
+static constexpr size_t MaxBlockSize = (NKikimr::TErasureType::MaxTotalParts - 2) * (MaxPrime - 1) * sizeof(ui64);
 
 #define IS_VERBOSE 0
 #define IS_TRACE 0
@@ -65,6 +66,7 @@ const char *TErasureType::ErasureSpeciesToStr(TErasureType::EErasureSpecies es) 
         case Erasure4Plus3Block:    return "4Plus3Block";
         case Erasure3Plus3Block:    return "3Plus3Block";
         case ErasureMirror3of4:     return "ErasureMirror3of4";
+        case Erasure8Plus2Block:    return "8Plus2Block";
         default:                    return "UNKNOWN";
     }
 }
@@ -77,13 +79,14 @@ struct TErasureParameters {
 };
 
 const TErasureParameters& GetErasureParameters(TErasureType::EErasureSpecies species) {
-    static constexpr std::array<TErasureParameters, 6> ErasureParameters = {
+    static constexpr std::array<TErasureParameters, 7> ErasureParameters = {
         TErasureParameters{TErasureType::ErasureMirror, 1, 0, 1},
         TErasureParameters{TErasureType::ErasureParityBlock, 4, 2, 5},
         TErasureParameters{TErasureType::ErasureMirror, 1, 2, 1},
         TErasureParameters{TErasureType::ErasureParityBlock, 4, 3, 5},
         TErasureParameters{TErasureType::ErasureParityBlock, 3, 3, 3},
-        TErasureParameters{TErasureType::ErasureMirror, 1, 2, 1}
+        TErasureParameters{TErasureType::ErasureMirror, 1, 2, 1},
+        TErasureParameters{TErasureType::ErasureParityBlock, 8, 2, 11}
     };
 
     switch (species) {
@@ -99,6 +102,8 @@ const TErasureParameters& GetErasureParameters(TErasureType::EErasureSpecies spe
             return ErasureParameters[4];
         case TErasureType::EErasureSpecies::ErasureMirror3of4:
             return ErasureParameters[5];
+        case TErasureType::EErasureSpecies::Erasure8Plus2Block:
+            return ErasureParameters[6];
     }
 
     Y_ABORT("Unknown erasure species = %d", static_cast<int>(species));
@@ -121,7 +126,7 @@ bool CheckCrcAtTheEnd(TErasureType::ECrcMode crcMode, const TContiguousSpan& buf
         if (buf.size() == 0) {
                 return true;
         } else {
-            Y_ABORT_UNLESS(buf.size() > sizeof(ui32), "Error in CheckWholeBlobCrc: blob part size# %" PRIu64
+            Y_ABORT_UNLESS(buf.size() >= sizeof(ui32), "Error in CheckWholeBlobCrc: blob part size# %" PRIu64
                     " is less then crcSize# %" PRIu64, (ui64)buf.size(), (ui64)sizeof(ui32));
             ui32 crc = Crc32c(buf.data(), buf.size() - sizeof(ui32));
             ui32 expectedCrc = ReadUnaligned<ui32>(buf.data() + buf.size() - sizeof(ui32));
@@ -139,7 +144,7 @@ bool CheckCrcAtTheEnd(TErasureType::ECrcMode crcMode, const TRope& rope) {
             if (rope.IsEmpty()) {
                 return true;
             } else {
-                Y_ABORT_UNLESS(rope.size() > sizeof(ui32), "Error in CheckWholeBlobCrc: blob part size# %" PRIu64
+                Y_ABORT_UNLESS(rope.size() >= sizeof(ui32), "Error in CheckWholeBlobCrc: blob part size# %" PRIu64
                         " is less then crcSize# %" PRIu64, (ui64)rope.size(), (ui64)sizeof(ui32));
 
                 size_t bytesRemain = rope.size() - sizeof(ui32);
@@ -192,7 +197,7 @@ public:
     ui32 Prime;
     TErasureType::ECrcMode CrcMode;
 
-    using TBufferDataPart = TStackVec<ui64*, MAX_TOTAL_PARTS>;
+    using TBufferDataPart = TStackVec<ui64*, TErasureType::MaxTotalParts>;
     TBufferDataPart BufferDataPart;
     char *Data;
 
@@ -225,6 +230,7 @@ public:
         TailSize = (ui32)(DataSize % BlockSize);
 
         Prime = type.Prime();
+        Y_DEBUG_ABORT_UNLESS(TotalParts <= TErasureType::MaxTotalParts && Prime <= MaxPrime && BlockSize <= MaxBlockSize);
         CrcMode = crcMode;
 
         Data = nullptr;
@@ -302,7 +308,7 @@ public:
         // Use the remaining parts to fill in the last block
         // Write the tail of the data
         if (TailSize) {
-            char lastBlockSource[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlockSource[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             PrepareLastBlockData<isStripe>(lastBlockSource, bufferDataPart);
 
@@ -355,9 +361,12 @@ public:
 
 
     template <bool isStripe, bool isFromDataParts>
-    void EoSplitWhole(char *data, TBufferDataPart &bufferDataPart, TDataPartSet &outPartSet, ui64 writePosition, ui64 firstBlock, ui64 lastBlock) {
+    void EoSplitWhole(char *data, TBufferDataPart &bufferDataPart, TDataPartSet &outPartSet,
+            ui64 writePosition, ui64 firstBlock, ui64 lastBlock, ui32 parityOutputMask) {
         const ui32 lastPartIdx = DataParts + 1;
         const ui32 m = Prime;
+        const bool writeFirstParity = parityOutputMask & (1u << DataParts);
+        const bool writeSecondParity = parityOutputMask & (1u << lastPartIdx);
         for (ui64 blockIdx = firstBlock; blockIdx != lastBlock; ++blockIdx) {
 
 #define IN_EL_STRIPE(row, column) *((ui64*)data + (blockIdx * LineCount + (row)) * DataParts + (column))
@@ -384,32 +393,42 @@ public:
             }
             for (ui32 l = 0; l < LineCount; ++l) {
                 ui64 sourceData = IN_EL(l, 0);
-                OUT_M1(l) = adj ^ sourceData;
-                OUT_M(l) = sourceData;
+                if (writeSecondParity) {
+                    OUT_M1(l) = adj ^ sourceData;
+                }
+                if (writeFirstParity) {
+                    OUT_M(l) = sourceData;
+                }
                 if (!isFromDataParts) {
                     OUT_EL(l, 0) = sourceData;
                 }
             }
-            for (ui32 t = 1; t < DataParts; ++t) {
-                for (ui32 l = 0; l < LineCount; ++l) {
-                    ui64 sourceData = IN_EL(l, t);
-                    OUT_M(l) ^= sourceData;
-                    if (!isFromDataParts) {
-                        OUT_EL(l, t) = sourceData;
+            if (writeFirstParity || !isFromDataParts) {
+                for (ui32 t = 1; t < DataParts; ++t) {
+                    for (ui32 l = 0; l < LineCount; ++l) {
+                        ui64 sourceData = IN_EL(l, t);
+                        if (writeFirstParity) {
+                            OUT_M(l) ^= sourceData;
+                            VERBOSE_COUT("OUT_M(" << l << ") = " << DebugFormatBits(OUT_M(l)) << Endl);
+                        }
+                        if (!isFromDataParts) {
+                            OUT_EL(l, t) = sourceData;
+                        }
                     }
-                    VERBOSE_COUT("OUT_M(" << l << ") = " << DebugFormatBits(OUT_M(l)) << Endl);
                 }
             }
-            for (ui32 t = 1; t < DataParts; ++t) {
-                for (ui32 l = 0; l < LineCount - t; ++l) {
-                    ui32 row = l + t;
-                    OUT_M1(row) ^= IN_EL(l, t);
-                    VERBOSE_COUT(DebugFormatBits(IN_EL(row, t)) << Endl);
-                }
-                for (ui32 l = LineCount - t + 1; l < LineCount; ++l) {
-                    ui32 row = l + t - m;
-                    OUT_M1(row) ^= IN_EL(l, t);
-                    VERBOSE_COUT(DebugFormatBits(IN_EL(row, t)) << Endl);
+            if (writeSecondParity) {
+                for (ui32 t = 1; t < DataParts; ++t) {
+                    for (ui32 l = 0; l < LineCount - t; ++l) {
+                        ui32 row = l + t;
+                        OUT_M1(row) ^= IN_EL(l, t);
+                        VERBOSE_COUT(DebugFormatBits(IN_EL(row, t)) << Endl);
+                    }
+                    for (ui32 l = LineCount - t + 1; l < LineCount; ++l) {
+                        ui32 row = l + t - m;
+                        OUT_M1(row) ^= IN_EL(l, t);
+                        VERBOSE_COUT(DebugFormatBits(IN_EL(row, t)) << Endl);
+                    }
                 }
             }
             VERBOSE_COUT_BLOCK(true, OUT_EL, OUT_EL, OUT_M, OUT_M1);
@@ -559,7 +578,7 @@ public:
         // Use the remaining parts to fill in the last block
         // Write the tail of the data
         if (TailSize) {
-            char lastBlockSource[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlockSource[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             if (!isFromDataParts) {
                 PrepareLastBlockData<isStripe>(lastBlockSource, bufferDataPart);
@@ -570,7 +589,7 @@ public:
     }
 
     template <bool isStripe, bool isFromDataParts, bool isIncremental = false>
-    void EoSplit(TDataPartSet &outPartSet) {
+    void EoSplit(TDataPartSet &outPartSet, ui32 parityOutputMask) {
         ui64 readPosition = isIncremental? ColumnSize * outPartSet.CurBlockIdx: 0;
         ui64 firstBlock = isIncremental? outPartSet.CurBlockIdx: 0;
         ui64 lastBlock = isIncremental? Min(WholeBlocks, firstBlock + IncrementalSplitMaxBlocks): WholeBlocks;
@@ -589,19 +608,20 @@ public:
                 << " fullDataSize# " << outPartSet.FullDataSize
                 << Endl);
         // Use all whole columns of all the parts
-        EoSplitWhole<isStripe, isFromDataParts>(Data, BufferDataPart, outPartSet, readPosition, firstBlock, lastBlock);
+        EoSplitWhole<isStripe, isFromDataParts>(Data, BufferDataPart, outPartSet,
+                                                readPosition, firstBlock, lastBlock, parityOutputMask);
 
         // Use the remaining parts to fill in the last block
         // Write the tail of the data
         if (hasTail && outPartSet.IsSplitDone()) {
-            char lastBlockSource[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlockSource[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             if (!isFromDataParts) {
                 PrepareLastBlockData<isStripe>(lastBlockSource, bufferDataPart);
             }
 
             EoSplitWhole<isStripe, isFromDataParts>(lastBlockSource, bufferDataPart, outPartSet,
-                    WholeBlocks * ColumnSize, 0, 1);
+                                                    WholeBlocks * ColumnSize, 0, 1, parityOutputMask);
         }
     }
 
@@ -778,7 +798,7 @@ public:
         // Read the tail of the data
         if (TailSize && (partSet.Parts[presentPartIdx].Size + readPosition > WholeBlocks * ColumnSize)) {
             TRACE("EoDiagonalRestorePart tail" << Endl);
-            char lastBlock[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlock[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             PrepareLastBlockPointers<isStripe>(lastBlock, bufferDataPart);
 
@@ -830,9 +850,9 @@ public:
             adj1 = adj0 ^ adj1;
             adj2 = adj0 ^ adj2;
             // 2) Syndrome calculation
-            ui64 s0[MAX_LINES_IN_BLOCK];
-            ui64 s1[MAX_LINES_IN_BLOCK];
-            ui64 s2[MAX_LINES_IN_BLOCK];
+            ui64 s0[MaxPrime];
+            ui64 s1[MaxPrime];
+            ui64 s2[MaxPrime];
             ui32 row;
             for (ui32 i = 0; i < LineCount; ++i) {
                 s0[i] = IN_M(i);
@@ -934,8 +954,8 @@ public:
             }
             VERBOSE_COUT("adj12# " << DebugFormatBits(adj12) << Endl);
             // 2) Syndrome calculation
-            ui64 s1[MAX_LINES_IN_BLOCK];
-            ui64 s2[MAX_LINES_IN_BLOCK];
+            ui64 s1[MaxPrime];
+            ui64 s2[MaxPrime];
             //ui32 row_adj;
             for (ui32 i = 0; i < LineCount; ++i) {
                 IN_M(i) = 0;
@@ -1015,7 +1035,7 @@ public:
             VERBOSE_COUT_BLOCK(true, IN_EL, IN_EL, IN_M, IN_M12);
             // compute diagonal partiy s
             ui64 s = 0;
-            ui64 s0[MAX_LINES_IN_BLOCK];
+            ui64 s0[MaxPrime];
             for (ui32 l = 0; l < LineCount; ++l) {
                 ui64 tmp = IN_M(l);
                 s0[l] = tmp;
@@ -1039,7 +1059,7 @@ public:
             }
 
             // compute diagonal syndromes s1
-            ui64 s1[MAX_LINES_IN_BLOCK];
+            ui64 s1[MaxPrime];
             for (ui32 u = 0; u < m; ++u) {
                 s1[u] = s;
                 VERBOSE_COUT("S1 = s = " << DebugFormatBits(s1[u]) << Endl);
@@ -1145,7 +1165,7 @@ public:
                     partSet, 0ull, WholeBlocks, missingDataPartIdxA, missingDataPartIdxB);
 
         if (TailSize) {
-            char lastBlockSource[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlockSource[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             PrepareLastBlockPointers<isStripe>(lastBlockSource, bufferDataPart);
 
@@ -1177,7 +1197,7 @@ public:
                     partSet, 0ull, WholeBlocks, missingDataPartIdxA, missingDataPartIdxB, missingDataPartIdxC);
 
         if (TailSize) {
-            char lastBlockSource[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlockSource[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             PrepareLastBlockPointers<isStripe>(lastBlockSource, bufferDataPart);
 
@@ -1223,7 +1243,7 @@ public:
 
         if (TailSize && (partSet.Parts[presentPartIdx].Size + readPosition > WholeBlocks * ColumnSize)) {
             TRACE("EoMainRestoreParts restore tail" << Endl);
-            char lastBlockSource[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlockSource[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             PrepareLastBlockPointers<isStripe>(lastBlockSource, bufferDataPart);
 
@@ -1343,7 +1363,7 @@ public:
 
         if (TailSize && (partSet.Parts[presentPartIdx].Size + readPosition > WholeBlocks * ColumnSize)) {
             TRACE("Restore tail, restoreFullData# " << restoreFullData << " restoreParts# " << restoreParts << Endl);
-            char lastBlockSource[MAX_TOTAL_PARTS * (MAX_TOTAL_PARTS - 2) * sizeof(ui64)] = {};
+            alignas(ui64) char lastBlockSource[MaxBlockSize] = {};
             TBufferDataPart bufferDataPart;
             PrepareLastBlockPointers<isStripe>(lastBlockSource, bufferDataPart);
 
@@ -1446,7 +1466,7 @@ void EoBlockSplit(TErasureType::ECrcMode crcMode, const TErasureType &type, TRop
         outPartSet.MemoryConsumed = p.TotalParts * outPartSet.Parts[0].MemoryConsumed();
     }
 
-    p.EoSplit<isStripe, false, true>(outPartSet);
+    p.EoSplit<isStripe, false, true>(outPartSet, 0b11u << p.DataParts);
 
     // Finalize if split has been done to completion
     if (outPartSet.IsSplitDone()) {
@@ -1579,7 +1599,7 @@ void EoBlockRestore(TErasureType::ECrcMode crcMode, const TErasureType &type, TD
             }
             p.XorRestorePart<isStripe, true, false, false>(partSet, missingDataPartIdxA);
             TRACE("case# f1 split" << Endl);
-            p.EoSplit<isStripe, true>(partSet);
+            p.EoSplit<isStripe, true>(partSet, 1u << missingDataPartIdxB);
             p.PadAndCrcPart(partSet, missingDataPartIdxA);
             p.PadAndCrcPart(partSet, missingDataPartIdxB);
         } else {
@@ -1591,7 +1611,7 @@ void EoBlockRestore(TErasureType::ECrcMode crcMode, const TErasureType &type, TD
                 // The (d2a) or (f2a) case with full data and parts needed
                 TRACE("case# d2a f2a" << Endl);
                 VERBOSE_COUT(__LINE__ << " of " << __FILE__ << Endl);
-                p.EoSplit<isStripe, true>(partSet);
+                p.EoSplit<isStripe, true>(partSet, 1u << missingDataPartIdxB);
                 p.PadAndCrcPart(partSet, missingDataPartIdxB);
             }
             if (restoreParts) {
@@ -1635,7 +1655,7 @@ void EoBlockRestore(TErasureType::ECrcMode crcMode, const TErasureType &type, TD
         if (restoreParts) {
             TRACE(__LINE__ << Endl);
             VERBOSE_COUT(__LINE__ << " of " << __FILE__ << Endl);
-            p.EoSplit<isStripe, true>(partSet);
+            p.EoSplit<isStripe, true>(partSet, 1u << missingDataPartIdxA);
             p.PadAndCrcPart(partSet, missingDataPartIdxA);
         }
         return;
@@ -1957,6 +1977,7 @@ void XorBlockRestore(TErasureType::ECrcMode crcMode, const TErasureType &type, T
 const std::unordered_map<TErasureType::EErasureSpecies, TString> TErasureType::ErasureNames{{
     {TErasureType::EErasureSpecies::ErasureNone, "none"},
     {TErasureType::EErasureSpecies::Erasure4Plus2Block ,"block-4-2"},
+    {TErasureType::EErasureSpecies::Erasure8Plus2Block ,"block-8-2"},
     {TErasureType::EErasureSpecies::ErasureMirror3dc ,"mirror-3-dc"},
     {TErasureType::EErasureSpecies::Erasure4Plus3Block ,"block-4-3"},
     // {TErasureType::EErasureSpecies::Erasure3Plus3Block ,"block-3-3"},
@@ -2952,7 +2973,7 @@ void TErasureType::RestoreData(ECrcMode crcMode, TDataPartSet& partSet, bool res
             << " while expected " << (erasure.DataParts + erasure.ParityParts);
     }
     Y_DEBUG_ABORT_UNLESS(restoreFullData || restoreParts);
-    Y_DEBUG_ABORT_UNLESS(erasure.Prime <= MAX_LINES_IN_BLOCK);
+    Y_DEBUG_ABORT_UNLESS(erasure.Prime <= MaxPrime);
     switch (erasure.ErasureFamily) {
         case TErasureType::ErasureMirror:
             if (restoreParts) {

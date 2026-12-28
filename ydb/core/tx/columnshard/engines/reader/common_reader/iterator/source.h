@@ -22,8 +22,6 @@
 #include <library/cpp/lwtrace/shuttle.h>
 #include <util/string/join.h>
 
-#include <atomic>
-
 namespace NKikimr::NOlap {
 class IDataReader;
 }
@@ -33,6 +31,7 @@ namespace NKikimr::NOlap::NReader::NCommon {
 using TPKSortPermutation = std::vector<ui64>;
 
 class TFetchingScriptCursor;
+class TDataSourceLease;
 
 class TExecutionContext {
 private:
@@ -45,64 +44,26 @@ private:
 
     std::optional<TFetchingScriptCursor> CursorStep;
 
-private:
-    struct TPrevNodeState {
-        ui32 NodeId = 0;
-        NArrow::NSSA::IResourceProcessor::EExecutionResult Result = NArrow::NSSA::IResourceProcessor::EExecutionResult::Success;
-        bool Failed = false;
-        bool Defined = false;
-    };
-
-    static_assert(std::atomic<TPrevNodeState>::is_always_lock_free);
-
-    // Prev-node tracing state is written by every finished program-step frame; a continuation frame may
-    // still be unwinding concurrently (issue #49169), so mutable TStrings are not allowed here. The
-    // whole state fits into one lock-free atomic struct; the category name is resolved on read through
-    // the immutable compiled graph.
-    TString StartCategoryName;
-    std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph> Program;
-    std::atomic<TPrevNodeState> PrevNode = {};
-
-    TString RenderCategoryName(const TPrevNodeState& state) const {
-        if (!state.Defined) {
-            return StartCategoryName;
-        }
-        AFL_VERIFY(Program);
-        auto it = Program->GetNodes().find(state.NodeId);
-        AFL_VERIFY(it != Program->GetNodes().end())("node_id", state.NodeId);
-        return it->second->GetProcessor()->GetSignalCategoryName();
-    }
-
 public:
-    void SetStartCategoryName(TString&& name) {
-        StartCategoryName = std::move(name);
-    }
-
-    void SetPrevNodeTracing(const ui32 nodeId, const TConclusion<NArrow::NSSA::IResourceProcessor::EExecutionResult>& conclusion) {
-        PrevNode.store(TPrevNodeState{ .NodeId = nodeId,
-                           .Result = conclusion.IsFail() ? NArrow::NSSA::IResourceProcessor::EExecutionResult::Success : *conclusion,
-                           .Failed = conclusion.IsFail(),
-                           .Defined = true }, std::memory_order_release);
-    }
-
-    TString GetPrevCategoryName() const {
-        return RenderCategoryName(PrevNode.load(std::memory_order_acquire));
-    }
-
     struct TPrevNodeTracing {
         TString CategoryName;
         TString ExecutionResult;
     };
 
-    // CategoryName/ExecutionResult are coupled only in the program-step transition tracing; a single
-    // load keeps the pair consistent.
-    TPrevNodeTracing GetPrevNodeTracing() const {
-        const TPrevNodeState state = PrevNode.load(std::memory_order_acquire);
-        TString executionResult;
-        if (state.Defined) {
-            executionResult = state.Failed ? "Fail" : ::ToString(state.Result);
-        }
-        return TPrevNodeTracing{ .CategoryName = RenderCategoryName(state), .ExecutionResult = std::move(executionResult) };
+private:
+    TPrevNodeTracing PrevNode;
+
+public:
+    void SetPrevNodeTracing(const TString& categoryName, const TString& executionResult) {
+        PrevNode = TPrevNodeTracing{ .CategoryName = categoryName, .ExecutionResult = executionResult };
+    }
+
+    const TString& GetPrevCategoryName() const {
+        return PrevNode.CategoryName;
+    }
+
+    const TPrevNodeTracing& GetPrevNodeTracing() const {
+        return PrevNode;
     }
 
     void OnStartProgramStepExecution(const ui32 nodeId, const std::shared_ptr<TFetchingStepSignals>& signals);
@@ -113,7 +74,7 @@ public:
         OnFinishProgramStepExecution();
     }
 
-    void Start(const std::shared_ptr<IDataSource>& source, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program,
+    [[nodiscard]] TConclusionStatus Start(IDataSource& source, const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& program,
         const TFetchingScriptCursor& step);
 
     void Stop();
@@ -124,14 +85,6 @@ public:
 
     bool HasProgramIterator() const {
         return !!ProgramIterator;
-    }
-
-    bool HasExecutionVisitor() const {
-        return !!ExecutionVisitor;
-    }
-
-    std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TExecutionVisitor> GetExecutionVisitorOptional() const {
-        return ExecutionVisitor;
     }
 
     void SetProgramIterator(const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph::TIterator>& it,
@@ -157,6 +110,12 @@ public:
     };
 
 private:
+    struct TPendingStepWait {
+        TMonotonic StartedAt;
+        TString Name;
+        NColumnShard::EMetastepKind Kind;
+    };
+
     TAtomic SyncSectionFlag = 1;
     YDB_READONLY(EType, Type, EType::Undefined);
     ui32 SourceIdx = 0;
@@ -166,6 +125,8 @@ private:
     YDB_READONLY(TSnapshot, RecordSnapshotMin, TSnapshot::Zero());
     YDB_READONLY(TSnapshot, RecordSnapshotMax, TSnapshot::Zero());
     YDB_READONLY_DEF(std::shared_ptr<TSpecialReadContext>, Context);
+    YDB_READONLY_DEF(std::unique_ptr<NColumnShard::TMetastepCounters>, StepCounters);
+    std::optional<TPendingStepWait> PendingStepWait;
     std::optional<ui32> RecordsCountImpl;
     YDB_READONLY_DEF(std::optional<ui64>, ShardingVersionOptional);
     YDB_READONLY(bool, HasDeletions, false);
@@ -190,25 +151,27 @@ private:
     bool InFlightReleasedFlag = false;
     TAtomic SourceFinishedSafeFlag = 0;
     TAtomic StageResultBuiltFlag = 0;
-    virtual void DoOnSourceFetchingFinishedSafe(IDataReader& owner, const std::shared_ptr<IDataSource>& sourcePtr) = 0;
-    virtual void DoBuildStageResult(const std::shared_ptr<IDataSource>& sourcePtr) = 0;
-    virtual void DoOnEmptyStageData(const std::shared_ptr<NCommon::IDataSource>& sourcePtr) = 0;
+    virtual void DoOnSourceFetchingFinishedSafe(IDataReader& owner, std::unique_ptr<TDataSourceLease> self) = 0;
+    virtual void DoBuildStageResult() = 0;
+    virtual void DoOnEmptyStageData() = 0;
 
-    virtual TConclusion<bool> DoStartFetchImpl(
+    virtual TConclusion<TExecutionResult> DoStartFetchImpl(
         const NArrow::NSSA::TProcessorContext& context, const std::vector<std::shared_ptr<IKernelFetchLogic>>& fetchersExt) = 0;
 
-    virtual TConclusion<bool> DoStartFetch(const NArrow::NSSA::TProcessorContext& context,
+    virtual TConclusion<TExecutionResult> DoStartFetch(const NArrow::NSSA::TProcessorContext& context,
         const std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>& fetchersExt) override final;
 
-    virtual bool DoStartFetchingColumns(
-        const std::shared_ptr<IDataSource>& sourcePtr, const TFetchingScriptCursor& step, const TColumnsSetIds& columns) = 0;
-    virtual void DoAssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) = 0;
+    virtual TExecutionResult DoStartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) = 0;
+    virtual void DoAssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential, NColumnShard::TAssembleDetails* assemblerStats) = 0;
 
     std::optional<NEvLog::TLogsThread> Events;
     std::unique_ptr<TFetchedData> StageData;
     std::shared_ptr<TPortionDataAccessor> Accessor;
 
 protected:
+    virtual TConclusionStatus DoApplyPendingFetcher(const NArrow::NSSA::TProcessorContext& context, const ui32 entityId) override;
+
     std::vector<std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>> ResourceGuards;
     NLWTrace::TOrbit DataSourceOrbit;
     TMonotonic LastProbeTimestamp;
@@ -221,6 +184,11 @@ protected:
     virtual ui32 GetRecordsCountVirtual() const;
 
 public:
+    void StartStepWait(const IFetchingStep& step);
+    void FinishStepWait();
+    void FlushStepStats();
+    std::optional<NColumnShard::TScanStats> TakeResultStats();
+
     ui64 GetReservedMemory() const;
 
     TDuration GetAndResetWaitDuration() {
@@ -258,34 +226,28 @@ public:
                                 : GetStageResult().GetBatch()->num_rows();
     }
 
-    NO_SANITIZE_THREAD
     void AddExecutionDuration(const TDuration d) {
         TotalExecutionDuration += d;
     }
 
-    NO_SANITIZE_THREAD
     void AddBytesRead(const ui64 bytes) {
         TotalBytesRead += bytes;
     }
 
     void OnStartProcessing();
 
-    NO_SANITIZE_THREAD
     TDuration GetTotalDuration() const {
         return SourceCreatedTimestamp ? (TMonotonic::Now() - SourceCreatedTimestamp) : TDuration::Zero();
     }
 
-    NO_SANITIZE_THREAD
     TDuration GetTotalExecutionDuration() const {
         return TotalExecutionDuration;
     }
 
-    NO_SANITIZE_THREAD
     ui64 GetTotalBytesRead() const {
         return TotalBytesRead;
     }
 
-    NO_SANITIZE_THREAD
     ui64 ExtractTotalBytesRead() {
         const ui64 result = TotalBytesRead;
         TotalBytesRead = 0;
@@ -312,13 +274,15 @@ public:
 
     template <class T>
     const T* GetAs() const {
-        AFL_VERIFY(T::CheckTypeCast(Type))("type", Type);
+        YDB_LOG_VERIFY(T::CheckTypeCast(Type),
+            {"type", Type});
         return static_cast<const T*>(this);
     }
 
     template <class T>
     T* MutableAs() {
-        AFL_VERIFY(T::CheckTypeCast(Type))("type", Type);
+        YDB_LOG_VERIFY(T::CheckTypeCast(Type),
+            {"type", Type});
         return static_cast<T*>(this);
     }
 
@@ -387,6 +351,8 @@ public:
 
     virtual TString GetEntityStorageId(const ui32 /*entityId*/) const;
 
+    virtual TString GetIndexStorageId(const ui32 /*indexId*/) const;
+
     virtual TBlobRange RestoreBlobRange(const TBlobRangeLink16& /*rangeLink*/) const;
 
     IDataSource(const EType type, const ui32 sourceIdx, const std::shared_ptr<TSpecialReadContext>& context, const bool isConflicting,
@@ -430,10 +396,14 @@ public:
     virtual ui64 GetColumnRawBytes(const std::set<ui32>& columnIds) const = 0;
     virtual ui64 GetColumnBlobBytes(const std::set<ui32>& columnsIds) const = 0;
 
-    void AssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential = false);
+    static ui64 GetAbsentColumnsRawBytes(const TPortionDataAccessor& accessor, const ISnapshotSchema& sourceSchema,
+        const ISnapshotSchema& resultSchema, const std::set<ui32>& columnIds);
 
-    bool StartFetchingColumns(const std::shared_ptr<IDataSource>& sourcePtr, const TFetchingScriptCursor& step, const TColumnsSetIds& columns) {
-        return DoStartFetchingColumns(sourcePtr, step, columns);
+    void AssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential = false, NColumnShard::TAssembleDetails* assemblerStats = nullptr);
+
+    TExecutionResult StartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) {
+        return DoStartFetchingColumns(step, columns);
     }
 
     bool IsInFlightReleased() const {
@@ -441,22 +411,17 @@ public:
     }
 
     void SetInFlightReleased() {
-        AFL_VERIFY(!InFlightReleasedFlag);
+        YDB_LOG_VERIFY(!InFlightReleasedFlag);
         InFlightReleasedFlag = true;
     }
 
     void ResetSourceFinishedFlag();
 
-    void OnSourceFetchingFinishedSafe(IDataReader& owner, const std::shared_ptr<IDataSource>& sourcePtr);
+    void OnSourceFetchingFinishedSafe(IDataReader& owner, std::unique_ptr<TDataSourceLease> self);
 
-    void OnEmptyStageData(const std::shared_ptr<NCommon::IDataSource>& sourcePtr);
+    void OnEmptyStageData();
 
-    template <class T>
-    void BuildStageResult(const std::shared_ptr<T>& sourcePtr) {
-        BuildStageResult(std::static_pointer_cast<IDataSource>(sourcePtr));
-    }
-
-    void BuildStageResult(const std::shared_ptr<IDataSource>& sourcePtr);
+    void BuildStageResult();
 
     bool AddTxConflict();
 
@@ -498,6 +463,33 @@ public:
 
     ui64 GetTxId() const {
         return GetContext()->GetCommonContext()->GetReadMetadata()->GetTxId();
+    }
+};
+
+class TDataSourceLease: TNonCopyable {
+private:
+    const std::shared_ptr<IDataSource> Source;
+
+public:
+    explicit TDataSourceLease(std::shared_ptr<IDataSource>&& source)
+        : Source(std::move(source))
+    {
+        YDB_LOG_VERIFY(Source);
+    }
+
+    IDataSource& GetSource() const {
+        return *Source;
+    }
+
+    std::shared_ptr<const IDataSource> ShareReadOnly() const {
+        return Source;
+    }
+
+    template <class T>
+    std::shared_ptr<const T> ShareReadOnlyAs() const {
+        YDB_LOG_VERIFY(T::CheckTypeCast(Source->GetType()),
+            {"type", Source->GetType()});
+        return std::static_pointer_cast<const T>(Source);
     }
 };
 

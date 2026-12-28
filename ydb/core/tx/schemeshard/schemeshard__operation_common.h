@@ -57,7 +57,7 @@ void IncParentDirAlterVersionWithRepublish(const TOperationId& opId, const TPath
 
 void RegisterParentPathDependencies(const TOperationId& operationId, const TOperationContext& context, const TPath& parentPath);
 
-void IncAliveChildrenSafeWithUndo(const TOperationId& opId, const TPath& parentPath, TOperationContext& context, bool isBackup = false);
+void IncAliveChildrenSafeWithUndo(const TOperationId& opId, const TPath& parentPath, TProposeContext& context, bool isBackup = false);
 void IncAliveChildrenDirect(const TOperationId& opId, const TPath& parentPath, TOperationContext& context, bool isBackup = false);
 void DecAliveChildrenDirect(const TOperationId& opId, TPathElement::TPtr parentPath, TOperationContext& context, bool isBackup = false);
 
@@ -291,6 +291,8 @@ void AbortRelatedOperations(TOperationId operationId, const THashSet<TTxId>& rel
 
 // Creates an ACL that interrupts inheritance from the parent, keeping only the DescribeSchema grant.
 TString InterruptInheritanceExceptDescribe(const TString& initialAcl);
+
+bool IsValidSecretMode(const NKikimrSchemeOp::TSecretSchemaOp& secret);
 
 } // namespace NKikimr::NSchemeShard
 

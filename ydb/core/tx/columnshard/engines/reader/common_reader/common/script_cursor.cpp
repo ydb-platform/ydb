@@ -10,38 +10,32 @@
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
-TConclusion<bool> TFetchingScriptCursor::Execute(const std::shared_ptr<IDataSource>& source) {
-    AFL_VERIFY(source);
+TConclusion<TExecutionResult> TFetchingScriptCursor::Execute(IDataSource& source) {
     YDB_LOG_CREATE_CONTEXT(
-        {"sourceIdx", source->GetSourceIdx()},
-        {"tabletId", source->GetContext()->GetCommonContext()->GetReadMetadata()->GetTabletId()});
+        {"sourceIdx", source.GetSourceIdx()},
+        {"tabletId", source.GetContext()->GetCommonContext()->GetReadMetadata()->GetTabletId()});
     NMiniKQL::TThrowingBindTerminator bind;
+    const auto& context = *source.GetContext();
+    const auto& counters = context.GetCommonContext()->GetCounters();
+    const auto& stepCounters = source.GetStepCounters();
+    source.FinishStepWait();
     if (StepStartInstant == TMonotonic::Zero()) {
         StepStartInstant = TMonotonic::Now();
     }
     Script->OnExecute();
-    AFL_VERIFY(!Script->IsFinished(CurrentStepIdx));
+    YDB_LOG_VERIFY(!Script->IsFinished(CurrentStepIdx));
     while (!Script->IsFinished(CurrentStepIdx)) {
-        if (source->HasStageData() && source->GetStageData().IsEmptyWithData()) {
+        if (source.HasStageData() && source.GetStageData().IsEmptyWithData()) {
             YDB_LOG_DEBUG("",
                 {"event", "empty_data"},
                 {"scanStepIdx", CurrentStepIdx});
-            source->OnEmptyStageData(source);
+            source.OnEmptyStageData();
             break;
-        } else if (source->HasStageResult() && source->GetStageResult().IsEmpty()) {
+        } else if (source.HasStageResult() && source.GetStageResult().IsEmpty()) {
             YDB_LOG_DEBUG("",
                 {"event", "empty_result"},
                 {"scanStepIdx", CurrentStepIdx});
             break;
-        }
-        const NColumnShard::TConcreteScanCounters& counters = source->GetContext()->GetCommonContext()->GetCounters();
-        if (StepEndIfStepIsAsync.has_value()) {
-            // previous step was asynchronous; measure how long we waited since it finished
-            auto waitDuration = TMonotonic::Now() - *StepEndIfStepIsAsync;
-            if (CurrentStepIdx == 0) {
-                return TConclusionStatus::Fail("Internal error: step 0 should not have a predecessor");
-            }
-            counters.CountersForStep(Script->GetStep(CurrentStepIdx - 1)->GetName()).WaitDurationMicroSeconds->Add(waitDuration.MicroSeconds());
         }
         auto step = Script->GetStep(CurrentStepIdx);
         std::optional<TMemoryProfileGuard> mGuard;
@@ -52,14 +46,24 @@ TConclusion<bool> TFetchingScriptCursor::Execute(const std::shared_ptr<IDataSour
             {"scanStep", step->DebugString()},
             {"scanStepIdx", CurrentStepIdx});
 
+        const auto kind = step->GetMetastepKind();
+        const bool collectStats = kind != NColumnShard::UNSPECIFIED && stepCounters;
         const TMonotonic startInstant = TMonotonic::Now();
-        const TConclusion<bool> resultStep = step->ExecuteInplace(source, *this);
+        auto resultStep = step->ExecuteInplace(source, *this);
         const auto executionTime = TMonotonic::Now() - startInstant;
 
         counters.CountersForStep(step->GetName()).ExecutionDurationMicroSeconds->Add(executionTime.MicroSeconds());
         counters.AddExecutionDuration(executionTime);
-
         Script->AddStepDuration(CurrentStepIdx, executionTime, TMonotonic::Now() - StepStartInstant);
+        if (collectStats) {
+            NColumnShard::TStep description;
+            description.SetName(step->GetName());
+            if (resultStep.IsSuccess() && !resultStep->IsPending()) {
+                step->BuildStatisticsDetails(description, &context);
+            }
+            stepCounters->AddStepExecution(kind, description, executionTime);
+        }
+
         if (resultStep.IsFail()) {
             YDB_LOG_DEBUG("",
                 {"scanStep", step->DebugString()},
@@ -67,20 +71,17 @@ TConclusion<bool> TFetchingScriptCursor::Execute(const std::shared_ptr<IDataSour
                 {"error", resultStep.GetErrorMessage()});
             return resultStep;
         }
-        if (!*resultStep) {
-            StepEndIfStepIsAsync.emplace(TMonotonic::Now());
+        if (resultStep->IsPending()) {
             YDB_LOG_DEBUG("",
                 {"scanStep", step->DebugString()},
                 {"scanStepIdx", CurrentStepIdx});
-            return false;
-        } else {
-            StepEndIfStepIsAsync = std::nullopt;
+            return resultStep;
         }
         StepStartInstant = TMonotonic::Now();
         ++CurrentStepIdx;
     }
-    FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source->AddEvent("fcursor"));
-    return true;
+    FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("fcursor"));
+    return TExecutionResult::Done();
 }
 
 }   // namespace NKikimr::NOlap::NReader::NCommon

@@ -9,7 +9,10 @@ SRCS(
     retry_ut.cpp
     checked_deref_ptr_ut.cpp
     url_builder_ut.cpp
-    utf8_ut.cpp
 )
+
+IF (OS_DARWIN OR OS_LINUX OR OS_ANDROID)
+    SRCS(debug_info_ut.cpp)
+ENDIF()
 
 END()

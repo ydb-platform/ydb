@@ -1,6 +1,7 @@
 #include "schemeshard__operation.h"
 
 #include "schemeshard__dispatch_op.h"
+#include "schemeshard__op_traits.h"
 #include "schemeshard__operation_db_changes.h"
 #include "schemeshard__operation_memory_changes.h"
 #include "schemeshard__operation_part.h"
@@ -11,6 +12,7 @@
 #include "schemeshard_operation_registry.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
@@ -20,6 +22,8 @@
 
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/protobuf_printer/security_printer.h>
+
+#include <google/protobuf/util/message_differencer.h>
 
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
@@ -79,7 +83,7 @@ struct TSchemeShard::TTxOperationProposeCancelTx: public NTabletFlatExecutor::TT
         txc.DB.NoMoreReadsForTx();
 
         ISubOperation::TPtr part = CreateTxCancelTx(Ev);
-        TOperationContext context{Self, txc, ctx, OnComplete, MemChanges, DbChanges};
+        TProposeContext context{Self, txc, ctx, OnComplete, MemChanges, DbChanges};
         auto fakeResponse = part->Propose(TString(), context);
         Y_UNUSED(fakeResponse);
 
@@ -104,7 +108,7 @@ bool TSchemeShard::ProcessOperationParts(
     bool prevProposeUndoSafe,
     TOperation::TPtr& operation,
     THolder<TEvSchemeShard::TEvModifySchemeTransactionResult>& response,
-    TOperationContext& context)
+    TProposeContext& context)
 {
     auto selfId = TabletID();
     const TString owner = record.GetOwner().empty() ? BUILTIN_ACL_ROOT : record.GetOwner();
@@ -112,6 +116,20 @@ bool TSchemeShard::ProcessOperationParts(
     if (parts.size() > 1) {
         // allow altering impl index tables as part of consistent operation
         context.IsAllowedPrivateTables = true;
+
+        // Suboperations with RequiresSinglePartTransaction have undo-unsafe
+        // Propose: on a failed propose in a multi-part transaction the already
+        // accepted parts could not be reverted. Forbid them here, at ignite time.
+        for (const auto& part : parts) {
+            Y_VERIFY_S(!DispatchOp(part->GetModifyScheme(), [](auto traits) { return traits.RequiresSinglePartTransaction; }),
+                "IgniteOperation, single-part direct-write suboperation in a multi-part transaction"
+                    << ", subop: " << part->Name()
+                    << ", subopType: " << NKikimrSchemeOp::EOperationType_Name(part->GetModifyScheme().GetOperationType())
+                    << ", total subops count: " << parts.size()
+                    << ", txId: " << txId
+                    << ", schemeshard: " << selfId
+            );
+        }
     }
 
     for (auto& part : parts) {
@@ -166,19 +184,28 @@ bool TSchemeShard::ProcessOperationParts(
             auto firstGetDbLocation = context.GetFirstGetDbLocation();
             TString locationInfo = FormatSourceLocationInfo(firstGetDbLocation);
 
-            Y_VERIFY_S(context.IsUndoChangesSafe(),
-                "IgniteOperation, operation is aborting, changes made by subop proposes should be reverted"
-                    << ", but context.IsUndoChangesSafe is false, which means some direct writes have been done"
-                    << ", accepted subops count: " << operation->Parts.size()
-                    << ", total subops count: " << parts.size()
-                    << ", txId: " << txId
-                    << ", failed subop: " << operation->GetTxId()
-                    << ", failed subop status: " << NKikimrScheme::EStatus_Name(response->Record.GetStatus())
-                    << ", fail reason: " << response->Record.GetReason()
-                    << ", first GetDB called at: " << locationInfo
-                    << ", modifyScheme tx: " << SecureDebugString(record)
-                    << ", schemeshard:  " << selfId
-            );
+            // A single-part direct-write suboperation failing its own propose
+            // is a documented exception: the transaction aborts with zero
+            // accepted parts and the direct writes are rolled back by the txc.
+            const bool singlePartDirectWrite =
+                parts.size() == 1
+                && DispatchOp(part->GetModifyScheme(), [](auto traits) { return traits.RequiresSinglePartTransaction; });
+
+            if (!singlePartDirectWrite) {
+                Y_VERIFY_S(context.IsUndoChangesSafe(),
+                    "IgniteOperation, operation is aborting, changes made by subop proposes should be reverted"
+                        << ", but context.IsUndoChangesSafe is false, which means some direct writes have been done"
+                        << ", accepted subops count: " << operation->Parts.size()
+                        << ", total subops count: " << parts.size()
+                        << ", txId: " << txId
+                        << ", failed subop: " << operation->GetTxId()
+                        << ", failed subop status: " << NKikimrScheme::EStatus_Name(response->Record.GetStatus())
+                        << ", fail reason: " << response->Record.GetReason()
+                        << ", first GetDB called at: " << locationInfo
+                        << ", modifyScheme tx: " << SecureDebugString(record)
+                        << ", schemeshard:  " << selfId
+                );
+            }
 
             AbortOperationPropose(txId, context);
 
@@ -186,7 +213,10 @@ bool TSchemeShard::ProcessOperationParts(
         }
 
         // Check suboperations for undo safety. Log first unsafe suboperation in the schema transaction.
-        if (prevProposeUndoSafe && !context.IsUndoChangesSafe()) {
+        // Single-part direct-write suboperations are a documented exception, do not warn about them.
+        if (prevProposeUndoSafe && !context.IsUndoChangesSafe()
+            && !DispatchOp(part->GetModifyScheme(), [](auto traits) { return traits.RequiresSinglePartTransaction; }))
+        {
             prevProposeUndoSafe = false;
 
             auto firstGetDbLocation = context.GetFirstGetDbLocation();
@@ -202,7 +232,107 @@ bool TSchemeShard::ProcessOperationParts(
     return true;
 }
 
-THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOperation(TEvSchemeShard::TEvModifySchemeTransaction& request, TOperationContext& context) {
+namespace {
+
+bool IsAsyncReplicationFeed(const NKikimrSchemeOp::TCdcStreamDescription& desc) {
+    return AnyOf(desc.GetUserAttributes(), [](const auto& attr) {
+        return attr.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
+}
+
+bool IsAsyncReplicationFeed(const TPath& path) {
+    return path.IsResolved()
+        && path.Base()->PathType == NKikimrSchemeOp::EPathTypeCdcStream
+        && path.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
+}
+
+bool IsCdcConsumerRemoval(const TPath& path, const NKikimrSchemeOp::TPersQueueGroupDescription& alter, TSchemeShard* ss) {
+    if (!alter.HasPathId() || !path.IsResolved()) {
+        return false;
+    }
+
+    const auto parent = path.Parent();
+    if (!parent.IsResolved() || !parent.IsCdcStream()) {
+        return false;
+    }
+
+    const auto* topic = ss->Topics.FindPtr(path.Base()->PathId);
+    if (!topic || alter.GetPartitionPerTablet() != (*topic)->MaxPartsPerTablet) {
+        return false;
+    }
+
+    if (alter.HasTotalGroupCount() || alter.HasBootstrapConfig()) {
+        return false;
+    }
+
+    const bool repartition = alter.RootPartitionBoundariesSize() || alter.SplitSize() || alter.MergeSize();
+    if (repartition || alter.PartitionsToAddSize() || alter.PartitionsToDeleteSize()) {
+        return false;
+    }
+
+    auto expected = (*topic)->GetTabletConfig();
+    if (expected.ConsumersSize() != alter.GetPQTabletConfig().ConsumersSize() + 1) {
+        return false;
+    }
+
+    // Only the stored replication consumer and its quota may disappear during a freeze.
+    const auto* consumer = FindIfPtr(expected.GetConsumers(), [](const auto& item) {
+        return item.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION;
+    });
+    if (!consumer) {
+        return false;
+    }
+
+    const auto name = consumer->GetName();
+    EraseIf(*expected.MutableConsumers(), [&](const auto& item) { return item.GetName() == name; });
+    EraseIf(*expected.MutablePartitionConfig()->MutableReadQuota(), [&](const auto& item) {
+        return item.GetClientId() == name;
+    });
+
+    // The public ALTER omits the partition key schema. TAlterPQ restores it from the stored config.
+    expected.ClearPartitionKeySchema();
+    return google::protobuf::util::MessageDifferencer::Equals(expected, alter.GetPQTabletConfig());
+}
+
+// The replication controller's own changefeed operations, which it issues over the public API
+// with the replication's credentials. The topic side exempts the same marker when reading and
+// committing, in TReadInitAndAuthActor.
+bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSchemeShard* ss) {
+    const auto workingDir = TPath::Resolve(tx.GetWorkingDir(), ss);
+    switch (tx.GetOperationType()) {
+    case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
+        return IsAsyncReplicationFeed(tx.GetCreateCdcStream().GetStreamDescription());
+    case NKikimrSchemeOp::ESchemeOpAlterCdcStream: {
+        const auto& op = tx.GetAlterCdcStream();
+        return IsAsyncReplicationFeed(workingDir.Child(op.GetTableName()).Child(op.GetStreamName()));
+    }
+    case NKikimrSchemeOp::ESchemeOpDropCdcStream: {
+        const auto& op = tx.GetDropCdcStream();
+        const auto table = workingDir.Child(op.GetTableName());
+        return op.StreamNameSize() && AllOf(op.GetStreamName(), [&table](const auto& name) {
+            return IsAsyncReplicationFeed(table.Child(name));
+        });
+    }
+    case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup: {
+        // The feed's topic lives under the feed itself. Resolve it the way TAlterPQ::Propose
+        // does -- a PathId decides the target and the working dir is then ignored.
+        const auto& op = tx.GetAlterPersQueueGroup();
+        if (!op.HasName() && !op.HasPathId()) {
+            return false;
+        }
+        const auto topic = op.HasPathId()
+            ? TPath::Init(ss->MakeLocalId(op.GetPathId()), ss)
+            : workingDir.Child(op.GetName());
+        return IsAsyncReplicationFeed(topic.Parent()) || IsCdcConsumerRemoval(topic, op, ss);
+    }
+    default:
+        return false;
+    }
+}
+
+} // anonymous namespace
+
+THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOperation(TEvSchemeShard::TEvModifySchemeTransaction& request, TProposeContext& context) {
     using namespace NGenerated;
     THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> response = nullptr;
 
@@ -214,6 +344,19 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
         response.Reset(new TEvSchemeShard::TEvModifySchemeTransactionResult(NKikimrScheme::StatusAccepted, ui64(txId), ui64(selfId)));
         response->SetError(NKikimrScheme::StatusAccepted, "An operation with the same txId is already in flight. This should not happen. Note that the transaction body is not guaranteed to be identical — StatusAccepted is simply returned for retries.");
         return response;
+    }
+
+    if (!AppData(context.Ctx)->FeatureFlags.GetEnableClientModifications()
+        && context.UserToken
+        && !context.UserToken->IsSystemUser()
+        && !IsAdministrator(AppData(context.Ctx), context.UserToken.Get())
+        && !(record.TransactionSize() && AllOf(record.GetTransaction(), [this](const auto& tx) {
+            return IsAsyncReplicationOperation(tx, this);
+        })))
+    {
+        return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId),
+            "Client schema modifications are disabled for non-administrators");
     }
 
     TOperation::TPtr operation = new TOperation(txId);
@@ -321,7 +464,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
     return response;
 }
 
-void TSchemeShard::AbortOperationPropose(const TTxId txId, TOperationContext& context) {
+void TSchemeShard::AbortOperationPropose(const TTxId txId, TProposeContext& context) {
     Y_ABORT_UNLESS(Operations.contains(txId));
     TOperation::TPtr operation = Operations.at(txId);
 
@@ -351,7 +494,7 @@ void TSchemeShard::AbortOperationPropose(const TTxId txId, TOperationContext& co
     Operations.erase(txId);
 }
 
-void AbortOperation(TOperationContext& context, const TTxId txId, const TString& reason) {
+void AbortOperation(TProposeContext& context, const TTxId txId, const TString& reason) {
     YDB_LOG_ERROR_CTX(context.Ctx, "TTxOperationPropose Execute: operation rejected and changes reverted",
         {"txId", txId},
         {"reason", reason},
@@ -427,7 +570,7 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
         TMemoryChanges memChanges;
         TStorageChanges dbChanges;
-        TOperationContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
+        TProposeContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
         context.PeerName = PeerName;
 
         //NOTE: Successful IgniteOperation will leave created operation in Self->Operations and accumulated changes in the context.
@@ -543,7 +686,7 @@ struct TSchemeShard::TTxOperationProgress: public NTabletFlatExecutor::TTransact
 
         ISubOperation::TPtr part = operation->Parts.at(ui64(OpId.GetSubTxId()));
 
-        TOperationContext context{Self, txc, ctx, OnComplete, MemChanges, DbChanges};
+        TOperationContext context{Self, txc, ctx, OnComplete, DbChanges};
 
         {
             YDB_LOG_CREATE_CONTEXT(
@@ -668,7 +811,7 @@ struct TTxOperationReply : public NTabletFlatExecutor::TTransactionBase<TSchemeS
         ISubOperation::TPtr part = findActiveSubOperation(OperationId);
 
         {
-            TOperationContext context{Self, txc, ctx, OnComplete, MemChanges, DbChanges};
+            TOperationContext context{Self, txc, ctx, OnComplete, DbChanges};
 
             if (part) {
                 YDB_LOG_CREATE_CONTEXT(
@@ -764,10 +907,9 @@ struct TSchemeShard::TTxOperationPlanStep: public NTabletFlatExecutor::TTransact
                     continue;
                 }
 
-                TOperationContext context{Self, txc, ctx, OnComplete, MemChanges, DbChanges};
-                THolder<TEvPrivate::TEvOperationPlan> msg = MakeHolder<TEvPrivate::TEvOperationPlan>(ui64(step), ui64(txId));
-                TEvPrivate::TEvOperationPlan::TPtr personalEv = (TEventHandle<TEvPrivate::TEvOperationPlan>*) new IEventHandle(
-                            context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+                TOperationContext context{Self, txc, ctx, OnComplete, DbChanges};
+                auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvOperationPlan>(IEventHandle::Create(
+                    context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvOperationPlan>(ui64(step), ui64(txId))));
 
                 operation->Parts.at(partIdx)->HandleReply(personalEv, context);
             }
@@ -1174,6 +1316,8 @@ ISubOperation::TPtr TOperation::RestorePart(TTxState::ETxType txType, TTxState::
         return CreateInitializeBuildIndexMainTable(NextPartId(), txState);
     case TTxState::ETxType::TxPrepareIndexValidation:
         return CreatePrepareIndexValidation(NextPartId(), txState);
+    case TTxState::ETxType::TxPrepareVectorIndex:
+        return CreatePrepareVectorIndex(NextPartId(), txState);
     case TTxState::ETxType::TxFinalizeBuildIndex:
         return CreateFinalizeBuildIndexMainTable(NextPartId(), txState);
     case TTxState::ETxType::TxDropTableIndexAtMainTable:

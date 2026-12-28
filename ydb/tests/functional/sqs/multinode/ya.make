@@ -4,16 +4,13 @@ INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 TEST_SRCS(
     test_multinode_cluster.py
     test_recompiles_requests.py
+    test_shared_quotas.py
 )
 
-REQUIREMENTS(cpu:4)
+SIZE(LARGE)
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 
-IF (SANITIZER_TYPE)
-    SIZE(LARGE)
-    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
-ELSE()
-    SIZE(MEDIUM)
-ENDIF()
+REQUIREMENTS(cpu:4)
 
 DEPENDS(
 )
@@ -27,12 +24,12 @@ PEERDIR(
 )
 
 FORK_SUBTESTS()
+SPLIT_FACTOR(20)
 
 # SQS tests are not CPU or disk intensive,
 # but they use sleeping for some events,
 # so it would be secure to increase split factor.
 # This increasing of split factor reduces test time
 # to 15-20 seconds.
-SPLIT_FACTOR(60)
 
 END()

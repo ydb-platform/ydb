@@ -36,27 +36,32 @@ private:
     std::shared_ptr<IScanCursor> ScanCursor;
     YDB_READONLY_DEF(std::optional<TPartialSourceAddress>, NotFinishedInterval);
     YDB_READONLY(ui64, SourceId, 0);
+    std::optional<NColumnShard::TScanStats> StepStatsDelta;
     const NColumnShard::TCounterGuard Guard;
     bool Extracted = false;
 
 public:
+    std::optional<NColumnShard::TScanStats> ExtractStepStatsDelta() {
+        return std::exchange(StepStatsDelta, std::nullopt);
+    }
+
     void Cut(const ui32 limit) {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         ResultBatch.Cut(limit);
     }
 
     const arrow::Table& GetResultBatch() const {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         return *ResultBatch.GetRecordBatch();
     }
 
     ui64 GetRecordsCount() const {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         return ResultBatch.GetRecordsCount();
     }
 
     std::shared_ptr<arrow::Schema> GetResultSchema() const {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         return ResultBatch.GetResultSchema();
     }
 
@@ -64,7 +69,7 @@ public:
         std::vector<std::shared_ptr<TPartialReadResult>>&& resultsExt, const ui32 maxRecordsInResult);
 
     NArrow::TShardedRecordBatch ExtractShardedBatch() {
-        AFL_VERIFY(!Extracted);
+        YDB_LOG_VERIFY(!Extracted);
         Extracted = true;
         return std::move(ResultBatch);
     }
@@ -76,7 +81,8 @@ public:
     explicit TPartialReadResult(const std::vector<std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>>& resourceGuards,
         const std::shared_ptr<NGroupedMemoryManager::TGroupGuard>& gGuard, NArrow::TShardedRecordBatch&& batch,
         std::shared_ptr<IScanCursor>&& scanCursor, const std::shared_ptr<TReadContext>& context,
-        const std::optional<TPartialSourceAddress> notFinishedInterval, const ui64 sourceId = 0);
+        const std::optional<TPartialSourceAddress> notFinishedInterval, const ui64 sourceId = 0,
+        std::optional<NColumnShard::TScanStats> stepStatsDelta = std::nullopt);
 
     explicit TPartialReadResult(NArrow::TShardedRecordBatch&& batch, std::shared_ptr<IScanCursor>&& scanCursor,
         const std::shared_ptr<TReadContext>& context, const std::optional<TPartialSourceAddress> notFinishedInterval, const ui64 sourceId = 0)

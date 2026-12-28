@@ -1,14 +1,19 @@
 RECURSE(
     build_info
+    cms
+    config
     connection_string
     coordination
+    discovery
     discovery_mutator
     draft
     driver
     endpoints
     iam
     iam_private
+    login
     oauth2_token_exchange
+    oidc
     observability
     params
     query
@@ -16,6 +21,7 @@ RECURSE(
     row_ranges
     retry
     retry_range
+    scheme
     table
     value
 )

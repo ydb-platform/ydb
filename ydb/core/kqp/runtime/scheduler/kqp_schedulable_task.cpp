@@ -1,6 +1,7 @@
 #include "kqp_schedulable_task.h"
 
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
+#include <ydb/library/actors/core/actor.h>
 
 namespace NKikimr::NKqp::NScheduler {
 
@@ -10,21 +11,31 @@ TSchedulableTask::TSchedulableTask(const TQueryPtr& query)
     : Query(query)
 {
     Y_ENSURE(query);
-    ++Query->CpuDemand;
+    ++Query->CpuMaxDemand;
 }
 
 TSchedulableTask::~TSchedulableTask() {
-    --Query->CpuDemand;
+    --Query->CpuMaxDemand;
 }
 
-void TSchedulableTask::RegisterForResume(const TActorId& actorId) {
+void TSchedulableTask::RegisterForResume(const NActors::TActorId& actorId) {
     Y_ENSURE(!Iterator);
-    Iterator = Query->AddTask(shared_from_this());
     ActorId = actorId;
+    Iterator = Query->AddTask(shared_from_this());
 }
 
-void TSchedulableTask::Resume() {
-    NActors::TActivationContext::Send(ActorId, GetResumeEvent());
+void TSchedulableTask::RegisterForResume(std::function<void()> resume) {
+    Y_ENSURE(!Iterator && resume);
+    ResumeCallback = std::move(resume);
+    Iterator = Query->AddTask(shared_from_this());
+}
+
+bool TSchedulableTask::TryResume() {
+    if (ResumeCallback) {
+        ResumeCallback();
+        return true;
+    }
+    return NActors::TlsActivationContext && NActors::TActivationContext::Send(ActorId, GetResumeEvent());
 }
 
 bool TSchedulableTask::TryIncreaseUsage() {
@@ -33,22 +44,22 @@ bool TSchedulableTask::TryIncreaseUsage() {
     NHdrf::NDynamic::TTreeElement* poolOrQuery = nullptr;
 
     if (const auto snapshot = Query->GetSnapshot()) {
-        fairShare = snapshot->FairShare;
+        fairShare = snapshot->CpuFairShare;
         poolOrQuery = Query->GetParent();
 
-        // Special case for zero demand and zero fair-share - there are pending tasks but snapshot is not updated yet.
-        if (fairShare == 0 && snapshot->CpuDemand == 0) {
-            auto prevDemand = snapshot->CpuDemand.fetch_add(1);
-            if (prevDemand == 0) {
-                fairShare = Query->AllowMinFairShare;
+        // Special case for zero max demand and zero fair-share - there are pending tasks but snapshot is not updated yet.
+        if (fairShare == 0 && snapshot->CpuMaxDemand == 0) {
+            auto prevMaxDemand = snapshot->CpuMaxDemand.fetch_add(1);
+            if (prevMaxDemand == 0) {
+                fairShare = Query->GetAllowMinFairShare();
             }
         }
-    } else { // TODO: check directly for the pool snapshot - even if there is no query snapshot yet.
-        fairShare = Query->AllowMinFairShare;
+    } else { // The pool of the query is not in the snapshot yet - see TQuery::CreateSnapshot().
+        fairShare = Query->GetAllowMinFairShare();
         poolOrQuery = Query.get();
     }
 
-    ui64 newUsage = poolOrQuery->CpuUsage.load();
+    ui64 newUsage = poolOrQuery->CpuUsage;
 
     while (!increased && newUsage < fairShare) {
         increased = poolOrQuery->CpuUsage.compare_exchange_weak(newUsage, newUsage + 1);
@@ -65,8 +76,6 @@ bool TSchedulableTask::TryIncreaseUsage() {
         }
     }
 
-    Query->UpdateActualDemand();
-
     return true;
 }
 
@@ -76,7 +85,7 @@ void TSchedulableTask::IncreaseUsage() {
     }
 }
 
-void TSchedulableTask::DecreaseUsage(const TDuration& burstUsage, EUsageType usageType) {
+void TSchedulableTask::DecreaseUsage(TDuration burstUsage, EUsageType usageType) {
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
         --parent->CpuUsage;
         switch(usageType) {
@@ -91,19 +100,10 @@ void TSchedulableTask::DecreaseUsage(const TDuration& burstUsage, EUsageType usa
                 break;
         }
     }
+    Query->ResumeAfterCpuRelease();
 }
 
-size_t TSchedulableTask::GetSpareUsage() const {
-    if (const auto snapshot = Query->GetSnapshot()) {
-        auto usage = Query->GetParent()->CpuUsage.load(std::memory_order_relaxed);
-        auto fairShare = snapshot->FairShare;
-        return fairShare >= usage ? (fairShare - usage) : 0;
-    }
-
-    return 0;
-}
-
-void TSchedulableTask::IncreaseBurstThrottle(const TDuration& burstThrottle) {
+void TSchedulableTask::IncreaseBurstThrottle(TDuration burstThrottle) {
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
         parent->CpuBurstThrottle += burstThrottle.MicroSeconds();
     }
@@ -113,8 +113,6 @@ void TSchedulableTask::IncreaseThrottle() {
     if (Iterator) {
         (*Iterator)->second = true;
     }
-
-    Query->UpdateActualDemand();
 
     for (TTreeElement* parent = Query.get(); parent; parent = parent->GetParent()) {
         ++parent->CpuThrottle;

@@ -19,9 +19,13 @@ TEST_SRCS(
     test_system_tablet_backup.py
     test_user_management.py
     test_default_columns.py
+    test_generated_columns.py
     test_infer_pdisk_expected_slot_count.py
     test_show_create_table.py
     test_snapshot_isolation.py
+    test_row_table_compression.py
+    test_checksum_table.py
+    test_vdisk_leader_election.py
 )
 
 SIZE(LARGE)

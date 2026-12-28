@@ -180,7 +180,7 @@ void TSubscriberTest::Sync() {
     }
 
     const TActorId subscriber = Context->CreateSubscriber<TSchemeBoardEvents::TEvNotifyUpdate>(edge, "path");
-    Context->Send(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, 1);
+    Context->Send(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, 1);
     auto ev = Context->GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
     UNIT_ASSERT(ev->Get());
@@ -197,7 +197,7 @@ void TSubscriberTest::SyncPartial() {
     for (ui32 i : xrange(replicas.size())) {
         Context->Send(replicas[i], edge, new TEvents::TEvPoisonPill());
 
-        Context->Send(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, ++syncCookie);
+        Context->Send(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, ++syncCookie);
         auto ev = Context->GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
         UNIT_ASSERT(ev->Get());
@@ -233,7 +233,7 @@ void TSubscriberTest::SyncWithOutdatedReplica() {
         UNIT_ASSERT_VALUES_EQUAL(TPathId(2, 2), ev->Get()->PathId);
     }
 
-    Context->Send(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, 1);
+    Context->Send(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, 1);
     {
         auto ev = Context->GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
         UNIT_ASSERT(ev->Get());
@@ -247,7 +247,7 @@ class TSubscriberCombinationsTest: public NUnitTest::TTestBase {
         const TActorId proxy = MakeStateStorageProxyID();
         const TActorId edge = context.AllocateEdgeActor();
 
-        context.Send(proxy, edge, new TEvStateStorage::TEvListSchemeBoard(false));
+        context.Send(proxy, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoard>(false));
         auto ev = context.GrabEdgeEvent<TEvStateStorage::TEvListSchemeBoardResult>(edge);
 
         Y_ABORT_UNLESS(ev->Get()->Info);
@@ -746,7 +746,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
 
         ui64 cookie = 12345;
         {
-            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
@@ -760,7 +760,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             runtime.Send(replicaToKill, edge, new TEvents::TEvPoisonPill());
 
             ++cookie;
-            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
@@ -821,7 +821,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
 
         ui64 cookie = 12345;
         {
-            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
@@ -837,12 +837,78 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, newConfig));
 
             ++cookie;
-            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Partial, true, syncResponse->ToString());
         }
+    }
+
+    Y_UNIT_TEST(ReplicaConfigMismatchWithCurrentSyncRequest) {
+        TTestBasicRuntime runtime;
+        SetupMinimalRuntime(runtime);
+
+        runtime.SetLogPriority(NKikimrServices::SCHEME_BOARD_SUBSCRIBER, NLog::PRI_DEBUG);
+
+        const auto stateStorageInfo = GetStateStorageInfo(runtime);
+        const auto participatingReplicas = CountParticipatingReplicas(*stateStorageInfo);
+
+        constexpr int DomainId = 1;
+        constexpr const char* Path = "TestPath";
+        const TActorId edge = runtime.AllocateEdgeActor();
+
+        const TActorId subscriber = runtime.Register(CreateSchemeBoardSubscriber(edge, Path, DomainId));
+        TBlockEvents<NInternalEvents::TEvNotify> notificationBlocker(runtime, [&](const NInternalEvents::TEvNotify::TPtr& ev) {
+            return ev->Recipient == subscriber;
+        });
+        runtime.WaitFor("initial path lookups", [&]() {
+            return notificationBlocker.size() == participatingReplicas;
+        }, TDuration::Seconds(10));
+        notificationBlocker.Stop().Unblock();
+
+        const auto requiredReplicas = GetReplicasRequiredForQuorum(stateStorageInfo->RingGroups);
+        for (const auto& replica : stateStorageInfo->SelectAllReplicas()) {
+            if (!FindPtr(requiredReplicas, replica)) {
+                runtime.Send(replica, edge, new TEvents::TEvPoisonPill());
+            }
+        }
+
+        const auto replica = requiredReplicas.front();
+        const auto replicaActor = runtime.GetLocalServiceId(replica);
+        HandshakeReplica(runtime, replica, edge);
+
+        constexpr ui64 cookie = 12345;
+        TBlockEvents<NInternalEvents::TEvSyncVersionRequest> syncRequestBlocker(runtime, [&](const NInternalEvents::TEvSyncVersionRequest::TPtr& ev) {
+            return ev->GetRecipientRewrite() == replicaActor && ev->Cookie == cookie;
+        });
+        runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+        runtime.WaitFor("sync request at replica", [&]() {
+            return syncRequestBlocker.size() == 1;
+        }, TDuration::Seconds(10));
+
+        const auto replicaSubscriber = syncRequestBlocker.front()->Sender;
+        TBlockEvents<NInternalEvents::TEvNotify> mismatchBlocker(runtime, [&](const NInternalEvents::TEvNotify::TPtr& ev) {
+            return ev->Recipient == replicaSubscriber;
+        });
+        auto newConfig = MakeIntrusive<TStateStorageInfo>(*stateStorageInfo);
+        newConfig->ClusterStateGeneration++;
+        runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, newConfig));
+        runtime.Send(replica, edge, GenerateUpdate(GenerateDescribe(Path, TPathId(DomainId, 1), 1)));
+        runtime.WaitFor("notification with mismatched cluster state", [&]() {
+            return mismatchBlocker.size() == 1;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(mismatchBlocker.front()->Get()->GetRecord().GetClusterState().GetGeneration(), newConfig->ClusterStateGeneration);
+        mismatchBlocker.Stop().Unblock();
+        syncRequestBlocker.Stop().Unblock();
+
+        const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT(syncResponse);
+        UNIT_ASSERT_VALUES_EQUAL(syncResponse->Sender, subscriber);
+        UNIT_ASSERT_VALUES_EQUAL(syncResponse->Cookie, cookie);
+        UNIT_ASSERT_VALUES_EQUAL(syncResponse->Get()->Path, Path);
+        UNIT_ASSERT(syncResponse->Get()->Partial);
+        UNIT_ASSERT_VALUES_EQUAL(CountEvents<NInternalEvents::TEvSyncResponse>(runtime, false, edge), 0);
     }
 
     Y_UNIT_TEST(ReconfigurationWithDelayedSyncRequest) {
@@ -868,7 +934,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
 
         // Send sync request: subscriber will queue it in DelayedSyncRequest since it cannot process syncs before finishing its initialization.
         constexpr ui64 cookie = 12345;
-        runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+        runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
 
         auto replicas = ResolveReplicas(runtime, Path);
         runtime.Send(subscriber, edge, replicas->Release().Release());
@@ -911,7 +977,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
         TBlockEvents<NInternalEvents::TEvSyncVersionResponse> syncResponseBlocker(runtime, [&](const NInternalEvents::TEvSyncVersionResponse::TPtr& ev) {
             return ev->Recipient == subscriber && ev->Cookie == cookie;
         });
-        runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+        runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
         runtime.WaitFor("some sync responses", [&]() {
             return !syncResponseBlocker.empty();
         }, TDuration::Seconds(10));

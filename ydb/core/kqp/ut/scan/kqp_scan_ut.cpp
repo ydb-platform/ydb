@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/base/hive.h>
@@ -98,6 +99,143 @@ void CreateNullSampleTables(TKikimrRunner& kikimr) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpScan) {
+
+    Y_UNIT_TEST(SamplingHintWithNewRboWithoutFallback) {
+        TKikimrSettings settings;
+        settings.SetWithSampleTables(false);
+        auto* tableService = settings.AppConfig.MutableTableServiceConfig();
+        tableService->SetEnableNewRBO(true);
+        tableService->SetEnableFallbackToYqlOptimizer(false);
+        // Exercise NewRBO on row tables instead of the default row-table fallback policy.
+        tableService->SetEnableFallbackOnRowTables(false);
+        // Detailed fallback policies also enable legacy retries; keep this test on NewRBO.
+        tableService->SetEnableFallbackOnDML(false);
+        tableService->SetEnableFallbackOnMultipleStatements(false);
+        tableService->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        tableService->SetEnableKqpScanQuerySourceRead(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto create = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/FourShard` (
+                Key Uint64,
+                PRIMARY KEY (Key)
+            ) WITH (PARTITION_AT_KEYS = (100u, 200u, 300u));
+        )").GetValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        TValueBuilder rows;
+        rows.BeginList();
+        for (ui64 key : {1u, 2u, 101u, 102u, 201u, 202u, 301u, 302u}) {
+            rows.AddListItem().BeginStruct().AddMember("Key").Uint64(key).EndStruct();
+        }
+        rows.EndList();
+        auto upsert = db.BulkUpsert("/Root/FourShard", rows.Build()).GetValueSync();
+        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+
+        TKqpCounters counters(kikimr.GetTestServer().GetRuntime()->GetAppData().Counters);
+        const auto rboSuccess = counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Success");
+        const auto rboFailed = counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Failed");
+        const auto successBefore = rboSuccess->Val();
+        const auto failedBefore = rboFailed->Val();
+        const TString fullResult = R"([[[1u]];[[2u]];[[101u]];[[102u]];[[201u]];[[202u]];[[301u]];[[302u]]])";
+
+        // A tiny positive rate produces an empty sample for this fixture and
+        // verifies that optimization does not silently drop sampling.
+        for (const TString rate : {"1", "0.00000000000000000001"}) {
+            const TString query = TStringBuilder()
+                << "SELECT Key FROM `/Root/FourShard` WITH (sampling_rate=\"" << rate
+                << "\", sampling_seed=\"42\", sampling_memtable_stride=\"1\") ORDER BY Key";
+            const TString expected = rate == "1" ? fullResult : "[]";
+
+            auto scan = kikimr.GetTableClient().StreamExecuteScanQuery(query).GetValueSync();
+            UNIT_ASSERT_C(scan.IsSuccess(), scan.GetIssues().ToString());
+            CompareYson(expected, StreamResultToYson(scan));
+
+            auto result = kikimr.GetQueryClient().ExecuteQuery(query,
+                NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rboSuccess->Val(), successBefore);
+        UNIT_ASSERT_VALUES_EQUAL(rboFailed->Val(), failedBefore);
+
+        auto ordinary = kikimr.GetQueryClient().ExecuteQuery(
+            "PRAGMA YqlSelect = 'force'; SELECT Key FROM `/Root/FourShard` ORDER BY Key",
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(ordinary.IsSuccess(), ordinary.GetIssues().ToString());
+        CompareYson(fullResult, FormatResultSetYson(ordinary.GetResultSet(0)));
+        UNIT_ASSERT_VALUES_EQUAL(rboSuccess->Val(), successBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(rboFailed->Val(), failedBefore);
+
+        auto unsupported = kikimr.GetQueryClient().ExecuteQuery(R"(
+            SELECT Key FROM `/Root/FourShard` WITH (foo="bar");
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(!unsupported.IsSuccess(), "Unsampled table hints must not bypass forced RBO translation");
+        UNIT_ASSERT_STRING_CONTAINS(unsupported.GetIssues().ToString(), "table_hints");
+    }
+
+    Y_UNIT_TEST_TWIN(RejectUnsupportedSamplingHints, NewRbo) {
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
+        settings.SetWithSampleTables(false);
+        settings.SetInitFederatedQuerySetupFactory(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableDqSourceStreamLookupJoin(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableDqSourceStreamLookupJoinLocalLookups(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto create = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/SamplingHints` (
+                Key Uint64,
+                Value String,
+                PRIMARY KEY (Key),
+                INDEX ByValue GLOBAL ON (Value)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        const TVector<std::pair<TString, TString>> cases = {
+            {R"(WITH (sampling_rate="0"))", "samplingrate"},
+            {R"(WITH (sampling_rate="1.1"))", "samplingrate"},
+            {R"(WITH (sampling_rate="nan"))", "samplingrate"},
+            {R"(WITH (sampling_rate="0.5", sampling_seed="-1"))", "samplingseed"},
+            {R"(WITH (sampling_rate="0.5", sampling_memtable_stride="0"))", "samplingmemtablestride"},
+            {R"(WITH (sampling_seed="42"))", "Sampling requires sampling_rate"},
+            {R"(VIEW ByValue WITH (sampling_rate="0.5"))", "Sampling is not supported for index reads"},
+            {R"(WITH (sampling_rate="0.5") WHERE Key = 1u)", "Sampling is not supported for lookups"},
+        };
+        for (const auto& [suffix, expectedIssue] : cases) {
+            auto it = db.StreamExecuteScanQuery(TStringBuilder()
+                << "SELECT * FROM `/Root/SamplingHints` " << suffix).GetValueSync();
+            if (!it.IsSuccess()) {
+                UNIT_ASSERT_STRING_CONTAINS(it.GetIssues().ToString(), expectedIssue);
+                continue;
+            }
+            auto part = it.ReadNext().GetValueSync();
+            UNIT_ASSERT_C(!part.IsSuccess(), suffix);
+            UNIT_ASSERT_STRING_CONTAINS(part.GetIssues().ToString(), expectedIssue);
+        }
+
+        for (const TString hint : {"", R"(WITH (sampling_rate="0.5"))"}) {
+            if (NewRbo && hint.empty()) {
+                continue; // New RBO does not support explicit streamlookup joins.
+            }
+            const TString query = TStringBuilder()
+                << "SELECT r.Key FROM `/Root/SamplingHints` AS l"
+                << " LEFT JOIN /*+ streamlookup() */ ANY `/Root/SamplingHints` " << hint
+                << " AS r ON l.Key = r.Key";
+            auto result = kikimr.GetQueryClient().ExecuteQuery(query,
+                NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            if (hint.empty()) {
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            } else {
+                UNIT_ASSERT(!result.IsSuccess());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Sampling is not supported for lookups");
+            }
+        }
+    }
 
     Y_UNIT_TEST(StreamExecuteScanQueryCancelation) {
         TKikimrSettings settings;
@@ -1815,7 +1953,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
 
             bool done = false;
             for (int i = 0; i < 10; i++) {
-                auto res = session.DescribeTable("Root/EmptyTable", describeSettings).ExtractValueSync();
+                auto res = session.DescribeTable("/Root/EmptyTable", describeSettings).ExtractValueSync();
                 UNIT_ASSERT_EQUAL(res.GetStatus(), EStatus::SUCCESS);
                 const auto& stats = res.GetTableDescription().GetPartitionStats();
                 if (stats.size() == 1 && stats[0].LeaderNodeId == firstNodeId + 1) {
@@ -2173,8 +2311,8 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         UNIT_ASSERT_VALUES_EQUAL(1, counters.GetQueryTypeCounter(NKikimrKqp::EQueryType::QUERY_TYPE_SQL_SCAN)->Val());
     }
 
-    Y_UNIT_TEST(DropRedundantSortByPk) {
-        auto kikimr = DefaultKikimrRunner({}, AppCfg());
+    Y_UNIT_TEST_TWIN(DropRedundantSortByPk, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo, AppCfg()));
         auto db = kikimr.GetTableClient();
 
         auto settings = TStreamExecScanQuerySettings()
@@ -2195,9 +2333,20 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(*res.PlanJson, &plan, /* throwOnError */ true);
 
-            auto node = FindPlanNodeByKv(plan, "Tables", NJson::TJsonArray({tableRlPath}).GetStringRobust());
-            UNIT_ASSERT_C(node.IsDefined(), query);
-            UNIT_ASSERT_EQUAL_C(node.GetMapSafe().at("Node Type").GetStringSafe().Contains("Sort"), expectSort, query);
+            if (NewRbo) {
+                const auto& physical = plan["Plan"];
+                auto read = FindPlanNodeByKv(physical, "Name", "TableFullScan");
+                UNIT_ASSERT_VALUES_EQUAL_C(read["Table"].GetStringSafe(), tableRlPath, query);
+                UNIT_ASSERT_EQUAL_C(FindPlanNodeByKv(physical, "Name", "Sort").IsDefined(), expectSort && !top, query);
+                UNIT_ASSERT_EQUAL_C(FindPlanNodeByKv(physical, "Name", "TopSort").IsDefined(), expectSort && top, query);
+                if (!expectSort) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(read["SortDirection"].GetStringSafe(), "asc", query);
+                }
+            } else {
+                auto node = FindPlanNodeByKv(plan, "Tables", NJson::TJsonArray({tableRlPath}).GetStringRobust());
+                UNIT_ASSERT_C(node.IsDefined(), query);
+                UNIT_ASSERT_EQUAL_C(node.GetMapSafe().at("Node Type").GetStringSafe().Contains("Sort"), expectSort, query);
+            }
         };
 
         // simple key
@@ -2472,8 +2621,8 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         }
     }
 
-    Y_UNIT_TEST(StreamLookupByFullPk) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(StreamLookupByFullPk, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         CreateSampleTables(kikimr);
 
@@ -2519,8 +2668,24 @@ Y_UNIT_TEST_SUITE(KqpScan) {
 
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(result.QueryStats->query_plan(), &plan, true);
-            auto streamLookup = FindPlanNodeByKv(plan, "Node Type", "TableLookup");
-            UNIT_ASSERT(streamLookup.IsDefined());
+            UNIT_ASSERT_VALUES_EQUAL(result.QueryStats->query_phases_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.QueryStats->query_phases(0).affected_shards(), 1);
+            AssertTableStats(*result.QueryStats, "/Root/TestTable", {.ExpectedReads = 1});
+            if (NewRbo) {
+                // New RBO binds the full key directly for both the scan fetcher and the read source.
+                UNIT_ASSERT_STRING_CONTAINS(result.QueryStats->query_ast(), "KqlKeyInc");
+                const auto& table = plan["tables"][0];
+                UNIT_ASSERT_VALUES_EQUAL(table["name"].GetStringSafe(), "/Root/TestTable");
+                const auto& reads = table["reads"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(reads.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(reads.front()["type"].GetStringSafe(), "Lookup");
+                const auto& keys = reads.front()["lookup_by"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(keys[0].GetStringSafe(), "Key1 (1)");
+                UNIT_ASSERT_VALUES_EQUAL(keys[1].GetStringSafe(), "Key2 (10)");
+            } else {
+                UNIT_ASSERT(FindPlanNodeByKv(plan, "Node Type", "TableLookup").IsDefined());
+            }
         }
     }
 
@@ -2600,11 +2765,67 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         UNIT_ASSERT(limit.IsDefined());
     }
 
-    Y_UNIT_TEST(Like) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(PrimaryKeyInRanges, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
-        NYdb::NScripting::TScriptingClient client(kikimr.GetDriver());
+        const TString query = "SELECT * FROM `/Root/EightShard` WHERE Key IN (101, 103, 201, 203, 301, 101);";
+        const auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 5);
+        AssertTableReads(result, "/Root/EightShard", 5);
+
+        const auto explain = session.ExplainDataQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(explain.GetPlan(), &plan, true);
+        UNIT_ASSERT_VALUES_EQUAL(plan["tables"].GetArraySafe().size(), 1);
+        const auto& reads = plan["tables"][0]["reads"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(reads.size(), 1);
+        const auto& read = reads.front();
+        UNIT_ASSERT_VALUES_EQUAL_C(read["type"], "Scan", plan);
+        const auto& scanBy = read["scan_by"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(scanBy.size(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(scanBy[0], "Key [101, 101]");
+        UNIT_ASSERT_VALUES_EQUAL(scanBy[1], "Key [103, 103]");
+        UNIT_ASSERT_VALUES_EQUAL(scanBy[2], "Key [201, 201]");
+        UNIT_ASSERT_VALUES_EQUAL(scanBy[3], "Key [203, 203]");
+        UNIT_ASSERT_VALUES_EQUAL(scanBy[4], "Key [301, 301]");
+        if (NewRbo) {
+            const auto scan = FindPlanNodeByKv(plan, "Name", "TableRangeScan");
+            UNIT_ASSERT_C(scan.IsDefined(), plan);
+            const auto& ranges = scan["ReadRanges"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 5);
+            UNIT_ASSERT_VALUES_EQUAL(ranges[0], "[{Key: 101}, {Key: 101}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[1], "[{Key: 103}, {Key: 103}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[2], "[{Key: 201}, {Key: 201}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[3], "[{Key: 203}, {Key: 203}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[4], "[{Key: 301}, {Key: 301}]");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(EmptyPrimaryKeyRanges, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
+        auto db = kikimr.GetTableClient();
+        auto params = db.GetParamsBuilder().AddParam("$keys")
+            .EmptyList(TTypeBuilder().Primitive(EPrimitiveType::Uint64).Build())
+            .Build().Build();
+        auto it = db.StreamExecuteScanQuery(R"(
+            DECLARE $keys AS List<Uint64>;
+            SELECT * FROM `/Root/EightShard` WHERE Key IN $keys;
+        )", params, TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).GetValueSync();
+        UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+        const auto result = CollectStreamResult(it);
+        UNIT_ASSERT_VALUES_EQUAL(result.RowsCount, 0);
+        UNIT_ASSERT(result.QueryStats);
+        AssertTableStats(*result.QueryStats, "/Root/EightShard", {.ExpectedReads = 0});
+    }
+
+    Y_UNIT_TEST_TWIN(Like, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
 
         {
             auto result = session.ExecuteSchemeQuery(R"(
@@ -2619,6 +2840,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         {
             auto result = session.ExecuteDataQuery(R"(
                 REPLACE INTO `/Root/TestTable` (Key, Value) VALUES
+                    ('SomeStrinf', '10'),
                     ('SomeString1', '100'),
                     ('SomeString2', '200'),
                     ('SomeString3', '300'),
@@ -2626,30 +2848,46 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     ('SomeString5', '500'),
                     ('SomeString6', '600'),
                     ('SomeString7', '700'),
-                    ('SomeString8', '800');
+                    ('SomeString8', '800'),
+                    ('SomeStrinh', '900'),
+                    ('Z', '1000');
             )", TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        TStreamExecScanQuerySettings querySettings;
-        querySettings.Explain(true);
-        auto it = db.StreamExecuteScanQuery(R"(
-            SELECT * FROM `/Root/TestTable` WHERE Key like "SomeString%";
-        )", querySettings).GetValueSync();
-        UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+        const auto run = [&](const TStreamExecScanQuerySettings& settings) {
+            auto it = db.StreamExecuteScanQuery(R"(
+                SELECT * FROM `/Root/TestTable` WHERE Key LIKE "SomeString%";
+            )", settings).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            return CollectStreamResult(it);
+        };
 
-        auto res = CollectStreamResult(it);
-        UNIT_ASSERT(res.PlanJson);
+        const auto result = run(TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic));
+        UNIT_ASSERT_VALUES_EQUAL(result.RowsCount, 8);
+        UNIT_ASSERT(result.QueryStats);
+        AssertTableStats(*result.QueryStats, "/Root/TestTable", {.ExpectedReads = 8});
+
+        const auto explain = run(TStreamExecScanQuerySettings().Explain(true));
+        UNIT_ASSERT(explain.PlanJson);
         NJson::TJsonValue plan;
-        NJson::ReadJsonTree(*res.PlanJson, &plan, true);
+        NJson::ReadJsonTree(*explain.PlanJson, &plan, true);
 
+        const auto scan = FindPlanNodeByKv(plan, "Name", "TableRangeScan");
+        UNIT_ASSERT_C(scan.IsDefined(), plan);
+        UNIT_ASSERT_VALUES_EQUAL(scan["Path"], "/Root/TestTable");
         UNIT_ASSERT_VALUES_EQUAL(plan["tables"].GetArray().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(plan["tables"][0]["name"], "/Root/TestTable");
         UNIT_ASSERT_VALUES_EQUAL(plan["tables"][0]["reads"].GetArray().size(), 1);
-        auto& read = plan["tables"][0]["reads"][0];
-        UNIT_ASSERT_VALUES_EQUAL(read["type"], "Scan");
-        UNIT_ASSERT_VALUES_EQUAL(read["scan_by"].GetArray().size(), 1);
+        const auto& read = plan["tables"][0]["reads"][0];
+        UNIT_ASSERT_VALUES_EQUAL_C(read["type"], "Scan", plan);
+        UNIT_ASSERT_VALUES_EQUAL(read["scan_by"].GetArraySafe().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(read["scan_by"][0], "Key [SomeString, SomeStrinh)");
+        if (NewRbo) {
+            const auto& ranges = scan["ReadRanges"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(ranges.front().GetStringSafe(), R"range([{Key: "SomeString"}, {Key: "SomeStrinh"}))range");
+        }
     }
 
     Y_UNIT_TEST(StreamLookupFailedRead) {
@@ -2709,7 +2947,8 @@ Y_UNIT_TEST_SUITE(KqpScan) {
 
                 auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                 resp->Record.SetEnough(false);
-                runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                // Queue the ACK to avoid re-entering the executer while the event filter holds the runtime mutex.
+                runtime->SendAsync(new IEventHandle(ev->Sender, sender, resp.Release()));
                 return true;
             } else if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvRead::EventType) {
                 if (captureEvRead) {
@@ -2739,19 +2978,19 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createTable = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
             ev->Record.MutableRequest()->SetQuery(queryText);
 
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         };
 
         auto sendQuery = [&](const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -2760,7 +2999,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
             ActorIdToProto(sender, ev->Record.MutableRequestActorId());
 
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 reply->Get()->Record.GetYdbStatus(),
@@ -2842,18 +3081,18 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createTable = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
             ev->Record.MutableRequest()->SetQuery(queryText);
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         };
 
         auto sendQuery = [&](const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -2861,7 +3100,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             ev->Record.MutableRequest()->SetQuery(queryText);
             ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
             ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 reply->Get()->Record.GetYdbStatus(),
@@ -2954,18 +3193,18 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createTable = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
             ev->Record.MutableRequest()->SetQuery(queryText);
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         };
 
         auto sendQuery = [&](const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -2973,7 +3212,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             ev->Record.MutableRequest()->SetQuery(queryText);
             ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
             ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 reply->Get()->Record.GetYdbStatus(),
@@ -3053,18 +3292,18 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createTable = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
             ev->Record.MutableRequest()->SetQuery(queryText);
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         };
 
         auto sendQuery = [&](const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -3072,7 +3311,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             ev->Record.MutableRequest()->SetQuery(queryText);
             ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
             ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 reply->Get()->Record.GetYdbStatus(),
@@ -3160,18 +3399,18 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createTable = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
             ev->Record.MutableRequest()->SetQuery(queryText);
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         };
 
         auto sendQuery = [&](const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -3179,7 +3418,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             ev->Record.MutableRequest()->SetQuery(queryText);
             ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
             ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 reply->Get()->Record.GetYdbStatus(),
@@ -3274,18 +3513,18 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createTable = [&](const TString& sessionId, const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
             ev->Record.MutableRequest()->SetQuery(queryText);
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         };
 
         auto sendQuery = [&](const TString& queryText) {
-            auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+            auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -3293,7 +3532,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             ev->Record.MutableRequest()->SetQuery(queryText);
             ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
             ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-            runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+            runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 reply->Get()->Record.GetYdbStatus(),

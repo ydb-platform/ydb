@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compatibility/compatibility.h"
+
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
@@ -7,9 +9,12 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 
 #include <util/generic/maybe.h>
+#include <util/generic/strbuf.h>
 #include <util/string/builder.h>
 
 namespace NYdb::NDump {
+
+bool HasParentPathComponent(TStringBuf path);
 
 inline void AddPath(NYdb::NIssue::TIssues& issues, const TString& path) {
     issues.AddIssue(NYdb::NIssue::TIssue(TStringBuilder() << "path: " << path)
@@ -81,9 +86,5 @@ TStatus CreateDatabase(
     NCms::TCmsClient& cmsClient,
     const std::string& path,
     const NCms::TCreateDatabaseSettings& settings = {});
-
-TStatus CheckSysViewCompatibility(
-    const Ydb::Table::DescribeSystemViewResult& dumpedProto,
-    const Ydb::Table::DescribeSystemViewResult& actualProto);
 
 } // NYdb::NDump

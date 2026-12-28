@@ -5,34 +5,30 @@
 
 namespace NKikimr::NKqp {
 
-namespace {
+bool TDisableBlocksOnColumnsLimitRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
+    return input->Kind == EOperator::Limit || input->Kind == EOperator::Window;
+}
 
-bool IsSuitableToDisableOlapBlocks(const TIntrusivePtr<IOperator>& input, TTypeAnnotationContext& typesCtx, ui32 columnsLimit) {
-    if (columnsLimit == 0 || input->GetKind() != EOperator::Limit || typesCtx.BlockEngineMode == NYql::EBlockEngineMode::Disable) {
+bool TDisableBlocksOnColumnsLimitRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
+    Y_UNUSED(props);
+    if (!QuickMatch(input) || ctx.TypeCtx.BlockEngineMode == NYql::EBlockEngineMode::Disable) {
         return false;
     }
+
+    const auto& config = *ctx.KqpCtx.Config;
+    if (input->Kind == EOperator::Window) {
+        if (!config.GetWindowFunctionsV2()) {
+            return false;
+        }
+    } else {
+        const auto limit = config.GetDisableOlapBlocksOnColumnsLimit();
+        if (!limit || input->GetOutputIUs().Size() < limit) {
+            return false;
+        }
+    }
+
+    ctx.TypeCtx.BlockEngineMode = NYql::EBlockEngineMode::Disable;
     return true;
-}
-
-} // anonymous namespace
-
-bool TDisableBlocksOnColumnsLimitRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
-    return input->Kind == EOperator::Limit;
-}
-
-TIntrusivePtr<IOperator> TDisableBlocksOnColumnsLimitRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& rboCtx, TPlanProps& props) {
-    Y_UNUSED(props);
-    auto& typesCtx = rboCtx.TypeCtx;
-    const ui32 columnsLimit = rboCtx.KqpCtx.Config->GetDisableOlapBlocksOnColumnsLimit();
-
-    if (!IsSuitableToDisableOlapBlocks(input, typesCtx, columnsLimit)) {
-        return input;
-    }
-
-    if (input->GetOutputIUs().size() >= static_cast<size_t>(columnsLimit)) {
-        typesCtx.BlockEngineMode = NYql::EBlockEngineMode::Disable;
-    }
-    return input;
 }
 
 } // namespace NKikimr::NKqp

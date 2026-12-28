@@ -100,7 +100,7 @@ TVChunk::TVChunk(
     , BlocksDirtyMap(std::make_shared<TBlocksDirtyMap>(
           DirectBlockGroup->GetArenaAllocatorPool(),
           VChunkConfig,
-          IsTouched(),
+          touched,
           dirtyMapState,
           BlockSize,
           BlocksCount))
@@ -289,6 +289,50 @@ void TVChunk::SetHostState(THostIndex hostIndex, EHostState state)
                          << " updated to " << ToString(state));
 }
 
+void TVChunk::BalanceDDisks(THostIndex sourceHost, THostIndex targetHost)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    auto message = TStringBuilder()
+                   << "Balance from " << PrintHostAndNode(sourceHost) << " -> "
+                   << PrintHostAndNode(targetHost);
+
+    LOG_INFO(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s DDisk balancing requested: %s",
+        LogTitle.GetWithTime().c_str(),
+        message.c_str());
+
+    auto prepare =
+        [weakSelf = weak_from_this(), sourceHost, targetHost]() -> TVChunkConfig
+    {
+        if (auto self = weakSelf.lock()) {
+            TVChunkConfig newConfig = self->VChunkConfig;
+            if (!newConfig.GetDisabledHosts().Get(targetHost) &&
+                !newConfig.GetDDisks().Get(targetHost))
+            {
+                newConfig.PromoteHost(targetHost);
+                self->BalanceSourceHost = sourceHost;
+                self->DirectBlockGroup->AllocateDDiskPromotion(
+                    newConfig.GetVChunkIndex(),
+                    targetHost);
+            }
+            return newConfig;
+        }
+        return TVChunkConfig{};
+    };
+
+    UpdateConfig(std::move(prepare), message);
+}
+
+bool TVChunk::IsTouched() const
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    return TouchedState != ETouchedState::NotTouched;
+}
+
 void TVChunk::UpdateHostCount(size_t newHostCount)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
@@ -431,8 +475,7 @@ void TVChunk::OnWriteBlocksResponse(
         BlocksDirtyMap->WriteFinished(
             response.PBufferKey,
             bundle->GetVChunkRange(),
-            response.RequestedWrites,
-            response.CompletedWrites);
+            response.Hosts);
     }
 
     bool ok = !HasError(response.Error);
@@ -447,7 +490,7 @@ void TVChunk::OnWriteBlocksResponse(
 
 void TVChunk::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask completedWrites)
+    TWriteHostsState hosts)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -458,12 +501,10 @@ void TVChunk::OnBelatedWriteBlocksResponse(
         LogTitle.GetWithTime().c_str(),
         bundle->GetVChunkRange().Print().c_str());
 
-    BlocksDirtyMap->UpdateBelatedEraseQueue(
-        completedWrites,
-        bundle->GetPBufferKey());
+    BlocksDirtyMap->OnBelatedWrite(bundle->GetPBufferKey(), hosts);
 
-    DoErase(false, TBlocksDirtyMap::EEraseType::Belated);
-    StartPersist();
+    DoErase(false /* force */);
+    MaybeStartPersist();
     ScheduleCleaningUp();
 }
 
@@ -515,7 +556,7 @@ void TVChunk::OnCopyProgress(ui64 totalBytes)
         LogTitle.GetWithTime().c_str(),
         totalBytes);
 
-    StartPersist();
+    MaybeStartPersist();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -535,8 +576,8 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
     }
 
     DoFlush(false);
-    DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
-    StartPersist();
+    DoErase(false /* force */);
+    MaybeStartPersist();
 }
 
 void TVChunk::DoStart()
@@ -572,6 +613,7 @@ void TVChunk::DoStop()
     }
 
     Stopped = true;
+    StopRequested.SetValue();
 
     if (Copiers.empty()) {
         OnStopped();
@@ -622,6 +664,11 @@ void TVChunk::DoReadBlocksLocal(
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        promise.SetValue(
+            TReadBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     TReadHint readHint;
     {
@@ -727,6 +774,11 @@ void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        bundle->SendFinalReply(
+            TWriteBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     // Mint the record id and register the write as inflight on the same
     // executor thread, so the cleanup watermark covers it from the moment of
@@ -834,12 +886,12 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
 
     UpdatePendingCounters();
 
-    DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
-    StartPersist();
+    DoErase(false /* force */);
+    MaybeStartPersist();
     ScheduleCleaningUp();
 }
 
-void TVChunk::DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType)
+void TVChunk::DoErase(bool force)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -847,16 +899,8 @@ void TVChunk::DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType)
         return;
     }
 
-    TEraseHints hints;
-    switch (eraseType) {
-        case TBlocksDirtyMap::EEraseType::Standard:
-            hints = BlocksDirtyMap->MakeEraseHint(
-                force ? 1 : SyncRequestsBatchSize);
-            break;
-        case TBlocksDirtyMap::EEraseType::Belated:
-            hints = BlocksDirtyMap->MakeEraseBelatedHint();
-            break;
-    };
+    auto hints =
+        BlocksDirtyMap->MakeEraseHint(force ? 1 : SyncRequestsBatchSize);
 
     LOG_DEBUG(
         *ActorSystem,
@@ -879,19 +923,12 @@ void TVChunk::DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType)
 
         auto future = eraseExecutor->GetFuture();
         future.Subscribe(
-            [weakSelf = weak_from_this(), eraseType]   //
+            [weakSelf = weak_from_this()]   //
             (const TFuture<TEraseRequestExecutor::TResponse>& f) mutable
             {
                 // Executor thread
                 if (auto self = weakSelf.lock()) {
-                    switch (eraseType) {
-                        case TBlocksDirtyMap::EEraseType::Standard:
-                            self->OnEraseResponse(f.GetValue());
-                            break;
-                        case TBlocksDirtyMap::EEraseType::Belated:
-                            self->OnEraseBelatedResponse(f.GetValue());
-                            break;
-                    };
+                    self->OnEraseResponse(f.GetValue());
                 }
             });
 
@@ -922,26 +959,13 @@ void TVChunk::OnEraseResponse(const TEraseRequestExecutor::TResponse& response)
     }
 
     UpdatePendingCounters();
+    DoErase(false /* force */);
+    // EraseFinished may have raised the restore barrier target.
+    MaybeStartPersist();
     ScheduleCleaningUp();
 }
 
-void TVChunk::OnEraseBelatedResponse(
-    const TEraseRequestExecutor::TResponse& response)
-{
-    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-
-    for (size_t i = 0; i < response.EraseOk.size(); ++i) {
-        Stats.RequestFinished(EVChunkOperation::EraseBelated, true);
-    }
-    for (size_t i = 0; i < response.EraseFailed.size(); ++i) {
-        Stats.RequestFinished(EVChunkOperation::EraseBelated, false);
-    }
-
-    UpdatePendingCounters();
-    ScheduleCleaningUp();
-}
-
-void TVChunk::StartPersist()
+void TVChunk::MaybeStartPersist()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -969,6 +993,8 @@ void TVChunk::DoPersistDirtyMap()
     auto state = BlocksDirtyMap->GetStateForPersist();
     const ui32 stateGeneration = BlocksDirtyMap->GetCurrentGeneration();
     const THostMask freshDDisks = BlocksDirtyMap->GetOutdatedDDisks();
+    const TPBufferKey restoreBarrier =
+        BlocksDirtyMap->GetTargetRestoreBarrier();
     LOG_INFO(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
@@ -983,23 +1009,33 @@ void TVChunk::DoPersistDirtyMap()
         [weakSelf = weak_from_this(),
          executor = Executor,
          stateGeneration,
-         freshDDisks]   //
+         freshDDisks,
+         restoreBarrier]   //
         (const TPersistResultFuture& f) mutable
         {
             if (f.GetValue() != EPersistResult::Success) {
                 return;
             }
             executor->ExecuteSimple(
-                [weakSelf = std::move(weakSelf), stateGeneration, freshDDisks]()
+                [weakSelf = std::move(weakSelf),
+                 stateGeneration,
+                 freshDDisks,
+                 restoreBarrier]()
                 {
                     if (auto self = weakSelf.lock()) {
-                        self->OnDirtyMapPersisted(stateGeneration, freshDDisks);
+                        self->OnDirtyMapPersisted(
+                            stateGeneration,
+                            freshDDisks,
+                            restoreBarrier);
                     }
                 });
         });
 }
 
-void TVChunk::OnDirtyMapPersisted(ui32 stateGeneration, THostMask freshDDisks)
+void TVChunk::OnDirtyMapPersisted(
+    ui32 stateGeneration,
+    THostMask freshDDisks,
+    TPBufferKey restoreBarrier)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
@@ -1012,10 +1048,12 @@ void TVChunk::OnDirtyMapPersisted(ui32 stateGeneration, THostMask freshDDisks)
 
     Y_ABORT_UNLESS(Persisting);
     Persisting = false;
-    BlocksDirtyMap->StatePersisted(stateGeneration);
+    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
     PersistedFreshDDisks = freshDDisks;
-    StartPersist();
-    DemoteUnavailableHostsIfNeeded();
+    // Covered records left the map and no longer block newer overlapping ones.
+    DoErase(false /* force */);
+    MaybeStartPersist();
+    DemoteIfNeeded();
     ScheduleCleaningUp();
 }
 
@@ -1025,11 +1063,6 @@ void TVChunk::Touch()
         TouchedState = ETouchedState::Persisting;
         DoPersistTouched();
     }
-}
-
-bool TVChunk::IsTouched() const
-{
-    return TouchedState != ETouchedState::NotTouched;
 }
 
 void TVChunk::DoPersistTouched()
@@ -1129,8 +1162,8 @@ void TVChunk::CleaningUp()
         BlocksDirtyMap->NeedErase() ? "NeedErase" : "");
 
     DoFlush(true);
-    DoErase(true, TBlocksDirtyMap::EEraseType::Standard);
-    StartPersist();
+    DoErase(true /* force */);
+    MaybeStartPersist();
 }
 
 void TVChunk::UpdatePendingCounters()
@@ -1143,9 +1176,6 @@ void TVChunk::UpdatePendingCounters()
     Stats.UpdatePending(
         EVChunkOperation::Erase,
         BlocksDirtyMap->GetErasePendingCount());
-    Stats.UpdatePending(
-        EVChunkOperation::EraseBelated,
-        BlocksDirtyMap->GetEraseBelatedCount());
     Stats.UpdateMinLsn(
         EVChunkOperation::Flush,
         BlocksDirtyMap->GetMinFlushPendingLsn());
@@ -1162,7 +1192,7 @@ void TVChunk::UpdateConfig(TPrepareConfigFunc prepareConfig, TString message)
         .PrepareConfig = std::move(prepareConfig),
         .Message = std::move(message)});
 
-    StartPersist();
+    MaybeStartPersist();
 }
 
 void TVChunk::PersistNextPendingConfig()
@@ -1186,7 +1216,7 @@ void TVChunk::PersistNextPendingConfig()
             message.Quote().c_str(),
             config.DebugPrint().c_str());
 
-        StartPersist();
+        MaybeStartPersist();
         return;
     }
 
@@ -1200,6 +1230,8 @@ void TVChunk::PersistNextPendingConfig()
     // GetOutdatedDDisks() only sees current DDisks and would miss a newly
     // promoted DDisk. Use the state that will be persisted with the config.
     const THostMask freshDDisks = GetFreshDDisks(dirtyMapState);
+    const TPBufferKey restoreBarrier =
+        BlocksDirtyMap->GetTargetRestoreBarrier();
     auto onPersisted = PartitionDirectService->UpdateVChunkState(
         config,
         std::move(dirtyMapState));
@@ -1209,7 +1241,8 @@ void TVChunk::PersistNextPendingConfig()
          config,
          message = std::move(message),
          stateGeneration,
-         freshDDisks]   //
+         freshDDisks,
+         restoreBarrier]   //
         (const TPersistResultFuture& f) mutable
         {
             if (f.GetValue() != EPersistResult::Success) {
@@ -1221,14 +1254,16 @@ void TVChunk::PersistNextPendingConfig()
                  config,
                  message = std::move(message),
                  stateGeneration,
-                 freshDDisks]() mutable
+                 freshDDisks,
+                 restoreBarrier]() mutable
                 {
                     if (auto self = weakSelf.lock()) {
                         self->OnConfigPersisted(
                             config,
                             message,
                             stateGeneration,
-                            freshDDisks);
+                            freshDDisks,
+                            restoreBarrier);
                     }
                 });
         });
@@ -1238,19 +1273,21 @@ void TVChunk::OnConfigPersisted(
     const TVChunkConfig& config,
     const TString& message,
     ui32 stateGeneration,
-    THostMask freshDDisks)
+    THostMask freshDDisks,
+    TPBufferKey restoreBarrier)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
     Y_ABORT_UNLESS(Persisting);
 
     Persisting = false;
 
-    BlocksDirtyMap->StatePersisted(stateGeneration);
+    BlocksDirtyMap->StatePersisted(stateGeneration, restoreBarrier);
     PersistedFreshDDisks = freshDDisks;
     ApplyConfig(config, message);
     DirectBlockGroup->CommitDDiskPromotion(config);
-    StartPersist();
-    DemoteUnavailableHostsIfNeeded();
+    DoErase(false /* force */);
+    MaybeStartPersist();
+    DemoteIfNeeded();
 }
 
 void TVChunk::ApplyConfig(
@@ -1269,6 +1306,11 @@ void TVChunk::ApplyConfig(
         newConfig.DebugPrint().c_str());
 
     VChunkConfig = newConfig;
+    if (BalanceSourceHost != InvalidHostIndex &&
+        !VChunkConfig.GetDDisks().Get(BalanceSourceHost))
+    {
+        BalanceSourceHost = InvalidHostIndex;
+    }
     BlocksDirtyMap->UpdateConfig(VChunkConfig, IsTouched());
 
     for (THostIndex hostIndex = 0; hostIndex < VChunkConfig.GetHostCount();
@@ -1415,14 +1457,20 @@ void TVChunk::OnCopyComplete(
     }
 
     Copiers.erase(hostIndex);
-    StartPersist();
+    MaybeStartPersist();
+}
+
+void TVChunk::DemoteIfNeeded()
+{
+    DemoteUnavailableHostsIfNeeded();
+    DemoteUnnecessaryHostsIfNeeded();
 }
 
 void TVChunk::DemoteUnavailableHostsIfNeeded()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (GetDDisksForDemote().Empty()) {
+    if (GetDDisksFromUnavailableHostsForDemote().Empty()) {
         return;
     }
 
@@ -1430,7 +1478,8 @@ void TVChunk::DemoteUnavailableHostsIfNeeded()
     {
         if (auto self = weakSelf.lock()) {
             auto newConfig = self->VChunkConfig;
-            for (auto hostIndex: self->GetDDisksForDemote()) {
+            for (auto hostIndex: self->GetDDisksFromUnavailableHostsForDemote())
+            {
                 newConfig.DemoteHost(hostIndex);
             }
 
@@ -1442,9 +1491,34 @@ void TVChunk::DemoteUnavailableHostsIfNeeded()
     UpdateConfig(std::move(prepare), "Demote unavailable hosts");
 }
 
-THostMask TVChunk::GetDDisksForDemote() const
+void TVChunk::DemoteUnnecessaryHostsIfNeeded()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (GetUnnecessaryDDisksForDemote().Empty()) {
+        return;
+    }
+
+    auto prepare = [weakSelf = weak_from_this()]()
+    {
+        if (auto self = weakSelf.lock()) {
+            auto newConfig = self->VChunkConfig;
+            for (auto hostIndex: self->GetUnnecessaryDDisksForDemote()) {
+                newConfig.DemoteHost(hostIndex);
+            }
+
+            return newConfig;
+        }
+        return TVChunkConfig{};
+    };
+
+    UpdateConfig(std::move(prepare), "Demote unnecessary hosts");
+}
+
+THostMask TVChunk::GetDDisksFromUnavailableHostsForDemote() const
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
     auto healthyDDisks = GetHealthyDDisks();
     if (healthyDDisks.Count() < QuorumDirectBlockGroupHostCount) {
         return THostMask::MakeEmpty();
@@ -1456,11 +1530,30 @@ THostMask TVChunk::GetDDisksForDemote() const
     return ddiskToDemote;
 }
 
+THostMask TVChunk::GetUnnecessaryDDisksForDemote() const
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    auto healthyDDisks = GetHealthyDDisks();
+    if (healthyDDisks.Count() < QuorumDirectBlockGroupHostCount + 1) {
+        return THostMask::MakeEmpty();
+    }
+
+    if (BalanceSourceHost != InvalidHostIndex &&
+        healthyDDisks.Get(BalanceSourceHost))
+    {
+        return THostMask::MakeOne(BalanceSourceHost);
+    }
+
+    return DirectBlockGroup->SelectDDiskForDemote(healthyDDisks);
+}
+
 void TVChunk::WaitForDirtyMapReady()
 {
     if (!DirtyMapReady.HasValue()) {
-        const auto dirtyMapReadyFuture = DirtyMapReady.GetFuture();
-        Executor->WaitFor(dirtyMapReadyFuture);
+        const auto readyOrStopped =
+            WaitAny(DirtyMapReady.GetFuture(), StopRequested.GetFuture());
+        Executor->WaitFor(readyOrStopped);
     }
 }
 

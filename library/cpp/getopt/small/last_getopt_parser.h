@@ -52,8 +52,10 @@ namespace NLastGetopt {
     private:
         typedef THashSet<const TOpt*> TdOptSet;
         TdOptSet OptsSeen_; //the set of options that have been met during parsing
+        bool FreeArgsSeen_ = false;
 
         TList<const TOpt*> OptsDefault_;
+        bool DefaultsCollected_ = false; // true once OptsDefault_ has been filled
 
     private:
         void Init(const TOpts* options, int argc, const char* argv[]);
@@ -70,6 +72,7 @@ namespace NLastGetopt {
         bool ParseWithPermutation();
 
         bool DoNext();
+        void CollectDefaults();
         void Finish();
 
         EIsOpt IsOpt(const TStringBuf& arg) const;

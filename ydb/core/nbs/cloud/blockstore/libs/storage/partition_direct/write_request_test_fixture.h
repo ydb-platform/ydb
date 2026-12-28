@@ -11,6 +11,9 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 struct TWriteClientMock: IWriteClient
 {
     THostMask AllCompletedWrites;
+    THostMask BelatedConfirmed;
+    THostMask BelatedUncertain;
+    THostMask BelatedFullyAnswered;
     std::optional<TWriteRequestResponse> Response;
 
     void OnWriteBlocksResponse(
@@ -19,7 +22,7 @@ struct TWriteClientMock: IWriteClient
 
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        THostMask hosts) override;
+        TWriteHostsState hosts) override;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -55,7 +58,8 @@ struct TWriteRequestTestFixture: public TBaseFixture
 
     TWriteRequestExecutorPtr CreateRequestExecutor(
         TRequestHeaders headers,
-        EWriteMode writeMode);
+        EWriteMode writeMode,
+        const TBlockChecksums& checksums = {});
 
     void RunScheduledHedge();
 };

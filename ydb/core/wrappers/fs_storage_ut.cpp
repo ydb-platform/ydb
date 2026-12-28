@@ -80,14 +80,14 @@ protected:
 
     template <typename TEvResponse>
     auto Send(IEventBase* ev) {
-        Runtime->Send(new IEventHandle(Wrapper, Edge, ev));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, ev));
         return Runtime->GrabEdgeEvent<TEvResponse>(Edge);
     }
 
     auto PutObject(const TString& key, TString body) {
         auto request = PutObjectRequest().WithKey(key);
         auto response = Send<TEvPutObjectResponse>(
-            new TEvPutObjectRequest(request, std::move(body)));
+            NActors::NewEvent<TEvPutObjectRequest>(request, std::move(body)));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -98,7 +98,7 @@ protected:
             request.SetRange(range.c_str());
         }
         auto response = Send<TEvGetObjectResponse>(
-            new TEvGetObjectRequest(request));
+            NActors::NewEvent<TEvGetObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return std::make_pair(response->Get()->Result, response->Get()->Body);
     }
@@ -106,7 +106,7 @@ protected:
     auto HeadObject(const TString& key) {
         auto request = HeadObjectRequest().WithKey(key);
         auto response = Send<TEvHeadObjectResponse>(
-            new TEvHeadObjectRequest(request));
+            NActors::NewEvent<TEvHeadObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -153,7 +153,7 @@ protected:
     auto DeleteObject(const TString& key) {
         auto request = DeleteObjectRequest().WithKey(key);
         auto response = Send<TEvDeleteObjectResponse>(
-            new TEvDeleteObjectRequest(request));
+            NActors::NewEvent<TEvDeleteObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -170,7 +170,7 @@ protected:
             request.SetMarker(marker.c_str());
         }
         auto response = Send<TEvListObjectsResponse>(
-            new TEvListObjectsRequest(request));
+            NActors::NewEvent<TEvListObjectsRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -178,7 +178,7 @@ protected:
     auto CheckObjectExists(const TString& key) {
         auto request = HeadObjectRequest().WithKey(key);
         auto response = Send<TEvCheckObjectExistsResponse>(
-            new TEvCheckObjectExistsRequest(request));
+            NActors::NewEvent<TEvCheckObjectExistsRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -219,6 +219,8 @@ class TFsStorageTests : public TFsStorageTestBase {
     UNIT_TEST(AbortMultipartUploadDeletesIncompleteFile);
     UNIT_TEST(DeleteObjectReturnsNotImplementedError);
     UNIT_TEST(ListObjectsReturnsFilesInDirectory);
+    UNIT_TEST(ListObjectsReturnsExactFile);
+    UNIT_TEST(ListObjectsReturnsEmptyForMissingFile);
     UNIT_TEST(CheckObjectExistsReturnsNotImplementedError);
     UNIT_TEST(UploadPartCopyReturnsNotImplementedError);
     UNIT_TEST(ConcurrentMultipartUploadSessionsForSameKey);
@@ -606,6 +608,37 @@ public:
             UNIT_ASSERT(allKeys.contains(file2));
             UNIT_ASSERT(allKeys.contains(file3));
         }
+    }
+
+    void ListObjectsReturnsExactFile() {
+        const TString key = KeyPath("data/data_00.csv");
+        for (const auto& file : {key + ".sha256", key, key + ".backup"}) {
+            auto result = PutObject(file, "data");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetError().GetMessage());
+        }
+
+        auto result = ListObjects(key, 1);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetError().GetMessage());
+        const auto& contents = result.GetResult().GetContents();
+        UNIT_ASSERT_VALUES_EQUAL(contents.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(TString(contents[0].GetKey().data(), contents[0].GetKey().size()), key);
+        UNIT_ASSERT(!result.GetResult().GetIsTruncated());
+
+        auto nextPage = ListObjects(key, 1, key);
+        UNIT_ASSERT_C(nextPage.IsSuccess(), nextPage.GetError().GetMessage());
+        UNIT_ASSERT(nextPage.GetResult().GetContents().empty());
+        UNIT_ASSERT(!nextPage.GetResult().GetIsTruncated());
+    }
+
+    void ListObjectsReturnsEmptyForMissingFile() {
+        const TString key = KeyPath("data/data_00.csv");
+        auto putResult = PutObject(key + ".sha256", "checksum");
+        UNIT_ASSERT_C(putResult.IsSuccess(), putResult.GetError().GetMessage());
+
+        auto result = ListObjects(key, 1);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetError().GetMessage());
+        UNIT_ASSERT(result.GetResult().GetContents().empty());
+        UNIT_ASSERT(!result.GetResult().GetIsTruncated());
     }
 
     void CheckObjectExistsReturnsNotImplementedError() {

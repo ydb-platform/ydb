@@ -3,15 +3,22 @@
 #include <ydb/library/yql/dq/comp_nodes/dq_hash_join_table.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/alloc.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/join_defs.h>
+#include <ydb/library/yql/dq/comp_nodes/hash_join_utils/mkql_bitmap.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 
 namespace NKikimr::NMiniKQL {
 
-
 NYql::TChunkedBuffer Serialize(TPackResult&& result);
+NYql::TChunkedBuffer Serialize(const TMKQLBitMap& bits);
 
 TPackResult Parse(NYql::TChunkedBuffer&& buff, const NPackedTuple::TTupleLayout* layout);
+void Parse(NYql::TChunkedBuffer&& buffer, TMKQLBitMap& bits);
+
+template <typename T>
+NThreading::TFuture<ISpiller::TKey> Spill(ISpiller& spiller, T&& value) {
+    return spiller.Put(Serialize(std::forward<T>(value)));
+}
 
 struct BlobIdAndBucketIndex {
     bool IsReady() const {
@@ -47,12 +54,26 @@ enum ESpillResult {
     DontHavePages
 };
 
-
 inline ESpillResult Wait() {
     return ESpillResult::Spilling;
 }
 
-NThreading::TFuture<ISpiller::TKey> SpillPage(ISpiller& spiller, TPackResult&& page);
+struct TSpillingPage {
+    void StartSpilling(ISpiller& spiller) {
+        if (!ProbeMatchBits.Empty()) {
+            MatchWrite = Spill(spiller, ProbeMatchBits);
+            ProbeMatchBits.Reset();
+        }
+        Write = Spill(spiller, std::move(Page));
+    }
+
+    TPackResult Page;
+    NThreading::TFuture<ISpiller::TKey> Write;
+    std::optional<NThreading::TFuture<ISpiller::TKey>> MatchWrite;
+    TMKQLBitMap ProbeMatchBits;
+    ESide Side;
+    int BucketIndex;
+};
 
 template <TSpillerSettings Settings> class TBucketsSpiller {
     static_assert(Settings.Buckets > 0 && (Settings.Buckets & (Settings.Buckets - 1)) == 0);
@@ -107,9 +128,17 @@ template <TSpillerSettings Settings> class TBucketsSpiller {
         , Assign_(assign)
     {}
 
+    bool IsBucketSpilled(int index) const {
+        return Buckets_[index].IsSpilled();
+    }
+
     void AddRow(TSingleTuple tuple) {
         const int bucketIndex =
             Assign_ == EBucketAssign::RoundRobin ? NextRoundRobinBucket() : Settings.BucketIndex(tuple);
+        AddRow(tuple, bucketIndex);
+    }
+
+    void AddRow(TSingleTuple tuple, int bucketIndex) {
         TBucket& thisBucket = Buckets_[bucketIndex];
         thisBucket.BuildingPage.AppendTuple(tuple, Layout_);
         thisBucket.DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>();
@@ -148,7 +177,7 @@ template <TSpillerSettings Settings> class TBucketsSpiller {
                     while (bucket.IsSpilled() && !bucket.InMemoryPages().empty() && totalSpillingPages != 0) {
                         totalSpillingPages--;
                         SpillingPages_->push_back(
-                            {.BlobId = SpillPage(*Spiller_, *bucket.ReleaseAtMostOnePage()),
+                            {.BlobId = Spill(*Spiller_, *bucket.ReleaseAtMostOnePage()),
                              .BucketIndex = index});
                     }
                 }
@@ -181,44 +210,48 @@ template <TSpillerSettings Settings> class TProbeSpiller {
     static bool IsBucketSpilled(const Bucket& bucket) {
         return std::holds_alternative<TSides<TBucket>>(bucket);
     }
-    struct State {
-        TMKQLVector<Bucket> Buckets;
-        TMKQLVector<TValueAndLocation<TPackResult>> InMemoryPages;
+
+    struct TDeferredProbe {
+        THolder<TBucket> Rows;
+        size_t KeyPages = 0;
     };
 
-    TProbeSpiller(ISpiller::TPtr spiller, const NPackedTuple::TTupleLayout* layout, State state)
+    struct State {
+        TMKQLVector<Bucket> Buckets;
+        TMKQLDeque<TSpillingPage> InMemoryPages;
+        TMKQLVector<TDeferredProbe> Deferred;
+        TMKQLVector<TMKQLVector<ISpiller::TKey>> ProbeMatchKeys;
+    };
+
+    TProbeSpiller(ISpiller::TPtr spiller, const NPackedTuple::TTupleLayout* layout, State state, bool keepOrder = false)
         : State_(std::move(state))
         , Layout_(layout)
+        , KeepOrder_(keepOrder)
         , Spiller_(spiller)
     {
-        for(int index = 0; index < std::ssize(State_.Buckets); ++index) {
-            TSides<TBucket>* thisBucket = std::get_if<TSides<TBucket>>(&State_.Buckets[index]);
-            if (thisBucket) {
-                for(ESide side: EachSide){
-                    thisBucket->SelectSide(side).DetatchBuildingPage();
-                    for( TPackResult& page: thisBucket->SelectSide(side).DetatchPages()){
-                        State_.InMemoryPages.push_back(TValueAndLocation<TPackResult>{.Val = std::move(page), .Side = side, .BucketIndex = index});
-                    }
-                }
-            }
-        }
+        BuildingMatchBits_.resize(State_.Buckets.size());
+        BuildingMatchRows_.resize(State_.Buckets.size());
+        State_.ProbeMatchKeys.resize(State_.Buckets.size());
+        FlushBuildingPages();
     }
 
     [[nodiscard]] ESpillResult SpillWhile(std::predicate auto condition) {
-        while (condition() || SpillingPages_.has_value()) {
-            if (SpillingPages_.has_value()) {
-                for (auto& future : *SpillingPages_) {
-
-                    if (!future.Val.IsReady()) {
+        while (condition() || SpillingPages_ ||
+               (!State_.Deferred.empty() && std::ssize(State_.InMemoryPages) >= Settings.SpillingPagesAtTime)) {
+            if (SpillingPages_) {
+                for (auto& page : *SpillingPages_) {
+                    if (!page.Write.IsReady() || (page.MatchWrite && !page.MatchWrite->IsReady())) {
                         return Wait();
                     }
                 }
-                for (auto& future : *SpillingPages_) {
-                    MKQL_ENSURE(future.Val.IsReady(), "no blocking wait");
-                    TSides<TBucket>* thisBucket = std::get_if<TSides<TBucket>>(&State_.Buckets[future.BucketIndex]);
-                    MKQL_ENSURE(thisBucket, "spilling page from in memory bucket?");
-                    thisBucket->SelectSide(future.Side)
-                        .SpilledPages->push_back(future.Val.ExtractValueSync());
+                for (auto& page : *SpillingPages_) {
+                    MKQL_ENSURE(page.Write.IsReady(), "no blocking wait");
+                    auto& bucket = GetSpilledBucket(page.BucketIndex, page.Side);
+                    bucket.SpilledPages->push_back(page.Write.ExtractValueSync());
+                    if (page.MatchWrite) {
+                        MKQL_ENSURE(page.Side == ESide::Probe, "build page has probe match state");
+                        State_.ProbeMatchKeys[page.BucketIndex].push_back(page.MatchWrite->ExtractValueSync());
+                    }
                 }
                 SpillingPages_ = std::nullopt;
             } else {
@@ -228,23 +261,54 @@ template <TSpillerSettings Settings> class TProbeSpiller {
                 SpillingPages_.emplace();
                 for (int index = 0; index < Settings.SpillingPagesAtTime; ++index) {
                     auto page = *GetBackOrNull(State_.InMemoryPages);
-                    SpillingPages_->push_back({.Val = SpillPage(*Spiller_, std::move(page.Val)), .Side = page.Side,
-                                               .BucketIndex = page.BucketIndex});
+                    page.StartSpilling(*Spiller_);
+                    SpillingPages_->push_back(std::move(page));
                 }
             }
         }
         return ESpillResult::FinishedSpilling;
     }
 
-    void AddRow(TValueAndLocation<TSingleTuple> tuple) {
+    bool IsProbeDeferred(int index) const {
+        return !State_.Deferred.empty() && State_.Deferred[index].Rows;
+    }
+
+    void DeferProbe(int index, THolder<TBucket> keys) {
+        if (State_.Deferred.empty()) {
+            State_.Deferred.resize(State_.Buckets.size());
+        }
+        MKQL_ENSURE(!IsBucketSpilled(index) && !IsProbeDeferred(index), "probe is already spilled");
+        auto& pending = State_.Deferred[index];
+        pending.Rows = std::move(keys);
+        pending.Rows->SpilledPages.emplace();
+        pending.KeyPages = FlushBucketPages(index, ESide::Probe);
+    }
+
+    void AddRow(TValueAndLocation<TSingleTuple> tuple, std::optional<bool> matched = std::nullopt) {
         MKQL_ENSURE(tuple.Side == ESide::Probe, "this spiller is for probe rows");
-        TSides<TBucket>* thisBucket = std::get_if<TSides<TBucket>>(&State_.Buckets[tuple.BucketIndex]);
-        MKQL_ENSURE(thisBucket, "spilling row that should be looked up?");
-        thisBucket->Probe.BuildingPage.AppendTuple(tuple.Val, Layout_);
-        if (thisBucket->Probe.template DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>()) {
-            for( TPackResult& page: thisBucket->Probe.DetatchPages()){
-                State_.InMemoryPages.push_back(
-                    {.Val = std::move(page), .Side = tuple.Side, .BucketIndex = tuple.BucketIndex});
+        auto& probe = GetSpilledBucket(tuple.BucketIndex, ESide::Probe);
+        probe.BuildingPage.AppendTuple(tuple.Val, Layout_);
+        if (matched.has_value()) {
+            const size_t row = BuildingMatchRows_[tuple.BucketIndex]++;
+            BuildingMatchBits_[tuple.BucketIndex].Reserve(row + 1);
+            BuildingMatchBits_[tuple.BucketIndex].Set(row, *matched);
+        } else {
+            MKQL_ENSURE(BuildingMatchRows_[tuple.BucketIndex] == 0,
+                        "all rows in a page must use the same match-state format");
+        }
+        if (probe.template DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>()) {
+            FlushBucketPages(tuple.BucketIndex, ESide::Probe);
+        }
+    }
+
+    void FlushBuildingPages() {
+        for (int index = 0; index < std::ssize(State_.Buckets); ++index) {
+            if (std::get_if<TSides<TBucket>>(&State_.Buckets[index])) {
+                for (ESide side : EachSide) {
+                    FlushBucketPages(index, side);
+                }
+            } else if (IsProbeDeferred(index)) {
+                FlushBucketPages(index, ESide::Probe);
             }
         }
     }
@@ -268,10 +332,43 @@ template <TSpillerSettings Settings> class TProbeSpiller {
     }
 
   private:
+    TBucket& GetSpilledBucket(int index, ESide side) {
+        if (auto* pair = std::get_if<TSides<TBucket>>(&State_.Buckets[index])) {
+            return pair->SelectSide(side);
+        }
+        MKQL_ENSURE(side == ESide::Probe && IsProbeDeferred(index), "unexpected in-memory bucket");
+        return *State_.Deferred[index].Rows;
+    }
+
+    size_t FlushBucketPages(int index, ESide side) {
+        TBucket& bucket = GetSpilledBucket(index, side);
+        bucket.DetatchBuildingPage();
+        auto pages = bucket.ReleaseInMemoryPages();
+        for (TPackResult& page : pages) {
+            TSpillingPage result{.Page = std::move(page), .Side = side, .BucketIndex = index};
+            if (side == ESide::Probe && BuildingMatchRows_[index] != 0) {
+                MKQL_ENSURE(pages.size() == 1, "match bits belong to exactly one building page");
+                MKQL_ENSURE(BuildingMatchRows_[index] == static_cast<size_t>(result.Page.NTuples),
+                            "match bitmap must contain one bit per tuple");
+                result.ProbeMatchBits = std::move(BuildingMatchBits_[index]);
+                BuildingMatchRows_[index] = 0;
+            }
+            if (KeepOrder_) {
+                State_.InMemoryPages.push_front(std::move(result));
+            } else {
+                State_.InMemoryPages.push_back(std::move(result));
+            }
+        }
+        return pages.size();
+    }
+
     State State_;
     const NPackedTuple::TTupleLayout* Layout_;
+    bool KeepOrder_;
 
-    std::optional<TMKQLVector<TValueAndLocation<NThreading::TFuture<ISpiller::TKey>>>> SpillingPages_;
+    TMKQLVector<TMKQLBitMap> BuildingMatchBits_;
+    TMKQLVector<size_t> BuildingMatchRows_;
+    std::optional<TMKQLVector<TSpillingPage>> SpillingPages_;
     ISpiller::TPtr Spiller_;
 
 };

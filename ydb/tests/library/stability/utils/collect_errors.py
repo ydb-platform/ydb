@@ -12,6 +12,7 @@ import logging
 from ydb.tests.library.stability.utils.remote_execution import execute_command, execute_ssh
 from ydb.tests.library.stability.utils.results_models import StressUtilTestResults
 from ydb.tests.library.stability.utils.upload_results import test_event_report
+from ydb.tests.library.stability.utils.utils import nemesis_orchestrator_url
 from ydb.tests.olap.lib.allure_utils import NodeErrors
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
 
@@ -22,10 +23,8 @@ _LOG_COLLECT_TIMEOUT = 900        # unified_agent select for full logs
 _TAR_TIMEOUT = 1200                # tar -czf archive
 
 _WARDEN_POLL_INTERVAL_S = 15
-_WARDEN_POLL_TIMEOUT_S = 420
-
-# Default orchestrator port (must match deploy.py _NEMESIS_ORCHESTRATOR_PORT)
-_NEMESIS_ORCHESTRATOR_PORT = 31434
+# 600s liveness, then safety checks.
+_WARDEN_POLL_TIMEOUT_S = 780
 
 # Severity ordering used when merging the same check across multiple hosts.
 _STATUS_SEVERITY = {
@@ -194,11 +193,7 @@ class AgentErrorsCollector:
         if self._orchestrator_endpoint is not None:
             return self._orchestrator_endpoint
 
-        if not self.hosts:
-            raise RuntimeError("Cannot determine orchestrator host: self.hosts is empty")
-
-        orchestrator_host = sorted(self.hosts)[0]
-        self._orchestrator_endpoint = f"http://{orchestrator_host}:{_NEMESIS_ORCHESTRATOR_PORT}"
+        self._orchestrator_endpoint = nemesis_orchestrator_url(self.hosts)
         logging.info(f"Nemesis orchestrator endpoint: {self._orchestrator_endpoint}")
         return self._orchestrator_endpoint
 

@@ -2,6 +2,7 @@
 
 #include "build_info.h"
 #include "common.h"
+#include "oidc_options.h"
 #include "client_command_options.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
@@ -109,6 +110,9 @@ public:
         char** ArgV;
         int InitialArgC;
         char** InitialArgV;
+        bool IsEmbeddedClient = false;
+        // Commands that print follow-up invocations can request explicit, non-secret connection arguments.
+        std::optional<TVector<TString>> ConnectionHintArgs;
         TClientCommandOptions* Opts = nullptr;
         const TOptionsParseResult* ParseResult;
         TVector<TString> Tokens;
@@ -142,6 +146,7 @@ public:
         bool UsePerChannelTcpConnection = false;
         TString Oauth2KeyFile;
         TString Oauth2KeyParams;
+        TOidcCliOptions Oidc;
 
         ui32 VerbosityLevel = 0;
         size_t HelpCommandVerbosityLevel = 1; // No options -h or one - 1, -hh - 2, -hhh - 3 etc
@@ -161,7 +166,6 @@ public:
         TString SaKeyFile;
         TString SaKeyParams;
         TString IamEndpoint;
-        TString YScope;
         TString ChosenAuthMethod;
 
         TString ProfileFile;
@@ -195,33 +199,12 @@ public:
         TCredentialsGetter CredentialsGetter;
         std::shared_ptr<ICredentialsProviderFactory> SingletonCredentialsProviderFactory = nullptr;
 
-        TConfig(int argc, char** argv)
-            : ArgC(argc)
-            , ArgV(argv)
-            , InitialArgC(argc)
-            , InitialArgV(argv)
-            , Opts(nullptr)
-            , ParseResult(nullptr)
-            , HelpCommandVerbosityLevel(ParseHelpCommandVerbosity(argc, argv))
-            , TabletId(0)
-        {
-            CredentialsGetter = [](const TClientCommand::TConfig& config) {
-                if (config.SecurityToken) {
-                    return CreateOAuthCredentialsProviderFactory(config.SecurityToken);
-                }
-                if (config.UseOauth2TokenExchange) {
-                    if (config.Oauth2KeyFile) {
-                        return CreateOauth2TokenExchangeFileCredentialsProviderFactory(config.Oauth2KeyFile, config.IamEndpoint);
-                    }
-                }
-                return CreateInsecureCredentialsProviderFactory();
-            };
-        }
+        TConfig(int argc, char** argv);
 
         std::shared_ptr<ICredentialsProviderFactory> GetSingletonCredentialsProviderFactory();
 
         bool HasHelpCommand() const {
-            return HasArgs({ "--help" }) || HasArgs({ "-h" }) || HasArgs({ "-?" }) || HasArgs({ "--help-ex" });
+            return HasArgs({ "--help" }) || HasArgs({ "-h" }) || HasArgs({ "-hh" }) || HasArgs({ "-?" }) || HasArgs({ "--help-ex" });
         }
 
         static size_t ParseHelpCommandVerbosity(int argc, char** argv);
@@ -315,6 +298,10 @@ public:
             bool optionArgument = false;
             for (int i = 1; i < ArgC; ++i) {
                 char* pos = ArgV[i];
+                if (!optionArgument && TStringBuf(pos) == "--") {
+                    // Everything after the option terminator is a positional argument, even "-id".
+                    return result + (ArgC - i - 1);
+                }
                 while (*pos == '\"' || *pos == '\'') {
                     ++pos;
                 }
@@ -341,6 +328,12 @@ public:
                         opt = Opts->GetOpts().FindCharOption(*pos);
                     }
                     if (opt && opt->GetHasArg() == NLastGetopt::NO_ARGUMENT) {
+                        optionArgument = false;
+                    } else if (opt && opt->GetHasArg() == NLastGetopt::REQUIRED_ARGUMENT) {
+                        // A separate required value is never an option, even in "--priority -10".
+                        if (optionArgument && (*pos == '-' || pos[1] == '\0')) {
+                            ++i;
+                        }
                         optionArgument = false;
                     }
                 } else {

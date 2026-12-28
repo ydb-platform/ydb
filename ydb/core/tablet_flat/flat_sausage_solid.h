@@ -10,6 +10,8 @@ namespace NKikimr {
 namespace NPageCollection {
 
     using TPageId = NTable::NPage::TPageId;
+    using TPageOffset = NTable::NPage::TPageOffset;
+    using TPageLocation = NTable::NPage::TPageLocation;
 
     struct TLargeGlobId {
         /* ... is a piece of some data up to 4GiB placed on a continuous
@@ -150,6 +152,29 @@ namespace NPageCollection {
         TLogoBlobID Lead;   /* First blob in sequence   */
     };
 
+    // The metadata blob identifies the collection. All data blobs listed in it share DataGroup.
+    struct TPageCollectionId {
+        TPageCollectionId() = default;
+
+        TPageCollectionId(const TLargeGlobId& largeGlobId)
+            : TPageCollectionId(largeGlobId, largeGlobId.Group)
+        {}
+
+        TPageCollectionId(const TLargeGlobId& largeGlobId, ui32 dataGroup)
+            : LargeGlobId(largeGlobId)
+            , DataGroup(dataGroup)
+        {}
+
+        const TLogoBlobID& Label() const noexcept {
+            return LargeGlobId.Lead;
+        }
+
+        bool operator==(const TPageCollectionId&) const noexcept = default;
+
+        TLargeGlobId LargeGlobId;
+        ui32 DataGroup = TLargeGlobId::InvalidGroup;
+    };
+
     struct TGlobId { /* Just single reference to TLogoBlob in group */
         TGlobId() { };
 
@@ -236,6 +261,8 @@ namespace NPageCollection {
         using TBodies = TVector<TString>;
 
     public:
+        TLargeGlobIdRestoreState() = default;
+
         TLargeGlobIdRestoreState(const TLargeGlobId& largeGlobId) {
             Blobs.reserve(largeGlobId.BlobCount());
             largeGlobId.MaterializeTo(Blobs);

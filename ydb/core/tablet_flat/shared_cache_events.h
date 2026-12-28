@@ -2,6 +2,7 @@
 
 #include "defs.h"
 #include "flat_bio_events.h"
+#include "flat_transaction_pages.h"
 #include "shared_handle.h"
 #include "shared_page.h"
 #include <ydb/core/protos/shared_cache.pb.h>
@@ -19,6 +20,7 @@ namespace NKikimr::NSharedCache {
         DoGCScheduled = 1,
         DoGCManual = 2,
         DoLimitDecrease = 3,
+        ContinueBTreeWalk = 4,
     };
 
     enum EEv {
@@ -32,20 +34,14 @@ namespace NKikimr::NSharedCache {
         EvRequest,
         EvResult,
         EvUpdated,
+        EvStickyCollectionPages,
 
         EvEnd
 
         /* +1024 range is reserved for scan events */
     };
 
-    enum class ERequestTypeCookie : ui64 {
-        Undefined = 0,
-        Transaction = 1,
-        StickyPages,
-        PendingInit,
-        BootLogic,
-        TryKeepInMemPages,
-    };
+    using ERequestTypeCookie = NTabletFlatExecutor::ERequestTypeCookie;
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_EXECUTOR), "");
 
@@ -63,20 +59,30 @@ namespace NKikimr::NSharedCache {
     // notifies Shared Cache about Private Cache owned shared bodies
     // so it can send back dropped pages
     struct TEvSync : public TEventLocal<TEvSync, EvTouch> {
-        THashMap<TLogoBlobID, THashSet<TPageId>> Pages;
+        THashMap<TLogoBlobID, THashSet<TPageOffset>> Pages;
 
-        TEvSync(THashMap<TLogoBlobID, THashSet<TPageId>> &&pages)
+        TEvSync(THashMap<TLogoBlobID, THashSet<TPageOffset>> &&pages)
             : Pages(std::move(pages))
         {}
     };
 
     struct TEvAttach : public TEventLocal<TEvAttach, EvAttach> {
+        using TBtreeSeed = NPageCollection::TBtreeSeed;
+
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         ECacheMode CacheMode;
+        // Both endpoints receive the seeds. Only V2 seeds on the data endpoint register walks.
+        // An empty vector withdraws the sender's walks for this collection.
+        TVector<TBtreeSeed> BtreeSeeds;
+        // Revisit unchanged sticky seeds after the owner's private cache is recreated.
+        bool ReplayStickyWalk = false;
 
-        TEvAttach(TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, ECacheMode cacheMode)
+        TEvAttach(TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, ECacheMode cacheMode,
+            TVector<TBtreeSeed> btreeSeeds = {}, bool replayStickyWalk = false)
             : PageCollection(std::move(pageCollection))
             , CacheMode(cacheMode)
+            , BtreeSeeds(std::move(btreeSeeds))
+            , ReplayStickyWalk(replayStickyWalk)
         {
         }
     };
@@ -95,29 +101,62 @@ namespace NKikimr::NSharedCache {
     };
 
     struct TEvRequest : public TEventLocal<TEvRequest, EvRequest> {
-        TEvRequest(EPriority priority, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, TVector<TPageId> pages, ui64 cookie = 0)
+        TEvRequest(EPriority priority, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            TVector<TPageLocation> pages, ui64 cookie = 0)
             : Priority(priority)
             , PageCollection(std::move(pageCollection))
             , Pages(std::move(pages))
             , Cookie(cookie)
         { }
 
+        TEvRequest(
+            EPriority priority,
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> metadataCollections,
+            ui64 cookie = 0)
+            : Priority(priority)
+            , PageCollection(metadataCollections.empty() ? nullptr : metadataCollections.front())
+            , Cookie(cookie)
+            , MetadataCollections(std::move(metadataCollections))
+        {
+            Y_ENSURE(!MetadataCollections.empty());
+        }
+
         const EPriority Priority;
+        // Metadata requests expose the first candidate here for observers
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-        TVector<TPageId> Pages;
+        TVector<TPageLocation> Pages;
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         NWilson::TTraceId TraceId;
         const ui64 Cookie;
+        // Find or register matching metadata and retain it until the sender detaches or unregisters
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> MetadataCollections;
     };
 
     struct TEvResult : public TEventLocal<TEvResult, EvResult> {
         using EStatus = NKikimrProto::EReplyStatus;
 
-        TEvResult(TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, EStatus status, ui64 cookie)
+        TEvResult(
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            EStatus status,
+            ui64 cookie,
+            TIntrusivePtr<NPageCollection::TPagesWaitPad> waitPad = {})
             : Status(status)
             , PageCollection(std::move(pageCollection))
+            , WaitPad(std::move(waitPad))
             , Cookie(cookie)
         { }
+
+        TEvResult(
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> sharedCollections,
+            ui64 cookie)
+            : Status(NKikimrProto::OK)
+            , PageCollection(std::move(pageCollection))
+            , SharedCollections(std::move(sharedCollections))
+            , Cookie(cookie)
+        {
+            Y_ENSURE(!SharedCollections.empty());
+        }
 
         void Describe(IOutputStream &out) const
         {
@@ -133,29 +172,72 @@ namespace NKikimr::NSharedCache {
             return
                 std::accumulate(Pages.begin(), Pages.end(), ui64(0),
                     [](ui64 bytes, const TLoaded& loaded)
-                        { return bytes + TPinnedPageRef(loaded.Page)->size(); });
+                        { return bytes + loaded.Size; });
         }
 
         struct TLoaded {
-            TLoaded(TPageId pageId, TSharedPageRef page)
-                : PageId(pageId)
+            TLoaded(NTable::NPage::TPageOffset offset, size_t size, TSharedPageRef page)
+                : Offset(offset)
+                , Size(size)
                 , Page(std::move(page))
             { }
 
-            TPageId PageId;
+            NTable::NPage::TPageOffset Offset;
+            size_t Size;
             TSharedPageRef Page;
         };
 
         const EStatus Status;
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TLoaded> Pages;
+        // Metadata results in request order. PageCollection echoes the first candidate
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> SharedCollections;
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         const ui64 Cookie;
     };
 
     struct TEvUpdated : public TEventLocal<TEvUpdated, EvUpdated> {
-        THashMap<TLogoBlobID, THashSet<TPageId>> DroppedPages;
+        THashMap<TLogoBlobID, THashSet<TPageOffset>> DroppedPages;
     };
+
+    // The pages of a sticky collection, for the owner to fetch and keep.
+    struct TEvStickyCollectionPages : public TEventLocal<TEvStickyCollectionPages, EvStickyCollectionPages> {
+        static constexpr size_t MaxBatchLocations = 1024;
+
+        TEvStickyCollectionPages(TLogoBlobID collectionId, TVector<TPageLocation> locations)
+            : CollectionId(std::move(collectionId))
+            , Locations(std::move(locations))
+        {}
+
+        const TLogoBlobID CollectionId;
+        TVector<TPageLocation> Locations;
+    };
+}
+
+template<> inline
+void Out<NKikimr::NTable::NPage::TPageLocation>(IOutputStream& o, const NKikimr::NTable::NPage::TPageLocation& val) {
+    val.Describe(o);
+}
+
+template<> inline
+void Out<NKikimr::NTable::NPage::TPageOffset>(IOutputStream& o, const NKikimr::NTable::NPage::TPageOffset& val) {
+    val.Describe(o);
+}
+
+template<> inline
+void Out<TVector<NKikimr::NTable::NPage::TPageLocation>>(IOutputStream& o, const TVector<NKikimr::NTable::NPage::TPageLocation>& vec) {
+    o << "[ ";
+    for (const auto& x : vec)
+        o << x << ' ';
+    o << "]";
+}
+
+template<> inline
+void Out<THashSet<NKikimr::NTable::NPage::TPageOffset>>(IOutputStream& o, const THashSet<NKikimr::NTable::NPage::TPageOffset>& set) {
+    o << "[ ";
+    for (const auto& x : set)
+        o << x << ' ';
+    o << "]";
 }
 
 template<> inline

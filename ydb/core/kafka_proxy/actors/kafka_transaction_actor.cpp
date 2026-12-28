@@ -201,9 +201,19 @@ namespace NKafka {
             YDB_LOG_WARN(error,
                 {LogPrefix()},
                 {"error", error});
-            const auto errorCode = (ydbStatus == Ydb::StatusIds::OVERLOADED)
-                ? EKafkaErrors::CONCURRENT_TRANSACTIONS
-                : EKafkaErrors::COORDINATOR_NOT_AVAILABLE;
+
+            EKafkaErrors errorCode;
+            switch (ydbStatus) {
+                case Ydb::StatusIds::OVERLOADED:
+                    errorCode = EKafkaErrors::CONCURRENT_TRANSACTIONS;
+                    break;
+                case Ydb::StatusIds::ABORTED:
+                    errorCode = EKafkaErrors::PRODUCER_FENCED;
+                    break;
+                default:
+                    errorCode = EKafkaErrors::COORDINATOR_NOT_AVAILABLE;
+                    break;
+            }
             FailEndTxnRetryable(ctx, error->data(), errorCode);
             return;
         }
@@ -219,7 +229,10 @@ namespace NKafka {
                 HandleCommitResponse(ctx);
                 break;
             default:
-                AFL_ENSURE(false)("reason", "Unexpected KQP request")("request", GetAsStr(LastSentToKqpRequest))("database", DatabasePath);
+                YDB_LOG_ENSURE(false,
+                    {"reason", "Unexpected KQP request"},
+                    {"request", GetAsStr(LastSentToKqpRequest)},
+                    {"database", DatabasePath});
         }
     }
 

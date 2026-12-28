@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     compile_context.cpp
@@ -7,7 +7,7 @@ SRCS(
     compile_result.h
     db_key_resolver.cpp
     db_key_resolver.h
-    mkql_compile_service.cpp
+    mkql_compile_service_events.cpp
     yql_expr_minikql.cpp
     yql_expr_minikql.h
 )
@@ -23,8 +23,6 @@ PEERDIR(
     yql/essentials/minikql
     yql/essentials/providers/common/mkql
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()
 

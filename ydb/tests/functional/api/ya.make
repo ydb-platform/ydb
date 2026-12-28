@@ -2,7 +2,7 @@ PY3TEST()
 
 FORK_TEST_FILES()
 SIZE(MEDIUM)
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 ENV(YDB_HARD_MEMORY_LIMIT_BYTES="8000000000")
@@ -26,13 +26,14 @@ DEPENDS(
 PEERDIR(
     contrib/python/requests
     contrib/python/tornado/tornado-4
+    ydb/public/api/grpc/draft
     ydb/tests/library
     ydb/tests/oss/ydb_sdk_import
     ydb/public/sdk/python
 )
 
 IF (SANITIZER_TYPE)
-    REQUIREMENTS(ram:10 cpu:2)
+    REQUIREMENTS(ram:16 cpu:4)
 ENDIF()
 
 END()

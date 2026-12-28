@@ -134,16 +134,22 @@ public:
     TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> GetPathAccessor(
         const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const;
 
+    bool IsLoaded(const NSubColumns::TResolvedPathMatch& match) const {
+        return match.IsColumn ? PartialColumnsData.HasColumn(match.Path.ColumnIndex) : HasOthers();
+    }
+
     bool NeedFetch(const std::string_view colName) const {
-        auto pathResult = NSubColumns::ResolveBestPath(Header.GetColumnStats(), Header.GetOtherStats(), NSubColumns::ToJsonPath(colName));
-        YDB_LOG_VERIFY_OR_THROW(pathResult.IsSuccess(),
+        const auto jsonPath = NSubColumns::ToJsonPath(colName);
+        const auto parsedPath = NSubColumns::ParseJsonPathAsSubcolumn(jsonPath);
+        YDB_LOG_VERIFY_OR_THROW(parsedPath.IsSuccess(),
             {"column", colName},
-            {"error", pathResult.GetErrorMessage()});
-        const auto path = pathResult.DetachResult();
-        if (path && path->IsColumn) {
-            return !PartialColumnsData.HasColumn(path->Path.ColumnIndex);
+            {"error", parsedPath.GetErrorMessage()});
+        for (const auto& match : NSubColumns::ResolvePathMatches(Header.GetColumnStats(), Header.GetOtherStats(), parsedPath.GetResult())) {
+            if (!IsLoaded(match)) {
+                return true;
+            }
         }
-        return path && !OthersData;
+        return false;
     }
 
     void AddColumn(const ui32 columnIndex, const std::shared_ptr<IChunkedArray>& arr) {

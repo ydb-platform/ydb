@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <functional>
+#include <vector>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -69,5 +70,9 @@ public:
         return ChunkedArrayAccessor ? ChunkedArrayAccessor->GetRecordsCount() : 0;
     }
 };
+
+// Combines accessors of one JSONPath over different stored columns of the same rows:
+// every row takes its value from the first accessor that has one.
+std::shared_ptr<TJsonPathAccessor> MergePathAccessors(const std::vector<std::shared_ptr<TJsonPathAccessor>>& accessors);
 
 } // namespace NKikimr::NArrow::NAccessor::NSubColumns

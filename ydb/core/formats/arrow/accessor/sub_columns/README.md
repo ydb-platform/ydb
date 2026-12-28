@@ -12,15 +12,16 @@
 
 ## JSON_VALUE resolution
 
-[`TSubColumnsArray::GetPathAccessor()`](accessor.h#L115) resolves the requested JSONPath against the separated and Others stats before constructing an accessor. The source-selection algorithm is [`ResolveBestPath`](stats.h#L316).
+[`TSubColumnsArray::GetPathAccessor()`](accessor.h) resolves the requested JSONPath against the separated and Others stats before constructing an accessor. The source-selection algorithm is [`ResolvePathMatches`](stats.h).
 
-1. TDictStats selects the best match among its paths and represents it as a `TResolvedPath`. A path may be matched by partially, for example, path `$.a.b[0]` may be matched by subcolumn `a` with suffix `.b[0]`, or by subcolumn `a.b` with suffix `[0]`. Matches are compared by the length of matched path prefix.
-2. Matches between separated and others are compared and the best one is selected, the result is represented as a `TResolvedPathMatch` (`TResolvedPath` + where did it come from).
-3. `TColumnsData` constructs a `TJsonPathAccessor` over its stored subcolumn, or `TOthersData` constructs a `TJsonPathAccessor` holding a sparse array for requested key.
+1. `TDictStats` finds every stored path that is a prefix of the requested one and represents each as a `TResolvedPath`. For example, path `$.a.b[0]` may be matched by subcolumn `a` with suffix `.b[0]` and by subcolumn `a.b` with suffix `[0]`. Native scalar subcolumns with a non-empty suffix are skipped, because a scalar has nothing inside.
+2. Matches from separated and Others are combined into a list of `TResolvedPathMatch` (`TResolvedPath` + where did it come from), the longest matched prefix first.
+3. For each match `TColumnsData` constructs a `TJsonPathAccessor` over its stored subcolumn, or `TOthersData` constructs a `TJsonPathAccessor` holding a sparse array for requested key.
 4. Resulting values are retrieved via `TJsonPathAccessor::VisitValues()`, which applies the remaining path suffix over its stored array. For example, applying `[0]` to `[[1, 2], [3, 4 ]]` produces `[1, 3]` sequence.
+5. If there are several matches, `MergePathAccessors` takes the first non-NULL value for every row. Several matches are normal: compaction of portions written with different `SCAN_FIRST_LEVEL_ONLY` keeps both `a` and `a.b` in one chunk, and each row has its value in only one of them.
 
 If no stored path matches a valid request, the result is a valid, row-aligned accessor with `recordsCount` NULL values. This preserves SQL `JSON_VALUE` semantics and row cardinality for filters and expressions.
 
 An invalid JSONPath returns a failed `TConclusion`.
 
-For a partial array, `GetPathAccessor()` resolves only among loaded data. A valid path absent from header stats returns the same row-aligned all-NULL accessor as a full array. A path that matches header stats but has not been loaded violates the fetch contract. Fetch planning and accessor lookup must use the same canonical path resolution.
+For a partial array, `GetPathAccessor()` resolves only among loaded data. A valid path absent from header stats returns the same row-aligned all-NULL accessor as a full array. All matches from header stats must be loaded, a path with no loaded match violates the fetch contract. Fetch planning and accessor lookup must use the same canonical path resolution.

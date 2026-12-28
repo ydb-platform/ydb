@@ -21,6 +21,24 @@ Y_UNIT_TEST_SUITE(TSubColumnDataExtractorTests) {
             });
         UNIT_ASSERT_VALUES_EQUAL(result, "others");
     }
+
+    // The index has to cover values that a scan extracts from a stored prefix of the indexed path.
+    Y_UNIT_TEST(UsesValueNestedInStoredPrefix) {
+        TSubColumnDataExtractor extractor;
+        NJson::TJsonValue config(NJson::JSON_MAP);
+        config.InsertValue("sub_column_name", R"("a"."b")");
+        UNIT_ASSERT(extractor.DeserializeFromJson(config).IsSuccess());
+
+        const auto array =
+            NArrow::NAccessor::NSubColumns::NTesting::BuildArrayWithStoredPaths({ { R"("a")", R"({"b":"nested"})" } }, R"("c")", R"("others")");
+        std::vector<TString> result;
+        extractor.VisitAll(array, {}, [&result](const NArrow::NAccessor::TJsonValueView& value, ui64) {
+            result.emplace_back(*value.GetScalarOptional());
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.front(), "nested");
+        UNIT_ASSERT_VALUES_EQUAL(extractor.GetIndexHitsCount(array).size(), 1);
+    }
 }
 
 Y_UNIT_TEST_SUITE(TDefaultDataExtractorTests) {

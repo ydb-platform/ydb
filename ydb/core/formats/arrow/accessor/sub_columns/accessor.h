@@ -114,18 +114,15 @@ public:
     }
 
     TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> GetPathAccessor(const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const {
-        auto pathResult = NSubColumns::ResolveBestPath(ColumnsData.GetStats(), OthersData.GetStats(), parsedPath);
-        if (pathResult.IsFail()) {
-            return TConclusionStatus::Fail(pathResult.GetErrorMessage());
+        std::vector<std::shared_ptr<NSubColumns::TJsonPathAccessor>> accessors;
+        for (auto&& match : NSubColumns::ResolvePathMatches(ColumnsData.GetStats(), OthersData.GetStats(), parsedPath)) {
+            accessors.emplace_back(match.IsColumn ? ColumnsData.GetPathAccessor(std::move(match.Path))
+                                                  : OthersData.GetPathAccessor(std::move(match.Path), recordsCount));
         }
-        auto path = pathResult.DetachResult();
-        if (path && path->IsColumn) {
-            return ColumnsData.GetPathAccessor(std::move(path->Path));
+        if (accessors.empty()) {
+            return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
         }
-        if (path) {
-            return OthersData.GetPathAccessor(std::move(path->Path), recordsCount);
-        }
-        return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
+        return NSubColumns::MergePathAccessors(accessors);
     }
 };
 

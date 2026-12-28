@@ -884,6 +884,101 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         CheckMostSpecificStoredPath({ { R"("a"."b")", R"("columns")" } }, R"("a")", R"({"c":"others"})", "$.a.b", "columns");
     }
 
+    std::string ToBinaryJsonString(const TStringBuf json) {
+        const auto result = NBinaryJson::SerializeToBinaryJson(json);
+        UNIT_ASSERT(std::holds_alternative<NBinaryJson::TBinaryJson>(result));
+        const auto& binaryJson = std::get<NBinaryJson::TBinaryJson>(result);
+        return std::string(binaryJson.data(), binaryJson.size());
+    }
+
+    std::shared_ptr<IChunkedArray> BuildBinaryJsonColumn(const std::vector<std::optional<TStringBuf>>& rows) {
+        auto builder = TTrivialArray::MakeBuilderBinary();
+        for (ui32 i = 0; i < rows.size(); ++i) {
+            if (rows[i]) {
+                builder.AddRecord(i, ToBinaryJsonString(*rows[i]));
+            }
+        }
+        return builder.Finish(rows.size());
+    }
+
+    // records: (record index, key index, json)
+    NSubColumns::TOthersData BuildOthers(
+        const NSubColumns::TDictStats& stats, const std::vector<std::tuple<ui32, ui32, TStringBuf>>& records) {
+        auto builder = NSubColumns::TOthersData::MakeMergedBuilder();
+        for (const auto& [recordIndex, keyIndex, json] : records) {
+            builder->Add(recordIndex, keyIndex, ToBinaryJsonString(json));
+        }
+        return builder->Finish(NSubColumns::TOthersData::TFinishContext(stats));
+    }
+
+    template <class TArray>
+    void CheckPathValues(const TArray& array, const TStringBuf path, const std::vector<std::optional<TString>>& expected) {
+        auto accessorResult = array.GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult(), array.GetRecordsCount());
+        UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
+        std::vector<std::optional<TString>> values;
+        accessorResult.DetachResult()->VisitValues([&](const std::optional<TStringBuf>& value) {
+            values.emplace_back(value ? std::optional<TString>(*value) : std::nullopt);
+        });
+        UNIT_ASSERT_VALUES_EQUAL_C(values.size(), expected.size(), path);
+        for (ui32 i = 0; i < expected.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(values[i], expected[i], TStringBuilder() << path << " row " << i);
+        }
+    }
+
+    // YDBBUGS-787: compaction of portions written with different SCAN_FIRST_LEVEL_ONLY leaves one path at several depths.
+    Y_UNIT_TEST(JsonPathAccessorMergesStoredPrefixes) {
+        auto columnsStats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson }, { R"("a"."b"."c")", NSubColumns::EValueType::BinaryJson } });
+        auto records = std::make_shared<TGeneralContainer>(5);
+        records->AddField(columnsStats.GetField(0), BuildBinaryJsonColumn({ R"({"b":{"c":1}})", {}, {}, R"("scalar")", {} })).Validate();
+        records->AddField(columnsStats.GetField(1), BuildBinaryJsonColumn({ {}, "2", {}, {}, {} })).Validate();
+        TSubColumnsArray array(NSubColumns::TColumnsData(columnsStats, records),
+            BuildOthers(BuildStats({ { R"("a"."b")", NSubColumns::EValueType::BinaryJson } }), { { 2, 0, R"({"c":3})" } }), arrow::binary(), 5,
+            NSubColumns::TSettings());
+
+        CheckPathValues(array, "$.a.b.c", { "1", "2", "3", std::nullopt, std::nullopt });
+        CheckPathValues(array, "$.a", { std::nullopt, std::nullopt, std::nullopt, "scalar", std::nullopt });
+    }
+
+    Y_UNIT_TEST(PartialArrayNeedsAllStoredPrefixes) {
+        auto header = NSubColumns::TSubColumnsHeader(
+            BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson }, { R"("a"."b")", NSubColumns::EValueType::BinaryJson } }),
+            NSubColumns::TDictStats::BuildEmpty(), NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
+        TSubColumnsPartialArray partial(std::move(header), 2, arrow::binary(), NSubColumns::TSettings());
+
+        partial.AddColumn(1, BuildBinaryJsonColumn({ {}, "2" }));
+        UNIT_ASSERT(!partial.HasSubColumnData(R"("a"."b")"));
+        partial.AddColumn(0, BuildBinaryJsonColumn({ R"({"b":1})", {} }));
+        UNIT_ASSERT(partial.HasSubColumnData(R"("a"."b")"));
+        CheckPathValues(partial, "$.a.b", { "1", "2" });
+    }
+
+    Y_UNIT_TEST(PartialArraySkipsNativeScalarPrefix) {
+        auto header = NSubColumns::TSubColumnsHeader(
+            BuildStats({ { R"("a")", NSubColumns::EValueType::String }, { R"("a"."b")", NSubColumns::EValueType::BinaryJson } }),
+            NSubColumns::TDictStats::BuildEmpty(), NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
+        TSubColumnsPartialArray partial(std::move(header), 2, arrow::binary(), NSubColumns::TSettings());
+
+        partial.AddColumn(1, BuildBinaryJsonColumn({ {}, "2" }));
+        // A native scalar cannot contain "b", so there is no need to read it.
+        UNIT_ASSERT(partial.HasSubColumnData(R"("a"."b")"));
+        CheckPathValues(partial, "$.a.b", { std::nullopt, "2" });
+    }
+
+    Y_UNIT_TEST(PartialArrayFindsOthersKeyAfterFilter) {
+        const auto othersStats = BuildStats({ { R"("x")", NSubColumns::EValueType::BinaryJson }, { R"("y")", NSubColumns::EValueType::BinaryJson } });
+        const auto header = NSubColumns::TSubColumnsHeader(NSubColumns::TDictStats::BuildEmpty(), NSubColumns::TDictStats(othersStats),
+            NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
+        const auto partial = std::make_shared<TSubColumnsPartialArray>(header, TPartialColumnsData(),
+            BuildOthers(othersStats, { { 0, 0, "1" }, { 1, 1, "2" } }), arrow::binary(), 2, NSubColumns::TSettings());
+
+        TColumnFilter filter = TColumnFilter::BuildAllowFilter();
+        filter.Add(false);
+        filter.Add(true);
+        const auto filtered = std::static_pointer_cast<TSubColumnsPartialArray>(filter.Apply(std::static_pointer_cast<IChunkedArray>(partial)));
+        CheckPathValues(*filtered, "$.y", { "2" });
+        CheckPathValues(*filtered, "$.x", { std::nullopt });
+    }
+
 };
 
 Y_UNIT_TEST_SUITE(SubColumnsDictStats) {

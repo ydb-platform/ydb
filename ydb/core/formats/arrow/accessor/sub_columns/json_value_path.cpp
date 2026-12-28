@@ -3,12 +3,14 @@
 
 #include <arrow/array/array_binary.h>
 #include <ydb/core/formats/arrow/accessor/common/json_value_view.h>
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/library/actors/core/log.h>
 #include <yql/essentials/minikql/jsonpath/jsonpath.h>
 #include <yql/essentials/types/binary_json/read.h>
 #include <util/charset/utf8.h>
 
 #include <algorithm>
+#include <ranges>
 #include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
@@ -255,6 +257,35 @@ void TJsonPathAccessor::VisitValues(const TValuesVisitor& visitor) const {
             }
         }
     });
+}
+
+std::shared_ptr<TJsonPathAccessor> MergePathAccessors(const std::vector<std::shared_ptr<TJsonPathAccessor>>& accessors) {
+    YDB_LOG_VERIFY_OR_THROW(!accessors.empty());
+    if (accessors.size() == 1) {
+        return accessors.front();
+    }
+
+    const ui32 recordsCount = accessors.front()->GetRecordsCount();
+    std::shared_ptr<arrow::StringArray> merged;
+    for (const auto& accessor : accessors | std::views::reverse) {
+        auto builder = TTrivialArray::MakeBuilderUtf8(recordsCount);
+        ui32 recordIndex = 0;
+        accessor->VisitValues([&](const std::optional<TStringBuf>& value) {
+            if (value) {
+                builder.AddRecord(recordIndex, *value);
+            } else if (merged && !merged->IsNull(recordIndex)) {
+                const auto view = merged->GetView(recordIndex);
+                builder.AddRecord(recordIndex, std::string_view(view.data(), view.size()));
+            }
+            ++recordIndex;
+        });
+        YDB_LOG_VERIFY_OR_THROW(recordIndex == recordsCount,
+            {"visited", recordIndex},
+            {"expected", recordsCount});
+        const auto array = std::static_pointer_cast<TTrivialArray>(builder.Finish(recordsCount));
+        merged = std::static_pointer_cast<arrow::StringArray>(array->GetArray());
+    }
+    return std::make_shared<TJsonPathAccessor>(std::make_shared<TTrivialArray>(merged), TString(), EValueType::String);
 }
 
 } // namespace NKikimr::NArrow::NAccessor::NSubColumns

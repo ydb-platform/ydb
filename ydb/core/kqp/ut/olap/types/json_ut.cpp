@@ -1709,6 +1709,73 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         }
     }
 
+    // YDBBUGS-787: after compaction one chunk keeps "a" (first-level portion) next to "a"."b" (fully scanned portion).
+    TString scriptMixedScanFirstLevelOnly = R"(
+        STOP_COMPACTION
+        ------
+        SCHEMA:
+        CREATE TABLE `/Root/ColumnTable` (
+            Col1 Uint64 NOT NULL,
+            Col2 JsonDocument,
+            PRIMARY KEY (Col1)
+        )
+        PARTITION BY HASH(Col1)
+        WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `COMPACTION_PLANNER.CLASS_NAME`=`tiling++`)
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`$$SIMPLE|TRIVIAL$$`)
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=b_index, TYPE=BLOOM_NGRAMM_FILTER,
+            FEATURES=`{"column_name" : "Col2", "ngramm_size" : 3, "hashes_count" : 2, "filter_size_bytes" : 4096,
+                        "records_count" : 1024, "case_sensitive" : true, "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"a"."b"'}}`);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`)
+        ------
+        DATA:
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (1u, JsonDocument('{"a":{"b":"first"}}')), (2u, JsonDocument('{"a":"scalar"}'))
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`)
+        ------
+        DATA:
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (3u, JsonDocument('{"a":{"b":"second"}}')), (4u, JsonDocument('{"c":1}'))
+        ------
+        ONE_COMPACTION
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;["first"]];[2u;#];[3u;["second"]];[4u;#]]
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.a"), JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;#;["first"]];[2u;["scalar"];#];[3u;#;["second"]];[4u;#;#]]
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a") = "scalar" OR Col1 = 1u ORDER BY Col1;
+        EXPECTED: [[1u;["first"]];[2u;#]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "first" ORDER BY Col1;
+        EXPECTED: [[1u]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "second" ORDER BY Col1;
+        EXPECTED: [[3u]]
+        ------
+        READ: SELECT DISTINCT JSON_VALUE(Col2, "$.a.b") AS b FROM `/Root/ColumnTable` ORDER BY b;
+        EXPECTED: [[#];[["first"]];[["second"]]]
+        ------
+        READ: SELECT * FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;["{\"a\":{\"b\":\"first\"}}"]];[2u;["{\"a\":\"scalar\"}"]];[3u;["{\"a\":{\"b\":\"second\"}}"]];[4u;["{\"c\":1}"]]]
+    )";
+    Y_UNIT_TEST_STRING_VARIATOR(MixedScanFirstLevelOnly, scriptMixedScanFirstLevelOnly) {
+        Variator::ToExecutor(Variator::SingleScript(__SCRIPT_CONTENT)).Execute();
+    }
+
     Y_UNIT_TEST(DenseEncoding) {
         // An empty object has no stored values for that row and is read back as an absent document.
         const TString script = R"(

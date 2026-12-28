@@ -1313,6 +1313,7 @@ public:
             co_return;
         }
         if (const auto* posting = FindHnswSnapshotTable()) {
+            QueryState->QuerySnapshot.emplace();
             AcquireMvccSnapshot(TTableId(posting->GetOwnerId(), posting->GetTableId(), posting->GetVersion()));
             co_return;
         }
@@ -1368,7 +1369,7 @@ public:
         const auto& txCtx = *QueryState->TxCtx;
         const auto& transactions = QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions();
         if (txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
-                || transactions.size() < 2 || !AppData()->FeatureFlags.GetEnableHnswIndex() || txCtx.GetSnapshot().IsValid()
+                || transactions.size() < 2 || !AppData()->FeatureFlags.GetEnableHnswIndex() || QueryState->GetSnapshot().IsValid()
                 || QueryState->UserRequestContext->IsStreamingQuery) {
             return nullptr;
         }
@@ -1459,8 +1460,9 @@ public:
         }
         EndQueryTraceSpan(QueryState->AcquireSnapshotSpan, Ydb::StatusIds::SUCCESS);
 
-        QueryState->TxCtx->SnapshotHandle.Snapshot = response->Snapshot;
-        QueryState->TxCtx->SnapshotHandle.Handle = std::move(response->SnapshotHandle);
+        auto& snapshotHandle = QueryState->QuerySnapshot ? *QueryState->QuerySnapshot : QueryState->TxCtx->SnapshotHandle;
+        snapshotHandle.Snapshot = response->Snapshot;
+        snapshotHandle.Handle = std::move(response->SnapshotHandle);
 
         YDB_LOG_ENSURE(QueryState->UserRequestContext);
         if (QueryState->UserRequestContext->IsStreamingQuery) {
@@ -1468,7 +1470,7 @@ public:
             // their whole lifetime. Reads at the acquired step stay valid via the
             // datashard KeepSnapshotTimeout grace window and are executed right away;
             // per-event lookups use inconsistent reads instead of a stale snapshot.
-            QueryState->TxCtx->SnapshotHandle.Handle = NKqp::TSnapshotHandle();
+            snapshotHandle.Handle = NKqp::TSnapshotHandle();
         }
 
         // Can reply inside (in case of deferred-only transactions) and become ReadyState
@@ -2032,7 +2034,7 @@ public:
         auto request = PrepareBaseRequest(queryState, alloc);
 
         if (queryState) {
-            request.Snapshot = queryState->TxCtx->GetSnapshot();
+            request.Snapshot = queryState->GetSnapshot();
             request.IsolationLevel = *queryState->TxCtx->EffectiveIsolationLevel;
             request.UserTraceId = queryState->UserRequestContext->TraceId;
         } else {
@@ -2047,7 +2049,7 @@ public:
 
         request.MaxComputeActors = Config->_KqpMaxComputeActors.Get().GetRef();
         YQL_ENSURE(queryState);
-        request.Snapshot = queryState->TxCtx->GetSnapshot();
+        request.Snapshot = queryState->GetSnapshot();
 
         return request;
     }
@@ -2056,7 +2058,7 @@ public:
         auto request = PrepareBaseRequest(queryState, queryState->TxCtx->TxAlloc);
 
         YDB_LOG_ENSURE(queryState);
-        request.Snapshot = queryState->TxCtx->GetSnapshot();
+        request.Snapshot = queryState->GetSnapshot();
         request.IsolationLevel = *queryState->TxCtx->EffectiveIsolationLevel;
 
         return request;
@@ -2482,7 +2484,7 @@ public:
             }
 
             if (hasLocks || txCtx.TopicOperations.HasOperations()) {
-                if (!txCtx.GetSnapshot().IsValid() || txCtx.TxHasEffects() || txCtx.TopicOperations.HasOperations()) {
+                if (!request.Snapshot.IsValid() || txCtx.TxHasEffects() || txCtx.TopicOperations.HasOperations()) {
                     YDB_LOG_DEBUG("TExecPhysicalRequest, tx has commit locks",
                         {"marker", "KQPSA"},
                         {"logPrefix", LogPrefix()},
@@ -3294,7 +3296,12 @@ public:
         }
         QueryState->QueryData->AddTxHolders(std::move(ev->GetTxHolders()));
 
-        QueryState->TxCtx->AcceptIncomingSnapshot(ev->Snapshot);
+        if (QueryState->QuerySnapshot) {
+            YQL_ENSURE(!ev->Snapshot.IsValid() || ev->Snapshot == QueryState->GetSnapshot(),
+                "Unexpected snapshot switch within the query");
+        } else {
+            QueryState->TxCtx->AcceptIncomingSnapshot(ev->Snapshot);
+        }
 
         if (ev->CommitTimestamp) {
             QueryState->CommitTimestamp = std::move(ev->CommitTimestamp);
@@ -4128,6 +4135,7 @@ public:
         isFinal = isFinal || QueryState && !QueryState->KeepSession;
 
         if (QueryState && QueryState->TxCtx) {
+            QueryState->QuerySnapshot.reset();
             auto& txCtx = QueryState->TxCtx;
             if (isFinal) {
                 // Drop snapshot handle early

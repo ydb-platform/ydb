@@ -114,6 +114,7 @@ struct TEvHnswCache {
         ui64 RequestId = 0;
         ui32 Generation = 0;
         ui32 CheckpointStep = 0;
+        bool BelowMinRows = false;
         TString GraphKey;
         // The cache keeps the published view alive. Only active readers pin
         // graph storage, so idle followers do not prevent eviction.

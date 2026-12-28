@@ -859,6 +859,7 @@ namespace NKikimr::NDataShard {
         entry.Index.reset();
         entry.BorrowedGraph.reset();
         entry.BorrowRequestId = 0;
+        entry.DisabledBelowMinRows = false;
         entry.Retained.clear();
         entry.Generations.clear();
         entry.Pending.clear();

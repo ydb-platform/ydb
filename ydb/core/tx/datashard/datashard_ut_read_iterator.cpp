@@ -9396,6 +9396,57 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_GT(after->CacheHits, before->CacheHits);
     }
 
+    Y_UNIT_TEST(HnswFollowerStopsBorrowingBelowMinRowsUntilGrowth) {
+        THnswLifecycleFixture fixture(true, true, false, 3);
+        auto& helper = fixture.Helper;
+        auto& runtime = *helper.Server->GetRuntime();
+        const auto tabletId = helper.Tables.at("hnsw-lifecycle").TabletId;
+        ui32 borrowRequests = 0;
+        TActorId borrower;
+        auto observeRequests = runtime.AddObserver<TEvHnswCache::TEvBorrowLeaderGraph>([&](auto& ev) {
+            if (ev->Get()->TabletId == tabletId) {
+                ++borrowRequests;
+                borrower = ev->Sender;
+            }
+        });
+        bool belowMinRows = false;
+        auto observeReplies = runtime.AddObserver<TEvHnswCache::TEvBorrowedLeaderGraph>([&](auto& ev) {
+            belowMinRows |= ev->Get()->Follower == borrower && ev->Get()->BelowMinRows;
+        });
+        auto read = [&] {
+            auto request = fixture.Request();
+            request->Record.MutableVectorTopK()->MutableSettings()->clear_min_rows();
+            auto result = helper.SendRead("hnsw-lifecycle", request.release());
+            fixture.Check(*result, 1);
+            return result->Record.GetStats().GetRows();
+        };
+
+        runtime.SimulateSleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(read(), 2u);
+        runtime.WaitFor("the below-threshold borrow reply", [&] { return belowMinRows; }, TDuration::Seconds(30));
+        const auto requestsBeforeGrowth = borrowRequests;
+        for (ui32 attempt = 0; attempt < 3; ++attempt) {
+            runtime.SimulateSleep(TDuration::Seconds(6));
+            UNIT_ASSERT_VALUES_EQUAL(read(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(borrowRequests, requestsBeforeGrowth);
+        }
+
+        ExecSQL(helper.Server, helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES
+                (3u, 9u, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
+        )");
+        runtime.SimulateSleep(TDuration::Seconds(2));
+        read();
+        auto* follower = dynamic_cast<TDataShard*>(runtime.FindActor(borrower));
+        UNIT_ASSERT(follower && follower->IsFollower());
+        const auto localTid = follower->GetUserTables().begin()->second->LocalTid;
+        runtime.WaitFor("the follower to borrow the graph after growth", [&] {
+            return bool(follower->GetHnswIndex(localTid, 3, fixture.Settings(), false));
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_GT(borrowRequests, requestsBeforeGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(read(), 1u);
+    }
+
     Y_UNIT_TEST_TWIN(HnswFollowerBorrowsLeaderGraphAndInvalidatesOnRedo, Euclidean) {
         using TSettings = Ydb::Table::VectorIndexSettings;
         THnswLifecycleFixture fixture(true, true, false, 1,

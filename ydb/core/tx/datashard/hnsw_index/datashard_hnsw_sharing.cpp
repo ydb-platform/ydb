@@ -75,7 +75,13 @@ public:
         }
         const auto* entry = Self->FindHnswIndexEntry(request.LocalTid, request.IndexId);
         if (!entry || !entry->Index || !entry->Changes->Valid || entry->GraphKey.empty()) {
-            Self->RequestHnswIndexBuild(request.LocalTid, metadata->VectorColumnTag, request.Settings, request.IndexId);
+            if (entry && entry->DisabledBelowMinRows && entry->NextScanAttemptAt == TInstant::Max()
+                    && GetHnswMinRows(entry->Settings) == GetHnswMinRows(request.Settings)) {
+                Reply = MakeHolder<TEvHnswCache::TEvBorrowedLeaderGraph>();
+                Reply->BelowMinRows = true;
+            } else {
+                Self->RequestHnswIndexBuild(request.LocalTid, metadata->VectorColumnTag, request.Settings, request.IndexId);
+            }
             return true;
         }
 
@@ -116,11 +122,6 @@ public:
         Self->SnapshotManager.PromoteCompleteEdge(lower, txc);
         Self->PromoteFollowerReadEdge(txc);
         Reply = MakeHolder<TEvHnswCache::TEvBorrowedLeaderGraph>();
-        Reply->Follower = Request->Sender;
-        Reply->LocalTid = request.LocalTid;
-        Reply->IndexId = request.IndexId;
-        Reply->RequestId = request.RequestId;
-        Reply->Generation = request.Generation;
         Reply->CheckpointStep = checkpoint;
         Reply->GraphKey = entry->GraphKey;
         Reply->Changes = std::move(changes);
@@ -130,7 +131,14 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (Reply) {
-            ctx.Send(MakeHnswCacheId(), Reply.Release());
+            const auto& request = *Request->Get();
+            Reply->Follower = Request->Sender;
+            Reply->LocalTid = request.LocalTid;
+            Reply->IndexId = request.IndexId;
+            Reply->RequestId = request.RequestId;
+            Reply->Generation = request.Generation;
+            const auto recipient = Reply->BelowMinRows ? Reply->Follower : MakeHnswCacheId();
+            ctx.Send(recipient, Reply.Release());
         }
     }
 
@@ -152,8 +160,18 @@ void TDataShard::Handle(TEvHnswCache::TEvBorrowedLeaderGraph::TPtr& ev, const TA
     if (!IsFollower() || !CanBuildHnswIndex() || reply.Follower != SelfId()
             || !entry || !entry->Changes->Valid || entry->Index || entry->Building
             || !entry->BorrowRequestId || entry->BorrowRequestId != reply.RequestId
-            || reply.Generation != Executor()->Generation() || reply.CheckpointStep < entry->BorrowFromStep
-            || reply.Graph.expired()) {
+            || reply.Generation != Executor()->Generation()) {
+        return;
+    }
+    if (reply.BelowMinRows) {
+        // Redo and schema changes invalidate the entry and its pending request.
+        entry->BorrowRequestId = 0;
+        entry->InitialBuildAttemptsLeft = 0;
+        entry->NextBorrowAttemptAt = TInstant::Zero();
+        DisableHnswIndexBuild(reply.LocalTid, reply.IndexId, /* belowMinRows */ true);
+        return;
+    }
+    if (reply.CheckpointStep < entry->BorrowFromStep || reply.Graph.expired()) {
         return;
     }
     entry->SnapshotReadPins.clear();

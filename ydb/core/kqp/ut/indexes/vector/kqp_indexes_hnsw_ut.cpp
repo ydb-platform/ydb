@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
+#include <ydb/core/kqp/rm_service/kqp_snapshot_manager.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -384,6 +385,13 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         search(NYdb::NQuery::TTxSettings::SnapshotRO());
     }
 
+    const TString HnswDependentSearchQuery = R"(
+        $q = (SELECT emb FROM `/Root/Vectors` VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1);
+        SELECT id, Knn::EuclideanDistance(emb, $q) AS distance FROM `/Root/Vectors` VIEW idx
+        ORDER BY distance LIMIT 1;
+    )";
+
     void CheckHnswDependentSearchSnapshot(bool snapshotRead, const TString& database) {
         TKikimrRunner kikimr(TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -438,12 +446,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         NActors::TBlockEvents<TEvKqp::TEvQueryResponse> queryResult(runtime, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == sender;
         });
-        auto request = MakeSQLRequest(R"(
-            $q = (SELECT emb FROM `/Root/Vectors` VIEW idx
-                ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1);
-            SELECT id, Knn::EuclideanDistance(emb, $q) AS distance FROM `/Root/Vectors` VIEW idx
-            ORDER BY distance LIMIT 1;
-        )");
+        auto request = MakeSQLRequest(HnswDependentSearchQuery);
         auto& query = *request->Record.MutableRequest();
         query.SetDatabase(database);
         query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL);
@@ -487,6 +490,60 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
 
     Y_UNIT_TEST(HnswDependentSearchSnapshotWithoutDatabase) {
         CheckHnswDependentSearchSnapshot(false, {});
+    }
+
+    Y_UNIT_TEST(HnswDependentSearchSnapshotIsScopedToQuery) {
+        using NYdb::NQuery::TTxControl;
+        using NYdb::NQuery::TTxSettings;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        const auto created = kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                CREATE TABLE Vectors (id Uint64 NOT NULL, emb String, PRIMARY KEY (id),
+                    INDEX idx GLOBAL USING hnsw ON (emb)
+                    WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                          levels=1, clusters=1, min_rows=1));
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto writeVector = [&](ui32 x) {
+            const TString query = TStringBuilder() << "UPSERT INTO Vectors (id, emb) VALUES "
+                << "(1u, Untag(Knn::ToBinaryStringFloat([" << x << ".0f, 0.0f]), \"FloatVector\"));";
+            const auto written = kikimr.RunCall([&] {
+                return client.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(written.IsSuccess(), written.GetIssues().ToString());
+        };
+        writeVector(1);
+
+        const auto sessionResult = kikimr.RunCall([&] { return client.GetSession().ExtractValueSync(); });
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        bool acquired = false;
+        auto observeSnapshot = runtime.AddObserver<TEvKqpSnapshot::TEvCreateSnapshotResponse>([&](auto& ev) {
+            acquired |= ev->Get()->Snapshot.IsValid();
+        });
+        const auto first = kikimr.RunCall([&] {
+            return session.ExecuteQuery(HnswDependentSearchQuery, TTxControl::BeginTx(TTxSettings::StaleRO())).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        UNIT_ASSERT(acquired);
+        const auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx);
+
+        writeVector(2);
+        const auto second = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                SELECT Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([2.0f, 0.0f])) AS distance
+                FROM `/Root/Vectors` WHERE id = 1u;
+            )", TTxControl::Tx(*tx).CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(second.IsSuccess(), second.GetIssues().ToString());
+        TResultSetParser rows(second.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("distance").GetOptionalFloat().value(), 0.0f);
+        UNIT_ASSERT(!rows.TryNextRow());
     }
 
     void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending, bool enableScoreTransport = true) {

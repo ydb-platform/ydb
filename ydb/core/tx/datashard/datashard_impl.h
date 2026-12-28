@@ -2127,13 +2127,14 @@ public:
         }
     }
 
-    void DisableHnswIndexBuild(ui32 localTid, TPathId indexId = {}) {
+    void DisableHnswIndexBuild(ui32 localTid, TPathId indexId = {}, bool belowMinRows = false) {
         indexId = ResolveHnswIndexId(localTid, indexId);
         EraseIf(HnswBuildQueue, [&](const auto& queued) { return queued.first == localTid && queued.second == indexId; });
         if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
             entry->Building = false;
             entry->BuildReadPin.reset();
             entry->NextScanAttemptAt = TInstant::Max();
+            entry->DisabledBelowMinRows = belowMinRows;
             if (HnswCacheMemoryTracker) { HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner); }
         }
     }
@@ -3412,6 +3413,7 @@ private:
         ui64 CoordinatedBuildId = 0;
         bool RebuildScheduled = false;
         bool Building = false;
+        bool DisabledBelowMinRows = false;
         TInstant NextScanAttemptAt;
         ui64 CacheHits = 0;
         ui64 CacheMisses = 0;

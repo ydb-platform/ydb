@@ -1617,6 +1617,18 @@ void TDirectBlockGroup::BalanceDDisks(EDDiskBalanceStrategy strategy)
         });
 }
 
+void TDirectBlockGroup::RequestRemoveHost(THostIndex hostIndex)
+{
+    Executor->ExecuteSimple(
+        [weakSelf = weak_from_this(), hostIndex]   //
+        ()
+        {
+            if (auto self = weakSelf.lock()) {
+                self->QueryRemoveHost(hostIndex);
+            }
+        });
+}
+
 NThreading::TFuture<TVChunkStatsGatherResult>
 TDirectBlockGroup::GatherVChunkStats(EVChunkStatsDetail detail) const
 {
@@ -2585,6 +2597,16 @@ TDbgSnapshot TDirectBlockGroup::DoBuildMonSnapshot(
         connections.push_back(MakeConnectionSnapshot(host));
     }
 
+    // Only the detail page renders the remove-host buttons.
+    TVector<TString> removeHostBlockers;
+    if (detail == EDbgMonSnapshotDetail::PerVChunk) {
+        removeHostBlockers.reserve(Connections.GetSlotCount());
+        for (size_t host = 0; host < Connections.GetSlotCount(); ++host) {
+            removeHostBlockers.push_back(
+                ValidateRemoveHost(static_cast<THostIndex>(host)));
+        }
+    }
+
     auto hostsStat = Oracle.BuildHostStats(TInstant::Now());
     TDirtyMapStats dirtyMapStats;
     TCountAndSize pBuffersUsage;
@@ -2646,6 +2668,7 @@ TDbgSnapshot TDirectBlockGroup::DoBuildMonSnapshot(
         .DirtyMapStats = dirtyMapStats,
         .PBuffersUsage = pBuffersUsage,
         .LatencyHistoryCapacity = Oracle.GetLatencyHistoryCapacity(),
+        .RemoveHostBlockers = std::move(removeHostBlockers),
     };
 }
 

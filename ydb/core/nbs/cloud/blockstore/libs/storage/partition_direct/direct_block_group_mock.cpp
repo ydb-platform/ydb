@@ -520,6 +520,13 @@ void TDirectBlockGroupMock::BalanceDDisks(EDDiskBalanceStrategy strategy)
     }
 }
 
+void TDirectBlockGroupMock::RequestRemoveHost(THostIndex hostIndex)
+{
+    if (RequestRemoveHostHandler) {
+        RequestRemoveHostHandler(hostIndex);
+    }
+}
+
 NThreading::TFuture<TVChunkStatsGatherResult>
 TDirectBlockGroupMock::GatherVChunkStats(EVChunkStatsDetail detail) const
 {

@@ -129,6 +129,9 @@ struct TDbgSnapshot
     TCountAndSize PBuffersUsage;
     // OracleConfig.TimePredictionHistorySize for this DBG (0 => disabled).
     size_t LatencyHistoryCapacity = 0;
+    // Per slot: why the DBG would reject the removal (empty => removable).
+    // Filled for the DBG detail page only.
+    TVector<TString> RemoveHostBlockers;
 };
 
 struct TVChunkSnapshot

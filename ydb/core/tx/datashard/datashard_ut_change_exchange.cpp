@@ -8797,6 +8797,9 @@ Y_UNIT_TEST_SUITE(Cdc) {
             RebootTablet(Runtime, GetTableShards(GetServer(), GetEdgeActor(), "/Root/Table").at(0), GetEdgeActor());
 
             ReadyObserver = Runtime.AddObserver<NChangeExchange::TEvChangeExchangePrivate::TEvReady>([this](auto& ev) {
+                if (!ev->HasEvent()) {
+                    return;
+                }
                 MainSender = ev->GetRecipientRewrite();
                 PartitionId = ev->Get()->PartitionId;
                 if (Find(PartitionSenders, ev->Sender) == PartitionSenders.end()) {

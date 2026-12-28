@@ -272,3 +272,20 @@ This table contains advanced settings that in most cases do not require modifica
 || `target_tracking_cpumargin` | TargetTrackingCPUMargin | Real number | Allowable deviation from target CPU utilization value during autoscaling. | 0.1 ||
 || `dry_run_target_tracking_cpu` | DryRunTargetTrackingCPU | Real number | Target CPU utilization value for testing how autoscaling would work. | 0 ||
 |# {wide-content}
+
+## ColumnShard settings for group decommissioning {#columnshard-group-decommission}
+
+When decommissioning a storage group through Hive, MoveData relocates tablet data after the affected channels have been reassigned. CutHistory lets Hive remove channel history entries for the old group once the entries no longer reference data.
+
+Enable these [feature flags](feature_flags.md#configuration) on the nodes that run the affected ColumnShard tablets:
+
+| Flag | Purpose |
+| --- | --- |
+| `enable_columnshard_move_data` | Enables ColumnShard to move data out of the old group. |
+| `enable_cut_history` | Enables the shared channel history cleanup mechanism. |
+| `enable_columnshard_cut_history` | Enables ColumnShard to find unused history entries for its data channels. Requires `enable_cut_history`. |
+| `enable_columnshard_cut_history_sending` | Allows ColumnShard to send history cleanup requests to Hive. Requires both CutHistory flags above. |
+
+All four flags default to `false`. In the Hive configuration, remove `ColumnShard` from `cut_history_deny_list` and include it in `cut_history_allow_list` if that list is nonempty. Both default lists block cleanup for ColumnShard.
+
+If you use a nonempty allow list, include every tablet type that needs to remove references to the old group. Hive cannot release the group while any tablet's channel history still references it.

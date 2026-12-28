@@ -25,7 +25,7 @@ You can copy the contents of columns into the index (covering index), which elim
 
 ## Unique secondary index {#unique}
 
-This type of index implements the semantics of a unique value in a column or set of columns, and, like other indexes, allows efficient point reads on the set of indexed columns. {{ ydb-short-name }} uses it to perform additional checks to ensure that each unique value of the indexed columns appears in the table no more than once. If a modifying query violates this constraint, it is aborted with the status `PRECONDITION_FAILED`. Therefore, user code must be prepared to handle this status.
+A unique secondary index supports efficient point reads and prevents different rows from having the same index key when all key columns are non-null. If any key column contains `NULL`, the uniqueness check skips that key. This rule also applies to an index on multiple columns. A write that violates the uniqueness constraint fails with `PRECONDITION_FAILED`.
 
 A unique secondary index is a synchronous index, so from a transactional perspective, its update process is the same as that of the [synchronous secondary index](#sync) described above.
 

@@ -1,3 +1,4 @@
+#include <ydb/library/yql/dq/comp_nodes/hash_join_utils/block_layout_converter.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/scalar_layout_converter.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -9,7 +10,11 @@
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
+#include <yql/essentials/minikql/computation/mkql_block_reader.h>
+#include <yql/essentials/minikql/computation/mkql_value_builder.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
+#include <yql/essentials/public/udf/arrow/block_builder.h>
+#include <yql/essentials/public/udf/arrow/memory_pool.h>
 
 #include <util/generic/guid.h>
 #include <util/generic/serialized_enum.h>
@@ -90,6 +95,83 @@ void AssertFixedSizeValuesEqual(EFixedSizeScalarType type, const NYql::NUdf::TUn
 } // namespace
 
 Y_UNIT_TEST_SUITE(TScalarLayoutConverterTest) {
+    Y_UNIT_TEST(TestCompositeLayoutCompatibility) {
+        TScalarLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* number = pb.NewDataType(NUdf::EDataSlot::Int64);
+        auto* text = pb.NewDataType(NUdf::EDataSlot::String);
+        auto* tz = pb.NewDataType(NUdf::EDataSlot::TzDatetime);
+        auto* record = pb.NewStructType({{"a", text}, {"b", number}});
+        auto* tuple = pb.NewTupleType({record, tz, pb.NewOptionalType(number)});
+        auto* key = pb.NewOptionalType(pb.NewOptionalType(tuple));
+        auto* payload = pb.NewOptionalType(number);
+        const TVector<NMiniKQL::TType*> types{key, payload};
+        using ERole = NPackedTuple::EColumnRole;
+        const TVector<ERole> roles{ERole::Key, ERole::Payload};
+
+        auto array = [&](TVector<NUdf::TUnboxedValue> fields) -> NUdf::TUnboxedValue {
+            return data.HolderFactory.RangeAsArray(fields.begin(), fields.end());
+        };
+        auto date = NUdf::TUnboxedValuePod(ui32(123));
+        date.SetTimezoneId(7);
+        const NUdf::TUnboxedValue n = NUdf::TUnboxedValuePod(i64(42));
+        const auto item = array({MakeString(TString(100, 'x')), n});
+        const TVector<NUdf::TUnboxedValue> keys = {
+            {}, NUdf::TUnboxedValuePod().MakeOptional(), array({item, date, {}}), array({item, date, n})};
+        constexpr ui32 count = 17;
+        TVector<NUdf::TUnboxedValue> input;
+        for (ui32 i = 0; i < count; ++i) {
+            input.push_back(keys[i % keys.size()]);
+            input.push_back(i % 2 ? NUdf::TUnboxedValue() : n);
+        }
+
+        NMiniKQL::TTypeInfoHelper helper;
+        auto* pool = GetYqlMemoryPool();
+        auto scalar = MakeScalarLayoutConverter(helper, types, roles, data.HolderFactory);
+        auto block = MakeBlockLayoutConverter(helper, types, roles, pool);
+        UNIT_ASSERT(scalar->GetInnerColumns(0) == block->GetInnerColumns(0));
+        UNIT_ASSERT(scalar->GetInnerColumns(1) == block->GetInnerColumns(1));
+        UNIT_ASSERT_VALUES_EQUAL(scalar->GetTupleLayout()->TotalRowSize, block->GetTupleLayout()->TotalRowSize);
+        scalar->ApplyEqualNulls({0});
+        block->ApplyEqualNulls({0});
+
+        TPackResult fromScalar, fromBlock;
+        scalar->PackBatch(input.data(), count, fromScalar);
+        TVector<arrow::Datum> blocks;
+        block->Unpack(fromScalar, blocks);
+        TDefaultValueBuilder builder(data.HolderFactory);
+        TVector<arrow::Datum> original;
+        for (size_t col = 0; col < types.size(); ++col) {
+            auto reader = MakeBlockReader(helper, types[col]);
+            auto converter = MakeBlockItemConverter(helper, types[col], builder.GetPgBuilder());
+            auto comparator = NMiniKQL::TBlockTypeHelper().MakeComparator(types[col]);
+            auto column = MakeArrayBuilder(helper, types[col], *pool, count, nullptr);
+            for (ui32 row = 0; row < count; ++row) {
+                auto expected = converter->MakeItem(input[row * types.size() + col]);
+                UNIT_ASSERT_C(comparator->Equals(expected, reader->GetItem(*blocks[col].array(), row)), "row " << row);
+                column->Add(expected);
+            }
+            original.push_back(column->Build(true));
+        }
+        block->Pack(original, fromBlock);
+        TVector<NUdf::TUnboxedValue> output(input.size());
+        scalar->UnpackBatch(fromBlock, output.data());
+        TValuePacker packer(false, key);
+        const auto* layout = block->GetTupleLayout();
+        for (ui32 row = 0; row < count; ++row) {
+            const auto* lhs = fromScalar.PackedTuples.data() + row * layout->TotalRowSize;
+            const auto* rhs = fromBlock.PackedTuples.data() + row * layout->TotalRowSize;
+            UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui32>(lhs), ReadUnaligned<ui32>(rhs));
+            UNIT_ASSERT(layout->KeysEqual(lhs, fromScalar.Overflow.data(), rhs, fromBlock.Overflow.data()));
+            const size_t i = row * types.size();
+            UNIT_ASSERT_VALUES_EQUAL(TString(packer.Pack(input[i])), TString(packer.Pack(output[i])));
+            UNIT_ASSERT_VALUES_EQUAL(bool(input[i + 1]), bool(output[i + 1]));
+            if (input[i + 1]) {
+                UNIT_ASSERT_VALUES_EQUAL(input[i + 1].Get<i64>(), output[i + 1].Get<i64>());
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestSerializedKeys) {
         TScalarLayoutConverterTestData data;
         auto& pb = data.PgmBuilder;

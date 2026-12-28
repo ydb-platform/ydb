@@ -21,6 +21,7 @@ SRCS(
     columnshard__write.cpp
     columnshard__write_index.cpp
     columnshard_impl.cpp
+    columnshard_move_data.cpp
     columnshard_private_events.cpp
     columnshard_schema.cpp
     columnshard_subdomain_path_id.cpp
@@ -67,6 +68,7 @@ PEERDIR(
     ydb/core/tx/columnshard/loading
     ydb/core/tx/columnshard/maintenance/cut_history
     ydb/core/tx/columnshard/mediator_time
+    ydb/core/tx/columnshard/maintenance/move_data
     ydb/core/tx/columnshard/normalizer
     ydb/core/tx/columnshard/operations
     ydb/core/tx/columnshard/overload_manager
@@ -116,6 +118,7 @@ RECURSE_FOR_TESTS(
     hooks/abstract
     maintenance/cut_history
     mediator_time
+    maintenance/move_data
     ut_rw
     ut_schema
     backup

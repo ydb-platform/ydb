@@ -131,7 +131,7 @@ struct TTestEnv {
 
         auto queueId = GetQueue(vDiskId);
         Env.Runtime->WrapInActorContext(sender, [&] {
-            Env.Runtime->Send(IEventHandle::Create(queueId, sender, ev.release()));
+            Env.Runtime->Send(IEventHandle::New(queueId, sender, ev.release()));
         });
         auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(sender, false);
         auto parts = res->Get()->Record.GetResult().at(0).GetParts();
@@ -191,7 +191,7 @@ struct TTestEnv {
         Env.StartNode(GroupInfo->GetActorId(position).NodeId());
         RunningNodes.insert(position);
         for (auto [_, queueId]: Queues) {
-            Env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
+            Env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
         }
         Queues.clear();
     }
@@ -1091,7 +1091,7 @@ Y_UNIT_TEST_SUITE(VDiskBalancing) {
         // The probe takes and returns the token of this PDisk the way a VDisk does.
         probe = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         const auto sendToBroker = [&](IEventBase *ev) {
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageReplBrokerID(), probe, ev), handoffNodeId);
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageReplBrokerID(), probe, ev), handoffNodeId);
         };
         if (requestPending) {
             // hold the token, so that the request of balancing waits in the queue

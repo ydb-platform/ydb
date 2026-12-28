@@ -67,7 +67,7 @@ Y_UNIT_TEST_SUITE(TBSQueueTimerTest) {
         double passed = 0;
         const TActorId actor = runtime.Register(new TVirtualTimerActor(edge, passed));
         runtime.EnableScheduleForActor(actor);
-        runtime.Send(IEventHandle::Create(actor, edge, new TEvents::TEvPing));
+        runtime.Send(IEventHandle::New(actor, edge, new TEvents::TEvPing));
 
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(10));
         UNIT_ASSERT_DOUBLES_EQUAL(passed, 5.0, 1e-5);

@@ -411,7 +411,7 @@ public:
     void HoldSchemaChangeResult(bool hold) {
         SchemaChangeResultHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
+            Destination.GetRuntime().Send(IEventHandle::New(ServiceGate, Destination.GetSender(),
                 NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseSchemaResultsTag)));
         }
     }
@@ -429,7 +429,7 @@ public:
     void HoldStopWorker(bool hold) {
         StopWorkerHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
+            Destination.GetRuntime().Send(IEventHandle::New(ServiceGate, Destination.GetSender(),
                 NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseTag)));
         }
     }
@@ -449,7 +449,7 @@ public:
         }
         AllocateHeld->store(hold);
         if (!hold) {
-            runtime.Send(IEventHandle::Create(TxProxyGate, Destination.GetSender(),
+            runtime.Send(IEventHandle::New(TxProxyGate, Destination.GetSender(),
                 NActors::NewEvent<TEvents::TEvWakeup>(TTxProxyGate::ReleaseTag)));
         }
     }
@@ -604,7 +604,7 @@ private:
     ui32 Generation(ui64 tabletId) {
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0)));
+        runtime.Send(IEventHandle::New(MakeStateStorageProxyID(), edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0)));
         const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
         return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
     }

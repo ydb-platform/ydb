@@ -178,7 +178,7 @@ public:
 
     void Step() {
         if (State.KeepRunning()) {
-            Send(SelfId(), new TEvents::TEvWakeup);
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
             return;
         }
         PassAway();

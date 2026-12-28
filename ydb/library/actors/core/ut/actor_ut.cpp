@@ -1519,7 +1519,7 @@ Y_UNIT_TEST_SUITE(TestStateFunc) {
         auto sender = runtime.AllocateEdgeActor();
         auto testActor = runtime.Register(new TTestActorWithExceptionsStateFunc());
         for (ui64 tag = 0; tag < 4; ++tag) {
-            runtime.Send(IEventHandle::Create(testActor, sender, NActors::NewEvent<TEvents::TEvWakeup>(tag)), 0, true);
+            runtime.Send(IEventHandle::New(testActor, sender, NActors::NewEvent<TEvents::TEvWakeup>(tag)), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Tag, tag);
         }

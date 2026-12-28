@@ -108,7 +108,7 @@ namespace NKikimr {
         decltype(std::declval<TEvVResult>().Record) ExecuteQuery(std::unique_ptr<IEventBase> query,
                 NKikimrBlobStorage::EVDiskQueueId queueId, std::unique_ptr<TEvVResult> *rp = nullptr) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId - 1);
-            Runtime->Send(IEventHandle::Create(QueueIds.at(queueId), edge, query.release()), NodeId - 1);
+            Runtime->Send(IEventHandle::New(QueueIds.at(queueId), edge, query.release()), NodeId - 1);
             auto ev = Runtime->GrabEdgeEvent<TEvVResult>(edge);
             auto *msg = ev->template CastAsLocal<TEvVResult>();
             UNIT_ASSERT(msg);

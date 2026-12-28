@@ -58,14 +58,12 @@ bool TOlapSchema::Update(const TOlapSchemaUpdate& schemaUpdate, IErrorCollector&
 
     if (!droppedColumns.empty()) {
         for (const auto& [_, index] : Indexes.GetIndexes()) {
-            const auto columnId = index.GetIndexMeta()->GetSingleColumnId();
-            if (!columnId) {
-                continue;
-            }
-            if (const auto* name = droppedColumns.FindPtr(*columnId)) {
-                errors.AddError(NKikimrScheme::StatusSchemeError,
-                    TStringBuilder() << "Cannot drop column '" << *name << "' used by index '" << index.GetName() << "'");
-                return false;
+            for (ui32 columnId : index.GetIndexMeta()->GetColumnIds()) {
+                if (const auto* name = droppedColumns.FindPtr(columnId)) {
+                    errors.AddError(NKikimrScheme::StatusSchemeError,
+                        TStringBuilder() << "Cannot drop column '" << *name << "' used by index '" << index.GetName() << "'");
+                    return false;
+                }
             }
         }
     }

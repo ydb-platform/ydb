@@ -16,6 +16,7 @@
 
 #include <util/string/join.h>
 
+#include <algorithm>
 #include <numeric>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
@@ -24,11 +25,12 @@ namespace NKikimr::NOlap {
 
 namespace {
 
-// Legacy broken schemas may retain single-column indexes on dropped columns.
+// Legacy broken schemas may retain indexes on dropped columns.
 // Retain the metadata to locate stored chunks and skip index construction and reuse for such indexes.
-bool HasIndexColumn(const TIndexInfo& schema, const NIndexes::IIndexMeta& index) {
-    const auto columnId = index.GetSingleColumnId();
-    return !columnId || schema.HasColumnId(*columnId);
+bool HasAllIndexColumns(const TIndexInfo& schema, const NIndexes::IIndexMeta& index) {
+    return std::ranges::all_of(index.GetColumnIds(), [&schema](ui32 columnId) {
+        return schema.HasColumnId(columnId);
+    });
 }
 
 }   // namespace
@@ -533,7 +535,7 @@ std::shared_ptr<arrow::Scalar> TIndexInfo::GetColumnExternalDefaultValueVerified
 
 NKikimr::TConclusionStatus TIndexInfo::ReuseIndexChunks(std::vector<std::shared_ptr<IPortionDataChunk>> chunks, const ui32 indexId,
     const std::shared_ptr<IStoragesManager>& operators, const ui32 recordsCount, const TString& specialTier, TSecondaryData& result) const {
-    if (chunks.empty() || !HasIndexColumn(*this, GetIndexVerified(indexId).GetObjectVerified())) {
+    if (chunks.empty() || !HasAllIndexColumns(*this, GetIndexVerified(indexId).GetObjectVerified())) {
         return TConclusionStatus::Success();
     }
     ui32 checkRecordsCount = 0;
@@ -568,7 +570,7 @@ NKikimr::TConclusionStatus TIndexInfo::AppendIndex(const THashMap<ui32, std::vec
     auto it = Indexes.find(indexId);
     YDB_LOG_VERIFY(it != Indexes.end());
     auto& index = it->second;
-    if (!HasIndexColumn(*this, index.GetObjectVerified())) {
+    if (!HasAllIndexColumns(*this, index.GetObjectVerified())) {
         return TConclusionStatus::Success();
     }
     TMemoryProfileGuard mpg("IndexConstruction::" + index->GetIndexName());
@@ -861,7 +863,7 @@ std::vector<std::shared_ptr<NIndexes::TSkipIndex>> TIndexInfo::FindSkipIndexes(
             continue;
         }
         auto skipIndex = std::static_pointer_cast<NIndexes::TSkipIndex>(i.GetObjectPtrVerified());
-        if (skipIndex->IsAppropriateFor(originalDataAddress, op)) {
+        if (skipIndex->IsAppropriateFor(originalDataAddress, op) && HasAllIndexColumns(*this, *skipIndex)) {
             result.emplace_back(skipIndex);
         }
     }

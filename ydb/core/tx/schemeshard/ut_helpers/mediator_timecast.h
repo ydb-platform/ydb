@@ -104,7 +104,7 @@ using namespace NKikimr;
         }
         NKikimrTxDataShard::TFlatSchemeTransaction tx;
         if (!tx.ParseFromString(record.GetTxBody()) || !tx.HasFinalizeBuildIndex()
-            || !tx.GetFinalizeBuildIndex().HasBuildColumnId()) {
+            || tx.GetFinalizeBuildIndex().GetBuildColumnIds().empty()) {
             return;
         }
         for (const auto& [tabletId, tablet] : *tablets) {

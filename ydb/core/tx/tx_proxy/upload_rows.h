@@ -25,7 +25,7 @@ enum class EUploadRowsMode {
 
 struct TColumnBuildTarget {
     ui64 BuildId;
-    ui32 ColumnId;
+    TVector<ui32> ColumnIds;
     ui64 SourceTabletId = 0;
 };
 
@@ -45,8 +45,8 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
                                  TBackoff backoff = TBackoff(0),
                                  const NKikimrTxDataShard::TIndexBuildUploadFence* indexBuildUploadFence = nullptr);
 
-// Fill one building column only where its value is still unset. This mode
-// updates existing rows and suppresses change collection as one operation.
+// Fill unset cells for a generated column build. This mode updates existing
+// rows and suppresses change collection.
 IActor* CreateUploadColumnBuild(const TActorId& sender,
                                const TString& database,
                                const TString& table,

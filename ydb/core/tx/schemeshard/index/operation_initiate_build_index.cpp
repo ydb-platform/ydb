@@ -55,7 +55,7 @@ public:
         pathId.ToProto(initiate->MutablePathId());
         if (txState->BuildColumnId) {
             initiate->SetBuildIndexId(ui64(txState->BuildIndexId));
-            initiate->SetBuildColumnId(txState->BuildColumnId);
+            initiate->AddBuildColumnIds(txState->BuildColumnId);
         } else {
             initiate->SetSnapshotName("Snapshot0");
 

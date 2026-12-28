@@ -275,15 +275,15 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         unowned->MutableDefaultFromExpression()->SetStored(true);
 
         const auto table = MakeIntrusive<TUserTable>(1u, description, 0u);
-        UNIT_ASSERT(!table->PublishGeneratedColumn(6, 200));
-        UNIT_ASSERT(!table->PublishGeneratedColumn(10, 101));
+        UNIT_ASSERT(!table->PublishGeneratedColumns({6}, 200));
+        UNIT_ASSERT(!table->PublishGeneratedColumns({10}, 101));
         UNIT_ASSERT(table->FinishColumnBuilding());
         UNIT_ASSERT(!table->FinishColumnBuilding());
         UNIT_ASSERT(!table->Columns.at(6).IsBuildInProgress);
         UNIT_ASSERT_VALUES_EQUAL(table->Columns.at(6).BuildIndexId, 0u);
         UNIT_ASSERT(table->Columns.at(10).MatchesActiveBuild(100));
-        UNIT_ASSERT(table->PublishGeneratedColumn(10, 100));
-        UNIT_ASSERT(!table->PublishGeneratedColumn(10, 100));
+        UNIT_ASSERT(table->PublishGeneratedColumns({10}, 100));
+        UNIT_ASSERT(!table->PublishGeneratedColumns({10}, 100));
 
         table->GetSchema(description);
         for (const auto& column : description.GetColumns()) {

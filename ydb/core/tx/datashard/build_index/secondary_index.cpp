@@ -29,7 +29,6 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/bitops.h>
-#include <util/generic/scope.h>
 #include <util/string/builder.h>
 
 #include <deque>
@@ -529,12 +528,16 @@ class TGeneratedColumnScan final
     const NKikimrConfig::TGeneratedColumnBuildConfig Config;
     const ui64 MaxSerializedKeyBytes = NLimits::MaxWriteKeySize + sizeof(ui16) + KeyTypes.size() * sizeof(ui32);
 
-    TString Bytecode;
-    TVector<NGeneratedColumns::TRowColumn> InputSchema;
-    NGeneratedColumns::TRowColumn OutputSchema;
-    TVector<TInputColumn> InputColumns;
+    struct TProgram {
+        TString Bytecode;
+        TVector<NGeneratedColumns::TRowColumn> InputSchema;
+        NGeneratedColumns::TRowColumn OutputSchema;
+        TVector<TInputColumn> InputColumns;
+        std::unique_ptr<NGeneratedColumns::IRowProgram> Evaluator;
+    };
+
+    TVector<TProgram> Programs;
     TVector<TCell> InputCells;
-    std::unique_ptr<NGeneratedColumns::IRowProgram> Program;
 
 public:
     TGeneratedColumnScan(ui64 buildIndexId,
@@ -550,31 +553,50 @@ public:
                          const TIndexBuildScanSettings& scanSettings)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings, true)
         , Config(AppData()->DataShardConfig.GetGeneratedColumnBuild()) {
-        Y_ENSURE(columnBuildSettings.columnSize() == 1);
-        const auto& column = columnBuildSettings.column(0);
-        ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, column.GetColumnId(), dataShardId};
+        ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, {}, dataShardId};
 
-        const auto bytecodeBytes = column.GetGeneratedProgram().size();
         if (!Config.GetMaxInputRowBytes() || !Config.GetMaxResultRowBytes()
-            || !Config.GetProgramMemoryLimitBytes()) {
-            SetBuildError("Generated column build limits must be positive");
-            return;
-        }
-        if (bytecodeBytes > Config.GetMaxProgramBytes()) {
-            SetBuildError("Generated column program exceeds the configured byte limit");
+            || Config.GetProgramMemoryLimitBytes() < static_cast<ui64>(columnBuildSettings.columnSize())) {
+            SetBuildError("Generated column build limits must be positive for every program");
             return;
         }
 
-        if (!PrepareRowSchema(column.default_from_expression(), tableInfo, tags)) {
-            return;
+        ui64 bytecodeBytes = 0;
+        THashMap<NTable::TTag, size_t> scanPositions;
+        Programs.reserve(columnBuildSettings.columnSize());
+        for (const auto& column : columnBuildSettings.column()) {
+            bytecodeBytes += column.GetGeneratedProgram().size();
+            if (bytecodeBytes > Config.GetMaxProgramBytes()) {
+                SetBuildError("Generated column programs exceed the configured byte limit");
+                return;
+            }
+
+            const auto id = column.GetColumnId();
+            ColumnBuild->ColumnIds.push_back(id);
+            auto& program = Programs.emplace_back();
+            program.Bytecode = column.GetGeneratedProgram();
+            program.OutputSchema = MakeColumnSchema(tableInfo.Columns.at(id));
+            for (const auto& name : column.default_from_expression().GetDependencyColumnNames()) {
+                const auto inputId = tags.at(name);
+                program.InputSchema.push_back(MakeColumnSchema(tableInfo.Columns.at(inputId)));
+                const size_t keyPosition = FindIndex(KeyColumnIds, inputId);
+                if (keyPosition < KeyColumnIds.size()) {
+                    program.InputColumns.push_back({keyPosition, true});
+                } else {
+                    const auto [it, inserted] = scanPositions.emplace(inputId, ScanTags.size());
+                    if (inserted) {
+                        ScanTags.push_back(inputId);
+                    }
+                    program.InputColumns.push_back({it->second, false});
+                }
+            }
         }
 
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
-        Bytecode = column.GetGeneratedProgram();
     }
 
     EScan Seek(TLead& lead, ui64 seq) override {
-        if (!Program && (!UploadStatus.IsNone() || !PrepareProgram())) {
+        if (!Programs.back().Evaluator && (!UploadStatus.IsNone() || !PreparePrograms())) {
             return EScan::Final;
         }
 
@@ -592,50 +614,23 @@ public:
     }
 
 private:
-    bool PrepareRowSchema(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression,
-        const TUserTable& tableInfo, const TColumnsTags& tags)
-    {
-        const auto& dependencies = expression.GetDependencyColumnNames();
-        if (static_cast<size_t>(dependencies.size()) > tableInfo.Columns.size()) {
-            SetBuildError("Generated column program lists too many dependencies");
-            return false;
-        }
+    bool PreparePrograms() {
+        const TAlignedPagePoolCounters counters(AppData()->Counters, "generated_column_backfill");
+        const auto memoryLimit = Config.GetProgramMemoryLimitBytes() / Programs.size();
+        for (auto& program : Programs) {
+            auto result = NGeneratedColumns::PrepareRowProgram(program.Bytecode, program.InputSchema,
+                program.OutputSchema, *AppData()->FunctionRegistry, memoryLimit, &counters);
+            program.Bytecode = {};
 
-        OutputSchema = MakeColumnSchema(tableInfo.Columns.at(ColumnBuild->ColumnId));
-        for (const auto& name : dependencies) {
-            const auto* id = tags.FindPtr(name);
-            if (!id) {
-                SetBuildError(TStringBuilder() << "Unknown generated dependency: " << name);
+            if (!result.Program) {
+                UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
+                UploadStatus.Issues.AddIssues(result.Issues);
                 return false;
             }
 
-            InputSchema.push_back(MakeColumnSchema(tableInfo.Columns.at(*id)));
-            const size_t keyPosition = FindIndex(KeyColumnIds, *id);
-            if (keyPosition < KeyColumnIds.size()) {
-                InputColumns.push_back({keyPosition, true});
-            } else {
-                InputColumns.push_back({ScanTags.size(), false});
-                ScanTags.push_back(*id);
-            }
+            program.Evaluator = std::move(result.Program);
+            InputCells.reserve(program.InputColumns.size());
         }
-
-        return true;
-    }
-
-    bool PrepareProgram() {
-        const TAlignedPagePoolCounters counters(AppData()->Counters, "generated_column_backfill");
-        auto result = NGeneratedColumns::PrepareRowProgram(
-            Bytecode, InputSchema, OutputSchema, *AppData()->FunctionRegistry, Config.GetProgramMemoryLimitBytes(), &counters);
-        Bytecode = {};
-
-        if (!result.Program) {
-            UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
-            UploadStatus.Issues.AddIssues(result.Issues);
-            return false;
-        }
-
-        Program = std::move(result.Program);
-        InputCells.reserve(InputColumns.size());
         return true;
     }
 
@@ -680,12 +675,33 @@ private:
         const auto limit = Config.GetMaxResultRowBytes();
         Y_ENSURE(keyBytes < limit, "Generated column result exceeds the backfill result limit of " << limit << " bytes");
 
-        Y_DEFER { InputCells.clear(); };
-        for (const auto& column : InputColumns) {
-            InputCells.push_back((column.Key ? key : cells)[column.Position]);
+        const auto evaluate = [&](TProgram& program, ui64 budget) {
+            InputCells.clear();
+            for (const auto& column : program.InputColumns) {
+                InputCells.push_back((column.Key ? key : cells)[column.Position]);
+            }
+            return program.Evaluator->Evaluate(InputCells, budget);
+        };
+
+        ui64 remaining = limit - keyBytes;
+        if (Programs.size() == 1) {
+            return evaluate(Programs.front(), remaining);
         }
 
-        return Program->Evaluate(InputCells, limit - keyBytes);
+        TVector<TString> buffers;
+        TVector<TCell> output;
+        buffers.reserve(Programs.size());
+        output.reserve(Programs.size());
+        ui64 cellBytes = 0;
+        for (auto& program : Programs) {
+            auto result = evaluate(program, remaining);
+            // The final vector has one cell-count header shared by all results.
+            remaining -= result.Serialized.size() - sizeof(ui16);
+            cellBytes += result.CellBytes;
+            buffers.push_back(std::move(result.Serialized));
+            output.push_back(TSerializedCellVec::ExtractCell(buffers.back(), 0));
+        }
+        return {TSerializedCellVec::Serialize(output), cellBytes};
     }
 
     void SetBuildError(const TString& issue) {
@@ -972,7 +988,7 @@ TAutoPtr<NTable::IScan> CreateBuildIndexScan(
 
 static bool IsGeneratedColumnBuild(const NKikimrIndexBuilder::TColumnBuildSettings& settings) {
     return AnyOf(settings.column(), [](const auto& column) {
-        return column.has_default_from_expression();
+        return column.has_default_from_expression() || column.HasGeneratedProgram();
     });
 }
 
@@ -1081,35 +1097,51 @@ void TDataShard::Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, cons
 }
 
 static TString ValidateGeneratedColumnBuild(const TUserTable& table,
-    const NKikimrIndexBuilder::TColumnBuildSettings& settings, ui64 buildId)
+    const NKikimrIndexBuilder::TColumnBuildSettings& settings, ui64 buildId, const TColumnsTags& tags)
 {
-    if (settings.columnSize() != 1) {
-        return "Generated-column builds require exactly one column";
+    TVector<ui32> columnIds;
+    for (const auto& column : settings.column()) {
+        const auto& expression = column.default_from_expression();
+        if (!expression.GetStored() || expression.GetWritable() || column.has_default_from_sequence()
+            || column.bit_reverse_sequence_value() || column.default_from_literal().has_value()
+            || column.GetGeneratedProgram().empty())
+        {
+            return "Generated-column builds require a STORED expression and program for every column";
+        }
+        columnIds.push_back(column.GetColumnId());
     }
-
-    const auto& columnSetting = settings.column(0);
-    const ui32 columnId = columnSetting.GetColumnId();
-    const auto* column = table.Columns.FindPtr(columnId);
-    if (settings.GetBuildIndexId() != buildId || !columnId || !column
-        || !column->MatchesActiveBuild(buildId) || !column->IsStoredGenerated
-        || column->Name != columnSetting.GetColumnName())
-    {
-        return "Generated-column build is no longer active for this column";
+    if (settings.GetBuildIndexId() != buildId || !table.MatchesGeneratedColumnBuild(columnIds, buildId)) {
+        return "Generated-column build is no longer active for these columns";
     }
 
     NKikimrSchemeOp::TTableDescription schema;
     table.GetSchema(schema);
-    const auto* description = FindIfPtr(schema.GetColumns(), [columnId](const auto& column) {
-        return column.GetId() == columnId;
-    });
-    if (!description || !description->HasDefaultFromExpression()) {
-        return "Generated-column build dependencies do not match the table schema";
-    }
+    for (const auto& setting : settings.column()) {
+        const ui32 id = setting.GetColumnId();
+        if (table.Columns.at(id).Name != setting.GetColumnName()) {
+            return "Generated-column build target name does not match the table schema";
+        }
+        const auto* description = FindIfPtr(schema.GetColumns(), [id](const auto& column) {
+            return column.GetId() == id;
+        });
+        if (!description || !description->HasDefaultFromExpression()) {
+            return "Generated-column build dependencies do not match the table schema";
+        }
 
-    const auto& dependencies = columnSetting.default_from_expression().GetDependencyColumnNames();
-    const auto& schemaDependencies = description->GetDefaultFromExpression().GetDependencyColumnNames();
-    if (!std::equal(dependencies.begin(), dependencies.end(), schemaDependencies.begin(), schemaDependencies.end())) {
-        return "Generated-column build dependencies do not match the table schema";
+        const auto& dependencies = setting.default_from_expression().GetDependencyColumnNames();
+        const auto& schemaDependencies = description->GetDefaultFromExpression().GetDependencyColumnNames();
+        if (!std::equal(dependencies.begin(), dependencies.end(), schemaDependencies.begin(), schemaDependencies.end())) {
+            return "Generated-column build dependencies do not match the table schema";
+        }
+
+        THashSet<NTable::TTag> inputs;
+        for (const auto& name : dependencies) {
+            const auto* tag = tags.FindPtr(name);
+            const auto* column = tag ? table.Columns.FindPtr(*tag) : nullptr;
+            if (!column || column->IsStoredGenerated || column->IsBuildInProgress || !inputs.insert(*tag).second) {
+                return TStringBuilder() << "Invalid generated column dependency: " << name;
+            }
+        }
     }
 
     return {};
@@ -1137,7 +1169,7 @@ bool TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             {"buildId", buildIndexId},
             {"generation", seqNo.Generation},
             {"round", seqNo.Round},
-            {"programBytes", generated ? columns.column(0).GetGeneratedProgram().size() : 0},
+            {"generatedColumns", generated ? columns.columnSize() : 0},
             {"rowVersion", rowVersion});
 
         // Note: it's very unlikely that we have volatile txs before this snapshot
@@ -1187,10 +1219,15 @@ bool TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
 
         // 2. Validating request fields
+        const auto tags = GetAllTags(userTable);
         if (generated) {
-            if (const auto error = ValidateGeneratedColumnBuild(userTable, columns, buildIndexId); !error.empty()) {
+            if (const auto error = ValidateGeneratedColumnBuild(userTable, columns, buildIndexId, tags); !error.empty()) {
                 badRequest(error);
             }
+        } else if (AnyOf(userTable.Columns, [buildIndexId](const auto& entry) {
+            return entry.second.IsStoredGenerated && entry.second.MatchesActiveBuild(buildIndexId);
+        })) {
+            badRequest("Generated-column build requires generated column settings");
         } else if (!request.HasSnapshotStep() || !request.HasSnapshotTxId()) {
             badRequest(TStringBuilder() << "Missing snapshot");
         } else {
@@ -1215,7 +1252,6 @@ bool TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             badRequest(TStringBuilder() << "Empty target table name");
         }
 
-        auto tags = GetAllTags(userTable);
         for (auto column : request.GetIndexColumns()) {
             if (!tags.contains(column)) {
                 badRequest(TStringBuilder() << "Unknown index column: " << column);

@@ -891,7 +891,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto uploadSender = runtime.AllocateEdgeActor();
         TBlockEvents<TEvDataShard::TEvUploadRowsRequest> staleRequests(runtime, IsGeneratedUpload);
         runtime.Register(NTxProxy::CreateUploadColumnBuild(uploadSender, "/MyRoot", "/MyRoot/Table", types, rows,
-            NTxProxy::TColumnBuildTarget{firstBuild, firstColumnId}));
+            NTxProxy::TColumnBuildTarget{firstBuild, {firstColumnId}}));
         const auto staleUpload = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(uploadSender);
         UNIT_ASSERT_VALUES_UNEQUAL_C(staleUpload->Get()->Status, Ydb::StatusIds::SUCCESS,
             "a cancelled build must not fill the next build's column");
@@ -1198,7 +1198,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
                 return;
             }
             const auto& finalize = tx.GetFinalizeBuildIndex();
-            UNIT_ASSERT_VALUES_EQUAL(finalize.GetBuildColumnId(), columnId);
+            UNIT_ASSERT_VALUES_EQUAL(finalize.BuildColumnIdsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(finalize.GetBuildColumnIds(0), columnId);
             UNIT_ASSERT(finalize.GetOutcome().HasApply());
             UNIT_ASSERT(!finalize.GetOutcome().GetApply().HasIndexPathId());
             UNIT_ASSERT(!finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId());

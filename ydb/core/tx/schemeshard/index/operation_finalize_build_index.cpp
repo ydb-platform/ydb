@@ -100,7 +100,7 @@ public:
             pathId.ToProto(op->MutablePathId());
 
             if (txState->BuildColumnId) {
-                op->SetBuildColumnId(txState->BuildColumnId);
+                op->AddBuildColumnIds(txState->BuildColumnId);
             } else {
                 op->SetSnapshotTxId(ui64(snapshotTxId));
                 op->SetSnapshotStep(ui64(snapshotStepId));

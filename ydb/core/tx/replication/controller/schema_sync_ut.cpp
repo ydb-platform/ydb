@@ -349,6 +349,17 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             {"/Root/src/db", ""}, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", TReplication::ETargetKind::Table, "9"}};
         run([&] { PersistNotReplicatedObjects(db, 7, entries); });
         UNIT_ASSERT_VALUES_EQUAL(load(), entries);
+        // A controller before the Kind oneof reads only field 3: topics keep it, the rest read as indexes.
+        run([&] {
+            auto row = db.Table<Schema::SchemaSync>().Key(7).Select();
+            UNIT_ASSERT(row.IsReady() && row.IsValid());
+            NKikimrReplication::TSchemaSyncState stored;
+            UNIT_ASSERT(stored.ParseFromString(row.GetValue<Schema::SchemaSync::NotReplicated>()));
+            UNIT_ASSERT_VALUES_EQUAL(stored.NotReplicatedObjectsSize(), 3);
+            for (const auto& item : stored.GetNotReplicatedObjects()) {
+                UNIT_ASSERT_VALUES_EQUAL_C(item.GetTopic(), item.HasTopicKind(), item.ShortDebugString());
+            }
+        });
         run([&] { PersistNotReplicatedObjects(db, 7, {}); });
         UNIT_ASSERT(load().empty());
 

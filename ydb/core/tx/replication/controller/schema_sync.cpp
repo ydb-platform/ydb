@@ -348,6 +348,7 @@ void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TN
         item.SetReason(entry.Reason);
         if (entry.Kind == TReplication::ETargetKind::Topic) {
             item.MutableTopicKind();
+            item.SetTopic(true); // kept for controllers before the Kind oneof
         } else if (entry.Kind == TReplication::ETargetKind::Table) {
             item.MutableTableKind();
         }

@@ -402,7 +402,7 @@ message TSchemaSyncState {
 
         optional string SrcPath = 1;
         optional string Reason = 2;
-        optional bool Topic = 3; // written by earlier controllers, read as TopicKind
+        optional bool Topic = 3; // set with TopicKind for controllers before the Kind oneof
         // The controller's local db only.
         optional string SrcIdentity = 4;
         oneof Kind { // a skipped table or topic; neither for an index or another path type

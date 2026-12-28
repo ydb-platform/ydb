@@ -182,7 +182,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
         TAutoPtr<TEvBlobStorage::TEvGetResult> getResult;
         GetImpl.Step(LogCtx, vGets, vPuts, getResult);
-        SendVGetsAndVPuts(vGets, vPuts);
+        SendVGetsAndVPuts(vGets, vPuts, "vstatus_result");
         if (getResult) {
             SendReplyAndDie(getResult);
             return;

@@ -965,7 +965,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         part->MutableResult()->SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
         part->MutableResult()->SetErrorReason("write was not delivered");
         part->MutableResult()->SetFreeSpace(-1);
-        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), held->Sender,
+        f.Env.Runtime->Send(new IEventHandle(held->GetRecipientRewrite(), held->Sender,
             partial.release(), 0, held->Cookie), held->Sender.NodeId());
         auto reply = f.Env.WaitForEdgeActorEvent<TEvLoad::TEvNbsWriteResult>(
             f.Edge, false, f.Deadline(TDuration::Seconds(30)));

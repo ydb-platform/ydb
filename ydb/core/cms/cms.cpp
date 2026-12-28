@@ -2526,7 +2526,7 @@ void TCms::Handle(TEvCms::TEvDDiskDiskListRequest::TPtr& ev, const TActorContext
             if (!matchesLocation(slot.GetNodeId(), slot.GetPDiskId())) {
                 continue;
             }
-            auto& id = disks[{slot.GetNodeId(), slot.GetPDiskId(), slot.GetVSlotId()}].DiskId;
+            auto& id = disks[std::make_tuple(slot.GetNodeId(), slot.GetPDiskId(), slot.GetVSlotId())].DiskId;
             id.SetNodeId(slot.GetNodeId());
             id.SetPDiskId(slot.GetPDiskId());
             id.SetDDiskSlotId(slot.GetVSlotId());

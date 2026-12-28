@@ -146,7 +146,7 @@ scheme.pb: OK
 
 При расчёте хеша исключаются столбцы с префиксами `_yql_` или `__ydb_`. Значения этих столбцов сохраняются в резервной копии.
 
-Если экспорт вычислил контрольную сумму основной или индексной таблицы, {{ ydb-short-name }} записывает `"table_checksum_enabled": true` в её `metadata.json`, а саму сумму сохраняет в `table_checksum.json`. При экспорте таблицы `series` в CSV с включёнными контрольными суммами и без шифрования директория таблицы содержит, в частности, следующие файлы.
+Если экспорт вычислил контрольную сумму основной или индексной таблицы, {{ ydb-short-name }} записывает `"table_checksum_enabled": true` в её `metadata.json`, а саму сумму сохраняет в `table_checksum.json`. Например, при серверном экспорте таблицы `series` командой [`ydb export s3`](export-s3.md) с включёнными контрольными суммами, без сжатия и шифрования в каталоге таблицы будут, в частности, следующие файлы:
 
 ```text
 series/
@@ -172,7 +172,7 @@ series/
 
 ## Примеры {#example}
 
-Ниже показаны примеры [выгрузки в локальную файловую систему средствами CLI](tools-dump.md). Для кластера используется команда `ydb admin cluster dump`, для базы данных — `ydb admin database dump`, для таблиц и директорий — `ydb tools dump`. Эти команды не создают файл `table_checksum.json`, показанный в [примере серверного экспорта](#backup-table-checksums).
+Ниже показаны примеры [выгрузки в локальную файловую систему средствами CLI](tools-dump.md). Для кластера используется команда `ydb admin cluster dump`, для базы данных — `ydb admin database dump`, для таблиц и директорий — `ydb tools dump`. В каталогах таблиц эти команды не создают файлы `metadata.json` и `table_checksum.json`, показанные в [примере серверного экспорта](#backup-table-checksums).
 
 ### Кластер {#example-cluster}
 
@@ -217,7 +217,7 @@ backup
 
 ### Таблицы {#example-table}
 
-При выгрузке таблиц, созданных в разделе [{#T}]({{ quickstart-path }}) Начала работы, будет создана следующая файловая структура:
+Выгрузим [таблицы из примера YQL](../../../dev/yql-tutorial/create_demo_tables.md). В этом примере у таблицы `series` также есть поток изменений `update_feed`. Ниже показаны файлы этих таблиц:
 
 ```text
 ├── episodes
@@ -232,7 +232,7 @@ backup
     ├── data_00.csv
     ├── permissions.pb
     ├── scheme.pb
-    └── updates_feed
+    └── update_feed
         ├── changefeed_description.pb
         └── topic_description.pb
 ```

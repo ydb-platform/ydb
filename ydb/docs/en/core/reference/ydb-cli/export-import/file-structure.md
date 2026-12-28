@@ -111,7 +111,7 @@ When the [`enable_backup_table_checksum`](../../configuration/feature_flags.md#f
 
 The hash excludes columns whose names start with `_yql_` or `__ydb_`. The backup includes their values.
 
-When export calculates a checksum for a main table or an index table, {{ ydb-short-name }} sets `"table_checksum_enabled": true` in that table's `metadata.json` and writes the checksum to `table_checksum.json`. An unencrypted CSV export of `series` with checksums enabled includes the following files, among others, in the table directory.
+When export calculates a checksum for a main table or an index table, {{ ydb-short-name }} sets `"table_checksum_enabled": true` in that table's `metadata.json` and writes the checksum to `table_checksum.json`. For example, a server-side [`ydb export s3`](export-s3.md) export of `series` with table checksums enabled and with compression and encryption disabled produces the following files, among others, in the table directory:
 
 ```text
 series/
@@ -137,7 +137,7 @@ Use `--skip-checksum-validation` in the CLI or `skip_checksum_validation` in the
 
 ## Examples {#example}
 
-The examples below show [client-side dumps to the local file system](tools-dump.md). The cluster example uses `ydb admin cluster dump`, and the database example uses `ydb admin database dump`. The table and directory examples use `ydb tools dump`. These commands do not produce the `table_checksum.json` file shown in the [server-side export example](#backup-table-checksums).
+The examples below show [client-side dumps to the local file system](tools-dump.md). The cluster example uses `ydb admin cluster dump`, and the database example uses `ydb admin database dump`. The table and directory examples use `ydb tools dump`. These commands do not create the `metadata.json` and `table_checksum.json` files in the table directory shown in the [server-side export example](#backup-table-checksums).
 
 ### Cluster {#example-cluster}
 
@@ -182,7 +182,7 @@ When you export a database containing a table named `episodes`, the system will 
 
 ### Tables {#example-table}
 
-When you export the tables created under [{#T}]({{ quickstart-path }}) in Getting started, the system will create the following file structure:
+This dump uses the [tables from the YQL tutorial](../../../dev/yql-tutorial/create_demo_tables.md). In this example, the `series` table also has a changefeed named `update_feed`. The tree shows the files for these tables:
 
 ```text
 ├── episodes
@@ -197,7 +197,7 @@ When you export the tables created under [{#T}]({{ quickstart-path }}) in Gettin
     ├── data_00.csv
     ├── permissions.pb
     ├── scheme.pb
-    └── updates_feed
+    └── update_feed
         ├── changefeed_description.pb
         └── topic_description.pb
 ```

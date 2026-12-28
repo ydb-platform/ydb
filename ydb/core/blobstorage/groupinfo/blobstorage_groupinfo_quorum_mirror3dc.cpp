@@ -372,6 +372,14 @@ bool TBlobStorageGroupInfo::CheckQuorumForGroup(const TGroupVDisks& disks, EQuor
     return CheckFailureModelForGroup(~disks, quorum);
 }
 
+bool TBlobStorageGroupInfo::CheckQuorumForGuid(const TGroupVDisks& disks) const {
+    // Only mirror-3-dc restarts the GUID survey when the generation changes.
+    // Other schemes finish the survey on its original topology.
+    return Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+        ? CheckQuorumForGroup(disks)
+        : CheckGeometryQuorumForGroup(disks);
+}
+
 bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disks, ui32 sourceRealms) const {
     if (!Topology->IsMirror3dc3x3() || disks.GetTopology() != Topology.get()) {
         return false;

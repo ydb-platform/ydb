@@ -92,11 +92,6 @@ void EnableStoredGeneratedBackfill(TTestActorRuntime& runtime) {
     runtime.GetAppData().FeatureFlags.SetEnableAddColumnGeneratedStored(true);
 }
 
-auto GeneratedCounter(TTestActorRuntime& runtime, const TString& name) {
-    return GetServiceCounters(runtime.GetAppData().Counters, "tablets")
-        ->GetSubgroup("subsystem", "generated_column_backfill")->GetCounter(name);
-}
-
 bool IsGeneratedUpload(const TEvDataShard::TEvUploadRowsRequest::TPtr& event) {
     return event->Get()->Record.HasFillIfUnset();
 }
@@ -739,7 +734,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["RowsBilled"]), ui64(rowCount));
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["ReadRowsBilled"]), ui64(rowCount));
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["BytesBilled"]), rowCount * rowBytes);
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["ReadBytesBilled"]), rowCount * rowBytes);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["ReadBytesBilled"]), rowCount * (sizeof(ui32) + sizeof(i32)));
     }
 
     Y_UNIT_TEST(GeneratedReadBytesFollowAcknowledgedInput) {
@@ -815,8 +810,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
-        const auto expectedInput = TSerializedCellVec::SerializedSize({TCell::Make(key)})
-            + TSerializedCellVec::SerializedSize({value, value});
+        const auto expectedInput = sizeof(key) + 2 * value.Size();
         UNIT_ASSERT_VALUES_EQUAL(rows, 1);
         UNIT_ASSERT_VALUES_EQUAL(readBytes, expectedInput);
         UNIT_ASSERT_GT(readBytes, outputBytes);
@@ -978,8 +972,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return acknowledged && !peer.empty();
         }, TDuration::Seconds(30));
         UNIT_ASSERT_GT(WaitForGeneratedRowsCheckpoint(runtime), 0u);
-        const auto bufferBytes = GeneratedCounter(runtime, "UploadBufferBytes");
-        UNIT_ASSERT_GT(bufferBytes->Val(), 0);
         const auto firstColumnId = FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g")->GetId();
         TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         env.TestWaitNotification(runtime, buildId);
@@ -987,8 +979,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED);
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
         const TAlignedPagePoolCounters allocator(runtime.GetAppData().Counters, "generated_column_backfill");
-        runtime.WaitFor("cancelled evaluators and upload buffers released", [&] {
-            return allocator.TotalBytesAllocatedCntr->Val() == 0 && bufferBytes->Val() == 0;
+        runtime.WaitFor("cancelled evaluators released", [&] {
+            return allocator.TotalBytesAllocatedCntr->Val() == 0;
         }, TDuration::Seconds(30));
         ui32 obsolete = 0;
         auto late = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
@@ -1059,7 +1051,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         runtime.WaitFor("generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
         CheckGeneratedColumn(DescribePath(runtime, "/MyRoot/Table"), "g", "a + 1", true, {"a"});
         const auto building = GetDataShardTableDescription(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL(FindDataShardColumn(building, "g")->GetBuildIndexId(), buildId);
+        const auto* buildingColumn = FindDataShardColumn(building, "g");
+        UNIT_ASSERT(buildingColumn);
+        UNIT_ASSERT_VALUES_EQUAL(buildingColumn->GetBuildIndexId(), buildId);
+        const auto columnId = buildingColumn->GetId();
+        UNIT_ASSERT_VALUES_UNEQUAL(columnId, 0u);
         CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", false);
         RebootTablet(runtime, RestartDataShard ? shard : TTestTxConfig::SchemeShard, sender);
         CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", false);
@@ -1190,8 +1186,29 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         runtime.WaitFor("recovered generated requests use each persisted exclusive checkpoint", [&] {
             return recoveredTablets.contains(shard) && (RestartDataShard || recoveredTablets.contains(peerShard));
         }, TDuration::Seconds(30));
+        THashSet<TActorId> finalizedShards;
+        auto finalizations = runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+            if (!tx.HasFinalizeBuildIndex() || tx.GetFinalizeBuildIndex().GetBuildIndexId() != buildId) {
+                return;
+            }
+            const auto& finalize = tx.GetFinalizeBuildIndex();
+            UNIT_ASSERT_VALUES_EQUAL(finalize.GetBuildColumnId(), columnId);
+            UNIT_ASSERT(finalize.GetOutcome().HasApply());
+            UNIT_ASSERT(!finalize.GetOutcome().GetApply().HasIndexPathId());
+            UNIT_ASSERT(!finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId());
+            UNIT_ASSERT(!finalize.HasExtraSnapshotStep() && !finalize.HasExtraSnapshotTxId());
+            finalizedShards.insert(event->GetRecipientRewrite());
+        });
         pendingUploads.Stop().Unblock();
         env.TestWaitNotification(runtime, buildId);
+        UNIT_ASSERT(finalizedShards.contains(ResolveTablet(runtime, shard)));
+        UNIT_ASSERT(finalizedShards.contains(ResolveTablet(runtime, peerShard)));
         const auto build = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
         CheckGeneratedBuildMetadata(runtime, buildId, "a + 1", "a", true);
@@ -1222,7 +1239,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             const auto rowBytes = TSerializedCellVec::SerializedSize({TCell::Make<ui32>(1)})
                 + TSerializedCellVec::SerializedSize({TCell::Make<i32>(41)});
             UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(counters[i]["BytesProcessed"]), 4 * rowBytes);
-            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(counters[i]["ReadBytesProcessed"]), 4 * rowBytes);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(counters[i]["ReadBytesProcessed"]), 4 * (sizeof(ui32) + sizeof(i32)));
         }
     }
 

@@ -48,6 +48,8 @@ TAlterValidationResult BuildAlterValidationInput(const NSchemeCache::TSchemeCach
     TAlterValidationInput input;
     THashMap<TStringBuf, bool> notNullOverrides;
     bool needsRowContext = false;
+    // Check names early only for expression validation targets. SchemeShard validates ordinary changes,
+    // including nullability changes supplied separately for the same column.
     for (const auto& column : alterDelta.GetColumns()) {
         const auto& name = column.GetName();
         if (!column.HasType() && column.HasNotNull()) {

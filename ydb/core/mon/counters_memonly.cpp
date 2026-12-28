@@ -47,6 +47,14 @@ private:
     std::shared_ptr<const TMemOnlyMarksSnapshot> Cached;
 };
 
+THolder<ICountableConsumer> WithMemOnly(IMetricEncoderPtr writer, TCountableBase::EVisibility visibility) {
+    auto encoder = MakeHolder<TMemOnlyEncoder>(std::move(writer));
+    TMemOnlyEncoder* const memOnlyEncoder = encoder.Get();
+    // Marks as of scrape start: a metric first marked during the scrape gets memOnly from the next scrape on.
+    return MakeHolder<TMemOnlyLookupConsumer>(AsCountableConsumer(std::move(encoder), visibility), memOnlyEncoder,
+        Singleton<TMemOnlyMarks>()->Snapshot());
+}
+
 } // namespace
 
 TDynamicCounters::TCounterPtr GetCounter(const TIntrusivePtr<TDynamicCounters>& group, const TString& value,
@@ -71,18 +79,19 @@ THolder<ICountableConsumer> CreateEncoder(IOutputStream* out, EFormat format, TS
         return NMonitoring::CreateEncoder(out, format, nameLabel, visibility);
     }
     // The same encoders as NMonitoring::CreateEncoder builds for these formats.
-    auto encoder = MakeHolder<TMemOnlyEncoder>(format == EFormat::JSON
+    return WithMemOnly(format == EFormat::JSON
         ? EncoderJson(out)
-        : EncoderSpackV1(out, ETimePrecision::SECONDS, ECompression::ZSTD));
-    TMemOnlyEncoder* const memOnlyEncoder = encoder.Get();
-    // Marks as of scrape start: a metric first marked during the scrape gets memOnly from the next scrape on.
-    return MakeHolder<TMemOnlyLookupConsumer>(AsCountableConsumer(std::move(encoder), visibility), memOnlyEncoder,
-        Singleton<TMemOnlyMarks>()->Snapshot());
+        : EncoderSpackV1(out, ETimePrecision::SECONDS, ECompression::ZSTD), visibility);
 }
 
 THolder<ICountableConsumer> TDynamicCountersPage::CreateEncoder(IOutputStream* out, EFormat format,
         TStringBuf nameLabel, TCountableBase::EVisibility visibility) const {
     return NMemOnlyShim::CreateEncoder(out, format, nameLabel, visibility);
+}
+
+THolder<ICountableConsumer> TDynamicCountersPage::WrapSpackEncoder(IMetricEncoderPtr encoder,
+        TCountableBase::EVisibility visibility) const {
+    return WithMemOnly(std::move(encoder), visibility);
 }
 
 } // namespace NMonitoring::NMemOnlyShim

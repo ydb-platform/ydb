@@ -294,7 +294,7 @@ public:
     //            it is an optimization for the case when the method is called several times in a row.
     // When no inflight message belongs to a group, the oldest available offset is returned.
     // Otherwise a group that has waited longest is chosen
-    std::optional<TReadMessage> Next(TInstant deadline, TPosition& position, const absl::flat_hash_set<ui32>& skipMessageGroups = {});
+    std::optional<TReadMessage> Next(TInstant deadline, TPosition& position);
     struct TReadResult {
         std::deque<TReadMessage> Messages;
         // A receive-attempt replay named a message behind the head of its ordered group.
@@ -306,7 +306,6 @@ public:
         TInstant now,
         TInstant visibilityDeadline,
         TPosition& position,
-        const absl::flat_hash_set<ui32>& skipMessageGroups,
         size_t maxCount,
         const TString& receiveAttemptId
     );
@@ -391,7 +390,7 @@ private:
     void IterateAllMessagesInOrder(Fn&& fn);
 
     TReadMessage ConvertToReadMessage(ui64 offset, const TMessage& message) const;
-    bool IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const;
+    bool IsMessageGroupLocked(const TMessage& message) const;
     bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
     // Messages that could be returned to readers if they were not expired by retention.
     ui64 GetExpiredReadyMessageCount() const;
@@ -421,8 +420,8 @@ private:
         bool Usable;
     };
 
-    TTryGetMessageResult TryGetMessage(ui64 offset, const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups, const char* caseDescription);
-    TNextMessageResult SearchForEligibleMessage(const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups);
+    TTryGetMessageResult TryGetMessage(ui64 offset, const std::optional<ui32> retentionDeadlineDelta, const char* caseDescription);
+    TNextMessageResult SearchForEligibleMessage(const std::optional<ui32> retentionDeadlineDelta);
 
 private:
     const TIntrusivePtr<ITimeProvider> TimeProvider;

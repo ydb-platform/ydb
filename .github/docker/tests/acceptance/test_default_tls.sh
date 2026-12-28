@@ -13,7 +13,7 @@ test_default_tls() {
         --volume "${GENERATED_CERTS}:/ydb_certs:ro"
     wait_for_ready "$container"
     host_port=$(published_port "$container" 2135)
-    docker run --rm --pull never --platform linux/amd64 --network host \
+    docker run --rm --pull never --network host \
         --volume "${GENERATED_CERTS}:/ydb_certs:ro" \
         --entrypoint /ydb \
         "$IMAGE" \

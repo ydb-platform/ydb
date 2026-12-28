@@ -1294,6 +1294,7 @@ namespace NKikimr {
     // Finds the successful replies that can't be relied on together with the others: the VDisk could have supplied a baseline
     // to a peer recovering lost data before applying the request, and this peer could have replied before losing the data. As
     // the request is applied by now, it is enough to make sure that the other VDisks still have their data after this moment.
+    // The same applies to a VDisk whose epoch wasn't known at the beginning because its queue wasn't connected.
     void TBlobStorageGroupRequestActor::CompareRecoveryEpoch(const IEventBase& ev) {
         auto compare = [&](const auto& record) {
             if (record.GetStatus() != NKikimrProto::OK && record.GetStatus() != NKikimrProto::ALREADY) {
@@ -1302,7 +1303,7 @@ namespace NKikimr {
             const TVDiskIdShort vdiskId(VDiskIDFromVDiskID(record.GetVDiskID()));
             ui64& sampled = RecoveryEpochs[Info->GetOrderNumber(vdiskId)];
             const ui64 received = record.GetRecoveryEpoch();
-            if (!sampled || !received) {
+            if (!received) { // a VDisk of an older version, only VDiskCooldownTimeoutOnProxy limits the use of its reply
                 ++*Mon->NodeMon->RecoveryEpochUnknown;
             } else if (sampled != received) {
                 ++*Mon->NodeMon->RecoveryEpochMismatches;

@@ -6591,10 +6591,16 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_C(WaitFor([&] {
             const auto state = DescribeReplication(env, info);
             UNIT_ASSERT_C(!state->Get()->Record.GetState().HasError(), state->Get()->Record.DebugString());
-            return state->Get()->Record.TargetsSize() == 1;
-        }, 600), "Dropped index target was not removed");
-        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1")
-            .GetPathDescription().GetTable().TableIndexesSize(), 0);
+            if (state->Get()->Record.TargetsSize() != 1) {
+                return false;
+            }
+            const auto dst = env.GetDescription("/Root/replica1");
+            return dst.GetSchemeStatus() == NKikimrScheme::StatusSuccess
+                && dst.GetPathDescription().HasTable()
+                && dst.GetPathDescription().GetTable().TableIndexesSize() == 0;
+        }, 600), "Index target or destination index was not removed: "
+            << DescribeReplication(env, info)->Get()->Record.DebugString()
+            << env.GetDescription("/Root/replica1").ShortDebugString());
         assertPersistedTargets(1);
         upsert(2);
         waitForRow(2);
@@ -6651,6 +6657,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             , Session(CreateTableSession(Env, Client))
         {
             Execute("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'before');");
+            UNIT_ASSERT_C(WaitFor([&] {
+                const auto dst = Env.GetDescription("/Root/replica1");
+                return dst.GetSchemeStatus() == NKikimrScheme::StatusSuccess
+                    && dst.GetPathDescription().GetSelf().GetCreateFinished();
+            }, 600), "Destination table was not created: " << DescribeReplication(Env, Info)->Get()->Record.DebugString());
             WaitForRow("SELECT key FROM `/Root/replica1` WHERE key = 1;", "Destination did not receive the initial row");
             const auto description = DescribeReplication(Env, Info);
             for (const auto& target : description->Get()->Record.GetTargets()) {

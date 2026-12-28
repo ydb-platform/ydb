@@ -10,6 +10,8 @@
 
 ### DEFAULT <default_value>
 
+{% include [add-column-default-experimental-warning](../../../../_includes/add-column-default-experimental-warning.md) %}
+
 {% note warning %}
 
 Опция `DEFAULT` поддерживается:

@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/shutdown/controller.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/base/counters.h>
 
 #include <library/cpp/threading/local_executor/local_executor.h>
@@ -608,7 +609,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         static constexpr i64 AsyncPatternCompilationUniqueRequestsSize = 5;
 
         auto async_compilation_condition = [&]() {
-            if (useCache) {
+            if (useCache && SupportsAsyncPatternCompilation) {
                 if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::On) {
                     return *counters.CompiledComputationPatterns != AsyncPatternCompilationUniqueRequestsSize;
                 } else if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::OnWithLimit) {
@@ -676,7 +677,19 @@ Y_UNIT_TEST_SUITE(KqpService) {
             }
         }, 0, InFlight, NPar::TLocalExecutor::WAIT_COMPLETE | NPar::TLocalExecutor::MED_PRIORITY);
 
-        if (useCache) {
+        if (useCache && useAsyncPatternCompilation) {
+            if (!SupportsAsyncPatternCompilation) {
+                auto& runtime = *kikimr.GetTestServer().GetRuntime();
+                const auto nodeId = runtime.GetNodeId();
+                UNIT_ASSERT(!runtime.GetActorSystem(0)->LookupLocalService(MakeKqpCompileComputationPatternServiceID(nodeId)));
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<i64>(*counters.CompiledComputationPatterns), 0);
+                auto cache = GetKqpResourceManager(nodeId)->GetPatternCache();
+                UNIT_ASSERT(cache);
+                UNIT_ASSERT_GT(cache->GetCacheHits(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(cache->GetPatternsToCompileSize(), 0);
+                return;
+            }
+
             if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::On) {
                 UNIT_ASSERT(*counters.CompiledComputationPatterns == AsyncPatternCompilationUniqueRequestsSize);
             } else if (asyncPatternCompilationStrategy == AsyncPatternCompilationStrategy::OnWithLimit) {

@@ -23,6 +23,13 @@
 namespace NKikimr {
 namespace NKqp {
 
+// Keep background compilation in sync with MiniKQL's codegen guard on AArch64 (YDBREQUESTS-7823).
+#if defined(__aarch64__)
+inline constexpr bool SupportsAsyncPatternCompilation = false;
+#else
+inline constexpr bool SupportsAsyncPatternCompilation = true;
+#endif
+
 namespace NRm {
 
 /// memory pools

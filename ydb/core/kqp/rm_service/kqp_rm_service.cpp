@@ -530,7 +530,10 @@ public:
                 return;
             }
 
-            NMiniKQL::TComputationPatternLRUCache::Config config{maxSizeBytes, maxCompiledSizeBytes, patternAccessTimesBeforeTryToCompile};
+            using TConfig = NMiniKQL::TComputationPatternLRUCache::TConfig;
+            auto config = SupportsAsyncPatternCompilation
+                ? TConfig{maxSizeBytes, maxCompiledSizeBytes, patternAccessTimesBeforeTryToCompile}
+                : TConfig{maxSizeBytes, 0};
             if (!PatternCache) {
                 PatternCache = std::make_shared<NMiniKQL::TComputationPatternLRUCache>(config, Counters->GetKqpCounters());
                 return;

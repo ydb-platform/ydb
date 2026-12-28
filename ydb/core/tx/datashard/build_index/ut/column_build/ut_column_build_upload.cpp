@@ -27,7 +27,7 @@ public:
         }
 
         return Runtime.Register(NTxProxy::CreateUploadColumnBuild(UploadReplyTo, "/Root", "/Root/Table", std::move(types), std::move(rows),
-            NTxProxy::TColumnBuildTarget{BuildId, {ValueColumn}, sourceTabletId}));
+            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn, sourceTabletId}));
     }
 
     TEvTxUserProxy::TEvUploadRowsResponse::TPtr WaitUploadActorResponse() {
@@ -67,8 +67,7 @@ public:
             const auto& record = event->Get()->Record;
             UNIT_ASSERT(record.HasFillIfUnset());
             UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetBuildIndexId(), BuildId);
-            UNIT_ASSERT_VALUES_EQUAL(record.GetRowScheme().ValueColumnIdsSize(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(record.GetRowScheme().GetValueColumnIds(0), ValueColumn);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetColumnId(), ValueColumn);
             UNIT_ASSERT(record.GetUpsertIfExists());
             UNIT_ASSERT(record.GetDisableChangeCollection());
             UNIT_ASSERT(!record.GetWriteToTableShadow());

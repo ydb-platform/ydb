@@ -58,10 +58,10 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
-        const auto& columnIds = params.GetBuildColumnIds();
+        const auto columnId = params.GetBuildColumnIds().empty() ? 0u : params.GetBuildColumnIds(0);
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
-        if (columnIds.empty() && params.HasOutcome() && params.GetOutcome().HasApply()) {
+        if (!columnId && params.HasOutcome() && params.GetOutcome().HasApply()) {
             const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
@@ -70,7 +70,7 @@ public:
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
-        } else if (columnIds.empty() && params.HasOutcome() && params.GetOutcome().HasCancel()) {
+        } else if (!columnId && params.HasOutcome() && params.GetOutcome().HasCancel()) {
             const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetCancel().GetIndexPathId());
 
             const auto& userTables = DataShard.GetUserTables();
@@ -82,10 +82,10 @@ public:
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            if (columnIds.empty()) {
+            if (!columnId) {
                 schemaChanged = tableInfo->FinishColumnBuilding();
             } else if (params.GetOutcome().HasApply()) {
-                schemaChanged = tableInfo->PublishGeneratedColumns(columnIds, params.GetBuildIndexId());
+                schemaChanged = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
             }
             NIceDb::TNiceDb db(txc.DB);
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
@@ -103,7 +103,7 @@ public:
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
-        if (!columnIds.empty()) {
+        if (columnId) {
             DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc);
         } else {
             ui64 step = params.GetSnapshotStep();

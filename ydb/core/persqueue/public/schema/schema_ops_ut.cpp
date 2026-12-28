@@ -2,6 +2,7 @@
 
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/library/aclib/aclib.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/size_literals.h>
@@ -113,6 +114,83 @@ Y_UNIT_TEST(CannotChangeConsumerType) {
         alter->mutable_alter_streaming_consumer_type();
         AssertStatus(DoAlter(runtime, request), Ydb::StatusIds::BAD_REQUEST, "Cannot alter consumer type");
     }
+}
+
+Y_UNIT_TEST(DropReplicationConsumerOnFrozenCdcStream) {
+    auto setup = CreateSetup("FrozenCdc");
+    auto& runtime = setup->GetRuntime();
+    auto& app = runtime.GetAppData();
+    app.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+    app.FeatureFlags.SetEnableTopicMessageLevelParallelism(true);
+    ExecuteDDL(*setup, "CREATE TABLE src (id Uint64, PRIMARY KEY (id))");
+    ExecuteDDL(*setup, "ALTER TABLE src ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES')");
+
+    const TString path = "/Root/src/feed";
+    Ydb::Topic::AlterTopicRequest request;
+    request.set_path(path);
+    auto* mirror = request.add_add_consumers();
+    mirror->set_name("mirror");
+    mirror->set_important(true);
+    mirror->set_read_speed_bytes_per_second(1000);
+    (*request.mutable_alter_attributes())["_ydb_replication_consumer"] = "mirror";
+    AssertStatus(DoAlter(runtime, request), Ydb::StatusIds::SUCCESS);
+
+    request.Clear();
+    request.set_path(path);
+    auto* shared = request.add_add_consumers();
+    shared->set_name("app");
+    shared->mutable_shared_consumer_type()->set_keep_messages_order(true);
+    shared->set_read_speed_bytes_per_second(2000);
+    auto* reset = request.add_add_consumers();
+    reset->set_name("reset");
+    reset->set_read_speed_bytes_per_second(0);
+    request.add_add_consumers()->set_name(NPQ::CLIENTID_WITHOUT_CONSUMER);
+    request.set_set_partition_read_without_consumer_speed_bytes_per_second(3000);
+    AssertStatus(DoAlter(runtime, request), Ydb::StatusIds::SUCCESS);
+    const auto before = DescribeTabletConfig(runtime, path);
+    UNIT_ASSERT(NPQ::GetReadQuota(before, "mirror"));
+    UNIT_ASSERT(NPQ::GetReadQuota(before, "reset"));
+
+    app.AdministrationAllowedSIDs = {"admin@builtin"};
+    app.FeatureFlags.SetEnableClientModifications(false);
+    auto token = MakeIntrusive<NACLib::TUserToken>("root@builtin", TVector<NACLib::TSID>{});
+    token->SaveSerializationInfo();
+    const auto drop = [&](const TString& name) {
+        Ydb::Topic::AlterTopicRequest alter;
+        alter.set_path(path);
+        alter.add_drop_consumers(name);
+        auto edge = runtime.AllocateEdgeActor();
+        runtime.Register(CreateAlterTopicActor(edge, {
+            .Database = "/Root",
+            .Request = std::move(alter),
+            .UserToken = token,
+        }));
+        return runtime.GrabEdgeEvent<TEvSchemaResponse>(TDuration::Seconds(10));
+    };
+    AssertStatus(drop("app"), Ydb::StatusIds::PRECONDITION_FAILED);
+    AssertStatus(drop("mirror"), Ydb::StatusIds::SUCCESS);
+
+    const auto after = DescribeTabletConfig(runtime, path);
+    UNIT_ASSERT(!NPQ::GetConsumer(after, "mirror"));
+    UNIT_ASSERT(!NPQ::GetReadQuota(after, "mirror"));
+    const auto* appBefore = NPQ::GetConsumer(before, "app");
+    const auto* appAfter = NPQ::GetConsumer(after, "app");
+    UNIT_ASSERT(appBefore && appAfter);
+    UNIT_ASSERT_VALUES_EQUAL(appBefore->SerializeAsString(), appAfter->SerializeAsString());
+    for (const TString& name : {TString("app"), TString("reset"), TString(NPQ::CLIENTID_WITHOUT_CONSUMER)}) {
+        const auto* quota = NPQ::GetReadQuota(after, name);
+        const auto* original = NPQ::GetReadQuota(before, name);
+        UNIT_ASSERT(quota && original);
+        UNIT_ASSERT_VALUES_EQUAL(quota->SerializeAsString(), original->SerializeAsString());
+    }
+
+    app.FeatureFlags.SetEnableClientModifications(true);
+    AssertStatus(drop(NPQ::CLIENTID_WITHOUT_CONSUMER), Ydb::StatusIds::SUCCESS);
+    const auto config = DescribeTabletConfig(runtime, path);
+    UNIT_ASSERT(!NPQ::GetConsumer(config, NPQ::CLIENTID_WITHOUT_CONSUMER));
+    const auto* quota = NPQ::GetReadQuota(config, NPQ::CLIENTID_WITHOUT_CONSUMER);
+    UNIT_ASSERT(quota);
+    UNIT_ASSERT_VALUES_EQUAL(quota->GetSpeedInBytesPerSecond(), 3000u);
 }
 
 Y_UNIT_TEST(AlterCdcAllowsRetentionAndWriteLimits) {

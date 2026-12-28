@@ -3535,6 +3535,70 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         )", {NKikimrScheme::StatusPreconditionFailed});
     }
 
+    Y_UNIT_TEST(ReplicationConsumerCleanupOnFrozenSource) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        const auto token = NACLib::TUserToken("replication@builtin", {}).SerializeAsString();
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription { Name: "Feed" Mode: ECdcStreamModeUpdate Format: ECdcStreamFormatJson }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto describe = [&] {
+            return DescribePrivatePath(runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription().GetPersQueueGroup();
+        };
+        auto topic = describe();
+        const auto alter = [&](const auto& config, NKikimrScheme::EStatus status) {
+            auto* request = AlterPQGroupRequest(++txId, "/MyRoot/Table/Feed", "");
+            auto& tx = *request->Record.MutableTransaction(0);
+            tx.SetAllowAccessToPrivatePaths(true);
+            auto& group = *tx.MutableAlterPersQueueGroup();
+            group.SetPathId(topic.GetPathId());
+            group.SetPartitionPerTablet(topic.GetPartitionPerTablet());
+            group.MutableAllocate()->SetName(topic.GetName()); // Round-tripped by ALTER with FillAllocatePQ.
+            *group.MutablePQTabletConfig() = config;
+            group.MutablePQTabletConfig()->ClearPartitionKeySchema();
+            request->Record.SetUserToken(token);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, status);
+            if (status == NKikimrScheme::StatusAccepted) {
+                env.TestWaitNotification(runtime, txId);
+            }
+        };
+
+        auto config = topic.GetPQTabletConfig();
+        config.AddConsumers()->SetName("application");
+        auto& consumer = *config.AddConsumers();
+        consumer.SetName("mirror");
+        consumer.SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+        alter(config, NKikimrScheme::StatusAccepted);
+
+        runtime.GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        config = describe().GetPQTabletConfig();
+        auto wrongConsumer = config;
+        wrongConsumer.MutableConsumers()->DeleteSubrange(0, 1);
+        alter(wrongConsumer, NKikimrScheme::StatusPreconditionFailed);
+
+        config.MutableConsumers()->RemoveLast();
+        auto mixed = config;
+        mixed.MutablePartitionConfig()->SetLifetimeSeconds(7200);
+        alter(mixed, NKikimrScheme::StatusPreconditionFailed);
+        alter(config, NKikimrScheme::StatusAccepted);
+        const auto result = describe().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(result.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetConsumers(0).GetName(), "application");
+    }
+
     Y_UNIT_TEST(ClientModificationsAsyncReplicationFeed) {
         // A fenced database still has to let the replication engine build and remove its own
         // changefeeds: the controller does that over the public API with the replication's own

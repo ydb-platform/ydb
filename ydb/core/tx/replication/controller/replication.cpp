@@ -9,6 +9,7 @@
 #include "target_discoverer.h"
 #include "target_table.h"
 #include "target_topic.h"
+#include "target_cdc.h"
 #include "target_transfer.h"
 #include "tenant_resolver.h"
 #include "topic_mirror.h"
@@ -18,6 +19,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
@@ -148,6 +150,8 @@ class TReplication::TImpl: public TLagProvider {
             return new TTargetIndexTable(self, id, std::forward<Args>(args)...);
         case ETargetKind::Transfer:
             return new TTargetTransfer(self, id, std::forward<Args>(args)...);
+        case ETargetKind::CdcTopic:
+            return new TTargetCdcTopic(self, id, std::forward<Args>(args)...);
         case ETargetKind::Topic:
             return new TTargetTopic(self, id, std::forward<Args>(args)...);
         }
@@ -368,7 +372,13 @@ public:
         if (kind == ETargetKind::IndexTable) {
             IndexTargetsByTable[BaseTablePath(*res.first->second.Ptr)].insert(id);
         }
-        TLagProvider::AddPendingLag(id);
+        if (auto* child = TTargetCdcTopic::Cast(res.first->second.Ptr.Get())) {
+            CdcChildren[child->GetCdc().GetParentTargetId()].push_back(child);
+        }
+
+        if (!IsTopicTarget(kind)) {
+            TLagProvider::AddPendingLag(id);
+        }
         NotifyLagChanged(previousLag);
         return id;
     }
@@ -386,22 +396,34 @@ public:
     }
 
     void RemoveTarget(ui64 id) {
-        const auto previousLag = GetLag();
         const auto it = Targets.find(id);
-        if (it != Targets.end()) {
-            if (it->second->GetKind() == ETargetKind::IndexTable) {
-                const auto table = IndexTargetsByTable.find(BaseTablePath(*it->second.Ptr));
-                if (table != IndexTargetsByTable.end() && table->second.erase(id) && table->second.empty()) {
-                    IndexTargetsByTable.erase(table);
-                }
-            }
-            TLagProvider::RemoveLag(it->second, id);
-            LateTargets.erase(id);
-            HeldTargets.erase(id);
-            SyncDoneTargets.erase(id);
-            Targets.erase(it);
-            NotifyLagChanged(previousLag);
+        if (it == Targets.end()) {
+            return;
         }
+
+        if (it->second->GetKind() == ETargetKind::IndexTable) {
+            const auto table = IndexTargetsByTable.find(BaseTablePath(*it->second.Ptr));
+            if (table != IndexTargetsByTable.end() && table->second.erase(id) && table->second.empty()) {
+                IndexTargetsByTable.erase(table);
+            }
+        }
+
+        const auto previousLag = GetLag();
+        if (auto* cdc = TTargetCdcTopic::Cast(it->second.Ptr.Get())) {
+            const auto parent = CdcChildren.find(cdc->GetCdc().GetParentTargetId());
+            Y_ABORT_UNLESS(parent != CdcChildren.end());
+            Erase(parent->second, cdc);
+            if (parent->second.empty()) {
+                CdcChildren.erase(parent);
+            }
+        }
+
+        TLagProvider::RemoveLag(it->second, id);
+        LateTargets.erase(id);
+        HeldTargets.erase(id);
+        SyncDoneTargets.erase(id);
+        Targets.erase(it);
+        NotifyLagChanged(previousLag);
     }
 
     TVector<ITarget*> GetTargets() const {
@@ -677,6 +699,7 @@ private:
     EState DesiredState = EState::Ready;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
+    THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
     THashMap<TString, THashSet<ui64>> IndexTargetsByTable; // canonical base table src path
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
@@ -767,6 +790,13 @@ TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
 }
 
+TConstArrayRef<TTargetCdcTopic*> TReplication::GetCdcChildren(ui64 parentId) const {
+    if (const auto* children = Impl->CdcChildren.FindPtr(parentId)) {
+        return *children;
+    }
+    return {};
+}
+
 bool TReplication::HasIndexTableTargets() const {
     return !Impl->IndexTargetsByTable.empty();
 }
@@ -777,6 +807,10 @@ TVector<TReplication::ITarget*> TReplication::GetIndexTargets(const TString& tab
 
 TVector<TString> TReplication::GetTargetTablePaths() const {
     return Impl->GetTargetTablePaths();
+}
+
+bool IsTopicTarget(TReplication::ETargetKind kind) {
+    return kind == TReplication::ETargetKind::Topic || kind == TReplication::ETargetKind::CdcTopic;
 }
 
 void TReplication::Progress(const TActorContext& ctx) {

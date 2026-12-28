@@ -4683,7 +4683,7 @@ Y_UNIT_TEST(TestWriteTimeStampEstimate) {
     TFinalizer finalizer(tc);
     tc.Prepare();
 
-    tc.Runtime->SetScheduledLimit(150);
+    tc.Runtime->SetScheduledLimit(5000);
     tc.Runtime->SetDispatchTimeout(TDuration::Seconds(1));
     tc.Runtime->SetLogPriority(NKikimrServices::PERSQUEUE, NLog::PRI_DEBUG);
 

@@ -15,7 +15,7 @@ void TSubColumnsPartialArray::InitOthers(const TString& blob, const TChunkConstr
 }
 
 TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialArray::GetPathAccessor(const std::string_view svPath, const ui32 recordsCount) const {
-    auto parsedResult = NSubColumns::ParseJsonPath(svPath);
+    auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(svPath);
     if (parsedResult.IsFail()) {
         return TConclusionStatus::Fail(parsedResult.GetErrorMessage());
     }

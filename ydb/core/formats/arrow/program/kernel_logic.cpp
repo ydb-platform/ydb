@@ -37,12 +37,16 @@ TConclusion<bool> TGetJsonPath::DoExecute(
     const std::vector<TColumnChainInfo>& input, const std::vector<TColumnChainInfo>& output, TAccessorsCollection& resources) const {
     auto description = BuildDescription(input, resources);
     if (description.IsFail()) {
-        return description;
+        return description.GetError();
+    }
+    if (!description.GetResult()) {
+        return false;
     }
     if (output.size() != 1) {
         return TConclusionStatus::Fail("incorrect output count (1 expected) for json path extraction");
     }
-    auto accJson = description->GetInputAccessor();
+    const auto& parsedDescription = *description.GetResult();
+    auto accJson = parsedDescription.GetInputAccessor();
     if (!accJson) {
         return TConclusionStatus::Fail("incorrect accessor for first json path argument (" + ::ToString(input.front().GetColumnId()) + ")");
     }
@@ -52,7 +56,7 @@ TConclusion<bool> TGetJsonPath::DoExecute(
             if (arr->GetType() != IChunkedArray::EType::SubColumnsArray && arr->GetType() != IChunkedArray::EType::SubColumnsPartialArray) {
                 return std::optional<bool>(false);
             }
-            builder.AddChunk(ExtractArray(arr, description->GetJsonPath()));
+            builder.AddChunk(ExtractArray(arr, parsedDescription.GetJsonPath()));
             return std::optional<bool>();
         });
     if (applied && !*applied) {

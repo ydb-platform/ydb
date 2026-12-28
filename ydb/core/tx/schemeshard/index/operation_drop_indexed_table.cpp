@@ -273,11 +273,7 @@ public:
             return result;
         }
 
-        TPath index = Transaction.GetInternal() && Transaction.GetDrop().HasPathId()
-            ? TPath::Init(TPathId::FromProto(Transaction.GetDrop().GetPathId()), context.SS)
-            : Transaction.GetDrop().HasId()
-            ? TPath::Init(context.SS->MakeLocalId(Transaction.GetDrop().GetId()), context.SS)
-            : TPath::Resolve(parentPathStr, context.SS).Dive(name);
+        TPath index = ResolveDropTarget(Transaction, context.SS);
 
         {
             TPath::TChecker checks = index.Check();

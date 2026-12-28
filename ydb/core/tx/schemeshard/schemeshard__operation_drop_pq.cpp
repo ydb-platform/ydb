@@ -321,11 +321,7 @@ public:
 
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), ui64(ssId));
 
-        TPath path = Transaction.GetInternal() && drop.HasPathId()
-            ? TPath::Init(TPathId::FromProto(drop.GetPathId()), context.SS)
-            : drop.HasId()
-            ? TPath::Init(context.SS->MakeLocalId(drop.GetId()), context.SS)
-            : TPath::Resolve(parentPathStr, context.SS).Dive(name);
+        TPath path = ResolveDropTarget(Transaction, context.SS);
 
         {
             TPath::TChecker checks = path.Check();

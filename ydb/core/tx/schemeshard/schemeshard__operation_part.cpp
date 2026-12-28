@@ -127,6 +127,17 @@ void TSubOperationState::IgnoreMessages(TSet<ui32> mgsIds) {
     MsgToIgnore.swap(mgsIds);
 }
 
+TPath ResolveDropTarget(const TTxTransaction& tx, TSchemeShard* ss) {
+    const auto& drop = tx.GetDrop();
+    if (tx.GetInternal() && drop.HasPathId()) {
+        return TPath::Init(TPathId::FromProto(drop.GetPathId()), ss);
+    }
+    if (drop.HasId()) {
+        return TPath::Init(ss->MakeLocalId(drop.GetId()), ss);
+    }
+    return TPath::Resolve(tx.GetWorkingDir(), ss).Dive(drop.GetName());
+}
+
 ISubOperation::TPtr CascadeDropTableChildren(TVector<ISubOperation::TPtr>& result, const TOperationId& id, const TPath& table, bool byPathId) {
     auto addressById = [byPathId](TTxTransaction& tx, const TPathId& pathId) {
         if (byPathId) {

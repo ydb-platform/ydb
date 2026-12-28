@@ -499,6 +499,24 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(s.WaitStarted(children, TDuration::Seconds(30)).size(), 2);
     }
 
+    Y_UNIT_TEST(ShouldStartChildrenOnlyOnDataEndWhenControllerRestartsAfterSplit) {
+        // given
+        TSetup s;
+        auto& runtime = s.Env.GetRuntime();
+        const auto children = s.SplitRoot();
+
+        // when
+        s.RebootController();
+        s.Handshake({s.Root});
+
+        // then
+        const auto dispatchTimeout = runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        UNIT_ASSERT_EXCEPTION(s.WaitStarted(children, TDuration::Seconds(30)), NActors::TEmptyEventQueueException);
+        runtime.SetDispatchTimeout(dispatchTimeout);
+        s.DataEnd(children);
+        UNIT_ASSERT_VALUES_EQUAL(s.WaitStarted(children, TDuration::Seconds(30)).size(), 2);
+    }
+
     // No faults: the real service reads the parent to the end, reports DataEnd,
     // and the controller starts the children. Rows written after the split
     // can only reach the replica through the children.

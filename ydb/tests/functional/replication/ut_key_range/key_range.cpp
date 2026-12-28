@@ -86,6 +86,33 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRange)
         UNIT_FAIL("Replication has not read " << messages << " messages from the changefeed topic");
     }
 
+    ui64 CountTopicMessages(MainTestCase& testCase, const TString& topicPath)
+    {
+        const auto result = testCase.TopicClient.DescribeTopic(topicPath,
+            NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true)).ExtractValueSync();
+        if (!result.IsSuccess()) {
+            return 0;
+        }
+        ui64 messages = 0;
+        for (const auto& partition : result.GetTopicDescription().GetPartitions()) {
+            if (const auto& stats = partition.GetPartitionStats()) {
+                messages += stats->GetEndOffset();
+            }
+        }
+        return messages;
+    }
+
+    void WaitTopicWritten(MainTestCase& testCase, const TString& topicPath, ui64 messages)
+    {
+        for (size_t wait = 0; wait < 300; ++wait) {
+            if (CountTopicMessages(testCase, topicPath) >= messages) {
+                return;
+            }
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_FAIL("The changefeed topic has not received " << messages << " messages");
+    }
+
     ui64 CountReplicaRows(MainTestCase& testCase, ui64 version)
     {
         const TString query = TStringBuilder() << "SELECT COUNT(*) AS count FROM `" << testCase.TableName
@@ -125,6 +152,7 @@ Y_UNIT_TEST_SUITE(ReplicationKeyRange)
             UpsertVersion(testCase, ++version);
         }
         UpsertVersion(testCase, ++version);
+        WaitTopicWritten(testCase, topicPath, version * VersionedRows);
         testCase.ResumeReplication();
 
         // then

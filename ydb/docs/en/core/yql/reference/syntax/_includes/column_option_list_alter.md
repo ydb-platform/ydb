@@ -12,10 +12,7 @@ Specifies that this column belongs to the specified column group. For more infor
 
 {% note warning %}
 
-The `DEFAULT` option is supported:
-
-* Only for [row](../../../../concepts/datamodel/table.md#row-oriented-tables) tables.
-* With literals and constant expressions that can be evaluated when the table is created or altered.
+The `DEFAULT` option is supported with literals and constant expressions that can be evaluated when the table is created or altered.
 
 {% endnote %}
 

@@ -102,3 +102,4 @@ feature_flags:
 | `enable_stable_node_names`                               | Включение [стабильных имен динамических узлов](node_broker_config.md) |
 | `enable_alter_database`                                  | Оператор [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md): изменение владельца и настроек базы данных |
 | `enable_alter_database_create_hive_first`                | Создание отдельного Hive для системных таблеток базы при создании базы данных |
+| `enable_cs_default_values`                               | Включение [`DEFAULT`](../../yql/reference/syntax/create_table/index.md#column-options) для [колоночных таблиц](../../concepts/datamodel/table.md#column-oriented-tables) |

@@ -488,4 +488,27 @@ Y_UNIT_TEST_SUITE(TFakeS3BucketTests) {
         expectPage("absent/", {}, 1, {}, false);
     }
 }
+
+Y_UNIT_TEST_SUITE(TS3StorageConfigTests) {
+    template <typename TSettings>
+    TString Region(TSettings settings) {
+        settings.set_endpoint("localhost:1");
+        settings.set_scheme(decltype(settings.scheme())(1)); // HTTP
+        const NExternalStorage::TS3ExternalStorageConfig config({}, settings, nullptr);
+        return TString(config.GetConfig().region.c_str());
+    }
+
+    Y_UNIT_TEST(RegionFromYdbSettings) {
+        Ydb::Import::ImportFromS3Settings import;
+        import.set_region("ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(import), "ru-central1");
+        Ydb::Import::ListObjectsInS3ExportSettings list;
+        list.set_region("ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(list), "ru-central1");
+        Ydb::Export::ExportToS3Settings exportSettings;
+        exportSettings.set_region("ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(exportSettings), "ru-central1");
+        UNIT_ASSERT_VALUES_UNEQUAL(Region(Ydb::Import::ImportFromS3Settings()), "ru-central1");
+    }
+}
 #endif

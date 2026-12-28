@@ -9,7 +9,7 @@ import yatest.common
 
 from ydb.core.protos import kqp_pb2, kqp_replay_pb2
 
-from helpers import YT_BINARY
+from helpers import TABLE_T1, YT_BINARY, _table_dict_to_proto
 
 
 def replay(tmp_path, scripts, *, sql='SELECT 1;', plan=None, options=(), expected_code=0, message=None):
@@ -133,6 +133,39 @@ def test_analysis_options(tmp_path):
         result = subprocess.run([yatest.common.binary_path(YT_BINARY), *args], cwd=tmp_path,
                                 capture_output=True, timeout=30, text=True)
         assert result.returncode != 0 and error in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize('omitted', [False, True])
+def test_new_rbo_without_column_statistics(tmp_path, monkeypatch, omitted):
+    message = kqp_replay_pb2.TQueryReplay(
+        FormatVersion=2, QueryId='example', QueryCluster='local', QueryDatabase='/Root',
+        QueryType=kqp_pb2.QUERY_TYPE_SQL_GENERIC_QUERY,
+        QueryText=b'SELECT id FROM `/Root/t1` WHERE val = 42ul;', QueryPlan='{"tables":[]}',
+    )
+    message.TableMetadata.add().CopyFrom(_table_dict_to_proto(TABLE_T1))
+    message.TableServiceConfig.EnableNewRBO = True
+    message.TableServiceConfig.EnableFallbackOnRowTables = False
+    message.TableServiceConfig.EnableFallbackToYqlOptimizer = False
+    message.FeatureFlags.EnableColumnStatistics = True
+    if omitted:
+        message.ColumnStatisticsOmitted = True
+    verification = tmp_path / 'verification.pb'
+    monkeypatch.setenv('QR_VERIFY', str(verification))
+    [row] = replay(tmp_path, {'inspect': '''
+def analyze(context):
+    msg = context["replay_message"]
+    assert "ColumnStatistics" not in msg
+    return {"features": {"omitted": msg.get("ColumnStatisticsOmitted", False)}}
+'''}, message=message)
+    assert row['replay_status'] == 'success', row
+    assert row['analysis_status'] == 'ok', row
+    assert row['features']['omitted'] is omitted
+    output = kqp_replay_pb2.TQueryReplay.FromString(verification.read_bytes())
+    assert output.TableServiceConfig.EnableNewRBO
+    assert output.FeatureFlags.EnableColumnStatistics
+    if omitted:
+        assert output.ColumnStatisticsOmitted
+        assert not output.HasField('ColumnStatistics')
 
 
 def test_analysis_replay_message(tmp_path):

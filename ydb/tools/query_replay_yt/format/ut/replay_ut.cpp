@@ -179,6 +179,25 @@ Y_UNIT_TEST_SUITE(QueryReplayFormat) {
         UNIT_ASSERT_VALUES_EQUAL(replay.GetNewRboRuleFirings(2).GetRuleName(), "Push ranges");
     }
 
+    Y_UNIT_TEST(OmittedColumnStatistics) {
+        auto record = MakeRecord();
+        record.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        record.MutableFeatureFlags()->SetEnableColumnStatistics(true);
+        const auto older = DecodeMessage(record.SerializeAsString());
+        UNIT_ASSERT(!older.HasColumnStatisticsOmitted());
+        UNIT_ASSERT(!older.HasColumnStatistics());
+
+        record.SetColumnStatisticsOmitted(true);
+        const auto replay = DecodeMessage(record.SerializeAsString());
+        UNIT_ASSERT(replay.GetColumnStatisticsOmitted());
+        UNIT_ASSERT(!replay.HasColumnStatistics());
+        UNIT_ASSERT(replay.GetFeatureFlags().GetEnableColumnStatistics());
+
+        record.MutableColumnStatistics()->SetFormatVersion(NKikimrKqp::TReplayColumnStatistics::V1);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeMessage(record.SerializeAsString()), yexception,
+            "ColumnStatistics must be absent");
+    }
+
     Y_UNIT_TEST(IndependentStatisticsVersion) {
         auto record = MakeRecord();
         record.MutableFeatureFlags()->SetEnableColumnStatistics(true);

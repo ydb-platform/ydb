@@ -49,6 +49,9 @@ message TQueryReplay {
         optional double OverrideBytes = 3;
     }
     map<string, TTableOptimizerInputs> NewRboTableInputs = 18; // Full table path.
+    // True when the recorder deliberately skipped ColumnStatistics. Older
+    // records may lack both fields. This does not change the optimizer flags.
+    optional bool ColumnStatisticsOmitted = 19;
 }
 
 // New RBO only. Version the statistics encodings independently of the query.

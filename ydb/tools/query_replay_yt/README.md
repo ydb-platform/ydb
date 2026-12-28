@@ -111,6 +111,8 @@ Version 2 can also carry the effective feature flags and table service configura
 
 Index descriptors and their implementation tables are stored under each table in `Indexes` and `SecondaryGlobalIndexMetadata`. This preserves candidates that lost index selection. Each implementation includes column definitions, keys, row count and data size. Check `StatsLoaded` before using the counts.
 
+V2 and later records can set `ColumnStatisticsOmitted=true` to indicate intentional omission. Leave `ColumnStatistics` absent in that case. Older records can lack both fields. Replay uses the remaining optimizer inputs without fetching live column statistics or changing `EnableColumnStatistics`. Estimates and plans may differ from the original compilation. Normal recording still includes available statistics.
+
 New RBO records its statistics requests and the available results in `ColumnStatistics`, keyed by full table or index implementation path. Statistics v1 stores distinct counts, count-min sketches, equi-width histograms and multi-column equi-height histograms. Keep its `FormatVersion` independent of the enclosing record. Increment it when changing the native sketch or histogram encoding and keep a reader for prior versions. Offline compilation uses only captured data. The legacy optimizer ignores this section.
 
 `NewRboRuleFirings` lists each successful rule application in execution order with its stage and rule name. Repeated applications appear separately. Capture works without tracing or column statistics. Only the successful compilation attempt contributes entries. A cache hit can skip stages. Replay treats the list as diagnostic data and runs the optimizer with the captured settings. Older records and legacy optimizer captures have an empty list.

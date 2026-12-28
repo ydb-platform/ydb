@@ -155,6 +155,8 @@ TQueryReplay DecodeMessage(TStringBuf data, const TReplayOverrides& overrides) {
             Y_ENSURE(replay.HasQueryId() && replay.HasQueryText() && replay.HasQueryType()
                 && replay.HasQueryDatabase() && replay.HasQueryCluster() && replay.HasQueryPlan(),
                 "Incomplete v2 replay message");
+            Y_ENSURE(!replay.GetColumnStatisticsOmitted() || !replay.HasColumnStatistics(),
+                "ColumnStatistics must be absent when ColumnStatisticsOmitted is true");
             overrides.ApplyTo(replay);
             if (replay.HasColumnStatistics() && replay.GetTableServiceConfig().GetEnableNewRBO()) {
                 const auto version = replay.GetColumnStatistics().GetFormatVersion();

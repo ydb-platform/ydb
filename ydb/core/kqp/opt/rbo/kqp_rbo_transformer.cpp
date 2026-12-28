@@ -392,7 +392,8 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
 
 IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestStatisticsAndContinue(TExprNode::TPtr input, TExprNode::TPtr& output,
                                                                                TExprContext& ctx) {
-    if (KqpCtx.Config->ReplayOutput && IsSuitableToRequestStatistics() && !ReplayHistograms) {
+    const auto& outputRecord = KqpCtx.Config->ReplayOutput;
+    if (outputRecord && !outputRecord->GetColumnStatisticsOmitted() && IsSuitableToRequestStatistics() && !ReplayHistograms) {
         ReplayHistograms = std::make_shared<TReplayHistograms>();
     }
     if (const auto& replay = KqpCtx.Config->ReplayInput) {
@@ -856,7 +857,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     if (const auto& replay = KqpCtx.Config->ReplayOutput) {
         SaveTableInputs(KqpCtx, *replay);
     }
-    if (const auto& replay = KqpCtx.Config->ReplayOutput; replay && IsSuitableToRequestStatistics()) {
+    if (const auto& replay = KqpCtx.Config->ReplayOutput; replay && !replay->GetColumnStatisticsOmitted() && IsSuitableToRequestStatistics()) {
         auto* stats = replay->MutableColumnStatistics();
         stats->Clear();
         SaveReplayStatistics(TypeCtx, *stats, *ReplayHistograms);

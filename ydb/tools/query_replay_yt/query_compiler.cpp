@@ -227,6 +227,9 @@ private:
         Config->ReplayInput = ReplayDetails;
         if (GetEnv("QR_VERIFY")) {
             Config->ReplayOutput = std::make_shared<NKikimrKqp::TQueryReplay>();
+            if (ReplayDetails->GetColumnStatisticsOmitted()) {
+                Config->ReplayOutput->SetColumnStatisticsOmitted(true);
+            }
         }
         if (ReplayDetails->HasFeatureFlags()) {
             Config->FeatureFlags = ReplayDetails->GetFeatureFlags();

@@ -349,28 +349,17 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             {"/Root/src/db", ""}, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", TReplication::ETargetKind::Table, "9"}};
         run([&] { PersistNotReplicatedObjects(db, 7, entries); });
         UNIT_ASSERT_VALUES_EQUAL(load(), entries);
-        // A controller before the Kind oneof reads only field 3: topics keep it, the rest read as indexes.
-        run([&] {
-            auto row = db.Table<Schema::SchemaSync>().Key(7).Select();
-            UNIT_ASSERT(row.IsReady() && row.IsValid());
-            NKikimrReplication::TSchemaSyncState stored;
-            UNIT_ASSERT(stored.ParseFromString(row.GetValue<Schema::SchemaSync::NotReplicated>()));
-            UNIT_ASSERT_VALUES_EQUAL(stored.NotReplicatedObjectsSize(), 3);
-            for (const auto& item : stored.GetNotReplicatedObjects()) {
-                UNIT_ASSERT_VALUES_EQUAL_C(item.GetTopic(), item.HasTopicKind(), item.ShortDebugString());
-            }
-        });
         run([&] { PersistNotReplicatedObjects(db, 7, {}); });
         UNIT_ASSERT(load().empty());
 
-        // An entry stored by an earlier controller: only the bool field 3, no identity.
+        // An entry stored by an earlier controller with the removed bool field 3 has no kind now.
+        NKikimrReplication::TSchemaSyncState::TNotReplicatedObject legacy;
+        legacy.SetSrcPath("/Root/src/topic");
+        legacy.SetReason("Topics are not followed");
         NKikimrReplication::TSchemaSyncState earlier;
-        auto& item = *earlier.AddNotReplicatedObjects();
-        item.SetSrcPath("/Root/src/topic");
-        item.SetReason("Topics are not followed");
-        item.SetTopic(true);
+        UNIT_ASSERT(earlier.AddNotReplicatedObjects()->ParseFromString(legacy.SerializeAsString() + TString("\x18\x01", 2)));
         UNIT_ASSERT_VALUES_EQUAL(ParseNotReplicatedObjects(earlier.SerializeAsString()),
-            (TVector<TNotReplicatedObject>{{"/Root/src/topic", "Topics are not followed", TReplication::ETargetKind::Topic}}));
+            (TVector<TNotReplicatedObject>{{"/Root/src/topic", "Topics are not followed"}}));
     }
 
     Y_UNIT_TEST(PersistAndErase) {

@@ -348,7 +348,6 @@ void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TN
         item.SetReason(entry.Reason);
         if (entry.Kind == TReplication::ETargetKind::Topic) {
             item.MutableTopicKind();
-            item.SetTopic(true); // kept for controllers before the Kind oneof
         } else if (entry.Kind == TReplication::ETargetKind::Table) {
             item.MutableTableKind();
         }
@@ -367,7 +366,7 @@ TVector<TNotReplicatedObject> ParseNotReplicatedObjects(const TString& data) {
     }
     for (const auto& item : proto.GetNotReplicatedObjects()) {
         auto& entry = entries.emplace_back(TNotReplicatedObject{item.GetSrcPath(), item.GetReason()});
-        if (item.HasTopicKind() || (!item.HasTableKind() && item.GetTopic())) {
+        if (item.HasTopicKind()) {
             entry.Kind = TReplication::ETargetKind::Topic;
         } else if (item.HasTableKind()) {
             entry.Kind = TReplication::ETargetKind::Table;

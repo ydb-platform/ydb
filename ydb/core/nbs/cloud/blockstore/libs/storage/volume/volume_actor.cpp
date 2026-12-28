@@ -237,8 +237,7 @@ void TVolumeActor::HandleReadBlocks(
         *ev,
         std::make_unique<TNbs1Service::TEvReadBlocksResponse>(MakeError(
             E_NOT_IMPLEMENTED,
-            "NBS2 volume tablet I/O is not connected to the partition "
-            "backend")));
+            "NBS2 volume tablet I/O events handling is not implemented")));
 }
 
 void TVolumeActor::HandleWriteBlocks(
@@ -250,8 +249,7 @@ void TVolumeActor::HandleWriteBlocks(
         *ev,
         std::make_unique<TNbs1Service::TEvWriteBlocksResponse>(MakeError(
             E_NOT_IMPLEMENTED,
-            "NBS2 volume tablet I/O is not connected to the partition "
-            "backend")));
+            "NBS2 volume tablet I/O events handling is not implemented")));
 }
 
 void TVolumeActor::HandleZeroBlocks(
@@ -263,8 +261,7 @@ void TVolumeActor::HandleZeroBlocks(
         *ev,
         std::make_unique<TNbs1Service::TEvZeroBlocksResponse>(MakeError(
             E_NOT_IMPLEMENTED,
-            "NBS2 volume tablet I/O is not connected to the partition "
-            "backend")));
+            "NBS2 volume tablet I/O events handling is not implemented")));
 }
 
 }   // namespace NYdb::NBS::NStorage

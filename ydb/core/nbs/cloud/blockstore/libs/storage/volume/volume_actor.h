@@ -21,11 +21,6 @@ using namespace NKikimr;
 class TVolumeActor final
     : public NBlockStore::NStorage::NPartitionDirect::TPartitionActor
 {
-    // The MVP tracks one client in memory. A remount through another NBS1
-    // service can register a new pipe before the previous one closes.
-    TString RegisteredClientId;
-    THashSet<TActorId> ClientPipes;
-
 public:
     TVolumeActor(const TActorId& tablet, NKikimr::TTabletStorageInfo* info);
 
@@ -35,6 +30,11 @@ protected:
     bool HandleVolumeEvent(TAutoPtr<IEventHandle>& ev) override;
 
 private:
+    // The MVP tracks one client in memory. A remount through another NBS1
+    // service can register a new pipe before the previous one closes.
+    TString RegisteredClientId;
+    THashSet<TActorId> ClientPipes;
+
     // Returns true if the pipe was registered. Removing the last pipe
     // releases the client registration.
     bool RemoveClientPipe(const TActorId& pipe);
@@ -68,19 +68,21 @@ private:
             TPtr& ev,
         const NActors::TActorContext& ctx);
 
-    // The volume has no bridge to the partition's frontend I/O backend yet.
+    // NBS2 volume tablet I/O events handling is not implemented.
     void HandleReadBlocks(
         const NNbs1CompatApi::NBlockStore::TEvService::TEvReadBlocksRequest::
             TPtr& ev,
         const NActors::TActorContext& ctx);
 
-    // Returns E_NOT_IMPLEMENTED until the tablet I/O backend is connected.
+    // Returns E_NOT_IMPLEMENTED until the tablet I/O events handling is
+    // implemented.
     void HandleWriteBlocks(
         const NNbs1CompatApi::NBlockStore::TEvService::TEvWriteBlocksRequest::
             TPtr& ev,
         const NActors::TActorContext& ctx);
 
-    // Returns E_NOT_IMPLEMENTED until the tablet I/O backend is connected.
+    // Returns E_NOT_IMPLEMENTED until the tablet I/O events handling is
+    // implemented.
     void HandleZeroBlocks(
         const NNbs1CompatApi::NBlockStore::TEvService::TEvZeroBlocksRequest::
             TPtr& ev,

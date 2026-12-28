@@ -615,9 +615,11 @@ private:
         }
 
         if (ColumnBuild) {
-            const bool matchesValueColumns = ValueColumnPositions.size() == 1
-                && ValueColumnPositions.front().ColId == ColumnBuild->ColumnId;
-            if (!ColumnBuild->BuildId || !ColumnBuild->ColumnId || isColumnTable || !matchesValueColumns) {
+            const auto& ids = ColumnBuild->ColumnIds;
+            const bool matchesValueColumns = std::equal(ids.begin(), ids.end(),
+                ValueColumnPositions.begin(), ValueColumnPositions.end(),
+                [](ui32 id, const auto& field) { return id && field.ColId == id; });
+            if (!ColumnBuild->BuildId || ids.empty() || isColumnTable || !matchesValueColumns) {
                 return TConclusionStatus::Fail("Generated-column build target changed");
             }
         }
@@ -1383,7 +1385,9 @@ private:
                 if (ColumnBuild) {
                     auto& target = *ev->Record.MutableFillIfUnset();
                     target.SetBuildIndexId(ColumnBuild->BuildId);
-                    target.SetColumnId(ColumnBuild->ColumnId);
+                    if (ColumnBuild->ColumnIds.size() == 1) {
+                        target.SetColumnId(ColumnBuild->ColumnIds.front());
+                    }
                 }
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);

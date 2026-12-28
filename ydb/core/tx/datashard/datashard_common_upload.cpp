@@ -2,6 +2,8 @@
 #include "datashard_common_upload.h"
 #include "datashard_user_db.h"
 
+#include <ydb/core/scheme/scheme_types_defs.h>
+
 #include <ydb/library/aclib/user_context.h>
 
 #include <util/generic/algorithm.h>
@@ -166,21 +168,26 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const bool writeToTableShadow = record.GetWriteToTableShadow();
     const bool fillIfUnset = record.HasFillIfUnset();
 
+    const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
+    const auto& fillTarget = record.GetFillIfUnset();
+    const bool groupedFill = fillIfUnset && !fillTarget.HasColumnId() && valueIds.size() >= 2;
+
     if (fillIfUnset && (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow
-        || record.GetRowScheme().ValueColumnIdsSize() != 1)) {
+        || (!groupedFill && valueIds.size() != 1))) {
         SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
         return true;
     }
 
     if (fillIfUnset) {
-        const auto& target = record.GetFillIfUnset();
-        const ui32 columnId = target.GetColumnId();
-        const ui64 buildIndexId = target.GetBuildIndexId();
+        const ui64 buildIndexId = fillTarget.GetBuildIndexId();
+        const ui32 columnId = fillTarget.GetColumnId();
         const auto* column = tableInfo.Columns.FindPtr(columnId);
-        if (!columnId || record.GetRowScheme().GetValueColumnIds(0) != columnId
-            || !column || !column->MatchesActiveBuild(buildIndexId))
-        {
-            SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Generated-column build is no longer active for this column");
+        const bool matchesTarget = groupedFill
+            ? tableInfo.MatchesGeneratedColumnBuild(valueIds, buildIndexId)
+            : columnId && valueIds.Get(0) == columnId && column && column->MatchesActiveBuild(buildIndexId)
+                && (!column->IsStoredGenerated || tableInfo.MatchesGeneratedColumnBuild(valueIds, buildIndexId));
+        if (!matchesTarget) {
+            SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Generated-column build is no longer active for these columns");
             return true;
         }
     }
@@ -188,7 +195,6 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const ui32 writeTableId = writeToTableShadow && shadowTableId ? shadowTableId : localTableId;
 
     if (!fillIfUnset && writeTableId == localTableId) {
-        const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
         const bool defaultBackfill = upsertIfExists && OnlyBuildingOrdinaryColumns(tableInfo, valueIds);
         if (!defaultBackfill && !AllStoredColumnsProvided(tableInfo, valueIds)) {
             // A raw upload does not evaluate generated expressions. Raw imports may
@@ -236,6 +242,36 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         valueCols.emplace_back(colId, col->Type);
         if (fillIfUnset) {
             tagsForSelect.push_back(colId);
+        }
+    }
+
+    if (groupedFill) {
+        // Validate the entire batch before making any edits. An error reply
+        // commits this transaction, including any earlier writes.
+        TVector<TCell> keys;
+        TVector<TCell> values;
+        const auto validCell = [&](const TCell& cell, ui32 id) {
+            const auto& column = tableInfo.Columns.at(id);
+            return !(cell.IsNull() && column.NotNull) && !NScheme::HasUnexpectedValueSize(cell, column.Type);
+        };
+        for (const auto& row : *rows) {
+            if (!TSerializedCellVec::TryParseCells(row.GetKeyColumns(), keys)
+                || !TSerializedCellVec::TryParseCells(row.GetValueColumns(), values)
+                || keys.size() != tableInfo.KeyColumnIds.size() || values.size() != static_cast<size_t>(valueIds.size())
+                || TSerializedCellVec::SerializedSize(keys) != row.GetKeyColumns().size()
+                || TSerializedCellVec::SerializedSize(values) != row.GetValueColumns().size()
+                || CheckUploadKeySizeLimit(keys) || CheckUploadValueSizeLimit(values))
+            {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid row in conditional column upload");
+                return true;
+            }
+
+            if (!std::equal(keys.begin(), keys.end(), tableInfo.KeyColumnIds.begin(), validCell)
+                || !std::equal(values.begin(), values.end(), valueIds.begin(), validCell))
+            {
+                SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid cell in conditional column upload");
+                return true;
+            }
         }
     }
 
@@ -296,7 +332,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 // in upsert if exists mode we must be sure that we insert only existing rows.
                 continue;
             }
-            if (fillIfUnset && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
+            if (fillIfUnset && !groupedFill && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
                 // An explicit NULL counts as a value already written.
                 continue;
             }
@@ -308,10 +344,15 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         }
 
         value.clear();
-        size_t vi = 0;
-        for (const auto& vt : valueCols) {
-            value.emplace_back(NTable::TUpdateOp(vt.first, NTable::ECellOp::Set, TRawTypeValue(valueCells.GetCells()[vi].AsRef(), vt.second.GetTypeId())));
-            ++vi;
+        for (size_t vi = 0; vi < valueCols.size(); ++vi) {
+            if (fillIfUnset && rowState.GetCellOp(vi) != NTable::ECellOp::Empty) {
+                continue;
+            }
+            const auto& [id, type] = valueCols[vi];
+            value.emplace_back(id, NTable::ECellOp::Set, TRawTypeValue(valueCells.GetCells()[vi].AsRef(), type.GetTypeId()));
+        }
+        if (fillIfUnset && value.empty()) {
+            continue;
         }
 
         if (!writeToTableShadow) {

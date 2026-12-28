@@ -28,8 +28,8 @@ public:
         )", "endpoint"_a = GetKikimrRunner()->GetEndpoint(), "database"_a = TEST_DATABASE));
     }
 
-    NYdb::NQuery::TAsyncExecuteQueryResult StartReading(ui64 rows, bool skipJsonErrors = false,
-        const char* schema = "value String NOT NULL", const char* projection = "value") {
+    NYdb::NQuery::TAsyncExecuteQueryResult StartReading(
+        ui64 rows, bool skipJsonErrors = false, const char* schema = "value String NOT NULL", const char* projection = "value") {
         return GetQueryClient()->ExecuteQuery(fmt::format(R"(
             SELECT {projection} FROM jsonSource.`{topic}` WITH (
                 STREAMING = "TRUE",
@@ -37,9 +37,8 @@ public:
                 `skip.json.errors` = "{skip_errors}",
                 SCHEMA = ({schema})
             ) LIMIT {rows};
-        )", "topic"_a = Topic, "skip_errors"_a = skipJsonErrors ? "true" : "false", "rows"_a = rows,
-            "schema"_a = schema, "projection"_a = projection),
-            NYdb::NQuery::TTxControl::NoTx(),
+        )", "topic"_a = Topic, "skip_errors"_a = skipJsonErrors ? "true" : "false", "rows"_a = rows, "schema"_a = schema,
+                                                  "projection"_a = projection), NYdb::NQuery::TTxControl::NoTx(),
             NYdb::NQuery::TExecuteQuerySettings()
                 .ClientTimeout(TDuration::Seconds(30))
                 .RetrySettings(NYdb::NRetry::TRetryOperationSettings().MaxRetries(0)));
@@ -58,8 +57,8 @@ public:
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), issue);
     }
 
-    void CheckMessages(std::vector<std::string> messages, std::vector<std::string> expected, bool skipJsonErrors = false,
-        bool structuredParsing = true) {
+    void CheckMessages(
+        std::vector<std::string> messages, std::vector<std::string> expected, bool skipJsonErrors = false, bool structuredParsing = true) {
         // Read through a separate topic message so LIMIT cannot hide extra rows from the last tested message.
         messages.emplace_back(R"({"value":"__end_of_test__"})");
         expected.emplace_back("__end_of_test__");

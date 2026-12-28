@@ -2,6 +2,7 @@
 #include <ydb/core/formats/arrow/accessor/common/types.h>
 #include "direct_builder.h"
 #include "layout.h"
+#include "signals.h"
 
 #include <util/generic/overloaded.h>
 #include <ydb/core/formats/arrow/accessor/composite_serial/accessor.h>
@@ -9,6 +10,7 @@
 #include <ydb/core/formats/arrow/accessor/plain/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/json_value_path.h>
 #include <ydb/core/formats/arrow/save_load/loader.h>
+#include <ydb/core/formats/arrow/serializer/abstract.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
 #include <ydb/core/formats/arrow/splitter/simple.h>
 
@@ -63,7 +65,90 @@ TSubColumnsArray::TSubColumnsArray(NSubColumns::TColumnsData&& columns, NSubColu
 TString TSubColumnsArray::SerializeToString(const TChunkConstructionData& externalInfo) const {
     auto formatV1Settings = Settings;
     formatV1Settings.SetFormatVersion(1);
-    return NSubColumns::Serialize(*this, externalInfo, formatV1Settings).DetachResult().Blob;
+    return SerializeToBlobAndMeta(externalInfo, formatV1Settings).Blob;
+}
+
+TBlobWithAdditionalAccessorData TSubColumnsArray::SerializeToBlobAndMeta(
+    const TChunkConstructionData& externalInfo, const NSubColumns::TSettings& settings) const {
+    YDB_LOG_ENSURE(settings.IsFormatVersionSupported() && settings.IsDenseEncodingVersionSupported());
+    YDB_LOG_ENSURE(GetRecordsCount() == externalInfo.GetRecordsCount());
+    const bool formatV2 = settings.GetFormatVersionResolved() == 2;
+    NKikimrArrowAccessorProto::TSubColumnsAccessor proto;
+    std::vector<TString> blobRanges;
+    if (!formatV2 && ColumnsData.GetStats().GetColumnsCount()) {
+        blobRanges.emplace_back(ColumnsData.GetStats().SerializeAsString(nullptr));
+        proto.SetColumnStatsSize(blobRanges.back().size());
+    } else {
+        proto.SetColumnStatsSize(0);
+    }
+
+    if (!formatV2 && OthersData.GetStats().GetColumnsCount()) {
+        blobRanges.emplace_back(OthersData.GetStats().SerializeAsString(nullptr));
+        proto.SetOtherStatsSize(blobRanges.back().size());
+    } else {
+        proto.SetOtherStatsSize(0);
+    }
+    ui32 columnIdx = 0;
+    TMonotonic pred = TMonotonic::Now();
+    for (auto&& i : ColumnsData.GetRecords()->GetColumns()) {
+        TChunkConstructionData cData(
+            GetRecordsCount(), nullptr, ColumnsData.GetStats().GetField(columnIdx)->type(), externalInfo.GetDefaultSerializer());
+        auto* cInfo = proto.AddKeyColumns();
+        const auto constructor = ColumnsData.GetStats().GetAccessorConstructor(columnIdx, settings.GetEncodingParams());
+        auto blobAndMeta = constructor.SerializeToBlobAndMeta(constructor->Construct(i, cData).DetachResult(), cData);
+        if (auto additional = blobAndMeta.Meta->SerializeToProto()) {
+            *cInfo->MutableAdditionalAccessorData() = std::move(*additional);
+        }
+        blobRanges.emplace_back(std::move(blobAndMeta.Blob));
+        cInfo->SetSize(blobRanges.back().size());
+        TMonotonic next = TMonotonic::Now();
+        NSubColumns::TSignals::GetColumnSignals().OnBlobSize(ColumnsData.GetStats().GetColumnSize(columnIdx), blobRanges.back().size(), next - pred);
+        pred = next;
+        ++columnIdx;
+    }
+
+    if (OthersData.GetRecords()->GetRecordsCount() || (formatV2 && !ColumnsData.GetStats().GetColumnsCount())) {
+        TMonotonic pred = TMonotonic::Now();
+        for (auto&& i : OthersData.GetRecords()->GetColumns()) {
+            TChunkConstructionData cData(i->GetRecordsCount(), nullptr, i->GetDataType(), externalInfo.GetDefaultSerializer());
+            const NPlain::TConstructor constructor;
+            if (i->GetRecordsCount()) {
+                auto materialized = constructor.Construct(i, cData).DetachResult();
+                blobRanges.emplace_back(constructor.SerializeToBlobAndMeta(materialized, cData).Blob);
+                TMonotonic next = TMonotonic::Now();
+                NSubColumns::TSignals::GetOtherSignals().OnBlobSize(materialized->GetRawSizeVerified(), blobRanges.back().size(), next - pred);
+                pred = next;
+            } else {
+                blobRanges.emplace_back(externalInfo.GetDefaultSerializer()->SerializePayload(
+                    NArrow::MakeEmptyBatch(arrow::schema({ arrow::field("val", i->GetDataType()) }))));
+            }
+            auto* cInfo = proto.AddOtherColumns();
+            cInfo->SetSize(blobRanges.back().size());
+        }
+    }
+    proto.SetOtherRecordsCount(OthersData.GetRecords()->GetRecordsCount());
+
+    if (formatV2) {
+        return NSubColumns::NV2::Serialize(*this, settings, proto, blobRanges).DetachResult();
+    }
+
+    ui64 blobsSize = 0;
+    for (auto&& i : blobRanges) {
+        blobsSize += i.size();
+    }
+
+    const TString protoString = proto.SerializeAsString();
+    TString result;
+    TStringOutput so(result);
+    so.Reserve(protoString.size() + sizeof(ui32) + blobsSize);
+    const ui32 protoSize = protoString.size();
+    so.Write(&protoSize, sizeof(protoSize));
+    so.Write(protoString.data(), protoSize);
+    for (auto&& s : blobRanges) {
+        so.Write(s.data(), s.size());
+    }
+    so.Finish();
+    return { std::move(result), std::make_shared<TEmptyAdditionalData>() };
 }
 
 TConclusion<NBinaryJson::TBinaryJson> ToBinaryJson(const TJsonRestorer& restorer) {

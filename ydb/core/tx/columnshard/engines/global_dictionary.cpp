@@ -32,10 +32,6 @@ bool TDictionaryAddress::IsValid() const {
     return InternalPathId.IsValid() && ColumnId && DictionaryId;
 }
 
-TString TDictionaryAddress::DebugString() const {
-    return TStringBuilder() << "path: " << InternalPathId << ", column: " << ColumnId << ", dictionary: " << DictionaryId;
-}
-
 TDb::TDb(NTable::TDatabase& database)
     : Database(database)
 {

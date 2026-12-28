@@ -2,7 +2,6 @@
 #include "constructor.h"
 #include "layout.h"
 #include "settings.h"
-#include "signals.h"
 
 #include "dense_encoding/constructors.h"
 
@@ -18,7 +17,6 @@
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
 
-#include <array>
 #include <initializer_list>
 #include <limits>
 #include <utility>
@@ -52,173 +50,73 @@ TConclusion<ui32> AppendPayload(TString& result, const TProto& header, const std
     return static_cast<ui32>(size);
 }
 
-TConclusion<ui32> AppendKeyPayload(TString& result, const TDictStats& columnStats, const ui32 columnIndex, const TSettings& settings,
-    const TBlobWithAdditionalAccessorData& body) {
-    NKikimrArrowAccessorProto::TSubColumnPayloadHeader header;
-    const auto type = columnStats.GetAccessorType(columnIndex);
-    switch (type) {
-        case IChunkedArray::EType::Array:
-            header.MutablePlain();
-            break;
-        case IChunkedArray::EType::SparsedArray:
-            header.MutableSparsed();
-            break;
-        case IChunkedArray::EType::Dictionary: {
-            const auto* dictionary = dynamic_cast<const TDictionaryAccessorData*>(body.Meta.get());
-            if (!dictionary) {
-                return TConclusionStatus::Fail("SubColumns V2 dictionary payload has no size metadata");
-            }
-            header.MutableDictionary()->SetDictionaryBlobSize(dictionary->DictionaryBlobSize);
-            header.MutableDictionary()->SetPositionsBlobSize(dictionary->PositionsBlobSize);
-            break;
-        }
-        default:
-            return TConclusionStatus::Fail("Unsupported SubColumns V2 key accessor type");
-    }
-    const auto valueType = columnStats.GetValueType(columnIndex);
-    header.SetValueType(static_cast<ui32>(valueType));
-    header.SetRecordsCount(columnStats.GetColumnRecordsCount(columnIndex));
-    header.SetRawBytes(columnStats.GetColumnSize(columnIndex));
-    if (settings.GetEncodingParams().IsEnabled() && type != IChunkedArray::EType::SparsedArray &&
-        (valueType == EValueType::BinaryJson || valueType == EValueType::String)) {
-        header.SetDenseEncodingVersion(settings.GetDenseEncodingVersionResolved());
-    }
-    return AppendPayload(result, header, { body.Blob });
-}
-
-TConclusion<ui32> AppendOthersPayload(
-    TString& result, const TDictStats& otherStats, const ui32 otherRecordsCount, const std::array<TString, 3>& otherBodies) {
-    NKikimrArrowAccessorProto::TOthersPayloadHeader header;
-    header.SetRecordsCount(otherRecordsCount);
-    for (ui32 i = 0; i < otherStats.GetColumnsCount(); ++i) {
-        auto* stats = header.AddPathStats();
-        stats->SetRecordsCount(otherStats.GetColumnRecordsCount(i));
-        stats->SetRawBytes(otherStats.GetColumnSize(i));
-    }
-    header.SetRecordIndicesSize(otherBodies[0].size());
-    header.SetKeysSize(otherBodies[1].size());
-    header.SetValuesSize(otherBodies[2].size());
-    return AppendPayload(result, header, { otherBodies[0], otherBodies[1], otherBodies[2] });
-}
-
-}
-
-TConclusion<TBlobWithAdditionalAccessorData> Serialize(
-    const TSubColumnsArray& array, const TChunkConstructionData& externalInfo, const TSettings& settings) {
-    YDB_LOG_ENSURE(array.GetRecordsCount() == externalInfo.GetRecordsCount());
-    if (!settings.IsFormatVersionSupported() || !settings.IsDenseEncodingVersionSupported()) {
-        return TConclusionStatus::Fail("Unsupported SubColumns format or dense encoding version");
-    }
-    const bool formatV2 = settings.GetFormatVersionResolved() == 2;
-    const auto& columnStats = array.GetColumnsData().GetStats();
-    const auto& otherStats = array.GetOthersData().GetStats();
-    const ui32 otherRecordsCount = array.GetOthersData().GetRecords()->GetRecordsCount();
-    NKikimrArrowAccessorProto::TSubColumnsAccessor header;
-    NKikimrArrowAccessorProto::TSubColumnsAccessorData metadata;
-    TSubColumnsAccessorData::TPathNames paths;
-    TString data;
-    std::vector<TString> bodies;
-    ui64 bodiesSize = 0;
-    TMonotonic pred = TMonotonic::Now();
-    for (ui32 i = 0; i < columnStats.GetColumnsCount(); ++i) {
-        const auto& column = array.GetColumnsData().GetRecords()->GetColumnVerified(i);
-        const auto type = columnStats.GetField(i)->type();
-        YDB_LOG_ENSURE(columnStats.GetColumnRecordsCount(i) <= array.GetRecordsCount());
-        YDB_LOG_ENSURE(column->GetRecordsCount() == array.GetRecordsCount());
-        const TChunkConstructionData context(array.GetRecordsCount(), nullptr, type, externalInfo.GetDefaultSerializer());
-        const auto constructor = columnStats.GetAccessorConstructor(i, settings.GetEncodingParams());
-        auto materialized = constructor->Construct(column, context);
-        if (materialized.IsFail()) {
-            return materialized;
-        }
-        auto body = constructor.SerializeToBlobAndMeta(*materialized, context);
-        const TMonotonic next = TMonotonic::Now();
-        TSignals::GetColumnSignals().OnBlobSize(columnStats.GetColumnSize(i), body.Blob.size(), next - pred);
-        pred = next;
-        if (formatV2) {
-            auto size = AppendKeyPayload(data, columnStats, i, settings, body);
-            if (size.IsFail()) {
-                return size;
-            }
-            metadata.AddKeySubColumns()->SetSize(*size);
-            paths.KeyPaths.emplace_back(columnStats.GetColumnNameString(i));
-        } else {
-            auto* key = header.AddKeyColumns();
-            key->SetSize(body.Blob.size());
-            if (auto additional = body.Meta->SerializeToProto()) {
-                *key->MutableAdditionalAccessorData() = std::move(*additional);
-            }
-            bodiesSize += body.Blob.size();
-            bodies.emplace_back(std::move(body.Blob));
-        }
-    }
-    ui64 statsRecordsCount = 0;
-    for (ui32 i = 0; i < otherStats.GetColumnsCount(); ++i) {
-        YDB_LOG_ENSURE(otherStats.GetColumnRecordsCount(i) <= array.GetRecordsCount());
-        statsRecordsCount += otherStats.GetColumnRecordsCount(i);
-        if (formatV2) {
-            metadata.AddOtherSubColumns();
-            paths.OtherPaths.emplace_back(otherStats.GetColumnNameString(i));
-        }
-    }
-    YDB_LOG_ENSURE(statsRecordsCount == otherRecordsCount);
-    if (otherRecordsCount || (formatV2 && (!columnStats.GetColumnsCount() || otherStats.GetColumnsCount()))) {
-        std::array<TString, 3> otherBodies;
-        pred = TMonotonic::Now();
-        for (ui32 i = 0; i < otherBodies.size(); ++i) {
-            const auto& column = array.GetOthersData().GetRecords()->GetColumnVerified(i);
-            const auto& type = TOthersData::GetSchema()->field(i)->type();
-            if (!otherRecordsCount) {
-                otherBodies[i] =
-                    externalInfo.GetDefaultSerializer()->SerializePayload(NArrow::MakeEmptyBatch(arrow::schema({ arrow::field("val", type) })));
-            } else {
-                const TChunkConstructionData context(otherRecordsCount, nullptr, type, externalInfo.GetDefaultSerializer());
-                const NPlain::TConstructor constructor;
-                auto materialized = constructor.Construct(column, context);
-                if (materialized.IsFail()) {
-                    return materialized;
-                }
-                otherBodies[i] = constructor.SerializeToBlobAndMeta(*materialized, context).Blob;
-                const TMonotonic next = TMonotonic::Now();
-                TSignals::GetOtherSignals().OnBlobSize((*materialized)->GetRawSizeVerified(), otherBodies[i].size(), next - pred);
-                pred = next;
-            }
-            if (!formatV2) {
-                header.AddOtherColumns()->SetSize(otherBodies[i].size());
-                bodiesSize += otherBodies[i].size();
-                bodies.emplace_back(std::move(otherBodies[i]));
-            }
-        }
-        if (formatV2) {
-            auto size = AppendOthersPayload(data, otherStats, otherRecordsCount, otherBodies);
-            if (size.IsFail()) {
-                return size;
-            }
-        }
-    }
-    if (formatV2) {
-        return TBlobWithAdditionalAccessorData{ std::move(data),
-            std::make_shared<TSubColumnsAccessorData>(std::move(metadata), std::move(paths), true) };
-    }
-    const TString columns = columnStats.GetColumnsCount() ? columnStats.SerializeAsString(nullptr) : TString();
-    const TString others = otherStats.GetColumnsCount() ? otherStats.SerializeAsString(nullptr) : TString();
-    header.SetColumnStatsSize(columns.size());
-    header.SetOtherStatsSize(others.size());
-    header.SetOtherRecordsCount(otherRecordsCount);
-    const TString proto = header.SerializeAsString();
-    const ui32 protoSize = proto.size();
-    data.reserve(sizeof(ui32) + proto.size() + columns.size() + others.size() + bodiesSize);
-    data.append(reinterpret_cast<const char*>(&protoSize), sizeof(protoSize));
-    data.append(proto);
-    data.append(columns);
-    data.append(others);
-    for (const auto& body : bodies) {
-        data.append(body);
-    }
-    return TBlobWithAdditionalAccessorData{ std::move(data), std::make_shared<TEmptyAdditionalData>() };
 }
 
 namespace NV2 {
+
+TConclusion<TBlobWithAdditionalAccessorData> Serialize(const TSubColumnsArray& array, const TSettings& settings,
+    const NKikimrArrowAccessorProto::TSubColumnsAccessor& proto, const std::vector<TString>& bodies) {
+    const auto& columnStats = array.GetColumnsData().GetStats();
+    const auto& otherStats = array.GetOthersData().GetStats();
+    NKikimrArrowAccessorProto::TSubColumnsAccessorData metadata;
+    TSubColumnsAccessorData::TPathNames paths;
+    TString data;
+    ui32 bodyIndex = 0;
+    for (ui32 i = 0; i < columnStats.GetColumnsCount(); ++i) {
+        NKikimrArrowAccessorProto::TSubColumnPayloadHeader header;
+        const auto type = columnStats.GetAccessorType(i);
+        switch (type) {
+            case IChunkedArray::EType::Array:
+                header.MutablePlain();
+                break;
+            case IChunkedArray::EType::SparsedArray:
+                header.MutableSparsed();
+                break;
+            case IChunkedArray::EType::Dictionary: {
+                const auto& dictionary = proto.GetKeyColumns(i).GetAdditionalAccessorData().GetDictionaryAccessorData();
+                header.MutableDictionary()->SetDictionaryBlobSize(dictionary.GetDictionaryBlobSize());
+                header.MutableDictionary()->SetPositionsBlobSize(dictionary.GetPositionsBlobSize());
+                break;
+            }
+            default:
+                return TConclusionStatus::Fail("Unsupported SubColumns V2 key accessor type");
+        }
+        const auto valueType = columnStats.GetValueType(i);
+        header.SetValueType(static_cast<ui32>(valueType));
+        header.SetRecordsCount(columnStats.GetColumnRecordsCount(i));
+        header.SetRawBytes(columnStats.GetColumnSize(i));
+        if (settings.GetEncodingParams().IsEnabled() && type != IChunkedArray::EType::SparsedArray &&
+            (valueType == EValueType::BinaryJson || valueType == EValueType::String)) {
+            header.SetDenseEncodingVersion(settings.GetDenseEncodingVersionResolved());
+        }
+        auto size = AppendPayload(data, header, { bodies[bodyIndex++] });
+        if (size.IsFail()) {
+            return size;
+        }
+        metadata.AddKeySubColumns()->SetSize(*size);
+        paths.KeyPaths.emplace_back(columnStats.GetColumnNameString(i));
+    }
+    if (proto.OtherColumnsSize()) {
+        NKikimrArrowAccessorProto::TOthersPayloadHeader header;
+        header.SetRecordsCount(proto.GetOtherRecordsCount());
+        for (ui32 i = 0; i < otherStats.GetColumnsCount(); ++i) {
+            auto* stats = header.AddPathStats();
+            stats->SetRecordsCount(otherStats.GetColumnRecordsCount(i));
+            stats->SetRawBytes(otherStats.GetColumnSize(i));
+            metadata.AddOtherSubColumns();
+            paths.OtherPaths.emplace_back(otherStats.GetColumnNameString(i));
+        }
+        header.SetRecordIndicesSize(proto.GetOtherColumns(0).GetSize());
+        header.SetKeysSize(proto.GetOtherColumns(1).GetSize());
+        header.SetValuesSize(proto.GetOtherColumns(2).GetSize());
+        auto size = AppendPayload(data, header, { bodies[bodyIndex], bodies[bodyIndex + 1], bodies[bodyIndex + 2] });
+        if (size.IsFail()) {
+            return size;
+        }
+    }
+    return TBlobWithAdditionalAccessorData{ std::move(data),
+        std::make_shared<TSubColumnsAccessorData>(std::move(metadata), std::move(paths), true) };
+}
 
 namespace {
 
@@ -347,16 +245,6 @@ const std::optional<TPayloadRange>& TReadLayout::GetOthersReadRange() const {
     return OthersRange;
 }
 
-std::optional<ui32> TReadLayout::FindColumnIndex(const TStringBuf name) const {
-    const auto it = PathIndexes.find(std::string_view(name.data(), name.size()));
-    return it != PathIndexes.end() && it->second < KeyRanges.size() ? std::optional<ui32>(it->second) : std::nullopt;
-}
-
-std::optional<ui32> TReadLayout::FindOtherIndex(const TStringBuf name) const {
-    const auto it = PathIndexes.find(std::string_view(name.data(), name.size()));
-    return it != PathIndexes.end() && it->second >= KeyRanges.size() ? std::optional<ui32>(it->second - KeyRanges.size()) : std::nullopt;
-}
-
 TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAccessorData> metadata, const ui64 payloadSize) {
     if (!metadata || !metadata->GetPathNames()) {
         return TConclusionStatus::Fail("SubColumns V2 path names must be loaded before planning reads");
@@ -378,10 +266,11 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
     result.KeyRanges.reserve(paths.KeyPaths.size());
     THashSet<ui64> ids;
     ids.reserve(pathsCount);
-    result.PathIndexes.reserve(pathsCount);
+    THashSet<TString> names;
+    names.reserve(pathsCount);
     auto addPath = [&](const ui64 id, const TString& name) {
         return (pending ? !id : proto.GetDictionaryId() && id && ids.emplace(id).second) &&
-               result.PathIndexes.emplace(std::string_view(name.data(), name.size()), result.PathIndexes.size()).second;
+               names.emplace(name).second;
     };
     ui64 offset = 0;
     for (ui32 i = 0; i < paths.KeyPaths.size(); ++i) {
@@ -412,64 +301,6 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
         return TConclusionStatus::Fail("SubColumns V2 chunk has trailing bytes without others paths");
     }
     return result;
-}
-
-TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, const TChunkConstructionData& externalInfo,
-    std::shared_ptr<const TSubColumnsAccessorData> metadata, const TSettings& settings) {
-    auto layout = TReadLayout::Build(std::move(metadata), data.size());
-    if (layout.IsFail()) {
-        return layout;
-    }
-    const auto& paths = layout->GetPathNames();
-
-    TDictStats::TBuilder statsBuilder;
-    std::vector<std::shared_ptr<IChunkedArray>> arrays;
-    for (ui32 i = 0; i < paths.KeyPaths.size(); ++i) {
-        const auto& range = layout->GetColumnReadRange(i);
-        const TStringBuf payload(data.data() + range.Offset, range.Size);
-        auto header = TSubColumnPayloadHeader::ReadHeader(payload, range.Size, externalInfo.GetRecordsCount());
-        if (header.IsFail()) {
-            return header;
-        }
-        const auto& proto = header->Proto;
-        const auto valueType = static_cast<EValueType>(proto.GetValueType());
-        statsBuilder.Add(paths.KeyPaths[i], proto.GetRecordsCount(), proto.GetRawBytes(), header->Constructor->GetType(), valueType);
-        auto loader = std::make_shared<TColumnLoader>(externalInfo.GetDefaultSerializer(), header->Constructor,
-            arrow::field(std::string(paths.KeyPaths[i].data(), paths.KeyPaths[i].size()), GetArrowTypeForValueType(valueType)), nullptr, 0);
-        arrays.emplace_back(std::make_shared<TDeserializeChunkedArray>(externalInfo.GetRecordsCount(), std::move(loader),
-            TString(payload.data() + header->BodyRange.Offset, header->BodyRange.Size), true, header->AdditionalData));
-    }
-    TOthersData others = TOthersData::BuildEmpty();
-    if (const auto& range = layout->GetOthersReadRange()) {
-        const TStringBuf payload(data.data() + range->Offset, range->Size);
-        auto header = TOthersPayloadHeader::ReadHeader(payload, range->Size, externalInfo.GetRecordsCount(), paths.OtherPaths.size());
-        if (header.IsFail()) {
-            return header;
-        }
-        TDictStats::TBuilder otherStats;
-        for (ui32 i = 0; i < paths.OtherPaths.size(); ++i) {
-            const auto& stats = header->Proto.GetPathStats(i);
-            otherStats.Add(paths.OtherPaths[i], stats.GetRecordsCount(), stats.GetRawBytes(), IChunkedArray::EType::Array, EValueType::BinaryJson);
-        }
-        NKikimrArrowAccessorProto::TSubColumnsAccessor proto;
-        proto.SetOtherRecordsCount(header->Proto.GetRecordsCount());
-        proto.AddOtherColumns()->SetSize(header->Proto.GetRecordIndicesSize());
-        proto.AddOtherColumns()->SetSize(header->Proto.GetKeysSize());
-        proto.AddOtherColumns()->SetSize(header->Proto.GetValuesSize());
-        const auto body = header->BodyRange;
-        auto result = TConstructor::BuildOthersContainer(TStringBuf(payload.data() + body.Offset, body.Size), proto, externalInfo, false);
-        if (result.IsFail()) {
-            return result;
-        }
-        others = TOthersData(otherStats.Finish(), result.DetachResult());
-    }
-    TColumnsData columns = TColumnsData::BuildEmpty(externalInfo.GetRecordsCount());
-    if (!arrays.empty()) {
-        auto stats = statsBuilder.Finish();
-        columns = TColumnsData(stats, std::make_shared<TGeneralContainer>(stats.BuildColumnsSchema(), std::move(arrays)));
-    }
-    return std::make_shared<TSubColumnsArray>(
-        std::move(columns), std::move(others), externalInfo.GetColumnType(), externalInfo.GetRecordsCount(), settings);
 }
 
 }

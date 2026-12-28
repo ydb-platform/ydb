@@ -17,89 +17,54 @@ void TSubColumnsPartialArray::InitOthers(const TString& blob, const TChunkConstr
 
 TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialArray::GetPathAccessor(
     const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const {
-    const auto path = ResolvePath(parsedPath, !PendingPaths);
-    if (!path) {
-        YDB_LOG_ENSURE(!ResolvePath(parsedPath));
-        return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
-    }
-    YDB_LOG_ENSURE(path->HasData, {"path", path->Name});
-    const auto& stats = path->IsColumn ? Header.GetColumnStats() : OthersData->GetStats();
-    const auto index = stats.GetExactKeyIndexOptional(path->Name);
-    if (!path->IsColumn && !index) {
-        return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
-    }
-    YDB_LOG_ENSURE(index);
-    auto resolved = stats.ResolvePath(parsedPath, [index](const ui32 columnIndex) {
-        return columnIndex == *index;
+    const auto& headerStats = Header.GetColumnStats();
+    auto columnsResult = headerStats.ResolvePath(parsedPath, [this](const ui32 columnIndex) {
+        return Header.IsSubColumnsV2() || PartialColumnsData.HasColumn(columnIndex);
     });
-    if (resolved.IsFail()) {
-        return TConclusionStatus::Fail(resolved.GetErrorMessage());
+    if (columnsResult.IsFail()) {
+        return TConclusionStatus::Fail(columnsResult.GetErrorMessage());
     }
-    auto valuePath = resolved.DetachResult();
-    YDB_LOG_ENSURE(valuePath);
-    if (path->IsColumn) {
-        return std::make_shared<NSubColumns::TJsonPathAccessor>(PartialColumnsData.GetAccessorVerified(*index),
-            std::move(valuePath->RemainingPath), valuePath->ValueType);
+    auto columnsPath = columnsResult.DetachResult();
+    std::optional<NSubColumns::TDictStats::TResolvedPath> othersPath;
+    if (Header.IsSubColumnsV2() || OthersData) {
+        auto othersResult = Header.GetOtherStats().ResolvePath(parsedPath);
+        if (othersResult.IsFail()) {
+            return TConclusionStatus::Fail(othersResult.GetErrorMessage());
+        }
+        othersPath = othersResult.DetachResult();
     }
-    return OthersData->GetPathAccessor(std::move(*valuePath), recordsCount);
+    if (othersPath && (!columnsPath || !NSubColumns::TDictStats::TResolvedPath::IsBetterOrEqualMatchThan(*columnsPath, *othersPath))) {
+        YDB_LOG_ENSURE(OthersData);
+        const auto index = OthersData->GetStats().GetExactKeyIndexOptional(Header.GetOtherStats().GetColumnName(othersPath->ColumnIndex));
+        if (!index) {
+            return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
+        }
+        othersPath->ColumnIndex = *index;
+        return OthersData->GetPathAccessor(std::move(*othersPath), recordsCount);
+    }
+    if (columnsPath) {
+        YDB_LOG_ENSURE(PartialColumnsData.HasColumn(columnsPath->ColumnIndex) && columnsPath->ValueType);
+        return std::make_shared<NSubColumns::TJsonPathAccessor>(PartialColumnsData.GetAccessorVerified(columnsPath->ColumnIndex),
+            std::move(columnsPath->RemainingPath), *columnsPath->ValueType);
+    }
+    auto headerColumnsResult = Header.GetColumnStats().ResolvePath(parsedPath);
+    if (headerColumnsResult.IsFail()) {
+        return TConclusionStatus::Fail(headerColumnsResult.GetErrorMessage());
+    }
+    auto headerOthersResult = Header.GetOtherStats().ResolvePath(parsedPath);
+    if (headerOthersResult.IsFail()) {
+        return TConclusionStatus::Fail(headerOthersResult.GetErrorMessage());
+    }
+    YDB_LOG_ENSURE(!headerColumnsResult.DetachResult());
+    YDB_LOG_ENSURE(!headerOthersResult.DetachResult());
+    return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
 }
 
-std::optional<TSubColumnsPartialArray::TPath> TSubColumnsPartialArray::ResolvePath(
-    const NSubColumns::TParsedJsonPath& parsedPath, const bool onlyLoaded) const {
-    const auto& items = parsedPath.Items;
-    YDB_LOG_ENSURE(items.PathItems.size() == items.PathTypes.size());
-    const auto& columnStats = Header.GetColumnStats();
-    const auto& otherStats = Header.GetOtherStats();
-    TString name;
-    std::optional<TPath> result;
-    for (ui32 i = 0; i < items.PathItems.size(); ++i) {
-        if (items.PathTypes[i] != NYql::NJsonPath::EJsonPathItemType::MemberAccess) {
-            break;
-        }
-        NSubColumns::AppendSubcolumnName(name, items.PathItems[i]);
-        if (PendingPaths) {
-            if (const auto pending = PendingPaths->find(name); pending != PendingPaths->end()) {
-                if (!onlyLoaded) {
-                    result = TPath{ name, pending->second, false };
-                }
-                continue;
-            }
-        }
-        if (const auto index = columnStats.GetExactKeyIndexOptional(name)) {
-            const bool hasData = PartialColumnsData.HasColumn(*index);
-            if (!onlyLoaded || hasData) {
-                result = TPath{ name, true, hasData };
-            }
-        } else if ((!onlyLoaded || OthersData) && otherStats.GetExactKeyIndexOptional(name)) {
-            result = TPath{ name, false, OthersData.has_value() };
-        }
-    }
-    return result;
-}
-
-const std::shared_ptr<const TSubColumnsPartialArray::TPendingPaths>& TSubColumnsPartialArray::GetPendingPaths() const {
-    return PendingPaths;
-}
-
-std::shared_ptr<TSubColumnsPartialArray> TSubColumnsPartialArray::WithHeader(
-    const TSubColumnsHeader& header, std::shared_ptr<const TPendingPaths> pendingPaths) const {
-    TPartialColumnsData columns;
-    for (ui32 index = 0; index < Header.GetColumnStats().GetColumnsCount(); ++index) {
-        if (PartialColumnsData.HasColumn(index)) {
-            const auto mappedIndex = header.GetColumnStats().GetExactKeyIndexOptional(Header.GetColumnStats().GetColumnName(index));
-            YDB_LOG_ENSURE(mappedIndex);
-            columns.AddColumn(*mappedIndex, PartialColumnsData.GetAccessorVerified(index));
-        }
-    }
+std::shared_ptr<TSubColumnsPartialArray> TSubColumnsPartialArray::WithHeader(const TSubColumnsHeader& header) const {
     auto result = std::make_shared<TSubColumnsPartialArray>(
-        header, std::move(columns), std::optional(OthersData), GetDataType(), GetRecordsCount(), Settings, std::move(pendingPaths));
+        header, TPartialColumnsData(PartialColumnsData), std::optional(OthersData), GetDataType(), GetRecordsCount(), Settings);
     result->StoreOthersString = StoreOthersString;
     return result;
-}
-
-void TSubColumnsPartialArray::SetOthers(NSubColumns::TOthersData others) {
-    YDB_LOG_ENSURE(!OthersData);
-    OthersData = std::move(others);
 }
 
 }   // namespace NKikimr::NArrow::NAccessor

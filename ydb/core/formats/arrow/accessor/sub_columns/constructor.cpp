@@ -33,15 +33,12 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstructDefault(con
 
 TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromString(
     const TString& originalData, const TChunkConstructionData& externalInfo) const {
-    if (auto metadata = std::dynamic_pointer_cast<const TSubColumnsAccessorData>(externalInfo.GetAdditionalAccessorData())) {
-        return NV2::Deserialize(originalData, externalInfo, std::move(metadata), Settings);
-    }
-    if (auto conclusion = ValidateSettings(Settings); conclusion.IsFail()) {
-        return conclusion;
-    }
     auto headerConclusion = TSubColumnsHeader::ReadHeader(originalData, externalInfo);
     if (headerConclusion.IsFail()) {
         return headerConclusion;
+    }
+    if (auto conclusion = ValidateSettings(Settings); conclusion.IsFail() && !headerConclusion->IsSubColumnsV2()) {
+        return conclusion;
     }
     ui32 currentIndex = headerConclusion->GetHeaderSize();
     const auto& proto = headerConclusion->GetAddressesProto();
@@ -56,21 +53,26 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
         for (ui32 i = 0; i < (ui32)proto.GetKeyColumns().size(); ++i) {
             std::shared_ptr<TColumnLoader> columnLoader =
                 std::make_shared<TColumnLoader>(externalInfo.GetDefaultSerializer(),
-                    headerConclusion->GetColumnStats().GetAccessorConstructor(i, Settings.GetEncodingParams()), schema->field(i), nullptr, 0);
+                    headerConclusion->GetAccessorConstructor(i, Settings.GetEncodingParams()), schema->field(i), nullptr, 0);
             // the array outlives originalData, so it must own its slice of the blob
-            const TString columnBlob(originalData.data() + currentIndex, proto.GetKeyColumns(i).GetSize());
+            const auto range = headerConclusion->IsSubColumnsV2() ? headerConclusion->GetColumnReadRange(i)
+                                                                : TReadRange(currentIndex, proto.GetKeyColumns(i).GetSize());
+            YDB_LOG_ENSURE(ui64(range.GetOffset()) + range.GetSize() <= originalData.size());
+            const TString columnBlob(originalData.data() + range.GetOffset(), range.GetSize());
             auto additionalData = NArrow::NAccessor::BuildAdditionalAccessorData(proto.GetKeyColumns(i).GetAdditionalAccessorData());
             columns.emplace_back(std::make_shared<TDeserializeChunkedArray>(
                 externalInfo.GetRecordsCount(), columnLoader, columnBlob, true, std::move(additionalData)));
             currentIndex += proto.GetKeyColumns(i).GetSize();
         }
-        columnKeysContainer = std::make_shared<TGeneralContainer>(schema, std::move(columns));
+        columnKeysContainer = columns.empty() ? std::make_shared<TGeneralContainer>(externalInfo.GetRecordsCount())
+                                              : std::make_shared<TGeneralContainer>(schema, std::move(columns));
     }
     TOthersData otherData = TOthersData::BuildEmpty();
-    if (proto.GetOtherColumns().size() && proto.GetOtherRecordsCount()) {
-        YDB_LOG_VERIFY_OR_THROW(currentIndex < originalData.size());
+    if (proto.GetOtherColumns().size() && (proto.GetOtherRecordsCount() || headerConclusion->IsSubColumnsV2())) {
+        const auto range = headerConclusion->GetOthersReadRange();
+        YDB_LOG_ENSURE(ui64(range.GetOffset()) + range.GetSize() <= originalData.size());
         std::shared_ptr<TGeneralContainer> otherKeysContainer =
-            BuildOthersContainer(TStringBuf(originalData.data() + currentIndex, headerConclusion->GetOthersSize()), proto, externalInfo, false)
+            BuildOthersContainer(TStringBuf(originalData.data() + range.GetOffset(), range.GetSize()), proto, externalInfo, false)
                 .DetachResult();
         currentIndex += headerConclusion->GetOthersSize();
         otherData = TOthersData(headerConclusion->GetOtherStats(), otherKeysContainer);
@@ -107,7 +109,7 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstruct(
 TBlobWithAdditionalAccessorData TConstructor::DoSerializeToBlobAndMeta(
     const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const {
     const std::shared_ptr<TSubColumnsArray> arr = std::static_pointer_cast<TSubColumnsArray>(columnData);
-    return Serialize(*arr, externalInfo, Settings).DetachResult();
+    return arr->SerializeToBlobAndMeta(externalInfo, Settings);
 }
 
 TConclusion<std::shared_ptr<TGeneralContainer>> TConstructor::BuildOthersContainer(const TStringBuf data,

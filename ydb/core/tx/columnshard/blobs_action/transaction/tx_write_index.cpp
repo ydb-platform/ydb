@@ -18,9 +18,6 @@ namespace {
 
 bool PrepareAccessorData(NTable::TDatabase& database, TEvPrivate::TEvWriteIndex& event, const NKikimrConfig::TColumnShardConfig& config,
     const NOlap::NGlobalDictionary::TDictionaryIds& dictionaryIds) {
-    if (event.GetPutStatus() != NKikimrProto::OK) {
-        return true;
-    }
     const auto& changes = event.IndexChanges;
     std::vector<NOlap::TPortionAccessorConstructor*> portions;
     for (ui32 i = 0; i < changes->GetWritePortionsCount(); ++i) {

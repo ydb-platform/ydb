@@ -45,15 +45,6 @@ public:
 };
 
 class TSubColumnsPartialArray: public IChunkedArray {
-public:
-    using TPendingPaths = THashMap<TString, bool>;
-
-    struct TPath {
-        TString Name;
-        bool IsColumn;
-        bool HasData;
-    };
-
 private:
     using TBase = IChunkedArray;
     using TSubColumnsHeader = NSubColumns::TSubColumnsHeader;
@@ -62,7 +53,6 @@ private:
     std::optional<NSubColumns::TOthersData> OthersData;
     NSubColumns::TSettings Settings;
     TString StoreOthersString;
-    std::shared_ptr<const TPendingPaths> PendingPaths;
 
     virtual void DoVisitValues(const TValuesSimpleVisitor& /*visitor*/) const override {
         YDB_LOG_VERIFY_OR_THROW(false);
@@ -96,8 +86,7 @@ protected:
             others = OthersData->ApplyFilter(filter, Settings);
         }
         return std::make_shared<TSubColumnsPartialArray>(
-            Header, PartialColumnsData.ApplyFilter(filter), std::move(others), GetDataType(), filter.GetFilteredCountVerified(), Settings,
-            PendingPaths);
+            Header, PartialColumnsData.ApplyFilter(filter), std::move(others), GetDataType(), filter.GetFilteredCountVerified(), Settings);
     }
 
     virtual std::shared_ptr<IChunkedArray> DoISlice(const ui32 offset, const ui32 count) const override {
@@ -106,7 +95,7 @@ protected:
             others = OthersData->Slice(offset, count, Settings);
         }
         return std::make_shared<TSubColumnsPartialArray>(
-            Header, PartialColumnsData.Slice(offset, count), std::move(others), GetDataType(), count, Settings, PendingPaths);
+            Header, PartialColumnsData.Slice(offset, count), std::move(others), GetDataType(), count, Settings);
     }
 
 public:
@@ -145,20 +134,18 @@ public:
     TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> GetPathAccessor(
         const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const;
 
-    std::optional<TPath> ResolvePath(const NSubColumns::TParsedJsonPath& parsedPath, bool onlyLoaded = false) const;
-    const std::shared_ptr<const TPendingPaths>& GetPendingPaths() const;
-    std::shared_ptr<TSubColumnsPartialArray> WithHeader(
-        const TSubColumnsHeader& header, std::shared_ptr<const TPendingPaths> pendingPaths) const;
-    void SetOthers(NSubColumns::TOthersData others);
+    std::shared_ptr<TSubColumnsPartialArray> WithHeader(const TSubColumnsHeader& header) const;
 
     bool NeedFetch(const std::string_view colName) const {
-        const auto jsonPath = NSubColumns::ToJsonPath(colName);
-        auto pathResult = NSubColumns::ParseJsonPathAsSubcolumn(jsonPath);
+        auto pathResult = NSubColumns::ResolveBestPath(Header.GetColumnStats(), Header.GetOtherStats(), NSubColumns::ToJsonPath(colName));
         YDB_LOG_ENSURE(pathResult.IsSuccess(),
             {"column", colName},
             {"error", pathResult.GetErrorMessage()});
-        const auto path = ResolvePath(*pathResult);
-        return path && !path->HasData;
+        const auto path = pathResult.DetachResult();
+        if (path && path->IsColumn) {
+            return !PartialColumnsData.HasColumn(path->Path.ColumnIndex);
+        }
+        return path && !OthersData;
     }
 
     void AddColumn(const ui32 columnIndex, const std::shared_ptr<IChunkedArray>& arr) {
@@ -178,13 +165,12 @@ public:
 
     TSubColumnsPartialArray(const TSubColumnsHeader& header, TPartialColumnsData&& columnsData,
         std::optional<NSubColumns::TOthersData>&& othersData, const std::shared_ptr<arrow::DataType>& dataType, const ui32 recordsCount,
-        const NSubColumns::TSettings& settings, std::shared_ptr<const TPendingPaths> pendingPaths = nullptr)
+        const NSubColumns::TSettings& settings)
         : TBase(recordsCount, EType::SubColumnsPartialArray, dataType)
         , Header(header)
         , PartialColumnsData(std::move(columnsData))
         , OthersData(std::move(othersData))
         , Settings(settings)
-        , PendingPaths(std::move(pendingPaths))
     {
     }
 

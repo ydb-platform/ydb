@@ -8,7 +8,6 @@
 #include <ydb/library/conclusion/result.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
 
-#include <library/cpp/containers/absl/flat_hash_map.h>
 #include <util/generic/strbuf.h>
 #include <util/system/types.h>
 
@@ -20,10 +19,10 @@ namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 class TSettings;
 
-TConclusion<TBlobWithAdditionalAccessorData> Serialize(
-    const TSubColumnsArray& array, const TChunkConstructionData& externalInfo, const TSettings& settings);
-
 namespace NV2 {
+
+TConclusion<TBlobWithAdditionalAccessorData> Serialize(const TSubColumnsArray& array, const TSettings& settings,
+    const NKikimrArrowAccessorProto::TSubColumnsAccessor& proto, const std::vector<TString>& bodies);
 
 struct TPayloadRange {
     ui32 Offset = 0;
@@ -51,7 +50,6 @@ private:
     std::shared_ptr<const TSubColumnsAccessorData> Metadata;
     std::vector<TPayloadRange> KeyRanges;
     std::optional<TPayloadRange> OthersRange;
-    absl::flat_hash_map<std::string_view, ui32> PathIndexes;
     explicit TReadLayout(std::shared_ptr<const TSubColumnsAccessorData> metadata);
 
 public:
@@ -60,12 +58,7 @@ public:
     const TSubColumnsAccessorData::TPathNames& GetPathNames() const;
     const TPayloadRange& GetColumnReadRange(ui32 index) const;
     const std::optional<TPayloadRange>& GetOthersReadRange() const;
-    std::optional<ui32> FindColumnIndex(TStringBuf name) const;
-    std::optional<ui32> FindOtherIndex(TStringBuf name) const;
 };
-
-TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, const TChunkConstructionData& externalInfo,
-    std::shared_ptr<const TSubColumnsAccessorData> metadata, const TSettings& settings);
 
 }
 

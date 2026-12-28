@@ -12,8 +12,6 @@
 
 #include <util/string/builder.h>
 
-#include <algorithm>
-
 namespace NKikimr::NOlap {
 namespace {
 
@@ -112,7 +110,7 @@ TConclusion<bool> TDbWrapper::PrepareAccessorData(const std::vector<TPortionAcce
     return true;
 }
 
-TConclusion<bool> TDbWrapper::LoadAccessorData(const std::shared_ptr<TPortionDataAccessor>& accessor) {
+bool TDbWrapper::LoadAccessorData(const std::shared_ptr<TPortionDataAccessor>& accessor) {
     using TSubColumnsData = NArrow::NAccessor::TSubColumnsAccessorData;
     NGlobalDictionary::TDb dictionaryDb(Database);
     bool ready = true;
@@ -134,9 +132,6 @@ TConclusion<bool> TDbWrapper::LoadAccessorData(const std::shared_ptr<TPortionDat
         }
         TSubColumnsData::TPathNames names;
         if (!ids.empty()) {
-            if (!address.IsValid() || std::find(ids.begin(), ids.end(), ui64(0)) != ids.end()) {
-                return TConclusionStatus::Fail(TStringBuilder() << "Invalid SubColumns V2 dictionary reference: " << address.DebugString());
-            }
             std::vector<std::optional<TString>> values;
             if (!dictionaryDb.LoadValues(address, ids, values)) {
                 ready = false;
@@ -145,10 +140,7 @@ TConclusion<bool> TDbWrapper::LoadAccessorData(const std::shared_ptr<TPortionDat
             names.KeyPaths.reserve(proto.GetKeySubColumns().size());
             names.OtherPaths.reserve(proto.GetOtherSubColumns().size());
             for (size_t i = 0; i < ids.size(); ++i) {
-                if (!values[i]) {
-                    return TConclusionStatus::Fail(
-                        TStringBuilder() << "Global dictionary has no entity " << ids[i] << ": " << address.DebugString());
-                }
+                YDB_LOG_ENSURE(values[i], { "entityId", ids[i] }, { "dictionaryId", address.DictionaryId });
                 auto& paths = i < static_cast<size_t>(proto.GetKeySubColumns().size()) ? names.KeyPaths : names.OtherPaths;
                 paths.emplace_back(std::move(*values[i]));
             }

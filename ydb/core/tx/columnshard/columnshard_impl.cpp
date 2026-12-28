@@ -1565,7 +1565,6 @@ private:
     THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> PortionsByPath;
     TInstant StartTime;
     std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> Accessors;
-    THashMap<NOlap::TPortionAddress, TString> Errors;
 
     bool Precharge(NIceDb::TNiceDb& db) const {
         // Request pages for the whole batch before decoding any portion metadata.
@@ -1608,7 +1607,6 @@ public:
 
         // Partial metadata must not survive retries: cleanup can remove a portion between attempts.
         std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> accessors;
-        THashMap<NOlap::TPortionAddress, TString> errors;
         NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
         bool ready = true;
         TBlobGroupSelector selector(Self->Info());
@@ -1654,14 +1652,8 @@ public:
                         }
                     }
                     auto accessor = NOlap::TPortionAccessorConstructor::BuildForLoading(portion, records->CreateBuildInfo(), std::move(indexes));
-                    const auto loaded = dbWrapper.LoadAccessorData(accessor);
-                    if (loaded.IsFail()) {
-                        errors.emplace(portion->GetAddress(), loaded.GetErrorMessage());
-                    } else if (!*loaded) {
-                        ready = false;
-                    } else {
-                        accessors.emplace_back(std::move(accessor));
-                    }
+                    ready &= dbWrapper.LoadAccessorData(accessor);
+                    accessors.emplace_back(std::move(accessor));
                 }
             }
         }
@@ -1672,7 +1664,6 @@ public:
             return false;
         }
         Accessors = std::move(accessors);
-        Errors = std::move(errors);
         TDuration transactionTime = TInstant::Now() - startTransactionTime;
         TDuration totalTime = TInstant::Now() - StartTime;
         LWPROBE(TxAskPortionChunks, Self->TabletID(), transactionTime, totalTime, PortionsByPath.size());
@@ -1680,7 +1671,7 @@ public:
     }
 
     void Complete(const TActorContext& /*ctx*/) override {
-        FetchCallback->OnAccessorsFetched(std::move(Accessors), std::move(Errors));
+        FetchCallback->OnAccessorsFetched(std::move(Accessors));
     }
 
     TTxType GetTxType() const override {

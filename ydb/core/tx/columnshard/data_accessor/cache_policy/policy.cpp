@@ -15,21 +15,14 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
         const std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>> Callback;
         THashSet<TAddress> RequestedAddresses;
 
-        virtual void OnAccessorsFetched(
-            std::vector<std::shared_ptr<TPortionDataAccessor>>&& accessors, THashMap<TPortionAddress, TString>&& errors) override {
+        virtual void OnAccessorsFetched(std::vector<std::shared_ptr<TPortionDataAccessor>>&& accessors) override {
             THashMap<TAddress, TObject> objects;
             for (auto&& i : accessors) {
                 const TAddress address(OwnerActorId, i->GetPortionInfo().GetAddress());
                 YDB_LOG_ENSURE(RequestedAddresses.erase(address));
                 objects.emplace(address, std::move(i));
             }
-            THashMap<TAddress, TString> errorAddresses;
-            for (auto& [portion, error] : errors) {
-                const TAddress address(OwnerActorId, portion);
-                YDB_LOG_ENSURE(RequestedAddresses.erase(address));
-                errorAddresses.emplace(address, std::move(error));
-            }
-            Callback->OnReceiveData(OwnerActorId, std::move(objects), std::move(RequestedAddresses), std::move(errorAddresses));
+            Callback->OnReceiveData(OwnerActorId, std::move(objects), std::move(RequestedAddresses), {});
         }
 
     public:

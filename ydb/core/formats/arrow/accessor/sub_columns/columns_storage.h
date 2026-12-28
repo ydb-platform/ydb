@@ -27,8 +27,9 @@ private:
 
 public:
     std::shared_ptr<TJsonPathAccessor> GetPathAccessor(TDictStats::TResolvedPath path) const {
+        YDB_LOG_ENSURE(path.ValueType);
         return std::make_shared<TJsonPathAccessor>(
-            Records->GetColumnVerified(path.ColumnIndex), std::move(path.RemainingPath), path.ValueType);
+            Records->GetColumnVerified(path.ColumnIndex), std::move(path.RemainingPath), *path.ValueType);
     }
 
     NJson::TJsonValue DebugJson() const {

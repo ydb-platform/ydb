@@ -1,4 +1,5 @@
 #pragma once
+#include "layout.h"
 #include "stats.h"
 
 #include <ydb/core/formats/arrow/accessor/common/chunk_data.h>
@@ -23,11 +24,22 @@ private:
     TDictStats ColumnStats;
     TDictStats OtherStats;
     NKikimrArrowAccessorProto::TSubColumnsAccessor AddressesProto;
-    const ui32 HeaderSize;
+    ui32 HeaderSize;
     ui32 ColumnsSize = 0;
     ui32 OthersSize = 0;
+    std::optional<NV2::TReadLayout> Layout;
+    std::vector<std::optional<NV2::TSubColumnPayloadHeader>> ColumnPayloadHeaders;
+    std::optional<NV2::TOthersPayloadHeader> OthersPayloadHeader;
+
+    TReadRange GetPayloadBodyRange(ui32 index, bool isColumn) const;
+    const NV2::TSubColumnPayloadHeader& GetColumnPayloadHeader(ui32 index) const;
 
 public:
+    static TConclusion<TSubColumnsHeader> BuildFromMetadata(std::shared_ptr<const TSubColumnsAccessorData> metadata, ui64 payloadSize);
+    bool IsSubColumnsV2() const;
+    TConclusionStatus ReadPayloadHeader(bool isColumn, ui32 index, TStringBuf prefix, ui32 recordsCount);
+    void FinishPayloadHeaders();
+    TReadRange GetPayloadRange(ui32 index, bool isColumn) const;
 
     NJson::TJsonValue DebugJson() const {
         NJson::TJsonValue blobSizeColumns = NJson::JSON_ARRAY;
@@ -55,7 +67,7 @@ public:
     }
 
     TConstructorContainer GetAccessorConstructor(const ui32 colIndex, const TEncodingParams& encodingParams) const {
-        return ColumnStats.GetAccessorConstructor(colIndex, encodingParams);
+        return Layout ? GetColumnPayloadHeader(colIndex).Constructor : ColumnStats.GetAccessorConstructor(colIndex, encodingParams);
     }
 
     std::shared_ptr<arrow::Field> GetField(const ui32 colIndex) const {
@@ -63,6 +75,9 @@ public:
     }
 
     TReadRange GetColumnReadRange(const ui32 idx) const {
+        if (Layout) {
+            return GetPayloadBodyRange(idx, true);
+        }
         YDB_LOG_VERIFY_OR_THROW(idx < (ui32)AddressesProto.GetKeyColumns().size(),
             {"count", AddressesProto.GetKeyColumns().size()},
             {"idx", idx});
@@ -80,6 +95,9 @@ public:
     }
 
     TReadRange GetOthersReadRange() const {
+        if (Layout) {
+            return GetPayloadBodyRange(0, false);
+        }
         return TReadRange(HeaderSize + ColumnsSize, OthersSize);
     }
 

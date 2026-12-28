@@ -28,7 +28,6 @@ struct TDictionaryAddress {
     ui64 DictionaryId = 0;
 
     bool IsValid() const;
-    TString DebugString() const;
 };
 
 class TDb {

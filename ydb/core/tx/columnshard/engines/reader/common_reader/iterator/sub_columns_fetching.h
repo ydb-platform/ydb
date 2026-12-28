@@ -58,11 +58,6 @@ public:
 
 class TColumnChunkRestoreInfo {
 private:
-    struct TPathAddress {
-        ui32 Index;
-        bool IsColumn;
-    };
-
     struct TPayloadHeaderRead {
         NArrow::NAccessor::NSubColumns::NV2::TPayloadRange PayloadRange;
         TBlobRange ReadRange;
@@ -80,18 +75,10 @@ private:
     YDB_ACCESSOR_DEF(TString, SavedBlob);
     YDB_READONLY(bool, ReadingInitialized, false);
     std::map<std::pair<bool, ui32>, TPayloadHeaderRead> PayloadHeaders;
-    std::optional<NArrow::NAccessor::NSubColumns::NV2::TReadLayout> Layout;
-    std::map<ui32, NArrow::NAccessor::NSubColumns::NV2::TSubColumnPayloadHeader> ColumnHeaders;
-    std::optional<NArrow::NAccessor::NSubColumns::NV2::TOthersPayloadHeader> OthersHeader;
-
     static ui32 GetHeaderPrefetchBytes();
-    std::optional<TPathAddress> ResolvePath(const std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray>& array,
+    std::optional<NArrow::NAccessor::NSubColumns::TResolvedPathMatch> ResolvePath(
         const NArrow::NAccessor::NSubColumns::TParsedJsonPath& path) const;
-    TConclusionStatus ReadPayloadHeader(bool isColumn, ui32 index, TStringBuf prefix);
-    void UpdateHeader();
-    std::optional<NArrow::NAccessor::NSubColumns::NV2::TPayloadRange> GetReadRange(ui32 index, bool isColumn, bool bodyOnly) const;
-    std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> GetDictionaryAdditionalData(ui32 columnIndex) const;
-    TConclusion<std::shared_ptr<arrow::Array>> BuildDictionaryOnlyValues(ui32 columnIndex, ui32 localIndex, const TString& blob) const;
+    TConclusion<std::shared_ptr<arrow::Array>> BuildDictionaryOnlyValues(ui32 columnIndex, const TString& blob) const;
 
 public:
     TConclusionStatus InitMetadataReader();
@@ -124,7 +111,7 @@ public:
         const ui32 localIndex = header.GetColumnStats().GetExactKeyIndexVerified(subColumnName);
         const TString& blob = chunk.GetBlobDataVerified();
         source.GetContext()->GetCommonContext()->GetCounters().GetSubColumns()->GetColumnCounters().OnRead(blob.size());
-        auto valuesConclusion = BuildDictionaryOnlyValues(colIdx, localIndex, blob);
+        auto valuesConclusion = BuildDictionaryOnlyValues(colIdx, blob);
         if (valuesConclusion.IsFail()) {
             return TConclusionStatus::Fail(TStringBuilder() << "sub column '" << subColumnName
                                                             << "' dictionary-only restore failed: " << valuesConclusion.GetErrorMessage());
@@ -171,7 +158,12 @@ public:
     }
 
     std::optional<ui32> GetDictionaryPrefixSize(const ui32 colIndex) const {
-        const auto additionalData = GetDictionaryAdditionalData(colIndex);
+        const auto& header = PartialArray->GetHeader();
+        if (!header.GetColumnStats().HasStats(colIndex)) {
+            return std::nullopt;
+        }
+        const auto additionalData =
+            NArrow::NAccessor::BuildAdditionalAccessorData(header.GetAddressesProto().GetKeyColumns(colIndex).GetAdditionalAccessorData());
         const auto* dictData = dynamic_cast<const NArrow::NAccessor::TDictionaryAccessorData*>(additionalData.get());
         if (!dictData || !dictData->DictionaryBlobSize) {
             return std::nullopt;
@@ -191,16 +183,17 @@ public:
         if (PartialArray->HasSubColumnData(subColumnName)) {
             return false;
         }
-        const auto path = ResolvePath(PartialArray, parsedPath);
+        const auto path = ResolvePath(parsedPath);
         if (!path || !path->IsColumn) {
             return false;
         }
-        const auto body = GetReadRange(path->Index, true, true);
-        if (!body) {
+        const auto& header = PartialArray->GetHeader();
+        const ui32 index = path->Path.ColumnIndex;
+        if (!header.GetColumnStats().HasStats(index)) {
             return std::nullopt;
         }
-        const auto prefix = GetDictionaryPrefixSize(path->Index);
-        return prefix && *prefix <= body->Size;
+        const auto prefix = GetDictionaryPrefixSize(index);
+        return prefix && *prefix <= header.GetColumnReadRange(index).GetSize();
     }
 
     void InitReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
@@ -211,25 +204,24 @@ public:
             if (PartialArray->HasSubColumnData(subColumns[i])) {
                 continue;
             }
-            const auto path = ResolvePath(PartialArray, parsedPaths[i]);
+            const auto path = ResolvePath(parsedPaths[i]);
             if (path && path->IsColumn) {
-                const ui32 index = path->Index;
+                const ui32 index = path->Path.ColumnIndex;
                 if (Chunks.contains(index)) {
                     continue;
                 }
-                const auto body = GetReadRange(index, true, dictionaryOnly);
-                YDB_LOG_ENSURE(body);
+                const auto& header = PartialArray->GetHeader();
+                const auto body = dictionaryOnly ? header.GetColumnReadRange(index) : header.GetPayloadRange(index, true);
                 auto prefix = dictionaryOnly ? GetDictionaryPrefixSize(index) : std::nullopt;
-                if (prefix && *prefix > body->Size) {
+                if (prefix && *prefix > body.GetSize()) {
                     prefix.reset();
                 }
-                const auto range = FullChunkRange.BuildSubset(body->Offset, prefix.value_or(body->Size));
+                const auto range = FullChunkRange.BuildSubset(body.GetOffset(), prefix.value_or(body.GetSize()));
                 reading->AddRange(range);
                 AddFetchData(range, index, prefix.has_value());
             } else if (path && !PartialArray->HasOthers() && !OthersReadData && !OthersBlobs) {
-                const auto body = GetReadRange(0, false, false);
-                YDB_LOG_ENSURE(body);
-                OthersReadData = FullChunkRange.BuildSubset(body->Offset, body->Size);
+                const auto body = PartialArray->GetHeader().GetPayloadRange(0, false);
+                OthersReadData = FullChunkRange.BuildSubset(body.GetOffset(), body.GetSize());
                 reading->AddRange(*OthersReadData);
             }
         }

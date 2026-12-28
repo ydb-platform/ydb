@@ -60,13 +60,18 @@ TDictStats TDictStats::Merge(const std::vector<TDictStats>& stats, const TSettin
     return builder.Finish();
 }
 
+bool TDictStats::HasStats(const ui32 index) const {
+    YDB_LOG_ENSURE(index < DataRecordsCount->length());
+    return DataRecordsCount->IsValid(index);
+}
+
 ui32 TDictStats::GetColumnRecordsCount(const ui32 index) const {
-    YDB_LOG_VERIFY_OR_THROW(index < DataRecordsCount->length());
+    YDB_LOG_ENSURE(index < DataRecordsCount->length() && DataRecordsCount->IsValid(index));
     return DataRecordsCount->Value(index);
 }
 
 ui32 TDictStats::GetColumnSize(const ui32 index) const {
-    YDB_LOG_VERIFY_OR_THROW(index < DataSize->length());
+    YDB_LOG_ENSURE(index < DataSize->length() && DataSize->IsValid(index));
     return DataSize->Value(index);
 }
 
@@ -151,6 +156,7 @@ TDictStats TDictStats::DeserializeFromBlob(const TString& blob) {
 }
 
 TString TDictStats::SerializeAsString(const std::shared_ptr<NSerialization::ISerializer>& serializer) const {
+    YDB_LOG_ENSURE(!DataRecordsCount->null_count() && !DataSize->null_count() && !AccessorType->null_count() && !ValueType->null_count());
     if (serializer) {
         YDB_LOG_VERIFY_OR_THROW(serializer);
         return serializer->SerializePayload(Original);
@@ -160,12 +166,12 @@ TString TDictStats::SerializeAsString(const std::shared_ptr<NSerialization::ISer
 }
 
 IChunkedArray::EType TDictStats::GetAccessorType(const ui32 columnIndex) const {
-    YDB_LOG_VERIFY_OR_THROW(columnIndex < AccessorType->length());
+    YDB_LOG_ENSURE(columnIndex < AccessorType->length() && AccessorType->IsValid(columnIndex));
     return (IChunkedArray::EType)AccessorType->Value(columnIndex);
 }
 
 EValueType TDictStats::GetValueType(const ui32 columnIndex) const {
-    YDB_LOG_VERIFY_OR_THROW(columnIndex < ValueType->length());
+    YDB_LOG_ENSURE(columnIndex < ValueType->length() && ValueType->IsValid(columnIndex));
     return (EValueType)ValueType->Value(columnIndex);
 }
 
@@ -182,6 +188,16 @@ TDictStats::TBuilder::TBuilder() {
     DataSize = static_cast<arrow::UInt32Builder*>(Builders[2].get());
     AccessorType = static_cast<arrow::UInt8Builder*>(Builders[3].get());
     ValueType = static_cast<arrow::UInt8Builder*>(Builders[4].get());
+}
+
+void TDictStats::TBuilder::AddName(const TString& name) {
+    YDB_LOG_ENSURE(!LastKeyName || *LastKeyName < name);
+    LastKeyName = name;
+    TStatusValidator::ValidateOrThrow(Names->Append(name.data(), name.size()));
+    for (ui32 i = 1; i < Builders.size(); ++i) {
+        TStatusValidator::ValidateOrThrow(Builders[i]->AppendNull());
+    }
+    ++RecordsCount;
 }
 
 void TDictStats::TBuilder::Add(const TString& name, const ui32 recordsCount, const ui32 dataSize, const IChunkedArray::EType accessorType,

@@ -160,7 +160,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto action = std::make_shared<TTestReadingAction>();
         first.InitReading(action, { R"("z")" }, { Parse("$.z") }, false);
         UNIT_ASSERT(!first.HasPendingHeaders());
-        UNIT_ASSERT_VALUES_EQUAL(first.GetPartialArray()->GetHeader().GetColumnStats().GetColumnsCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetPartialArray()->GetHeader().GetColumnStats().GetColumnsCount(), 3);
         fixture.ReadBody(first, action, firstPayload);
         const auto original = first.GetPartialArray();
         UNIT_ASSERT(!original->HasSubColumnData(R"("a")"));
@@ -183,7 +183,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         fixture.ReadBody(next, action, secondPayload, bodyFilter);
         const auto result = next.GetPartialArray();
         UNIT_ASSERT_VALUES_EQUAL(result->GetHeader().GetColumnStats().GetColumnNameString(0), R"("a")");
-        UNIT_ASSERT_VALUES_EQUAL(result->GetHeader().GetColumnStats().GetColumnNameString(1), R"("z")");
+        UNIT_ASSERT_VALUES_EQUAL(result->GetHeader().GetColumnStats().GetColumnNameString(2), R"("z")");
         CheckValues(result, "$.a", { "6" });
         CheckValues(result, "$.z", { "3" });
         UNIT_ASSERT(!original->HasSubColumnData(R"("a")"));
@@ -241,9 +241,9 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         }
         const auto stats = statsBuilder.Finish();
         auto partial = std::make_shared<NArrow::NAccessor::TSubColumnsPartialArray>(
-            NSubColumns::TSubColumnsHeader(NSubColumns::TDictStats::BuildEmpty(), stats, NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0), 3,
-            arrow::binary(), NSubColumns::TSettings());
-        partial->SetOthers(others.Finish(NSubColumns::TOthersData::TFinishContext(stats)));
+            NSubColumns::TSubColumnsHeader(NSubColumns::TDictStats::BuildEmpty(), NSubColumns::TDictStats(stats),
+                NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0), NArrow::NAccessor::TPartialColumnsData(),
+            others.Finish(NSubColumns::TOthersData::TFinishContext(stats)), arrow::binary(), 3, NSubColumns::TSettings());
         auto filter = NArrow::TColumnFilter::BuildAllowFilter();
         filter.Add(false, 2);
         filter.Add(true, 1);

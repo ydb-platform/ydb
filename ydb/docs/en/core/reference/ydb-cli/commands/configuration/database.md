@@ -1,10 +1,10 @@
 # Database configuration
 
-Administrators can use `admin database config` to override cluster settings for a single database. For example, they can shorten the query compilation timeout for one database without affecting the others. These overrides are stored in a separate YAML document, `DatabaseConfig`. You can [save it to a file](#fetch) and [restore it from a file](#replace) without changing the cluster configuration.
+Administrators can use `admin database config` to override cluster settings for a single database. For example, they can shorten the query compilation timeout for one database without affecting the others. These overrides are stored in a separate YAML document, `DatabaseConfig`. You can save and restore this document without changing the cluster configuration.
 
-{% note info "Choosing the right command" %}
+{% note info "Before changing the configuration" %}
 
-For routine administration, use dedicated commands. For example, use [`ALTER DATABASE`](../../../../yql/reference/syntax/alter_database/settings.md) to limit the number of schema objects and [`admin database quotas set`](../admin-database.md#quotas-set) to set data size quotas. Use the low-level `admin database config` commands when you need to work with the database’s entire YAML document.
+The [`fetch`](#fetch) command returns the stored `DatabaseConfig` without settings inherited from the cluster. The [`replace`](#replace) command replaces the entire document, even when you change only one setting. If a dedicated command is available for that setting, use it instead.
 
 {% endnote %}
 

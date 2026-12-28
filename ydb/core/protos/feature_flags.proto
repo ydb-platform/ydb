@@ -589,7 +589,10 @@ message TFeatureFlags {
     // in partitions instead of plain round-robin.
     optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
 
+    // Persist the accepted 3x3 mirror-3-dc configuration and the metadata sync checkpoint.
+    optional bool EnableVDiskGroupConfigPersistence = 448 [default = false, (RequireRestart) = true];
+
     // Enable only after all DataShards support retryable immediate and volatile commits.
     // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
-    optional bool EnableCommitRetry = 448 [default = false];
+    optional bool EnableCommitRetry = 449 [default = false];
 }

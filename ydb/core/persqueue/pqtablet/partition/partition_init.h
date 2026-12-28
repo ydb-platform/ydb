@@ -133,7 +133,7 @@ public:
     void Execute(const TActorContext& ctx) override;
     void Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext& ctx) override;
 private:
-    void LoadMeta(const NKikimrClient::TResponse& kvResponse);
+    bool LoadMeta(const NKikimrClient::TResponse& kvResponse);
 };
 
 class TInitInfoRangeStep: public TBaseKVStep {
@@ -154,7 +154,7 @@ public:
     void Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext& ctx) override;
 
 private:
-    void FillBlobsMetaData(const TActorContext& ctx);
+    bool FillBlobsMetaData(const TActorContext& ctx);
     void FormHeadAndProceed();
     void NormalizeOffsetsForEmptyData();
 

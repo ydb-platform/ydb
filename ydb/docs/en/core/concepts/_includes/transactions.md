@@ -92,7 +92,7 @@ An [MVCC snapshot](../query_execution/mvcc.md) determines which versions of the 
 
 If a table's schema version changes between two accesses in the same transaction, {{ ydb-short-name }} aborts the transaction on the second access with [`ABORTED`](../../reference/ydb-sdk/ydb-status-codes.md#aborted) and reports `Scheme changed for ... during transaction execution.` This can happen even if the query does not use the affected column. The same applies if the table is dropped and recreated under the same name. If the second query refers to a dropped column, it may fail to compile before the schema check.
 
-Before changing a table's schema, let transactions that rely on its current schema finish.
+If the transaction returns `ABORTED`, retry the entire transaction.
 
 ### Implicit transactions {#implicit}
 

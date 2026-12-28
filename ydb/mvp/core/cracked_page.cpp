@@ -12,17 +12,15 @@ namespace NMVP {
 namespace {
 
 bool HasExplicitPort(TStringBuf address) {
-    const size_t firstColon = address.find(':');
-    if (firstColon == TStringBuf::npos) {
+    TStringBuf host;
+    TStringBuf port;
+    if (!address.TryRSplit(':', host, port)) {
         return false;
     }
-    const size_t lastColon = address.rfind(':');
-    if (firstColon == lastColon) {
-        return true; // hostname:port
+    if (!host.Contains(':')) {
+        return true;
     }
-    // IPv6 colons belong to the hostname; a port follows the closing bracket.
-    const size_t closingBracket = address.rfind(']');
-    return closingBracket != TStringBuf::npos && closingBracket < lastColon;
+    return host.Contains(']') && !port.Contains(']');
 }
 
 } // namespace

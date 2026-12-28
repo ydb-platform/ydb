@@ -933,7 +933,7 @@ public:
 private:
     void Handle(TEvDataShard::TEvPeriodicTableStats::TPtr& ev, const TActorContext& ctx) {
         ev->Get();
-        ctx.Send(SelfActorId, new TEvPrivate::TEvPeriodicTableStatsParsed(std::move(ev)));
+        ctx.Send(SelfActorId, NActors::NewEvent<TEvPrivate::TEvPeriodicTableStatsParsed>(std::move(ev)));
     }
 
     const TActorId SelfActorId;
@@ -1041,7 +1041,7 @@ void TSchemeShard::ScheduleTableStatsBatch(const TActorContext& ctx) {
             {"tableStatsQueueSize", TableStatsQueue.Size()},
         );
 
-        ctx.Schedule(delay, new TEvPrivate::TEvPersistTableStats());
+        ctx.Schedule(delay, NActors::NewEvent<TEvPrivate::TEvPersistTableStats>());
         TableStatsBatchScheduled = true;
     }
 }
@@ -1271,7 +1271,7 @@ void TSchemeShard::ScheduleSplitMergeRevisit(const TActorContext& ctx) {
         return;
     }
     SplitMergeRevisitScheduled = true;
-    ctx.Send(SelfId(), new TEvPrivate::TEvRevisitSplitMerge());
+    ctx.Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRevisitSplitMerge>());
 }
 
 class TTxRevisitSplitMerge: public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {

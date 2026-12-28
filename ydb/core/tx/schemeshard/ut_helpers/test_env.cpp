@@ -1114,7 +1114,7 @@ void NSchemeShardUT_Private::TTestEnv::WaitForExtSubdomainCleanup(NActors::TTest
 
 void NSchemeShardUT_Private::TTestEnv::SimulateSleep(NActors::TTestActorRuntime &runtime, TDuration duration) {
     auto sender = runtime.AllocateEdgeActor();
-    runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
+    runtime.Schedule(IEventHandle::New(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
     runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
 }
 

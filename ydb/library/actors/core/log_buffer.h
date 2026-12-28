@@ -8,7 +8,6 @@
 
 namespace NActors {
 class TLogBuffer {
-    static const size_t LOG_STRUCTURE_BYTES = sizeof(NLog::TEvLog);
     static const ui16 LOG_PRIORITIES_NUMBER = 9;
     
     ILoggerMetrics &Metrics;

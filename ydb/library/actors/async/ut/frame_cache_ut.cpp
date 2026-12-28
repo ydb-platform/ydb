@@ -526,14 +526,14 @@ Y_UNIT_TEST_SUITE(AsyncFrameCache) {
         void* root = f.Counts.Root;
         void* child = f.Counts.Child;
         UNIT_ASSERT(root && child && root != child);
-        f.Actor.Receive(new TEvents::TEvWakeup);
+        f.Actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.Value, 42);
         const auto allocations = f.Cache.GetStats().HeapAllocations;
         f.Actor.RunSync([&] { f.Self->Root(); });
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.Root, root);
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.Child, child);
         UNIT_ASSERT_VALUES_EQUAL(f.Cache.GetStats().HeapAllocations, allocations);
-        f.Actor.Receive(new TEvents::TEvWakeup);
+        f.Actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.Finished, 2);
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.RootDestroyed, 2);
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.ChildDestroyed, 2);
@@ -544,7 +544,7 @@ Y_UNIT_TEST_SUITE(AsyncFrameCache) {
         f.Actor.RunSync([&] { f.Self->Root(); });
         UNIT_ASSERT_VALUES_EQUAL(f.Cache.GetStats().HeapAllocations, 2);
         UNIT_ASSERT_VALUES_EQUAL(f.Cache.GetStats().CachedBytes, 0);
-        f.Actor.Receive(new TEvents::TEvWakeup);
+        f.Actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.Finished, 1);
     }
 
@@ -587,7 +587,7 @@ Y_UNIT_TEST_SUITE(AsyncFrameCache) {
     Y_UNIT_TEST(NestedExceptionReturnsBothFrames) {
         TFixture f;
         f.Actor.RunSync([&] { f.Self->Root(false, true); });
-        f.Actor.Receive(new TEvents::TEvWakeup);
+        f.Actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.Caught, 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.RootDestroyed, 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Counts.ChildDestroyed, 1);

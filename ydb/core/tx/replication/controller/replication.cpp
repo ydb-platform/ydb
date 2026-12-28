@@ -275,7 +275,7 @@ class TReplication::TImpl: public TLagProvider {
         if (!SchemaRoundRequested && monotonic < NextSchemaRound) {
             if (!SchemaRoundScheduled) {
                 SchemaRoundScheduled = true;
-                ctx.Schedule(NextSchemaRound - monotonic, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
+                ctx.Schedule(NextSchemaRound - monotonic, NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(ReplicationId));
             }
             return;
         }
@@ -351,12 +351,11 @@ class TReplication::TImpl: public TLagProvider {
     }
 
 public:
-    template <typename T, typename D>
-    explicit TImpl(ui64 id, const TPathId& pathId, T&& config, D&& database)
+    explicit TImpl(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
         : ReplicationId(id)
         , PathId(pathId)
-        , Config(std::forward<T>(config))
-        , Database(std::forward<D>(database))
+        , Config(std::move(config))
+        , Database(std::move(database))
     {
     }
 
@@ -737,7 +736,7 @@ private:
 }; // TImpl
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, config, database))
+    : TReplication(id, pathId, NKikimrReplication::TReplicationConfig(config), TString(database))
 {
 }
 
@@ -753,7 +752,7 @@ static auto ParseConfig(const TString& config) {
 }
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, ParseConfig(config), database))
+    : TReplication(id, pathId, ParseConfig(config), TString(database))
 {
 }
 

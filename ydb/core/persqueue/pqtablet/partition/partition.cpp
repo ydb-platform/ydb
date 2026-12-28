@@ -1660,17 +1660,6 @@ TInstant TPartition::GetWriteTimeEstimate(ui64 offset, bool firstUnreadMessage) 
 }
 
 
-void TPartition::Handle(TEvPQ::TEvUpdateWriteTimestamp::TPtr& ev, const TActorContext& ctx) {
-    TInstant timestamp = TInstant::MilliSeconds(ev->Get()->WriteTimestamp);
-    if (WriteTimestampEstimate > timestamp) {
-        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
-            TStringBuilder() << "too big timestamp: " << timestamp << " known " << WriteTimestampEstimate);
-        return;
-    }
-    WriteTimestampEstimate = timestamp;
-    ReplyOk(ctx, ev->Get()->Cookie);
-}
-
 void TPartition::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TActorContext& ctx)
 {
     NKikimrPQ::TEvProposeTransaction& event = *ev->Get()->MutableRecord();

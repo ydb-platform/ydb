@@ -9,6 +9,7 @@
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <yql/essentials/core/dq_integration/yql_dq_integration.h>
 #include <ydb/library/yql/dq/comp_nodes/type_utils.h>
+#include <ydb/library/yql/dq/comp_nodes/dq_hash_set_spilling.h>
 #include <ydb/library/yql/dq/type_ann/dq_native_aggregation.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
@@ -23,6 +24,25 @@ using namespace NYql::NNodes;
 using namespace NKikimr::NMiniKQL;
 
 namespace {
+
+bool CanSpillHashAggregateState(const TExprNode& init) {
+    if (init.GetTypeAnn()->IsPersistable()) {
+        return true;
+    }
+    for (ui32 i = 1; i < init.ChildrenSize(); ++i) {
+        const TTypeAnnotationNode* type = init.Child(i)->GetTypeAnn();
+        if (type->IsPersistable()) {
+            continue;
+        }
+        if (type->GetKind() == ETypeAnnotationKind::Optional) {
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        }
+        if (type->GetKind() != ETypeAnnotationKind::Resource || !IsDqHashSetResource(type->Cast<TResourceExprType>()->GetTag())) {
+            return false;
+        }
+    }
+    return true;
+}
 
 TVector<TKqpTableColumn> GetKqpColumns(const TKikimrTableMetadata& table, const TVector<TStringBuf>& columnNames,
     bool allowSystemColumns)
@@ -533,9 +553,7 @@ TIntrusivePtr<IMkqlCallableCompiler> CreateKqlCompiler(const TKqlCompileContext&
             return MkqlBuildWideLambda(*node.Child(5U), buildCtx, keys);
         };
         if (isAggregate) {
-            const auto initLambda = node.Child(3U);
-            const bool isStatePersistable = initLambda->GetTypeAnn()->IsPersistable();
-            return ctx.PgmBuilder().DqHashAggregate(flow, isStatePersistable, keyExtractor, init, update, finish, native);
+            return ctx.PgmBuilder().DqHashAggregate(flow, CanSpillHashAggregateState(*node.Child(3U)), keyExtractor, init, update, finish, native);
         } else {
             return ctx.PgmBuilder().DqHashCombine(flow, memLimit, keyExtractor, init, update, finish, native);
         }

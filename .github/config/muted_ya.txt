@@ -48,6 +48,7 @@ ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGeneri
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.InnerProductMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.ManhattanMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.MatchesGenericAndFallsBack
+ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.SharedVolatileBindingsUseExplicitFrontendFallback+CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapScanCleanup.OrphanedScanKeepsItsPortions
 ydb/core/kqp/ut/olap KqpOlapSysView.StatsSysViewTierNameAfterIndexChanges
@@ -90,6 +91,7 @@ ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large unittest.sole chunk
 ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperations
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.ShouldRemoveDroppedIndexTargetWhenReplicationResumesBeforeItsDropCompletes
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.Concurrent
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAndRecreateKeepsOnlyNewMessages
 ydb/core/tx/schemeshard/ut_subdomain TSchemeShardSubDomainTest.LS
 ydb/library/query_actor/ut QueryActorTest.StreamQuery
@@ -103,6 +105,7 @@ ydb/public/sdk/cpp/src/client/topic/ut ReaderMetrics.StopPublishesWhatWasRecorde
 ydb/public/sdk/cpp/src/client/topic/ut TResetOffsetSdkTests.ResetLatestAllPartitionsCommitted
 ydb/public/sdk/cpp/src/client/topic/ut TopicDurationHistogram.FinalPassTakesSamplesRecordedBehindAWaitingBatch
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
+ydb/public/sdk/cpp/src/client/topic/ut WriteSessionConnect.CompressionDoesNotLeakClientExecutorThreads
 ydb/public/sdk/cpp/src/client/topic/ut unittest.[*/*] chunk
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut Describe.DescribePartitionPermissions
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TopicDurationHistogram.FinalPassTakesSamplesRecordedBehindAWaitingBatch

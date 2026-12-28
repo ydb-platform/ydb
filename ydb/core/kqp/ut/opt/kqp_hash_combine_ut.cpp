@@ -458,15 +458,17 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
         }
 
         const auto* params = AS_VALUE(TTupleLiteral, call.GetInput(OperatorParams));
+        UNIT_ASSERT_C(params->GetValuesCount() >= 1, name);
+        const auto version = params->GetValuesCount() > NativeDescriptorVersion ?
+            AS_VALUE(TDataLiteral, params->GetValue(NativeDescriptorVersion))->AsValue().Get<ui32>() : 0;
         const auto states = AS_VALUE(TTupleLiteral, call.GetInput(StateArgs))->GetValuesCount();
         TOperator op{states, {}, call.GetType()->GetName() == "DqHashCombine"};
         if (call.GetInputsCount() == 11) {
-            UNIT_ASSERT_VALUES_EQUAL_C(params->GetValuesCount(), 1, name);
+            UNIT_ASSERT_VALUES_EQUAL_C(version, 0, name);
             return op;
         }
 
-        UNIT_ASSERT_VALUES_EQUAL_C(params->GetValuesCount(), 2, name);
-        UNIT_ASSERT_VALUES_EQUAL_C(AS_VALUE(TDataLiteral, params->GetValue(NativeDescriptorVersion))->AsValue().Get<ui32>(), 1, name);
+        UNIT_ASSERT_VALUES_EQUAL_C(version, 1, name);
         const auto* descriptors = AS_VALUE(TTupleLiteral, call.GetInput(NativeDescriptors));
         UNIT_ASSERT_C(descriptors->GetValuesCount(), name);
         for (ui32 i = 0; i < descriptors->GetValuesCount(); ++i) {

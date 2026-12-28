@@ -256,7 +256,7 @@ Y_UNIT_TEST_SUITE(CachingDnsResolver) {
         }
 
         void Sleep(TDuration duration) {
-            Schedule(IEventHandle::Create(Sleeper, Sleeper, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
+            Schedule(IEventHandle::New(Sleeper, Sleeper, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
             GrabEdgeEventRethrow<TEvents::TEvWakeup>(Sleeper);
         }
 
@@ -272,11 +272,11 @@ Y_UNIT_TEST_SUITE(CachingDnsResolver) {
         }
 
         void SendGetHostByName(const TActorId& sender, const TString& name, int family = AF_UNSPEC) {
-            Send(IEventHandle::Create(Resolver, sender, NActors::NewEvent<TEvDns::TEvGetHostByName>(name, family)), 0, true);
+            Send(IEventHandle::New(Resolver, sender, NActors::NewEvent<TEvDns::TEvGetHostByName>(name, family)), 0, true);
         }
 
         void SendGetAddr(const TActorId& sender, const TString& name, int family = AF_UNSPEC) {
-            Send(IEventHandle::Create(Resolver, sender, NActors::NewEvent<TEvDns::TEvGetAddr>(name, family)), 0, true);
+            Send(IEventHandle::New(Resolver, sender, NActors::NewEvent<TEvDns::TEvGetAddr>(name, family)), 0, true);
         }
 
         TEvDns::TEvGetHostByNameResult::TPtr WaitGetHostByName(const TActorId& sender) {

@@ -144,7 +144,7 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
                 // A stopped reader awaits its pending create response. Complete
                 // teardown only, without delivering the held SDK request.
                 Runtime.Send(new IEventHandle(reader, Edge, new TEvents::TEvPoison()));
-                Runtime.Send(IEventHandle::Create(reader, proxy, NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderResponse>(TActorId{})));
+                Runtime.Send(IEventHandle::New(reader, proxy, NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderResponse>(TActorId{})));
             }
             Blocked.clear();
             Blocked.Stop();
@@ -505,7 +505,7 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
         UNIT_ASSERT_C(!serverReadSessions.empty(), "source read session was not registered on the server");
         for (const auto& actor : serverReadSessions) {
             if (runtime.FindActor(actor)) {
-                runtime.Send(IEventHandle::Create(actor, edge, NActors::NewEvent<NGRpcProxy::V1::TEvPQProxy::TEvDone>()));
+                runtime.Send(IEventHandle::New(actor, edge, NActors::NewEvent<NGRpcProxy::V1::TEvPQProxy::TEvDone>()));
             }
         }
         runtime.WaitFor("server read sessions stopped", [&] {
@@ -674,13 +674,13 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         auto create = runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvCreateTopicReaderRequest>(ydbProxy);
         const auto firstReader = create->Sender;
-        runtime.Send(IEventHandle::Create(firstReader, ydbProxy,
+        runtime.Send(IEventHandle::New(firstReader, ydbProxy,
             NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderResponse>(firstReadSession)));
-        runtime.Send(IEventHandle::Create(firstReader, firstReadSession,
+        runtime.Send(IEventHandle::New(firstReader, firstReadSession,
             NActors::NewEvent<TEvYdbProxy::TEvStartTopicReadingSession>("first", 0, std::nullopt)));
         runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvReadTopicRequest>(firstReadSession);
 
-        runtime.Send(IEventHandle::Create(firstReader, firstReadSession,
+        runtime.Send(IEventHandle::New(firstReader, firstReadSession,
             NActors::NewEvent<TEvYdbProxy::TEvReadTopicResponse>(0, TVector<TTopicMessage>{
                 TTopicMessage(0, "old-schema"),
                 TTopicMessage(1, "schema"),
@@ -692,21 +692,21 @@ Y_UNIT_TEST_SUITE(Worker) {
         auto commit = runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvCommitOffsetRequest>(ydbProxy);
         UNIT_ASSERT_VALUES_EQUAL(std::get<3>(commit->Get()->GetArgs()), 1);
 
-        runtime.Send(IEventHandle::Create(firstReader, firstReadSession,
+        runtime.Send(IEventHandle::New(firstReader, firstReadSession,
             NActors::NewEvent<TEvYdbProxy::TEvTopicReaderGone>(
                 NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, {}))));
 
         create = runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvCreateTopicReaderRequest>(ydbProxy);
         const auto replacementReader = create->Sender;
         UNIT_ASSERT_VALUES_UNEQUAL(replacementReader, firstReader);
-        runtime.Send(IEventHandle::Create(replacementReader, ydbProxy,
+        runtime.Send(IEventHandle::New(replacementReader, ydbProxy,
             NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderResponse>(replacementReadSession)));
-        runtime.Send(IEventHandle::Create(replacementReader, replacementReadSession,
+        runtime.Send(IEventHandle::New(replacementReader, replacementReadSession,
             NActors::NewEvent<TEvYdbProxy::TEvStartTopicReadingSession>("replacement", 0, std::nullopt)));
 
         commit = runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvCommitOffsetRequest>(ydbProxy);
         UNIT_ASSERT_VALUES_EQUAL(std::get<3>(commit->Get()->GetArgs()), 1);
-        runtime.Send(IEventHandle::Create(replacementReader, ydbProxy,
+        runtime.Send(IEventHandle::New(replacementReader, ydbProxy,
             NActors::NewEvent<TEvYdbProxy::TEvCommitOffsetResponse>(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}))));
         runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvCommitOffsetRequest>(replacementReadSession);
@@ -727,7 +727,7 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         commit = runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvCommitOffsetRequest>(ydbProxy);
         UNIT_ASSERT_VALUES_EQUAL(std::get<3>(commit->Get()->GetArgs()), 2);
-        runtime.Send(IEventHandle::Create(replacementReader, ydbProxy,
+        runtime.Send(IEventHandle::New(replacementReader, ydbProxy,
             NActors::NewEvent<TEvYdbProxy::TEvCommitOffsetResponse>(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}))));
         runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvCommitOffsetRequest>(replacementReadSession);
@@ -746,7 +746,7 @@ Y_UNIT_TEST_SUITE(Worker) {
         UNIT_ASSERT_VALUES_EQUAL(data->Get()->Records.front().GetOffset(), 2);
         runtime.GrabEdgeEventRethrow<TEvYdbProxy::TEvReadTopicRequest>(replacementReadSession);
 
-        runtime.Send(IEventHandle::Create(replacementReader, replacementReadSession,
+        runtime.Send(IEventHandle::New(replacementReader, replacementReadSession,
             NActors::NewEvent<TEvYdbProxy::TEvReadTopicResponse>(0, TVector<TTopicMessage>{
                 TTopicMessage(0, "old-schema"),
                 TTopicMessage(1, "schema"),
@@ -865,31 +865,31 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(edge);
         const auto reader = latestReader;
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
             TTopicMessage(0, "first"),
             TTopicMessage(1, "second"),
             TTopicMessage(2, "third"),
         })));
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvData>(edge);
 
-        runtime.Send(IEventHandle::Create(worker, reader,
+        runtime.Send(IEventHandle::New(worker, reader,
             NActors::NewEvent<TEvWorker::TEvGone>(TEvWorker::TEvGone::UNAVAILABLE)));
         auto replacementHandshake = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         const auto replacementReader = latestReader;
         UNIT_ASSERT_VALUES_EQUAL(readerGeneration, 2);
         UNIT_ASSERT_VALUES_EQUAL(replacementHandshake->Sender, replacementReader);
 
-        runtime.Send(IEventHandle::Create(latestWriter, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        runtime.Send(IEventHandle::New(latestWriter, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvStatus>(edge);
 
-        runtime.Send(IEventHandle::Create(replacementReader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        runtime.Send(IEventHandle::New(replacementReader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         auto checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Sender, replacementReader);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 3);
-        runtime.Send(IEventHandle::Create(worker, replacementReader,
+        runtime.Send(IEventHandle::New(worker, replacementReader,
             NActors::NewEvent<TEvWorker::TEvCommitResult>(3)));
 
-        runtime.Send(IEventHandle::Create(worker, replacementReader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
+        runtime.Send(IEventHandle::New(worker, replacementReader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
             TTopicMessage(0, "first"),
             TTopicMessage(1, "second"),
             TTopicMessage(2, "third"),
@@ -977,21 +977,21 @@ Y_UNIT_TEST_SUITE(Worker) {
         auto readerReady = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         const auto reader = readerReady->Sender;
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(edge);
-        runtime.Send(IEventHandle::Create(reader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        runtime.Send(IEventHandle::New(reader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
 
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
             TTopicMessage(100, R"({})")
         })));
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvGone>(TEvWorker::TEvGone::UNAVAILABLE)));
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvGone>(TEvWorker::TEvGone::UNAVAILABLE)));
         auto replacementReady = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         const auto replacementReader = replacementReady->Sender;
-        runtime.Send(IEventHandle::Create(replacementReader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        runtime.Send(IEventHandle::New(replacementReader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         auto retriedCheckpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
         UNIT_ASSERT_VALUES_EQUAL(retriedCheckpoint->Get()->Offset, 100);
-        runtime.Send(IEventHandle::Create(worker, replacementReader, NActors::NewEvent<TEvWorker::TEvCommitResult>(100)));
+        runtime.Send(IEventHandle::New(worker, replacementReader, NActors::NewEvent<TEvWorker::TEvCommitResult>(100)));
         runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
 
         auto applied = MakeHolder<TEvService::TEvSchemaChangeResult>();
@@ -1104,13 +1104,13 @@ Y_UNIT_TEST_SUITE(Worker) {
         const auto reader = ready->Sender;
         auto poll = runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(edge);
         UNIT_ASSERT_VALUES_EQUAL(poll->Sender, reader);
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
             TTopicMessage(42, R"({\"tableChanges\":[]})")
         })));
 
         auto checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 42);
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(42)));
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(42)));
 
         auto report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(!report->Get()->Record.GetApplied());
@@ -1138,7 +1138,7 @@ Y_UNIT_TEST_SUITE(Worker) {
         checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge, TDuration::Seconds(30));
         UNIT_ASSERT(checkpoint);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 43);
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(43)));
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(43)));
 
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(report->Get()->Record.GetCompleted());
@@ -1147,7 +1147,7 @@ Y_UNIT_TEST_SUITE(Worker) {
         // durable. The controller completion acknowledgement still belongs
         // to PendingSchemaChange and must finish that active barrier rather
         // than enter historical completion recovery.
-        runtime.Send(IEventHandle::Create(worker, reader,
+        runtime.Send(IEventHandle::New(worker, reader,
             NActors::NewEvent<TEvWorker::TEvGone>(TEvWorker::TEvGone::UNAVAILABLE)));
         ready = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         const auto replacementReader = ready->Sender;
@@ -1286,13 +1286,13 @@ Y_UNIT_TEST_SUITE(Worker) {
         auto poll = runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(edge);
         pollReceived = false;
         const auto reader = latestReader;
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
             TTopicMessage(42, "schema")
         })));
 
         auto checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 42);
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(42)));
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(42)));
         runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
 
         auto release = MakeHolder<TEvService::TEvSchemaChangeResult>();
@@ -1309,11 +1309,11 @@ Y_UNIT_TEST_SUITE(Worker) {
         runtime.Send(new IEventHandle(worker, edge, applied.Release()));
         checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 43);
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(43)));
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(43)));
         report = runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
         UNIT_ASSERT(report->Get()->Record.GetCompleted());
 
-        runtime.Send(IEventHandle::Create(worker, latestWriter,
+        runtime.Send(IEventHandle::New(worker, latestWriter,
             NActors::NewEvent<TEvWorker::TEvGone>(TEvWorker::TEvGone::UNAVAILABLE)));
         auto replacementRefresh = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         UNIT_ASSERT_VALUES_EQUAL(writerGeneration, 2);
@@ -1328,11 +1328,11 @@ Y_UNIT_TEST_SUITE(Worker) {
         runtime.Send(new IEventHandle(worker, edge,
             TEvWorker::TEvStatus::FromOperation(EWorkerOperation::NONE)));
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvStatus>(edge);
-        runtime.Send(IEventHandle::Create(reader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        runtime.Send(IEventHandle::New(reader, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         UNIT_ASSERT(!pollReceived);
 
-        runtime.Send(IEventHandle::Create(latestWriter, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        runtime.Send(IEventHandle::New(latestWriter, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         poll = runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(edge);
         UNIT_ASSERT_VALUES_EQUAL(poll->Sender, reader);
     }
@@ -1448,16 +1448,16 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(edge);
         const auto reader = latestReader;
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
             TTopicMessage(42, "schema")
         })));
 
         auto checkpoint = runtime.GrabEdgeEventRethrow<TEvWorker::TEvCommit>(edge);
         UNIT_ASSERT_VALUES_EQUAL(checkpoint->Get()->Offset, 42);
-        runtime.Send(IEventHandle::Create(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(42)));
+        runtime.Send(IEventHandle::New(worker, reader, NActors::NewEvent<TEvWorker::TEvCommitResult>(42)));
         runtime.GrabEdgeEventRethrow<TEvService::TEvSchemaChangeReport>(edge);
 
-        runtime.Send(IEventHandle::Create(worker, latestWriter,
+        runtime.Send(IEventHandle::New(worker, latestWriter,
             NActors::NewEvent<TEvWorker::TEvGone>(TEvWorker::TEvGone::UNAVAILABLE)));
         auto replacementHandshake = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         UNIT_ASSERT_VALUES_EQUAL(writerGeneration, 2);
@@ -1473,7 +1473,7 @@ Y_UNIT_TEST_SUITE(Worker) {
         runtime.GrabEdgeEventRethrow<TEvWorker::TEvStatus>(edge);
         UNIT_ASSERT(runtime.CaptureMailboxEvents(latestWriter.Hint(), latestWriter.NodeId()).empty());
 
-        runtime.Send(IEventHandle::Create(latestWriter, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        runtime.Send(IEventHandle::New(latestWriter, edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         auto released = runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
         UNIT_ASSERT_VALUES_EQUAL(released->Sender, latestWriter);
     }
@@ -1701,7 +1701,7 @@ Y_UNIT_TEST_SUITE(Worker) {
             UNIT_ASSERT(reader != previousReader);
             previousReader = reader;
 
-            runtime.Send(IEventHandle::Create(reader, edge,
+            runtime.Send(IEventHandle::New(reader, edge,
                 NActors::NewEvent<TEvYdbProxy::TEvCreateTopicReaderResponse>(topicSession)));
             const auto read = runtime.GrabEdgeEvent<TEvYdbProxy::TEvReadTopicRequest>(topicSession);
             UNIT_ASSERT_VALUES_EQUAL(read->Sender, reader);
@@ -1710,7 +1710,7 @@ Y_UNIT_TEST_SUITE(Worker) {
 
         const TString issue = "Injected session failure after reader handshake";
         auto failReader = [&](TActorId reader) {
-            runtime.Send(IEventHandle::Create(reader, topicSession,
+            runtime.Send(IEventHandle::New(reader, topicSession,
                 NActors::NewEvent<TEvYdbProxy::TEvTopicReaderGone>(NYdb::TStatus(NYdb::EStatus::UNAVAILABLE,
                     NYdb::NIssue::TIssues{NYdb::NIssue::TIssue(issue)}))));
         };
@@ -1723,7 +1723,7 @@ Y_UNIT_TEST_SUITE(Worker) {
             }
 
             const auto reader = createReader();
-            runtime.Send(IEventHandle::Create(reader, topicSession,
+            runtime.Send(IEventHandle::New(reader, topicSession,
                 NActors::NewEvent<TEvYdbProxy::TEvReadTopicResponse>(0, TVector<TTopicMessage>{
                     TTopicMessage(batch, "data"),
                 })));
@@ -1839,7 +1839,7 @@ Y_UNIT_TEST_SUITE(Worker) {
             UNIT_ASSERT_C(runtime.GrabEdgeEventRethrow<TEvWorker::TEvPoll>(Edge, TDuration::Seconds(5)),
                 "Reader did not receive the first poll");
 
-            runtime.Send(IEventHandle::Create(Worker, Reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
+            runtime.Send(IEventHandle::New(Worker, Reader, NActors::NewEvent<TEvWorker::TEvData>(0, "source", TVector<NKikimr::NReplication::TTopicMessage>{
                 TTopicMessage(0, "first"),
             })));
             UNIT_ASSERT_C(runtime.GrabEdgeEventRethrow<TEvWorker::TEvData>(Edge, TDuration::Seconds(5)),
@@ -1847,7 +1847,7 @@ Y_UNIT_TEST_SUITE(Worker) {
         }
 
         void SendDataEnd() {
-            Env.GetRuntime().Send(IEventHandle::Create(Worker, Reader, NActors::NewEvent<TEvWorker::TEvDataEnd>(0, TVector<ui64>{}, TVector<ui64>{1, 2})));
+            Env.GetRuntime().Send(IEventHandle::New(Worker, Reader, NActors::NewEvent<TEvWorker::TEvDataEnd>(0, TVector<ui64>{}, TVector<ui64>{1, 2})));
         }
     };
 
@@ -1868,7 +1868,7 @@ Y_UNIT_TEST_SUITE(Worker) {
         s.SendDataEnd();
 
         // when
-        s.Env.GetRuntime().Send(IEventHandle::Create(s.Writer, s.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
+        s.Env.GetRuntime().Send(IEventHandle::New(s.Writer, s.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
 
         // then
         const auto dataEnd = s.Env.GetRuntime().GrabEdgeEventRethrow<TEvWorker::TEvDataEnd>(s.Edge, TDuration::Seconds(5));
@@ -1952,7 +1952,7 @@ public:
         const auto actors = Workers.at(id);
         if (gone) {
             // A fatal child error makes the worker send Gone and terminate.
-            Runtime.Send(IEventHandle::Create(actors.Worker, actors.Child,
+            Runtime.Send(IEventHandle::New(actors.Worker, actors.Child,
                 NActors::NewEvent<TEvWorker::TEvGone>(TEvWorker::TEvGone::SCHEME_ERROR, "test reader failure")), 0, true);
         } else {
             auto stop = MakeHolder<TEvService::TEvStopWorker>();

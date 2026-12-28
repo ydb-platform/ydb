@@ -1409,7 +1409,7 @@ void TCms::ScheduleLogCleanup(const TActorContext &ctx)
 {
     LogCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(10),
-                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
+                    IEventHandle::New(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
                     AppData(ctx)->SystemPoolId,
                     LogCleanupTimerCookieHolder.Get());
 }
@@ -1489,7 +1489,7 @@ void TCms::CleanupWalleTasks(const TActorContext &ctx)
 
     WalleCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, State->Config.DefaultWalleCleanupPeriod,
-                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupWalle>()),
+                    IEventHandle::New(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupWalle>()),
                     AppData(ctx)->SystemPoolId,
                     WalleCleanupTimerCookieHolder.Get());
 }
@@ -3454,7 +3454,7 @@ void TCms::Handle(TEvCms::TEvStoreWalleTask::TPtr &ev, const TActorContext &ctx)
 {
     auto event = ev->Get();
 
-    auto handle = IEventHandle::Create(ev->Sender, SelfId(), NActors::NewEvent<TEvCms::TEvWalleTaskStored>(event->Task.TaskId), 0, ev->Cookie);
+    auto handle = IEventHandle::New(ev->Sender, SelfId(), NActors::NewEvent<TEvCms::TEvWalleTaskStored>(event->Task.TaskId), 0, ev->Cookie);
     Execute(CreateTxStoreWalleTask(event->Task, std::move(ev->Release()), handle), ctx);
 }
 
@@ -3465,7 +3465,7 @@ void TCms::Handle(TEvCms::TEvRemoveWalleTask::TPtr &ev, const TActorContext &ctx
 
     if (State->WalleTasks.contains(id)) {
         auto &task = State->WalleTasks.find(id)->second;
-        auto handle = IEventHandle::Create(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
+        auto handle = IEventHandle::New(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
         auto request = State->ScheduledRequests.find(task.RequestId);
         if (request != State->ScheduledRequests.end() && request->second.Request.ActionsSize()) {
             Execute(CreateTxRemoveRequest(task.RequestId, std::move(ev->Release()), handle), ctx);

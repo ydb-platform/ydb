@@ -201,8 +201,6 @@ PEERDIR(
     ydb/services/replication
     ydb/services/tablet
     ydb/services/test_shard
-    ydb/services/udf_store
-    ydb/services/udf_store/compile_controller
     ydb/services/view
     ydb/services/ydb
     yql/essentials/minikql

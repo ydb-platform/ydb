@@ -641,12 +641,14 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
         UNIT_ASSERT_STRING_CONTAINS(html, "action=enable&node=10&dbg=1");
         UNIT_ASSERT_STRING_CONTAINS(html, "chaos-toggle-on");
         UNIT_ASSERT_STRING_CONTAINS(html, "chaos-toggle-off");
+        UNIT_ASSERT(!html.Contains("All DBGs</th>"));
+        // The node column has two labeled controls acting on all DBGs.
+        UNIT_ASSERT_STRING_CONTAINS(html, "action=disable&node=10&dbg=all");
+        UNIT_ASSERT_STRING_CONTAINS(html, ">disable</button>");
         UNIT_ASSERT_STRING_CONTAINS(
             html,
-            "title='Disable node 10 in all DBGs'");
-        UNIT_ASSERT(!html.Contains("All DBGs</th>"));
-        UNIT_ASSERT(!html.Contains(">Disable</button>"));
-        UNIT_ASSERT(!html.Contains(">Enable</button>"));
+            "action=lose_write_replies&node=10&dbg=all");
+        UNIT_ASSERT_STRING_CONTAINS(html, ">lose replies</button>");
         UNIT_ASSERT_STRING_CONTAINS(
             html,
             "<input type='hidden' name='dbg' value='all'/>");

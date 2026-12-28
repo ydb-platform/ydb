@@ -40,7 +40,7 @@ class TPingActor : public TActorBootstrapped<TPingActor> {
     void ScheduleStats() {
         HandledEvents = 0;
         PeriodStart = TInstant::Now();
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 public:

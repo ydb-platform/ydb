@@ -837,8 +837,9 @@ namespace NKikimr {
                 auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
                 const bool hnswShardRouting = UsesHnswShardRouting();
                 if (src->GetUseFollowers() && IsHnsw()) {
-                    // Only a covered, unprefixed HNSW search can combine separate replica snapshots.
-                    src->SetAllowInconsistentReads(hnswShardRouting && PostingCovers);
+                    // Resolve the posting shards before choosing between a single follower
+                    // and a shared snapshot on the leaders. Postings can move between shards.
+                    src->SetAllowInconsistentReads(false);
                 }
                 const bool routeShards = hnswShardRouting && !parents.empty();
                 // Unprefixed indexes can have postings before there are centroids to route on.

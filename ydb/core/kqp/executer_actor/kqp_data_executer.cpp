@@ -1062,6 +1062,7 @@ private:
         entry.TableId = id;
         entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
         entry.Operation = databasePath ? NSchemeCache::TSchemeCacheNavigate::OpPath : NSchemeCache::TSchemeCacheNavigate::OpTable;
+        entry.ShowPrivatePath = true;
         entry.RedirectRequired = false;
         Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.release()), 0, databasePath);
     }

@@ -726,13 +726,29 @@ bool TKqpPlanner::TryReserveLocalCompute() {
     const auto light = CaFactory_->MkqlLightProgramMemoryLimit.load();
     const auto heavy = CaFactory_->MkqlHeavyProgramMemoryLimit.load();
     const auto& tasks = TasksGraph.GetTasks();
+    const bool schedulerMemory = NScheduler::IsMemoryScheduled();
+    const ui64 initialMemory = tasks.size() * light;
     ui64 elasticMemory = 0;
+    ui64 estimatedMemory = 0;
     for (const auto& task : tasks) {
-        const auto& stage = TasksGraph.GetStageInfo(task.StageId).Meta.GetStage(task.StageId);
-        elasticMemory += EstimateTaskElasticMemory(stage.GetProgram(), light, light, heavy);
+        if (schedulerMemory) {
+            const auto& stage = TasksGraph.GetStageInfo(task.StageId).Meta.GetStage(task.StageId);
+            elasticMemory += EstimateTaskElasticMemory(stage.GetProgram(), light, light, heavy);
+        } else {
+            TTaskResourceEstimation estimate;
+            BuildInitialTaskResources(TasksGraph, task.Id, estimate);
+            ResourceManager_->EstimateTaskResources(estimate, tasks.size());
+            estimatedMemory += estimate.TotalMemoryLimit;
+        }
+    }
+    // Legacy admission charges initial task memory to the arena without checking
+    // its capacity. Apply the live memory check before bypassing normal placement.
+    if (!schedulerMemory && Max(initialMemory, estimatedMemory) > ResourceManager_->GetLocalResources().Memory) {
+        LocalComputeAdmissionFailed = true;
+        return false;
     }
     EnsureQueryQuotaManager();
-    if (!QueryQuotaManager->AllocateTasks(tasks.size(), tasks.size() * light, elasticMemory)) {
+    if (!QueryQuotaManager->AllocateTasks(tasks.size(), initialMemory, elasticMemory)) {
         LocalComputeAdmissionFailed = true;
         return false;
     }

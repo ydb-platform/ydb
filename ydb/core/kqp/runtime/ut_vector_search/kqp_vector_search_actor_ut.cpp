@@ -1341,7 +1341,7 @@ namespace NKikimr::NKqp {
                     UNIT_ASSERT_VALUES_EQUAL(settings.GetVectorTopK().DistinctColumnsSize(), overlap > 1 ? 1u : 0u);
                     UNIT_ASSERT_VALUES_EQUAL(settings.GetUseFollowers(), followers);
                     UNIT_ASSERT_VALUES_EQUAL(settings.HasSnapshot(), !followers);
-                    UNIT_ASSERT_VALUES_EQUAL(settings.GetAllowInconsistentReads(), followers);
+                    UNIT_ASSERT(!settings.GetAllowInconsistentReads());
                     auto& posting = env.Read(EReadKind::Posting);
                     if (overlap > 1) {
                         posting.Push({{ui64(7), NearVec}, {ui64(7), NearVec}, {ui64(8), FarVec}}, true);

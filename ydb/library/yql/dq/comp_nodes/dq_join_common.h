@@ -20,6 +20,7 @@
 #include <yql/essentials/minikql/mkql_program_builder.h>
 #include <yql/essentials/minikql/mkql_rh_hash_utils.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/minikql/mkql_type_helper.h>
 
 namespace NKikimr::NMiniKQL {
 
@@ -403,6 +404,21 @@ template <typename Source> class TInMemoryHashJoin {
     size_t BuildCursor_ = 0;
 };
 
+inline void ForEachBuildRow(const TPackResult& page, const NPackedTuple::TTupleLayout* layout,
+                            bool dropNullKeys, auto addRow) {
+    if (dropNullKeys) {
+        for (TSingleTuple row : page) {
+            if (!layout->HasNullKey(row.PackedData)) {
+                addRow(row);
+            }
+        }
+    } else {
+        for (TSingleTuple row : page) {
+            addRow(row);
+        }
+    }
+}
+
 // Keeps the first row of each key of an ANY input. The rows are split into hash buckets that spill
 // like the build side of the join.
 template <TSpillerSettings Settings> class TAnyRows {
@@ -440,7 +456,7 @@ template <TSpillerSettings Settings> class TAnyRows {
         }
     }
 
-    bool Partition(auto& source, TBucketsSpiller<Settings>& input, bool canSpill) {
+    bool Partition(auto& source, TBucketsSpiller<Settings>& input, bool canSpill, bool dropNullKeys) {
         for (;;) {
             if (canSpill) {
                 const auto result = input.SpillWhile([] { return TlsAllocState->IsMemoryYellowZoneEnabled(); });
@@ -458,9 +474,9 @@ template <TSpillerSettings Settings> class TAnyRows {
             case NYql::NUdf::EFetchStatus::Yield:
                 return false;
             case NYql::NUdf::EFetchStatus::Ok:
-                for (TSingleTuple row : GetPayload(page)) {
+                ForEachBuildRow(GetPayload(page), Layout_, dropNullKeys, [&](TSingleTuple row) {
                     AddRow(input, row, canSpill);
-                }
+                });
                 break;
             case NYql::NUdf::EFetchStatus::Finish:
                 return true;
@@ -861,10 +877,12 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     };
 
     THybridHashJoin(TSides<Source> sources, TComputationContext& ctx, TString componentName,
-                    TSides<const NPackedTuple::TTupleLayout*> layouts, TSides<bool> any)
+                    TSides<const NPackedTuple::TTupleLayout*> layouts, TSides<bool> any,
+                    bool needsBuildKeyNullCheck = false)
         : Logger_(ctx, componentName)
         , Layouts_(layouts)
         , Any_(any)
+        , DropNullKeyBuildRows_(!PreservedRowsInBuildTable() && needsBuildKeyNullCheck)
         , Spiller_(ctx.SpillerFactory ? ctx.SpillerFactory->CreateSpiller() : nullptr)
         , Sources_(std::move(sources))
     {
@@ -880,7 +898,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         if (!AnyRows_) {
             AnyRows_.emplace(Layouts_, ESide::Build);
         }
-        if (!AnyRows_->Partition(state.Build, state.Spiller, !!Spiller_)) {
+        if (!AnyRows_->Partition(state.Build, state.Spiller, !!Spiller_, DropNullKeyBuildRows_)) {
             return Yield{};
         }
         AnyRows_.reset();
@@ -1041,9 +1059,9 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     break;
                 }
                 }
-                for (TSingleTuple tuple: *state.Pack) { 
-                    state.Spiller.AddRow(tuple); 
-                }
+                ForEachBuildRow(*state.Pack, Layouts_.Build, DropNullKeyBuildRows_, [&](TSingleTuple tuple) {
+                    state.Spiller.AddRow(tuple);
+                });
                 state.Pack = std::nullopt;
             }
         } else if (auto* s = std::get_if<BuildingInMemoryTable>(&State_)) {
@@ -1480,6 +1498,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     const Logger Logger_;
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
     const TSides<bool> Any_;
+    const bool DropNullKeyBuildRows_;
     std::optional<TAnyRows<Settings>> AnyRows_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
@@ -1603,6 +1622,19 @@ TResult* DispatchHashJoinByKind(EJoinKind kind, ESide preservedSide, bool isGrid
     }
     MKQL_ENSURE(false, unsupportedMessage);
     Y_UNREACHABLE();
+}
+
+inline bool NeedsBuildKeyNullCheck(const TVector<TType*>& types, const TVector<ui32>& keyColumns,
+                                   const TVector<ui32>& equalNullsKeys) {
+    for (ui32 i = 0; i < keyColumns.size(); ++i) {
+        if (std::ranges::find(equalNullsKeys, i) != equalNullsKeys.end()) {
+            continue;
+        }
+        if (!SkipTaggedType(types[keyColumns[i]])->IsData()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 template <typename TKeyCols, typename TInputTypes>

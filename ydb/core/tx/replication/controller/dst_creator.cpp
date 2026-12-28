@@ -1014,6 +1014,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
 
+            if (column.HasDefaultFromSequence() != it->second->HasDefaultFromSequence()) {
+                error = TStringBuilder() << "Column sequence default mismatch"
+                    << ": name: " << column.GetName()
+                    << ", expected: " << (column.HasDefaultFromSequence() ? "sequence" : "none")
+                    << ", got: " << (it->second->HasDefaultFromSequence() ? "sequence" : "none");
+                return false;
+            }
+
             const auto expectedFamily = GetColumnFamilyName(column);
             const auto name = gotFamilyNames.find(it->second->GetFamily());
             const TStringBuf actualFamily = name == gotFamilyNames.end() ? TStringBuf("<unknown>") : name->second;

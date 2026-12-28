@@ -23,6 +23,8 @@
 #include "src/DataTypes/DataTypeDate.h"
 #include "src/DataTypes/DataTypeDateTime64.h"
 #include "src/DataTypes/DataTypeFactory.h"
+#include "src/DataTypes/DataTypeLowCardinality.h"
+#include "src/DataTypes/DataTypesDecimal.h"
 #include "src/DataTypes/DataTypeArray.h"
 #include "src/DataTypes/DataTypeNothing.h"
 #include "src/DataTypes/DataTypeTuple.h"
@@ -323,10 +325,11 @@ void PermuteUuid(const char* src, char* dst) {
 }
 
 const NDB::IColumn* UnwrapNullableColumn(const NDB::IColumn* col, ssize_t externalIndex) {
+    // LowCardinality(Nullable(T)) keeps the null map in its dictionary.
+    if (col->isNullAt(externalIndex)) {
+        return nullptr;
+    }
     if (const auto* nullable = typeid_cast<const NDB::ColumnNullable*>(col)) {
-        if (nullable->isNullAt(externalIndex)) {
-            return nullptr;
-        }
         return &nullable->getNestedColumn();
     }
     return col;
@@ -477,7 +480,7 @@ TUnboxedValuePod ConvertOutputValue(const NDB::IColumn* col, const TColumnMeta& 
 
     NDB::StringRef ref = data->getDataAt(externalIndex);
 
-    if (const auto slot = *meta.Slot; slot == EDataSlot::String) {
+    if (const auto slot = *meta.Slot; slot == EDataSlot::String || slot == EDataSlot::Yson) {
         if (ref.size > std::numeric_limits<ui32>::max()) {
             ythrow yexception() << "Too huge payload to build string: " << ref.size;
         }
@@ -638,6 +641,49 @@ void ConvertInputValue(const TUnboxedValuePod& value, NDB::IColumn* col, const T
     }
 }
 
+// Match the wire types emitted by TDataTypeRegistry::GetByYdbType in ydb/core/formats/clickhouse_block.cpp.
+bool IsCompatibleYdbColumn(const TColumnMeta& meta, const NDB::IDataType& type) {
+    using NDB::TypeIndex;
+    const auto id = type.getTypeId();
+    switch (*meta.Slot) {
+        case EDataSlot::Bool:
+        case EDataSlot::Uint8: return id == TypeIndex::UInt8;
+        case EDataSlot::Uint16: return id == TypeIndex::UInt16;
+        case EDataSlot::Uint32: return id == TypeIndex::UInt32;
+        case EDataSlot::Uint64: return id == TypeIndex::UInt64;
+        case EDataSlot::Int8: return id == TypeIndex::Int8;
+        case EDataSlot::Int16: return id == TypeIndex::Int16;
+        case EDataSlot::Int32: return id == TypeIndex::Int32;
+        case EDataSlot::Interval:
+        case EDataSlot::Interval64:
+        case EDataSlot::Datetime64:
+        case EDataSlot::TzDatetime64:
+        case EDataSlot::Int64: return id == TypeIndex::Int64;
+        case EDataSlot::Float: return id == TypeIndex::Float32;
+        case EDataSlot::Double: return id == TypeIndex::Float64;
+        case EDataSlot::String:
+        case EDataSlot::Utf8:
+        case EDataSlot::Json:
+        case EDataSlot::Yson: return id == TypeIndex::String || id == TypeIndex::FixedString;
+        case EDataSlot::Uuid: return id == TypeIndex::UUID;
+        case EDataSlot::Date:
+        case EDataSlot::TzDate: return id == TypeIndex::Date;
+        case EDataSlot::Date32:
+        case EDataSlot::TzDate32: return id == TypeIndex::Date32 || id == TypeIndex::Int32;
+        case EDataSlot::Datetime:
+        case EDataSlot::TzDatetime: return id == TypeIndex::DateTime;
+        case EDataSlot::Timestamp:
+        case EDataSlot::TzTimestamp:
+            return id == TypeIndex::UInt64 || (id == TypeIndex::DateTime64 && typeid_cast<const NDB::DataTypeDateTime64&>(type).getScale() == 6);
+        case EDataSlot::Timestamp64:
+        case EDataSlot::TzTimestamp64:
+            return id == TypeIndex::Int64 || (id == TypeIndex::DateTime64 && typeid_cast<const NDB::DataTypeDateTime64&>(type).getScale() == 6);
+        case EDataSlot::Decimal:
+            return id == TypeIndex::Decimal128 && NDB::getDecimalScale(type) == meta.Scale;
+        default: return false;
+    }
+}
+
 class TParseFromYdb : public TBoxedValue {
 public:
     class TStreamValue : public TBoxedValue {
@@ -672,11 +718,22 @@ public:
                         Buffer.reset();
                         continue;
                     }
-                }
-
-                if (CurrentBlock.columns() != OutMeta.size()) {
-                    ythrow yexception() << "Block column count mismatch: expected " << OutMeta.size()
-                                        << ", got " << CurrentBlock.columns();
+                    if (CurrentBlock.columns() != OutMeta.size()) {
+                        ythrow yexception() << "Block column count mismatch: expected " << OutMeta.size()
+                                            << ", got " << CurrentBlock.columns();
+                    }
+                    for (size_t i = 0; i < OutMeta.size(); ++i) {
+                        const auto& column = CurrentBlock.getByPosition(i);
+                        const auto type = NDB::removeNullable(NDB::removeLowCardinality(column.type));
+                        if (!IsCompatibleYdbColumn(OutMeta[i], *type)) {
+                            ythrow yexception() << "Block column type mismatch for '" << column.name
+                                                << "': expected " << GetDataTypeInfo(*OutMeta[i].Slot).Name
+                                                << ", got " << column.type->getName();
+                        }
+                    }
+                    if (!CurrentBlock.rows()) {
+                        continue;
+                    }
                 }
 
                 TUnboxedValue* items = nullptr;

@@ -33,25 +33,21 @@ def _write_string(value):
     return _write_varuint(len(data)) + data
 
 
-def _native_block(columns):
+def _native_block(num_rows, columns):
     # BlockInfo: is_overflows=false, bucket_num=-1, then terminator 0.
     block = b"\x01\x00\x02\xff\xff\xff\xff\x00"
-    num_rows = len(columns[0][1]) if columns else 0
     block += _write_varuint(len(columns))
     block += _write_varuint(num_rows)
-    for name, values, nullable in columns:
-        assert len(values) == num_rows
-        block += _write_string(name)
-        block += _write_string("Nullable(UInt64)" if nullable else "UInt64")
-        if nullable:
-            block += bytes(1 if value is None else 0 for value in values)
-        for value in values:
-            block += struct.pack("<Q", 0 if value is None else value)
+    for name, type_name, payload in columns:
+        block += _write_string(name) + _write_string(type_name) + payload
     return block
 
 
 def _native_uint64_block(values, nullable=False):
-    return _native_block([("id", values, nullable)])
+    type_name = "Nullable(UInt64)" if nullable else "UInt64"
+    null_map = bytes(value is None for value in values) if nullable else b""
+    data = b"".join(struct.pack("<Q", 0 if value is None else value) for value in values)
+    return _native_block(len(values), [("id", type_name, null_map + data)])
 
 
 def _sql_bytes(data):
@@ -116,8 +112,47 @@ def test_parse_from_ydb_rejects_non_optional_member():
 
 
 def test_parse_from_ydb_rejects_column_count_mismatch():
-    block = _native_block([("id", (1,), False), ("extra", (2,), False)])
+    block = _native_block(1, [("id", "UInt64", struct.pack("<Q", 1)), ("extra", "UInt64", struct.pack("<Q", 2))])
     result = _run(_parse_program(block, "Uint64?"), expect_error=True)
     assert result.execution_result.exit_code != 0
     diagnostics = (result.std_err or "") + "\n" + (result.execution_result.std_err or "")
     assert "Block column count mismatch" in diagnostics, diagnostics
+
+
+def test_parse_from_ydb_low_cardinality_null_and_empty_string():
+    # Dictionary version 1, UInt8 indexes with additional keys and a dictionary update.
+    header = struct.pack("<QQQ", 1, (1 << 9) | (1 << 10), 3)
+    # Index 0 is NULL, index 1 is the default non-null string.
+    keys = _write_string("") + _write_string("") + _write_string("abc")
+    indexes = struct.pack("<Q", 3) + bytes([0, 1, 2])
+    block = _native_block(3, [("id", "LowCardinality(Nullable(String))", header + keys + indexes)])
+    result = _run(_parse_program(block, "String?", '[Nothing(String?), Just(""), Just("abc")]'))
+    assert result.execution_result.exit_code == 0, result.std_err
+    assert '"OK"' in result.results, result.results
+
+
+def test_parse_from_ydb_skips_empty_blocks():
+    empty = _native_uint64_block(())
+    block = empty + _native_uint64_block((42,)) + empty
+    result = _run(_parse_program(block, "Uint64?", "[Just(42ul)]"))
+    assert result.execution_result.exit_code == 0, result.std_err
+    assert '"OK"' in result.results, result.results
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_parse_from_ydb_rejects_same_width_type_mismatch(nullable):
+    type_name = "Nullable(Float64)" if nullable else "Float64"
+    payload = (b"\x00" if nullable else b"") + struct.pack("<d", 1.0)
+    block = _native_uint64_block((42,)) + _native_block(1, [("id", type_name, payload)])
+    result = _run(_parse_program(block, "Uint64?"), expect_error=True)
+    assert result.execution_result.exit_code != 0
+    diagnostics = (result.std_err or "") + "\n" + (result.execution_result.std_err or "")
+    assert "Block column type mismatch" in diagnostics, diagnostics
+    assert type_name in diagnostics, diagnostics
+
+
+def test_parse_from_ydb_timestamp_as_uint64():
+    block = _native_uint64_block((1000000,))
+    result = _run(_parse_program(block, "Timestamp?", '[Just(Timestamp("1970-01-01T00:00:01Z"))]'))
+    assert result.execution_result.exit_code == 0, result.std_err
+    assert '"OK"' in result.results, result.results

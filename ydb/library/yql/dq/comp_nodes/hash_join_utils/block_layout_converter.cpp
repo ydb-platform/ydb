@@ -788,7 +788,9 @@ IBlockLayoutConverter::TPtr MakeBlockLayoutConverter(
 {
     TVector<IColumnDataExtractor::TPtr> extractors;
 
-    for (auto type: types) {
+    for (auto* type : types) {
+        MKQL_ENSURE(GetHashJoinColumnLayout(type) != EHashJoinColumnLayout::Serialized,
+                    "Unsupported block hash join column type: " << PrintNode(type, true));
         extractors.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits>(typeInfoHelper, type, nullptr, pool));
     }
 

@@ -12,6 +12,14 @@
 
 namespace NKikimr::NMiniKQL {
 
+enum class EHashJoinColumnLayout {
+    Direct,
+    Composite,
+    Serialized,
+};
+
+EHashJoinColumnLayout GetHashJoinColumnLayout(TType* type);
+
 // Common types used by both IBlockLayoutConverter and IScalarLayoutConverter
 struct TPackResult {
     std::vector<ui8, TMKQLAllocator<ui8>> PackedTuples;

@@ -215,6 +215,27 @@ Y_UNIT_TEST_SUITE(TScalarLayoutConverterTest) {
         UNIT_ASSERT_VALUES_EQUAL(output.back().Get<i64>(), 43);
     }
 
+    Y_UNIT_TEST(TestNestedSerializedColumns) {
+        TScalarLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* number = pb.NewDataType(NUdf::EDataSlot::Int64);
+        const TVector<NMiniKQL::TType*> fields{
+            pb.NewListType(number), pb.NewDictType(number, number, false),
+            pb.NewVariantType(pb.NewTupleType({number, number}))};
+        const TVector<NPackedTuple::EColumnRole> roles{NPackedTuple::EColumnRole::Payload};
+        NMiniKQL::TTypeInfoHelper helper;
+        for (auto* field : fields) {
+            auto* record = pb.NewStructType({{"items", field}});
+            auto* type = pb.NewOptionalType(pb.NewTupleType({number, record}));
+            auto scalar = MakeScalarLayoutConverter(helper, {type}, roles, data.HolderFactory);
+            const auto& columns = scalar->GetTupleLayout()->OrigColumns;
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), 1u);
+            UNIT_ASSERT(columns.front().SizeType == NPackedTuple::EColumnSizeType::Variable);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(MakeBlockLayoutConverter(helper, {type}, roles, GetYqlMemoryPool()),
+                                           yexception, "Unsupported block hash join column type");
+        }
+    }
+
     Y_UNIT_TEST(TestSerializedKeys) {
         TScalarLayoutConverterTestData data;
         auto& pb = data.PgmBuilder;

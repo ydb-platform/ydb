@@ -21,8 +21,6 @@
 #include <util/stream/str.h>
 #include <util/system/unaligned_mem.h>
 
-#include <algorithm>
-
 #include "better_mkql_ensure.h"
 namespace NKikimr::NMiniKQL {
 
@@ -723,26 +721,6 @@ struct TColumnDataExtractorTraits {
     }
 };
 
-bool CanUseBlockLayout(TType* type) {
-    type = SkipTaggedType(type);
-    if (type->IsOptional()) {
-        return CanUseBlockLayout(static_cast<TOptionalType*>(type)->GetItemType());
-    }
-    if (type->IsTuple()) {
-        return std::ranges::all_of(static_cast<TTupleType*>(type)->GetElements(), CanUseBlockLayout);
-    }
-    if (type->IsStruct()) {
-        auto* st = static_cast<TStructType*>(type);
-        for (ui32 i = 0; i < st->GetMembersCount(); ++i) {
-            if (!CanUseBlockLayout(st->GetMemberType(i))) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return type->IsData() || type->IsResource() || IsSingularType(type);
-}
-
 class TScalarLayoutConverter : public IScalarLayoutConverter {
 public:
     TScalarLayoutConverter(
@@ -981,15 +959,20 @@ IScalarLayoutConverter::TPtr MakeScalarLayoutConverter(
     Y_ENSURE(types.size() == roles.size());
     for (size_t i = 0; i < types.size(); ++i) {
         auto* type = types[i];
-        bool optional;
-        auto* unpacked = SkipTaggedType(UnpackOptional(SkipTaggedType(type), optional));
-        if (unpacked->IsData() || unpacked->IsResource() || IsSingularType(unpacked)) {
-            packers.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits<false>>(typeInfoHelper, type, nullptr));
-        } else if (CanUseBlockLayout(unpacked)) {
-            packers.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits<true>>(typeInfoHelper, type, nullptr));
-        } else {
-            packers.emplace_back(std::make_unique<TSerializedColumnDataExtractor>(
-                type, roles[i] == NPackedTuple::EColumnRole::Key, unpacked, optional));
+        switch (GetHashJoinColumnLayout(type)) {
+            case EHashJoinColumnLayout::Direct:
+                packers.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits<false>>(typeInfoHelper, type, nullptr));
+                break;
+            case EHashJoinColumnLayout::Composite:
+                packers.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits<true>>(typeInfoHelper, type, nullptr));
+                break;
+            case EHashJoinColumnLayout::Serialized: {
+                bool optional;
+                auto* unpacked = SkipTaggedType(UnpackOptional(SkipTaggedType(type), optional));
+                packers.emplace_back(std::make_unique<TSerializedColumnDataExtractor>(
+                    type, roles[i] == NPackedTuple::EColumnRole::Key, unpacked, optional));
+                break;
+            }
         }
     }
 

@@ -397,8 +397,12 @@ message TSchemaSyncState {
     message TNotReplicatedObject {
         optional string SrcPath = 1;
         optional string Reason = 2;
-        optional bool Topic = 3; // the controller's local db only
-        optional bool Table = 4; // the controller's local db only
+        // The controller's local db only: the kind of a skipped table or topic; neither for an index or another path type.
+        oneof Kind {
+            bool Topic = 3;
+            bool Table = 4;
+        }
+        optional string SrcIdentity = 5; // the controller's local db only
     }
 
     optional bool Enabled = 1;

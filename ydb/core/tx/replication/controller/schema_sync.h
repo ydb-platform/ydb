@@ -35,8 +35,8 @@ enum class ESchemaObjectState: ui8 {
 struct TNotReplicatedObject {
     TString SrcPath; // an index: its name
     TString Reason;
-    bool Topic = false;
-    bool Table = false; // a table the walk could not describe: kept as a row at DONE
+    std::optional<TReplication::ETargetKind> Kind = std::nullopt; // a skipped table or topic, kept as a row at DONE
+    TString SrcIdentity = {}; // of that object; empty if stored by an earlier version
 
     bool operator==(const TNotReplicatedObject&) const = default;
 };
@@ -107,6 +107,8 @@ bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& mark
 TVector<TString> SrcPaths(const TVector<TNotReplicatedObject>& entries);
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicatedObject>>& indexes); // nullopt: unknown, keep
 bool SetNotReplicatedObjects(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked); // sorted; false: unchanged
+// A row and an entry name one object only with the same creation; an entry stored without it matches by path and kind.
+bool IsSameObject(const TSchemaObject& row, const TNotReplicatedObject& entry);
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);
 TMap<TString, TString> ParseRootIdentities(const TString& value);

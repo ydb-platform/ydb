@@ -43,6 +43,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         ListAncestor, // a directory between the database and a scope root, to tie the root to the database
     };
 
+    static constexpr auto TopicKind = TReplication::ETargetKind::Topic;
     static constexpr TStringBuf SysDirPrefix = ".sys:"; // a database identity read from <db>/.sys
 
     struct TRequest {
@@ -364,7 +365,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             case NYdb::NScheme::ESchemeEntryType::Topic:
             case NYdb::NScheme::ESchemeEntryType::PqGroup: {
                 if (!Request.FollowTopics) {
-                    Result->NotReplicatedObjects.push_back({src, "Topics are not followed", true});
+                    Result->NotReplicatedObjects.push_back({src, "Topics are not followed", TopicKind, ToString(child.CreatedAt.TxId)});
                     break;
                 }
                 // A legacy mirror is still described: the round may adopt it, but joins nothing new.
@@ -375,14 +376,14 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
                         ReplacedPaths.insert(src);
                     }
-                    Result->NotReplicatedObjects.push_back({src, "Topic replication is not enabled", true});
+                    Result->NotReplicatedObjects.push_back({src, "Topic replication is not enabled", TopicKind, ToString(child.CreatedAt.TxId)});
                     break;
                 }
                 if (MirrorError) {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},
                         {"reason", MirrorError});
-                    Result->NotReplicatedObjects.push_back({src, MirrorError, true});
+                    Result->NotReplicatedObjects.push_back({src, MirrorError, TopicKind, ToString(child.CreatedAt.TxId)});
                     break;
                 }
                 if (!SeenObjects.insert(src).second) {
@@ -531,7 +532,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 // A known path is still checked: a topic where a table was is the table gone.
                 Ineligible.insert(req->ObjectIdx);
                 SeenObjects.erase(req->SrcPath);
-                Result->NotReplicatedObjects.push_back({req->SrcPath, error, true});
+                Result->NotReplicatedObjects.push_back({req->SrcPath, error, TopicKind, topic.Identity});
                 return MaybeDone();
             }
             topic.Issue = error;
@@ -852,7 +853,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
         Result->NotReplicatedObjects.push_back({failed.SrcPath,
-            TStringBuilder() << "Cannot describe " << (topic ? "topic" : "table") << ": " << failed.Error, topic, !topic});
+            TStringBuilder() << "Cannot describe " << (topic ? "topic" : "table") << ": " << failed.Error, object.Kind, object.Identity});
     }
 
     // Listing and describe disagree on the object (a stale side, or another database: TxIds repeat there, steps differ).

@@ -200,7 +200,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             .SrcIdentity = "200", .State = ESchemaObjectState::Blocked, .Issue = "occupied",
             .Kind = TReplication::ETargetKind::Topic};
         state.Objects[3] = TSchemaObject{.Id = 3, .SrcPath = "/Root/src/c", .State = ESchemaObjectState::Pending};
-        state.NotReplicatedObjects.push_back({"/Root/src/topic", "Topics are not followed", true});
+        state.NotReplicatedObjects.push_back({"/Root/src/topic", "Topics are not followed", TReplication::ETargetKind::Topic});
 
         UNIT_ASSERT_VALUES_EQUAL(state.FindBySrcPath("/Root/src/b")->Id, 2);
         UNIT_ASSERT_VALUES_EQUAL(state.FindByDstPath("/Root/dst/a")->Id, 1);
@@ -271,9 +271,23 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(object.NotReplicatedIndexes.empty());
     }
 
+    // A kept row and a not-replicated entry at its path are different generations unless their creations match.
+    Y_UNIT_TEST(KeptRowMatchesEntryOfItsGeneration) {
+        using EKind = TReplication::ETargetKind;
+        for (const auto state : {ESchemaObjectState::Active, ESchemaObjectState::Blocked, ESchemaObjectState::Pending}) {
+            const TSchemaObject row{.Id = 1, .SrcPath = "/Root/src/t", .SrcIdentity = "5", .State = state, .Kind = EKind::Table};
+            UNIT_ASSERT(IsSameObject(row, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
+            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "9"}));
+            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/t", "Topics are not followed", EKind::Topic, "5"}));
+            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/u", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
+            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/t", "Nested database is not entered"}));
+            UNIT_ASSERT(IsSameObject(row, {"/Root/src/t", "stored by an earlier version", EKind::Table}));
+        }
+    }
+
     Y_UNIT_TEST(NotReplicatedObjectsOrderIsCanonical) {
         TSchemaSyncState state;
-        const TVector<TNotReplicatedObject> sorted = {{"/Root/src/a", "ra", true}, {"/Root/src/b", "rb", false}};
+        const TVector<TNotReplicatedObject> sorted = {{"/Root/src/a", "ra", TReplication::ETargetKind::Topic}, {"/Root/src/b", "rb"}};
         UNIT_ASSERT(SetNotReplicatedObjects(state, {sorted[1], sorted[0]}));
         UNIT_ASSERT_VALUES_EQUAL(state.NotReplicatedObjects, sorted);
         UNIT_ASSERT(!SetNotReplicatedObjects(state, sorted));
@@ -326,12 +340,21 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         };
 
         run([&] { db.Materialize<Schema>(); });
-        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false},
-            {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", false, true}};
+        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", TReplication::ETargetKind::Topic, "20"},
+            {"/Root/src/db", ""}, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", TReplication::ETargetKind::Table, "9"}};
         run([&] { PersistNotReplicatedObjects(db, 7, entries); });
         UNIT_ASSERT_VALUES_EQUAL(load(), entries);
         run([&] { PersistNotReplicatedObjects(db, 7, {}); });
         UNIT_ASSERT(load().empty());
+
+        // An entry stored before the kind became a oneof: field 3 set, no identity.
+        NKikimrReplication::TSchemaSyncState earlier;
+        auto& item = *earlier.AddNotReplicatedObjects();
+        item.SetSrcPath("/Root/src/topic");
+        item.SetReason("Topics are not followed");
+        item.SetTopic(true);
+        UNIT_ASSERT_VALUES_EQUAL(ParseNotReplicatedObjects(earlier.SerializeAsString()),
+            (TVector<TNotReplicatedObject>{{"/Root/src/topic", "Topics are not followed", TReplication::ETargetKind::Topic}}));
     }
 
     Y_UNIT_TEST(PersistAndErase) {

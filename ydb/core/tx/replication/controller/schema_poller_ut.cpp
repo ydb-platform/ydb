@@ -1681,7 +1681,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             const auto& skipped = result->NotReplicatedObjects.front();
             UNIT_ASSERT_VALUES_EQUAL(skipped.SrcPath, "/Root/app/t");
             UNIT_ASSERT_STRING_CONTAINS(skipped.Reason, "Cannot describe table: UNAUTHORIZED");
-            UNIT_ASSERT(!skipped.Topic);
+            UNIT_ASSERT(skipped.Kind == TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(skipped.SrcIdentity, "9");
         }
     }
 
@@ -1925,7 +1926,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
         UNIT_ASSERT_VALUES_EQUAL(Sorted(SrcPaths(result->NotReplicatedObjects)), (TVector<TString>{"/Root/app/pq", "/Root/app/topic"}));
-        UNIT_ASSERT(AllOf(result->NotReplicatedObjects, [](const auto& e) { return e.Topic && e.Reason == "Topics are not followed"; }));
+        UNIT_ASSERT(AllOf(result->NotReplicatedObjects, [](const auto& e) { return e.Kind == TReplication::ETargetKind::Topic && e.Reason == "Topics are not followed"; }));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
     }
 
@@ -1996,7 +1997,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             request.TopicMirrorError = "cannot mirror";
             auto result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", true}}));
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", TReplication::ETargetKind::Topic, "20"}}));
             UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
@@ -2106,7 +2107,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             const auto& skipped = result->NotReplicatedObjects.front();
             UNIT_ASSERT_VALUES_EQUAL(skipped.SrcPath, "/Root/app/topic");
             UNIT_ASSERT_STRING_CONTAINS(skipped.Reason, "Cannot describe topic: UNAUTHORIZED");
-            UNIT_ASSERT(skipped.Topic);
+            UNIT_ASSERT(skipped.Kind == TReplication::ETargetKind::Topic);
+            UNIT_ASSERT_VALUES_EQUAL(skipped.SrcIdentity, "20");
         }
     }
 

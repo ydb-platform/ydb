@@ -209,8 +209,9 @@ message DescribeReplicationResult {
     Transactions transactions = 11;
     // Fields 12-14 are reserved for planned extensions.
     SchemaSync schema_sync = 15;
-    // Topic data and consumer offsets are mirrored independently of global table commits.
-    bool allow_row_for_topics_in_global = 16;
+    // In GLOBAL mode, allow topic data and consumer offsets to advance independently of table commits.
+    // In ROW mode, this setting has no effect.
+    bool allow_row_consistency_for_topics = 16;
 }
 
 message DescribeTransferRequest {

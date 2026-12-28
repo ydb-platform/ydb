@@ -274,7 +274,7 @@ void FillReplicationDescription(
 {
     ConvertConnectionParams(inDesc.GetConnectionParams(), *out.mutable_connection_params());
     ConvertConsistencySettings(inDesc.GetConsistencySettings(), out);
-    out.set_allow_row_for_topics_in_global(inDesc.GetAllowRowForTopicsInGlobal());
+    out.set_allow_row_consistency_for_topics(inDesc.GetAllowRowConsistencyForTopics());
     if (inDesc.HasAvailabilityPeriod()) {
         ConvertAvailabilityPeriod(inDesc.GetAvailabilityPeriod(), *out.mutable_availability_period());
     } else {
@@ -310,7 +310,7 @@ bool FillReplicationDescription(
     ConvertDirectoryEntry(inDirEntry, out.mutable_self(), true);
     ConvertConnectionParams(config.GetSrcConnectionParams(), *out.mutable_connection_params());
     ConvertConsistencySettings(config.GetConsistencySettings(), out);
-    out.set_allow_row_for_topics_in_global(config.GetAllowRowForTopicsInGlobal());
+    out.set_allow_row_consistency_for_topics(config.GetAllowRowConsistencyForTopics());
     if (config.HasAvailabilityPeriod()) {
         ConvertAvailabilityPeriod(config.GetAvailabilityPeriod(), *out.mutable_availability_period());
     } else {

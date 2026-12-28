@@ -359,7 +359,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
     bool AllowsTopicMirroring() const {
         const auto& consistency = Config.GetConsistencySettings();
-        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
+        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowConsistencyForTopics());
     }
 
     void AddFailure(const TString& src, const TString& error) {

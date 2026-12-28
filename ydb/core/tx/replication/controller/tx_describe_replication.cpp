@@ -454,7 +454,7 @@ public:
             params.MutableStaticCredentials()->ClearPassword();
         }
         reply->Record.MutableConsistencySettings()->CopyFrom(replication->GetConfig().GetConsistencySettings());
-        reply->Record.SetAllowRowForTopicsInGlobal(replication->GetConfig().GetAllowRowForTopicsInGlobal());
+        reply->Record.SetAllowRowConsistencyForTopics(replication->GetConfig().GetAllowRowConsistencyForTopics());
         if (replication->GetConfig().HasAvailabilityPeriod()) {
             reply->Record.MutableAvailabilityPeriod()->CopyFrom(replication->GetConfig().GetAvailabilityPeriod());
         } else if (!replication->GetConfig().HasTransferSpecific()) {

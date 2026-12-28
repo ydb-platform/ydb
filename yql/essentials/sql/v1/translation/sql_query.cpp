@@ -171,7 +171,7 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
-        "allow_row_for_topics_in_global",
+        "allow_row_consistency_for_topics",
         "consumer",
         "bootstrap",
         "bootstrap_storage",
@@ -216,7 +216,7 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
             ctx.Context().Error() << "Literal of Interval type is expected for " << key.Name;
             return false;
         }
-    } else if (keyName == "initial_scan" || keyName == "allow_row_for_topics_in_global") {
+    } else if (keyName == "initial_scan" || keyName == "allow_row_consistency_for_topics") {
         if (!value->IsLiteral() || value->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << key.Name;
             return false;

@@ -1060,7 +1060,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, INITIAL_SCAN = TRUE);)",
+                CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, INITIAL_SCAN = TRUE);)",
             test.Source.GetEndpoint().c_str()));
         test.WaitMirror(true);
 
@@ -1069,7 +1069,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return client.DescribeReplication("/Root/replication").ExtractValueSync();
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT(result.GetReplicationDescription().GetAllowRowForTopicsInGlobal());
+        UNIT_ASSERT(result.GetReplicationDescription().GetAllowRowConsistencyForTopics());
 
         test.WriteAndReadBack("first", 0);
         test.CommitAndWaitForConsumerOffset(1);

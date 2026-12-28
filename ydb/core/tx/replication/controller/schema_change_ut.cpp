@@ -8834,7 +8834,7 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
             CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/table` AS `/Root/replica`, `/Root/topic` AS `/Root/mirror`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "GLOBAL", COMMIT_INTERVAL = Interval("PT10S"),
-                ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, INITIAL_SCAN = TRUE);
+                ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, INITIAL_SCAN = TRUE);
         )", env.GetEndpoint().c_str()));
 
         const auto desc = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();

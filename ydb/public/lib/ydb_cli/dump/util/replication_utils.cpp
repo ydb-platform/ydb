@@ -155,8 +155,8 @@ TString BuildCreateReplicationQuery(
     if (desc.GetConsistencyLevel() == NReplication::TReplicationDescription::EConsistencyLevel::Global) {
         opts.push_back(BuildOption("COMMIT_INTERVAL", Interval(desc.GetGlobalConsistency().GetCommitInterval())));
     }
-    if (desc.GetAllowRowForTopicsInGlobal()) {
-        opts.push_back(BuildOption("ALLOW_ROW_FOR_TOPICS_IN_GLOBAL", "TRUE"));
+    if (desc.GetAllowRowConsistencyForTopics()) {
+        opts.push_back(BuildOption("ALLOW_ROW_CONSISTENCY_FOR_TOPICS", "TRUE"));
     }
 
     return std::format(

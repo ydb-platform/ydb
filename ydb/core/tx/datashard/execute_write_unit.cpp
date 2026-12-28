@@ -403,9 +403,10 @@ public:
                 }
                 const auto operationType = validatedOperation.GetOperationType();
 
+                const bool isUpdate = operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPDATE;
                 const bool operationNeedsRead =
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT ||
-                    operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPDATE ||
+                    isUpdate ||
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INCREMENT ||
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT_INCREMENT ||
                     (operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT
@@ -417,10 +418,20 @@ public:
                     const auto* collector = userDb.GetChangeCollector(fullTableId);
                     TSmallVec<TRawTypeValue> key;
                     key.reserve(userTable.KeyColumnTypes.size());
+                    NTable::TTagsRef pageFaultTags;
+                    if (operationIndex == operationIndexToPrecharge && !userDb.GetPageFaultTags().empty() &&
+                        (operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT ||
+                         isUpdate ||
+                         operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE ||
+                         operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE) &&
+                        txc.TryEnableSpeculativePrecharge())
+                    {
+                        pageFaultTags = userDb.GetPageFaultTags();
+                    }
                     for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx) {
                         FillKey(userTable, matrix, rowIdx, key);
                         const bool needsMvccRead = collector && collector->NeedHistoricalPrecharge(fullTableId, key);
-                        userDb.PrechargeRow(fullTableId, key, needsMvccRead);
+                        userDb.PrechargeRow(fullTableId, key, needsMvccRead, pageFaultTags, isUpdate);
                     }
                 }
             }

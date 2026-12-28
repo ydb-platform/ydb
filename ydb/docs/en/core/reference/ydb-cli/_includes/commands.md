@@ -29,8 +29,8 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [admin cluster config resolve](../configs.md) | Computing the final [cluster](../../../concepts/glossary.md#cluster) dynamic configuration based on the base configuration and override selectors |
 | [admin cluster config version](../commands/configuration/cluster/version.md) | **[Experimental]** Displaying the [cluster](../../../concepts/glossary.md#cluster) configuration version on nodes |
 | [admin cluster diagnostics collect](../../../devops/observability/diagnostics.md) | Collect cluster diagnostics |
-| [admin cluster dump](../export-import/tools-dump.md#cluster) | Dumping cluster' metadata to the file system |
-| [admin cluster restore](../export-import/tools-restore.md#cluster) | Restoring cluster' metadata from the file system |
+| [admin cluster dump](../../../database-management/export-import/tools-dump.md#cluster) | Dumping cluster' metadata to the file system |
+| [admin cluster restore](../../../database-management/export-import/tools-restore.md#cluster) | Restoring cluster' metadata from the file system |
 
 ### admin cluster bridge [Experimental] {#admin-cluster-bridge}
 
@@ -76,13 +76,13 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [admin database create dedicated](../commands/admin-database.md#create-dedicated) | Creating a database with dedicated resources |
 | [admin database create serverless](../commands/admin-database.md#create-serverless) | Creating a serverless database |
 | [admin database create shared](../commands/admin-database.md#create-shared) | Creating a database with shared resources |
-| [admin database dump](../export-import/tools-dump.md#db) | Dumping database' data and metadata to the file system |
+| [admin database dump](../../../database-management/export-import/tools-dump.md#db) | Dumping database' data and metadata to the file system |
 | [admin database list](../commands/admin-database.md#list) | Listing databases in a cluster |
 | [admin database options](../commands/admin-database.md#options) | Listing available database resource options |
 | [admin database quotas get](../commands/admin-database.md#quotas-get) | Viewing database quotas |
 | [admin database quotas set](../commands/admin-database.md#quotas-set) | Changing database quotas |
 | [admin database remove](../commands/admin-database.md#remove) | Deleting a database |
-| [admin database restore](../export-import/tools-restore.md#db) | Restoring database' data and metadata from the file system |
+| [admin database restore](../../../database-management/export-import/tools-restore.md#db) | Restoring database' data and metadata from the file system |
 | [admin database status](../commands/admin-database.md#status) | Viewing database status and resources |
 | [admin database storage-units add](../commands/admin-database.md#storage-units-add) | Adding storage groups |
 | [admin database storage-units remove](../commands/admin-database.md#storage-units-remove) | Reducing the number of storage groups |
@@ -134,14 +134,14 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 
 | Command / subcommand | Brief description |
 | --- | --- |
-| [export nfs](../export-import/export-nfs.md) | Export data to an NFS share |
-| [export s3](../export-import/export-s3.md) | Exporting data to S3 storage |
-| [import file csv](../export-import/import-file.md) | Importing data from a CSV file |
-| [import file json](../export-import/import-file.md) | Importing data from a JSON file |
-| [import file parquet](../export-import/import-file.md) | Importing data from a Parquet file |
-| [import file tsv](../export-import/import-file.md) | Importing data from a TSV file |
-| [import nfs](../export-import/import-nfs.md) | Import data from an NFS share |
-| [import s3](../export-import/import-s3.md) | Importing data from S3 storage |
+| [export nfs](../../../database-management/export-import/export-nfs.md) | Export data to an NFS share |
+| [export s3](../../../database-management/export-import/export-s3.md) | Exporting data to S3 storage |
+| [import file csv](../../../database-management/export-import/import-file.md) | Importing data from a CSV file |
+| [import file json](../../../database-management/export-import/import-file.md) | Importing data from a JSON file |
+| [import file parquet](../../../database-management/export-import/import-file.md) | Importing data from a Parquet file |
+| [import file tsv](../../../database-management/export-import/import-file.md) | Importing data from a TSV file |
+| [import nfs](../../../database-management/export-import/import-nfs.md) | Import data from an NFS share |
+| [import s3](../../../database-management/export-import/import-s3.md) | Importing data from S3 storage |
 
 ### init, monitoring, operation {#init-monitoring-operation}
 
@@ -202,10 +202,10 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | Command / subcommand | Brief description |
 | --- | --- |
 | [tools copy](../tools-copy.md) | Copying [tables](../../../concepts/glossary.md#table) |
-| [tools dump](../export-import/tools-dump.md#schema-objects) | Dumping individual schema objects to the file system |
+| [tools dump](../../../database-management/export-import/tools-dump.md#schema-objects) | Dumping individual schema objects to the file system |
 | [tools infer csv](../tools-infer.md) | Generate a `CREATE TABLE` SQL query from a CSV file |
 | [tools rename](../commands/tools/rename.md) | Renaming row-oriented [tables](../../../concepts/glossary.md#row-oriented-table) |
-| [tools restore](../export-import/tools-restore.md#schema-objects) | Restoring individual schema objects from the file system |
+| [tools restore](../../../database-management/export-import/tools-restore.md#schema-objects) | Restoring individual schema objects from the file system |
 
 ### topic {#topic}
 

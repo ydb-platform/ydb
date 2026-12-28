@@ -12,13 +12,13 @@
   * Новая команда [`set-database-mode`](./reference/ydb-cli/commands/bridge/set-database-mode.md) переключает хранилище базы данных между режимом bridge и обычным режимом. В случае serverless-базы изменение применяется ко всей коммунальной базе.
   * Новая команда [`provision-pile`](./reference/ydb-cli/commands/bridge/provision-pile.md) подготавливает хранилище для нового pile в работающем кластере.
   * Новая команда [`destroy-pile`](./reference/ydb-cli/commands/bridge/destroy-pile.md) удаляет хранилище и данные отключённого pile.
-* **_(Требуется сервер v26.3.1.25+)_** [Команды `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) и [`{{ ydb-cli }} export nfs`](./reference/ydb-cli/export-import/export-nfs.md) теперь пропускают объекты с атрибутом `__omit_backup = "true"`. [Команда `{{ ydb-cli }} tools dump`](./reference/ydb-cli/export-import/tools-dump.md) учитывает этот атрибут для таблиц и потоков изменений.
-* **_(Требуется сервер v26.3+)_** **_(Экспериментально)_** В [команду `{{ ydb-cli }} export s3`](./reference/ydb-cli/export-import/export-s3.md) добавлен экспорт данных таблиц в формате Apache Parquet с опцией `--file-format parquet`. На исходном сервере должен быть включён [флаг `enable_export_in_parquet`](./reference/configuration/feature_flags.md#configuration), который по умолчанию выключен. Восстановление копии в формате Parquet [командой `import s3`](./reference/ydb-cli/export-import/import-s3.md) требует сервера назначения v26.4+ с включённым флагом `enable_import_in_parquet`. Формат несовместим с шифрованием резервных копий средствами {{ ydb-short-name }}.
+* **_(Требуется сервер v26.3.1.25+)_** [Команды `{{ ydb-cli }} export s3`](database-management/export-import/export-s3.md) и [`{{ ydb-cli }} export nfs`](database-management/export-import/export-nfs.md) теперь пропускают объекты с атрибутом `__omit_backup = "true"`. [Команда `{{ ydb-cli }} tools dump`](database-management/export-import/tools-dump.md) учитывает этот атрибут для таблиц и потоков изменений.
+* **_(Требуется сервер v26.3+)_** **_(Экспериментально)_** В [команду `{{ ydb-cli }} export s3`](database-management/export-import/export-s3.md) добавлен экспорт данных таблиц в формате Apache Parquet с опцией `--file-format parquet`. На исходном сервере должен быть включён [флаг `enable_export_in_parquet`](./reference/configuration/feature_flags.md#configuration), который по умолчанию выключен. Восстановление копии в формате Parquet [командой `import s3`](database-management/export-import/import-s3.md) требует сервера назначения v26.4+ с включённым флагом `enable_import_in_parquet`. Формат несовместим с шифрованием резервных копий средствами {{ ydb-short-name }}.
 
 ### Улучшения
 
 * [Команда `{{ ydb-cli }} scheme rmdir --recursive`](./reference/ydb-cli/commands/dir.md#rmdir) теперь по умолчанию удаляет объекты параллельно. Опция `--in-flight` ограничивает число одновременных удалений.
-* [Команда `{{ ydb-cli }} tools dump`](./reference/ydb-cli/export-import/tools-dump.md) теперь быстрее выгружает колоночные таблицы. На совместимых серверах выгрузка также потребляет меньше памяти.
+* [Команда `{{ ydb-cli }} tools dump`](database-management/export-import/tools-dump.md) теперь быстрее выгружает колоночные таблицы. На совместимых серверах выгрузка также потребляет меньше памяти.
 * [Команда `{{ ydb-cli }} operation get`](./reference/ydb-cli/operation-get.md) теперь показывает доступные сведения о завершившихся с ошибкой операциях и по-прежнему возвращает ненулевой код завершения.
 * Команды администрирования кластера, допускающие [подключение без базы данных](./reference/ydb-cli/connect.md#connection), теперь отклоняют пути к базам данных внутри домена. Укажите в `--database` корневой домен, например `/Root`, или подключитесь без базы данных.
 
@@ -26,7 +26,7 @@
 
 * При сохранении данных в файлы с опцией `--file-output-path` команды [импорта для нагрузочных тестов](./reference/ydb-cli/commands/workload/index.md) теперь пропускают завершающие операции в базе данных.
 * Исправлено падение при поиске по документации в [интерактивном AI-режиме](./reference/ydb-cli/interactive-cli-ai.md#usage).
-* **_(Требуется сервер v26.3.1.25+)_** Исходный сервер исключает потоки изменений асинхронной репликации при [экспорте в S3](./reference/ydb-cli/export-import/export-s3.md), а сервер назначения исключает их при [восстановлении из S3](./reference/ydb-cli/export-import/import-s3.md).
+* **_(Требуется сервер v26.3.1.25+)_** Исходный сервер исключает потоки изменений асинхронной репликации при [экспорте в S3](database-management/export-import/export-s3.md), а сервер назначения исключает их при [восстановлении из S3](database-management/export-import/import-s3.md).
 
 ## Версия 2.35.0 {#2-35-0}
 
@@ -42,7 +42,7 @@
 ### Исправления ошибок
 
 * Исправлен пропуск директорий, имена которых начинаются с `~`, в [команде](./reference/ydb-cli/commands/dir.md#rmdir) `{{ ydb-cli }} scheme rmdir --recursive`.
-* Исправлен пропуск пользовательских директорий, имена которых начинаются с `~`, в [команде](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команде](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Временные директории, имена которых начинаются с `~backup_` или `export-`, по-прежнему исключаются.
+* Исправлен пропуск пользовательских директорий, имена которых начинаются с `~`, в [команде](database-management/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команде](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Временные директории, имена которых начинаются с `~backup_` или `export-`, по-прежнему исключаются.
 
 ## Версия 2.34.0 {#2-34-0}
 
@@ -51,7 +51,7 @@
 ### Функциональность
 
 * Добавлена поддержка [аутентификации OpenID Connect (OIDC)](./security/authentication.md#external-idp) с готовыми токенами, учётными данными клиента или авторизацией устройства. Параметры можно задать в YAML-файле с помощью опции `--oidc-config`, опциями `--oidc-*`, через переменные окружения или профили соединения.
-* Добавлена поддержка отдельностоящих колоночных таблиц в [команду](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команду](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Если кластер не поддерживает копирование колоночных таблиц, для выгрузки требуется опция `--avoid-copy`; этот режим не гарантирует консистентный снимок данных. При восстановлении колоночных таблиц опция `--import-data` не поддерживается: вместо неё автоматически используется `--bulk-upsert`.
+* Добавлена поддержка отдельностоящих колоночных таблиц в [команду](database-management/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команду](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Если кластер не поддерживает копирование колоночных таблиц, для выгрузки требуется опция `--avoid-copy`; этот режим не гарантирует консистентный снимок данных. При восстановлении колоночных таблиц опция `--import-data` не поддерживается: вместо неё автоматически используется `--bulk-upsert`.
 * Добавлена команда `{{ ydb-cli }} admin cluster bridge convert` для преобразования обычного кластера в кластер в режиме bridge с одним pile. Преобразование необратимо. [Команда](./reference/ydb-cli/commands/bridge/list.md) `{{ ydb-cli }} admin cluster bridge list` теперь показывает, продолжается ли преобразование, в форматах вывода `pretty` и `json`.
 * Добавлена возможность повторять опцию `--pile` в [команде](./reference/ydb-cli/commands/bridge/failover.md) `{{ ydb-cli }} admin cluster bridge failover`, чтобы отключить несколько недоступных pile за одну операцию.
 * Добавлен формат вывода `--format svg` в [команду](./reference/ydb-cli/sql.md) `{{ ydb-cli }} sql` для сохранения планов запросов в SVG при использовании опций `--explain` или `--explain-analyze`.
@@ -66,10 +66,10 @@
 ### Исправления ошибок
 
 * Исправлена ошибка [команды](./reference/ydb-cli/commands/dir.md#rmdir) `{{ ydb-cli }} scheme rmdir --recursive` при удалении директории, содержащей секреты схемы.
-* Исправлены отображение прогресса, скорости, оставшегося времени и итоговая статистика чтения в [команде](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file parquet`.
+* Исправлены отображение прогресса, скорости, оставшегося времени и итоговая статистика чтения в [команде](database-management/export-import/import-file.md) `{{ ydb-cli }} import file parquet`.
 * Исправлены ложные несовпадения с эталонными результатами для пустых опциональных значений `String` и `Utf8` в [командах](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload * run --check-canonical`.
 * Исправлена утечка памяти при завершении работы писателей в [командах](./reference/ydb-cli/workload-topic.md) `{{ ydb-cli }} workload topic run write|full`.
-* Исправлена ошибка восстановления значений NaN и бесконечности типов `Float` и `Double` из локальных резервных копий в [команде](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Сообщения об ошибках разбора теперь содержат файл, строку, столбец и проблемное значение.
+* Исправлена ошибка восстановления значений NaN и бесконечности типов `Float` и `Double` из локальных резервных копий в [команде](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`. Сообщения об ошибках разбора теперь содержат файл, строку, столбец и проблемное значение.
 
 ## Версия 2.33.0 {#2-33-0}
 
@@ -136,8 +136,8 @@
     * Включение/выключение цветного вывода.
     * Интерактивный выбор цветовой темы из набора предустановленных вариантов с возможностью клонирования и настройки собственной темы.
 * Добавлен прогресс-бар загрузки в [команду](./reference/ydb-cli/commands/service.md) `{{ ydb-cli }} update`.
-* Добавлена опция `--include-index-data` в [команду](./reference/ydb-cli/export-import/export-s3.md) `{{ ydb-cli }} export s3`, позволяющая экспортировать данные индексов.
-* Добавлена опция `--index-population-mode` в [команду](./reference/ydb-cli/export-import/import-s3.md) `{{ ydb-cli }} import s3`, позволяющая выбрать режим наполнения индекса (например, `build` или `import`).
+* Добавлена опция `--include-index-data` в [команду](database-management/export-import/export-s3.md) `{{ ydb-cli }} export s3`, позволяющая экспортировать данные индексов.
+* Добавлена опция `--index-population-mode` в [команду](database-management/export-import/import-s3.md) `{{ ydb-cli }} import s3`, позволяющая выбрать режим наполнения индекса (например, `build` или `import`).
 * Добавлены поля `Created by`, `Create time` и `End time` для операций "build index" и "execute script" в [подкомандах](./reference/ydb-cli/operation-list.md) `{{ ydb-cli }} operation`.
 * Добавлена поддержка единого формата временных интервалов во всех командах {{ ydb-short-name }} CLI. Опции, принимающие временные интервалы, теперь поддерживают явное указание единиц времени (например, `5s`, `2m`, `1h`) с сохранением обратной совместимости с числовыми значениями без суффикса, которые интерпретируются в исходных единицах по умолчанию.
 * В описании семейств столбцов [команды](./reference/ydb-cli/commands/scheme-describe.md) `{{ ydb-cli }} scheme describe` устаревшее поле "Keep in memory" заменено на "Cache mode".
@@ -145,7 +145,7 @@
 ### Улучшения
 
 * Улучшены [команды](./reference/ydb-cli/profile/index.md) `{{ ydb-cli }} init` и `{{ ydb-cli }} config profile` с добавлением интерактивных меню.
-* Улучшены прогресс-бары: единообразные единицы MiB/GiB, стабильное отображение скорости, двойной прогресс-бар для [команды](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file`, показывающий как отправленные, так и подтверждённые байты.
+* Улучшены прогресс-бары: единообразные единицы MiB/GiB, стабильное отображение скорости, двойной прогресс-бар для [команды](database-management/export-import/import-file.md) `{{ ydb-cli }} import file`, показывающий как отправленные, так и подтверждённые байты.
 
 ### Исправления ошибок
 
@@ -171,8 +171,8 @@
 
 ### Исправления ошибок
 
-* Исправлена ошибка, при которой [команда](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore` могла аварийно завершаться с ошибкой `mutex lock failure (Invalid argument)` из-за внутреннего состояния гонки.
-* Исправлено восстановление представлений (views), содержащих именованные выражения, и представлений, обращающихся к вторичным индексам, в [команде](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`.
+* Исправлена ошибка, при которой [команда](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore` могла аварийно завершаться с ошибкой `mutex lock failure (Invalid argument)` из-за внутреннего состояния гонки.
+* Исправлено восстановление представлений (views), содержащих именованные выражения, и представлений, обращающихся к вторичным индексам, в [команде](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`.
 
 ## Версия 2.27.0 {#2-27-0}
 
@@ -180,8 +180,8 @@
 
 ### Функциональность
 
-* Добавлена опция `--exclude` в [команду](./reference/ydb-cli/export-import/import-s3.md) `{{ ydb-cli }} import s3`, позволяющая исключать схемные объекты из импорта по шаблону имени.
-* Добавлена поддержка объектов типа [трансфер](./concepts/transfer.md) при выполнении [команды](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команды](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`.
+* Добавлена опция `--exclude` в [команду](database-management/export-import/import-s3.md) `{{ ydb-cli }} import s3`, позволяющая исключать схемные объекты из импорта по шаблону имени.
+* Добавлена поддержка объектов типа [трансфер](./concepts/transfer.md) при выполнении [команды](database-management/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и [команды](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`.
 * Добавлена новая опция `--retention-period` в подкоманды `{{ ydb-cli }} topic`. Использование устаревшей опции `--retention-period-hours` не рекомендуется.
 * В [команде](./reference/ydb-cli/topic-consumer-add.md) `{{ ydb-cli }} topic consumer add` появилась новая опция `--availability-period`, которая переопределяет гарантию удержания для читателя.
 * В [командах](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload vector` добавлены подкоманды `build-index` и `drop-index`.
@@ -199,8 +199,8 @@
 
 * Добавлены опции `--no-merge` и `--no-cache` в [команду](./reference/ydb-cli/commands/monitoring-healthcheck.md) `{{ ydb-cli }} monitoring healthcheck`.
 * Добавлена статистика времени компиляции запроса в [команды](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload * run`.
-* Добавлена опция `--retries` в [команду](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`, позваляющая задать количество повторных попыток для каждого запроса загрузки данных.
-* **_(Требуется сервер v25.4+)_** Добавлена опция `--replace-sys-acl` в [команду](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`, которая задаёт, нужно ли заменять ACL для системных объектов.
+* Добавлена опция `--retries` в [команду](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`, позваляющая задать количество повторных попыток для каждого запроса загрузки данных.
+* **_(Требуется сервер v25.4+)_** Добавлена опция `--replace-sys-acl` в [команду](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore`, которая задаёт, нужно ли заменять ACL для системных объектов.
 
 ## Версия 2.25.0 {#2-25-0}
 
@@ -210,8 +210,8 @@
 
 * Добавлена финальная статистика выполнения в [команды](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload * run`.
 * Добавлена опция `--start-offset` в [команду](./reference/ydb-cli/topic-read.md) `{{ ydb-cli }} topic read`, которая задаёт начальную позицию для чтения из выбранной партиции.
-* **_(Требуется сервер v25.3+)_** Добавлен новый способ указания путей в [командах](./reference/ydb-cli/export-import/export-s3.md) `{{ ydb-cli }} export s3` и `{{ ydb-cli }} import s3` с новой опцией `--include` вместо опции `--item`.
-* **_(Требуется сервер v25.3+)_** Добавлена поддержка функций шифрования в [командах](./reference/ydb-cli/export-import/export-s3.md) `{{ ydb-cli }} export s3` и `{{ ydb-cli }} import s3`.
+* **_(Требуется сервер v25.3+)_** Добавлен новый способ указания путей в [командах](database-management/export-import/export-s3.md) `{{ ydb-cli }} export s3` и `{{ ydb-cli }} import s3` с новой опцией `--include` вместо опции `--item`.
+* **_(Требуется сервер v25.3+)_** Добавлена поддержка функций шифрования в [командах](database-management/export-import/export-s3.md) `{{ ydb-cli }} export s3` и `{{ ydb-cli }} import s3`.
 * **_(Требуется сервер v25.3+)_** **_(Экспериментально)_** Добавлены [команды](./reference/ydb-cli/commands/bridge/index.md) `{{ ydb-cli }} admin cluster bridge` для управления кластером в [режиме bridge](./concepts/bridge.md): `list`, `switchover`, `failover`, `takedown`, `rejoin`.
 
 ### Улучшения
@@ -225,7 +225,7 @@
 
 ### Исправления ошибок
 
-* Исправлена ошибка, при которой [команда](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file csv` с опцией `--newline-delimited` могла зависать при некорректных входных данных.
+* Исправлена ошибка, при которой [команда](database-management/export-import/import-file.md) `{{ ydb-cli }} import file csv` с опцией `--newline-delimited` могла зависать при некорректных входных данных.
 * Исправлена ошибка с отображением прогресс-бара в [команде](./reference/ydb-cli/workload-click-bench.md) `{{ ydb-cli }} workload clickbench import files` — неправильное процентное значение и избыточные переносы строк, приводящие к дублированию строк прогресса.
 * Исправлена ошибка, при которой [команда](./reference/ydb-cli/topic-write.md) `{{ ydb-cli }} workload topic write` могла завершаться аварийно с ошибкой `Unknown AckedMessageId` из-за внутреннего состояния гонки.
 * Исправлено сравнение десятичных типов в [командах](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload * run`.
@@ -236,7 +236,7 @@
 
 ### Исправления ошибок
 
-* Исправлена ошибка, при которой [команда](./reference/ydb-cli/export-import/tools-dump.md#schema-objects) `{{ ydb-cli }} tools dump` без уведомления пропускала объекты схемы неподдерживаемых типов и создавала для них пустые директории в целевой папке на файловой системе.
+* Исправлена ошибка, при которой [команда](database-management/export-import/tools-dump.md#schema-objects) `{{ ydb-cli }} tools dump` без уведомления пропускала объекты схемы неподдерживаемых типов и создавала для них пустые директории в целевой папке на файловой системе.
 
 ## Версия 2.24.0 {#2-24-0}
 
@@ -253,7 +253,7 @@
 
 ### Исправления ошибок
 
-* Исправлена проблема, из-за которой [команда](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file csv` могла зависать.
+* Исправлена проблема, из-за которой [команда](database-management/export-import/import-file.md) `{{ ydb-cli }} import file csv` могла зависать.
 
 ## Версия 2.23.0 {#2-23-0}
 
@@ -277,7 +277,7 @@
 
 ### Исправления ошибок
 
-* Исправлена ошибка, из-за которой [команда](./reference/ydb-cli/export-import/tools-restore.md) `{{ ydb-cli }} tools restore` не работала на Windows.
+* Исправлена ошибка, из-за которой [команда](database-management/export-import/tools-restore.md) `{{ ydb-cli }} tools restore` не работала на Windows.
 
 ## Версия 2.22.1 {#2-22-1}
 
@@ -320,12 +320,12 @@
   * Добавлена опция `--partition-size` в [команды](./reference/ydb-cli/workload-click-bench.md) `{{ ydb-cli }} workload <clickbench|tpcds|tpch> init` для установки максимального размера партиции в мегабайтах для строчных таблиц.
   * Добавлены параметры диапазона дат (`--date-to`, `--date-from`) в операции `{{ ydb-cli }} workload log run` для поддержки равномерного распределения первичных ключей.
 * Улучшена функциональность резервного копирования и восстановления:
-  * Добавлены опции `--replace` и `--verify-existence` в [команду](./reference/ydb-cli/export-import/tools-restore.md#schema-objects) `{{ ydb-cli }} tools restore` для управления удалением существующих объектов, совпадающих с объектами в резервной копии, перед восстановлением.
-  * Улучшена [команда](./reference/ydb-cli/export-import/tools-dump.md#schema-objects) `{{ ydb-cli }} tools dump`: {% if feature_async_replication %}[таблицы-реплики](./concepts/async-replication.md){% else %}таблицы-реплики{% endif %} у ASYNC REPLICATION и их [потоки изменений](./concepts/glossary.md#changefeed) не сохраняются в локальные резервные копии. Это предотвращает дублирование потоков изменений и уменьшает размер резервной копии на диске.
+  * Добавлены опции `--replace` и `--verify-existence` в [команду](database-management/export-import/tools-restore.md#schema-objects) `{{ ydb-cli }} tools restore` для управления удалением существующих объектов, совпадающих с объектами в резервной копии, перед восстановлением.
+  * Улучшена [команда](database-management/export-import/tools-dump.md#schema-objects) `{{ ydb-cli }} tools dump`: {% if feature_async_replication %}[таблицы-реплики](concepts/async-replication.md){% else %}таблицы-реплики{% endif %} у ASYNC REPLICATION и их [потоки изменений](./concepts/glossary.md#changefeed) не сохраняются в локальные резервные копии. Это предотвращает дублирование потоков изменений и уменьшает размер резервной копии на диске.
 * Изменения, повышающие удобство использования CLI:
   * Вывод подробной справки (`-hh`) теперь показывает всё дерево подкоманд.
   * Добавлена автоматическая вставка парных скобок в интерактивном режиме `{{ ydb-cli }}`.
-  * Добавлена поддержка файлов с BOM (Byte Order Mark) в [командах](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file`.
+  * Добавлена поддержка файлов с BOM (Byte Order Mark) в [командах](database-management/export-import/import-file.md) `{{ ydb-cli }} import file`.
 * **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Улучшена команда `{{ ydb-cli }} debug latency`:
   * Добавлен параметр `--min-inflight` для установки минимального количества одновременных запросов (по умолчанию: 1).
   * Добавлена опция `--percentile` для указания пользовательских процентилей задержки.
@@ -340,7 +340,7 @@
   * Добавлена поддержка coordination nodes при рекурсивном удалении.
 * Исправлен код возврата команды `{{ ydb-cli }} workload * run --check-canonical` при несовпадении результатов с каноническими.
 * Исправлена проблема, когда CLI пытался читать параметры из stdin даже при отсутствии данных.
-* **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Исправлена ошибка авторизации при выполнении [команды](./reference/ydb-cli/export-import/tools-restore.md#db) `{{ ydb-cli }} admin database restore` при наличии нескольких учетных записей администраторов базы данных в восстанавливаемой резервной копии.
+* **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Исправлена ошибка авторизации при выполнении [команды](database-management/export-import/tools-restore.md#db) `{{ ydb-cli }} admin database restore` при наличии нескольких учетных записей администраторов базы данных в восстанавливаемой резервной копии.
 
 ## Версия 2.20.0 {#2-20-0}
 
@@ -348,15 +348,15 @@
 
 ### Функциональность
 
-* Добавлена поддержка [топиков](./concepts/datamodel/topic.md) при выполнении [команд](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
-* Добавлена поддержка [узлов координации](./concepts/datamodel/coordination-node.md) при выполнении [команд](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
+* Добавлена поддержка [топиков](./concepts/datamodel/topic.md) при выполнении [команд](database-management/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
+* Добавлена поддержка [узлов координации](./concepts/datamodel/coordination-node.md) при выполнении [команд](database-management/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
 * Добавлена новая команда `{{ ydb-cli }} workload log import generator`.
 * Добавлены новые глобальные опции для пользовательских сертификатов при соединении через SSL/TLS:
   * `--client-cert-file`: файл, содержащий пользовательский сертификат для SSL/TLS соединения, закодированный в PEM или PKCS#12.
   * `--client-cert-key-file`: файл, содержащий приватный ключ к пользовательскому сертификату, закодированный в PEM.
   * `--client-cert-key-password-file`: файл, содержащий пароль для приватного ключа пользовательского сертификата.
 * Запросы при выполнении команды `{{ ydb-cli }} workload run` теперь отправляются на сервер в произвольном порядке.
-* **_(Требуется сервер v25.1+)_** Добавлена поддержка [внешних источников данных](./concepts/datamodel/external_data_source.md) и [внешних таблиц](./concepts/datamodel/external_table.md) при выполнении [команд](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
+* **_(Требуется сервер v25.1+)_** Добавлена поддержка [внешних источников данных](./concepts/datamodel/external_data_source.md) и [внешних таблиц](./concepts/datamodel/external_table.md) при выполнении [команд](database-management/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
 * **_(Экспериментально)_** Добавлена команда `{{ ydb-cli }} admin node config init` для инициализации директории с конфигурационными файлами узла.
 * **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Добавлена [команда](./reference/ydb-cli/commands/configuration/cluster/generate.md) `{{ ydb-cli }} admin cluster config generate` для генерации файла [конфигурации V2](./devops/configuration-management/configuration-v2/index.md) из [файла конфигурации V1](./devops/configuration-management/configuration-v2/index.md).
 * **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Добавлены [команда](./reference/ydb-cli/export-import/tools-dump#cluster) `{{ ydb-cli }} admin cluster dump` и [команда](./reference/ydb-cli/export-import/tools-restore#cluster) `{{ ydb-cli }} admin cluster restore` для создания дампа кластера. Дамп кластера содержит список баз данных с метаданными, пользователей и группы, но не содержит схемные объекты.
@@ -376,8 +376,8 @@
 
 ### Функциональность
 
-* Добавлена поддержка [потоков изменений (changefeeds)](./concepts/glossary.md#changefeed) при выполнении [команд](./reference/ydb-cli/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
-* Добавлена рекомендация с текстом `CREATE TABLE` при схемной ошибке во время выполнения [команды](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file csv`.
+* Добавлена поддержка [потоков изменений (changefeeds)](./concepts/glossary.md#changefeed) при выполнении [команд](database-management/export-import/tools-dump.md) `{{ ydb-cli }} tools dump` и `{{ ydb-cli }} tools restore`.
+* Добавлена рекомендация с текстом `CREATE TABLE` при схемной ошибке во время выполнения [команды](database-management/export-import/import-file.md) `{{ ydb-cli }} import file csv`.
 * Добавлен вывод статистики для текущего процесса при выполнении [команды](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload`.
 * Добавлен текст запроса к сообщению, если запрос завершился ошибкой при выполнении [команды](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload run`.
 * Добавлено сообщение в случае ошибки истечения глобального таймаута при выполнении [команды](./reference/ydb-cli/commands/workload/index.md) `{{ ydb-cli }} workload run`.
@@ -388,7 +388,7 @@
 
 {% endif %}
 
-* **_(Требуется сервер v25.1+)_** Добавлена опция `--skip-checksum-validation` для [команды](./reference/ydb-cli/export-import/import-s3.md) `{{ ydb-cli }} import s3`, позволяющая отключить валидацию контрольной суммы на стороне сервера.
+* **_(Требуется сервер v25.1+)_** Добавлена опция `--skip-checksum-validation` для [команды](database-management/export-import/import-s3.md) `{{ ydb-cli }} import s3`, позволяющая отключить валидацию контрольной суммы на стороне сервера.
 * **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Для команды `{{ ydb-cli }} debug ping` добавлены новые опции: `--chain-length`, `--chain-work-duration`, `--no-tail-chain`.
 * **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Для команды `{{ ydb-cli }} admin storage fetch` добавлены новые опции: `--dedicated-storage-section` и `--dedicated-cluster-section`.
 * **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Для команды `{{ ydb-cli }} admin storage replace` добавлены новые опции: `--filename`, `--dedicated-cluster-yaml`, `--dedicated-storage-yaml`, `--enable-dedicated-storage-section` и `--disable-dedicated-storage-section`.
@@ -409,7 +409,7 @@
 * Добавлена поддержка [представлений (VIEW)](./concepts/datamodel/view) при выполнении операций резервного копирования `{{ ydb-cli }} tools dump` и восстановления `{{ ydb-cli }} tools restore`. Представления сохраняются в файл "create_view.sql" в виде запросов `CREATE VIEW`, которые будут выполнены для восстановления.
 * В [команду](./reference/ydb-cli/workload-topic#run-write) `{{ ydb-cli }} workload topic run` добавлены опции `--tx-commit-interval` и `--tx-commit-messages`, которые задают интервал между коммитами транзакций в миллисекундах и в количестве записанных сообщений соответственно.
 * В [команде](./reference/ydb-cli/topic-read) `{{ ydb-cli }} topic read` параметр `--consumer` перестал быть обязательным. В режиме чтения без подписчика обязательно должны быть указаны идентификаторы партиций с помощью параметра `--partition-ids`. Чтение в этом случае выполняется без сохранения коммита оффсетов.
-* [Команда](./reference/ydb-cli/export-import/import-file.md) `{{ ydb-cli }} import file csv` теперь сохраняет прогресс выполнения. Повторный запуск команды импорта продолжится с той строки, на которой она была прервана.
+* [Команда](database-management/export-import/import-file.md) `{{ ydb-cli }} import file csv` теперь сохраняет прогресс выполнения. Повторный запуск команды импорта продолжится с той строки, на которой она была прервана.
 * В командах `{{ ydb-cli }} workload kv` и `{{ ydb-cli }} workload stock` значение параметра `--executer` по умолчанию изменено на "generic", благодаря чему они больше не используют устаревшую инфраструктуру выполнения запросов.
 * Изменен формат загрузки данных в таблицы для нагрузочных тестов `{{ ydb-cli }} workload` с CSV на Parquet.
 * **_(Требуется сервер v25.1+)_** **_(Экспериментально)_** Добавлена команда `{{ ydb-cli }} admin storage` с подкомандами `fetch` и `replace` для управления конфигурацией хранилища сервера.
@@ -433,7 +433,7 @@
 
 ### Производительность
 
-* Улучшена производительность [параллельного восстановления из файловой системы](./reference/ydb-cli/export-import/tools-restore.md) с помощью команды `{{ ydb-cli }} tools restore`.
+* Улучшена производительность [параллельного восстановления из файловой системы](database-management/export-import/tools-restore.md) с помощью команды `{{ ydb-cli }} tools restore`.
 
 ### Исправления ошибок
 
@@ -520,8 +520,8 @@
 ### Функциональность
 
 * Добавлены команды управления конфигурациями кластера [ydb admin config](reference/ydb-cli/configs.md) и [ydb admin volatile-config](reference/ydb-cli/configs.md).
-* Добавлена поддержка загрузки PostgreSQL-совместимых типов командой [ydb import file csv|tsv|json](reference/ydb-cli/export-import/import-file.md). Только для строковых таблиц.
-* Добавлена поддержка загрузки директории из S3-совместимого хранилища в команде [ydb import s3](reference/ydb-cli/export-import/import-s3.md). Пока доступна только под Linux и Mac OS.
+* Добавлена поддержка загрузки PostgreSQL-совместимых типов командой [ydb import file csv|tsv|json](database-management/export-import/import-file.md). Только для строковых таблиц.
+* Добавлена поддержка загрузки директории из S3-совместимого хранилища в команде [ydb import s3](database-management/export-import/import-s3.md). Пока доступна только под Linux и Mac OS.
 * Добавлена поддержка вывода результата выполнения команд [ydb table query execute](reference/ydb-cli/table-query-execute.md), [ydb yql](reference/ydb-cli/yql.md) и [ydb scripting yql](reference/ydb-cli/scripting-yql.md) в формате [Apache Parquet](https://parquet.apache.org/docs/).
 * В командах [ydb workload](reference/ydb-cli/commands/workload/index.md) добавлена опция `--executer`, задающая используемый тип запросов.
 * Добавлена колонка медианного времени выполнения бенчмарка в таблице статистики в команде [ydb workload clickbench](reference/ydb-cli/workload-click-bench.md).
@@ -574,12 +574,12 @@
 
 ### Исправления ошибок
 
-* Исправлена потеря строк при загрузке командой [ydb import file json](reference/ydb-cli/export-import/import-file.md).
+* Исправлена потеря строк при загрузке командой [ydb import file json](database-management/export-import/import-file.md).
 * Исправлен неучет статистики во время прогрева команд [ydb workload topic run write|read|full](reference/ydb-cli/workload-topic.md#run-write).
 * Исправлен неполный вывод статистики в командах [ydb scripting yql](reference/ydb-cli/scripting-yql.md) и [ydb yql](reference/ydb-cli/yql.md).
-* Исправлен неправильный вывод progress bar'a в командах [ydb tools dump](reference/ydb-cli/export-import/tools-dump.md) и [ydb tools restore](reference/ydb-cli/export-import/tools-restore.md).
-* Исправлена ошибка загрузки больших файлов с заголовком в команде [ydb import file csv|tsv](reference/ydb-cli/export-import/import-file.md).
-* Исправлено зависание команды [ydb tools restore --import-data](reference/ydb-cli/export-import/tools-restore.md#optional).
+* Исправлен неправильный вывод progress bar'a в командах [ydb tools dump](database-management/export-import/tools-dump.md) и [ydb tools restore](database-management/export-import/tools-restore.md).
+* Исправлена ошибка загрузки больших файлов с заголовком в команде [ydb import file csv|tsv](database-management/export-import/import-file.md).
+* Исправлено зависание команды [ydb tools restore --import-data](database-management/export-import/tools-restore.md#optional).
 * Исправлена ошибка `Unknown value Rejected` при выполнении команды [ydb operation list buildindex](reference/ydb-cli/operation-list.md).
 
 ## Версия 2.5.0 {#2-5-0}
@@ -588,17 +588,17 @@
 
 ### Функциональность
 
-* Для команды `{{ ydb-cli }} import file` добавлен параметр [--timeout](reference/ydb-cli/export-import/import-file.md#optional), задающий время, в течение которого должна быть выполнена операция на сервере.
-* Добавлен индикатор прогресса в командах [ydb scheme rmdir --recursive](reference/ydb-cli/commands/dir.md#rmdir) и [ydb import file](reference/ydb-cli/export-import/import-file.md).
+* Для команды `{{ ydb-cli }} import file` добавлен параметр [--timeout](database-management/export-import/import-file.md#optional), задающий время, в течение которого должна быть выполнена операция на сервере.
+* Добавлен индикатор прогресса в командах [ydb scheme rmdir --recursive](reference/ydb-cli/commands/dir.md#rmdir) и [ydb import file](database-management/export-import/import-file.md).
 * Добавлена команда [ydb workload kv run read-rows](reference/ydb-cli/workload-kv.md#read-rows-kv), которая нагружает базу запросами на чтение строк, используя новый экспериментальный API вызов ReadRows (реализован только в ветке [main](https://github.com/ydb-platform/ydb)), выполняющий более быстрое чтение по ключу, чем [select](reference/ydb-cli/workload-kv.md#select-kv).
 * В [ydb workload topic](reference/ydb-cli/workload-topic.md) добавлены новые параметры `--warmup-time`, `--percentile`, `--topic`, задающие время прогрева теста, процентиль в выводе статистики и имя топика соответственно.
 * Добавлена команда [ydb workload tpch](reference/ydb-cli/workload-tpch.md) для запуска нагрузочного теста TPC-H.
-* Добавлен флаг `--ordered` в команде [ydb tools dump](reference/ydb-cli/export-import/tools-dump.md), сохраняющий порядок по первичному ключу в таблицах.
+* Добавлен флаг `--ordered` в команде [ydb tools dump](database-management/export-import/tools-dump.md), сохраняющий порядок по первичному ключу в таблицах.
 
 ### Производительность
 
-* Увеличена скорость загрузки данных в команде `{{ ydb-cli }} import file` за счет добавления параллельной загрузки. Число потоков задается новым параметром [--threads](reference/ydb-cli/export-import/import-file.md#optional).
-* Увеличена производительность команды [ydb import file json](reference/ydb-cli/export-import/import-file.md), за счет уменьшения числа копирований данных.
+* Увеличена скорость загрузки данных в команде `{{ ydb-cli }} import file` за счет добавления параллельной загрузки. Число потоков задается новым параметром [--threads](database-management/export-import/import-file.md#optional).
+* Увеличена производительность команды [ydb import file json](database-management/export-import/import-file.md), за счет уменьшения числа копирований данных.
 
 ## Версия 2.4.0 {#2-4-0}
 
@@ -606,7 +606,7 @@
 
 ### Функциональность
 
-* Добавлена возможность загрузки нескольких файлов командой [ydb import file](reference/ydb-cli/export-import/import-file.md).
+* Добавлена возможность загрузки нескольких файлов командой [ydb import file](database-management/export-import/import-file.md).
 * Добавлена поддержка удаления колоночных таблиц для команды [ydb scheme rmdir --recursive](reference/ydb-cli/commands/dir.md#rmdir).
 * Повышена стабильность работы команды [ydb workload topic](reference/ydb-cli/workload-topic.md).
 
@@ -622,8 +622,8 @@
 * Для команды `{{ ydb-cli }} scheme rmdir` добавлен параметр [--recursive](reference/ydb-cli/commands/dir.md#rmdir-options), который позволяет рекурсивно удалить директорию вместе со всем содержимым.
 * Для команды [ydb scheme describe](reference/ydb-cli/commands/scheme-describe.md) добавлена поддержка типов `topic` и `coordination node`.
 * Для команды `{{ ydb-cli }} topic consumer` добавлен параметр [--commit](reference/ydb-cli/topic-read.md#osnovnye-opcionalnye-parametry) для подтверждения прочитанных сообщений.
-* Для команды `{{ ydb-cli }} import file csv|tsv` добавлен параметр [--columns](reference/ydb-cli/export-import/import-file.md#optional), с помощью которого можно указать список колонок вместо заголовка в файле.
-* Для команды `{{ ydb-cli }} import file csv|tsv` добавлен параметр [--newline-delimited](reference/ydb-cli/export-import/import-file.md#optional), который подтверждает отсутствие символа переноса строки в данных. Использование этого параметра ускоряет импорт за счет параллельного чтения из нескольких секций файла.
+* Для команды `{{ ydb-cli }} import file csv|tsv` добавлен параметр [--columns](database-management/export-import/import-file.md#optional), с помощью которого можно указать список колонок вместо заголовка в файле.
+* Для команды `{{ ydb-cli }} import file csv|tsv` добавлен параметр [--newline-delimited](database-management/export-import/import-file.md#optional), который подтверждает отсутствие символа переноса строки в данных. Использование этого параметра ускоряет импорт за счет параллельного чтения из нескольких секций файла.
 
 ### Исправления ошибок
 
@@ -650,8 +650,8 @@
 ### Улучшения
 
 * Добавлена поддержка параметра `--stats` команды [ydb scheme describe](reference/ydb-cli/commands/scheme-describe.md) для колоночных таблиц.
-* Добавлена поддержка файлов в формате Parquet для импорта командой [ydb import](reference/ydb-cli/export-import/import-file.md).
-* Поддержаны дополнительное логирование и ретраи для команды [ydb import](reference/ydb-cli/export-import/import-file.md).
+* Добавлена поддержка файлов в формате Parquet для импорта командой [ydb import](database-management/export-import/import-file.md).
+* Поддержаны дополнительное логирование и ретраи для команды [ydb import](database-management/export-import/import-file.md).
 
 ## Версия 2.1.0 {#2-1-0}
 
@@ -664,7 +664,7 @@
 * Для команды [ydb scheme ls](reference/ydb-cli/commands/scheme-ls.md) добавлен параметр `-1`, включающая режим вывода по одному объекту на строку.
 * URL сервиса IAM теперь можно сохранять в профиле.
 * Добавлена возможность использовать аутентификацию по логину и паролю без указания пароля.
-* Добавлена поддержка профилей AWS в команде [ydb export s3](reference/ydb-cli/export-import/auth-s3.md#auth).
+* Добавлена поддержка профилей AWS в команде [ydb export s3](database-management/export-import/auth-s3.md#auth).
 * Добавлена возможность создания профиля используя `stdin`. Например, можно передать вывод команды [YC CLI](https://cloud.yandex.ru/docs/cli/) `yc ydb database get information` на вход команде `{{ ydb-cli }} config profile create`.
 
 ### Исправления ошибок
@@ -710,5 +710,5 @@
 
 ### Функциональность
 
-* Добавлена возможность сжатия данных при экспорте в S3-совместимое хранилище (см. параметр `--compression` команды [ydb export s3](reference/ydb-cli/export-import/export-s3.md)).
+* Добавлена возможность сжатия данных при экспорте в S3-совместимое хранилище (см. параметр `--compression` команды [ydb export s3](database-management/export-import/export-s3.md)).
 * Добавлена возможность управления автоматической проверкой доступности новой версии {{ ydb-short-name }} CLI (см. параметры `--disable-checks` и `--enable-checks` команды [ydb version](reference/ydb-cli/version.md)).

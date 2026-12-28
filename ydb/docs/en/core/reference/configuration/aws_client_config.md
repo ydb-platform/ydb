@@ -52,7 +52,7 @@ aws_client_config:
 ## See also
 
 - [{#T}](log_config.md) for logging of the {{ ydb-short-name }} server process. The `log_config` block nested under `aws_client_config` applies only to AWS SDK and is unrelated to the server logging configuration.
-- [{#T}](../ydb-cli/export-import/index.md) for S3 import and export from the CLI. Storage access is configured there, not in `aws_client_config`.
+- [{#T}](../../database-management/export-import/index.md) for S3 import and export from the CLI. Storage access is configured there, not in `aws_client_config`.
 
 ## Related scenarios ("S3 in YDB")
 

@@ -68,5 +68,5 @@ Error: Failed to get next val for sequence: /dev/test/users/_serial_column_user_
 
 The next value is allocated by the generator before the row is actually inserted and is considered consumed even if the row is not successfully written (for example, when the transaction rolls back). Therefore the set of values in such a column may have gaps and consist of several disjoint ranges.
 
-For tables with auto-increment columns, the [copy](../../../reference/ydb-cli/tools-copy.md), [dump](../../../reference/ydb-cli/export-import/tools-dump.md), [restore](../../../reference/ydb-cli/export-import/import-file.md), and [import](../../../reference/ydb-cli/export-import/import-s3.md)/[export](../../../reference/ydb-cli/export-import/export-s3.md) operations are supported.
+For tables with auto-increment columns, the [copy](../../../reference/ydb-cli/tools-copy.md), [dump](../../../database-management/export-import/tools-dump.md), [restore](../../../database-management/export-import/import-file.md), and [import](../../../database-management/export-import/import-s3.md)/[export](../../../database-management/export-import/export-s3.md) operations are supported.
 

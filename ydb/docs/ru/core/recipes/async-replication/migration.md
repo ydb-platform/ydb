@@ -163,17 +163,17 @@ WITH (
 
 ### 2.2. Создание экземпляра и восстановление из резервной копии {#create-backup}
 
-Для этого способа **не выполняйте создание экземпляра из раздела 2.1**. Сначала выполните [предварительные условия руководства по первоначальной синхронизации](../../devops/async-replication-initial-sync.md#prerequisites): подготовьте S3-хранилище, доступы, свободный префикс и период доступности изменений. Секрет `source_token` уже создан на шаге 1.3 этого рецепта; используйте его повторно, не создавая второй секрет. Затем выполните шаги 1–5 того же руководства. Оно включает создание репликации с `INITIAL_SCAN = FALSE`, проверку готовности CDC, экспорт, импорт и запуск применения изменений.
+Для этого способа **не выполняйте создание экземпляра из раздела 2.1**. Сначала выполните [предварительные условия руководства по первоначальной синхронизации](../../database-management/async-replication/initial-sync.md#prerequisites): подготовьте S3-хранилище, доступы, свободный префикс и период доступности изменений. Секрет `source_token` уже создан на шаге 1.3 этого рецепта; используйте его повторно, не создавая второй секрет. Затем выполните шаги 1–5 того же руководства. Оно включает создание репликации с `INITIAL_SCAN = FALSE`, проверку готовности CDC, экспорт, импорт и запуск применения изменений.
 
 В этом руководстве используйте те же имена объектов: `my_replication`, `replica_table`, `source_token`, `original_table` и профили `source` и `target`. После появления состояния `running` перейдите к [оценке отставания](#replication-lag).
 
 <!-- Якоря s3-* сохраняют прямые адреса отдельных шагов исходного рецепта миграции при переносе раздела. -->
 Отдельные шаги руководства:
 
-- [Проверка готовности потоков изменений](../../devops/async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
-- [Экспорт исходных данных](../../devops/async-replication-initial-sync.md#export). {#s3-export}
-- [Импорт в приёмник](../../devops/async-replication-initial-sync.md#import). {#s3-import}
-- [Запуск применения изменений](../../devops/async-replication-initial-sync.md#start-replication). {#s3-start-replication}
+- [Проверка готовности потоков изменений](../../database-management/async-replication/initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
+- [Экспорт исходных данных](../../database-management/async-replication/initial-sync.md#export). {#s3-export}
+- [Импорт в приёмник](../../database-management/async-replication/initial-sync.md#import). {#s3-import}
+- [Запуск применения изменений](../../database-management/async-replication/initial-sync.md#start-replication). {#s3-start-replication}
 
 ## 3. Перенос первоначальных данных {#initial-sync}
 

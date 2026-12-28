@@ -88,13 +88,13 @@ You can get the progress of the initial table scan from the [description](../ref
 
 #### Synchronization Using Backup and Restore {#export-import-sync}
 
-With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [backup to S3](../reference/ydb-cli/export-import/export-s3.md) and [restore from S3](../reference/ydb-cli/export-import/import-s3.md) operations. This method uses the backup mechanism to transfer large datasets.
+With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [backup to S3](../database-management/export-import/export-s3.md) and [restore from S3](../database-management/export-import/import-s3.md) operations. This method uses the backup mechanism to transfer large datasets.
 
 Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. The target tables are not attached to replication at this stage.
 
 After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables become read-only.
 
-To ensure data completeness, changefeeds must be ready before the backup is created, and accumulated records must remain available until their processing is acknowledged. The availability period is set with the [AVAILABILITY_PERIOD](#availability-period) parameter. For the procedure and checks, see the [guide to initial synchronization using backup and restore](../devops/async-replication-initial-sync.md).
+To ensure data completeness, changefeeds must be ready before the backup is created, and accumulated records must remain available until their processing is acknowledged. The availability period is set with the [AVAILABILITY_PERIOD](#availability-period) parameter. For the procedure and checks, see the [guide to initial synchronization using backup and restore](../database-management/async-replication/initial-sync.md).
 
 #### Choosing an Initial Synchronization Method {#initial-sync-comparison}
 
@@ -159,7 +159,7 @@ replication-scope preserves the original section address and is linked from the 
     * [Full-text indexes](../dev/fulltext-indexes.md) (`fulltext_plain` and `fulltext_relevance`) and [JSON indexes](../dev/json-indexes.md) (`json`).
     * [Local Bloom filters](../dev/bloom-skip-indexes.md) (`LOCAL USING bloom_filter`) on a primary key prefix.
 
-    For [initial synchronization through S3](../devops/async-replication-initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
+    For [initial synchronization through S3](../database-management/async-replication/initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
 
   * [User topics](datamodel/topic.md) under the following conditions:
 
@@ -268,4 +268,4 @@ To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](.
 
 - [Choosing a migration method](../recipes/async-replication/index.md).
 - [Migration using asynchronous replication](../recipes/async-replication/migration.md).
-- [Initial synchronization using a backup](../devops/async-replication-initial-sync.md).
+- [Initial synchronization using a backup](../database-management/async-replication/initial-sync.md).

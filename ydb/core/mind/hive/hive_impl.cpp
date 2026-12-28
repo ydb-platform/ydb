@@ -1317,9 +1317,6 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
         if (record.ForcedGroupIDsSize() && RequiresForcedReassignValidation(*tablet)) {
             return StartForcedReassign(*tablet, ev);
         }
-        if (tablet->IsReadyToBlockStorage()) {
-            return;
-        }
         tablet->ChannelProfileReassignReason = ev->Get()->Record.GetReassignReason();
         std::bitset<MAX_TABLET_CHANNELS> channelProfileNewGroup;
         auto channels = tablet->GetChannelCount();

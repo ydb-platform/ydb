@@ -13483,7 +13483,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
-    Y_UNIT_TEST(TestStaleGroupUpdateDuringStorageBlock) {
+    void TestStaleGroupUpdate(bool stopBeforePoolReply) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 2);
         const ui64 hiveTablet = MakeDefaultHiveID();
@@ -13508,13 +13508,71 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         });
         SendReassignTablet(runtime, hiveTablet, tabletId, TVector<ui32>{0}, TVector<ui32>{group});
         runtime.WaitFor("outstanding storage block", [&] { return !blockResult.empty(); });
+        if (stopBeforePoolReply) {
+            blockResult.Stop().Unblock();
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+            SendStopTablet(runtime, hiveTablet, tabletId, 0);
+        }
+
         refresh.Stop().Unblock();
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        const auto expected = stopBeforePoolReply ? NHive::ETabletState::Stopped : NHive::ETabletState::BlockStorage;
         UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender).GetState(),
-            static_cast<ui32>(NHive::ETabletState::BlockStorage));
+            static_cast<ui32>(expected));
 
-        blockResult.Stop().Unblock();
-        MakeSureTabletIsUp(runtime, tabletId, 0);
+        if (stopBeforePoolReply) {
+            MakeSureTabletIsDown(runtime, tabletId, 0);
+        } else {
+            blockResult.Stop().Unblock();
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+        }
+    }
+
+    Y_UNIT_TEST(TestStaleGroupUpdateDuringStorageBlock) {
+        TestStaleGroupUpdate(false);
+    }
+
+    Y_UNIT_TEST(TestStaleGroupUpdateAfterStop) {
+        TestStaleGroupUpdate(true);
+    }
+
+    Y_UNIT_TEST(TestStaleGroupUpdateWhileStoppingInGroupAssignment) {
+        TMonDiagnosticsTest test(true, 2);
+        const auto tablet = test.Tablets.front();
+        TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> refresh(test.Runtime);
+        SendReassignTablet(test.Runtime, test.HiveTablet, tablet, TVector<ui32>{0});
+        test.Runtime.WaitFor("pending pool refresh", [&] { return !refresh.empty(); });
+
+        SendStopTablet(test.Runtime, test.HiveTablet, tablet, 0);
+        refresh.Stop().Unblock();
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        const auto info = GetHiveTabletInfo(test.Runtime, test.HiveTablet, tablet, test.Sender, true);
+        UNIT_ASSERT_VALUES_EQUAL(info.GetState(), static_cast<ui32>(NHive::ETabletState::StoppingInGroupAssignment));
+        UNIT_ASSERT_VALUES_EQUAL(info.GetTabletChannels(0).HistorySize(), 1);
+    }
+
+    Y_UNIT_TEST(TestForcedReassignDuringStorageBlock) {
+        TMonDiagnosticsTest test(true, 2);
+        const auto tablet = test.Tablets.front();
+        const auto info = GetHiveTabletInfo(test.Runtime, test.HiveTablet, tablet, test.Sender, true);
+        const ui32 target = info.GetTabletChannels(1).GetHistory(0).GetGroup();
+        const auto hiveActor = GetHiveActor(test.Runtime, test.HiveTablet);
+        TBlockEvents<TEvTabletBase::TEvBlockBlobStorageResult> result(test.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == hiveActor && ev->Get()->TabletId == tablet;
+        });
+        SendReassignTablet(test.Runtime, test.HiveTablet, tablet, TVector<ui32>{0});
+        test.Runtime.WaitFor("first channel storage block", [&] { return !result.empty(); });
+
+        SendReassignTablet(test.Runtime, test.HiveTablet, tablet, TVector<ui32>{1}, TVector<ui32>{target});
+        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        const auto blocked = GetHiveTabletInfo(test.Runtime, test.HiveTablet, tablet, test.Sender, true);
+        UNIT_ASSERT_VALUES_EQUAL(blocked.GetState(), static_cast<ui32>(NHive::ETabletState::BlockStorage));
+        UNIT_ASSERT_VALUES_EQUAL(blocked.GetTabletChannels(1).HistorySize(), 1);
+
+        result.Stop().Unblock();
+        MakeSureTabletIsUp(test.Runtime, tablet, 0);
+        const auto finished = GetHiveTabletInfo(test.Runtime, test.HiveTablet, tablet, test.Sender, true);
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetTabletChannels(1).HistorySize(), 2);
     }
 
     Y_UNIT_TEST(TestReassignTabletAlreadyBlockingStorage) {

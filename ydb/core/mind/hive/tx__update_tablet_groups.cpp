@@ -140,9 +140,8 @@ public:
                 {"tabletId", TabletId});
             return true;
         }
-        // A pool refresh or restart can queue another update before the first one consumes the mask.
-        // Leave the state and restart subscribers to the outstanding block result.
-        if (tablet->IsReadyToBlockStorage()) {
+        // A deferred reassign can start from ReadyToWork. A late reply must respect a stop or storage block.
+        if (!tablet->IsReadyToAssignGroups() && !tablet->IsReadyToReassignTablet()) {
             return true;
         }
         auto& channelsToReassign = ForcedReassign ? forcedChannels : tablet->ChannelProfileNewGroup;

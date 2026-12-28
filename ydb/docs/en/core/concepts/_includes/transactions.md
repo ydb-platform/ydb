@@ -83,6 +83,12 @@ For efficient execution, a transaction should be formed so that the first part o
 
 For more information about YQL support in {{ ydb-short-name }}, see the [YQL documentation](../../yql/reference/index.md).
 
+### Errors in an open transaction {#transaction-errors}
+
+A query error in an open transaction invalidates the entire transaction. For example, if a Table Service `ExecuteDataQuery` request with an open transaction ID (`tx_id`) fails to compile, the server ends the transaction even though the query did not execute. A subsequent valid `ExecuteDataQuery` request with the same `tx_id` returns [`NOT_FOUND`](../../reference/ydb-sdk/ydb-status-codes.md#not-found).
+
+If you need to correct the query, start a new transaction and run the entire sequence of operations with the corrected query. If a [temporary failure](../../reference/ydb-sdk/error_handling.md) allows a retry, run the entire sequence in a new transaction as well.
+
 ## Distributed Transactions {#distributed-tx}
 
 A database [table](../datamodel/table.md) in {{ ydb-short-name }} can be sharded by the range of the primary key values. Different table shards can be served by different distributed database servers (including ones in different locations). They can also move independently between servers to enable rebalancing or ensure shard operability if servers or network equipment goes offline.

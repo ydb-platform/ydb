@@ -530,3 +530,65 @@ static_erasure: none
             )
 
         self.assertEqual(probes, [])
+
+
+class PDiskBootstrapTest(TestCase):
+    def test_wait_before_database_creation(self):
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                calls = mock.Mock()
+                details = SimpleNamespace(hosts=[SimpleNamespace(hostname='h', drives=[SimpleNamespace(path='/d')])],
+                                          grpc_config={'port': 2135})
+                with mock.patch.object(handlers.config_client, 'ConfigClient', return_value=calls), \
+                        mock.patch.object(handlers.blobstorage_init, 'wait_pdisks_ready', calls.wait):
+                    instance = handlers.Slice({}, nodes.Nodes(['h']), details, configurator=SimpleNamespace(v2=v2))
+                    instance._Slice__init_blobstorage_kikimr = calls.init
+                    instance._Slice__create_databases = calls.create
+                    instance._dynamic_provision()
+                    self.assertEqual(calls.mock_calls, [
+                        mock.call.bootstrap_cluster(mock.ANY) if v2 else mock.call.init(),
+                        mock.call.wait('h:2135', [('h', '/d')]),
+                        mock.call.create(),
+                    ])
+
+    def test_wait_includes_storage_outside_static_group_but_skips_compute_hosts(self):
+        content = """
+hosts:
+- {name: a.search.yandex.net, host_config_id: 1, rack: r1, datacenter: dc1}
+- {name: b.search.yandex.net, host_config_id: 1, rack: r2, datacenter: dc1}
+- {name: c.search.yandex.net, host_config_id: 1, rack: r3, datacenter: dc1, storage: false}
+host_configs:
+- host_config_id: 1
+  drive:
+  - {path: /dev/disk1, type: SSD}
+static_bs_group_hosts: [a.search.yandex.net]
+static_erasure: none
+grpc_config: {port: 2135}
+"""
+        with mock.patch('builtins.open', mock.mock_open(read_data=content)):
+            details = cluster_description.ClusterDetails('cluster.yaml')
+        with mock.patch.object(handlers.config_client, 'ConfigClient'), \
+                mock.patch.object(handlers.blobstorage_init, 'wait_pdisks_ready') as wait:
+            instance = handlers.Slice({}, nodes.Nodes(details.hosts_names), details, configurator=SimpleNamespace(v2=True))
+            instance._Slice__cluster_bootstrap()
+            wait.assert_called_once_with('a.search.yandex.net:2135', [
+                ('a.search.yandex.net', '/dev/disk1'),
+                ('b.search.yandex.net', '/dev/disk1'),
+            ])
+
+    def test_disk_readiness(self):
+        from ydb.core.protos import blobstorage_config_pb2, blobstorage_disk_pb2, blobstorage_base3_pb2
+        from ydb.tools.ydbd_slice.blobstorage_init import _pending_disks
+
+        config = blobstorage_config_pb2.TBaseConfig()
+        node = config.Node.add(NodeId=1, Connected=False)
+        node.HostKey.Fqdn = 'h'
+        disk = config.PDisk.add(NodeId=1, Path='/d', DriveStatus=blobstorage_base3_pb2.ACTIVE)
+        expected = {('h', '/d'), ('h', '/e')}
+        self.assertEqual(_pending_disks(config, expected)[('h', '/d')], 'node disconnected')
+        node.Connected = True
+        self.assertEqual(_pending_disks(config, expected)[('h', '/d')], 'no state reported')
+        disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Initial
+        self.assertEqual(_pending_disks(config, expected)[('h', '/d')], 'Initial')
+        disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Normal
+        self.assertEqual(_pending_disks(config, expected), {('h', '/e'): 'not registered'})

@@ -625,6 +625,12 @@ namespace NKikimr {
                         LocRecCtx->PDiskCtx->Dsk->AppendBlockSize,
                         AppData(ctx)->FeatureFlags.GetEnableCollectByCompleteDeletionBlock());
 
+                // Donors and read-only disks cannot fetch a missing Keep. Leave soft
+                // barriers suspended for as long as they serve in either mode.
+                hullCtx->WaitForMetadataOnStartup = (Config->BaseInfo.DonorMode || Config->BaseInfo.ReadOnly
+                        || (Config->RunSyncer && Config->RunRepl))
+                    && LocRecCtx->VCtx->Top->IsMirror3dc3x3();
+
                 // create THullDbRecovery, which creates THullDs
                 LocRecCtx->HullDbRecovery = std::make_shared<THullDbRecovery>(hullCtx);
                 LocRecCtx->HullCtx = hullCtx;

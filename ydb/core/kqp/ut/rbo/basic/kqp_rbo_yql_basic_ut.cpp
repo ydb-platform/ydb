@@ -499,6 +499,7 @@ std::string TestUdfConstantFolding(bool columnStore, const TString& query, size_
     config->SetEnableFoldUdfs(foldUdfs);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetEnableFallbackOnRowTables(false);
+    config->SetEnableFallbackOnMultipleStatements(false);
     config->SetDefaultCostBasedOptimizationLevel(4);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
     auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();

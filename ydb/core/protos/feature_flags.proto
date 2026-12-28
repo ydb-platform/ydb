@@ -378,7 +378,7 @@ message TFeatureFlags {
     optional bool EnableImportInParquet = 320 [default = false];
     optional bool EnableS3Scheduling = 321 [default = false];
     optional bool EnableInsecureMirrorFactory = 322 [default = false];
-    optional bool EnableDataShardUncommittedWriteSeqNum = 323 [default = true];
+    optional bool EnableDataShardUncommittedWriteSeqNum = 323 [default = false];
     // VDisk: allocate huge blobs (and small SSTs) as variable-size stripes instead of
     // size-class slots. Reads of the stripe format work even when this flag is off.
     optional bool EnableVDiskHeapAllocator = 324 [default = false, (RequireRestart) = true];
@@ -588,4 +588,6 @@ message TFeatureFlags {
     // Route reads of shared (MLP) consumers by the number of ready messages and waiting read requests
     // in partitions instead of plain round-robin.
     optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
+    // Persist the accepted 3x3 mirror-3-dc configuration and the metadata sync checkpoint.
+    optional bool EnableVDiskGroupConfigPersistence = 448 [default = false, (RequireRestart) = true];
 }

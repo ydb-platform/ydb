@@ -21,8 +21,11 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_codegen.h>  // Y_IGNORE
 #include <yql/essentials/minikql/computation/mkql_llvm_base.h>  // Y_IGNORE
+#include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/minikql/mkql_utils.h>
 #include <yql/essentials/minikql/defs.h>
 
 #include <util/generic/scope.h>
@@ -242,7 +245,7 @@ void FillWithRefs(TUnboxedValuePod* values, size_t count, TGetValue&& getValue) 
 std::optional<size_t> EstimateUvPackSize(const TArrayRef<const TUnboxedValuePod> items, const TArrayRef<TType* const> types) {
     size_t sizeSum = 0;
     for (size_t i = 0; i < items.size(); ++i) {
-        const auto size = TDqHashCombineTupleLayout::EstimateValueMemorySize(items[i], types[i]);
+        const auto size = TDqHashCombineTupleLayout::EstimateValueMemorySize(items[i], types[i], true);
         if (!size) {
             return {};
         }
@@ -1306,6 +1309,43 @@ protected:
 
     ISpiller::TPtr Spiller;
 
+    struct TSetSpillFunctions {
+        size_t Column;
+        TUnboxedValue Serialize;
+        TUnboxedValue Deserialize;
+    };
+    std::vector<TSetSpillFunctions> SetSpillFunctions;
+
+    void PrepareSetSpilling(std::vector<TType*>& spillTypes) {
+        const TTypeBuilder types(Ctx.TypeEnv);
+        for (const auto& state : Nodes.SetStates) {
+            const size_t column = KeyTypes.size() + state.Index;
+            auto*& type = spillTypes[column];
+            const bool optional = type->IsOptional();
+            auto* stateType = optional ? AS_TYPE(TOptionalType, type)->GetItemType() : type;
+            // The cached pattern and the task can intern resource tags in different type environments
+            auto* resource = types.NewResourceType(AS_TYPE(TResourceType, stateType)->GetTag());
+            const auto resolve = [&](TStringBuf name, TType* argument) {
+                auto* userType = types.NewTupleType({types.NewTupleType({argument}), types.NewEmptyStructType(), state.ItemType});
+                TFunctionTypeInfo info;
+                const auto status = Ctx.HolderFactory.GetFunctionRegistry()->FindFunctionTypeInfo(
+                    Ctx.LangVer, Ctx.RuntimeSettings, Ctx.TypeEnv, Ctx.TypeInfoHelper, Ctx.CountersProvider,
+                    name, userType, {}, 0, NUdf::TSourcePosition{}, Ctx.SecureParamsProvider, Ctx.LogProvider, &info);
+                MKQL_ENSURE(status.IsOk(), "Failed to resolve " << name << ": " << status.GetError());
+                MKQL_ENSURE(info.Implementation && info.FunctionType->GetArgumentsCount() == 1 &&
+                    info.FunctionType->GetArgumentType(0)->IsSameType(*argument), "Invalid spill function " << name);
+                return info;
+            };
+            auto serialize = resolve("Set.Serialize", resource);
+            auto* serialized = serialize.FunctionType->GetReturnType();
+            auto deserialize = resolve("Set.Deserialize", serialized);
+            MKQL_ENSURE(deserialize.FunctionType->GetReturnType()->IsSameType(*resource), "Set spill type mismatch");
+            type = optional ? types.NewOptionalType(serialized) : serialized;
+            SetSpillFunctions.push_back({column, TUnboxedValuePod(serialize.Implementation.Release()),
+                TUnboxedValuePod(deserialize.Implementation.Release())});
+        }
+    }
+
     size_t GetSpillRowSize() const noexcept {
         return sizeof(TUnboxedValuePod) * InputUnpackedWidth;
     }
@@ -1348,6 +1388,12 @@ protected:
                     RecordLayout.GetStateLayout().UnpackMove(
                         item + StatesOffset,
                         TArrayRef<TUnboxedValue>(logicalTuple.data() + KeyTypes.size(), logicalTuple.size() - KeyTypes.size()));
+                    for (const auto& set : SetSpillFunctions) {
+                        auto& value = logicalTuple[set.Column];
+                        if (value) {
+                            value = set.Serialize.Run(Ctx.Builder, &value);
+                        }
+                    }
                     ++totalWritten;
                     ++bucketEntries;
                     auto pageFuture = spiller.WriteWideItem(logicalPods);
@@ -1491,6 +1537,12 @@ protected:
                 }
                 ++readStateItems;
 
+                for (const auto& set : SetSpillFunctions) {
+                    auto& value = logicalTuple[set.Column];
+                    if (value) {
+                        value = set.Deserialize.Run(Ctx.Builder, &value);
+                    }
+                }
                 const ui64 hash = Hasher(reinterpret_cast<TUnboxedValuePod*>(logicalTuple.data()));
                 Store->Alloc(0, [&](char* record) {
                     RecordLayout.PackAndInsert(keyAndStateArr, record, [&] {
@@ -1928,7 +1980,8 @@ public:
         , IsAggregation(isAggregator)
         , Keyless(keyTypes.empty())
         , AllStatesNative(!nodes.NativeAggregations.empty() && nodes.NativeAggregations.size() == nodes.StateNodes.size())
-        , EnableSpilling(!Keyless && enableSpilling && ctx.SpillerFactory)
+        , EnableSpilling(!Keyless && enableSpilling && ctx.SpillerFactory &&
+            (nodes.SetStates.empty() || ctx.BridgeMode == NUdf::EBridgeMode::None))
         , InputUnpackedWidth(inputUnpackedWidth)
         , Nodes(nodes)
         , WideFieldsIndex(wideFieldsIndex)
@@ -1988,6 +2041,9 @@ public:
                 << " residual states=" << Nodes.StateNodes.size() - Nodes.NativeAggregations.size());
         }
         keyAndStateTypesVec.insert(keyAndStateTypesVec.end(), stateItemTypes.begin(), stateItemTypes.end());
+        if (EnableSpilling && !Nodes.SetStates.empty()) {
+            PrepareSetSpilling(keyAndStateTypesVec);
+        }
 
         // v1 native accumulators preserve the logical layout used by direct projections
         if (!Nodes.FastFinalize.empty() && Nodes.GetNativeAvgStates().empty()) {
@@ -3640,7 +3696,7 @@ IComputationNode* WrapDqHashOperator(TCallable& callable, const TComputationNode
         }
     } else {
         isAggregator = true;
-        enableSpilling = AS_VALUE(TDataLiteral, operatorParams->GetValue(NDqHashOperatorParams::CombineParamMemLimit))->AsValue().Get<bool>();
+        enableSpilling = params.EnableSpilling;
     }
 
     size_t maxOutputBlockLen = 0;

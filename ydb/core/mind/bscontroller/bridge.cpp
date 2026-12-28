@@ -2412,7 +2412,8 @@ void TBlobStorageController::StartStandbySeal(TSyncerState& syncerState, const T
     // Even a node disconnected before HOT_STANDBY can learn the new group generation from a VDisk
     // and write without reporting misses to BSC. Wait for it to register or time out like any lost writer.
     for (const auto& [nodeId, node] : Nodes) {
-        if (!syncerState.StandbySealExcludedNodes.contains(nodeId)) {
+        // Direct GetGroup requests without a NodeWarden create an entry for node zero, which cannot write.
+        if (nodeId && !syncerState.StandbySealExcludedNodes.contains(nodeId)) {
             syncerState.StandbySealPendingNodes.insert(nodeId);
             if (node.Registered) {
                 nodesToUpdate.insert(nodeId);

@@ -440,6 +440,8 @@ TRealStorage SetupRealPDiskAndRealVDisk(TTestActorRuntime& runtime,
 }
 
 class TLocalSyncDataReplayEnv {
+    using EEventAction = TTestActorRuntimeBase::EEventAction;
+
 public:
     TTestActorRuntime Runtime;
     TRealPDiskTestConfig TestConfig;
@@ -473,7 +475,7 @@ public:
     NPDisk::TStatusFlags CheckSpaceLogStatusFlags = {};
     TString CheckSpaceErrorReason;
     TString Details;
-    std::function<bool(TAutoPtr<IEventHandle>&)> PreFilter;
+    std::function<void(TAutoPtr<IEventHandle>&)> BeforeRecoveryLogCutDone;
 
     TLocalSyncDataReplayEnv(ui32 targetPayloadBytes, TRealPDiskTestConfig testConfig)
         : Runtime(1, false)
@@ -502,12 +504,19 @@ public:
             }
         }
 
-        auto previousEventFilter = Runtime.SetEventFilter(
+        // PDisk sends replies from worker threads. Handle them on the test thread before delivery.
+        TTestActorRuntimeBase::TEventObserver previousObserver = Runtime.SetObserverFunc(
+            [&](TAutoPtr<IEventHandle>& ev) {
+                return ObservePDiskReply(ev);
+            });
+        // VDisk actors run on the test thread. Observe their sends in order across mailboxes.
+        TTestActorRuntimeBase::TEventFilter previousEventFilter = Runtime.SetEventFilter(
             [&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
-                return EventFilter(ev);
+                ObserveVDiskSend(ev);
+                return false;
             });
         CallbackGuard = MakeHolder<TTestRuntimeCallbackGuard>(Runtime,
-            &TTestActorRuntimeBase::DefaultObserverFunc, std::move(previousEventFilter),
+            std::move(previousObserver), std::move(previousEventFilter),
             std::move(previousRegistrationObserver));
     }
 
@@ -641,12 +650,9 @@ private:
         }
     }
 
-    bool EventFilter(TAutoPtr<IEventHandle>& ev) {
+    void ObserveVDiskSend(TAutoPtr<IEventHandle>& ev) {
         if (!ev) {
-            return false;
-        }
-        if (PreFilter && PreFilter(ev)) {
-            return true;
+            return;
         }
 
         switch (ev->GetTypeRewrite()) {
@@ -667,6 +673,9 @@ private:
                 break;
 
             case TEvBlobStorage::EvRecoveryLogCutDone:
+                if (BeforeRecoveryLogCutDone) {
+                    BeforeRecoveryLogCutDone(ev);
+                }
                 if (ObserveAfterRestart) {
                     const auto *msg = ev->Get<TEvRecoveryLogCutDone>();
                     LastCutFirstLsnToKeep = msg->FirstLsnToKeep;
@@ -675,7 +684,15 @@ private:
                     }
                 }
                 break;
+        }
+    }
 
+    EEventAction ObservePDiskReply(TAutoPtr<IEventHandle>& ev) {
+        if (!ev) {
+            return EEventAction::PROCESS;
+        }
+
+        switch (ev->GetTypeRewrite()) {
             case TEvBlobStorage::EvCheckSpaceResult:
                 if (CaptureCheckSpaceResult && ev->Recipient == Edge) {
                     const auto *msg = ev->Get<NPDisk::TEvCheckSpaceResult>();
@@ -683,7 +700,7 @@ private:
                     CheckSpaceLogStatusFlags = msg->LogStatusFlags;
                     CheckSpaceErrorReason = msg->ErrorReason;
                     CheckSpaceResultReceived = true;
-                    return true;
+                    return EEventAction::DROP;
                 }
                 break;
 
@@ -704,7 +721,7 @@ private:
                         OtherOutOfSpace = true;
                     }
                     SetDetails(std::move(outOfSpaceDetails));
-                    return true;
+                    return EEventAction::DROP;
                 }
 
                 if (DropNextLocalSyncDataLogResult && msg->Status == NKikimrProto::OK) {
@@ -717,7 +734,7 @@ private:
                     CutReachedInterruptedLsn = false;
                     CutOwner = {};
                     CutOwnerRound = {};
-                    return true;
+                    return EEventAction::DROP;
                 }
                 break;
             }
@@ -726,7 +743,7 @@ private:
                 if (ev->Get<NPDisk::TEvChunkReserveResult>()->Status == NKikimrProto::OUT_OF_SPACE) {
                     OtherOutOfSpace = true;
                     SetDetails("TEvChunkReserveResult OUT_OF_SPACE");
-                    return true;
+                    return EEventAction::DROP;
                 }
                 break;
 
@@ -734,12 +751,12 @@ private:
                 if (ev->Get<NPDisk::TEvChunkWriteResult>()->Status == NKikimrProto::OUT_OF_SPACE) {
                     OtherOutOfSpace = true;
                     SetDetails("TEvChunkWriteResult OUT_OF_SPACE");
-                    return true;
+                    return EEventAction::DROP;
                 }
                 break;
         }
 
-        return false;
+        return EEventAction::PROCESS;
     }
 };
 
@@ -3314,12 +3331,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
         ui64 firstCutFirstLsnToKeep = 0;
         bool observedInsufficientCut = false;
         bool insufficientCutInjected = false;
-        env.PreFilter = [&](TAutoPtr<IEventHandle>& ev) {
+        env.BeforeRecoveryLogCutDone = [&](TAutoPtr<IEventHandle>& ev) {
             // Force the first cut notification to stop just before the replayed LocalSyncData.
             // This makes the test deterministic even when the real PDisk layout would produce a
             // sufficient first cut.
-            if (ev->GetTypeRewrite() == TEvBlobStorage::EvRecoveryLogCutDone &&
-                    env.ObserveAfterRestart && env.InterruptedLsn && !insufficientCutInjected) {
+            if (env.ObserveAfterRestart && env.InterruptedLsn && !insufficientCutInjected) {
                 const ui64 insufficientFirstLsnToKeep = env.InterruptedLsn;
                 insufficientCutInjected = true;
                 observedInsufficientCut = true;
@@ -3329,7 +3345,6 @@ Y_UNIT_TEST_SUITE(TBlobStorageSyncLogRealPDisk) {
                     NActors::NewEvent<TEvRecoveryLogCutDone>(insufficientFirstLsnToKeep),
                     ev->Flags, ev->Cookie));
             }
-            return false;
         };
 
         UNIT_ASSERT_C(env.SkeletonId, "failed to discover initial Skeleton actor");

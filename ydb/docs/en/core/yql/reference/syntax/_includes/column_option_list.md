@@ -10,6 +10,8 @@ Specifies that this column belongs to the specified column group. For more infor
 
 ### DEFAULT <default_value>
 
+{% include [add-column-default-experimental-warning](../../../../_includes/add-column-default-experimental-warning.md) %}
+
 {% note warning %}
 
 The `DEFAULT` option is supported:

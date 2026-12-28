@@ -5354,7 +5354,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         edges.insert(done);
         runtime.Schedule(TDuration::Seconds(1), IEventHandle::Create(done, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
         const auto next = runtime.WaitForEdgeActorEvent(edges);
-        UNIT_ASSERT_VALUES_EQUAL(next->GetTypeRewrite(), TEvents::TSystem::Wakeup);
+        UNIT_ASSERT_VALUES_EQUAL(next->GetTypeRewrite(), TEvents::TEvWakeup::EventType);
         runtime.Stop();
     }
 

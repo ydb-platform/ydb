@@ -89,10 +89,18 @@ public:
         if (IsAlterTable()) {
             return RequestAlterTableSchema();
         }
-        // A nested path below the root database can cross into a tenant.
-        if (Database.empty() || (Database == DatabaseFromDomain(AppData())
-                && FindRowTable(ModifyScheme())->GetName().find('/') != TString::npos)) {
+        if (Database.empty()) {
             return StartCreateDirectoryLookup();
+        }
+        // A nested path below the root database can cross into a tenant.
+        if (FindRowTable(ModifyScheme())->GetName().find('/') != TString::npos) {
+            const auto* appData = AppData();
+            if (!appData || !appData->DomainsInfo || !appData->DomainsInfo->Domain) {
+                return Finish(StatusIds::INTERNAL_ERROR, "Root database is unavailable for column expression validation");
+            }
+            if (Database == DatabaseFromDomain(appData)) {
+                return StartCreateDirectoryLookup();
+            }
         }
         StartValidation();
     }
@@ -228,7 +236,9 @@ private:
             return HandleCreateDirectory(entries);
         }
 
-        Y_ENSURE(entries.size() == 1);
+        if (entries.size() != 1) {
+            return Finish(StatusIds::INTERNAL_ERROR, "Unexpected schema lookup result count for column expression validation");
+        }
         if (purpose == ESchemaLookup::AlterTable) {
             return HandleAlterTableSchema(entries.front());
         }

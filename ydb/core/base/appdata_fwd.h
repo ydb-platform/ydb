@@ -186,6 +186,9 @@ namespace NSysView {
 }
 
 namespace NSchemeShard {
+    namespace NSqlBackup {
+        class IProvider;
+    }
     class IOperationFactory;
 }
 
@@ -227,6 +230,7 @@ struct TAppData {
     const TFormatFactory* FormatFactory = nullptr;
     const NSQS::IEventsWriterFactory* SqsEventsWriterFactory = nullptr;
     const NSchemeShard::IOperationFactory *SchemeOperationFactory = nullptr;
+    const NSchemeShard::NSqlBackup::IProvider* SqlBackupProvider = nullptr;
     const NYamlConfig::IConfigSwissKnife *ConfigSwissKnife = nullptr;
     const NSysView::ISystemViewScanFactory* SystemViewScanFactory = nullptr;
 

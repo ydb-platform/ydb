@@ -39,10 +39,17 @@ TMaybeNode<TExprBase> TYtPhysicalOptProposalTransformer::ExtractQLFilters(TExprB
         if (!tableInfo->RowSpec || !tableInfo->RowSpec->StrictSchema) {
             return node;
         }
-        if (tableInfo->Meta && tableInfo->Meta->Attrs.contains("schema_mode") && tableInfo->Meta->Attrs["schema_mode"] == "weak") {
+        if (tableInfo->Meta &&
+            (tableInfo->Meta->Attrs.Value(SCHEMA_MODE_ATTR_NAME, "") == "weak" ||
+             tableInfo->Meta->Attrs.Value(NATIVE_STRICT_SCHEMA_ATTR_NAME, "") == "false"))
+        {
             return node;
         }
         if (NYql::HasAnySetting(tableInfo->Settings.Ref(), EYtSettingType::UserSchema | EYtSettingType::UserColumns)) {
+            return node;
+        }
+        // Chunk pruning precedes QB2 preprocessing and default substitution.
+        if (NYql::HasSetting(tableInfo->Settings.Ref(), EYtSettingType::WithQB) || !tableInfo->RowSpec->DefaultValues.empty()) {
             return node;
         }
     }

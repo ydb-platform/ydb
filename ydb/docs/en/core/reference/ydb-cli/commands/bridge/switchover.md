@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge switchover` command to perform a smooth, planned transition of the specified pile to `PRIMARY` via the intermediate `PROMOTED` state. For details, see the [scenario description](../../../../concepts/bridge.md#switchover).
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General command syntax:

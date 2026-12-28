@@ -83,12 +83,12 @@ namespace NPage {
             char *ptr = Blob.mutable_begin();
 
             if (V2Label) {
-                WriteUnaligned<NPage::TLabel>(ptr, TLabel::Encode(Type, Version | 0x8000, Blob.size()));
+                WriteUnaligned<NPage::TLabel>(ptr, TLabel::Encode(Type, PageVersion | 0x8000, Blob.size()));
                 ptr += sizeof(TLabel);
                 WriteUnaligned<NPage::TLabelExt>(ptr, TLabelExt::Encode(ECodec::Plain));
                 ptr += sizeof(TLabelExt);
             } else {
-                WriteUnaligned<NPage::TLabel>(ptr, TLabel::Encode(Type, Version, Blob.size()));
+                WriteUnaligned<NPage::TLabel>(ptr, TLabel::Encode(Type, PageVersion, Blob.size()));
                 ptr += sizeof(TLabel);
             }
 
@@ -110,6 +110,7 @@ namespace NPage {
         TSharedData Reset()
         {
             Tail = nullptr;
+            PageVersion = Version;
             Deltas.clear();
             if (Deltas.capacity() > 1024) {
                 TVector<ui64>().swap(Deltas);
@@ -152,6 +153,13 @@ namespace NPage {
         bool HasDeltas() const noexcept
         {
             return !Deltas.empty();
+        }
+
+        // The current page uses a newer format, applies until the page is closed
+        void RequireVersion(ui16 version)
+        {
+            Y_ENSURE((version & 0x8000) == 0, "Invalid version value");
+            PageVersion = Max(PageVersion, version);
         }
 
         void PushDelta(TPgSize recordSize)
@@ -278,6 +286,7 @@ namespace NPage {
         const bool V2Label = false;     /* Put new style NPage label    */
         const ui32 Extra = 0;           /* Size of extra data in prefix */
         const ui32 Prefix = 0;          /* Prefix size (label + heder)  */
+        ui16 PageVersion = Version;     /* Version of the current page  */
 
         TSharedData Blob;
         char* Tail = nullptr;
@@ -329,7 +338,7 @@ namespace NPage {
             return DataPageBuilder.BytesUsed();
         }
 
-        TSizeInfo CalcSize(TCellsRef key, const TRowState& row, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode = ELockMode::None, ui64 lockTxId = 0) const
+        TSizeInfo CalcSize(TCellsRef key, const TRowState& row, const ISaver& saver, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode = ELockMode::None, ui64 lockTxId = 0, ui32 savepointSeqNum = 0) const
         {
             Y_ENSURE(key.size() == GroupInfo.KeyTypes.size());
 
@@ -346,6 +355,7 @@ namespace NPage {
             ret.DataPageSize += isVersioned ? sizeof(NPage::TDataPage::TVersion) : 0;
             ret.DataPageSize += GroupId.Index == 0 && isDelta ? sizeof(NPage::TDataPage::TDelta) : 0;
             ret.DataPageSize += GroupId.Index == 0 && lockMode != ELockMode::None ? sizeof(NPage::TDataPage::TLocked) : 0;
+            ret.DataPageSize += GroupId.Index == 0 && isDelta && savepointSeqNum ? sizeof(NPage::TDataPage::TDeltaSavepointSeqNum) : 0;
             Y_UNUSED(lockTxId);
 
             // Only the main group includes the key
@@ -361,9 +371,13 @@ namespace NPage {
                 } else if (row.GetCellOp(pin.To) != ELargeObj::Inline) {
                     /* External blob occupies only fixed technical field */
                     ++ret.ReusedLargeRefs;
-                } else if (!isDelta && IsLargeSize(row.Get(pin.To).Size())) {
-                    ret.LargeSize += row.Get(pin.To).Size();
-                    ++ret.NewLargeRefs;
+                } else if (!isDelta && IsLargeValue(row, pin.To)) {
+                    if (const auto* source = row.GetBlobSource(pin.To); source && saver.HasRelocatedBlob(pin.To, source->Id)) {
+                        ++ret.ReusedLargeRefs;
+                    } else {
+                        ret.LargeSize += row.Get(pin.To).Size();
+                        ++ret.NewLargeRefs;
+                    }
                 } else if (!isDelta && IsSmallSize(row.Get(pin.To).Size())) {
                     ret.SmallSize += row.Get(pin.To).Size();
                     ++ret.NewSmallRefs;
@@ -376,7 +390,7 @@ namespace NPage {
             return ret;
         }
 
-        void Add(const TSizeInfo& more, TCellsRef key, const TRowState& row, ISaver &saver, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode = ELockMode::None, ui64 lockTxId = 0)
+        void Add(const TSizeInfo& more, TCellsRef key, const TRowState& row, ISaver &saver, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode = ELockMode::None, ui64 lockTxId = 0, ui32 savepointSeqNum = 0)
         {
             if (more.Overflow) {
                 LastRecord = nullptr;
@@ -388,7 +402,7 @@ namespace NPage {
                 DataPageBuilder.ExtraAs<TDataPage::TExtra>()->BaseRow = RowId;
             }
 
-            Put(key, row, saver, finalRow, minVersion, maxVersion, txId, lockMode, lockTxId, more.DataPageSize);
+            Put(key, row, saver, finalRow, minVersion, maxVersion, txId, lockMode, lockTxId, savepointSeqNum, more.DataPageSize);
 
             if (txId == 0) {
                 BlobRowId = ++RowId;
@@ -431,11 +445,12 @@ namespace NPage {
         }
 
     private:
-        void Put(TCellsRef key, const TRowState& row, ISaver &saver, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode, ui64 lockTxId, TPgSize recordSize)
+        void Put(TCellsRef key, const TRowState& row, ISaver &saver, bool finalRow, TRowVersion minVersion, TRowVersion maxVersion, ui64 txId, ELockMode lockMode, ui64 lockTxId, ui32 savepointSeqNum, TPgSize recordSize)
         {
             const bool isErased = !maxVersion.IsMax();
             const bool isVersioned = !minVersion.IsMin();
             const bool isDelta = txId != 0;
+            const bool hasSavepointSeqNum = isDelta && savepointSeqNum != 0;
 
             if (isDelta) {
                 Y_ENSURE(!isErased && !isVersioned);
@@ -452,7 +467,7 @@ namespace NPage {
             }
 
             if (GroupId.Index == 0) {
-                rec.SetFields(row.GetRowState(), isErased, isVersioned, isDelta, lockMode != ELockMode::None);
+                rec.SetFields(row.GetRowState(), isErased, isVersioned, isDelta, lockMode != ELockMode::None, hasSavepointSeqNum);
 
                 if (isErased) {
                     DataPageBuilder.Place<NPage::TDataPage::TVersion>().Set(maxVersion);
@@ -468,6 +483,12 @@ namespace NPage {
 
                 if (lockMode != ELockMode::None) {
                     DataPageBuilder.Place<NPage::TDataPage::TLocked>().Set(lockMode, lockTxId);
+                }
+
+                if (hasSavepointSeqNum) {
+                    // Must stay the last field of the record tail
+                    DataPageBuilder.Place<NPage::TDataPage::TDeltaSavepointSeqNum>().Set(savepointSeqNum);
+                    DataPageBuilder.RequireVersion(2);
                 }
             } else {
                 rec.SetZero(); // We don't store flags in alternative groups
@@ -490,8 +511,10 @@ namespace NPage {
                 if (info.IsKey() || !row.IsFinalized(pin.To)) {
 
                 } else if (row.GetCellOp(pin.To) == ECellOp::Reset) {
-                    if (!finalRow)
+                    // Even in a final part, a delta may mask an older value for this key.
+                    if (isDelta || !finalRow) {
                         rec.GetItem(info)->Flg = ui8(ECellOp::Reset);
+                    }
                 } else if (auto cell = row.Get(pin.To)) {
                     auto cellOp = row.GetCellOp(pin.To);
 
@@ -499,7 +522,7 @@ namespace NPage {
                         Y_ENSURE(cellOp == ELargeObj::Inline, "Got fixed non-inlined");
 
                         DataPageBuilder.AddValue(info, cell, rec)->Flg = *cellOp;
-                    } else if (auto lob = SaveBlob(cellOp, pin.To, cell, saver, isDelta)) {
+                    } else if (auto lob = SaveBlob(row, pin.To, cell, saver, isDelta)) {
                         auto *item = rec.GetItem(info);
 
                         WriteUnaligned<ui64>(rec.template GetFixed<void>(item), lob.Ref);
@@ -514,24 +537,33 @@ namespace NPage {
             LastRecord = isDelta ? nullptr : &rec;
         }
 
-        TLargeObj SaveBlob(TCellOp cellOp, ui32 pin, const TCell &cell, ISaver &saver, bool isDelta)
+        TLargeObj SaveBlob(const TRowState& row, ui32 pin, const TCell &cell, ISaver &saver, bool isDelta)
         {
+            auto cellOp = row.GetCellOp(pin);
             if (cellOp == ELargeObj::GlobId) {
                 return saver.Save(BlobRowId, pin, cell.AsValue<NPageCollection::TGlobId>());
             } else if (cellOp != ELargeObj::Inline) {
                 Y_TABLET_ERROR("Got an unexpected ELargeObj ref type " << int(ELargeObj(cellOp)));
-            } else if (!isDelta && (IsLargeSize(cell.Size()) || IsSmallSize(cell.Size()))) {
+            } else if (!isDelta) {
                 // FIXME: we cannot handle blob references during scans, so we
                 //        avoid creating large objects when they are in deltas
-                return saver.Save(BlobRowId, pin, { cell.Data(), cell.Size() });
+                if (IsLargeValue(row, pin)) {
+                    const auto* source = row.GetBlobSource(pin);
+                    return saver.SaveLarge(BlobRowId, pin, { cell.Data(), cell.Size() }, source ? &source->Id : nullptr);
+                }
+                if (IsSmallSize(cell.Size())) {
+                    return saver.SaveSmall(BlobRowId, pin, { cell.Data(), cell.Size() });
+                }
             }
 
             return { };
         }
 
     private:
-        bool IsLargeSize(TPgSize size) const noexcept {
-            return size >= LargeEdge && size <= MaxLargeBlob;
+        bool IsLargeValue(const TRowState& row, TPos pos) const noexcept {
+            const auto size = row.Get(pos).Size();
+            const auto* source = row.GetBlobSource(pos);
+            return size <= MaxLargeBlob && (size >= LargeEdge || (source && source->Relocation == EBlobRelocation::KeepExternal));
         }
 
         bool IsSmallSize(TPgSize size) const noexcept {

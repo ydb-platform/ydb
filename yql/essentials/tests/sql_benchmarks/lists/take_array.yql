@@ -1,0 +1,5 @@
+SELECT
+    ListTake(items, 2ul) AS value
+FROM
+    Input
+;

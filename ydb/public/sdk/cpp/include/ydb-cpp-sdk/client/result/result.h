@@ -82,6 +82,9 @@ private:
     //! Returns bytes for binary data formats (arrow, etc.)
     const std::vector<std::string>& GetBytesData() const;
 
+    //! Move this part's Arrow batches and keep the first non-empty schema.
+    void AppendArrowDataTo(std::string& schema, std::vector<std::string>& batches) &&;
+
 private:
     class TImpl;
     std::shared_ptr<TImpl> Impl_;

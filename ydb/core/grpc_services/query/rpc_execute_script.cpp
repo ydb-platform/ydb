@@ -90,6 +90,11 @@ public:
 
     void Bootstrap() {
         NYql::TIssues issues;
+        if (AppData()->FeatureFlags.GetDisableScriptExecutionApi()) {
+            issues.AddIssue("Script execution API is disabled");
+            return Reply(Ydb::StatusIds::UNSUPPORTED, issues);
+        }
+
         const auto& request = GetProtoRequest();
 
         if (request->operation_params().operation_mode() == Ydb::Operations::OperationParams::SYNC) {

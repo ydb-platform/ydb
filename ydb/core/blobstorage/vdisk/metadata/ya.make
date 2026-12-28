@@ -2,6 +2,7 @@ LIBRARY()
 
 PEERDIR(
     ydb/library/actors/core
+    ydb/core/blobstorage/groupinfo
     ydb/core/blobstorage/vdisk/common
 )
 
@@ -11,3 +12,7 @@ SRCS(
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

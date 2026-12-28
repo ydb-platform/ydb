@@ -42,6 +42,10 @@ bool TTTLValidator::ValidateColumnTableTtl(const NKikimrSchemeOp::TColumnDataLif
         errors.AddError(Sprintf("Cannot enable TTL on dropped column: '%s'", colName.data()));
         return false;
     }
+    if (column->GetDefaultValue().GetValue()) {
+        errors.AddError("Default value is not supported for the TTL column");
+        return false;
+    }
 
     if (ttl.HasExpireAfterBytes()) {
         errors.AddError("TTL with eviction by size is not supported yet");
@@ -76,6 +80,12 @@ bool TTTLValidator::ValidateColumnTableTtl(const NKikimrSchemeOp::TColumnDataLif
     if (!NValidation::TTTLValidator::ValidateTiers(ttl.GetTiers(), errStr)) {
         errors.AddError(errStr);
         return false;
+    }
+    for (const auto& tier : ttl.GetTiers()) {
+        if (tier.HasMoveToTier()) {
+            errors.AddError("MoveToTier is supported only for row tables");
+            return false;
+        }
     }
     if (!AppDataVerified().FeatureFlags.GetEnableTieringInColumnShard()) {
         for (const auto& tier : ttl.GetTiers()) {

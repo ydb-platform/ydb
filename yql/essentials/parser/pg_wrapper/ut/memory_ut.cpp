@@ -1,13 +1,16 @@
-#include "../pg_compat.h"
+#include <yql/essentials/parser/pg_wrapper/pg_compat.h>
 
 extern "C" {
 #include <yql/essentials/parser/pg_wrapper/postgresql/src/include/postgres.h>
+#include <yql/essentials/parser/pg_wrapper/postgresql/src/include/fmgr.h>
+#include <yql/essentials/parser/pg_wrapper/postgresql/src/include/varatt.h>
 #include <yql/essentials/parser/pg_wrapper/postgresql/src/include/utils/memutils.h>
 #include <yql/essentials/parser/pg_wrapper/postgresql/src/include/utils/pg_locale.h>
 #include <yql/essentials/parser/pg_wrapper/thread_inits.h>
 }
 
 #include "arena_ctx.h"
+#include <yql/essentials/parser/pg_wrapper/utils.h>
 
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
@@ -27,11 +30,41 @@ Y_UNIT_TEST(TestArenaContextBasic) {
 }
 
 Y_UNIT_TEST(TestMkqlContextBasic) {
+    for (const bool enablePgExtensions : {false, true}) {
+        NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(),
+                                              /*initiallyAcquired=*/false);
+        alloc.SetPgExtensionsEnabled(enablePgExtensions);
+        alloc.Acquire();
+        auto p1 = palloc(123);
+        auto p2 = palloc(456);
+        Y_UNUSED(p2);
+        pfree(p1);
+    }
+}
+
+Y_UNIT_TEST(BoxedAllocationOutlivesPAllocScope) {
     NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__);
-    auto p1 = palloc(123);
-    auto p2 = palloc(456);
-    Y_UNUSED(p2);
-    pfree(p1);
+    for (const size_t size : {0, 1, 16, 256 * 1024}) {
+        NUdf::TUnboxedValue value;
+        void* pointer;
+        MemoryContext context;
+        {
+            NKikimr::NMiniKQL::TPAllocScope scope;
+            pointer = palloc(size);
+            const auto* header = static_cast<const NKikimr::NMiniKQL::TMkqlPAllocHeader*>(pointer) - 1;
+            UNIT_ASSERT(!header->IsBoxed());
+            context = GetMemoryChunkContext(pointer);
+            memset(pointer, 'x', size);
+            value = AnyDatumToPod(PointerGetDatum(pointer), false);
+            UNIT_ASSERT(header->IsBoxed());
+        }
+        auto alias = NUdf::TUnboxedValue(AnyDatumToPod(PointerGetDatum(pointer), false));
+        UNIT_ASSERT_VALUES_EQUAL(value.AsRawBoxed(), alias.AsRawBoxed());
+        UNIT_ASSERT_VALUES_EQUAL(GetMemoryChunkContext(pointer), context);
+        value.Clear();
+        UNIT_ASSERT_VALUES_EQUAL(PointerDatumFromPod(alias), PointerGetDatum(pointer));
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(static_cast<const char*>(pointer), size), TString(size, 'x'));
+    }
 }
 
 Y_UNIT_TEST(TestArenaContextCleanupChild) {

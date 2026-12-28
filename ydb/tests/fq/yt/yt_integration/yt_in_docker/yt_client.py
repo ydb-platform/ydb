@@ -14,11 +14,10 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
-import yatest.common
+
+from library.recipes.docker_compose.lib import get_docker_compose
 
 logger = logging.getLogger(__name__)
-
-_DOCKER_COMPOSE_FILE_PATH = "ydb/tests/fq/yt/yt_integration/yt_in_docker/docker-compose.yml"
 
 
 class YtClient:
@@ -35,9 +34,9 @@ class YtClient:
     """
 
     def __init__(self, max_attempts: int = 90, sleep_interval: float = 2.0) -> None:
-        self._compose_project_name: str = self._get_recipe_project_name()
-        self._container_name: str = self._discover_container_name()
-        self._proxy_url: str = self._resolve_proxy_url()
+        self._compose = get_docker_compose() + ["-f", os.environ["DOCKER_COMPOSE_FILE"]]
+        self._container_id = self._run_compose("ps", "-q", "--filter", "status=running", "yt")
+        self._proxy_url = f"http://localhost:{self._published_port(80)}"
         self._rpc_proxy_address: Optional[str] = None  # resolved lazily on first access
         self._wait_for_healthy(max_attempts, sleep_interval)
         self._configure_cluster()
@@ -60,106 +59,24 @@ class YtClient:
 
     @property
     def rpc_proxy_address(self) -> str:
-        """Return the YT RPC proxy address (host:port) for RPC-based tools like qyt_cli.
-
-        Resolved lazily on first access to avoid paying the ``docker compose port``
-        overhead when only HTTP API methods are used.
-        """
+        """Resolve the YT RPC endpoint only when the caller needs it."""
         if self._rpc_proxy_address is None:
-            self._rpc_proxy_address = self._resolve_rpc_proxy_address()
+            self._rpc_proxy_address = f"localhost:{self._published_port(8443)}"
         return self._rpc_proxy_address
 
-    def _get_compose_file_abs_path(self) -> str:
-        return yatest.common.source_path(_DOCKER_COMPOSE_FILE_PATH)
-
-    @staticmethod
-    def _get_recipe_project_name() -> str:
-        """Derive the compose project name used by the docker_compose recipe.
-
-        The recipe exposes the resolved compose file path via the
-        ``DOCKER_COMPOSE_FILE`` environment variable (set by
-        ``library.python.testing.recipe.set_env``).  Docker Compose derives
-        the project name from the directory that contains the compose file when
-        no ``-p`` flag is given, so we do the same.  Falls back to the
-        expected directory name if the variable is not set.
-        """
-        project_name = os.environ.get("COMPOSE_PROJECT_NAME")
-        if project_name:
-            return project_name
-        compose_file = os.environ.get("DOCKER_COMPOSE_FILE", "")
-        if compose_file:
-            return os.path.basename(os.path.dirname(compose_file))
-        return "yt_in_docker"
-
-    def _discover_container_name(self) -> str:
-        """Discover the running container name for this project."""
-        compose_file = self._get_compose_file_abs_path()
-        cmd = [
-            "docker",
-            "compose",
-            "-f",
-            compose_file,
-            "-p",
-            self._compose_project_name,
-            "ps",
-            "--format",
-            "{{.Name}}",
-            "--filter",
-            "status=running",
-        ]
+    def _run_compose(self, *args: str) -> str:
+        cmd = [*self._compose, *args]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
         if result.returncode != 0:
-            raise RuntimeError(f"Failed to discover container: {result.stderr}")
-        containers = [c.strip() for c in result.stdout.strip().split("\n") if c.strip()]
-        if not containers:
-            raise RuntimeError("No running containers found for YT cluster")
-        return containers[0]
+            raise RuntimeError(f"{cmd} failed: {result.stderr}")
+        lines = result.stdout.strip().splitlines()
+        if len(lines) != 1:
+            raise RuntimeError(f"Expected a single result from {cmd}, got {result.stdout!r}")
+        return lines[0]
 
-    def _resolve_rpc_proxy_address(self) -> str:
-        compose_file = self._get_compose_file_abs_path()
-        cmd = [
-            "docker",
-            "compose",
-            "-f",
-            compose_file,
-            "-p",
-            self._compose_project_name,
-            "port",
-            "yt",
-            "8443",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to get YT RPC proxy port: {result.stderr}")
-        output = result.stdout.strip()
-        if not output:
-            raise RuntimeError("docker compose port (8443) returned empty output")
-        port = int(output.rsplit(":", 1)[1])
-        return f"localhost:{port}"
-
-    def _resolve_proxy_url(self) -> str:
-        compose_file = self._get_compose_file_abs_path()
-        cmd = [
-            "docker",
-            "compose",
-            "-f",
-            compose_file,
-            "-p",
-            self._compose_project_name,
-            "port",
-            "yt",
-            "80",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to get YT port: {result.stderr}")
-
-        output = result.stdout.strip()
-        if not output:
-            raise RuntimeError("docker compose port returned empty output")
-
-        port = int(output.rsplit(":", 1)[1])
-        return f"http://localhost:{port}"
+    def _published_port(self, port: int) -> int:
+        address = self._run_compose("port", "yt", str(port))
+        return int(address.rsplit(":", 1)[1])
 
     def _configure_cluster(self) -> None:
         """Apply one-time configuration to the cluster after it becomes healthy.
@@ -257,7 +174,7 @@ class YtClient:
     ) -> subprocess.CompletedProcess[str]:
         """Run yt CLI command inside the Docker container via docker exec."""
         exec_flags = ["-i"] if input_data is not None else []
-        cmd = ["docker", "exec"] + exec_flags + [self._container_name, "yt", "--proxy", "localhost:80"] + args
+        cmd = ["docker", "exec"] + exec_flags + [self._container_id, "yt", "--proxy", "localhost:80"] + args
 
         last_error: Optional[BaseException] = None
         for attempt in range(max_retries + 1):
@@ -502,13 +419,24 @@ class YtClient:
             timeout=timeout,
         )
 
+    def _get_queue_agent_status(self, path: str, timeout: int) -> str:
+        # Queue and consumer registration can complete before the agent maps the object.
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.get_attribute_cli(path, max(1, int(deadline - time.monotonic())))
+            except RuntimeError as error:
+                if "is not mapped to any queue agent" not in str(error) or time.monotonic() + 0.5 >= deadline:
+                    raise
+                time.sleep(0.5)
+
     def get_queue_status(self, queue_path: str, timeout: int = 60) -> str:
         """Get queue status from //queue_agent."""
-        return self.get_attribute_cli(f"{queue_path}/@queue_status", timeout)
+        return self._get_queue_agent_status(f"{queue_path}/@queue_status", timeout)
 
     def get_consumer_status(self, consumer_path: str, timeout: int = 60) -> str:
         """Get consumer status from //queue_agent."""
-        return self.get_attribute_cli(f"{consumer_path}/@queue_consumer_status", timeout)
+        return self._get_queue_agent_status(f"{consumer_path}/@queue_consumer_status", timeout)
 
     def pull_queue_consumer(
         self,

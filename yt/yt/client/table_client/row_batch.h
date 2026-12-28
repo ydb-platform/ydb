@@ -11,6 +11,17 @@ namespace NYT::NTableClient {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TRowBatchDataWeights
+{
+    //! Exact logical weights, including the base weight of one per row.
+    //! Contains one entry per batch row; consumers trust the producer's weights.
+    TRange<i64> RowWeights;
+    //! Largest referenced value weight, excluding the per-row base weight.
+    i64 MaxValueWeight = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 struct IUnversionedRowBatch
     : public virtual TRefCounted
 {
@@ -48,7 +59,7 @@ struct IUnversionedColumnarRowBatch
 
     struct TValueBuffer
     {
-        //! Bits per value: 8, 16, 32 or 64.
+        //! Bits per value: 1, 8, 16, 32 or 64.
         int BitWidth = -1;
 
         //! For integer values, values in #Data must be adjusted by adding #BaseValue.
@@ -167,7 +178,7 @@ struct IUnversionedColumnarRowBatch
         /*!
          *  Encoding proceeds as follows:
          *  1) For signed integers, zig-zag encoding could be applied (see #TValueBuffer::ZigZagEncoded)
-         *  2) For integers, some base value could be subtracted (see #TValueBuffer::MinValue)
+         *  2) For integers, some base value could be subtracted (see #TValueBuffer::BaseValue)
          *  3) Dictionary encoding could be applied; in this case values are replaced with integer dictionary indexes
          *  4) RLE encoding could be applied: in this case value repetitions are eliminated
          */
@@ -190,6 +201,9 @@ struct IUnversionedColumnarRowBatch
         TRef GetBitmapValues() const;
     };
 
+    //! Returns batch-owned weights, if supplied by the producer, without materializing rows.
+    virtual const TRowBatchDataWeights* FindDataWeights() const;
+
     //! Returns the (root) columns representing the batch.
     //! The batch must be columnar.
     //! This call is fast.
@@ -202,6 +216,25 @@ struct IUnversionedColumnarRowBatch
 };
 
 DEFINE_REFCOUNTED_TYPE(IUnversionedColumnarRowBatch)
+
+////////////////////////////////////////////////////////////////////////////////
+
+//! Validates the range and buffers supported for writing: a dense column or a single dictionary layer.
+void ValidateColumnForWrite(
+    const IUnversionedColumnarRowBatch::TColumn& column,
+    i64 rowCount);
+
+//! Reads a scalar from a dense column or a single dictionary layer over dense values.
+//! |index| is relative to the column start; returned strings borrow the column buffers.
+TUnversionedValue ReadColumnarValue(
+    const IUnversionedColumnarRowBatch::TColumn& column,
+    i64 index);
+
+//! Same as above, with a precomputed wire type for the dense values.
+TUnversionedValue ReadColumnarValue(
+    const IUnversionedColumnarRowBatch::TColumn& column,
+    i64 index,
+    EValueType type);
 
 ////////////////////////////////////////////////////////////////////////////////
 

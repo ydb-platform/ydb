@@ -216,7 +216,7 @@ bool StoreConsumerSettingsEntry(
 } // namespace
 
 TIdentifier TTopicTranslation::GetTopicConsumerId(const TRule_topic_consumer_ref& node) {
-    return IdEx(node.GetRule_an_id_pure1(), *this);
+    return IdEx(node.GetRule_an_id1(), *this);
 }
 
 bool TTopicTranslation::CreateConsumerSettings(
@@ -513,7 +513,7 @@ bool TTopicTranslation::AlterTopicAction(const TRule_alter_topic_action& node, T
 
             for (auto& resetItem : resetNode.GetBlock4()) {
                 if (!StoreTopicSettingsEntry(
-                        IdEx(resetItem.GetRule_an_id_pure2(), *this),
+                        IdEx(resetItem.GetRule_an_id2(), *this),
                         /*value=*/nullptr, expr,
                         params.TopicSettings, /*reset=*/true)) {
                     return false;

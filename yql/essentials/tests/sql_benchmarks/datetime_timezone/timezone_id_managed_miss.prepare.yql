@@ -1,0 +1,5 @@
+SELECT
+    'Unknown/Timezone/Managed' AS value
+FROM
+    Input
+;

@@ -12,7 +12,7 @@ resource "yandex_mdb_clickhouse_cluster" "jobs" {
 
   clickhouse {
     resources {
-      resource_preset_id = "s3-c2-m8"
+      resource_preset_id = "s3-c8-m32"
       disk_type_id       = "network-ssd"
       disk_size          = 128
     }
@@ -21,6 +21,7 @@ resource "yandex_mdb_clickhouse_cluster" "jobs" {
   access {
     web_sql   = true
     data_lens = true
+    yandex_query = true
   }
 
   database {
@@ -41,6 +42,11 @@ resource "yandex_mdb_clickhouse_cluster" "jobs" {
     permission {
       database_name = var.ch-dbname
     }
+  }
+
+  lifecycle {
+    # Keep existing users unchanged when updating the cluster.
+    ignore_changes = [user]
   }
 }
 

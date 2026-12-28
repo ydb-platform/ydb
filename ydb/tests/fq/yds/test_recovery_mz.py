@@ -16,10 +16,6 @@ class TestRecovery(StreamingTestBase):
             PRAGMA ydb.MaxTasksPerStage = '2';
             INSERT INTO {io.output} SELECT Data FROM {io.input};
         """)
-        expected_compute_actors = sum(
-            io.get_actor_count(io.kikimr, node_id, 'KQP_COMPUTE_ACTOR') for node_id in io.kikimr.cluster.slots
-        )
-        assert expected_compute_actors > 0
         io.wait_actor_count('YQ_CHECKPOINT_COORDINATOR', 1)
         timeout = plain_or_under_sanitizer(120, 500)
 
@@ -42,7 +38,7 @@ class TestRecovery(StreamingTestBase):
             return coordinator_node()
 
         def check_batch(start, end):
-            io.wait_actor_count('KQP_COMPUTE_ACTOR', expected_compute_actors)
+            io.wait_compute_actors(query)
             io.wait_actor_count('YQ_CHECKPOINT_COORDINATOR', 1)
             expected = list(range(start, end))
             io.write([str(value) for value in expected])

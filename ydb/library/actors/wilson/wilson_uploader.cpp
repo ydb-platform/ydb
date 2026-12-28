@@ -446,7 +446,7 @@ namespace NWilson {
                         str << "Current batch queue size: " << BatchQueue.size();
                     }
                     PARA() {
-                        str << "Sent spans: " << SentBytesCounter->Val();
+                        str << "Sent spans: " << SentSpansCounter->Val();
                     }
                     PARA() {
                         str << "Dropped spans: " << DroppedSpansCounter->Val();
@@ -496,7 +496,7 @@ namespace NWilson {
                     }
                 }
 
-                auto* result = new NMon::TEvHttpInfoRes(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Html);
+                auto* result = NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Html);
 
                 Send(ev->Sender, result);
             }

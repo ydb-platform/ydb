@@ -1,0 +1,7 @@
+$payload = EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmno', 8u))) || 'abcdefgh');
+
+SELECT
+    AsList(AsTuple(0L, $payload), AsTuple(2L, $payload)) AS values
+FROM
+    Input
+;

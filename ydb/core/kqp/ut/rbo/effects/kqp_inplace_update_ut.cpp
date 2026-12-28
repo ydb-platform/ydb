@@ -89,12 +89,8 @@ void Test(
 
     check(NYdb::TProtoAccessor::GetProto(*result.GetStats()));
 
-    result = session.ExecuteDataQuery(R"(
-        SELECT Key, ValueStr, ValueInt, ValueDbl FROM `/Root/InplaceUpdate` ORDER BY Key;
-    )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-
-    CompareYson(expectedResult, FormatResultSetYson(result.GetResultSet(0)));
+    // Verify the update independently of SELECT support for the PG column in SingleRowPgNotNull.
+    CompareYson(expectedResult, ReadTableToYson(session, "/Root/InplaceUpdate"));
 }
 
 #define ASSERT_LITERAL_PHASE(stats, phaseNo) \

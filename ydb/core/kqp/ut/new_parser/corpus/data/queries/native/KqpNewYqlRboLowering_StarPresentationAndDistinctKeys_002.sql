@@ -1,0 +1,1 @@
+SELECT DISTINCT value AS v FROM t ORDER BY v;

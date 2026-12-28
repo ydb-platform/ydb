@@ -5,14 +5,17 @@ PY_SRCS(
     fulltext_index.py
     vector_index.py
     json_index.py
+    index_ttl.py
     insert_delete_all_types.py
     select_partition.py
     secondary_index.py
+    secondary_index_schema.py
     tli.py
     combined_indexes.py
 )
 
 PEERDIR(
+    library/python/resource
     ydb/tests/stress/common
     ydb/tests/library/fixtures
     ydb/public/sdk/python

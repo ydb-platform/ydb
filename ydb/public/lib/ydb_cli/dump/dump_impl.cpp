@@ -1,7 +1,9 @@
 #include "dump_impl.h"
 
 #include <ydb/library/backup/backup.h>
+#include <ydb/library/backup/backup_impl.h>
 #include <ydb/library/backup/util.h>
+#include <ydb/public/lib/ydb_cli/common/normalize_path.h>
 #include <ydb/public/lib/ydb_cli/dump/util/util.h>
 
 namespace NYdb::NDump {
@@ -13,12 +15,36 @@ TDumpClient::TDumpClient(const TDriver& driver, const std::shared_ptr<TLog>& log
 }
 
 TDumpResult TDumpClient::Dump(const TString& dbPath, const TString& fsPath, const TDumpSettings& settings) {
+    if (dbPath.empty() || HasParentPathComponent(dbPath)) {
+        return Result<TDumpResult>(EStatus::BAD_REQUEST, "Dump source must not be empty or contain '..' path components");
+    }
+
     try {
         NBackup::SetLog(Log);
-        NBackup::BackupFolder(
+        TString source = dbPath;
+        TString database = settings.Database_;
+        TMaybe<TString> exclusionSource;
+        if ((database.empty() && dbPath.StartsWith('/')) || database == "/") {
+            // Before absolute sources were preserved, the iterator received this path.
+            const TString legacySource = dbPath.StartsWith('/') ? RelPathFromAbsolute(database, dbPath) : dbPath;
+            if (NConsoleClient::NormalizePath(legacySource) == ".") {
+                // "." listed the driver database, not the virtual cluster root.
+                database = TString(Driver.GetConfig().GetDatabase());
+                source = "/";
+                exclusionSource = ".";
+            } else {
+                exclusionSource = legacySource;
+            }
+        } else if (dbPath == "/") {
+            source = RelPathFromAbsolute(database, dbPath);
+        } else if (database.empty()) {
+            database = TString(Driver.GetConfig().GetDatabase());
+        }
+        NBackup::NPrivate::BackupFolder(
             Driver,
-            settings.Database_,
-            RelPathFromAbsolute(settings.Database_, dbPath),
+            database,
+            source,
+            exclusionSource,
             fsPath,
             settings.ExclusionPatterns_,
             settings.SchemaOnly_,

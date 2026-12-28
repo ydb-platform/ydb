@@ -1,5 +1,6 @@
 #include "skeleton_vpatch_actor.h"
 
+#include <ydb/core/blobstorage/vdisk/common/vdisk_queues.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
 
 #include <util/generic/serialized_enum.h>
@@ -89,6 +90,7 @@ namespace NKikimr::NPrivate {
         TActorIDPtr SkeletonFrontIDPtr;
         ::NMonitoring::TDynamicCounters::TCounterPtr VPatchFoundPartsMsgsPtr;
         ::NMonitoring::TDynamicCounters::TCounterPtr VPatchResMsgsPtr;
+        ::NMonitoring::TDynamicCounters::TCounterPtr VPatchXorDiffResMsgsPtr;
         const NVDiskMon::TLtcHistoPtr GetHistogram;
         const NVDiskMon::TLtcHistoPtr PutHistogram;
         const TIntrusivePtr<TVPatchCtx> VPatchCtx;
@@ -135,6 +137,7 @@ namespace NKikimr::NPrivate {
                 TEvBlobStorage::TEvVPatchStart::TPtr &ev, TInstant now, TActorIDPtr skeletonFrontIDPtr,
                 const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchFoundPartsMsgsPtr,
                 const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchResMsgsPtr,
+                const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchXorDiffResMsgsPtr,
                 const NVDiskMon::TLtcHistoPtr &getHistogram, const NVDiskMon::TLtcHistoPtr &putHistogram,
                 const TIntrusivePtr<TVPatchCtx> &vPatchCtx, const TString &vDiskLogPrefix, ui64 incarnationGuid,
                 const TIntrusivePtr<TVDiskContext>& vCtx)
@@ -144,6 +147,7 @@ namespace NKikimr::NPrivate {
             , SkeletonFrontIDPtr(skeletonFrontIDPtr)
             , VPatchFoundPartsMsgsPtr(vPatchFoundPartsMsgsPtr)
             , VPatchResMsgsPtr(vPatchResMsgsPtr)
+            , VPatchXorDiffResMsgsPtr(vPatchXorDiffResMsgsPtr)
             , GetHistogram(getHistogram)
             , PutHistogram(putHistogram)
             , VPatchCtx(vPatchCtx)
@@ -215,7 +219,7 @@ namespace NKikimr::NPrivate {
             if (!Deadline || liveDuration > CommonLiveTime) {
                 liveDuration = CommonLiveTime;
             }
-            Schedule(liveDuration, new TKikimrEvents::TEvWakeup);
+            Schedule(liveDuration, NActors::NewEvent<TKikimrEvents::TEvWakeup>());
 
             ui32 cookie = 0;
             std::unique_ptr<TEvBlobStorage::TEvVGet> msg = TEvBlobStorage::TEvVGet::CreateRangeIndexQuery(VDiskId, Deadline,
@@ -286,23 +290,25 @@ namespace NKikimr::NPrivate {
                 Become(&TThis::ErrorState);
                 return;
             }
-            if (record.ResultSize() != 1) {
-                ErrorReason = TStringBuilder() << "Expected only one result, but given " << record.ResultSize()
+            if (record.ResultSize() > 1) {
+                ErrorReason = TStringBuilder() << "Expected at most one result, but given " << record.ResultSize()
                         << " received status# " << NKikimrProto::EReplyStatus_Name(record.GetStatus());
-                AddMark("Error: Expected only one result");
+                AddMark("Error: Expected at most one result");
                 SendVPatchFoundParts(NKikimrProto::ERROR);
                 NotifySkeletonAboutDying();
                 Become(&TThis::ErrorState);
                 return;
             }
 
-            // it has to have only one result
-            auto &item = record.GetResult(0);
-            FoundOriginalParts.reserve(item.PartsSize());
-            Y_VERIFY_S(item.HasStatus(), VDiskLogPrefix);
-            if (item.GetStatus() == NKikimrProto::OK) {
-                for (ui32 partId : item.GetParts()) {
-                    FoundOriginalParts.push_back(partId);
+            // A missing index entry is a successful lookup with no local parts.
+            if (record.ResultSize() == 1) {
+                const NKikimrBlobStorage::TQueryResult &item = record.GetResult(0);
+                Y_VERIFY_S(item.HasStatus(), VDiskLogPrefix);
+                if (item.GetStatus() == NKikimrProto::OK) {
+                    FoundOriginalParts.reserve(item.PartsSize());
+                    for (ui32 partId : item.GetParts()) {
+                        FoundOriginalParts.push_back(partId);
+                    }
                 }
             }
 
@@ -667,7 +673,7 @@ namespace NKikimr::NPrivate {
             NKikimrBlobStorage::TEvVPatchXorDiff &record = ev->Get()->Record;
             TInstant now = TActivationContext::Now();
             auto resultEvent = std::make_unique<TEvBlobStorage::TEvVPatchXorDiffResult>(
-                    NKikimrProto::ERROR, now, &record, SkeletonFrontIDPtr, VPatchResMsgsPtr, PutHistogram);
+                    NKikimrProto::ERROR, now, &record, SkeletonFrontIDPtr, VPatchXorDiffResMsgsPtr, PutHistogram);
             AddMark("Error: HandleError TEvVPatchXorDiff");
 #if VDISK_SKELETON_TRACE
             if (ev->Get()->VDiskSkeletonTrace) {
@@ -704,7 +710,7 @@ namespace NKikimr::NPrivate {
 
             TInstant now = TActivationContext::Now();
             std::unique_ptr<TEvBlobStorage::TEvVPatchXorDiffResult> resultEvent = std::make_unique<TEvBlobStorage::TEvVPatchXorDiffResult>(
-                    NKikimrProto::OK, now, &record, SkeletonFrontIDPtr, VPatchResMsgsPtr, PutHistogram);
+                    NKikimrProto::OK, now, &record, SkeletonFrontIDPtr, VPatchXorDiffResMsgsPtr, PutHistogram);
 
             AddMark("Send xor diff result");
 #if VDISK_SKELETON_TRACE
@@ -749,7 +755,7 @@ namespace NKikimr::NPrivate {
             YDB_LOG_DEBUG("NotifySkeletonAboutDying;",
                 {"marker", "BSVSP17"},
                 {"VDiskLogPrefix", VDiskLogPrefix});
-            Send(LeaderId, new TEvVPatchDyingRequest(PatchedBlobId));
+            Send(LeaderId, NActors::NewEvent<TEvVPatchDyingRequest>(PatchedBlobId));
         }
 
         void HandleInStartState(TKikimrEvents::TEvWakeup::TPtr &/*ev*/) {
@@ -819,7 +825,8 @@ namespace NKikimr::NPrivate {
                 hFunc(TEvBlobStorage::TEvVPatchDiff, HandleError)
                 hFunc(TEvBlobStorage::TEvVPatchXorDiff, HandleError)
                 IgnoreFunc(TEvBlobStorage::TEvVPatchXorDiffResult)
-                hFunc(TKikimrEvents::TEvWakeup, HandleInWaitState)
+                // The dying request is already in flight; only its confirmation finishes teardown.
+                IgnoreFunc(TKikimrEvents::TEvWakeup)
                 sFunc(TEvVPatchDyingConfirm, PassAway)
                 IgnoreFunc(TEvBlobStorage::TEvVGetResult)
                 IgnoreFunc(TEvBlobStorage::TEvVPutResult)
@@ -852,16 +859,36 @@ namespace NKikimr::NPrivate {
 
 namespace NKikimr {
 
+    TOwnedVPatchCtx::TOwnedVPatchCtx(TActorId parent, const TIntrusivePtr<TBlobStorageGroupInfo>& info,
+            const TVDiskContextPtr& vCtx, bool useActorSystemTimeInBSQueue) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> patchGroup = vCtx->VDiskCounters.Regular->GetSubgroup("subsystem", "patch");
+        NBackpressure::TQueueClientId clientId(NBackpressure::EQueueClientType::VPatch,
+                vCtx->Top->GetOrderNumber(vCtx->ShortSelfVDisk));
+        CreateQueuesForVDisks(AsyncBlobQueues, parent, info, vCtx, info->GetVDisks(), patchGroup,
+                clientId, NKikimrBlobStorage::EVDiskQueueId::PutAsyncBlob, "PeerVPatch",
+                TInterconnectChannels::IC_BLOBSTORAGE_ASYNC_DATA, useActorSystemTimeInBSQueue);
+    }
+
+    TOwnedVPatchCtx::~TOwnedVPatchCtx() {
+        // During actor system teardown there is no activation to send from.
+        if (NActors::TlsActivationContext) {
+            for (const auto& [vdisk, queue] : AsyncBlobQueues) {
+                TActivationContext::Send(queue, std::make_unique<TEvents::TEvPoison>());
+            }
+        }
+    }
+
     IActor* CreateSkeletonVPatchActor(TActorId leaderId, const TBlobStorageGroupType &gType,
             TEvBlobStorage::TEvVPatchStart::TPtr &ev, TInstant now, TActorIDPtr skeletonFrontIDPtr,
             const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchFoundPartsMsgsPtr,
             const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchResMsgsPtr,
+            const ::NMonitoring::TDynamicCounters::TCounterPtr &vPatchXorDiffResMsgsPtr,
             const NVDiskMon::TLtcHistoPtr &getHistogram, const NVDiskMon::TLtcHistoPtr &putHistogram,
             const TIntrusivePtr<TVPatchCtx> &vPatchCtx, const TString &vDiskLogPrefix, ui64 incarnationGuid,
             const TIntrusivePtr<TVDiskContext>& vCtx)
     {
         return new NPrivate::TSkeletonVPatchActor(leaderId, gType, ev, now, skeletonFrontIDPtr,
-                vPatchFoundPartsMsgsPtr, vPatchResMsgsPtr, getHistogram, putHistogram,
+                vPatchFoundPartsMsgsPtr, vPatchResMsgsPtr, vPatchXorDiffResMsgsPtr, getHistogram, putHistogram,
                 vPatchCtx, vDiskLogPrefix, incarnationGuid, vCtx);
     }
 

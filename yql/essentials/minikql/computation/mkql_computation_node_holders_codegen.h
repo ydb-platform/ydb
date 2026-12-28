@@ -11,8 +11,6 @@ class BasicBlock;
 
 namespace NKikimr::NMiniKQL {
 
-class TMemoryUsageInfo;
-
 #ifndef MKQL_DISABLE_CODEGEN
 struct TCodegenContext;
 #endif

@@ -5,6 +5,16 @@
 
 namespace NBridgeSkipper {
 
+TDuration AmbiguousRetryDelay(TDuration mutationClientTimeout, ui64 ambiguousResends) {
+    const auto cap = TDuration::Minutes(5);
+    // The retry must always wait at least one full client deadline.
+    if (mutationClientTimeout >= cap) {
+        return mutationClientTimeout;
+    }
+    const ui64 factor = ui64{1} << std::min<ui64>(ambiguousResends, 20);
+    return std::min(mutationClientTimeout * factor, cap);
+}
+
 bool MayResend(
     std::optional<TMonotonic> lastSendAt,
     std::optional<EMutationOutcome> lastOutcome,
@@ -21,12 +31,8 @@ bool MayResend(
     switch (*lastOutcome) {
         case EMutationOutcome::NotAppliedHere:
             return true; // The actor excludes the receiving endpoint on this retry.
-        case EMutationOutcome::Ambiguous: {
-            // Doubles after each ambiguous outcome, capped at five minutes (B11).
-            const ui64 factor = ui64{1} << std::min<ui64>(ambiguousResends, 20);
-            const auto backoff = std::min(mutationClientTimeout * factor, TDuration::Minutes(5));
-            return now - *lastSendAt >= backoff;
-        }
+        case EMutationOutcome::Ambiguous:
+            return now - *lastSendAt >= AmbiguousRetryDelay(mutationClientTimeout, ambiguousResends);
         case EMutationOutcome::Success:
         case EMutationOutcome::GenerationMoved:
         case EMutationOutcome::Rejected:

@@ -695,7 +695,7 @@ StaticAssertDecl(lengthof(cacheinfo) == SysCacheSize,
 
 static __thread CatCache *SysCache[SysCacheSize];
 
-static __thread bool CacheInitialized = false;
+static __thread bool CacheInitialized PG_USED_FOR_ASSERTS_ONLY = false;
 
 /* Sorted array of OIDs of tables that have caches on them */
 static __thread Oid	SysCacheRelationOid[SysCacheSize];

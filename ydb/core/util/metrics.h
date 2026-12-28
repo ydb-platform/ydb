@@ -476,13 +476,19 @@ public:
     using TType = ui64;
     using TProto = NKikimrMetricsProto::TMaximumValueUI64;
 
-    void SetValue(TType value, TInstant now = TInstant::Now()) {
+    // Returns whether the protobuf state that is stored in Local DB changed.
+    bool SetValue(TType value, TInstant now = TInstant::Now()) {
+        bool changed = false;
         if (TProto::GetAllTimeMaximum() > 0 || MaximumValue > 0) { // ignoring initial value
-            TProto::SetAllTimeMaximum(std::max(value, TProto::GetAllTimeMaximum()));
+            if (!TProto::HasAllTimeMaximum() || value > TProto::GetAllTimeMaximum()) {
+                TProto::SetAllTimeMaximum(std::max(value, TProto::GetAllTimeMaximum()));
+                changed = true;
+            }
         }
         TDuration elapsedCurrentBucket = now - TInstant::MilliSeconds(TProto::GetLastBucketStartTime());
         if (TProto::ValuesSize() == 0 || elapsedCurrentBucket >= BucketDuration) {
             size_t bucketsPassed = 0;
+            changed = true; // The bucket timestamp or persisted history advances.
             // new bucket
             if (TProto::ValuesSize() == 0) {
                 TProto::SetLastBucketStartTime(now.MilliSeconds());
@@ -516,18 +522,20 @@ public:
             }
         } else {
             auto& lastBucketValue(*std::prev(TProto::MutableValues()->end()));
+            changed |= value > lastBucketValue;
             lastBucketValue = std::max(lastBucketValue, value);
             MaximumValue = std::max(MaximumValue, value);
         }
+        return changed;
     }
 
-    void AdvanceTime(TInstant now) {
+    bool AdvanceTime(TInstant now) {
         // Nothing changed, last value is still relevant
         TType lastValue = {};
         if (!TProto::GetValues().empty()) {
             lastValue = *std::prev(TProto::MutableValues()->end());
         }
-        SetValue(lastValue, now);
+        return SetValue(lastValue, now);
     }
 
     TType GetValue() const {

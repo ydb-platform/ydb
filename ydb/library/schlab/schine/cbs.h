@@ -16,6 +16,7 @@ public:
 
     i64 MaxBudget; // Qs
     ui64 CbsDeadline; // dsk, related to Ps
+    ui64 DeadlineCost; // Cost of the job that started the current period.
     ECbsState State;
     i64 CurBudget; // qs
     ui64 Period;

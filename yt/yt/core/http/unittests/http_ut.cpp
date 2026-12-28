@@ -1,5 +1,14 @@
-#include <yt/yt/core/test_framework/framework.h>
-#include <yt/yt/core/test_framework/test_key.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
+#include <yt/yt/core/concurrency/async_stream.h>
+#include <yt/yt/core/concurrency/async_stream_helpers.h>
+#include <yt/yt/core/concurrency/poller.h>
+#include <yt/yt/core/concurrency/scheduler.h>
+#include <yt/yt/core/concurrency/thread_pool_poller.h>
+
+#include <yt/yt/core/crypto/tls.h>
+
+#include <yt/yt/core/dns/dns_resolver.h>
 
 #include <yt/yt/core/http/client.h>
 #include <yt/yt/core/http/compression.h>
@@ -16,7 +25,8 @@
 #include <yt/yt/core/https/config.h>
 #include <yt/yt/core/https/server.h>
 
-#include <yt/yt/core/dns/dns_resolver.h>
+#include <yt/yt/core/misc/error.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/net/config.h>
 #include <yt/yt/core/net/connection.h>
@@ -26,16 +36,8 @@
 
 #include <yt/yt/core/rpc/public.h>
 
-#include <yt/yt/core/concurrency/async_stream.h>
-#include <yt/yt/core/concurrency/async_stream_helpers.h>
-#include <yt/yt/core/concurrency/poller.h>
-#include <yt/yt/core/concurrency/scheduler.h>
-#include <yt/yt/core/concurrency/thread_pool_poller.h>
-
-#include <yt/yt/core/crypto/tls.h>
-
-#include <yt/yt/core/misc/error.h>
-#include <yt/yt/core/misc/finally.h>
+#include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/test_key.h>
 
 #include <library/cpp/testing/common/network.h>
 
@@ -166,6 +168,8 @@ struct TFakeConnection
 {
     std::string Input;
     std::string Output;
+    TNetworkAddress RemoteAddress;
+    bool Reusable = true;
 
     TConnectionId GetId() const override
     {
@@ -216,7 +220,7 @@ struct TFakeConnection
 
     bool IsReusable() const override
     {
-        return true;
+        return Reusable;
     }
 
     TFuture<void> Abort() override
@@ -241,7 +245,7 @@ struct TFakeConnection
 
     const TNetworkAddress& GetRemoteAddress() const override
     {
-        THROW_ERROR_EXCEPTION("Not implemented");
+        return RemoteAddress;
     }
 
     int GetHandle() const override
@@ -653,6 +657,27 @@ TEST(THttpInputTest, Simple)
                 << ex.what();
         }
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TConnectionPoolTest, IdleConnectionBecomesUnusable)
+{
+    auto dialer = New<TDialerMock>(/*underlying*/ nullptr);
+    auto config = New<TClientConfig>();
+    config->MaxIdleConnections = 1;
+    auto pool = New<TConnectionPool>(dialer, config, GetNullInvoker());
+
+    auto connection = New<TFakeConnection>();
+    pool->Release(connection);
+    // TLS can remain idle after TCP reports a peer disconnect.
+    connection->Reusable = false;
+
+    auto fresh = New<TFakeConnection>();
+    EXPECT_CALL(*dialer, Dial).WillOnce(testing::Return(MakeFuture<IConnectionPtr>(fresh)));
+    auto result = WaitFor(pool->Connect(connection->GetRemoteAddress()))
+        .ValueOrThrow();
+    EXPECT_EQ(fresh, result);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

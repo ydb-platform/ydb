@@ -1,0 +1,30 @@
+{
+  "TestTable_a0084877b9": {
+    "schema": "schemas/TestTable_a0084877b9.sql",
+    "queries": [
+      {
+        "query": "queries/effects/KqpRboGeneratedEffects_RandomGeneratedConsistentWithIndex_NewRbo_001.sql",
+        "sources": [
+          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex+NewRbo",
+          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex-NewRbo"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpRboGeneratedEffects_RandomGeneratedConsistentWithIndex_NewRbo_002.sql",
+        "sources": [
+          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex+NewRbo",
+          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex-NewRbo"
+        ]
+      },
+      {
+        "query": "queries/effects/KqpRboGeneratedEffects_UniqueIndexOnGeneratedColumnRejectsCollisionsAtomically_NewRbo_006.sql",
+        "sources": [
+          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex+NewRbo",
+          "effects/KqpRboGeneratedEffects::RandomGeneratedConsistentWithIndex-NewRbo"
+        ]
+      }
+    ],
+    "expected_schema_error": "Generated column r expression must be deterministic",
+    "reason": "Stored generated columns using RandomNumber are rejected by shared schema validation in both frontends. Preserve these query associations under fallback coverage until their schema is supported."
+  }
+}

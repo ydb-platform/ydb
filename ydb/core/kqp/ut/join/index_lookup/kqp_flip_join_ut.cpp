@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 namespace NKikimr::NKqp {
@@ -5,7 +6,7 @@ namespace NKikimr::NKqp {
 using namespace NYdb;
 using namespace NYdb::NTable;
 
-TKikimrRunner GetKikimrRunnerWithStats() {
+TKikimrRunner GetKikimrRunnerWithStats(const NKikimrConfig::TAppConfig& appConfig = {}) {
     static TString STATS = R"(
             {
                 "/Root/FJ_Table_1":
@@ -34,7 +35,7 @@ TKikimrRunner GetKikimrRunnerWithStats() {
     setting.SetValue(STATS);
     settings.push_back(setting);
 
-    TKikimrSettings serverSettings;
+    TKikimrSettings serverSettings(appConfig);
     serverSettings.SetKqpSettings(settings);
 
     return TKikimrRunner(serverSettings);
@@ -310,8 +311,8 @@ Y_UNIT_TEST_SUITE(KqpFlipJoin) {
     }
 
     // simple right join, only 2 tables
-    Y_UNIT_TEST(Right_1) {
-        auto kikimr = GetKikimrRunnerWithStats();
+    Y_UNIT_TEST_TWIN(Right_1, NewRbo) {
+        auto kikimr = GetKikimrRunnerWithStats(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -326,13 +327,13 @@ Y_UNIT_TEST_SUITE(KqpFlipJoin) {
 
         auto result = ExecQueryAndTestResult(session, query, NoParams, R"([[["Value21"]];[["Value22"]]])");
             
-        AssertTableReads(result, "/Root/FJ_Table_1", 4);
+        AssertTableReads(result, "/Root/FJ_Table_1", NewRbo ? 0 : 4);
         AssertTableReads(result, "/Root/FJ_Table_2", 2);
     }
 
     // hierarchy of joins, flip on the last layer
-    Y_UNIT_TEST(Right_2) {
-        auto kikimr = GetKikimrRunnerWithStats();
+    Y_UNIT_TEST_TWIN(Right_2, NewRbo) {
+        auto kikimr = GetKikimrRunnerWithStats(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -349,14 +350,14 @@ Y_UNIT_TEST_SUITE(KqpFlipJoin) {
         auto result = ExecQueryAndTestResult(session, query, NoParams,
             R"([[[1001];["Value31"]];[[1002];["Value32"]];[[1003];["Value33"]];[[1005];["Value35"]]])");
 
-        AssertTableReads(result, "/Root/FJ_Table_1", 4);
-        AssertTableReads(result, "/Root/FJ_Table_2", 2);
+        AssertTableReads(result, "/Root/FJ_Table_1", NewRbo ? 0 : 4);
+        AssertTableReads(result, "/Root/FJ_Table_2", NewRbo ? 0 : 2);
         AssertTableReads(result, "/Root/FJ_Table_3", 4);
     }
 
     // hierarchy of joins, flip on the top layer
-    Y_UNIT_TEST(Right_3) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(Right_3, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -379,7 +380,7 @@ Y_UNIT_TEST_SUITE(KqpFlipJoin) {
 
         AssertTableReads(result, "/Root/FJ_Table_1", 4);
         AssertTableReads(result, "/Root/FJ_Table_2", 2);
-        AssertTableReads(result, "/Root/FJ_Table_3", 4);
+        AssertTableReads(result, "/Root/FJ_Table_3", NewRbo ? 0 : 4);
     }
 
     // simple right only join, only 2 tables

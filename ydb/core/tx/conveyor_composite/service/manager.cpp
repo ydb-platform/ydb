@@ -47,7 +47,7 @@ bool TTasksManager::DrainTasks() {
     }
     if (retryAt) {
         TActivationContext::Schedule(
-            *retryAt, new NActors::IEventHandle(DistributorId, {}, new NActors::TEvents::TEvWakeup()));
+            *retryAt, NActors::IEventHandle::Create(DistributorId, {}, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
     }
     return result;
 }

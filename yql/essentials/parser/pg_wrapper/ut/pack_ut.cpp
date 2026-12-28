@@ -18,7 +18,7 @@ Y_UNIT_TEST(UnknownTypeAsString) {
     TTypeEnvironment env(alloc);
     TIntrusivePtr<IFunctionRegistry> functionRegistry(CreateFunctionRegistry(CreateBuiltinRegistry()));
     TProgramBuilder pgmBuilder(env, *functionRegistry);
-    TMemoryUsageInfo memInfo("Memory");
+    TMemoryUsageHolder memInfo("Memory");
     THolderFactory holderFactory(alloc.Ref(), memInfo, functionRegistry.Get());
 
     auto pgType = pgmBuilder.NewPgType(0xffffffff);

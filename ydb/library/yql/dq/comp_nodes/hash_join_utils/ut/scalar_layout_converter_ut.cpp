@@ -1,3 +1,4 @@
+#include <ydb/library/yql/dq/comp_nodes/hash_join_utils/block_layout_converter.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/scalar_layout_converter.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -9,7 +10,11 @@
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
+#include <yql/essentials/minikql/computation/mkql_block_reader.h>
+#include <yql/essentials/minikql/computation/mkql_value_builder.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
+#include <yql/essentials/public/udf/arrow/block_builder.h>
+#include <yql/essentials/public/udf/arrow/memory_pool.h>
 
 #include <util/generic/guid.h>
 #include <util/generic/serialized_enum.h>
@@ -90,6 +95,147 @@ void AssertFixedSizeValuesEqual(EFixedSizeScalarType type, const NYql::NUdf::TUn
 } // namespace
 
 Y_UNIT_TEST_SUITE(TScalarLayoutConverterTest) {
+    Y_UNIT_TEST(TestCompositeLayoutCompatibility) {
+        TScalarLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* number = pb.NewDataType(NUdf::EDataSlot::Int64);
+        auto* text = pb.NewDataType(NUdf::EDataSlot::String);
+        auto* tz = pb.NewDataType(NUdf::EDataSlot::TzDatetime);
+        auto* record = pb.NewStructType({{"a", text}, {"b", number}});
+        auto* tuple = pb.NewTupleType({record, tz, pb.NewOptionalType(number)});
+        auto* key = pb.NewOptionalType(pb.NewOptionalType(tuple));
+        auto* payload = pb.NewOptionalType(number);
+        const TVector<NMiniKQL::TType*> types{key, payload};
+        using ERole = NPackedTuple::EColumnRole;
+        const TVector<ERole> roles{ERole::Key, ERole::Payload};
+
+        auto array = [&](TVector<NUdf::TUnboxedValue> fields) -> NUdf::TUnboxedValue {
+            return data.HolderFactory.RangeAsArray(fields.begin(), fields.end());
+        };
+        auto date = NUdf::TUnboxedValuePod(ui32(123));
+        date.SetTimezoneId(7);
+        const NUdf::TUnboxedValue n = NUdf::TUnboxedValuePod(i64(42));
+        const auto item = array({MakeString(TString(100, 'x')), n});
+        const TVector<NUdf::TUnboxedValue> keys = {
+            {}, NUdf::TUnboxedValuePod().MakeOptional(), array({item, date, {}}), array({item, date, n})};
+        constexpr ui32 count = 17;
+        TVector<NUdf::TUnboxedValue> input;
+        for (ui32 i = 0; i < count; ++i) {
+            input.push_back(keys[i % keys.size()]);
+            input.push_back(i % 2 ? NUdf::TUnboxedValue() : n);
+        }
+
+        NMiniKQL::TTypeInfoHelper helper;
+        auto* pool = GetYqlMemoryPool();
+        auto scalar = MakeScalarLayoutConverter(helper, types, roles, data.HolderFactory);
+        auto block = MakeBlockLayoutConverter(helper, types, roles, pool);
+        UNIT_ASSERT(scalar->GetInnerColumns(0) == block->GetInnerColumns(0));
+        UNIT_ASSERT(scalar->GetInnerColumns(1) == block->GetInnerColumns(1));
+        UNIT_ASSERT_VALUES_EQUAL(scalar->GetTupleLayout()->TotalRowSize, block->GetTupleLayout()->TotalRowSize);
+        scalar->ApplyEqualNulls({0});
+        block->ApplyEqualNulls({0});
+
+        TPackResult fromScalar, fromBlock;
+        scalar->PackBatch(input.data(), count, fromScalar);
+        TVector<arrow::Datum> blocks;
+        block->Unpack(fromScalar, blocks);
+        TDefaultValueBuilder builder(data.HolderFactory);
+        TVector<arrow::Datum> original;
+        for (size_t col = 0; col < types.size(); ++col) {
+            auto reader = MakeBlockReader(helper, types[col]);
+            auto converter = MakeBlockItemConverter(helper, types[col], builder.GetPgBuilder());
+            auto comparator = NMiniKQL::TBlockTypeHelper().MakeComparator(types[col]);
+            auto column = MakeArrayBuilder(helper, types[col], *pool, count, nullptr);
+            for (ui32 row = 0; row < count; ++row) {
+                auto expected = converter->MakeItem(input[row * types.size() + col]);
+                UNIT_ASSERT_C(comparator->Equals(expected, reader->GetItem(*blocks[col].array(), row)), "row " << row);
+                column->Add(expected);
+            }
+            original.push_back(column->Build(true));
+        }
+        block->Pack(original, fromBlock);
+        TVector<NUdf::TUnboxedValue> output(input.size());
+        scalar->UnpackBatch(fromBlock, output.data());
+        TValuePacker packer(false, key);
+        const auto* layout = block->GetTupleLayout();
+        for (ui32 row = 0; row < count; ++row) {
+            const auto* lhs = fromScalar.PackedTuples.data() + row * layout->TotalRowSize;
+            const auto* rhs = fromBlock.PackedTuples.data() + row * layout->TotalRowSize;
+            UNIT_ASSERT_VALUES_EQUAL_C(std::memcmp(lhs + layout->BitmaskOffset, rhs + layout->BitmaskOffset,
+                                                   layout->BitmaskSize), 0, "row " << row);
+            UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui32>(lhs), ReadUnaligned<ui32>(rhs));
+            UNIT_ASSERT(layout->KeysEqual(lhs, fromScalar.Overflow.data(), rhs, fromBlock.Overflow.data()));
+            const size_t i = row * types.size();
+            UNIT_ASSERT_VALUES_EQUAL(TString(packer.Pack(input[i])), TString(packer.Pack(output[i])));
+            UNIT_ASSERT_VALUES_EQUAL(bool(input[i + 1]), bool(output[i + 1]));
+            if (input[i + 1]) {
+                UNIT_ASSERT_VALUES_EQUAL(input[i + 1].Get<i64>(), output[i + 1].Get<i64>());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestSingularLayoutCompatibility) {
+        TScalarLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* voidType = data.Env.GetTypeOfVoidLazy();
+        auto* list = data.Env.GetTypeOfEmptyListLazy();
+        auto* dict = data.Env.GetTypeOfEmptyDictLazy();
+        const TVector<NMiniKQL::TType*> types{
+            voidType, list, dict, pb.NewOptionalType(voidType), pb.NewOptionalType(list),
+            pb.NewOptionalType(dict), pb.NewDataType(NUdf::EDataSlot::Int64)};
+        const auto roles = MakeColumnRoles(types.size(), TVector<ui32>{0, 1, 3, 4});
+        NMiniKQL::TTypeInfoHelper helper;
+        auto scalar = MakeScalarLayoutConverter(helper, types, roles, data.HolderFactory);
+        auto block = MakeBlockLayoutConverter(helper, types, roles, GetYqlMemoryPool());
+        UNIT_ASSERT_VALUES_EQUAL(scalar->GetTupleLayout()->TotalRowSize, block->GetTupleLayout()->TotalRowSize);
+        for (size_t i = 0; i < types.size(); ++i) {
+            UNIT_ASSERT(scalar->GetInnerColumns(i) == block->GetInnerColumns(i));
+        }
+
+        const NUdf::TUnboxedValue empty = data.HolderFactory.GetEmptyContainerLazy();
+        const NUdf::TUnboxedValue unit = NUdf::TUnboxedValuePod::Void();
+        const TVector<NUdf::TUnboxedValue> input{
+            unit, empty, empty, unit, empty, empty, NUdf::TUnboxedValuePod(i64(42)),
+            unit, empty, empty, {}, {}, {}, NUdf::TUnboxedValuePod(i64(43))};
+        TPackResult fromScalar, fromBlock;
+        scalar->PackBatch(input.data(), 2, fromScalar);
+        TVector<arrow::Datum> blocks;
+        block->Unpack(fromScalar, blocks);
+        block->Pack(blocks, fromBlock);
+        TVector<NUdf::TUnboxedValue> output(input.size());
+        scalar->UnpackBatch(fromBlock, output.data());
+        for (size_t i = 0; i < input.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL_C(bool(output[i]), bool(input[i]), "item " << i);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(output[1].GetListLength(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(output[2].GetDictLength(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(output[4].GetListLength(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(output[5].GetDictLength(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(output[6].Get<i64>(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(output.back().Get<i64>(), 43);
+    }
+
+    Y_UNIT_TEST(TestNestedSerializedColumns) {
+        TScalarLayoutConverterTestData data;
+        auto& pb = data.PgmBuilder;
+        auto* number = pb.NewDataType(NUdf::EDataSlot::Int64);
+        const TVector<NMiniKQL::TType*> fields{
+            pb.NewListType(number), pb.NewDictType(number, number, false),
+            pb.NewVariantType(pb.NewTupleType({number, number}))};
+        const TVector<NPackedTuple::EColumnRole> roles{NPackedTuple::EColumnRole::Payload};
+        NMiniKQL::TTypeInfoHelper helper;
+        for (auto* field : fields) {
+            auto* record = pb.NewStructType({{"items", field}});
+            auto* type = pb.NewOptionalType(pb.NewTupleType({number, record}));
+            auto scalar = MakeScalarLayoutConverter(helper, {type}, roles, data.HolderFactory);
+            const auto& columns = scalar->GetTupleLayout()->OrigColumns;
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), 1u);
+            UNIT_ASSERT(columns.front().SizeType == NPackedTuple::EColumnSizeType::Variable);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(MakeBlockLayoutConverter(helper, {type}, roles, GetYqlMemoryPool()),
+                                           yexception, "Unsupported block hash join column type");
+        }
+    }
+
     Y_UNIT_TEST(TestSerializedKeys) {
         TScalarLayoutConverterTestData data;
         auto& pb = data.PgmBuilder;
@@ -137,9 +283,32 @@ Y_UNIT_TEST_SUITE(TScalarLayoutConverterTest) {
                                                               data.HolderFactory.GetEmptyContainerLazy(), true, true},
             {nestedOptional, nestedOptional, zero, negativeZero, true, true},
             {nestedOptional, nestedOptional, NUdf::TUnboxedValuePod().MakeOptional(),
-                                             NUdf::TUnboxedValuePod().MakeOptional(), true, true},
+                                             NUdf::TUnboxedValuePod().MakeOptional(), false, true},
             {nestedOptional, nestedOptional, {}, {}, false, true},
             {nestedOptional, nestedOptional, {}, NUdf::TUnboxedValuePod().MakeOptional(), false, false},
+            {pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)}),
+             pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)}),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}), false, true},
+            {pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}), false, true},
+            {pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}),
+             array({{}, NUdf::TUnboxedValuePod(i64(3))}), false, false},
+            {pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}),
+             {}, false, false},
+            {pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             pb.NewOptionalType(pb.NewTupleType({pb.NewOptionalType(intType), pb.NewOptionalType(intType)})),
+             {}, {}, false, true},
+            {pb.NewListType(pb.NewOptionalType(intType)),
+             pb.NewListType(pb.NewOptionalType(intType)),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}),
+             array({{}, NUdf::TUnboxedValuePod(i64(2))}), false, true},
         };
         for (const auto& test : cases) {
             const TVector<NPackedTuple::EColumnRole> roles{NPackedTuple::EColumnRole::Key};

@@ -15,7 +15,8 @@ class TDedicatedPipePool {
     TMap<TActorId, std::pair<TEntityId, TTabletId>> Owners;
 
 public:
-    void Send(const TEntityId& entityId, TTabletId dst, THolder<IEventBase> message, const TActorContext& ctx) {
+    void Send(const TEntityId& entityId, TTabletId dst, THolder<IEventBase> message, const TActorContext& ctx,
+            TActorId sender = {}) {
         using namespace NTabletPipe;
 
         if (!Pipes[entityId].contains(dst)) {
@@ -30,7 +31,7 @@ public:
 
         const auto clientId = Pipes[entityId][dst];
         Y_ABORT_UNLESS(Owners[clientId] == std::make_pair(entityId, dst));
-        SendData(ctx.SelfID, clientId, message.Release(), 0);
+        SendData(sender ? sender : ctx.SelfID, clientId, message.Release(), 0);
     }
 
     void Close(const TEntityId& entityId, TTabletId dst, const TActorContext& ctx) {

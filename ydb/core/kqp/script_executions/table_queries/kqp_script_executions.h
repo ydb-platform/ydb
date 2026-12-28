@@ -63,7 +63,8 @@ IActor* CreateGetScriptExecutionResultActor(const TActorId& replyActorId, TStrin
 // Compute external effects and updates status in database
 IActor* CreateSaveScriptExternalEffectActor(const TActorId& replyActorId, TString database, TString executionId,
     TEvSaveScriptExternalEffectRequest::TDescription&& info, const i64 leaseGeneration);
-IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, TEvScriptFinalizeRequest::TPtr&& ev);
+IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, const TEvScriptFinalizeRequest::TDescription& request,
+    std::optional<TString> checkedCheckpointGraphId = std::nullopt);
 IActor* CreateScriptFinalizationFinisherActor(const TActorId& finalizationActorId, TString database, TString executionId,
     const std::optional<Ydb::StatusIds::StatusCode> operationStatus, NYql::TIssues operationIssues, const i64 leaseGeneration);
 IActor* CreateScriptProgressActor(TString database, TString executionId, std::optional<TString> queryPlan, std::optional<TString> ast,

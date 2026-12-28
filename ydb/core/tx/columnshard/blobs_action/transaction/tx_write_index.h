@@ -23,9 +23,12 @@ public:
     virtual void Describe(IOutputStream& out) const noexcept override;
 
 private:
+    void TryApplyChanges(TTransactionContext& txc);
+    void AbortChanges(TTransactionContext& txc, const TString& reason);
+
     TEvPrivate::TEvWriteIndex::TPtr Ev;
     const ui32 TabletTxNo;
-    const NOlap::TSnapshot CurrentSnapshot;
+    NOlap::TSnapshot CommitSnapshot = NOlap::TSnapshot::Zero();
     bool CompleteReady = false;
 };
 

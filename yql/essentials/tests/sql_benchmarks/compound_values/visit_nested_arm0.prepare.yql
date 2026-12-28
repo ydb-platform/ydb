@@ -1,0 +1,9 @@
+SELECT
+    Variant(
+        Variant(
+            index - 500000, '0', Variant<Int64, Int64>
+        ), '0', Variant<Variant<Int64, Int64>, Variant<Int64, Int64>>
+    ) AS value
+FROM
+    Input
+;

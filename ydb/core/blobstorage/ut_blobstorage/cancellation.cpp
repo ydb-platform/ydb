@@ -26,7 +26,7 @@ Y_UNIT_TEST_SUITE(Cancellation) {
     void SendCancellablePut(TTestCtx& ctx, TMessageRelevanceOwner owner, TInstant deadline = TInstant::Max()) {
         TString data = MakeData(10);
         TLogoBlobID blobId(1, 1, 1, 1, data.size(), 1);
-        auto* ev = new TEvBlobStorage::TEvPut(
+        auto* ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(
             TEvBlobStorage::TEvPut::TParameters{
                 .BlobId = blobId,
                 .Buffer = TRope(data),

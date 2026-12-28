@@ -4,14 +4,17 @@
 #include "propagating_storage.h"
 #endif
 
-#include <library/cpp/yt/compact_containers/compact_flat_map.h>
+#include <library/cpp/yt/compact_containers/compact_vector.h>
+
+#include <library/cpp/yt/memory/type_erasure.h>
 
 #include <library/cpp/yt/misc/leaky_global.h>
 
 #include <library/cpp/yt/system/fork_aware_spin_lock.h>
 
-#include <any>
-#include <typeindex>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
 namespace NYT::NConcurrency {
 
@@ -20,7 +23,7 @@ namespace NYT::NConcurrency {
 namespace NDetail {
 
 //! Internal storage backing TPropagatingStorage.
-//! Defined here so that the read paths (FindRaw, IsEmpty) can be inlined.
+//! Defined here so that the read paths (Find, IsEmpty) can be inlined.
 class TPropagatingStorageImpl
     : public TRefCounted
 {
@@ -30,16 +33,48 @@ public:
         return Data_.empty();
     }
 
-    const std::any* GetRaw(const std::type_info& typeInfo) const
+    template <class T>
+    bool Has() const
     {
-        auto it = Data_.find(std::type_index(typeInfo));
-        return it == Data_.end() ? nullptr : &it->second;
+        for (const auto& value : Data_) {
+            if (value.Holds<T>()) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    // Mutating operations and signals are not on the TCallback::Run hot path,
-    // so they stay out-of-line.
-    std::optional<std::any> ExchangeRaw(std::any value);
-    std::optional<std::any> RemoveRaw(const std::type_info& typeInfo);
+    template <class T>
+    const T* Find() const
+    {
+        for (const auto& value : Data_) {
+            if (value.Holds<T>()) {
+                return std::addressof(value.AnyCast<T>());
+            }
+        }
+        return nullptr;
+    }
+
+    template <class T>
+    std::optional<TAnyObject<>> Exchange(TAnyObject<> value)
+    {
+        for (auto& current : Data_) {
+            if (current.Holds<T>()) {
+                return std::exchange(current, std::move(value));
+            }
+        }
+        Data_.push_back(std::move(value));
+        return std::nullopt;
+    }
+
+    TAnyObject<> Remove(ssize_t index)
+    {
+        auto valueIt = Data_.begin() + index;
+        auto result = std::move(*valueIt);
+        Data_.erase(valueIt);
+        return result;
+    }
+
     TIntrusivePtr<TPropagatingStorageImpl> Clone() const;
 
     DEFINE_SIGNAL_SIMPLE(void(), OnBeforeUninstall);
@@ -47,8 +82,9 @@ public:
 
 private:
     DECLARE_NEW_FRIEND()
+    friend class NConcurrency::TPropagatingStorage;
 
-    TCompactFlatMap<std::type_index, std::any, 16> Data_;
+    TCompactVector<TAnyObject<>, 8> Data_;
 
     TPropagatingStorageImpl() = default;
 
@@ -62,6 +98,17 @@ private:
         , OnAfterInstall_(other.OnAfterInstall_)
         , Data_(other.Data_)
     { }
+
+    template <class T>
+    ssize_t FindIndex() const
+    {
+        for (ssize_t index = 0; index < std::ssize(Data_); ++index) {
+            if (Data_[index].Holds<T>()) {
+                return index;
+            }
+        }
+        return -1;
+    }
 };
 
 YT_DEFINE_LEAKY_GLOBAL(TFlsSlot<TPropagatingStorage>, PropagatingStorageSlot);
@@ -129,15 +176,10 @@ inline bool TPropagatingStorage::IsEmpty() const
     return !Impl_ || Impl_->IsEmpty();
 }
 
-inline const std::any* TPropagatingStorage::FindRaw(const std::type_info& typeInfo) const
-{
-    return Impl_ ? Impl_->GetRaw(typeInfo) : nullptr;
-}
-
 template <class T>
 bool TPropagatingStorage::Has() const
 {
-    return FindRaw(typeid(T)) != nullptr;
+    return Impl_ && Impl_->Has<T>();
 }
 
 template <class T>
@@ -151,22 +193,34 @@ const T& TPropagatingStorage::GetOrCrash() const
 template <class T>
 const T* TPropagatingStorage::Find() const
 {
-    const auto* result = FindRaw(typeid(T));
-    return result ? std::any_cast<T>(result) : nullptr;
+    return Impl_ ? Impl_->Find<T>() : nullptr;
 }
 
 template <class T>
 std::optional<T> TPropagatingStorage::Exchange(T value)
 {
-    auto result = ExchangeRaw(std::make_any<T>(std::move(value)));
-    return result ? std::make_optional<T>(std::any_cast<T>(std::move(*result))) : std::nullopt;
+    auto erasedValue = TAnyObject<>(std::in_place_type<std::decay_t<T>>, std::move(value));
+    EnsureUnique();
+    auto result = Impl_->Exchange<T>(std::move(erasedValue));
+    return result
+        ? std::make_optional<T>(std::move(result->template AnyCast<T>()))
+        : std::nullopt;
 }
 
 template <class T>
 std::optional<T> TPropagatingStorage::Remove()
 {
-    auto result = RemoveRaw(typeid(T));
-    return result ? std::make_optional<T>(std::any_cast<T>(std::move(*result))) : std::nullopt;
+    if (!Impl_) {
+        return std::nullopt;
+    }
+    auto index = Impl_->FindIndex<T>();
+    if (index < 0) {
+        return std::nullopt;
+    }
+
+    EnsureUnique();
+    auto result = Impl_->Remove(index);
+    return std::make_optional<T>(std::move(result.template AnyCast<T>()));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -62,7 +62,7 @@ public:
             --InFlightRemain;
         }
 
-        Schedule(GenerateInactivityTimeout(), new TEvIssuePutRequest);
+        Schedule(GenerateInactivityTimeout(), NActors::NewEvent<TEvIssuePutRequest>());
     }
 
     TDuration GenerateInactivityTimeout() {

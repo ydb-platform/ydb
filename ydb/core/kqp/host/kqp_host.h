@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/kqp/common/compile_cache/types.h>
+
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
@@ -17,8 +19,13 @@ namespace NKikimr {
 namespace NKqp {
 
 struct TKqpQueryRef;
+class TGenericPlanner;
 
 using TSqlVersion = ui16;
+
+void InitKqpCompilationContexts(NYql::TExprContext& expr, NYql::TTypeAnnotationContext& types,
+    const NYql::TKikimrConfiguration& config, const NYql::IModuleResolver::TPtr& modules,
+    const NMiniKQL::IFunctionRegistry* registry);
 
 class IKqpHost : public TThrRefBase {
 public:
@@ -49,6 +56,7 @@ public:
     };
 
     struct TPrepareSettings: public TExecSettings {
+        std::shared_ptr<TGenericPlanner> GenericPlanner;
         TMaybe<bool> IsInternalCall;
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;
@@ -76,6 +84,9 @@ public:
     };
 
     virtual ~IKqpHost() {}
+
+    virtual TOptimizerCacheOutput TakeOptimizerCacheOutput() = 0;
+    virtual bool HasTableBindings() const = 0;
 
     /* Data queries */
     virtual IAsyncQueryResultPtr ExplainDataQuery(const TKqpQueryRef& query, bool isSql) = 0;
@@ -136,7 +147,7 @@ TIntrusivePtr<IKqpHost> CreateKqpHost(TIntrusivePtr<IKqpGateway> gateway,
     bool keepConfigChanges = false, bool isInternalCall = false, TKqpTempTablesState::TConstPtr tempTablesState = nullptr,
     NActors::TActorSystem* actorSystem = nullptr /*take from TLS by default*/,
     NYql::TExprContext* ctx = nullptr, const TIntrusivePtr<TUserRequestContext>& userRequestContext = nullptr,
-    bool usePessimisticLocks = false);
+    bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {});
 
 } // namespace NKqp
 } // namespace NKikimr

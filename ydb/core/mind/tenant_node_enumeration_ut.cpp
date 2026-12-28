@@ -13,9 +13,9 @@ void CheckAddTenant(TTenantTestRuntime &runtime, const TString &tenant, TEvLocal
     limit.SetCPU(cpu);
     limit.SetMemory(memory);
     limit.SetNetwork(network);
-    runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+    runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                   runtime.Sender,
-                                  new TEvLocal::TEvAddTenant(tenant, limit)));
+                                  NActors::NewEvent<TEvLocal::TEvAddTenant>(tenant, limit)));
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
     UNIT_ASSERT_VALUES_EQUAL(reply->TenantName, tenant);

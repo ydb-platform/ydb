@@ -1563,16 +1563,20 @@ class GnuCompiler(Compiler):
         if not self.build.is_release and self.target.is_linux:
             # TAXICOMMON-8548: deal with runtime env issues and enable in release builds too
             self.debug_info_flags.append('-gz=zstd')
+
+        self.dwarf_version_flags = []
         if self.tc.is_clang and self.tc.version_at_least(14):
             # DTCC-1231: Clang 14 has switched to DWARFv5 by default
-            self.debug_info_flags.append('-fdebug-default-version=4')
+            self.dwarf_version_flags.append('-fdebug-default-version=4')
+        if self.target.is_arm_ats3089p:
+            self.dwarf_version_flags.append('-gdwarf-4')
+        self.debug_info_flags.extend(self.dwarf_version_flags)
+
         if self.tc.is_clang and self.target.is_linux:
             self.debug_info_flags.append('-ggnu-pubnames')
             if self.build.is_release:
                 # Clang's more accurate debug info for sampling-PGO purposes. PGO only makes sense in release builds
                 self.debug_info_flags.append('-fdebug-info-for-profiling')
-        if self.target.is_arm_ats3089p:
-            self.debug_info_flags.append('-gdwarf-4')
 
         self.c_foptions = [
             # Enable standard-conforming behavior and generate duplicate symbol error in case of duplicated global constants.
@@ -1798,6 +1802,7 @@ class GnuCompiler(Compiler):
         emit('C_COMPILER', '"{}"'.format(self.tc.c_compiler))
         emit('OPTIMIZE', self.optimize)
         emit('_DEBUG_INFO_FLAGS', self.debug_info_flags)
+        emit('_DWARF_VERSION_FLAGS', self.dwarf_version_flags)
         emit('_C_FLAGS', self.c_flags)
         emit('_C_FOPTIONS', self.c_foptions)
         emit('_CXX_FOPTIONS', self.cxx_foptions)
@@ -2557,6 +2562,10 @@ class CudaToolkit(object):
             required_host_version='11.8',
         ),
     }
+    # CUDA toolkits available only for Linux x86-64 builds.
+    LINUX_X86_64 = {
+        '13.5': CudaSdk(host_tools_json='cuda_13.5.json', target_sdk_json='cuda_target_13.5.json'),
+    }
     WINDOWS_X86_64 = {
         '11.4': CudaSdk(host_tools_json='cuda_11.4.json', target_sdk_json=None),
     }
@@ -2576,7 +2585,12 @@ class CudaToolkit(object):
         if not (host.is_linux_x86_64 or host.is_linux_armv8 or host.is_linux_armv9a):
             return {}
         if target.is_linux_x86_64:
-            return cls.with_aliases(cls.LINUX)
+            sdks = dict(cls.LINUX)
+            # LINUX_X86_64 toolkits ship only x86-64 host tools.
+            # An ARM host needs ARM tools even when cross-compiling for an x86-64 target.
+            if host.is_linux_x86_64:
+                sdks.update(cls.LINUX_X86_64)
+            return cls.with_aliases(sdks)
         if target.is_linux_armv8 or target.is_linux_armv9a:
             sdks = dict(cls.LINUX)
             sdks.update(cls.LEGACY_JETPACK)
@@ -2746,6 +2760,7 @@ class Cuda(object):
         self.cuda_target_root.emit()
         self.cuda_version.emit()
         self.cuda_architectures.emit()
+        emit('CUDA_ARCHITECTURES_FROM_USER', self.cuda_architectures.from_user)
         self.use_arcadia_cuda.emit()
         self.use_arcadia_cuda_host_compiler.emit()
         self.cuda_sanitize.emit()

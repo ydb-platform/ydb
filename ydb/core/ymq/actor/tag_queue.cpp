@@ -10,11 +10,9 @@
 #include <ydb/core/ymq/base/dlq_helpers.h>
 #include <ydb/core/ymq/base/helpers.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 
 #include <util/string/cast.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -29,6 +27,10 @@ public:
         return true;
     }
 
+    static constexpr bool BypassQueueAttributesCache() {
+        return true;
+    }
+
     TTagQueueActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb)
         : TActionActor(sourceSqsRequest, EAction::TagQueue, std::move(cb))
     {
@@ -36,8 +38,6 @@ public:
         for (const auto& t : Request().tags()) {
             map.emplace(t.GetKey(), t.GetValue());
         }
-
-        IsCloudEventsEnabled_ = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
     }
 
 private:
@@ -65,6 +65,7 @@ private:
 
     void DoAction() override {
         Become(&TThis::StateFunc);
+        IsCloudEventsEnabled_ = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
         TExecutorBuilder builder(SelfId(), RequestId_);
 
         if (IsCloudEventsEnabled_) {
@@ -78,7 +79,8 @@ private:
                 .User(UserName_)
                 .Queue(GetQueueName())
                 .TablesFormat(TablesFormat())
-                .QueueLeader(QueueLeader_)
+                .QueueVersion(QueueVersion_.GetRef())
+                .Fifo(IsFifoQueue())
                 .QueryId(TAG_QUEUE_ID)
                 .Counters(QueueCounters_)
                 .RetryOnTimeout()
@@ -102,7 +104,8 @@ private:
                 .User(UserName_)
                 .Queue(GetQueueName())
                 .TablesFormat(TablesFormat())
-                .QueueLeader(QueueLeader_)
+                .QueueVersion(QueueVersion_.GetRef())
+                .Fifo(IsFifoQueue())
                 .QueryId(TAG_QUEUE_ID)
                 .Counters(QueueCounters_)
                 .RetryOnTimeout()
@@ -123,7 +126,7 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup, HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         }
     }
 
@@ -135,17 +138,19 @@ private:
         }
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        const ui32 status = record.GetStatus();
         auto* result = Response_.MutableTagQueue();
 
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            bool updated = val["updated"];
+        if (ev->Get()->IsOk()) {
+            const size_t resultIndex = YqlLastResultIndex(record);
+            bool updated = false;
+            if (YqlHasRows(record, resultIndex)) {
+                auto parser = YqlResultSet(record, resultIndex);
+                updated = parser.TryNextRow() && YqlBool(parser.ColumnParser("updated"));
+            }
             if (updated) {
-                RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
-                Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());
+                ClearQueueAttributesCache();
             } else {
                 auto message = "Tag queue query failed, conflicting query in parallel";
                 RLOG_SQS_ERROR(message << ": " << record);
@@ -165,7 +170,7 @@ private:
 private:
     NJson::TJsonMap Tags_;
     TString TagsJson_;
-    bool IsCloudEventsEnabled_;
+    bool IsCloudEventsEnabled_ = false;
     TString CustomQueueName_ = "";
 };
 

@@ -59,7 +59,7 @@ private:
             (Mode == EMode::FailThenComplete && Stats->NotifyForwards <= 2))
         {
             ++Stats->DeliveryProblems;
-            Send(ev->Sender, new TEvPipeCache::TEvDeliveryProblem(tabletId, true), 0, subscribeCookie);
+            Send(ev->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true), 0, subscribeCookie);
             return;
         }
 

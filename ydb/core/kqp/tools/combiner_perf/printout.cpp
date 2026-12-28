@@ -80,7 +80,9 @@ TDuration MergeMinTime(TDuration src, TDuration dst)
 
 void MergeRunResults(const TRunResult& src, TRunResult& dst)
 {
-    dst.ResultTime = MergeMinTime(src.ResultTime, dst.ResultTime);
+    if (src.Execution && (!dst.Execution || src.Execution->ThreadTime < dst.Execution->ThreadTime)) {
+        dst.Execution = src.Execution;
+    }
     dst.GeneratorTime = MergeMinTime(src.GeneratorTime, dst.GeneratorTime);
     dst.ReferenceTime = MergeMinTime(src.ReferenceTime, dst.ReferenceTime);
 

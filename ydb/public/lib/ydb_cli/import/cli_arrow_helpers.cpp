@@ -45,33 +45,19 @@ namespace NYdb_cli::NArrow {
         return sizeof(typename TType::c_type) * column->length();
     }
 
+    template <typename TType>
+    concept CVariableLengthBinary = arrow::is_base_binary_type<TType>::value;
+
+    template <CVariableLengthBinary TType>
+    ui64 GetArrayDataSizeImpl(const std::shared_ptr<arrow::Array>& column) {
+        using TArray = typename arrow::TypeTraits<TType>::ArrayType;
+        const auto typedColumn = std::static_pointer_cast<TArray>(column);
+        return typedColumn->total_values_length();
+    }
+
     template <>
     ui64 GetArrayDataSizeImpl<arrow::NullType>(const std::shared_ptr<arrow::Array>& column) {
         return column->length() * 8; // Special value for empty lines
-    }
-
-    template <>
-    ui64 GetArrayDataSizeImpl<arrow::StringType>(const std::shared_ptr<arrow::Array>& column) {
-        auto typedColumn = std::static_pointer_cast<arrow::StringArray>(column);
-        return typedColumn->total_values_length();
-    }
-
-    template <>
-    ui64 GetArrayDataSizeImpl<arrow::LargeStringType>(const std::shared_ptr<arrow::Array>& column) {
-        auto typedColumn = std::static_pointer_cast<arrow::StringArray>(column);
-        return typedColumn->total_values_length();
-    }
-
-    template <>
-    ui64 GetArrayDataSizeImpl<arrow::BinaryType>(const std::shared_ptr<arrow::Array>& column) {
-        auto typedColumn = std::static_pointer_cast<arrow::BinaryArray>(column);
-        return typedColumn->total_values_length();
-    }
-
-    template <>
-    ui64 GetArrayDataSizeImpl<arrow::LargeBinaryType>(const std::shared_ptr<arrow::Array>& column) {
-        auto typedColumn = std::static_pointer_cast<arrow::BinaryArray>(column);
-        return typedColumn->total_values_length();
     }
 
     template <>

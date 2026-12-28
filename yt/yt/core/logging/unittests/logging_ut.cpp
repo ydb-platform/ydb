@@ -103,14 +103,17 @@ class TLoggingTestBase
 protected:
     const int DateLength = ToString("2014-04-24 23:41:09,804000").length();
 
-    IMapNodePtr DeserializeStructuredEvent(const std::string& source, ELogFormat format)
+    IMapNodePtr DeserializeStructuredEvent(
+        const std::string& source,
+        ELogFormat format,
+        TJsonFormatConfigPtr jsonConfig = nullptr)
     {
         switch (format) {
             case ELogFormat::Json: {
                 auto builder = CreateBuilderFromFactory(GetEphemeralNodeFactory());
                 builder->BeginTree();
                 TStringStream stream{TString(source)};
-                ParseJson(&stream, builder.get());
+                ParseJson(&stream, builder.get(), std::move(jsonConfig));
                 return builder->EndTree()->AsMap();
             }
             case ELogFormat::Yson: {
@@ -794,6 +797,46 @@ TEST_F(TLoggingTest, StructuredLoggingBinaryYson)
     EXPECT_EQ(message->GetChildOrThrow("category")->AsString()->GetValue(), Logger().GetCategory()->Name);
 }
 
+TEST_F(TLoggingTest, StructuredLogBatcherRolloverAndFinalTail)
+{
+    TTempFile logFile(GenerateLogFileName());
+    Configure(Format(R"({
+        rules = [
+            {
+                min_level = info;
+                writers = [ test ];
+            };
+        ];
+        writers = {
+            test = {
+                format = yson;
+                file_name = "%v";
+                type = "file";
+            };
+        };
+    })", logFile.Name()));
+
+    {
+        TStructuredLogBatcher batcher(Logger(), 1);
+        batcher.AddItemFluently().Value(11);
+        batcher.AddItemFluently().Value(22);
+
+        TLogManager::Get()->Synchronize();
+
+        auto lines = ReadPlainTextEvents(logFile.Name());
+        ASSERT_EQ(1, std::ssize(lines));
+        auto event = DeserializeStructuredEvent(lines[0], ELogFormat::Yson);
+        EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{11});
+    }
+
+    TLogManager::Get()->Synchronize();
+
+    auto lines = ReadPlainTextEvents(logFile.Name());
+    ASSERT_EQ(2, std::ssize(lines));
+    auto event = DeserializeStructuredEvent(lines[1], ELogFormat::Yson);
+    EXPECT_EQ(ConvertTo<std::vector<int>>(event->GetChildOrThrow("batch")), std::vector<int>{22});
+}
+
 TEST_F(TLoggingTest, SlogMacroLogging)
 {
     for (auto format : {ELogFormat::Yson, ELogFormat::Json}) {
@@ -952,6 +995,62 @@ TEST_F(TLoggingTest, StructuredLoggingJsonFormat)
     EXPECT_EQ(message->GetChildOrThrow("long_string_value")->AsString()->GetValue(), longStringPrefix);
     EXPECT_EQ(message->GetChildOrThrow("level")->AsString()->GetValue(), FormatEnum(ELogLevel::Debug));
     EXPECT_EQ(message->GetChildOrThrow("category")->AsString()->GetValue(), Logger().GetCategory()->Name);
+}
+
+TEST_F(TLoggingTest, ReplaceInvalidUtf8InJsonLog)
+{
+    auto jsonFormat = ConvertTo<TJsonFormatConfigPtr>(TYsonStringBuf(R"({
+        encode_utf8 = %false;
+        replace_invalid_utf8 = %true;
+    })"));
+
+    TTempFile logFile(GenerateLogFileName());
+
+    auto writerConfig = New<TFileLogWriterConfig>();
+    writerConfig->FileName = logFile.Name();
+    writerConfig->Format = ELogFormat::Json;
+
+    auto writer = CreateFileLogWriter(
+        std::make_unique<TStructuredLogFormatter>(TStructuredLogFormatterOptions{
+            .Format = ELogFormat::Json,
+            .JsonFormat = jsonFormat,
+        }),
+        CreateDefaultSystemLogEventProvider(writerConfig),
+        "test_writer",
+        writerConfig,
+        this);
+
+    constexpr TStringBuf malformedMessage = "до\xff\xc0\xafпосле";
+
+    for (TStringBuf message : {TStringBuf("before"), malformedMessage, TStringBuf("after")}) {
+        auto payload = BuildYsonStringFluently<EYsonType::MapFragment>()
+            .Item("message").Value(message)
+            .DoIf(
+                message == malformedMessage,
+                [] (auto fluent) {
+                    fluent.Item("truncated").Value("value\xf0\x9f");
+                })
+            .Finish();
+        const TLogEvent event{
+            .Category = Logger().GetCategory(),
+            .Level = ELogLevel::Debug,
+            .Family = ELogFamily::Structured,
+            .Payload = MakeStructuredPayloadFromYson(payload),
+        };
+        WriteEvent(writer, event);
+    }
+
+    TLogManager::Get()->Synchronize();
+
+    auto lines = ReadPlainTextEvents(logFile.Name());
+    ASSERT_EQ(3, std::ssize(lines));
+    auto before = DeserializeStructuredEvent(lines[0], ELogFormat::Json, jsonFormat);
+    auto repaired = DeserializeStructuredEvent(lines[1], ELogFormat::Json, jsonFormat);
+    auto after = DeserializeStructuredEvent(lines[2], ELogFormat::Json, jsonFormat);
+    EXPECT_EQ("before", before->GetChildOrThrow("message")->AsString()->GetValue());
+    EXPECT_EQ("до���после", repaired->GetChildOrThrow("message")->AsString()->GetValue());
+    EXPECT_EQ("value��", repaired->GetChildOrThrow("truncated")->AsString()->GetValue());
+    EXPECT_EQ("after", after->GetChildOrThrow("message")->AsString()->GetValue());
 }
 
 TEST_F(TLoggingTest, StructuredLoggingWithLoggerTags)

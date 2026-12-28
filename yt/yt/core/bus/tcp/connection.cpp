@@ -733,7 +733,13 @@ void TConnection::OnDialerFinished(const TErrorOr<TFileDescriptor>& fdOrError)
 
         auto tosLevel = TosLevel_.load();
         if (tosLevel != DefaultTosLevel) {
-            InitSocketTosLevel(tosLevel);
+            try {
+                InitSocketTosLevel(tosLevel);
+            } catch (const TErrorException& ex) {
+                guard.Release();
+                Abort(ex.Error());
+                return;
+            }
         }
 
         Open(guard);
@@ -838,11 +844,17 @@ void TConnection::SetTosLevel(TTosLevel tosLevel)
     {
         auto guard = Guard(Lock_);
         if (Socket_ != INVALID_SOCKET) {
-            InitSocketTosLevel(tosLevel);
+            try {
+                InitSocketTosLevel(tosLevel);
+            } catch (const TErrorException& ex) {
+                guard.Release();
+                Terminate(ex.Error());
+                return;
+            }
         }
-    }
 
-    TosLevel_.store(tosLevel);
+        TosLevel_.store(tosLevel);
+    }
 }
 
 void TConnection::Terminate(const TError& error)
@@ -1961,7 +1973,8 @@ void TConnection::InitSocketTosLevel(TTosLevel tosLevel)
 {
     if (TosLevel_ == BlackHoleTosLevel && tosLevel != BlackHoleTosLevel) {
         if (!TrySetSocketInputFilter(Socket_, false)) {
-            YT_TLOG_DEBUG("Failed to remove socket input filter");
+            THROW_ERROR_EXCEPTION(NBus::EErrorCode::TransportError, "Failed to remove socket input filter")
+                .With(TError::FromSystem());
         }
     }
 
@@ -1969,13 +1982,16 @@ void TConnection::InitSocketTosLevel(TTosLevel tosLevel)
         if (TrySetSocketInputFilter(Socket_, true)) {
             YT_TLOG_DEBUG("Socket TOS level set to BlackHole");
         } else {
-            YT_TLOG_DEBUG("Failed to set socket input filter");
+            THROW_ERROR_EXCEPTION(NBus::EErrorCode::TransportError, "Failed to attach socket input filter")
+                .With(TError::FromSystem());
         }
     } else if (TrySetSocketTosLevel(Socket_, tosLevel)) {
         YT_TLOG_DEBUG("Socket TOS level set")
             .WithFormat("TosLevel", "%x", tosLevel);
     } else {
-        YT_TLOG_DEBUG("Failed to set socket TOS level");
+        YT_TLOG_DEBUG("Failed to set socket TOS level")
+            .WithFormat("TosLevel", "%x", tosLevel)
+            .With(TError::FromSystem());
     }
 }
 

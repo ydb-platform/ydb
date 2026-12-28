@@ -11,6 +11,7 @@
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_state.h>
 #include <ydb/core/blobstorage/vdisk/synclog/phantom_flag_storage/phantom_flag_storage_snapshot.h>
 
+#include <deque>
 #include <vector>
 
 namespace NKikimr {
@@ -54,6 +55,10 @@ namespace NKikimr {
                 return SyncLogPtr->GetSnapshot();
             }
 
+            ui64 GetLastLsn() const {
+                return SyncLogPtr->GetLastLsn();
+            }
+
             void FillInSyncLogEssence(TLogEssence *e) const {
                 SyncLogPtr->FillInLogEssence(e);
             }
@@ -91,13 +96,12 @@ namespace NKikimr {
             // Dispose the whole on-disk sync log after a chunk write returned
             // OUT_OF_SPACE. Drops all disk chunks (scheduling them for deletion) and
             // suppresses swapping memory to disk for the next (disposal) commit.
-            // allocatedChunks are the chunks the committer managed to write during the
-            // aborted commit; the ones not already owned by the disk log are orphans
-            // that have to be deleted and forgotten as well.
-            void DisposeDiskSyncLog(TVector<ui32> allocatedChunks);
+            void DisposeDiskSyncLog(const TEvSyncLogDiskOutOfSpace& failedCommit);
 
             void ListChunks(const THashSet<TChunkIdx>& chunksOfInterest, THashSet<TChunkIdx>& chunks);
 
+            void NotePeerReadSnapshot(ui32 orderNumber, ui64 syncedLsn, bool speculative = false);
+            bool ReserveFullSync(ui32 orderNumber, ui64 lsn);
             void UpdateNeighbourSyncedLsn(ui32 orderNumber, ui64 syncedLsn);
 
             // Add flags from cut sync log snapshot
@@ -158,6 +162,13 @@ namespace NKikimr {
             std::vector<ui64> SyncedLsns;
             TSyncedMask SyncedMask;
 
+            // A peer can resume anywhere between its request and the last record in its
+            // read snapshot. Full sync can also supply a cursor before the next request.
+            std::vector<TLsnSeg> PeerResumeRanges;
+
+            // First and last DoNotKeep LSN per flagged page. Flag positions in the recovered prefix are unknown.
+            std::deque<TLsnSeg> PossibleDoNotKeepLsns;
+
             // phantom flag storage
             TPhantomFlagStorageState PhantomFlagStorageState;
             TMemorizableControlWrapper EnablePhantomFlagStorage;
@@ -175,6 +186,10 @@ namespace NKikimr {
             std::unordered_map<ui32, ui32> ChunksToExtract;
 
         private:
+            void TrimLog(ui64 lsn);
+            void ExtendPeerResumeRange(ui32 orderNumber, ui64 first, ui64 last);
+            void ForgetTrimmedDoNotKeepLsns(ui64 firstLsn);
+            void TrimBeforeSwap(ui64 confirmedLsn);
             // Fix Disk overflow, i.e. remove some chunks from SyncLog
             TVector<TDeletedChunk> FixDiskOverflow(ui32 numChunksToAdd);
             // Build Snapshot of memory pages for swapping to disk

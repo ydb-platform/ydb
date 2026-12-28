@@ -12,7 +12,12 @@ groups:
           summary: "Skipper cannot be scraped"
           description: "Check the process, listener and scrape path. HTTP success alone does not prove loop progress."
       - alert: SkipperLoopStalled
-        expr: skipper_loop_age_seconds{job="bridge_skipper"} > 5
+        expr: |
+          skipper_loop_age_seconds{job="bridge_skipper"} > 5
+          or (
+            (up{job="bridge_skipper"} == 1)
+            unless on (job, instance) skipper_loop_age_seconds{job="bridge_skipper"}
+          )
         for: 30s
         labels:
           severity: critical
@@ -27,7 +32,8 @@ groups:
           summary: "Skipper cluster-state view is stale"
           description: "Warn before the default 8s TTL removes the selected-view series. Use 1s scrape/evaluation intervals for this rule, or retune the threshold and TTL together; inspect endpoint errors and view selection."
       - alert: SkipperPileDown
-        expr: skipper_pile_verdict{job="bridge_skipper", verdict=~"FAILED|LOST"} == 1
+        # Keep the same alert instance when the pile stays Down but its verdict changes.
+        expr: max without (verdict) (skipper_pile_verdict{job="bridge_skipper", verdict=~"FAILED|LOST"}) == 1
         for: 30s
         labels:
           severity: critical
@@ -44,13 +50,13 @@ groups:
           summary: "Skipper cannot establish a participating pile's verdict"
           description: "Check evidence age, endpoint identity, BSC fallback and warm-up. Unknown is not Healthy."
       - alert: SkipperBlocked
-        expr: skipper_blocked{job="bridge_skipper"} == 1
+        expr: skipper_decision{job="bridge_skipper", kind="BLOCKED"} == 1
         for: 1m
         labels:
           severity: warning
         annotations:
           summary: "Skipper decision is blocked"
-          description: "Read the reason label and /api/state; follow the runbook for pending records or stale history."
+          description: "Check the active reason in skipper_blocked or /api/state; follow the runbook for pending records or stale history."
       - alert: SkipperPendingMutation
         expr: skipper_pending_mutation{job="bridge_skipper"} == 1
         for: 2m

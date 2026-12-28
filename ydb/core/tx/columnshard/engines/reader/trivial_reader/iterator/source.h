@@ -173,6 +173,7 @@ public:
     }
 
     virtual void ClearResult() {
+        FinishStepWait();
         ClearStageData();
         MutableExecutionContext().Stop();
         StageResult.reset();
@@ -257,7 +258,8 @@ private:
         THashMap<TChunkAddress, TPortionDataAccessor::TAssembleBlobInfo>& nullBlocks, const std::shared_ptr<NArrow::TColumnFilter>& filter);
 
     virtual NCommon::TExecutionResult DoStartFetchingColumns(const TFetchingScriptCursor& step, const TColumnsSetIds& columns) override;
-    virtual void DoAssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) override;
+    void DoAssembleColumns(
+        const std::shared_ptr<TColumnsSet>& columns, bool sequential, NColumnShard::TAssembleDetails* assemblerStats) override;
 
     std::shared_ptr<NIndexes::TSkipIndex> SelectOptimalIndex(
         const std::vector<std::shared_ptr<NIndexes::TSkipIndex>>& indexes, const NArrow::NSSA::TIndexCheckOperation& op) const;
@@ -266,21 +268,19 @@ private:
     // Stored bytes of the indexes selected for the given contexts. Inplace payload is included: the scan copies it.
     ui64 GetIndexesDataSizeForFetch(const THashMap<ui32, TFetchIndexContext>& indexes) const;
 
+    virtual TConclusion<NArrow::NSSA::TExecutionResult> DoStartDeduplication(
+        const NArrow::NSSA::TProcessorContext& context, const ui32 outputId) override;
+
     virtual TConclusion<NCommon::TExecutionResult> DoStartFetchImpl(
         const NArrow::NSSA::TProcessorContext& context, const std::vector<std::shared_ptr<NCommon::IKernelFetchLogic>>& fetchersExt) override;
 
     virtual TConclusion<NCommon::TExecutionResult> DoStartReserveMemory(const NArrow::NSSA::TProcessorContext& context,
         const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& indexes,
-        const THashMap<ui32, IDataSource::TFetchHeaderContext>& headers,
         const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) override;
     virtual TConclusion<std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>> DoStartFetchIndex(
         const NArrow::NSSA::TProcessorContext& context, const TFetchIndexContext& fetchContext) override;
     virtual TConclusion<NArrow::TColumnFilter> DoCheckIndex(const NArrow::NSSA::TProcessorContext& context,
         const TCheckIndexContext& fetchContext, const std::shared_ptr<arrow::Scalar>& value) override;
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const NArrow::NSSA::TProcessorContext& context, const TFetchHeaderContext& fetchContext) override;
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const NArrow::NSSA::TProcessorContext& context, const TCheckHeaderContext& fetchContext) override;
     virtual TConclusionStatus DoAssembleAccessor(
         const NArrow::NSSA::TProcessorContext& context, const ui32 columnId, const TString& subColumnName) override;
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchData(
@@ -321,7 +321,9 @@ private:
 public:
     virtual void InitUsedRawBytes() override {
         YDB_LOG_VERIFY(!UsedRawBytes);
-        UsedRawBytes = GetPortionAccessor().GetColumnRawBytes(GetContext()->GetAllUsageColumns()->GetColumnIds(), false);
+        const auto& columnIds = GetContext()->GetAllUsageColumns()->GetColumnIds();
+        UsedRawBytes = GetPortionAccessor().GetColumnRawBytes(columnIds, false) +
+                       GetAbsentColumnsRawBytes(GetPortionAccessor(), *Schema, *GetContext()->GetReadMetadata()->GetResultSchema(), columnIds);
     }
 
     static bool CheckTypeCast(const EType type) {
@@ -400,7 +402,7 @@ public:
         YDB_LOG_VERIFY(columnIds.size());
         switch (type) {
             case EMemType::Raw:
-                return GetPortionAccessor().GetColumnRawBytes(columnIds, false);
+                return GetColumnRawBytes(columnIds);
             case EMemType::Blob:
                 return GetPortionAccessor().GetColumnBlobBytes(columnIds, false);
             case EMemType::RawSequential:
@@ -410,7 +412,8 @@ public:
 
     virtual ui64 GetColumnRawBytes(const std::set<ui32>& columnsIds) const override {
         YDB_LOG_VERIFY(columnsIds.size());
-        return GetPortionAccessor().GetColumnRawBytes(columnsIds, false);
+        return GetPortionAccessor().GetColumnRawBytes(columnsIds, false) +
+               GetAbsentColumnsRawBytes(GetPortionAccessor(), *Schema, *GetContext()->GetReadMetadata()->GetResultSchema(), columnsIds);
     }
 
     virtual ui64 GetColumnBlobBytes(const std::set<ui32>& columnsIds) const override {
@@ -461,7 +464,7 @@ private:
         return NCommon::TExecutionResult::Done();
     }
 
-    virtual void DoAssembleColumns(const std::shared_ptr<TColumnsSet>& /*columns*/, const bool /*sequential*/) override {
+    void DoAssembleColumns(const std::shared_ptr<TColumnsSet>&, bool, NColumnShard::TAssembleDetails*) override {
         YDB_LOG_VERIFY(false);
     }
 
@@ -472,7 +475,6 @@ private:
 
     virtual TConclusion<NCommon::TExecutionResult> DoStartReserveMemory(const NArrow::NSSA::TProcessorContext& /*context*/,
         const THashMap<ui32, IDataSource::TDataAddress>& /*columns*/, const THashMap<ui32, IDataSource::TFetchIndexContext>& /*indexes*/,
-        const THashMap<ui32, IDataSource::TFetchHeaderContext>& /*headers*/,
         const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& /*policy*/) override {
         return TConclusionStatus::Fail("not implemented DoStartReserveMemory for TAggregationDataSource");
     }
@@ -485,16 +487,6 @@ private:
     virtual TConclusion<NArrow::TColumnFilter> DoCheckIndex(const NArrow::NSSA::TProcessorContext& /*context*/,
         const TCheckIndexContext& /*fetchContext*/, const std::shared_ptr<arrow::Scalar>& /*value*/) override {
         return TConclusionStatus::Fail("not implemented DoCheckIndex for TAggregationDataSource");
-    }
-
-    virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const TFetchHeaderContext& /*fetchContext*/) override {
-        return TConclusionStatus::Fail("not implemented DoStartFetchHeader for TAggregationDataSource");
-    }
-
-    virtual TConclusion<NArrow::TColumnFilter> DoCheckHeader(
-        const NArrow::NSSA::TProcessorContext& /*context*/, const TCheckHeaderContext& /*fetchContext*/) override {
-        return TConclusionStatus::Fail("not implemented DoCheckHeader for TAggregationDataSource");
     }
 
     virtual TConclusionStatus DoAssembleAccessor(

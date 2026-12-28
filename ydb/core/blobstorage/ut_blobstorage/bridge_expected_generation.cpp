@@ -130,7 +130,7 @@ void TestLostConcurrentReply(bool expectedGeneration) {
         }
         return true;
     };
-    runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge, request.release()), nodeId);
+    runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge, request.release()), nodeId);
     NBridgeTest::WaitUntil(env, [&] { return delayed && sessions.contains(forwarder); }, "delayed forwarding request",
         TDuration::MilliSeconds(1), 30000);
 
@@ -147,8 +147,8 @@ void TestLostConcurrentReply(bool expectedGeneration) {
     UNIT_ASSERT_VALUES_EQUAL(committed.SerializeAsString(), expected.SerializeAsString());
 
     const auto localEdge = runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
-    runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), localEdge,
-        new TEvNodeWardenQueryStorageConfig(true)), nodeId);
+    runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), localEdge,
+        NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), nodeId);
     const auto deadline = runtime->GetClock() + TDuration::Seconds(30);
     for (;;) {
         auto local = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(localEdge, false, deadline);
@@ -157,15 +157,15 @@ void TestLostConcurrentReply(bool expectedGeneration) {
             break;
         }
     }
-    runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+    runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
         MakeBlobStorageNodeWardenID(nodeId), localEdge, nullptr, 0), nodeId);
 
     // Let the losing request reach the root, but drop its rejection before the forwarding actor sees it.
     runtime->Send(delayed.release(), hop);
     NBridgeTest::WaitUntil(env, [&] { return replyLost; }, "lost losing-request reply",
         TDuration::MilliSeconds(1), 30000);
-    runtime->Send(new IEventHandle(forwarder, sessions.at(forwarder),
-        new TEvInterconnect::TEvNodeDisconnected(hop)), nodeId);
+    runtime->Send(IEventHandle::Create(forwarder, sessions.at(forwarder),
+        NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(hop)), nodeId);
     auto result = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge, false,
         runtime->GetClock() + TDuration::Seconds(30));
     UNIT_ASSERT_C(result, "Timed out waiting for forwarding failure");

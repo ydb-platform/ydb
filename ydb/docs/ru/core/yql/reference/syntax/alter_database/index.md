@@ -1,5 +1,7 @@
 # ALTER DATABASE
 
+{% include [alter-database-experimental-warning](../../../../_includes/alter-database-experimental-warning.md) %}
+
 Изменяет настройки базы данных.
 
 ## Синтаксис

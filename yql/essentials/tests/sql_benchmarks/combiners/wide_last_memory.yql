@@ -1,0 +1,11 @@
+$apply = ($items) -> {
+    $wide = YQL::ExpandMap(YQL::ToFlow($items), ($item) -> ($item));
+    $combined = YQL::WideCombiner($wide, AsAtom(''), ($item) -> ($item), ($key, $item) -> (1UL), ($key, $item, $state) -> ($state + 1UL), ($key, $state) -> ($state));
+    RETURN ListLast(YQL::ForwardList(YQL::NarrowMap($combined, ($state) -> ($state))));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

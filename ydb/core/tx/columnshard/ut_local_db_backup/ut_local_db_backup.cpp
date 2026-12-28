@@ -19,6 +19,10 @@ Y_TEST_HOOK_BEFORE_RUN(InitAwsAPI) {
     NKikimr::InitAwsAPI();
 }
 
+Y_TEST_HOOK_AFTER_RUN(ShutdownAwsAPI) {
+    NKikimr::ShutdownAwsAPI();
+}
+
 namespace NKikimr::NColumnShard {
 
 using namespace NTxUT;

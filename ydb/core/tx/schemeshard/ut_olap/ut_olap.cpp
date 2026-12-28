@@ -2480,7 +2480,7 @@ Y_UNIT_TEST_SUITE(TOlap) {
             TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
                 Name: "ColumnTable"
                 AlterSchema { Options { ResetOptions: "DEDUPLICATION_ENABLED" )" << options << R"( } }
-            )", {{NKikimrScheme::StatusSchemeError, reason}});
+            )", {{NKikimrScheme::StatusInvalidParameter, reason}});
             UNIT_ASSERT_VALUES_EQUAL(describeOptions().SerializeAsString(), optionsBeforeRejected);
         }
 
@@ -4427,7 +4427,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         }
     }
 
-    Y_UNIT_TEST(AlterColumnTableIndexErrorStatus) {
+    Y_UNIT_TEST(AlterColumnTableErrorStatus) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
@@ -4485,6 +4485,27 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
                 AlterUpsertBloomFilterIndex("Table", "bloom_data", "missing_column", 0.1),
                 {{NKikimrScheme::StatusSchemeError, "no column with name missing_column"}});
             env.TestWaitNotification(runtime, txId);
+
+            // Explicit invalid parameters from columns and options propagate in mixed ALTER requests too.
+            const TVector<std::pair<TString, TString>> invalidSchemaChanges = {
+                {R"(DropColumns { Name: "data" } DropColumns { Name: "data" })", "Duplicated column for drop"},
+                {R"(Options { ResetOptions: "UNKNOWN" })", "unknown option 'UNKNOWN'"},
+            };
+            for (const auto& [change, reason] : invalidSchemaChanges) {
+                TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                    Name: "Table"
+                    AlterSchema {
+                        UpsertIndexes {
+                            Name: "bloom_data"
+                            ClassName: "BLOOM_FILTER"
+                            BloomFilter {
+                                ColumnNames: ["data"]
+                                FalsePositiveProbability: 0.1
+                            }
+                        }
+                )" << change << "}", {{NKikimrScheme::StatusInvalidParameter, reason}});
+                env.TestWaitNotification(runtime, txId);
+            }
 
             auto descr = DescribePath(runtime, "/MyRoot/Table");
             const auto& schema = descr.GetPathDescription().GetColumnTableDescription().GetSchema();

@@ -842,6 +842,83 @@ Y_UNIT_TEST_LLVM(C1toC2) {
 Y_UNIT_TEST_LLVM(C2toC1) {
     TestDateTimeFormat<LLVM, TTestC2DateTime2Module, TTestC1DateTime2Module>();
 }
+
+enum class EFormatClosureShape {
+    MismatchedResult,
+    MissingArgument,
+    ExtraArgument,
+    OptionalArgument,
+};
+
+template <bool LLVM>
+void AssertDateTimeFormatRejected(EFormatClosureShape shape) {
+    TVector<TUdfModuleInfo> modules;
+    modules.emplace_back(TUdfModuleInfo{"", "DateTime2", new TTestC1DateTime2Module()});
+    TSetup<LLVM> setup(GetTestFactory(), std::move(modules));
+    TProgramBuilder& pb = *setup.PgmBuilder;
+
+    auto* tmType = pb.NewResourceType(TMResourceName);
+    auto* stringType = pb.NewDataType(NUdf::EDataSlot::String);
+    TType* returnType = stringType;
+    TVector<TType*> argTypes;
+    ui32 optionalArgs = 0;
+
+    switch (shape) {
+        case EFormatClosureShape::MismatchedResult:
+            returnType = pb.NewDataType(NUdf::EDataSlot::Int32);
+            argTypes = {tmType};
+            break;
+        case EFormatClosureShape::MissingArgument:
+            break;
+        case EFormatClosureShape::ExtraArgument:
+            argTypes = {tmType, stringType};
+            break;
+        case EFormatClosureShape::OptionalArgument:
+            argTypes = {tmType};
+            optionalArgs = 1;
+            break;
+    }
+
+    auto* callableType = TCallableType::Create("", returnType, argTypes.size(), argTypes.data(), nullptr, *setup.Env);
+    callableType->SetOptionalArgumentsCount(optionalArgs);
+
+    const auto format = NTest::ConvertValueToLiteralNode(pb, TStringBuf("%Y"));
+    const auto udf = pb.TypedUdf("DateTime2.Format", callableType, format);
+    const auto dtnode = NewDateTimeNode("2009-09-01T15:37:19Z", *setup.Env);
+    const auto resource = pb.Apply(pb.Udf("DateTime2.Split"), {dtnode});
+
+    TRuntimeNode pgmReturn;
+    switch (shape) {
+        case EFormatClosureShape::MissingArgument:
+            pgmReturn = pb.Apply(udf, {});
+            break;
+        case EFormatClosureShape::ExtraArgument:
+            pgmReturn = pb.Apply(udf, {resource, format});
+            break;
+        case EFormatClosureShape::MismatchedResult:
+        case EFormatClosureShape::OptionalArgument:
+            pgmReturn = pb.Apply(udf, {resource});
+            break;
+    }
+
+    UNIT_ASSERT_EXCEPTION_CONTAINS(setup.BuildGraph(pgmReturn), std::exception, "type mismatch");
+}
+
+Y_UNIT_TEST_LLVM(RejectMismatchedFormatResultType) {
+    AssertDateTimeFormatRejected<LLVM>(EFormatClosureShape::MismatchedResult);
+}
+
+Y_UNIT_TEST_LLVM(RejectFormatClosureWithoutArgument) {
+    AssertDateTimeFormatRejected<LLVM>(EFormatClosureShape::MissingArgument);
+}
+
+Y_UNIT_TEST_LLVM(RejectFormatClosureWithExtraArgument) {
+    AssertDateTimeFormatRejected<LLVM>(EFormatClosureShape::ExtraArgument);
+}
+
+Y_UNIT_TEST_LLVM(RejectFormatClosureWithOptionalArgument) {
+    AssertDateTimeFormatRejected<LLVM>(EFormatClosureShape::OptionalArgument);
+}
 } // Y_UNIT_TEST_SUITE(TMiniKQLDatetimeFormatTest)
 
 } // namespace NKikimr::NMiniKQL

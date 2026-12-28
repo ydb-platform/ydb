@@ -481,6 +481,20 @@ bool IsDateTimeResource(const TType* type) {
     }
 }
 
+bool SameCallableArgs(const TCallableType* left, const TCallableType* right) {
+    if (left->GetArgumentsCount() != right->GetArgumentsCount() ||
+        left->GetOptionalArgumentsCount() != right->GetOptionalArgumentsCount())
+    {
+        return false;
+    }
+    for (ui32 i = 0; i < left->GetArgumentsCount(); ++i) {
+        if (!left->GetArgumentType(i)->IsSameType(*right->GetArgumentType(i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool IsDateTimeConvertible(const NUdf::TStringRef& funcName,
                            const TCallableType* nodeType,
                            const TCallableType* funcType,
@@ -488,8 +502,17 @@ bool IsDateTimeConvertible(const NUdf::TStringRef& funcName,
 {
     Y_DEBUG_ABORT_UNLESS(!needConvert);
     if (funcName == NUdf::TStringRef::Of("DateTime2.Format")) {
-        Y_DEBUG_ABORT_UNLESS(nodeType->GetArgumentsCount());
-        Y_DEBUG_ABORT_UNLESS(funcType->GetArgumentsCount());
+        // The compatibility exception applies only to the formatter closure:
+        // one required DateTime resource argument and no optional arguments.
+        // Optional format settings stay on the outer DateTime2.Format function.
+        if (nodeType->GetArgumentsCount() != 1 || funcType->GetArgumentsCount() != 1 ||
+            nodeType->GetOptionalArgumentsCount() != 0 || funcType->GetOptionalArgumentsCount() != 0)
+        {
+            return false;
+        }
+        if (!nodeType->GetReturnType()->IsSameType(*funcType->GetReturnType())) {
+            return false;
+        }
         // XXX: In general, DateTime resources are not convertible
         // in runtime, but for the stitchless upgrade of MKQL
         // runtime, we consider the basic resource, being
@@ -509,6 +532,9 @@ bool IsDateTimeConvertible(const NUdf::TStringRef& funcName,
         // for the stitchless upgrade of MKQL runtime, we consider
         // the extended resource, being compatible with the basic
         // one for the return type of DateTime2.Convert.
+        if (!SameCallableArgs(nodeType, funcType)) {
+            return false;
+        }
         if (IsDateTimeResource<true>(nodeType->GetReturnType()) &&
             IsDateTimeResource<false>(funcType->GetReturnType()))
         {

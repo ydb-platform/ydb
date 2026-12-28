@@ -197,13 +197,8 @@ public:
     using TWrite = TEvPipeCache::TEvForward::TPtr;
 
     explicit TSinkFixture(ETableKind kind = ETableKind::Column, i64 memoryLimit = 64_MB,
-<<<<<<< HEAD
-            TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5)
-=======
             TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5,
-            bool enableStreamingQueriesCounters = false, THashMap<TString, TString> taskParams = {},
             TMaybe<THashSharding::EHashFunction> hashFunction = Nothing())
->>>>>>> 1e6eb593724 (YDBBUGS-1471 [cs bulkupsert] [tx proxy] [cs splitter] [cs sharding] [kqp write] Fix node abort on empty Arrow batches (#63787))
         : PreviousSettings(GetWriteActorSettings())
         , Kind(kind)
         , RowPartitions(std::move(partitions))
@@ -468,7 +463,7 @@ Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
 
     Y_UNIT_TEST(RejectsMissingShardMapping) {
         // CLOUD_LOGS cannot assign rows with only one sharding column.
-        TSinkFixture fixture(ETableKind::Column, 64_MB, {}, 5, false, {}, THashSharding::HASH_FUNCTION_CLOUD_LOGS);
+        TSinkFixture fixture(ETableKind::Column, 64_MB, {}, 5, THashSharding::HASH_FUNCTION_CLOUD_LOGS);
         fixture.ExpectWriteError([](auto& sink, auto& factory) {
             sink.SendData(MakeData(factory, {42}), 0, Nothing(), true);
         }, "Expected a non-empty batch without a target shard to fail");

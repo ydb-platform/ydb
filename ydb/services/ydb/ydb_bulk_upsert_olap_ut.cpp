@@ -1,10 +1,7 @@
 #include "ydb_common_ut.h"
 
-<<<<<<< HEAD
-=======
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/library/testlib/helpers.h>
->>>>>>> 1e6eb593724 (YDBBUGS-1471 [cs bulkupsert] [tx proxy] [cs splitter] [cs sharding] [kqp write] Fix node abort on empty Arrow batches (#63787))
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 

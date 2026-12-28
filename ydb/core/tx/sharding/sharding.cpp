@@ -245,13 +245,8 @@ THashMap<ui64, std::shared_ptr<arrow::RecordBatch>> IShardingBase::SplitByShards
     THashMap<ui64, std::vector<ui32>> sharding = MakeSharding(batch);
     THashMap<ui64, std::shared_ptr<arrow::RecordBatch>> chunks;
     if (sharding.size() == 1) {
-<<<<<<< HEAD
         AFL_VERIFY(chunks.emplace(sharding.begin()->first, batch).second);
-    } else {
-=======
-        YDB_LOG_VERIFY(chunks.emplace(sharding.begin()->first, batch).second);
     } else if (!sharding.empty()) {
->>>>>>> 1e6eb593724 (YDBBUGS-1471 [cs bulkupsert] [tx proxy] [cs splitter] [cs sharding] [kqp write] Fix node abort on empty Arrow batches (#63787))
         chunks = NArrow::ShardingSplit(batch, sharding, memoryPool);
     }
     AFL_VERIFY(chunks.size() == sharding.size());

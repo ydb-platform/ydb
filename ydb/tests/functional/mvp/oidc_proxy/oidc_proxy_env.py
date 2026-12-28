@@ -106,7 +106,7 @@ def started_oidc_proxy_full_flow_env():
             cluster.start()
             try:
                 config_path = os.path.join(yatest.common.output_path(), "oidc_proxy_full_flow.yaml")
-                allowed_proxy_host = f"{cluster.nodes[1].host}:{cluster.nodes[1].mon_port}"
+                allowed_proxy_host = cluster.nodes[1].host
                 write_oidc_proxy_config(
                     config_path=config_path,
                     http_port=http_port,

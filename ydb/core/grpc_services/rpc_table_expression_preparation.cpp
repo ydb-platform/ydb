@@ -269,6 +269,8 @@ private:
             return Finish(StatusIds::SUCCESS);
         }
 
+        // SET DEFAULT also uses the column type and nullability from this schema snapshot.
+        // Reject concurrent schema changes so the expression is applied against the schema we validated.
         NKqp::NSchemeHelpers::SetAlterTableVersionGuard(MutableModifyScheme(), tableId.PathId, tableId.SchemaVersion);
         if (Database.empty()) {
             return RequestValidationDatabase(entry);

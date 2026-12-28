@@ -121,6 +121,7 @@ struct TPullUpFixture : NTests::TIdTestContext {
     explicit TPullUpFixture(bool nullable = false)
         : Nullable(nullable)
     {
+        Config->SetUseBlockHashJoin(true);
         SetTypes(*Left);
     }
 
@@ -835,6 +836,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         for (const bool correlated : {false, true}) {
             NTests::TIdTestContext f;
             // Uncorrelated NOT IN uses the null summary even with mark joins enabled.
+            f.Config->SetUseBlockHashJoin(true);
             f.Config->SetEnableBlockHashJoinMark(!correlated);
             const auto lookup = f.Id(), value = f.Id(), call = f.Id();
             auto left = f.Read({lookup});
@@ -874,7 +876,9 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
 
     Y_UNIT_TEST(CorrelatedNullableNotInUsesMarkJoin) {
         NTests::TIdTestContext f;
+        f.Config->SetUseBlockHashJoin(true);
         f.Config->SetEnableBlockHashJoinMark(true);
+        f.Config->SetEnableBlockHashJoinEqualNulls(true);
         const auto lookup = f.Id(), value = f.Id(), call = f.Id();
         auto left = f.Read({lookup});
         f.SetType(*left, {lookup});
@@ -965,6 +969,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
             for (const bool correlated : {false, true}) {
                 for (const bool nullable : {false, true}) {
                     NTests::TIdTestContext f;
+                    f.Config->SetUseBlockHashJoin(true);
                     f.Config->SetEnableBlockHashJoinMark(MarkJoin);
                     const auto lookup = f.Id(), value = f.Id(), call = f.Id(), output = f.Id();
                     auto left = f.Read({lookup});

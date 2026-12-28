@@ -29,7 +29,7 @@
                                 "PlanNodeType": "Connection",
                                 "Plans": [
                                     {
-                                        "Node Type": "TopSort-LeftJoin (ScalarHash)-Filter",
+                                        "Node Type": "TopSort-LeftJoin (Map)",
                                         "Operators": [
                                             {
                                                 "Inputs": [
@@ -48,19 +48,10 @@
                                                         "ExternalPlanNodeId": 6
                                                     },
                                                     {
-                                                        "InternalOperatorId": 2
-                                                    }
-                                                ],
-                                                "Name": "LeftJoin (ScalarHash)"
-                                            },
-                                            {
-                                                "Inputs": [
-                                                    {
                                                         "ExternalPlanNodeId": 3
                                                     }
                                                 ],
-                                                "Name": "Filter",
-                                                "Predicate": "Exist(item.i2_1.q2)"
+                                                "Name": "LeftJoin (Map)"
                                             }
                                         ],
                                         "PlanNodeId": 7,
@@ -105,16 +96,19 @@
                                                 "PlanNodeType": "Connection",
                                                 "Plans": [
                                                     {
-                                                        "Node Type": "InnerJoin (ScalarHash)-Filter",
+                                                        "Node Type": "InnerJoin (Map)-Filter",
                                                         "Operators": [
                                                             {
                                                                 "Condition": "i2_1.q1 = ss.x",
                                                                 "Inputs": [
                                                                     {
                                                                         "InternalOperatorId": 1
+                                                                    },
+                                                                    {
+                                                                        "Other": "ConstantExpression"
                                                                     }
                                                                 ],
-                                                                "Name": "InnerJoin (ScalarHash)"
+                                                                "Name": "InnerJoin (Map)"
                                                             },
                                                             {
                                                                 "Inputs": [

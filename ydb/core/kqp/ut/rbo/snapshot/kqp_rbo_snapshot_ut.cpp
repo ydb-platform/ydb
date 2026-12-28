@@ -151,6 +151,8 @@ NKikimrConfig::TAppConfig MakeAppConfig(bool serviceSpilling = false) {
     NKikimrConfig::TAppConfig appConfig;
     auto& config = *appConfig.MutableTableServiceConfig();
     config.SetEnableNewRBO(true);
+    config.SetUseBlockHashJoin(true);
+    config.SetEnableBlockHashJoinMark(true);
     config.SetEnableNewRboPreCboSnapshot(true);
     config.SetEnableFallbackToYqlOptimizer(false);
     config.SetEnableFallbackOnDML(false);

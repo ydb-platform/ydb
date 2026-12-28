@@ -63,7 +63,7 @@
                                                 "PlanNodeType": "Connection",
                                                 "Plans": [
                                                     {
-                                                        "Node Type": "Aggregate-LeftJoin (ScalarHash)-Filter",
+                                                        "Node Type": "Aggregate-LeftJoin (Map)",
                                                         "Operators": [
                                                             {
                                                                 "Aggregation": "{COUNT(item.t2.q1)}",
@@ -83,19 +83,10 @@
                                                                         "ExternalPlanNodeId": 8
                                                                     },
                                                                     {
-                                                                        "InternalOperatorId": 2
-                                                                    }
-                                                                ],
-                                                                "Name": "LeftJoin (ScalarHash)"
-                                                            },
-                                                            {
-                                                                "Inputs": [
-                                                                    {
                                                                         "ExternalPlanNodeId": 5
                                                                     }
                                                                 ],
-                                                                "Name": "Filter",
-                                                                "Predicate": "Exist(item.q1)"
+                                                                "Name": "LeftJoin (Map)"
                                                             }
                                                         ],
                                                         "PlanNodeId": 9,

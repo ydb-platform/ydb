@@ -24,6 +24,10 @@ TKikimrSettings CorpusSettings(bool native = false) {
     auto* tableService = config.MutableTableServiceConfig();
     tableService->SetEnableNewRBO(true);
     tableService->SetEnableNewYqlParser(native);
+    // Whole-partition windows join rows to groups using null-safe partition keys.
+    tableService->SetEnableWindowFunctionsV2(true);
+    tableService->SetUseBlockHashJoin(true);
+    tableService->SetEnableBlockHashJoinEqualNulls(true);
     tableService->SetEnableNewRboPreCboSnapshot(true);
     tableService->SetCompileQueryCacheSize(0);
     tableService->SetEnableFallbackOnRowTables(false);

@@ -588,6 +588,59 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         }
     }
 
+    // A followed table kept at DONE for its skipped index does not hide the reason its undescribable replacement is skipped.
+    Y_UNIT_TEST_TWIN(DoneKeepsUndescribableReplacementOfKeptTable, RebootAfterDone) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        const TString user = "replicator@builtin";
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        const TString create = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));";
+        // A long poll interval: no round runs between the confirming walk and the pause below.
+        TSchemaSyncEnv env(true, flags, {
+            create,
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user, 0, 5);
+        env.WaitFor([&] {
+            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 1 && env.SyncDoneTargets() == 1;
+        }, "index listed, scan confirmed");
+
+        // Re-created while paused: the first round after the resume sees only the replacement.
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.Exec(env.Source, create);
+        NYdb::NScheme::TSchemeClient client(env.Source.GetDriver());
+        const auto status = client.ModifyPermissions("/Root/src/t",
+            NYdb::NScheme::TModifyPermissionsSettings().AddInterruptInheritance(true)).GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        SetState(env, "STATE = 'STANDBY'");
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& entry) {
+                return entry.GetSrcPath() == "/Root/src/t" && entry.GetReason().StartsWith("Cannot describe table: UNAUTHORIZED");
+            });
+        }, "replacement listed with its reason", TDuration::Seconds(30));
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused again");
+        // The old row waits for a second missing round.
+        UNIT_ASSERT_VALUES_EQUAL_C(env.Describe().GetSchemaSync().GetObjectCount(), 1, env.Describe().ShortDebugString());
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        if (RebootAfterDone) {
+            env.RebootController();
+        }
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 2, desc.ShortDebugString());
+        const auto old = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_ACTIVE);
+        UNIT_ASSERT_C(old.has_value(), desc.ShortDebugString());
+        const auto replacement = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_BLOCKED);
+        UNIT_ASSERT_C(replacement.has_value(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL((int)replacement->GetKind(), (int)TObject::OBJECT_KIND_TABLE);
+        UNIT_ASSERT_STRING_CONTAINS(replacement->GetIssue(), "Not replicated: Cannot describe table: UNAUTHORIZED");
+    }
+
     // A table kept at DONE for its skipped index does not hide a skipped topic that the last walk saw at its path.
     Y_UNIT_TEST(DoneKeepsTopicAtPathOfKeptTable) {
         using TObject = NKikimrReplication::TSchemaSyncState;

@@ -920,7 +920,10 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     // The last walk's topics and tables that are not replicated stay listed as rows with their reasons.
     THashSet<std::pair<TString, ui32>> keptPaths;
     for (const auto& [_, object] : kept) {
-        keptPaths.emplace(object.SrcPath, static_cast<ui32>(object.Kind));
+        // An active row is a followed object: an entry at its path is another one, e.g. its replacement.
+        if (object.State != ESchemaObjectState::Active) {
+            keptPaths.emplace(object.SrcPath, static_cast<ui32>(object.Kind));
+        }
     }
     for (const auto& entry : state.NotReplicatedObjects) {
         const auto kind = entry.Topic ? TReplication::ETargetKind::Topic : TReplication::ETargetKind::Table;

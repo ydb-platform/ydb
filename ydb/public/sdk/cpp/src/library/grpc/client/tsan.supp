@@ -4,3 +4,5 @@
 thread:grpc_core::Executor::SetThreading
 thread:grpc_core::Executor::Enqueue
 thread:start_timer_thread_and_unlock
+# Stripped binaries may only expose the caller of the static timer helper.
+thread:grpc_timer_manager_init

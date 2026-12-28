@@ -256,6 +256,8 @@ struct TEvPQ {
         EvUnused, // Reserve the same event slot as main for wire compatibility.
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvYmqQuotaRequest,
+        EvYmqQuotaResponse,
         EvEnd,
     };
 
@@ -2033,6 +2035,25 @@ struct TEvPQ {
 
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
+    };
+
+    struct TEvYmqQuotaRequest : TEventPB<TEvYmqQuotaRequest, NKikimrPQ::TEvYmqQuotaRequest, EvYmqQuotaRequest> {
+        TEvYmqQuotaRequest() = default;
+
+        TEvYmqQuotaRequest(NKikimrPQ::EYmqQuotaResource resource, ui64 rate, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetRate(rate);
+            Record.SetAmount(amount);
+        }
+    };
+
+    struct TEvYmqQuotaResponse : TEventPB<TEvYmqQuotaResponse, NKikimrPQ::TEvYmqQuotaResponse, EvYmqQuotaResponse> {
+        TEvYmqQuotaResponse() = default;
+
+        TEvYmqQuotaResponse(NKikimrPQ::EYmqQuotaResource resource, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetAmount(amount);
+        }
     };
 };
 

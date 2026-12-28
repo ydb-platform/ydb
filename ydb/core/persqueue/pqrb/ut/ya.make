@@ -21,6 +21,7 @@ SRCS(
     scale_and_mirror_ut.cpp
     sdk_balancing_ut.cpp
     write_partition_ut.cpp
+    ymq_quotas_ut.cpp
 )
 
 PEERDIR(

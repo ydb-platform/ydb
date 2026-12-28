@@ -45,6 +45,8 @@ protected:
         const std::shared_ptr<arrow::Scalar>& value, const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo&) const override;
 
 public:
+    TConclusionStatus ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const override;
+
     TBloomIndexMeta() = default;
 
     TBloomIndexMeta(const ui32 indexId, const TString& indexName, const TString& storageId, const bool inheritPortionStorage,

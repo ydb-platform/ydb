@@ -4,11 +4,14 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 
 #include <ydb/library/conclusion/status.h>
+#include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
 #include <cmath>
 #include <optional>
 
 namespace NKikimr::NOlap::NIndexes {
+
+bool IsSupportedBloomColumnType(NScheme::TTypeId typeId);
 
 struct TRequestSettings {
     std::optional<double> FalsePositiveProbability;

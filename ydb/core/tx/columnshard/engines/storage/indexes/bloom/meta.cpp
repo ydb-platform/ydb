@@ -106,6 +106,17 @@ std::shared_ptr<arrow::Scalar> GetHashableScalar(
 
 }   // namespace
 
+TConclusionStatus TBloomIndexMeta::ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const {
+    if (auto status = TBase::ValidateForSchema(schema); status.IsFail()) {
+        return status;
+    }
+    const auto* column = schema.GetColumns().GetById(GetColumnId());
+    if (!IsSupportedBloomColumnType(column->GetType().GetTypeId())) {
+        return TConclusionStatus::Fail("inappropriate column type for bloom index: " + column->GetTypeName());
+    }
+    return TConclusionStatus::Success();
+}
+
 std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TBloomIndexMeta::DoBuildIndexImpl(
     TChunkedBatchReader& reader, const ui32 recordsCount) const {
     const ui32 hashesCount = Request.ResolvedHashesCount();

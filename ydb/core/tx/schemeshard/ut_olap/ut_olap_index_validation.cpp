@@ -381,6 +381,117 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
         CheckSchema(MakeSchema("Int32", NScheme::NTypeIds::Int32), index, "Unknown index column");
     }
 
+    Y_UNIT_TEST(BloomColumnTypesAreValidatedForRequestsAndFullSchemas) {
+        const auto check = [](const TOlapSchema& original, const TString& message = {}, bool subColumn = false) {
+            auto index = MakeIndex("BLOOM_FILTER");
+            auto request = MakeRequest("BLOOM_FILTER");
+            if (subColumn) {
+                SetSubColumn(index.MutableBloomFilter()->MutableDataExtractor());
+                SetSubColumn(request.MutableBloomFilter()->MutableDataExtractor());
+            }
+
+            {
+                auto schema = original;
+                NKikimrSchemeOp::TColumnTableSchema proto;
+                *proto.AddIndexes() = index;
+                TSimpleErrorCollector errors;
+                const bool success = schema.ParseIndexesFromFullSchema(proto, errors);
+                UNIT_ASSERT_VALUES_EQUAL_C(success, message.empty(), errors->GetErrorDescription());
+                if (!success) {
+                    UNIT_ASSERT_VALUES_EQUAL(errors->GetStatus(), NKikimrScheme::StatusInvalidParameter);
+                    UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorMessage(), "Invalid index 'test_index'");
+                    UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorMessage(), message);
+                } else {
+                    UNIT_ASSERT(schema.GetIndexes().GetByName("test_index"));
+                }
+            }
+
+            for (const bool existingIndex : {false, true}) {
+                auto schema = original;
+                if (existingIndex) {
+                    NKikimrSchemeOp::TColumnTableSchema persisted;
+                    original.Serialize(persisted);
+                    *persisted.AddIndexes() = index;
+                    schema = TOlapSchema();
+                    schema.ParseFromLocalDB(persisted);
+                }
+
+                NKikimrSchemeOp::TAlterColumnTableSchema proto;
+                *proto.AddUpsertIndexes() = request;
+                TOlapSchemaUpdate update;
+                TSimpleErrorCollector errors;
+                UNIT_ASSERT_C(update.Parse(proto, errors), errors->GetErrorDescription());
+                const bool success = schema.Update(update, errors);
+                UNIT_ASSERT_VALUES_EQUAL_C(success, message.empty(), errors->GetErrorDescription());
+                if (!success) {
+                    // Preserve the constructor's existing error status.
+                    UNIT_ASSERT_VALUES_EQUAL(errors->GetStatus(), NKikimrScheme::StatusSchemeError);
+                    UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorMessage(), message);
+                } else {
+                    UNIT_ASSERT(schema.GetIndexes().GetByName("test_index"));
+                }
+            }
+        };
+
+        check(MakeSchema("Json", NScheme::NTypeIds::Json), "inappropriate column type for bloom index: Json");
+        check(MakeSchema("Yson", NScheme::NTypeIds::Yson), "inappropriate column type for bloom index: Yson");
+        check(MakeSchema("Utf8", NScheme::NTypeIds::Utf8));
+        check(MakeSchema("Int32", NScheme::NTypeIds::Int32));
+        check(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument));
+        check(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true), {}, true);
+    }
+
+    Y_UNIT_TEST(LegacyBloomUnsupportedColumnTypesDoNotBlockCleanup) {
+        for (const auto typeId : {NScheme::NTypeIds::Json, NScheme::NTypeIds::Yson}) {
+            const TString typeName = typeId == NScheme::NTypeIds::Json ? "Json" : "Yson";
+            NKikimrSchemeOp::TColumnTableSchema persisted;
+            MakeSchema(typeName, typeId).Serialize(persisted);
+            *persisted.AddIndexes() = MakeIndex("BLOOM_FILTER");
+
+            TOlapSchema schema;
+            schema.ParseFromLocalDB(persisted);
+            UNIT_ASSERT(schema.GetIndexes().GetByName("test_index"));
+
+            // An unrelated valid index can still be created and renamed alongside the legacy index.
+            NKikimrSchemeOp::TAlterColumnTableSchema upsertProto;
+            auto request = MakeRequest("BLOOM_FILTER");
+            request.SetName("valid_index");
+            request.MutableBloomFilter()->SetColumnNames(0, "key");
+            *upsertProto.AddUpsertIndexes() = request;
+            TOlapSchemaUpdate upsert;
+            TSimpleErrorCollector upsertErrors;
+            UNIT_ASSERT_C(upsert.Parse(upsertProto, upsertErrors), upsertErrors->GetErrorDescription());
+            UNIT_ASSERT_C(schema.Update(upsert, upsertErrors), upsertErrors->GetErrorDescription());
+
+            NKikimrSchemeOp::TAlterColumnTableSchema renameProto;
+            auto* renameIndex = renameProto.AddMoveIndex();
+            renameIndex->SetSourceName("valid_index");
+            renameIndex->SetDestinationName("renamed_index");
+            TOlapSchemaUpdate rename;
+            TSimpleErrorCollector renameErrors;
+            UNIT_ASSERT_C(rename.Parse(renameProto, renameErrors), renameErrors->GetErrorDescription());
+            UNIT_ASSERT_C(schema.Update(rename, renameErrors), renameErrors->GetErrorDescription());
+            UNIT_ASSERT(schema.GetIndexes().GetByName("test_index"));
+            UNIT_ASSERT(schema.GetIndexes().GetByName("renamed_index"));
+            UNIT_ASSERT(!schema.GetIndexes().GetByName("valid_index"));
+
+            schema.Serialize(persisted);
+            TOlapSchema restored;
+            restored.ParseFromLocalDB(persisted);
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexes().GetIndexes().size(), 2);
+
+            NKikimrSchemeOp::TAlterColumnTableSchema dropProto;
+            dropProto.AddDropIndexes("test_index");
+            TOlapSchemaUpdate drop;
+            TSimpleErrorCollector dropErrors;
+            UNIT_ASSERT_C(drop.Parse(dropProto, dropErrors), dropErrors->GetErrorDescription());
+            UNIT_ASSERT_C(restored.Update(drop, dropErrors), dropErrors->GetErrorDescription());
+            UNIT_ASSERT(!restored.GetIndexes().GetByName("test_index"));
+            UNIT_ASSERT(restored.GetIndexes().GetByName("renamed_index"));
+            UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexes().GetIndexes().size(), 1);
+        }
+    }
+
     Y_UNIT_TEST(CategoryBloomRequiresJsonSubColumns) {
         const auto check = [](const TOlapSchema& original, const TString& message, bool subColumnExtractor = false) {
             auto index = MakeIndex("CATEGORY_BLOOM_FILTER");

@@ -305,6 +305,77 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_STRING_CONTAINS(error, "must not exceed");
     }
 
+    Y_UNIT_TEST_TWIN(ShouldAcceptKeyRangeTopicPartitioningModeOnlyWhenFlagEnabled, KeyRangeEnabled) {
+        // given
+        TActorSystemStub actorSystem;
+        AppData()->FeatureFlags.SetEnableCdcKeyRangePartitioning(KeyRangeEnabled);
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        changefeed.set_topic_partitioning_mode(Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_RANGE);
+
+        // when
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(accepted, KeyRangeEnabled, error);
+        if (KeyRangeEnabled) {
+            UNIT_ASSERT(result.GetCreateCdcStream().GetTopicKeyRangePartitioning());
+            UNIT_ASSERT(!result.GetCreateCdcStream().HasTopicPartitions());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(error, "key range partitioning is not supported yet");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldDescribeChangefeedTopicPartitioningModeOnlyWhenKeyRange, KeyRange) {
+        // given
+        NKikimrSchemeOp::TCdcStreamDescription stream;
+        stream.SetPartitioningMode(KeyRange
+            ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
+            : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+
+        // when
+        Ydb::Table::ChangefeedDescription changefeed;
+        FillChangefeedDescription(changefeed, stream);
+
+        // then
+        if (KeyRange) {
+            UNIT_ASSERT_EQUAL(changefeed.topic_partitioning_mode(), Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_RANGE);
+        } else {
+            UNIT_ASSERT_EQUAL(changefeed.topic_partitioning_mode(), Ydb::Table::ChangefeedTopicPartitioningMode::MODE_UNSPECIFIED);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRejectChangefeedWhenTopicPartitioningModeIsUnknown) {
+        // given
+        TActorSystemStub actorSystem;
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        changefeed.set_topic_partitioning_mode(static_cast<Ydb::Table::ChangefeedTopicPartitioningMode::Mode>(100));
+
+        // when
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+
+        // then
+        UNIT_ASSERT(!accepted);
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Invalid changefeed topic partitioning mode");
+    }
+
     Y_UNIT_TEST(InternalGeneratedColumnPreservesExpression) {
         TActorSystemStub actorSystem;
         for (const bool stored : {false, true}) {

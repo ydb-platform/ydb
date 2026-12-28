@@ -56,6 +56,8 @@ THolder<TEvIndexBuilder::TEvCancelRequest> CancelIndexBuildPropose(
     TTxId indexBuildId
 );
 
+bool ShouldRestoreKeyRangeTopicAsHash(const Ydb::Table::ChangefeedDescription& changefeed);
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     TSchemeShard* ss,
     TTxId txId,

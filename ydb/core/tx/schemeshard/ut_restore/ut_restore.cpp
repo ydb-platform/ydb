@@ -8920,6 +8920,94 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         ChangefeedsExportRestore(false, EnableDataShardDirectPartImport);
     }
 
+    Y_UNIT_TEST_QUAD(ShouldRestoreKeyRangeChangefeedAccordingToFlag, keyRangeEnabled, integerKey) {
+        // given
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        TS3Mock s3Mock({}, TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            Name: "Original"
+            Columns { Name: "key" Type: "%s" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } }
+        )", integerKey ? "Uint32" : "Utf8", integerKey ? "Uint32: 100" : "Text: \"m\""));
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Original"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeNewAndOldImages
+              Format: ECdcStreamFormatJson
+            }
+            TopicKeyRangePartitioning: true
+            MaxPartitionCount: 100
+        )");
+        env.TestWaitNotification(runtime, txId);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterPQGroupRequest(++txId,
+            "/MyRoot/Original/Stream", R"(
+                Name: "streamImpl"
+                PQTabletConfig {
+                    PartitionConfig {
+                        LifetimeSeconds: 3600
+                    }
+                    Consumers {
+                        Name: "consumer"
+                    }
+                }
+            )")));
+        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+        env.TestWaitNotification(runtime, txId);
+        TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Original"
+                destination_prefix: ""
+              }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot");
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(keyRangeEnabled);
+
+        // when
+        TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_prefix: ""
+                destination_path: "/MyRoot/Restored"
+              }
+            }
+        )", port));
+        env.TestWaitNotification(runtime, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        const auto issues = NYql::IssuesFromMessageAsString(
+            TestGetImport(runtime, txId, "/MyRoot").GetResponse().GetEntry().GetIssues());
+        UNIT_ASSERT_VALUES_EQUAL_C(issues.Contains("restored without key range partitioning"), !keyRangeEnabled, issues);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Restored/Stream"), {
+            NLs::StreamPartitioningMode(keyRangeEnabled
+                ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
+                : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        });
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Restored/Stream/streamImpl", false, false, true), {
+            NLs::ConsumerExist("consumer"),
+            NLs::MaxTopicPartitionsCountEqual(100),
+        });
+    }
+
     // Async replication manages its own changefeed and consumer on the source
     // table. Replication keeps reading the source feed, so a restored copy of
     // that feed is never consumed; its important consumer would retain every

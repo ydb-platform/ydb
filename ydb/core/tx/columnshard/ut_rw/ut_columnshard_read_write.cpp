@@ -20,6 +20,7 @@
 #include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
+#include <ydb/core/tx/columnshard/normalizer/tablet/reset_subdomain_space_reasons.h>
 #include <ydb/core/tx/columnshard/operations/batch_builder/builder.h>
 #include <ydb/core/tx/columnshard/operations/write_data.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
@@ -3197,13 +3198,33 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         UNIT_ASSERT_VALUES_EQUAL(storage.GetIssues(0).issue_code(), storageCode);
         UNIT_ASSERT_STRING_CONTAINS(storage.GetIssues(0).message(), "Database storage space exhausted");
 
+        const auto checkBoth = [&] {
+            const auto both = write();
+            UNIT_ASSERT_VALUES_EQUAL(both.GetStatus(), TResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+            UNIT_ASSERT_VALUES_EQUAL(both.IssuesSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(both.GetIssues(0).issue_code(), quotaCode);
+            UNIT_ASSERT_VALUES_EQUAL(both.GetIssues(1).issue_code(), storageCode);
+        };
         notify(true, true, true);
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
-        const auto both = write();
-        UNIT_ASSERT_VALUES_EQUAL(both.GetStatus(), TResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-        UNIT_ASSERT_VALUES_EQUAL(both.IssuesSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(both.GetIssues(0).issue_code(), quotaCode);
-        UNIT_ASSERT_VALUES_EQUAL(both.GetIssues(1).issue_code(), storageCode);
+        checkBoth();
+        {
+            auto* repairs = runtime.GetAppData().ColumnShardConfig.MutableRepairs();
+            auto* repair = repairs->Add();
+            repair->SetClassName(NOlap::TResetSubDomainSpaceReasonsNormalizer::GetClassNameStatic());
+            repair->SetDescription("Dry run of the database space reset");
+            repair->SetDryRun(true);
+            ui32 results = 0;
+            const auto observer = runtime.AddObserver([&](TAutoPtr<IEventHandle>& ev) {
+                if (TryGetPrivateEvent<NColumnShard::TEvPrivate::TEvNormalizerResult>(ev)) {
+                    ++results;
+                }
+            });
+            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+            checkBoth();
+            UNIT_ASSERT_VALUES_EQUAL(results, 1);
+            repairs->RemoveLast();
+        }
         UNIT_ASSERT_VALUES_EQUAL(write(TModification::Delete).GetStatus(), TResult::STATUS_COMPLETED);
 
         notify(true, false, false);

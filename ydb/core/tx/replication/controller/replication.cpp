@@ -735,8 +735,14 @@ private:
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig config,
-        TString database)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config,
+        const TString& database)
+    : TReplication(id, pathId, NKikimrReplication::TReplicationConfig(config), TString(database))
+{
+}
+
+TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+        TString&& database)
     : Impl(std::make_shared<TImpl>(id, pathId, std::move(config), std::move(database)))
 {
 }
@@ -749,7 +755,7 @@ static auto ParseConfig(const TString& config) {
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config,
         const TString& database)
-    : TReplication(id, pathId, ParseConfig(config), database)
+    : TReplication(id, pathId, ParseConfig(config), TString(database))
 {
 }
 

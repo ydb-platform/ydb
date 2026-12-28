@@ -1,10 +1,14 @@
 #include "pg_policy.h"
 
+#include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/parser/pg_catalog/catalog.h>
 
 #include <util/generic/hash_set.h>
+#include <util/string/ascii.h>
+#include <util/string/builder.h>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -144,6 +148,115 @@ bool ValidateOptimizedKqpPgTypes(const NYql::TExprNode::TPtr& root, NYql::TExprC
         }))
     {
         AddPgCompatibilityIssue(*node, ctx, NYql::TIssuesIds::KIKIMR_UNSUPPORTED);
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+bool ProcUsesInternal(const NYql::NPg::TProcDesc& proc, ui32 internalId) {
+    if (proc.ResultType == internalId || proc.VariadicType == internalId || proc.VariadicArgType == internalId) {
+        return true;
+    }
+    for (const auto argType : proc.ArgTypes) {
+        if (argType == internalId) {
+            return true;
+        }
+    }
+    for (const auto argType : proc.OutputArgTypes) {
+        if (argType == internalId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const THashSet<TString>& InternalPgProcNames() {
+    static const THashSet<TString> names = [] {
+        THashSet<TString> result;
+        const ui32 internalId = NYql::NPg::LookupType("internal").TypeId;
+        NYql::NPg::EnumProc([&](ui32, const NYql::NPg::TProcDesc& proc) {
+            if (ProcUsesInternal(proc, internalId)) {
+                result.insert(to_lower(proc.Name));
+            }
+        });
+        return result;
+    }();
+    return names;
+}
+
+bool IsPgCallNode(const NYql::TExprNode& node) {
+    return node.IsCallable({"PgCall", "PgRangeCall", "PgResolvedCall", "PgResolvedCallCtx", "BlockPgResolvedCall"});
+}
+
+TMaybe<TStringBuf> GetPgCallName(const NYql::TExprNode& node) {
+    if (!node.ChildrenSize()) {
+        return {};
+    }
+    const auto& head = node.Head();
+    if (head.IsAtom()) {
+        return head.Content();
+    }
+    if (head.IsCallable("PgConst") && head.ChildrenSize() && head.Head().IsAtom()) {
+        return head.Head().Content();
+    }
+    return {};
+}
+
+bool IsInternalPgTypeNode(const NYql::TExprNode& node) {
+    if (node.IsCallable("PgType") && node.ChildrenSize() && node.Head().IsAtom()) {
+        return AsciiEqualsIgnoreCase(node.Head().Content(), "internal");
+    }
+    if (node.IsAtom()) {
+        return AsciiEqualsIgnoreCase(node.Content(), "internal");
+    }
+    return false;
+}
+
+bool PgCastUsesInternal(const NYql::TExprNode& node) {
+    for (const auto& child : node.Children()) {
+        if (IsInternalPgTypeNode(*child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AddUserPgInternalIssue(const NYql::TExprNode& node, NYql::TExprContext& ctx, const TString& message) {
+    ctx.AddError(NYql::YqlIssue(ctx.GetPosition(node.Pos()), NYql::TIssuesIds::KIKIMR_BAD_REQUEST, message));
+}
+
+} // namespace
+
+bool ValidateUserPgInternalCalls(const NYql::TExprNode::TPtr& root, NYql::TExprContext& ctx) {
+    if (const auto node = NYql::FindNode(root, [&](const NYql::TExprNode::TPtr& current) {
+            if (current->IsCallable("PgInternal0")) {
+                AddUserPgInternalIssue(*current, ctx, "PostgreSQL internal state cannot be constructed directly");
+                return true;
+            }
+            if (current->IsCallable("PgCast") && PgCastUsesInternal(*current)) {
+                AddUserPgInternalIssue(*current, ctx, "PostgreSQL type internal cannot be used in a cast");
+                return true;
+            }
+            if (!IsPgCallNode(*current)) {
+                return false;
+            }
+
+            const auto name = GetPgCallName(*current);
+            if (!name) {
+                AddUserPgInternalIssue(*current, ctx, "PostgreSQL function name must be a constant");
+                return true;
+            }
+            if (InternalPgProcNames().contains(to_lower(TString(*name)))) {
+                AddUserPgInternalIssue(*current, ctx,
+                    TStringBuilder() << "PostgreSQL function " << *name << " cannot be called directly");
+                return true;
+            }
+            return false;
+        }))
+    {
+        Y_UNUSED(node);
         return false;
     }
     return true;

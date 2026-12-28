@@ -201,6 +201,91 @@ Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
         UNIT_ASSERT_VALUES_EQUAL(queryStatus.size(), 1);
     }
 
+    Y_UNIT_TEST(RecoveryEpochMismatchRequiresConfirmation) {
+        const TBlobStorageGroupInfo info(TBlobStorageGroupType::Erasure4Plus2Block, 1, 8, 1);
+        const ui32 quorum = 6;
+        TGroupQuorumTracker tracker(&info);
+        const auto now = TMonotonic::Seconds(1);
+        ui32 numMismatches = 0;
+        std::vector<TVDiskID> queryStatus;
+        std::vector<TVDiskID> resend;
+        auto send = [&](ui32 disk) {
+            tracker.RequestSent(info.GetVDiskId(disk), now, numMismatches);
+        };
+        auto reply = [&](ui32 disk, ui64 incarnationGuid) {
+            queryStatus.clear();
+            resend.clear();
+            return tracker.ProcessReplyWithCooldown(info.GetVDiskId(disk), NKikimrProto::OK, now, incarnationGuid, queryStatus,
+                resend, numMismatches);
+        };
+
+        // one more mismatch is received during every round, but this doesn't exhaust the limit of the status requests
+        for (ui32 round = 0; round < 10; ++round) {
+            for (ui32 disk = 0; disk < quorum; ++disk) {
+                send(disk);
+            }
+            for (ui32 disk = 0; disk < quorum; ++disk) {
+                numMismatches += disk == quorum / 2;
+                UNIT_ASSERT_VALUES_EQUAL(reply(disk, 1), NKikimrProto::UNKNOWN);
+                UNIT_ASSERT_VALUES_EQUAL(queryStatus.size(), disk + 1 == quorum ? quorum : 0);
+            }
+        }
+
+        // the first disk has lost its data, so it gets the command again
+        for (ui32 disk = 0; disk < quorum; ++disk) {
+            send(disk);
+        }
+        for (ui32 disk = 0; disk < quorum; ++disk) {
+            UNIT_ASSERT_VALUES_EQUAL(reply(disk, disk ? 1 : 2), NKikimrProto::UNKNOWN);
+            UNIT_ASSERT(queryStatus.empty());
+            UNIT_ASSERT_VALUES_EQUAL(resend.size(), disk ? 0 : 1);
+        }
+        send(0);
+        UNIT_ASSERT_VALUES_EQUAL(reply(0, 2), NKikimrProto::OK);
+    }
+
+    // VDisks of older versions reply so to a command that they have already executed
+    Y_UNIT_TEST(ReplyWithoutIncarnationGuidIsRequestedAgain) {
+        const TBlobStorageGroupInfo info(TBlobStorageGroupType::Erasure4Plus2Block, 1, 8, 1);
+        const ui32 quorum = 6;
+        for (const bool mismatch : {false, true}) {
+            TGroupQuorumTracker tracker(&info);
+            auto now = TMonotonic::Seconds(1);
+            ui32 numMismatches = 0;
+            std::vector<TVDiskID> queryStatus;
+            std::vector<TVDiskID> resend;
+            auto send = [&] {
+                for (ui32 disk = 0; disk < quorum; ++disk) {
+                    tracker.RequestSent(info.GetVDiskId(disk), now, numMismatches);
+                }
+            };
+            auto reply = [&](ui32 disk) { // the last one has no GUID
+                return tracker.ProcessReplyWithCooldown(info.GetVDiskId(disk), NKikimrProto::OK, now,
+                    disk + 1 < quorum ? std::make_optional<ui64>(1) : std::nullopt, queryStatus, resend, numMismatches);
+            };
+
+            send();
+            if (mismatch) {
+                ++numMismatches;
+            } else {
+                now += VDiskCooldownTimeoutOnProxy;
+            }
+            for (ui32 disk = 0; disk < quorum; ++disk) {
+                UNIT_ASSERT_VALUES_EQUAL(reply(disk), NKikimrProto::UNKNOWN);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(queryStatus.size(), quorum - 1);
+            UNIT_ASSERT_VALUES_EQUAL(resend.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(resend.front(), info.GetVDiskId(quorum - 1));
+
+            send();
+            for (ui32 disk = 0; disk < quorum; ++disk) {
+                UNIT_ASSERT_VALUES_EQUAL(reply(disk), disk + 1 < quorum ? NKikimrProto::UNKNOWN : NKikimrProto::OK);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(queryStatus.size(), quorum - 1);
+            UNIT_ASSERT_VALUES_EQUAL(resend.size(), 1);
+        }
+    }
+
 #define UNIT_TEST_FOR_ERASURE(ERASURE) \
     Y_UNIT_TEST(CheckFailModel##ERASURE) { \
         RunCheckFailModel(TBlobStorageGroupType::ERASURE); \

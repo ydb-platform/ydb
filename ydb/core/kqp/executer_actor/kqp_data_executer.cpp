@@ -295,6 +295,7 @@ public:
 
                 IgnoreFunc(TEvDqCompute::TEvState);
                 IgnoreFunc(TEvDqCompute::TEvNodeState);
+                IgnoreFunc(TEvKqp::TEvSendCsScanStats);
                 IgnoreFunc(TEvDqCompute::TEvChannelData);
                 IgnoreFunc(TEvDqCompute::TEvResumeExecution);
                 IgnoreFunc(TEvents::TEvWakeup);
@@ -459,6 +460,7 @@ private:
                 hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleExecute);
                 hFunc(TEvDqCompute::TEvState, HandleComputeState);
                 hFunc(TEvDqCompute::TEvNodeState, HandleNodeState);
+                hFunc(TEvKqp::TEvSendCsScanStats, HandleCsScanStats);
                 hFunc(TEvDqCompute::TEvChannelData, HandleChannelData);
                 hFunc(TEvDqCompute::TEvResumeExecution, HandleResultData); // from Fast Channels
                 hFunc(TEvKqpExecuter::TEvStreamDataAck, HandleStreamAck);
@@ -1314,6 +1316,7 @@ private:
         switch(ev->GetTypeRewrite()) {
             hFunc(TEvDqCompute::TEvState, HandleShutdown);
             hFunc(TEvDqCompute::TEvNodeState, HandleShutdown);
+            IgnoreFunc(TEvKqp::TEvSendCsScanStats);
             hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleShutdown);
             hFunc(TEvents::TEvUndelivered, HandleShutdown);
             hFunc(TEvPrivate::TEvRetry, HandleShutdown);

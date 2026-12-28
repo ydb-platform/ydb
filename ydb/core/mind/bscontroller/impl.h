@@ -2811,6 +2811,7 @@ private:
 
     // the target from VerticalSyncTargets stays there only when its next stage has just been committed
     void EnqueueSyncer(TSyncerState& syncerState, bool stageCommitted = false);
+    void TrimVerticalSyncTargets(); // to be called when the settings change
     void ScheduleSyncers();
     void HandleProcessSyncers();
     void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);

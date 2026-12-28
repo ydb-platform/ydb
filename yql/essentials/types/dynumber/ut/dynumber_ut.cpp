@@ -27,6 +27,19 @@ void TestDyNumber(TStringBuf test) {
     UNIT_ASSERT_EQUAL(*dyNumber, *dyNumberAfterString);
 }
 
+void CheckEncoding(TStringBuf input, TStringBuf expected) {
+    UNIT_ASSERT_C(IsValidDyNumberString(input), input);
+    const auto parsed = ParseDyNumberString(input);
+    UNIT_ASSERT_C(parsed.Defined(), input);
+    UNIT_ASSERT(IsValidDyNumber(*parsed));
+    UNIT_ASSERT_VALUES_EQUAL(*parsed, expected);
+}
+
+void CheckRejected(TStringBuf input) {
+    UNIT_ASSERT_C(!IsValidDyNumberString(input), input);
+    UNIT_ASSERT_C(!ParseDyNumberString(input), input);
+}
+
 template <typename T>
 void TestCast(TStringBuf test, TMaybe<T> value) {
     UNIT_ASSERT_C(IsValidDyNumberString(test), test);
@@ -48,6 +61,63 @@ void TestCast(TStringBuf test, TMaybe<T> value) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDyNumberTests) {
+Y_UNIT_TEST(PrecisionOverflow) {
+    CheckRejected("1." + TString(38, '9'));
+    CheckRejected("1" + TString(37, '0') + ".1");
+    CheckRejected("-0." + TString(39, '9'));
+    CheckRejected("1." + TString(65536, '0') + "1");
+    TestDyNumber("1." + TString(36, '0') + "1");
+    TestDyNumber("1." + TString(19, '0') + "1");
+}
+
+Y_UNIT_TEST(InsignificantZeros) {
+    CheckEncoding("1" + TString(38, '0'), "\x02\xa8\x10");
+    CheckEncoding("0." + TString(39, '0') + "1", "\x02\x5a\x10");
+    CheckEncoding("-000.000e125", "\x01");
+    CheckEncoding("+001.020300", "\x02\x82\x10\x20\x30");
+    CheckEncoding("-001.020300", TStringBuf("\x00\x7d\xef\xdf\xcf", 5));
+    CheckEncoding("12.34" + TString(100, '0'), "\x02\x83\x12\x34");
+}
+
+Y_UNIT_TEST(CompensatingExponent) {
+    CheckEncoding("1" + TString(65536, '0') + "e-65536", "\x02\x82\x10");
+    CheckEncoding("0." + TString(65535, '0') + "1e65536", "\x02\x82\x10");
+    CheckRejected("1e9223372036854775807");
+    CheckRejected(".01e-9223372036854775808");
+    CheckRejected("1e9223372036854775808");
+}
+
+Y_UNIT_TEST(EncodingLimits) {
+    CheckEncoding("1e-130", TStringBuf("\x02\x00\x10", 3));
+    CheckEncoding("-1e-130", TStringBuf("\x00\xff\xef", 3));
+    const TString maximum = TString(38, '9') + "E+88";
+    CheckEncoding(maximum, "\x02\xff" + TString(19, '\x99'));
+    CheckEncoding("-" + maximum, TString(2, '\x00') + TString(19, '\x66'));
+    CheckRejected("1e-131");
+    CheckRejected("-1e-131");
+    CheckRejected("1e126");
+    CheckRejected("-1e126");
+}
+
+Y_UNIT_TEST(PositiveByteOrder) {
+    TString previous = "\x01"; // Encoded zero.
+    for (int exponent = -130; exponent <= 125; ++exponent) {
+        for (const auto* mantissa : {"1", "1.01", "1.1", "9.9999999999999999999999999999999999999"}) {
+            const TString input = TString(mantissa) + "e" + ToString(exponent);
+            const auto encoded = ParseDyNumberString(input);
+            UNIT_ASSERT_C(encoded.Defined(), input);
+            UNIT_ASSERT_C(previous < *encoded, input);
+            previous = *encoded;
+        }
+    }
+}
+
+Y_UNIT_TEST(InvalidSyntax) {
+    for (const auto* input : {"", "+", "-", "1..2", "1a", "1e", "1e+", "1e1e2"}) {
+        CheckRejected(input);
+    }
+}
+
 Y_UNIT_TEST(ParseAndRestore) {
     TestDyNumber("0");
     TestDyNumber(".0");

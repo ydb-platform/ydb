@@ -7,22 +7,19 @@
 #include "local_rate_limiter_allocator.h"
 #include "monitoring.h"
 #include "params.h"
-#include "proxy_service.h"
+#include "queue_quoter.h"
 #include "queues_list_reader.h"
 #include "user_settings_names.h"
 #include "user_settings_reader.h"
 #include "index_events_processor.h"
 #include "cloud_events/cloud_events.h"
-#include "node_tracker.h"
 #include "yql_result.h"
 #include "cleanup_queue_data.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
 #include <ydb/core/quoter/public/quoter.h>
-#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/ymq/base/counters.h>
 #include <ydb/core/ymq/base/probes.h>
-#include <ydb/core/ymq/base/secure_protobuf_printer.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
 #include <ydb/core/tx/scheme_board/cache.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -44,23 +41,16 @@
 
 LWTRACE_USING(SQS_PROVIDER);
 
-template <>
-struct THash<NKikimr::NSQS::TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr> : THash<const NActors::TEventHandle<NKikimr::NSQS::TSqsEvents::TEvGetLeaderNodeForQueueRequest>*> {
-    using TParent = THash<const NActors::TEventHandle<NKikimr::NSQS::TSqsEvents::TEvGetLeaderNodeForQueueRequest>*>;
-    using TParent::operator();
-    size_t operator()(const NKikimr::NSQS::TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ptr) const {
-        return TParent::operator()(ptr.Get());
-    }
-};
-
 namespace NKikimr::NSQS {
 
 constexpr ui64 LIST_USERS_WAKEUP_TAG = 1;
 constexpr ui64 LIST_QUEUES_WAKEUP_TAG = 2;
-constexpr ui64 CONNECT_TIMEOUT_TO_LEADER_WAKEUP_TAG = 3;
 
 constexpr size_t EARLY_REQUEST_USERS_LIST_MAX_BUDGET = 10;
 constexpr i64 EARLY_REQUEST_QUEUES_LIST_MAX_BUDGET = 5; // per user
+
+// A node keeps the counters of queue actions while it receives requests to the queue.
+constexpr TDuration IDLE_QUEUE_TTL = TDuration::Hours(1);
 
 bool IsInternalFolder(const TString& folder) {
     return folder.StartsWith(".sys");
@@ -68,7 +58,7 @@ bool IsInternalFolder(const TString& folder) {
 
 struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
     TQueueInfo(
-            TString userName, TString queueName, ui64 leaderTabletId, bool isFifo, bool topicCreated, TString customName,
+            TString userName, TString queueName, bool isFifo, bool topicCreated, TString customName,
             TString folderId, ui32 tablesFormat, ui64 version, ui64 shardsCount, const TIntrusivePtr<TUserCounters>& userCounters,
             TIntrusivePtr<TSqsEvents::TQuoterResourcesForActions> quoterResourcesForUser, bool insertCounters
     )
@@ -79,7 +69,6 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         , TablesFormat_(tablesFormat)
         , Version_(version)
         , ShardsCount_(shardsCount)
-        , LeaderTabletId_(leaderTabletId)
         , IsFifo_(isFifo)
         , TopicCreated_(topicCreated)
         , Counters_(userCounters->CreateQueueCounters(QueueName_, FolderId_, insertCounters))
@@ -88,24 +77,15 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
     {
     }
 
-    void SetLeaderNodeId(ui32 nodeId) {
-        LeaderNodeId_ = nodeId;
-        if (nodeId == SelfId().NodeId()) {
-            StartServing();
-        } else {
-            StopServing();
-        }
-    }
-
-    // Allocates the resources that are needed only on the node that processes the actions of the queue.
+    // Creates the counters that are needed only on the nodes that process the actions of the queue.
     void StartServing() {
+        LastRequestTime_ = TActivationContext::Now();
         if (Serving_) {
             return;
         }
         Serving_ = true;
         LOG_SQS_INFO("Start serving queue [" << UserName_ << "/" << QueueName_ << "]");
-        Counters_ = Counters_->GetCountersForLeaderNode();
-        InitQuoterResources();
+        Counters_ = Counters_->GetCountersForServingNode();
     }
 
     void StopServing() {
@@ -115,12 +95,13 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         }
         Serving_ = false;
         LOG_SQS_INFO("Stop serving queue [" << UserName_ << "/" << QueueName_ << "]");
-        Counters_ = Counters_->GetCountersForNotLeaderNode();
-        QuoterResources_ = nullptr;
-        SendMessageQuoterResource_ = {};
-        ReceiveMessageQuoterResource_ = {};
-        DeleteMessageQuoterResource_ = {};
-        ChangeMessageVisibilityQuoterResource_ = {};
+        Counters_ = Counters_->GetCountersForNotServingNode();
+    }
+
+    void StopServingIfIdle() {
+        if (Serving_ && GetConfigurationRequests_.empty() && TActivationContext::Now() >= LastRequestTime_ + IDLE_QUEUE_TTL) {
+            StopServing();
+        }
     }
 
     bool AreAttributesFresh() const {
@@ -133,33 +114,6 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         Tags_ = nullptr;
     }
 
-    void InitQuoterResources() {
-        if (!QuoterResourcesForUser_) {
-            return;
-        }
-        QuoterResources_ = new TSqsEvents::TQuoterResourcesForActions(*QuoterResourcesForUser_);
-        const auto& cfg = Cfg().GetQuotingConfig();
-        if (!cfg.GetEnableQuoting() || !cfg.HasLocalRateLimiterConfig()) {
-            return;
-        }
-
-        const auto& rates = cfg.GetLocalRateLimiterConfig().GetRates();
-        const auto addResource = [&](TLocalRateLimiterResource& resource, ui32 stdRate, ui32 fifoRate, std::initializer_list<EAction> actions) {
-            resource = TLocalRateLimiterResource(IsFifo_ ? fifoRate : stdRate);
-            for (const EAction action : actions) {
-                QuoterResources_->ActionsResources.emplace(action, TSqsEvents::TQuoterResourcesForActions::TResourceDescription{TEvQuota::TResourceLeaf::QuoterSystem, resource});
-            }
-        };
-        addResource(SendMessageQuoterResource_, rates.GetStdSendMessageRate(), rates.GetFifoSendMessageRate(), {EAction::SendMessage, EAction::SendMessageBatch});
-        addResource(ReceiveMessageQuoterResource_, rates.GetStdReceiveMessageRate(), rates.GetFifoReceiveMessageRate(), {EAction::ReceiveMessage});
-        addResource(DeleteMessageQuoterResource_, rates.GetStdDeleteMessageRate(), rates.GetFifoDeleteMessageRate(), {EAction::DeleteMessage, EAction::DeleteMessageBatch});
-        addResource(ChangeMessageVisibilityQuoterResource_, rates.GetStdChangeMessageVisibilityRate(), rates.GetFifoChangeMessageVisibilityRate(), {EAction::ChangeMessageVisibility, EAction::ChangeMessageVisibilityBatch});
-    }
-
-    TActorIdentity SelfId() const {
-        return TActorIdentity(TActivationContext::AsActorContext().SelfID);
-    }
-
     TString UserName_;
     TString QueueName_;
     TString CustomName_;
@@ -167,34 +121,28 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
     ui32 TablesFormat_;
     ui64 Version_;
     ui64 ShardsCount_;
-    ui64 LeaderTabletId_ = 0;
     bool IsFifo_ = false;
     bool TopicCreated_ = false;
     TIntrusivePtr<TQueueCounters> Counters_;
     TIntrusivePtr<TUserCounters> UserCounters_;
-    std::optional<ui32> LeaderNodeId_;
-    ui64 NodeTrackingSubscriptionId = 0;
 
     bool Serving_ = false;
+    TInstant LastRequestTime_;
     TIntrusivePtr<TSqsEvents::TQuoterResourcesForActions> QuoterResourcesForUser_;
-    TIntrusivePtr<TSqsEvents::TQuoterResourcesForActions> QuoterResources_;
-    TLocalRateLimiterResource SendMessageQuoterResource_;
-    TLocalRateLimiterResource ReceiveMessageQuoterResource_;
-    TLocalRateLimiterResource DeleteMessageQuoterResource_;
-    TLocalRateLimiterResource ChangeMessageVisibilityQuoterResource_;
-
     // Cache of attributes and tags
     TMaybe<TSqsEvents::TQueueAttributes> Attributes_;
     std::shared_ptr<const NJson::TJsonMap> Tags_;
     TInstant AttributesUpdateTime_;
     ui64 AttributesGeneration_ = 0;
     bool RequestingAttributes_ = false;
+    ui64 AttributesReads_ = 0; // number of the started reads
 
     // State machine
-    THashSet<TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr> GetLeaderNodeRequests_;
-    TVector<TSqsEvents::TEvGetConfiguration::TPtr> GetConfigurationRequests_; // wait for the attributes
-    TInstant NodeUnknownSince_ = TInstant::Now();
-
+    struct TConfigurationRequest {
+        TSqsEvents::TEvGetConfiguration::TPtr Event;
+        ui64 MinAttributesRead = 0; // number of the first read that is fresh enough for the request
+    };
+    TVector<TConfigurationRequest> GetConfigurationRequests_; // wait for the attributes
 };
 
 struct TSqsService::TUserInfo : public TAtomicRefCount<TUserInfo> {
@@ -255,7 +203,6 @@ struct TSqsService::TUserInfo : public TAtomicRefCount<TUserInfo> {
     i64 EarlyRequestQueuesListBudget_ = EARLY_REQUEST_QUEUES_LIST_MAX_BUDGET; // Defence from continuously requesting queues list.
 
     // State machine
-    THashMultiMap<TString, TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr> GetLeaderNodeRequests_; // queue name -> request
     THashMultiMap<TString, TSqsEvents::TEvGetConfiguration::TPtr> GetConfigurationRequests_; // queue name -> request
     THashMultiMap<std::pair<TString, TString>, TSqsEvents::TEvGetQueueId::TPtr> GetQueueIdRequests_; // <queue custom name, folder id> -> request
     THashMultiMap<TString, TSqsEvents::TEvGetQueueFolderIdAndCustomName::TPtr> GetQueueFolderIdAndCustomNameRequests_; // queue name -> request
@@ -294,7 +241,9 @@ void TSqsService::Bootstrap() {
     );
 
     InitSchemeCache();
-    NodeTrackerActor_ = Register(new TNodeTrackerActor(SchemeCache_));
+    if (const auto& quoting = Cfg().GetQuotingConfig(); quoting.GetEnableQuoting() && quoting.HasLocalRateLimiterConfig()) {
+        QueueQuoter_ = Register(CreateQueueQuoter(MonitoringCounters_));
+    }
 
     Register(new TCleanupQueueDataActor(MonitoringCounters_));
     Register(new TMonitoringActor(MonitoringCounters_));
@@ -347,7 +296,6 @@ void TSqsService::Bootstrap() {
 STATEFN(TSqsService::StateFunc) {
     switch (ev->GetTypeRewrite()) {
         // Interface events
-        hFunc(TSqsEvents::TEvGetLeaderNodeForQueueRequest, HandleGetLeaderNodeForQueueRequest);
         hFunc(TSqsEvents::TEvGetQueueId, HandleGetQueueId);
         hFunc(TSqsEvents::TEvGetQueueFolderIdAndCustomName, HandleGetQueueFolderIdAndCustomName);
         hFunc(TSqsEvents::TEvCountQueues, HandleCountQueues);
@@ -357,9 +305,7 @@ STATEFN(TSqsService::StateFunc) {
         hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, HandleDescribeSchemeResult);
         hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
         hFunc(TSqsEvents::TEvYqlExecuted, HandleYqlExecuted);
-        hFunc(TSqsEvents::TEvNodeTrackerSubscriptionStatus, HandleNodeTrackingSubscriptionStatus);
         hFunc(TSqsEvents::TEvGetConfiguration, HandleGetConfiguration);
-        hFunc(TSqsEvents::TEvSqsRequest, HandleSqsRequest);
         hFunc(TSqsEvents::TEvInsertQueueCounters, HandleInsertQueueCounters);
         hFunc(TSqsEvents::TEvUserSettingsChanged, HandleUserSettingsChanged);
         hFunc(TSqsEvents::TEvClearQueueAttributesCache, HandleClearQueueAttributesCache);
@@ -434,49 +380,6 @@ Y_WARN_UNUSED_RESULT bool TSqsService::RequestQueueListForUser(const TUserInfoPt
     return true;
 }
 
-void TSqsService::HandleGetLeaderNodeForQueueRequest(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ev) {
-    TUserInfoPtr user = GetUserOrWait(ev);
-    if (!user) {
-        return;
-    }
-
-    const TString& reqId = ev->Get()->RequestId;
-    const TString& userName = ev->Get()->UserName;
-    const TString& queueName = ev->Get()->QueueName;
-
-    const auto queueIt = user->Queues_.find(queueName);
-    if (queueIt == user->Queues_.end()) {
-        LWPROBE(QueueRequestCacheMiss, userName, queueName, reqId, ev->Get()->ToStringHeader());
-        if (RequestQueueListForUser(user, reqId)) {
-            RLOG_SQS_REQ_DEBUG(reqId, "Queue [" << userName << "/" << queueName << "] was not found in sqs service list. Requesting queues list");
-            user->GetLeaderNodeRequests_.emplace(queueName, std::move(ev));
-        } else {
-            AnswerThrottled(ev);
-        }
-        return;
-    }
-
-    auto queuePtr = queueIt->second;
-    if (!queuePtr->LeaderNodeId_) {
-        LWPROBE(QueueRequestCacheMiss, userName, queueName, reqId, ev->Get()->ToStringHeader());
-        RLOG_SQS_REQ_DEBUG(reqId, "Queue [" << userName << "/" << queueName << "] is waiting for connection to leader tablet.");
-
-        queuePtr->GetLeaderNodeRequests_.emplace(std::move(ev));
-        if (QueuesWithGetNodeWaitingRequests.empty()) {
-            Schedule(
-                TDuration::MilliSeconds(Cfg().GetLeaderConnectTimeoutMs()),
-                NActors::NewEvent<TEvWakeup>(CONNECT_TIMEOUT_TO_LEADER_WAKEUP_TAG)
-            );
-        }
-        QueuesWithGetNodeWaitingRequests.insert(queuePtr);
-        return;
-    }
-
-    const ui32 nodeId = queuePtr->LeaderNodeId_.value();
-    RLOG_SQS_REQ_DEBUG(reqId, "Leader node for queue [" << userName << "/" << queueName << "] is " << nodeId);
-    Send(ev->Sender, NActors::NewEvent<TSqsEvents::TEvGetLeaderNodeForQueueResponse>(reqId, userName, queueName, nodeId));
-}
-
 void TSqsService::HandleGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& ev) {
     TUserInfoPtr user = GetUserOrWait(ev);
     if (!user) {
@@ -533,20 +436,6 @@ void TSqsService::AnswerNotExists(TSqsEvents::TEvGetConfiguration::TPtr& ev, con
     Send(ev->Sender, answer.release());
 }
 
-void TSqsService::AnswerNotExists(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ev, const TUserInfoPtr& userInfo) {
-    const TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus status = userInfo ? TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus::NoQueue : TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus::NoUser;
-    if (status == TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus::NoUser) {
-        RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "No user [" << ev->Get()->UserName << "] found");
-    } else {
-        RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "No queue [" << ev->Get()->QueueName << "] found for user [" << ev->Get()->UserName << "]");
-    }
-    Send(ev->Sender,
-        NActors::NewEvent<TSqsEvents::TEvGetLeaderNodeForQueueResponse>(ev->Get()->RequestId,
-                                                         ev->Get()->UserName,
-                                                         ev->Get()->QueueName,
-                                                         status));
-}
-
 void TSqsService::AnswerNotExists(TSqsEvents::TEvGetQueueFolderIdAndCustomName::TPtr& ev, const TUserInfoPtr& userInfo) {
     if (userInfo) {
         RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "No queue [" << ev->Get()->QueueName << "] found for user [" << ev->Get()->UserName << "] while getting queue folder id");
@@ -570,10 +459,6 @@ void TSqsService::AnswerNotExists(TSqsEvents::TEvCountQueues::TPtr& ev, const TU
     Send(ev->Sender, NActors::NewEvent<TSqsEvents::TEvCountQueuesResponse>(false));
 }
 
-void TSqsService::AnswerFailed(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ev, const TUserInfoPtr&) {
-    Send(ev->Sender, NActors::NewEvent<TSqsEvents::TEvGetLeaderNodeForQueueResponse>(ev->Get()->RequestId, ev->Get()->UserName, ev->Get()->QueueName, TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus::Error));
-}
-
 void TSqsService::AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TUserInfoPtr& userInfo) {
     auto answer = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
     answer->RootUrl = RootUrl_;
@@ -595,14 +480,6 @@ void TSqsService::AnswerFailed(TSqsEvents::TEvGetQueueFolderIdAndCustomName::TPt
 
 void TSqsService::AnswerFailed(TSqsEvents::TEvCountQueues::TPtr& ev, const TUserInfoPtr&) {
     Send(ev->Sender, NActors::NewEvent<TSqsEvents::TEvCountQueuesResponse>(true));
-}
-
-void TSqsService::AnswerThrottled(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ev) {
-    const TString& reqId = ev->Get()->RequestId;
-    const TString& userName = ev->Get()->UserName;
-    const TString& queueName = ev->Get()->QueueName;
-    RLOG_SQS_REQ_DEBUG(reqId, "Throttled because of too many requests for nonexistent queue [" << queueName << "] for user [" << userName << "] while getting leader node");
-    Send(ev->Sender, NActors::NewEvent<TSqsEvents::TEvGetLeaderNodeForQueueResponse>(reqId, userName, queueName, TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus::Throttled));
 }
 
 void TSqsService::AnswerThrottled(TSqsEvents::TEvGetConfiguration::TPtr& ev) {
@@ -642,7 +519,8 @@ void TSqsService::AnswerConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& ev,
     answer->UserCounters = queueInfo->UserCounters_;
     answer->Fail = false;
     answer->SchemeCache = SchemeCache_;
-    answer->QuoterResources = queueInfo->QuoterResources_ ? queueInfo->QuoterResources_ : queueInfo->QuoterResourcesForUser_;
+    answer->QueueQuoter = QueueQuoter_;
+    answer->QuoterResources = queueInfo->QuoterResourcesForUser_;
     answer->Fifo = queueInfo->IsFifo_;
     answer->TopicCreated = queueInfo->TopicCreated_;
     if (ev->Get()->AreQueueAttributesNeeded()) {
@@ -664,7 +542,7 @@ void TSqsService::AnswerConfigurationError(TSqsEvents::TEvGetConfiguration::TPtr
     answer->QueueCounters = queueInfo->Counters_;
     answer->UserCounters = queueInfo->UserCounters_;
     answer->SchemeCache = SchemeCache_;
-    answer->QuoterResources = queueInfo->QuoterResources_ ? queueInfo->QuoterResources_ : queueInfo->QuoterResourcesForUser_;
+    answer->QuoterResources = queueInfo->QuoterResourcesForUser_;
     Send(ev->Sender, answer.release());
 }
 
@@ -674,7 +552,8 @@ void TSqsService::ProcessConfigurationRequestForQueue(TSqsEvents::TEvGetConfigur
     if (needAttributes) {
         queueInfo->StartServing();
     }
-    if (!needAttributes || queueInfo->AreAttributesFresh()) {
+    const bool useCache = !ev->Get()->IsCacheBypassed();
+    if (!needAttributes || useCache && queueInfo->AreAttributesFresh()) {
         RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "Answer configuration for queue [" << queueInfo->UserName_ << "/" << queueInfo->QueueName_ << "]");
         AnswerConfiguration(ev, queueInfo);
         return;
@@ -682,7 +561,11 @@ void TSqsService::ProcessConfigurationRequestForQueue(TSqsEvents::TEvGetConfigur
 
     LWPROBE(QueueAttributesCacheMiss, ev->Get()->UserName, ev->Get()->QueueName, ev->Get()->RequestId);
     RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "Configuration request waits for attributes of queue [" << queueInfo->UserName_ << "/" << queueInfo->QueueName_ << "]");
-    queueInfo->GetConfigurationRequests_.emplace_back(std::move(ev));
+    queueInfo->GetConfigurationRequests_.push_back({
+        .Event = std::move(ev),
+        // The running read may have started before the last change of the queue.
+        .MinAttributesRead = useCache ? 0 : queueInfo->AttributesReads_ + 1,
+    });
     RequestQueueAttributes(queueInfo);
 }
 
@@ -691,6 +574,7 @@ void TSqsService::RequestQueueAttributes(const TQueueInfoPtr& queueInfo) {
         return;
     }
     queueInfo->RequestingAttributes_ = true;
+    ++queueInfo->AttributesReads_;
 
     const TString reqId = CreateGuidAsString();
     LOG_SQS_DEBUG("Request attributes of queue [" << queueInfo->UserName_ << "/" << queueInfo->QueueName_ << "]. Req id: " << reqId);
@@ -728,7 +612,16 @@ void TSqsService::OnQueueAttributes(const TQueueInfoPtr& queueInfo, ui64 generat
     queueInfo->StartServing(); // could be stopped while the query was running
 
     TVector<TSqsEvents::TEvGetConfiguration::TPtr> requests;
-    requests.swap(queueInfo->GetConfigurationRequests_);
+    EraseIf(queueInfo->GetConfigurationRequests_, [&](auto& request) {
+        if (request.MinAttributesRead > queueInfo->AttributesReads_) {
+            return false;
+        }
+        requests.push_back(std::move(request.Event));
+        return true;
+    });
+    if (!queueInfo->GetConfigurationRequests_.empty()) {
+        RequestQueueAttributes(queueInfo);
+    }
 
     const auto status = record.GetYdbStatus();
     if (status != Ydb::StatusIds::SUCCESS || !YqlHasRows(record, 0)) {
@@ -927,34 +820,6 @@ TSqsService::TUserInfoPtr TSqsService::GetUserOrWait(TAutoPtr<TEvent>& ev) {
     return userIt->second;
 }
 
-void TSqsService::HandleNodeTrackingSubscriptionStatus(TSqsEvents::TEvNodeTrackerSubscriptionStatus::TPtr& ev) {
-    ui64 subscriptionId = ev->Get()->SubscriptionId;
-    auto it = QueuePerNodeTrackingSubscription.find(subscriptionId);
-    if (it == QueuePerNodeTrackingSubscription.end()) {
-        LOG_SQS_WARN("Get node tracking status for unknown subscription id: " << subscriptionId);
-        Send(NodeTrackerActor_, NActors::NewEvent<TSqsEvents::TEvNodeTrackerUnsubscribeRequest>(subscriptionId));
-        return;
-    }
-    auto queuePtr = it->second;
-    auto& queue = *queuePtr;
-    auto nodeId = ev->Get()->NodeId;
-    bool disconnected = ev->Get()->Disconnected;
-    queue.SetLeaderNodeId(nodeId);
-    if (disconnected) {
-        queue.InvalidateAttributes();
-    }
-    LOG_SQS_DEBUG(
-        "Got node leader for queue [" << queue.UserName_ << "/" << queue.QueueName_
-        << "]. Node: " << nodeId << " subscription id: " << subscriptionId
-    );
-    for (auto& req : queue.GetLeaderNodeRequests_) {
-        RLOG_SQS_REQ_DEBUG(req->Get()->RequestId, "Got node leader. Node id: " << nodeId);
-        Send(req->Sender, NActors::NewEvent<TSqsEvents::TEvGetLeaderNodeForQueueResponse>(req->Get()->RequestId, req->Get()->UserName, req->Get()->QueueName, nodeId));
-    }
-    queue.GetLeaderNodeRequests_.clear();
-    QueuesWithGetNodeWaitingRequests.erase(queuePtr);
-}
-
 void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
     RequestingQueuesList_ = false;
     LastRequestQueuesListTime_ = TActivationContext::Now();
@@ -973,15 +838,12 @@ void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
                     if (oldListIt->second->Version_ != newListIt->Version) {
                         LOG_SQS_WARN("Queue version for queue " << oldListIt->first << " has been changed from "
                                    << oldListIt->second->Version_ << " to " << newListIt->Version << " (queue was recreated)");
-                        THashSet<TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr> oldQueueRequests;
-                        oldQueueRequests.swap(oldListIt->second->GetLeaderNodeRequests_);
-                        TVector<TSqsEvents::TEvGetConfiguration::TPtr> configurationRequests;
+                        TVector<TQueueInfo::TConfigurationRequest> configurationRequests;
                         configurationRequests.swap(oldListIt->second->GetConfigurationRequests_);
 
                         RemoveQueue(user->UserName_, newListIt->QueueName);
                         oldListIt = AddQueue(user->UserName_,
                                            newListIt->QueueName,
-                                           newListIt->LeaderTabletId,
                                            newListIt->CustomName,
                                            newListIt->FolderId,
                                            newListIt->TablesFormat,
@@ -990,17 +852,14 @@ void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
                                            newListIt->CreatedTimestamp,
                                            newListIt->IsFifo,
                                            newListIt->TopicCreated);
-                        oldQueueRequests.swap(oldListIt->second->GetLeaderNodeRequests_);
-                        if (!oldListIt->second->GetLeaderNodeRequests_.empty()) {
-                            QueuesWithGetNodeWaitingRequests.insert(oldListIt->second);
-                        }
                         for (auto& req : configurationRequests) {
-                            ProcessConfigurationRequestForQueue(req, oldListIt->second);
+                            ProcessConfigurationRequestForQueue(req.Event, oldListIt->second);
                         }
                     } else if (newListIt->TopicCreated && !oldListIt->second->TopicCreated_) {
                         // The topic has been created by another node.
                         oldListIt->second->TopicCreated_ = true;
                     }
+                    oldListIt->second->StopServingIfIdle();
                     ++oldListIt;
                     ++newListIt;
                 } else if (oldListIt->first < newListIt->QueueName) {
@@ -1010,7 +869,6 @@ void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
                 } else {
                     oldListIt = AddQueue(user->UserName_,
                                        newListIt->QueueName,
-                                       newListIt->LeaderTabletId,
                                        newListIt->CustomName,
                                        newListIt->FolderId,
                                        newListIt->TablesFormat,
@@ -1031,7 +889,6 @@ void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
             while (newListIt != ev->Get()->SortedQueues.end() && newListIt->UserName == user->UserName_) {
                 AddQueue(user->UserName_,
                          newListIt->QueueName,
-                         newListIt->LeaderTabletId,
                          newListIt->CustomName,
                          newListIt->FolderId,
                          newListIt->TablesFormat,
@@ -1128,7 +985,6 @@ TSqsService::TUsersMap::iterator TSqsService::MutableUserIter(const TString& use
         if (moveUserRequestsToUserRecord) {
             // move user's requests to user info
             size_t moved = 0;
-            moved += MoveUserRequests(user, GetLeaderNodeRequests_);
             moved += MoveUserRequests(user, GetConfigurationRequests_);
             moved += MoveUserRequests(user, GetQueueIdRequests_);
             moved += MoveUserRequests(user, GetQueueFolderIdAndCustomNameRequests_);
@@ -1179,14 +1035,9 @@ void TSqsService::RemoveQueue(const TString& userName, const TString& queue) {
     }
 
     auto queuePtr = queueIt->second;
-    CancleNodeTrackingSubscription(queuePtr);
-    for (auto& req : queuePtr->GetLeaderNodeRequests_) {
-        RLOG_SQS_REQ_DEBUG(req->Get()->RequestId, "Removing queue [" << req->Get()->UserName << "/" << req->Get()->QueueName << "] from sqs service info");
-        Send(req->Sender, NActors::NewEvent<TSqsEvents::TEvGetLeaderNodeForQueueResponse>(req->Get()->RequestId, req->Get()->UserName, req->Get()->QueueName, TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus::NoQueue));
-    }
-    queuePtr->GetLeaderNodeRequests_.clear();
+    queuePtr->StopServing();
     for (auto& req : queuePtr->GetConfigurationRequests_) {
-        AnswerConfigurationError(req, queuePtr, false);
+        AnswerConfigurationError(req.Event, queuePtr, false);
     }
     queuePtr->GetConfigurationRequests_.clear();
     userIt->second->QueueByNameAndFolder_.erase(std::make_pair(queuePtr->CustomName_, queuePtr->FolderId_));
@@ -1196,7 +1047,6 @@ void TSqsService::RemoveQueue(const TString& userName, const TString& queue) {
 
 std::map<TString, TSqsService::TQueueInfoPtr>::iterator TSqsService::AddQueue(const TString& userName,
                                                                               const TString& queue,
-                                                                              ui64 leaderTabletId,
                                                                               const TString& customName,
                                                                               const TString& folderId,
                                                                               const ui32 tablesFormat,
@@ -1214,22 +1064,12 @@ std::map<TString, TSqsService::TQueueInfoPtr>::iterator TSqsService::AddQueue(co
     }
 
     auto ret = user->Queues_.insert(std::make_pair(queue, TQueueInfoPtr(new TQueueInfo(
-            userName, queue, leaderTabletId, isFifo, topicCreated, customName, folderId, tablesFormat, version, shardsCount,
+            userName, queue, isFifo, topicCreated, customName, folderId, tablesFormat, version, shardsCount,
             user->Counters_, user->QuoterResources_, insertCounters)))
     ).first;
 
     auto queueInfo = ret->second;
     user->QueueByNameAndFolder_.emplace(std::make_pair(customName, folderId), queueInfo);
-
-    {
-        auto requests = user->GetLeaderNodeRequests_.equal_range(queue);
-        for (auto i = requests.first; i != requests.second; ++i) {
-            auto& req = i->second;
-            RLOG_SQS_REQ_DEBUG(req->Get()->RequestId, "Adding queue [" << req->Get()->UserName << "/" << req->Get()->QueueName << "] to sqs service. Move get leader node request to queue info");
-            queueInfo->GetLeaderNodeRequests_.emplace(std::move(req));
-        }
-        user->GetLeaderNodeRequests_.erase(requests.first, requests.second);
-    }
 
     {
         auto requests = user->GetConfigurationRequests_.equal_range(queue);
@@ -1266,55 +1106,11 @@ std::map<TString, TSqsService::TQueueInfoPtr>::iterator TSqsService::AddQueue(co
         user->GetQueueFolderIdAndCustomNameRequests_.erase(requests.first, requests.second);
     }
 
-    CreateNodeTrackingSubscription(queueInfo);
-    LOG_SQS_DEBUG("Created queue record. Queue: [" << queue << "]. QueueIdNumber: " << queueInfo->Version_ << ". Leader tablet id: [" << leaderTabletId << "]. Node tracker subscription: " << queueInfo->NodeTrackingSubscriptionId);
+    LOG_SQS_DEBUG("Created queue record. Queue: [" << queue << "]. QueueIdNumber: " << queueInfo->Version_);
     return ret;
 }
 
-void TSqsService::CreateNodeTrackingSubscription(TQueueInfoPtr queueInfo) {
-    Y_ABORT_UNLESS(!queueInfo->NodeTrackingSubscriptionId);
-    queueInfo->NodeTrackingSubscriptionId = ++MaxNodeTrackingSubscriptionId;
-    LOG_SQS_DEBUG("Create node tracking subscription queue_id_number=" << queueInfo->Version_
-        << " tables_format=" << queueInfo->TablesFormat_ << " subscription_id=" << queueInfo->NodeTrackingSubscriptionId
-    );
-
-    QueuePerNodeTrackingSubscription[queueInfo->NodeTrackingSubscriptionId] = queueInfo;
-
-    std::optional<ui64> fixedLeaderTabletId;
-    if (queueInfo->TablesFormat_ == 0) {
-        fixedLeaderTabletId = queueInfo->LeaderTabletId_;
-    }
-    Send(
-        NodeTrackerActor_,
-        NActors::NewEvent<TSqsEvents::TEvNodeTrackerSubscribeRequest>(
-            queueInfo->NodeTrackingSubscriptionId,
-            queueInfo->Version_,
-            queueInfo->IsFifo_,
-            fixedLeaderTabletId
-        )
-    );
-}
-
-void TSqsService::CancleNodeTrackingSubscription(TQueueInfoPtr queueInfo) {
-    LOG_SQS_DEBUG("Cancle node tracking subscription queue_id_number=" << queueInfo->Version_
-        << " tables_format=" << queueInfo->TablesFormat_ << " subscription_id=" << queueInfo->NodeTrackingSubscriptionId
-    );
-    Y_ABORT_UNLESS(queueInfo->NodeTrackingSubscriptionId);
-    auto id = queueInfo->NodeTrackingSubscriptionId;
-    queueInfo->NodeTrackingSubscriptionId = 0;
-
-    QueuePerNodeTrackingSubscription.erase(id);
-    queueInfo->LeaderNodeId_.reset();
-    queueInfo->StopServing();
-
-    Send(
-        NodeTrackerActor_,
-        NActors::NewEvent<TSqsEvents::TEvNodeTrackerUnsubscribeRequest>(id)
-    );
-}
-
 void TSqsService::AnswerNoUserToRequests() {
-    AnswerNoUserToRequests(GetLeaderNodeRequests_);
     AnswerNoUserToRequests(GetConfigurationRequests_);
     AnswerNoUserToRequests(GetQueueIdRequests_);
     AnswerNoUserToRequests(GetQueueFolderIdAndCustomNameRequests_);
@@ -1322,21 +1118,18 @@ void TSqsService::AnswerNoUserToRequests() {
 }
 
 void TSqsService::AnswerNoQueueToRequests(const TUserInfoPtr& user) {
-    AnswerNoQueueToRequests(user, user->GetLeaderNodeRequests_);
     AnswerNoQueueToRequests(user, user->GetConfigurationRequests_);
     AnswerNoQueueToRequests(user, user->GetQueueIdRequests_);
     AnswerNoQueueToRequests(user, user->GetQueueFolderIdAndCustomNameRequests_);
 }
 
 void TSqsService::AnswerThrottledToRequests(const TUserInfoPtr& user) {
-    AnswerThrottledToRequests(user->GetLeaderNodeRequests_);
     AnswerThrottledToRequests(user->GetConfigurationRequests_);
     AnswerThrottledToRequests(user->GetQueueIdRequests_);
     AnswerThrottledToRequests(user->GetQueueFolderIdAndCustomNameRequests_);
 }
 
 void TSqsService::AnswerErrorToRequests() {
-    AnswerErrorToRequests(nullptr, GetLeaderNodeRequests_);
     AnswerErrorToRequests(nullptr, GetConfigurationRequests_);
     AnswerErrorToRequests(nullptr, GetQueueIdRequests_);
     AnswerErrorToRequests(nullptr, GetQueueFolderIdAndCustomNameRequests_);
@@ -1344,37 +1137,10 @@ void TSqsService::AnswerErrorToRequests() {
 }
 
 void TSqsService::AnswerErrorToRequests(const TUserInfoPtr& user) {
-    AnswerErrorToRequests(user, user->GetLeaderNodeRequests_);
     AnswerErrorToRequests(user, user->GetConfigurationRequests_);
     AnswerErrorToRequests(user, user->GetQueueIdRequests_);
     AnswerErrorToRequests(user, user->GetQueueFolderIdAndCustomNameRequests_);
     AnswerErrorToRequests(user, user->CountQueuesRequests_);
-}
-
-void TSqsService::ProcessConnectTimeoutToLeader() {
-    TDuration nextRunAfter = TDuration::Max();
-    TDuration leaderConnectTimeout = TDuration::MilliSeconds(Cfg().GetLeaderConnectTimeoutMs());
-    auto it = QueuesWithGetNodeWaitingRequests.begin();
-    while(it != QueuesWithGetNodeWaitingRequests.end()) {
-        auto& queue = **it;
-        auto nodeUnknownTime = TActivationContext::Now() - queue.NodeUnknownSince_;
-        auto timeLeft = leaderConnectTimeout - nodeUnknownTime;
-        if (timeLeft == TDuration::Zero()) {
-            for (auto& req : queue.GetLeaderNodeRequests_) {
-                RLOG_SQS_REQ_WARN(req->Get()->RequestId, "Can't connect to leader tablet for " << nodeUnknownTime);
-                Send(req->Sender, NActors::NewEvent<TSqsEvents::TEvGetLeaderNodeForQueueResponse>(req->Get()->RequestId, req->Get()->UserName, req->Get()->QueueName, TSqsEvents::TEvGetLeaderNodeForQueueResponse::EStatus::FailedToConnectToLeader));
-            }
-            queue.GetLeaderNodeRequests_.clear();
-            auto toRemoveIt = it++;
-            QueuesWithGetNodeWaitingRequests.erase(toRemoveIt);
-        } else {
-            nextRunAfter = Min(nextRunAfter, timeLeft);
-            ++it;
-        }
-    }
-    if (nextRunAfter != TDuration::Max()) {
-        Schedule(nextRunAfter, NActors::NewEvent<TEvWakeup>(CONNECT_TIMEOUT_TO_LEADER_WAKEUP_TAG));
-    }
 }
 
 void TSqsService::HandleWakeup(TEvWakeup::TPtr& ev) {
@@ -1398,9 +1164,6 @@ void TSqsService::HandleWakeup(TEvWakeup::TPtr& ev) {
             RequestSqsQueuesList();
         }
         break;
-    case CONNECT_TIMEOUT_TO_LEADER_WAKEUP_TAG:
-        ProcessConnectTimeoutToLeader();
-        break;
     }
 }
 
@@ -1410,13 +1173,6 @@ void TSqsService::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
 
 void TSqsService::HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     ev->Get()->Call();
-}
-
-void TSqsService::HandleSqsRequest(TSqsEvents::TEvSqsRequest::TPtr& ev) {
-    LOG_SQS_TRACE("HandleSqsRequest " << SecureShortUtf8DebugString(ev->Get()->Record));
-    auto replier = MakeHolder<TReplierToSenderActorCallback>(ev);
-    const auto& request = replier->Request->Get()->Record;
-    Register(CreateActionActor(request, std::move(replier)));
 }
 
 void TSqsService::HandleInsertQueueCounters(TSqsEvents::TEvInsertQueueCounters::TPtr& ev) {
@@ -1453,10 +1209,6 @@ void TSqsService::InsertWaitingRequest(TSqsEvents::TEvGetConfiguration::TPtr&& e
     GetConfigurationRequests_.emplace(ev->Get()->UserName, std::move(ev));
 }
 
-void TSqsService::InsertWaitingRequest(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr&& ev) {
-    GetLeaderNodeRequests_.emplace(ev->Get()->UserName, std::move(ev));
-}
-
 void TSqsService::InsertWaitingRequest(TSqsEvents::TEvCountQueues::TPtr&& ev) {
     CountQueuesRequests_.emplace(ev->Get()->UserName, std::move(ev));
 }
@@ -1471,10 +1223,6 @@ void TSqsService::InsertWaitingRequest(TSqsEvents::TEvGetQueueFolderIdAndCustomN
 
 void TSqsService::InsertWaitingRequest(TSqsEvents::TEvGetConfiguration::TPtr&& ev, const TUserInfoPtr& userInfo) {
     userInfo->GetConfigurationRequests_.emplace(ev->Get()->QueueName, std::move(ev));
-}
-
-void TSqsService::InsertWaitingRequest(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr&& ev, const TUserInfoPtr& userInfo) {
-    userInfo->GetLeaderNodeRequests_.emplace(ev->Get()->QueueName, std::move(ev));
 }
 
 void TSqsService::InsertWaitingRequest(TSqsEvents::TEvCountQueues::TPtr&& ev, const TUserInfoPtr& userInfo) {

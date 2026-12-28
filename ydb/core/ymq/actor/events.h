@@ -9,6 +9,7 @@
 #include <ydb/library/http_proxy/error/error.h>
 
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/persqueue/events/internal/protos/events.pb.h>
 #include <ydb/core/ymq/base/action.h>
 #include <ydb/core/ymq/base/counters.h>
 #include <ydb/core/ymq/base/processed_request_attributes.h>
@@ -66,18 +67,15 @@ struct TSqsEvents {
         EvSqsRequest,
         /// Response from sqs service to the proxy
         EvSqsResponse,
-        /// Request for proxying request to another node
-        EvProxySqsRequest,
-        /// Response to proxy from the leader
-        EvProxySqsResponse,
+        EvProxySqsRequest, // not used
+        EvProxySqsResponse, // not used
         /// Update queue attributes cache
         EvClearQueueAttributesCache,
         /// Incrementing of atomic counter
         EvAtomicCounterIncrementResult,
 
-        /// Request for finding leader node for the given queue
-        EvGetLeaderNodeForQueueRequest,
-        EvGetLeaderNodeForQueueResponse,
+        EvGetLeaderNodeForQueueRequest, // not used
+        EvGetLeaderNodeForQueueResponse, // not used
 
         EvQueueLeaderDecRef, // not used
 
@@ -90,7 +88,7 @@ struct TSqsEvents {
         EvCountQueues,
         EvCountQueuesResponse,
 
-        // Send/Receive/Delete requests. Action actor sends these requests to queue leader
+        // Send/Receive/Delete requests. Not used
         EvSendMessageBatch,
         EvSendMessageBatchResponse,
 
@@ -130,9 +128,9 @@ struct TSqsEvents {
 
         EvCleanupQueryComplete,
 
-        EvNodeTrackerSubscribeRequest,
-        EvNodeTrackerUnsubscribeRequest,
-        EvNodeTrackerSubscriptionStatus,
+        EvNodeTrackerSubscribeRequest, // not used
+        EvNodeTrackerUnsubscribeRequest, // not used
+        EvNodeTrackerSubscriptionStatus, // not used
 
         EvForceReloadState,
         EvReloadStateRequest,
@@ -146,6 +144,8 @@ struct TSqsEvents {
         EvDeferredTopicCreationResult, // not used
         /// Notification about completed YQL query
         EvYqlExecuted,
+        /// Request for quota that is shared between the nodes, the answer is TEvQuota::TEvClearance
+        EvQueueQuotaRequest,
 
         EvEnd,
     };
@@ -176,6 +176,7 @@ struct TSqsEvents {
         enum EFlags {
             NeedQueueAttributes = 1,
             NeedQueueTags = 2,
+            BypassCache = 4, // read attributes and tags from the database: they could be changed through another node
         };
 
         TEvGetConfiguration() = default;
@@ -207,6 +208,10 @@ struct TSqsEvents {
 
         bool AreQueueTagsNeeded() const {
             return Flags & NeedQueueTags;
+        }
+
+        bool IsCacheBypassed() const {
+            return Flags & BypassCache;
         }
     };
 
@@ -254,6 +259,15 @@ struct TSqsEvents {
         // Common info
         TString RootUrl;
         TActorId SchemeCache;
+        TActorId QueueQuoter; // is set if quoting is on
+    };
+
+    struct TEvQueueQuotaRequest : public NActors::TEventLocal<TEvQueueQuotaRequest, EvQueueQuotaRequest> {
+        TString Database;
+        TString TopicPath;
+        NKikimrPQ::EYmqQuotaResource Resource = NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED;
+        ui32 Rate = 0; // requests per second
+        TDuration Timeout = TDuration::Max();
     };
 
     struct TEvClearQueueAttributesCache : public NActors::TEventLocal<TEvClearQueueAttributesCache, EvClearQueueAttributesCache> {
@@ -384,7 +398,8 @@ struct TSqsEvents {
         TEvAtomicCounterIncrementResult(const TEvAtomicCounterIncrementResult& other) = default;
     };
 
-    // Request that is sent from proxy to sqs service actor on other (leader) node
+    // Request from a node of an old version that proxies the requests of a queue to one node.
+    // Batch actions also use the response.
     struct TEvSqsRequest : public NActors::TEventPB<TEvSqsRequest, NKikimrClient::TSqsRequest, EvSqsRequest> {
         using TEventBase = NActors::TEventPB<TEvSqsRequest, NKikimrClient::TSqsRequest, EvSqsRequest>;
         using TEventBase::TEventBase;
@@ -394,110 +409,6 @@ struct TSqsEvents {
     struct TEvSqsResponse : public NActors::TEventPB<TEvSqsResponse, NKikimrClient::TSqsResponse, EvSqsResponse> {
         using TEventBase = NActors::TEventPB<TEvSqsResponse, NKikimrClient::TSqsResponse, EvSqsResponse>;
         using TEventBase::TEventBase;
-    };
-
-    // Request for proxying request to sqs service actor on other (leader) node
-    struct TEvProxySqsRequest : public NActors::TEventLocal<TEvProxySqsRequest, EvProxySqsRequest> {
-        NKikimrClient::TSqsRequest Record;
-
-        // Information to identify leader node
-        TString UserName;
-        TString QueueName;
-
-        TString RequestId;
-
-        TEvProxySqsRequest() = default;
-
-        TEvProxySqsRequest(const NKikimrClient::TSqsRequest& record, TString userName, TString queueName)
-            : Record(record)
-            , UserName(std::move(userName))
-            , QueueName(std::move(queueName))
-            , RequestId(Record.GetRequestId())
-        {
-        }
-
-        TEvProxySqsRequest(NKikimrClient::TSqsRequest&& record, TString userName, TString queueName)
-            : UserName(std::move(userName))
-            , QueueName(std::move(queueName))
-            , RequestId(record.GetRequestId())
-        {
-            Record.Swap(&record);
-        }
-    };
-
-    // Response to TEvProxySqsRequest
-    struct TEvProxySqsResponse : public NActors::TEventLocal<TEvProxySqsResponse, EvProxySqsResponse> {
-        enum class EProxyStatus { // can be written to text stream
-            OK,
-            LeaderResolvingError,
-            SessionError,
-            QueueDoesNotExist,
-            UserDoesNotExist,
-            Throttled,
-        };
-
-        NKikimrClient::TSqsResponse Record;
-        EProxyStatus ProxyStatus = EProxyStatus::OK;
-
-        TEvProxySqsResponse() = default;
-
-        TEvProxySqsResponse(const NKikimrClient::TSqsResponse& record, EProxyStatus status = EProxyStatus::OK)
-            : Record(record)
-            , ProxyStatus(status)
-        {
-        }
-
-        TEvProxySqsResponse(NKikimrClient::TSqsResponse&& record, EProxyStatus status = EProxyStatus::OK)
-            : ProxyStatus(status)
-        {
-            Record.Swap(&record);
-        }
-    };
-
-    struct TEvGetLeaderNodeForQueueRequest : public NActors::TEventLocal<TEvGetLeaderNodeForQueueRequest, EvGetLeaderNodeForQueueRequest> {
-        TString RequestId;
-        TString UserName;
-        TString QueueName;
-
-        TEvGetLeaderNodeForQueueRequest(TString requestId, TString user, TString queue)
-            : RequestId(std::move(requestId))
-            , UserName(std::move(user))
-            , QueueName(std::move(queue))
-        {
-        }
-    };
-
-    struct TEvGetLeaderNodeForQueueResponse : public NActors::TEventLocal<TEvGetLeaderNodeForQueueResponse, EvGetLeaderNodeForQueueResponse> {
-        enum class EStatus {
-            OK,
-            NoUser,
-            NoQueue,
-            FailedToConnectToLeader,
-            Error,
-            Throttled,
-        };
-
-        TString RequestId;
-        TString UserName;
-        TString QueueName;
-        ui64 NodeId = 0;
-        EStatus Status = EStatus::OK;
-
-        TEvGetLeaderNodeForQueueResponse(TString requestId, TString user, TString queue, ui64 nodeId)
-            : RequestId(std::move(requestId))
-            , UserName(std::move(user))
-            , QueueName(std::move(queue))
-            , NodeId(nodeId)
-        {
-        }
-
-        TEvGetLeaderNodeForQueueResponse(TString requestId, TString user, TString queue, EStatus error)
-            : RequestId(std::move(requestId))
-            , UserName(std::move(user))
-            , QueueName(std::move(queue))
-            , Status(error)
-        {
-        }
     };
 
     struct TEvGetQueueId : public NActors::TEventLocal<TEvGetQueueId, EvGetQueueId> {
@@ -641,7 +552,6 @@ struct TSqsEvents {
         struct TQueueRecord {
             TString UserName;
             TString QueueName;
-            ui64 LeaderTabletId = 0;
             TString CustomName;
             TString FolderId;
             ui32 TablesFormat = 0;
@@ -726,45 +636,6 @@ struct TSqsEvents {
 
         bool Success = true;
         THashMap<TString, TGarbageHint> GarbageHints;
-    };
-    struct TEvNodeTrackerSubscribeRequest
-        : public NActors::TEventLocal<TEvNodeTrackerSubscribeRequest, EvNodeTrackerSubscribeRequest>
-    {
-        explicit TEvNodeTrackerSubscribeRequest(
-            ui64 subscriptionId,
-            ui64 queueIdNumber,
-            bool isFifo,
-            std::optional<ui64> tabletId = {}
-        )
-            : SubscriptionId(subscriptionId)
-            , QueueIdNumber(queueIdNumber)
-            , IsFifo(isFifo)
-            , TabletId(tabletId)
-        {}
-        ui64 SubscriptionId;
-        ui64 QueueIdNumber;
-        bool IsFifo;
-        std::optional<ui64> TabletId;
-    };
-
-    struct TEvNodeTrackerUnsubscribeRequest
-        : public NActors::TEventLocal<TEvNodeTrackerUnsubscribeRequest, EvNodeTrackerUnsubscribeRequest>
-    {
-        TEvNodeTrackerUnsubscribeRequest(ui64 subscriptionId)
-            : SubscriptionId(subscriptionId)
-        {}
-        ui64 SubscriptionId;
-    };
-
-    struct TEvNodeTrackerSubscriptionStatus : public NActors::TEventLocal<TEvNodeTrackerSubscriptionStatus, EvNodeTrackerSubscriptionStatus> {
-        TEvNodeTrackerSubscriptionStatus(ui64 subscriptionId, ui32 nodeId, bool disconnected=false)
-            : SubscriptionId(subscriptionId)
-            , NodeId(nodeId)
-            , Disconnected(disconnected)
-        {}
-        ui64 SubscriptionId;
-        ui32 NodeId;
-        bool Disconnected;
     };
 };
 

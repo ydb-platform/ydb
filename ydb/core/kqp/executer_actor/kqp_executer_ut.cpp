@@ -2,18 +2,27 @@
 
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/control.h>
+#include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/simple/current_query_stats.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/executer_actor/kqp_planner.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/protos/kqp_stats.pb.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/actors/test_runtime.h>
+#include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/tx/columnshard/common/portion.h>
 #include <ydb/core/tx/datashard/datashard_failpoints.h>
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status_codes.h>
+
+#include <library/cpp/json/json_reader.h>
+#include <array>
 
 namespace NKikimr::NKqp {
 
@@ -915,6 +924,258 @@ TDqComputeActorStats MakeReport(ui64 taskId, ui64 cpu, ui64 memory, ui64 tableBy
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ScanStatsReachPlanInput, SimpleReader) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        const TString reader = SimpleReader ? "SIMPLE" : "TRIVIAL";
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName(reader);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableColumnShardStats(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        kikimr.RunCall([&] {
+            auto session = client.CreateSession().GetValueSync().GetSession();
+            const auto create = session.ExecuteSchemeQuery(R"(
+                CREATE TABLE `/Root/CheckStats` (
+                    id Uint64 NOT NULL, data Uint64, PRIMARY KEY (id)
+                ) PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+            )").GetValueSync();
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+            const auto write = db.ExecuteQuery("UPSERT INTO `/Root/CheckStats` (id, data) VALUES (1u, 42u), (2u, 45u);",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+            return true;
+        });
+
+        const TString query = "SELECT id, data FROM `/Root/CheckStats`;";
+        TDqExecutionStats snapshot;
+        const auto observer = runtime.AddObserver<TEvKqpExecuter::TEvTxResponse>([&](auto& ev) {
+            const auto& stats = ev->Get()->Record.GetResponse().GetResult().GetStats();
+            if (stats.TxPlansWithStatsSize() && stats.StagesSize()) {
+                snapshot.CopyFrom(stats);
+            }
+        });
+        const auto verify = [&](bool profile) {
+            ui32 matchingStages = 0;
+            for (const auto& stage : snapshot.GetStages()) {
+                NKqpProto::TKqpStageExtraStats extra;
+                stage.GetExtra().UnpackTo(&extra);
+                bool readsTable = false;
+                for (const auto& table : stage.GetTables()) {
+                    readsTable |= table.GetTablePath() == "/Root/CheckStats";
+                }
+                if (!readsTable) {
+                    UNIT_ASSERT(!extra.HasCsScanStats());
+                    continue;
+                }
+                UNIT_ASSERT_VALUES_EQUAL_C(extra.HasCsScanStats(), profile, snapshot.DebugString());
+                ui64 calls = 0;
+                for (const auto& meta : extra.GetCsScanStats().GetMetasteps()) {
+                    for (const auto& step : meta.GetSteps()) {
+                        calls += step.GetCalls();
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(calls > 0, profile);
+                UNIT_ASSERT(!stage.GetStageGuid().empty());
+                for (const auto& text : snapshot.GetTxPlansWithStats()) {
+                    if (text.empty()) {
+                        continue;
+                    }
+                    NJson::TJsonValue plan;
+                    UNIT_ASSERT(NJson::ReadJsonTree(text, &plan, true));
+                    const auto node = FindPlanNodeByKv(plan, "StageGuid", stage.GetStageGuid());
+                    if (node.IsDefined()) {
+                        UNIT_ASSERT_C(node.GetValueByPath("Stats.PhysicalStageId"), text);
+                        UNIT_ASSERT_VALUES_EQUAL(node["Stats"]["PhysicalStageId"].GetIntegerSafe(), stage.GetStageId());
+                        UNIT_ASSERT_VALUES_EQUAL_C(node["Stats"].Has("CsScanStats"), profile, text);
+                        if (profile) {
+                            ui64 renderedCalls = 0;
+                            for (const auto& meta : node["Stats"]["CsScanStats"]["Metasteps"].GetArraySafe()) {
+                                for (const auto& step : meta["Steps"].GetArraySafe()) {
+                                    renderedCalls += step["Calls"].GetUIntegerSafe();
+                                }
+                            }
+                            UNIT_ASSERT_VALUES_EQUAL(renderedCalls, calls);
+                        }
+                        ++matchingStages;
+                    }
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(matchingStages, 1, snapshot.DebugString());
+            snapshot.Clear();
+        };
+        for (const bool profile : {false, true}) {
+            const auto result = kikimr.RunCall([&] {
+                NYdb::NQuery::TExecuteQuerySettings options;
+                options.StatsMode(profile ? NYdb::NQuery::EStatsMode::Profile : NYdb::NQuery::EStatsMode::Full);
+                return db.ExecuteQuery("SELECT data FROM `/Root/CheckStats` WHERE id = 1u;", NYdb::NQuery::TTxControl::NoTx(), options).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 1);
+            verify(profile);
+            UNIT_ASSERT(result.GetStats() && result.GetStats()->GetPlan());
+            const auto text = *result.GetStats()->GetPlan();
+            NJson::TJsonValue plan;
+            UNIT_ASSERT(NJson::ReadJsonTree(text, &plan, true));
+            const auto scans = FindPlanNodes(plan["Plan"], "CsScanStats");
+            UNIT_ASSERT_VALUES_EQUAL_C(scans.size(), profile ? 1u : 0u, text);
+            if (profile) {
+                const auto scan = FindPlanNodeByKv(scans.front()["Metasteps"], "Name", "PK_FILTER");
+                UNIT_ASSERT_C(scan.IsDefined(), text);
+                const auto predicate = FindPlanNodeByKv(scan["Steps"], "Name", "PREDICATE");
+                UNIT_ASSERT_C(predicate.IsDefined(), text);
+                UNIT_ASSERT_VALUES_EQUAL_C(predicate["Details"]["Columns"][0].GetStringSafe(), "id", text);
+                UNIT_ASSERT_C(!predicate["Details"].Has("Predicate"), text);
+            }
+        }
+        kikimr.RunCall([&] {
+            TStreamExecScanQuerySettings options;
+            options.CollectQueryStats(ECollectQueryStatsMode::Profile);
+            auto it = client.StreamExecuteScanQuery(query, options).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(CollectStreamResult(it).RowsCount, 2);
+            return true;
+        });
+        verify(true);
+    }
+
+    Y_UNIT_TEST(CsScanColumnNamesUseStageSchema) {
+        NActors::TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        NKqpProto::TKqpPhyTx tx;
+        tx.SetType(NKqpProto::TKqpPhyTx::TYPE_GENERIC);
+        for (ui64 version : {1u, 2u}) {
+            tx.AddStages();
+            auto* table = tx.AddTables();
+            table->MutableId()->SetTableId(42);
+            table->MutableId()->SetVersion(version);
+            auto* column = (*table->MutableColumns())[1].MutableId();
+            column->SetId(1);
+            column->SetName(version == 1 ? "before" : "after");
+        }
+        TVector<IKqpGateway::TPhysicalTxData> transactions;
+        transactions.emplace_back(std::make_shared<TKqpPhyTxHolder>(nullptr, &tx, nullptr, nullptr), nullptr);
+        const NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+        TKqpTasksGraph graph("/Root", transactions, nullptr, {}, aggregation, nullptr, {}, nullptr, false);
+        for (ui32 i = 0; i < tx.StagesSize(); ++i) {
+            graph.GetStageInfo(graph.MakeStageId(0, i)).Meta.TableId = MakeTableId(tx.GetTables(i).GetId());
+        }
+        auto info = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TColumnTableInfo>();
+        auto* shardingKey = info->Description.MutableSchema()->AddColumns();
+        shardingKey->SetId(2);
+        shardingKey->SetName("sharding_key");
+        graph.GetStageInfo(graph.MakeStageId(0, 1)).Meta.ColumnTableInfoPtr = info;
+
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE, &graph, nullptr, 0);
+        stats.Prepare();
+        const auto makeResolver = stats.GetColumnResolverFactory();
+        const auto first = makeResolver(0);
+        const auto second = makeResolver(1);
+        UNIT_ASSERT_VALUES_EQUAL(first(1), "before");
+        UNIT_ASSERT_VALUES_EQUAL(second(1), "after");
+        UNIT_ASSERT(first(2).empty());
+        UNIT_ASSERT_VALUES_EQUAL(second(2), "sharding_key");
+        UNIT_ASSERT_VALUES_EQUAL(second(NOlap::NPortion::TSpecialColumns::SPEC_COL_DELETE_FLAG_INDEX), "_yql_delete_flag");
+    }
+
+    Y_UNIT_TEST(ProfileExportsColumnShardScanStats) {
+        NActors::TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        std::array<NKqpProto::TKqpPhyTx, 2> txProtos;
+        TVector<IKqpGateway::TPhysicalTxData> transactions;
+        for (auto& tx : txProtos) {
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_GENERIC);
+            tx.AddStages()->SetStageGuid(TStringBuilder() << "scan-" << transactions.size());
+            transactions.emplace_back(std::make_shared<TKqpPhyTxHolder>(nullptr, &tx, nullptr, nullptr), nullptr);
+        }
+        const NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+        TKqpTasksGraph graph("/Root", transactions, nullptr, {}, aggregation, nullptr, {}, nullptr, false);
+        graph.GetMeta().UserRequestContext = MakeIntrusive<TUserRequestContext>();
+        auto table = MakeIntrusive<TTableConstInfo>("/Root/Table");
+        table->TableKind = ETableKind::Olap;
+        for (size_t txIdx = 0; txIdx < transactions.size(); ++txIdx) {
+            auto& stage = graph.GetStageInfo(graph.MakeStageId(txIdx, 0));
+            stage.Meta.TablePath = table->Path;
+            stage.Meta.TableKind = table->TableKind;
+            stage.Meta.TableConstInfo = table;
+            auto& task = graph.AddTask(stage);
+            task.Meta.ScanTask = true;
+            task.Meta.Reads.ConstructInPlace();
+
+            const auto* serialized = graph.ArenaSerializeTaskToProto(task, false);
+            UNIT_ASSERT_VALUES_EQUAL(serialized->GetStageId(), stage.Id.StageId);
+        }
+
+        const auto makeDelta = [](ui64 calls) {
+            NColumnShard::TScanStats delta;
+            auto& metastep = *delta.AddMetasteps();
+            metastep.SetKind(NColumnShard::PREPARE_SOURCE);
+            metastep.SetCalls(calls);
+            auto& step = *metastep.AddSteps();
+            step.SetName("INITIALIZE_SOURCE");
+            step.SetCalls(calls);
+            return delta;
+        };
+
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE, &graph, nullptr, 0);
+        stats.Prepare();
+        stats.AddNodeShardsCount(1, 1, 3);
+        const auto checkExport = [&](ui64 firstCalls, ui64 secondCalls) {
+            TDqExecutionStats result;
+            runtime.RunCall([&] {
+                stats.ExportExecStats(result);
+                return true;
+            });
+            UNIT_ASSERT_VALUES_EQUAL(result.StagesSize(), 2);
+            const auto text = AddExecStatsToTxPlan(R"({"Plans":[{"StageGuid":"scan-0"},{"StageGuid":"scan-1"}]})", result, true,
+                                                   stats.GetColumnResolverFactory());
+            NJson::TJsonValue plan;
+            UNIT_ASSERT(NJson::ReadJsonTree(text, &plan, true));
+            for (const auto& stage : result.GetStages()) {
+                const auto expectedCalls = stage.GetStageId() == 0 ? firstCalls : secondCalls;
+                const auto& json = plan["Plans"][stage.GetStageId()]["Stats"];
+                UNIT_ASSERT_VALUES_EQUAL_C(json.Has("CsScanStats"), expectedCalls != 0, text);
+                NKqpProto::TKqpStageExtraStats extra;
+                if (stage.HasExtra()) {
+                    UNIT_ASSERT(stage.GetExtra().UnpackTo(&extra));
+                }
+                UNIT_ASSERT_VALUES_EQUAL(extra.NodeStatsSize(), stage.GetStageId() == 1 ? 1 : 0);
+                if (stage.GetStageId() == 1) {
+                    UNIT_ASSERT_VALUES_EQUAL(extra.GetNodeStats(0).GetNodeId(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(extra.GetNodeStats(0).GetShardsCount(), 3);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(extra.HasCsScanStats(), expectedCalls != 0);
+                if (expectedCalls) {
+                    UNIT_ASSERT_VALUES_EQUAL(json["CsScanStats"]["SourcesCount"].GetUIntegerSafe(), expectedCalls);
+                    UNIT_ASSERT_VALUES_EQUAL(extra.GetCsScanStats().MetastepsSize(), 1);
+                    const auto& metastep = extra.GetCsScanStats().GetMetasteps(0);
+                    UNIT_ASSERT(metastep.GetKind() == NColumnShard::PREPARE_SOURCE);
+                    UNIT_ASSERT_VALUES_EQUAL(metastep.StepsSize(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(metastep.GetSteps(0).GetCalls(), expectedCalls);
+                }
+            }
+        };
+
+        // Fetcher deltas may arrive before the first compute actor report.
+        const auto firstStage = graph.MakeStageId(0, 0).StageId;
+        const auto secondStage = graph.MakeStageId(1, 0).StageId;
+        UNIT_ASSERT_UNEQUAL(firstStage, secondStage);
+        stats.AddCsScanStats(firstStage, {});
+        stats.AddCsScanStats(secondStage + 1, makeDelta(100));
+        stats.AddCsScanStats(secondStage, makeDelta(2));
+        stats.AddCsScanStats(secondStage, makeDelta(7));
+        checkExport(0, 9);
+        stats.AddCsScanStats(firstStage, makeDelta(11));
+        stats.AddCsScanStats(secondStage, makeDelta(5));
+        checkExport(11, 14);
+        checkExport(11, 14);
+
+        TQueryExecutionStats full(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL, &graph, nullptr, 0);
+        full.Prepare();
+        full.AddCsScanStats(secondStage, makeDelta(5));
+        UNIT_ASSERT(!full.StageStats.at(secondStage).CsScanStats);
     }
 
     Y_UNIT_TEST(UpdateTotalsFromPartialReports) {

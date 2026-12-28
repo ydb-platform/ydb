@@ -27,6 +27,10 @@ public:
         return true;
     }
 
+    static constexpr bool BypassQueueAttributesCache() {
+        return true;
+    }
+
     TTagQueueActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb)
         : TActionActor(sourceSqsRequest, EAction::TagQueue, std::move(cb))
     {
@@ -34,8 +38,6 @@ public:
         for (const auto& t : Request().tags()) {
             map.emplace(t.GetKey(), t.GetValue());
         }
-
-        IsCloudEventsEnabled_ = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
     }
 
 private:
@@ -63,6 +65,7 @@ private:
 
     void DoAction() override {
         Become(&TThis::StateFunc);
+        IsCloudEventsEnabled_ = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
         TExecutorBuilder builder(SelfId(), RequestId_);
 
         if (IsCloudEventsEnabled_) {
@@ -167,7 +170,7 @@ private:
 private:
     NJson::TJsonMap Tags_;
     TString TagsJson_;
-    bool IsCloudEventsEnabled_;
+    bool IsCloudEventsEnabled_ = false;
     TString CustomQueueName_ = "";
 };
 

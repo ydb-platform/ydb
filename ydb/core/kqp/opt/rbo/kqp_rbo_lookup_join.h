@@ -4,6 +4,8 @@
 
 namespace NKikimr::NKqp {
 
+std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, TUdfDeterminism& udfs, bool& supported);
+
 // A table which a lookup join probes instead of the right side read: the read table itself, or the main
 // table or an index the read is redirected to.
 struct TLookupJoinTarget {

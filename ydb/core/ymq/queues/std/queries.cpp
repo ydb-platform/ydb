@@ -244,7 +244,6 @@ SELECT
     CustomQueueName,
     DlqName,
     FolderId,
-    MasterTabletId,
     Version,
     Shards,
     TablesFormat

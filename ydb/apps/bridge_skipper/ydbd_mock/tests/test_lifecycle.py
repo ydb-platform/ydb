@@ -60,15 +60,21 @@ class RegistryTest(unittest.TestCase):
 
     def test_metadata_persists_and_older_details_are_ignored(self):
         with tempfile.TemporaryDirectory() as root:
-            replica = Replica(2, root + "/replica.json")
+            path = root + "/replica.json"
+            replica = Replica(2, path)
             detail = model.derive_metadata(replica.state)
             detail.pending_pile_operation = {"kind": "REMOVE", "pile_name": "pile2", "pile_index": 1,
                                              "operation_id": 1, "error_reason": "retrying"}
             self.assertTrue(replica.install(detail))
-            loaded = Replica(2, root + "/replica.json")
+            loaded = Replica(2, path)
             self.assertTrue(loaded.load())
             self.assertEqual(loaded.state, detail)
             self.assertFalse(loaded.install(model.initial_state(2)))
+            self.assertEqual(loaded.state, detail)
+
+            reloaded = Replica(2, path)
+            self.assertTrue(reloaded.load())
+            self.assertEqual(reloaded.state, detail)
 
 
 class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):

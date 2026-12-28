@@ -16,6 +16,10 @@ public:
         return true;
     }
 
+    static constexpr bool BypassQueueAttributesCache() {
+        return true;
+    }
+
     TDeleteQueueActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb)
         : TActionActor(sourceSqsRequest, EAction::DeleteQueue, std::move(cb))
     {

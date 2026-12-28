@@ -102,6 +102,7 @@ JOIN_SRCS(
 )
 
 PEERDIR(
+    ydb/core/kqp/common/udf_determinism
     ydb/core/kqp/opt/peephole
     ydb/core/kqp/opt/physical
     ydb/core/kqp/opt/cbo

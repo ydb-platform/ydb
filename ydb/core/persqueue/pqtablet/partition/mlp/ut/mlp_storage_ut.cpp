@@ -5139,6 +5139,180 @@ Y_UNIT_TEST(GetMessageCountInQueueWithLockedHeadAndUnreadTail) {
     UNIT_ASSERT_VALUES_EQUAL(GetMessageCountInQueue(storage, partitionEndOffset), uncommitted + unreadTail);
 }
 
+Y_UNIT_TEST(GetReadyMessageCountStd) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = false});
+    const TInstant now = timeProvider->Now();
+
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(storage.GetLastOffset()), 0);
+    storage.AddMessage(0, false, 0, now);
+    storage.AddMessage(1, true, 1, now);
+    storage.AddMessage(2, true, 1, now);
+    storage.AddMessage(3, false, 0, now, TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset()), 3, "The delayed message is not ready");
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset() + 100), 3 + 75, "A quarter of the messages is delayed");
+
+    TStorage::TPosition position;
+    UNIT_ASSERT(storage.Next(now + TDuration::Hours(1), position));
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset()), 2, "The locked message is not ready");
+
+    timeProvider->Tick(TDuration::Seconds(7));
+    storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset()), 3, "The delay has expired");
+}
+
+Y_UNIT_TEST(GetReadyMessageCountFifo) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = true});
+    const TInstant now = timeProvider->Now();
+
+    storage.AddMessage(0, true, 1, now);
+    storage.AddMessage(1, true, 1, now);
+    storage.AddMessage(2, true, 1, now);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset()), 1, "Only the head of the group is ready");
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset() + 100), 1, "Messages that are not fetched yet may belong to locked groups");
+
+    // The delayed head blocks its group.
+    storage.AddMessage(3, true, 2, now, TDuration::Seconds(5));
+    storage.AddMessage(4, true, 2, now);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(storage.GetLastOffset()), 1);
+
+    TStorage::TPosition position;
+    auto message = storage.Next(now + TDuration::Hours(1), position);
+    UNIT_ASSERT(message);
+    UNIT_ASSERT_VALUES_EQUAL(message->Offset, 0);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset()), 0, "The locked head blocks its group");
+
+    UNIT_ASSERT(storage.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(storage.GetLastOffset()), 1);
+
+    timeProvider->Tick(TDuration::Seconds(7));
+    storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset()), 2, "The delay has expired");
+}
+
+Y_UNIT_TEST(GetReadyMessageCountNotFetched) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 4, .KeepMessageOrder = false});
+    const TInstant now = timeProvider->Now();
+
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(100), 100, "Nothing is fetched yet");
+
+    storage.AddMessage(0, false, 0, now);
+    storage.AddMessage(1, false, 0, now);
+    TStorage::TPosition position;
+    UNIT_ASSERT(storage.Next(now + TDuration::Hours(1), position));
+    UNIT_ASSERT(storage.Next(now + TDuration::Hours(1), position));
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(102), 100, "Locked inflight messages must not hide the lag");
+
+    storage.AddMessage(2, false, 0, now);
+    storage.AddMessage(3, false, 0, now);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetMetrics().InflightMessageCount, 4);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(104), 2, "There is no room to fetch more messages");
+}
+
+Y_UNIT_TEST(GetReadyMessageCountNotFetchedAllDelayed) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = false});
+
+    storage.AddMessage(0, false, 0, timeProvider->Now(), TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(101), 0);
+
+    timeProvider->Tick(TDuration::Seconds(7));
+    storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(101), 101);
+}
+
+void TestExpiredMessagesAreNotReady(bool keepMessageOrder, bool hasMessageGroup) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = keepMessageOrder});
+    storage.SetRetentionPeriod(TDuration::Seconds(5));
+    const TInstant now = timeProvider->Now();
+    const TInstant deadline = now + TDuration::Hours(1);
+
+    // The clock of the node that wrote messages 2 and 3 was behind.
+    storage.AddMessage(0, hasMessageGroup, 10, now);
+    storage.AddMessage(1, hasMessageGroup, 11, now + TDuration::Seconds(20));
+    storage.AddMessage(2, hasMessageGroup, 12, now + TDuration::Seconds(10));
+    storage.AddMessage(3, hasMessageGroup, 12, now + TDuration::Seconds(10));
+    storage.AddMessage(4, hasMessageGroup, 13, now + TDuration::Seconds(20));
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(5), keepMessageOrder && hasMessageGroup ? 4 : 5);
+
+    UNIT_ASSERT(storage.Commit(0) == EOperationResult::Success);
+    // Lock message 1, so that it holds the expired messages in the storage.
+    while (true) {
+        TStorage::TPosition position;
+        const auto message = storage.Next(deadline, position);
+        UNIT_ASSERT(message);
+        if (message->Offset == 1) {
+            break;
+        }
+        UNIT_ASSERT(storage.Unlock(message->Offset) == EOperationResult::Success);
+    }
+
+    timeProvider->Tick(TDuration::Seconds(16));
+    storage.Compact();
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetFirstOffset(), 1, storage.DebugString());
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(5), 1, storage.DebugString());
+
+    TStorage::TPosition position;
+    const auto message = storage.Next(deadline, position);
+    UNIT_ASSERT(message);
+    UNIT_ASSERT_VALUES_EQUAL(message->Offset, 4);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(5), 0, storage.DebugString());
+    UNIT_ASSERT(!storage.Next(deadline, position));
+}
+
+Y_UNIT_TEST(GetReadyMessageCountExpiredStd) {
+    TestExpiredMessagesAreNotReady(false, false);
+}
+
+Y_UNIT_TEST(GetReadyMessageCountExpiredStdWithGroups) {
+    TestExpiredMessagesAreNotReady(false, true);
+}
+
+Y_UNIT_TEST(GetReadyMessageCountExpiredFifo) {
+    TestExpiredMessagesAreNotReady(true, true);
+}
+
+Y_UNIT_TEST(GetReadyMessageCountExpiredFifoWithoutGroups) {
+    TestExpiredMessagesAreNotReady(true, false);
+}
+
+Y_UNIT_TEST(GetReadyMessageCountOffsetGap) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = false});
+    const TInstant now = timeProvider->Now();
+
+    // Offsets 1-98 do not exist, but it is not known until the next message is fetched.
+    storage.AddMessage(0, false, 0, now);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(100), 100);
+
+    storage.AddMessage(99, false, 0, now);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(100), 2, "The gap has no messages");
+}
+
+Y_UNIT_TEST(GetReadyMessageCountKafkaBatch) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = false});
+    const TInstant now = timeProvider->Now();
+    const TInstant deadline = now + TDuration::Hours(1);
+
+    // A batch is returned as one message, but until it is fetched each of its offsets is counted.
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(5), 5);
+    storage.AddMessage(0, false, 0, now, TDuration::Zero(), 4);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(4), 1, "The fetched batch is one message");
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(5), 1 + 1, "The batch with a single record is not fetched yet");
+    storage.AddMessage(4, false, 0, now, TDuration::Zero(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(5), 2);
+
+    TStorage::TPosition position;
+    UNIT_ASSERT(storage.Next(deadline, position));
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(5), 1);
+    UNIT_ASSERT(storage.Next(deadline, position));
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(5), 0);
+}
+
 Y_UNIT_TEST(RejectsTruncatedSerializedData) {
     auto makeStorage = [] {
         return TStorage(TIntrusivePtr<MockTimeProvider>(new MockTimeProvider()), {});

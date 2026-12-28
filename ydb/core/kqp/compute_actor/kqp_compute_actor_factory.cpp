@@ -6,7 +6,9 @@
 #include <ydb/core/kqp/node_service/kqp_node_state.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
 #include <ydb/core/kqp/rm_service/kqp_resource_estimation.h>
+#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/kqp/tracing/kqp_task_rendering.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
 
 #include <atomic>
 
@@ -125,6 +127,8 @@ public:
 
         memoryLimits.MemoryQuotaManager = std::move(args.TaskQuotaManager);
         memoryLimits.ChannelQuotaManager = std::move(args.ChannelQuotaManager);
+        memoryLimits.ArrowQuotaManager = std::move(args.ArrowQuotaManager);
+        memoryLimits.EnableArrowQuotedAllocator = NKikimr::GetArrowAllocator() == NMiniKQL::GetQuotedArrowMemoryPool();
 
         NYql::NDq::TComputeRuntimeSettings runtimeSettings;
 

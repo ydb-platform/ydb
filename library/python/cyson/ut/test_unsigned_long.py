@@ -222,3 +222,22 @@ def test_xor():
 
     with pytest.raises(TypeError):
         UN ^ 1.1
+
+
+@pytest.mark.parametrize('value', [0, 1, 256])
+def test_small_result_is_freed(value):
+    # A leaked result still has the right type and value
+    tracemalloc = pytest.importorskip('tracemalloc')
+    value = UInt(value)
+    count = 10000
+
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        for _ in range(count):
+            value + 0
+        after = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+
+    assert after - before < count

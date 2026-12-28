@@ -121,11 +121,8 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
         void IssueQueriesAndCheckIfDone() {
-            // Late replies and timeouts from the previous round must not bypass the delay.
-            if (RetryScheduled) {
-                return;
-            }
-            while (QueriesInFlight.size() < MaxQueriesInFlight && IssueQuery())
+            // Back off new queries only. A late reply can still complete the quorum.
+            while (!RetryScheduled && QueriesInFlight.size() < MaxQueriesInFlight && IssueQuery())
             {}
             if (QueriesInFlight.empty()) { // nothing more to do
                 ProcessResultAndFinish();
@@ -281,7 +278,7 @@ namespace NKikimr::NStorage {
                 Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(TGroupId::FromValue(GroupId),
                     result->GetGroupGeneration(), *result));
                 PassAway();
-            } else {
+            } else if (!RetryScheduled) {
                 // No peer may host a VDisk of this group. Avoid polling all static nodes
                 // at network speed while waiting for the controller to recover.
                 RetryScheduled = true;

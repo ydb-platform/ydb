@@ -5337,7 +5337,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         runtime.Stop();
     }
 
-    void CheckGroupResolverReplies(bool duplicateIds) {
+    enum class EResolverReply { DuplicateIds, MismatchedGroup, LateQuorum };
+
+    void CheckGroupResolverReplies(EResolverReply scenario) {
         TTestActorSystem runtime(1);
         runtime.Start();
         const auto edge = runtime.AllocateEdgeActor(1);
@@ -5353,14 +5355,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         nodes->emplace_back().NodeId = 1;
         runtime.Send(IEventHandle::Create(resolverId, nameservice, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)), 1);
 
-        auto reply = [&](std::optional<ui32> payloadGroupId) {
+        auto reply = [&](std::optional<ui32> payloadGroupId, TDuration delay = TDuration::Zero()) {
             auto query = runtime.WaitForEdgeActorEvent({edge});
             UNIT_ASSERT_VALUES_EQUAL(query->GetTypeRewrite(), TEvNodeWardenQueryGroupInfo::EventType);
             UNIT_ASSERT_VALUES_EQUAL(query->Get<TEvNodeWardenQueryGroupInfo>()->Record.GetGroupId(), groupId);
 
             auto* response = NActors::NewEvent<TEvNodeWardenGroupInfo>();
             response->Record.AddStartedGroupIds(groupId);
-            if (duplicateIds) {
+            if (scenario == EResolverReply::DuplicateIds) {
                 response->Record.AddStartedGroupIds(groupId);
             }
             if (payloadGroupId) {
@@ -5373,17 +5375,23 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 location->SetPDiskID(1);
                 location->SetVDiskSlotID(0);
             }
-            runtime.Send(IEventHandle::Create(query->Sender, edge, response, 0, query->Cookie), 1);
+            runtime.Schedule(delay, IEventHandle::Create(query->Sender, edge, response, 0, query->Cookie), nullptr, 1);
+            return runtime.GetClock() + delay;
         };
 
-        if (duplicateIds) {
+        if (scenario == EResolverReply::DuplicateIds) {
             reply(std::nullopt);
-        } else {
+        } else if (scenario == EResolverReply::MismatchedGroup) {
             reply(groupId + 1);
         }
-        reply(groupId);
+        // The only reply arrives after the 3s query timeout, before the 100ms retry.
+        const auto delay = scenario == EResolverReply::LateQuorum ? TDuration::MilliSeconds(3050) : TDuration::Zero();
+        const auto replyAt = reply(groupId, delay);
 
         const auto update = runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvUpdateGroupInfo>(edge, false);
+        if (scenario == EResolverReply::LateQuorum) {
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GetClock(), replyAt);
+        }
         UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupId.GetRawId(), groupId);
         UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupGeneration, 1);
         UNIT_ASSERT(update->Get()->GroupInfo);
@@ -5392,11 +5400,15 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
     }
 
     Y_UNIT_TEST(GroupResolverIgnoresDuplicateStartedGroupIds) {
-        CheckGroupResolverReplies(true);
+        CheckGroupResolverReplies(EResolverReply::DuplicateIds);
     }
 
     Y_UNIT_TEST(GroupResolverIgnoresMismatchedGroupInfo) {
-        CheckGroupResolverReplies(false);
+        CheckGroupResolverReplies(EResolverReply::MismatchedGroup);
+    }
+
+    Y_UNIT_TEST(GroupResolverAcceptsLateQuorumDuringBackoff) {
+        CheckGroupResolverReplies(EResolverReply::LateQuorum);
     }
 
     Y_UNIT_TEST(TestUnknownStaticGroupPendingRequestsForwardedAfterConfig) {

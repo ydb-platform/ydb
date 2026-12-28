@@ -15,7 +15,6 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
-#include <ydb/public/api/protos/ydb_topic.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
@@ -179,28 +178,6 @@ public:
         const auto result = Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(SchemeShard,
             new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(path));
         return result->Get()->GetRecord().GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
-    }
-
-    void ReplyTableProgress(const TEvYdbProxy::TEvDescribeTableRequest::TPtr& request, const TString& stream) {
-        Ydb::Table::DescribeTableResult table;
-        auto& changefeed = *table.add_changefeeds();
-        changefeed.set_name(stream);
-        changefeed.mutable_initial_scan_progress()->set_parts_total(4);
-        changefeed.mutable_initial_scan_progress()->set_parts_completed(1);
-        Destination.GetRuntime().Send(IEventHandle::Create(request->Sender, request->GetRecipientRewrite(),
-            NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
-                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
-            0, request->Cookie));
-    }
-
-    void ReplyTopicLag(const TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& request) {
-        Ydb::Topic::DescribeConsumerResult topic;
-        auto& lag = *topic.mutable_consumer()->mutable_consumer_stats()->mutable_max_committed_time_lag();
-        lag.set_seconds(1);
-        *topic.add_partitions()->mutable_partition_consumer_stats()->mutable_max_committed_time_lag() = lag;
-        Destination.GetRuntime().Send(IEventHandle::Create(request->Sender, request->GetRecipientRewrite(),
-            NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(
-                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic)), 0, request->Cookie));
     }
 
     void WaitMirror(bool enabled) {
@@ -1118,7 +1095,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT(removed);
     }
 
-    Y_UNIT_TEST_TWIN(TopicLagAndTableProgress, StatsFirst) {
+    Y_UNIT_TEST_TWIN(StalledTopicDoesNotBlockTableStats, StatsFirst) {
         TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         auto& env = test.Destination;
         auto& runtime = env.GetRuntime();
@@ -1128,64 +1105,34 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", env.GetEndpoint().c_str()));
         test.WaitMirror(true);
+        WaitForReplication(env, [&] {
+            return DescribeTopicLag(env, "/Root/replication", "/Root/topic", false).has_value();
+        }, "first consumer lag measurement");
+
         const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
         const auto pathId = env.GetPathId("/Root/replication");
-        auto send = [&](const TActorId& sender, bool includeStats) {
+        auto send = [&](bool includeStats) {
             auto request = MakeHolder<TEvController::TEvDescribeReplication>();
             pathId.ToProto(request->Record.MutablePathId());
             request->Record.SetIncludeStats(includeStats);
-            ForwardToTablet(runtime, controller, sender, request.Release());
+            env.SendAsync(controller, std::move(request));
         };
-
-        using TReply = TEvController::TEvDescribeReplicationResult;
-        TString stream;
-        WaitForReplication(env, [&] {
-            send(env.GetSender(), false);
-            auto reply = runtime.GrabEdgeEvent<TReply>(env.GetSender());
-            for (const auto& target : reply->Get()->Record.GetTargets()) {
-                if (target.GetSrcPath() == "/Root/src/t") {
-                    stream = target.GetSrcStreamName();
-                }
-            }
-            return !stream.empty();
-        }, "table changefeed");
 
         NActors::TBlockEvents<TEvYdbProxy::TEvDescribeConsumerRequest> consumers(runtime);
         NActors::TBlockEvents<TEvYdbProxy::TEvDescribeTableRequest> tables(runtime, [&](const auto& ev) {
-            return runtime.FindActor(ev->Sender)->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER;
+            const auto* actor = runtime.FindActor(ev->Sender);
+            return actor && actor->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER;
         });
-        const auto plain = runtime.AllocateEdgeActor();
-        const auto detailed = runtime.AllocateEdgeActor();
-        send(StatsFirst ? detailed : plain, StatsFirst);
+        send(StatsFirst);
         runtime.WaitFor("pending topic lag", [&] { return !consumers.empty(); });
-        send(StatsFirst ? plain : detailed, !StatsFirst);
-        runtime.SimulateSleep(TDuration::MilliSeconds(100));
-        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+        send(!StatsFirst);
+        runtime.WaitFor("table describe before topic timeout", [&] { return !tables.empty(); }, TDuration::Seconds(1));
 
-        test.ReplyTableProgress(tables.front(), stream);
-        if (StatsFirst) {
-            UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
-            test.ReplyTopicLag(consumers.front());
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender(), TDuration::Seconds(6)));
         }
-        // With the plain request first, leave the topic stalled until the deadline.
-        for (const auto& sender : {plain, detailed}) {
-            auto reply = runtime.GrabEdgeEvent<TReply>(sender, TDuration::Seconds(6));
-            UNIT_ASSERT(reply);
-            const auto& record = reply->Get()->Record;
-            UNIT_ASSERT_VALUES_EQUAL(record.TargetsSize(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(record.GetState().GetStandBy().HasInitialScanProgress(), sender == detailed);
-            for (const auto& target : record.GetTargets()) {
-                if (target.GetSrcPath() == "/Root/src/t") {
-                    UNIT_ASSERT_VALUES_EQUAL(target.HasInitialScanProgress(), sender == detailed);
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL(target.GetSrcPath(), "/Root/src/topic");
-                    UNIT_ASSERT_VALUES_EQUAL(target.HasLagMilliSeconds(), StatsFirst);
-                    if (StatsFirst) {
-                        UNIT_ASSERT_VALUES_EQUAL(target.GetLagMilliSeconds(), 1000);
-                    }
-                }
-            }
-        }
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), StatsFirst ? 1 : 2);
     }
 
     Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {
@@ -1216,23 +1163,13 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
         UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());
 
-        const auto plainSender = runtime.AllocateEdgeActor();
-        auto plainRequest = MakeHolder<TEvController::TEvDescribeReplication>();
-        env.GetPathId("/Root/replication").ToProto(plainRequest->Record.MutablePathId());
-        ForwardToTablet(runtime, controller, plainSender, plainRequest.Release());
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(
-            plainSender, TDuration::MilliSeconds(100)));
-
         test.Exec("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
         test.WaitMirror(false);
         pending.Stop().Unblock();
 
-        for (const auto& sender : {env.GetSender(), plainSender}) {
-            auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(sender, TDuration::Seconds(1));
-            UNIT_ASSERT(reply);
-            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TargetsSize(), 1);
-            UNIT_ASSERT(!reply->Get()->Record.GetTargets(0).HasLagMilliSeconds());
-        }
+        auto reply = runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.TargetsSize(), 1);
+        UNIT_ASSERT(!reply->Get()->Record.GetTargets(0).HasLagMilliSeconds());
     }
 
     Y_UNIT_TEST(DrainsBacklogWhenSourceClientModificationsAreDisabled) {

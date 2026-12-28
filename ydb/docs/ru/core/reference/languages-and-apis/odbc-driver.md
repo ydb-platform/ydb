@@ -4,16 +4,16 @@
 
 ## Установка {#install}
 
-В Ubuntu и Windows скачайте пакет из [релиза 3.31.0](https://github.com/ydb-platform/ydb-cpp-sdk/releases/tag/v3.31.0) и выполните команды в каталоге загрузки.
+Для Ubuntu и Windows скачайте пакет `ydb-odbc` из [последнего релиза {{ ydb-short-name }} C++ SDK](https://github.com/ydb-platform/ydb-cpp-sdk/releases/latest) в пустой каталог. Выполните команды в этом каталоге.
 
 {% list tabs %}
 
 - Ubuntu 24.04 (amd64)
 
-  Установите [`ydb-odbc_3.31.0_amd64.deb`](https://github.com/ydb-platform/ydb-cpp-sdk/releases/download/v3.31.0/ydb-odbc_3.31.0_amd64.deb) и проверьте регистрацию драйвера в unixODBC.
+  Установите драйвер из пакета `.deb` и проверьте его регистрацию в unixODBC.
 
   ```bash
-  sudo apt install unixodbc ./ydb-odbc_3.31.0_amd64.deb
+  sudo apt install unixodbc ./ydb-odbc_*_amd64.deb
   odbcinst -q -d -n YDB
   ```
 
@@ -21,7 +21,7 @@
 
 - Windows (x64)
 
-  Откройте 64-разрядный PowerShell от имени администратора. Установите [`ydb-odbc.3.31.0.nupkg`](https://github.com/ydb-platform/ydb-cpp-sdk/releases/download/v3.31.0/ydb-odbc.3.31.0.nupkg) через [Chocolatey](https://chocolatey.org/install) и проверьте путь к `ydb-odbc.dll`.
+  Откройте 64-разрядный PowerShell от имени администратора. Установите пакет `.nupkg` через [Chocolatey](https://chocolatey.org/install) и проверьте путь к `ydb-odbc.dll`.
 
   ```powershell
   choco install ydb-odbc "--source=$PWD"

@@ -4,16 +4,16 @@ The {{ ydb-short-name }} driver lets applications run [YQL](../../yql/reference/
 
 ## Installation {#install}
 
-On Ubuntu and Windows, download the package from [release 3.31.0](https://github.com/ydb-platform/ydb-cpp-sdk/releases/tag/v3.31.0) and run the commands in the download directory.
+On Ubuntu and Windows, download the `ydb-odbc` package from the [latest {{ ydb-short-name }} C++ SDK release](https://github.com/ydb-platform/ydb-cpp-sdk/releases/latest) into an empty directory. Run the commands in that directory.
 
 {% list tabs %}
 
 - Ubuntu 24.04 (amd64)
 
-  Install [`ydb-odbc_3.31.0_amd64.deb`](https://github.com/ydb-platform/ydb-cpp-sdk/releases/download/v3.31.0/ydb-odbc_3.31.0_amd64.deb) and check the driver registration in unixODBC.
+  Install the driver from the `.deb` package and check its registration in unixODBC.
 
   ```bash
-  sudo apt install unixodbc ./ydb-odbc_3.31.0_amd64.deb
+  sudo apt install unixodbc ./ydb-odbc_*_amd64.deb
   odbcinst -q -d -n YDB
   ```
 
@@ -21,7 +21,7 @@ On Ubuntu and Windows, download the package from [release 3.31.0](https://github
 
 - Windows (x64)
 
-  Open 64-bit PowerShell as an administrator. Install [`ydb-odbc.3.31.0.nupkg`](https://github.com/ydb-platform/ydb-cpp-sdk/releases/download/v3.31.0/ydb-odbc.3.31.0.nupkg) with [Chocolatey](https://chocolatey.org/install) and check the registered path to `ydb-odbc.dll`.
+  Open 64-bit PowerShell as an administrator. Install the `.nupkg` package with [Chocolatey](https://chocolatey.org/install) and check the registered path to `ydb-odbc.dll`.
 
   ```powershell
   choco install ydb-odbc "--source=$PWD"

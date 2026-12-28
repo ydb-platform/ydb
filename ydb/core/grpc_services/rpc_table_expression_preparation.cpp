@@ -10,8 +10,12 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/ydb_convert/table_description.h>
+#include <ydb/library/actors/core/log.h>
+#include <ydb/library/services/services.pb.h>
 
 #include <util/generic/algorithm.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
 namespace NKikimr::NGRpcService {
 namespace {
@@ -105,6 +109,24 @@ private:
         ValidationDatabase,
     };
 
+    static TStringBuf SchemaLookupName(ESchemaLookup purpose) {
+        switch (purpose) {
+            case ESchemaLookup::AlterTable:
+                return "AlterTable";
+            case ESchemaLookup::CreateDirectory:
+                return "CreateDirectory";
+            case ESchemaLookup::ValidationDatabase:
+                return "ValidationDatabase";
+        }
+        return "Unknown";
+    }
+
+    void LogSchemaLookupFailure(ESchemaLookup purpose, TNavigate::EStatus status, TStringBuf reason) const {
+        YDB_LOG_WARN("Column expression preparation schema lookup failed",
+            {"actor", SelfId()}, {"database", Database}, {"purpose", SchemaLookupName(purpose)},
+            {"status", static_cast<int>(status)}, {"reason", reason});
+    }
+
     STFUNC(StateWork) {
         const auto& ctx = TActivationContext::AsActorContext();
         auto step = Validation.Handle(ctx, *ev);
@@ -184,8 +206,9 @@ private:
         SendSchemaLookup(std::move(navigate), ESchemaLookup::CreateDirectory);
     }
 
-    void RequestValidationDatabase(const TNavigate::TEntry& source) {
+    void RequestValidationDatabase(const TNavigate::TEntry& source, ESchemaLookup purpose) {
         if (!source.DomainInfo) {
+            LogSchemaLookupFailure(purpose, source.Status, "Missing domain information");
             return Finish(StatusIds::UNAVAILABLE, "Database information is unavailable for column expression validation");
         }
 
@@ -217,11 +240,12 @@ private:
         for (const auto& entry : entries) {
             switch (entry.Status) {
                 case TNavigate::EStatus::Ok:
-                    return RequestValidationDatabase(entry);
+                    return RequestValidationDatabase(entry, ESchemaLookup::CreateDirectory);
                 case TNavigate::EStatus::PathErrorUnknown:
                     continue;
                 case TNavigate::EStatus::LookupError:
                 case TNavigate::EStatus::RedirectLookupError:
+                    LogSchemaLookupFailure(ESchemaLookup::CreateDirectory, entry.Status, "Lookup error");
                     return Finish(StatusIds::UNAVAILABLE, "Cannot load the table directory for validation");
                 default:
                     return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
@@ -232,6 +256,8 @@ private:
 
     void HandleValidationDatabase(const TNavigate::TEntry& entry) {
         if (entry.Status != TNavigate::EStatus::Ok || entry.Path.empty()) {
+            LogSchemaLookupFailure(ESchemaLookup::ValidationDatabase, entry.Status,
+                entry.Status == TNavigate::EStatus::Ok ? "Missing database path" : "Lookup error");
             return Finish(StatusIds::UNAVAILABLE, "Cannot resolve the database for column expression validation");
         }
         Database = NKikimr::CanonizePath(entry.Path);
@@ -246,6 +272,7 @@ private:
                 return Finish(StatusIds::UNAUTHORIZED, "Access denied to table schema");
             case TNavigate::EStatus::LookupError:
             case TNavigate::EStatus::RedirectLookupError:
+                LogSchemaLookupFailure(ESchemaLookup::AlterTable, entry.Status, "Lookup error");
                 return Finish(StatusIds::UNAVAILABLE, "Cannot load the table schema for validation");
             default:
                 return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table for column expression validation");
@@ -256,6 +283,7 @@ private:
             return Finish(StatusIds::UNSUPPORTED, "Column expressions are supported only in row tables");
         }
         if (!tableId.SchemaVersion) {
+            LogSchemaLookupFailure(ESchemaLookup::AlterTable, entry.Status, "Missing schema version");
             return Finish(StatusIds::UNAVAILABLE, "Table schema version is unavailable");
         }
 
@@ -270,7 +298,7 @@ private:
         // Reject concurrent schema changes so the expression is applied against the schema we validated.
         NKqp::NSchemeHelpers::SetAlterTableVersionGuard(MutableModifyScheme(), tableId.PathId, tableId.SchemaVersion);
         if (Database.empty()) {
-            return RequestValidationDatabase(entry);
+            return RequestValidationDatabase(entry, ESchemaLookup::AlterTable);
         }
         StartValidation();
     }
@@ -304,8 +332,17 @@ private:
         }
 
         if (!RetriedViaBoard && failure.IsLocalKqpUnavailable() && failure.Route->Origin != TValidationClient::ERouteOrigin::Board) {
+            YDB_LOG_DEBUG("Local KQP unavailable for column expression validation, retrying via board",
+                {"actor", SelfId()}, {"database", Database}, {"attempt", failure.Cookie},
+                {"node", failure.Route->NodeId}, {"failure", static_cast<int>(failure.Kind)});
             RetriedViaBoard = true;
             return StartValidation(TValidationClient::ERouteMode::BoardOnly);
+        }
+
+        if (failure.Status == StatusIds::UNAVAILABLE) {
+            YDB_LOG_WARN("KQP unavailable for column expression validation",
+                {"actor", SelfId()}, {"database", Database}, {"attempt", failure.Cookie},
+                {"node", failure.Route ? failure.Route->NodeId : 0}, {"failure", static_cast<int>(failure.Kind)});
         }
 
         switch (failure.Kind) {
@@ -337,6 +374,10 @@ private:
 
     void HandleUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
         if (ev->Get()->SourceType == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
+            YDB_LOG_WARN("Column expression preparation schema lookup was undelivered",
+                {"actor", SelfId()}, {"database", Database},
+                {"purpose", SchemaLookupName(static_cast<ESchemaLookup>(ev->Cookie))},
+                {"reason", static_cast<int>(ev->Get()->Reason)});
             Finish(StatusIds::UNAVAILABLE, "Cannot request the table schema for validation");
         }
     }
@@ -350,6 +391,9 @@ private:
     }
 
     void HandleTimeout() {
+        YDB_LOG_WARN("Column expression preparation timed out",
+            {"actor", SelfId()}, {"database", Database.empty() ? Proposal->Record.GetDatabaseName() : Database},
+            {"attempt", ValidationCookie}, {"deadline", Deadline});
         Finish(StatusIds::TIMEOUT, "Column expression validation timed out");
     }
 

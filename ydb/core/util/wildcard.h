@@ -11,14 +11,13 @@ inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullM
     size_t wldSize = wildcard.size();
     size_t starPatternPos = TStringBuf::npos;
     size_t starSourcePos = 0;
-    while (true) {
-        if (wldPos == wldSize) {
-            if (!fullMatch || srcPos == srcSize) {
-                return true;
-            }
-        } else if (wildcard[wldPos] == '*') {
+    while (wldPos < wldSize) {
+        if (wildcard[wldPos] == '*') {
             ++wldPos;
             if (fullMatch) {
+                if (wldPos == wldSize) {
+                    return true;
+                }
                 starPatternPos = wldPos;
                 starSourcePos = srcPos;
                 continue;
@@ -38,18 +37,27 @@ inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullM
             }
             srcPos = partFound + part.size();
             continue;
-        } else if (srcPos < srcSize && (wildcard[wldPos] == '?' || source[srcPos] == wildcard[wldPos])) {
+        }
+        if (srcPos < srcSize && (wildcard[wldPos] == '?' || source[srcPos] == wildcard[wldPos])) {
             ++srcPos;
             ++wldPos;
+            if (!fullMatch || wldPos < wldSize) {
+                continue;
+            }
+            // A finished pattern must also consume the whole source in full-match mode.
+            if (srcPos == srcSize) {
+                return true;
+            }
+        }
+        if (fullMatch && starPatternPos != TStringBuf::npos && starSourcePos < srcSize) {
+            // Retry after the last '*' with one more source character consumed by it.
+            wldPos = starPatternPos;
+            srcPos = ++starSourcePos;
             continue;
         }
-        if (!fullMatch || starPatternPos == TStringBuf::npos || starSourcePos == srcSize) {
-            return false;
-        }
-        // Retry after the last '*' with one more source character consumed by it.
-        wldPos = starPatternPos;
-        srcPos = ++starSourcePos;
+        return false;
     }
+    return !fullMatch || srcPos == srcSize;
 }
 
 inline bool IsMatchesWildcards(TStringBuf source, TStringBuf wildcards) {

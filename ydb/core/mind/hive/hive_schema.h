@@ -39,6 +39,7 @@ struct TSchemeIds {
         ResourceOvercommitment,
         TabletOwnersSynced,
         LastReassignStatus,
+        ActiveMigrationFilter,
     };
 };
 

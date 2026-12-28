@@ -252,6 +252,7 @@ protected:
     friend class TTxUpdateTabletStatus;
     friend class TTxUpdateTabletMetrics;
     friend class TTxSeizeTablets;
+    friend class TTxInitMigration;
     friend class TTxSeizeTabletsReply;
     friend class TTxReleaseTablets;
     friend class TTxReleaseTabletsReply;
@@ -319,7 +320,7 @@ protected:
     TTabletInfo* FindStartingBootAttempt(ui64 bootAttemptId);
     ITransaction* CreateInitScheme();
     ITransaction* CreateAdoptTablet(NKikimrHive::TEvAdoptTablet &rec, const TActorId &sender, const ui64 cookie);
-    ITransaction* CreateCreateTablet(NKikimrHive::TEvCreateTablet rec, const TActorId& sender, const ui64 cookie);
+    ITransaction* CreateCreateTablet(NKikimrHive::TEvCreateTablet rec, const TActorId& sender, ui64 cookie, TTabletId expectedTabletId = 0);
     ITransaction* CreateLoadEverything();
     ITransaction* CreateRegisterNode(const TActorId& local, NKikimrLocal::TEvRegisterNode rec);
     ITransaction* CreateStatus(const TActorId& local, NKikimrLocal::TEvStatus rec);
@@ -375,7 +376,8 @@ protected:
     ITransaction* CreateProcessPendingOperations();
     ITransaction* CreateProcessBootQueue();
     ITransaction* CreateSeizeTablets(TEvHive::TEvSeizeTablets::TPtr event);
-    ITransaction* CreateSeizeTabletsReply(TEvHive::TEvSeizeTabletsReply::TPtr event);
+    ITransaction* CreateInitMigration(TEvHive::TEvInitMigration::TPtr event);
+    ITransaction* CreateSeizeTabletsReply(TEvHive::TEvSeizeTabletsReply::TPtr event, bool fromRootPipe);
     ITransaction* CreateReleaseTablets(TEvHive::TEvReleaseTablets::TPtr event);
     ITransaction* CreateReleaseTabletsReply(TEvHive::TEvReleaseTabletsReply::TPtr event);
     ITransaction* CreateConfigureSubdomain(TEvHive::TEvConfigureHive::TPtr event);
@@ -538,6 +540,9 @@ protected:
     NKikimrHive::EMigrationState MigrationState = NKikimrHive::EMigrationState::MIGRATION_UNKNOWN;
     i32 MigrationProgress = 0;
     std::unordered_set<TTabletId> DeletedTabletsAwaitingParentRelease;
+    // IDs ready to release after import commits, including tablets deleted since import.
+    std::unordered_set<TTabletId> PendingParentReleaseRequests;
+    std::optional<ui32> PendingSeizeCookie;
     NKikimrHive::TEvSeizeTablets MigrationFilter;
     TBridgeInfo::TPtr BridgeInfo;
 
@@ -588,13 +593,7 @@ protected:
     std::queue<TFullTabletId> ProcessTabletMetricsQueue;
     ui64 LastMetricsRevision = 0;
 
-    struct TPendingCreateTablet {
-        NKikimrHive::TEvCreateTablet CreateTablet;
-        TActorId Sender;
-        ui64 Cookie;
-    };
-
-    std::unordered_map<TOwnerIdxType::TValueType, TVector<TPendingCreateTablet>> PendingCreateTablets;
+    std::unordered_map<TOwnerIdxType::TValueType, TVector<THolder<IEventHandle>>> PendingCreateTablets;
     void RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TCompleteNotifications& notifications);
     void RejectPendingCreates(const TOwnerIdxType::TValueType& owner, NKikimrProto::EReplyStatus status, TCompleteNotifications& notifications);
     std::deque<THolder<IEventHandle>> PendingOperations;
@@ -759,6 +758,7 @@ protected:
     void Handle(TEvPrivate::TEvProcessTabletBalancer::TPtr&);
     void Handle(TEvPrivate::TEvUnlockTabletReconnectTimeout::TPtr&);
     void Handle(TEvPrivate::TEvProcessPendingOperations::TPtr&);
+    void Handle(TEvPrivate::TEvRetryCreateTablet::TPtr&);
     void Handle(TEvPrivate::TEvBalancerOut::TPtr&);
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
     void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
@@ -812,7 +812,9 @@ protected:
     STATEFN(StateWork);
 
     void SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* request);
-    void SendToRootHivePipe(IEventBase* payload, bool track);
+    ui32 SendToRootHivePipe(IEventBase* payload, bool track);
+    void RequestNextMigrationBatch();
+    void SendPendingParentReleases();
     void SendToConsolePipe(IEventBase* payload, bool track);
     void RestartBSControllerPipe();
     void RestartRootHivePipe();

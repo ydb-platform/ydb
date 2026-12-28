@@ -9,10 +9,8 @@ namespace NHive {
 void THive::RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TCompleteNotifications& notifications) {
     auto pending = PendingCreateTablets.extract(owner);
     if (!pending.empty()) {
-        for (auto& request : pending.mapped()) {
-            auto event = MakeHolder<TEvHive::TEvCreateTablet>();
-            event->Record = std::move(request.CreateTablet);
-            notifications.Send(MakeHolder<IEventHandle>(SelfId(), request.Sender, event.Release(), 0, request.Cookie));
+        for (auto& event : pending.mapped()) {
+            notifications.Send(std::move(event));
         }
     }
 }
@@ -20,9 +18,11 @@ void THive::RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TComplet
 void THive::RejectPendingCreates(const TOwnerIdxType::TValueType& owner, NKikimrProto::EReplyStatus status, TCompleteNotifications& notifications) {
     auto pending = PendingCreateTablets.extract(owner);
     if (!pending.empty()) {
-        for (const auto& request : pending.mapped()) {
-            auto* reply = new TEvHive::TEvCreateTabletReply(status, owner.first, owner.second, request.CreateTablet.GetTabletID(), TabletID());
-            notifications.Send(request.Sender, reply, 0, request.Cookie);
+        for (const auto& event : pending.mapped()) {
+            const auto* retry = event->Get<TEvPrivate::TEvRetryCreateTablet>();
+            const auto tabletId = retry->ExpectedTabletId ? retry->ExpectedTabletId : retry->Record.GetTabletID();
+            auto* reply = new TEvHive::TEvCreateTabletReply(status, owner.first, owner.second, tabletId, TabletID());
+            notifications.Send(event->Sender, reply, 0, event->Cookie);
         }
     }
 }

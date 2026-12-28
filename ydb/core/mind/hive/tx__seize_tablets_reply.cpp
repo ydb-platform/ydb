@@ -9,11 +9,14 @@ namespace NHive {
 class TTxSeizeTabletsReply : public TTransactionBase<THive> {
     THolder<TEvHive::TEvSeizeTabletsReply::THandle> Request;
     TVector<TTabletId> TabletIds;
+    const bool FromRootPipe;
+    bool FinishedMigration = false;
 
 public:
-    TTxSeizeTabletsReply(THolder<TEvHive::TEvSeizeTabletsReply::THandle> event, THive *hive)
+    TTxSeizeTabletsReply(THolder<TEvHive::TEvSeizeTabletsReply::THandle> event, bool fromRootPipe, THive *hive)
         : TBase(hive)
         , Request(std::move(event))
+        , FromRootPipe(fromRootPipe)
     {}
 
     TTxType GetTxType() const override { return NHive::TXTYPE_SEIZE_TABLETS_REPLY; }
@@ -27,9 +30,9 @@ public:
             TTabletId tabletId = protoTabletInfo.GetTabletID();
             std::pair<ui64, ui64> owner(protoTabletInfo.GetTabletOwner().GetOwner(), protoTabletInfo.GetTabletOwner().GetOwnerIdx());
             auto* existing = Self->FindTabletEvenInDeleting(tabletId);
-            if (existing ? existing->ParentReleaseState != EParentReleaseState::AwaitingReply
+            if (existing ? (existing->IsDeleting() || existing->ParentReleaseState != EParentReleaseState::AwaitingReply)
                          : Self->Keeper.GetOwner(UniqPartFromTabletID(tabletId)) == Self->TabletID()) {
-                // Once release starts, even an uncommitted release supersedes this snapshot.
+                // Local deletion or a release reply supersedes the snapshot, even before commit.
                 TabletIds.emplace_back(tabletId);
                 continue;
             }
@@ -172,27 +175,30 @@ public:
 
             tablet.AcquireAllocationUnits();
 
-            for (const auto& protoFollowerGroup : protoTabletInfo.GetFollowerGroups()) {
-                TFollowerGroup& followerGroup = tablet.AddFollowerGroup();
-                followerGroup = protoFollowerGroup;
+            // The parent defers follower configuration changes after seizure. Keep the IDs from the first import.
+            if (!existing) {
+                for (const auto& protoFollowerGroup : protoTabletInfo.GetFollowerGroups()) {
+                    TFollowerGroup& followerGroup = tablet.AddFollowerGroup();
+                    followerGroup = protoFollowerGroup;
 
-                db.Table<Schema::TabletFollowerGroup>().Key(tabletId, followerGroup.Id).Update(
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes),
-                            NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter));
+                    db.Table<Schema::TabletFollowerGroup>().Key(tabletId, followerGroup.Id).Update(
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCount>(followerGroup.GetRawFollowerCount()),
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowLeaderPromotion>(followerGroup.AllowLeaderPromotion),
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowClientRead>(followerGroup.AllowClientRead),
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::AllowedNodes>(followerGroup.NodeFilter.AllowedNodes),
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::NewAllowedDataCenterIds>(followerGroup.NodeFilter.AllowedDataCenters),
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireAllDataCenters>(followerGroup.RequireAllDataCenters),
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::RequireDifferentNodes>(followerGroup.RequireDifferentNodes),
+                                NIceDb::TUpdate<Schema::TabletFollowerGroup::FollowerCountPerDataCenter>(followerGroup.FollowerCountPerDataCenter));
 
-                for (ui32 i = 0; i < followerGroup.GetComputedFollowerCount(Self->GetDataCenters()); ++i) {
-                    TFollowerTabletInfo& follower = tablet.AddFollower(followerGroup);
-                    db.Table<Schema::TabletFollowerTablet>().Key(tabletId, follower.Id).Update(
-                                NIceDb::TUpdate<Schema::TabletFollowerTablet::GroupID>(follower.FollowerGroup.Id),
-                                NIceDb::TUpdate<Schema::TabletFollowerTablet::FollowerNode>(0));
-                    follower.InitTabletMetrics();
-                    follower.BecomeStopped(EHiveEventReason::InitialState);
+                    for (ui32 i = 0; i < followerGroup.GetComputedFollowerCount(Self->GetDataCenters()); ++i) {
+                        TFollowerTabletInfo& follower = tablet.AddFollower(followerGroup);
+                        db.Table<Schema::TabletFollowerTablet>().Key(tabletId, follower.Id).Update(
+                                    NIceDb::TUpdate<Schema::TabletFollowerTablet::GroupID>(follower.FollowerGroup.Id),
+                                    NIceDb::TUpdate<Schema::TabletFollowerTablet::FollowerNode>(0));
+                        follower.InitTabletMetrics();
+                        follower.BecomeStopped(EHiveEventReason::InitialState);
+                    }
                 }
             }
 
@@ -210,6 +216,10 @@ public:
 
             TabletIds.emplace_back(tabletId);
         }
+        if (FromRootPipe && TabletIds.empty() && Self->PendingParentReleaseRequests.empty()) {
+            db.Table<Schema::State>().Key(TSchemeIds::ActiveMigrationFilter).Delete();
+            FinishedMigration = true;
+        }
         return true;
     }
 
@@ -223,6 +233,10 @@ public:
             for (TTabletId tabletId : TabletIds) {
                 request->Record.AddTabletIDs(tabletId);
                 const auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+                if ((tablet && tablet->ParentReleaseState == EParentReleaseState::AwaitingReply)
+                        || Self->DeletedTabletsAwaitingParentRelease.contains(tabletId)) {
+                    Self->PendingParentReleaseRequests.insert(tabletId);
+                }
                 if (tablet && tablet->LockedToActor) {
                     lockOwnerNodes.insert(tablet->LockedToActor.NodeId());
                 }
@@ -234,18 +248,23 @@ public:
                     ctx.Send(TActivationContext::InterconnectProxy(nodeId), new TEvInterconnect::TEvConnectNode());
                 }
             }
-            ctx.Send(Request->Sender, request.Release());
-        } else {
+            if (FromRootPipe) {
+                Self->SendToRootHivePipe(request.Release(), true);
+            } else {
+                ctx.Send(Request->Sender, request.Release());
+            }
+        } else if (FinishedMigration) {
             YDB_LOG_DEBUG("THive::TTxSeizeTabletsReply::Complete migration complete",
                 {"logPrefix", GetLogPrefix()},
                 {"migrationProgress", Self->MigrationProgress});
             Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_COMPLETE;
+            Self->MigrationFilter.Clear();
         }
     }
 };
 
-ITransaction* THive::CreateSeizeTabletsReply(TEvHive::TEvSeizeTabletsReply::TPtr event) {
-    return new TTxSeizeTabletsReply(THolder(std::move(event.Release())), this);
+ITransaction* THive::CreateSeizeTabletsReply(TEvHive::TEvSeizeTabletsReply::TPtr event, bool fromRootPipe) {
+    return new TTxSeizeTabletsReply(THolder(std::move(event.Release())), fromRootPipe, this);
 }
 
 } // NHive

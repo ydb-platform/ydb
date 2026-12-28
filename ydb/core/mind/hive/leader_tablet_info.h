@@ -164,8 +164,8 @@ public:
     }
 
     bool CanParticipateInReassign() const {
-        return !SeizedByChild && (State == ETabletState::ReadyToWork
-            || State == ETabletState::BlockStorage || State == ETabletState::GroupAssignment);
+        return !SeizedByChild && !IsWaitingForParentRelease()
+            && (State == ETabletState::ReadyToWork || State == ETabletState::BlockStorage || State == ETabletState::GroupAssignment);
     }
 
     ui32 GetFollowersAliveOnDataCenter(TDataCenterId dataCenterId) const;

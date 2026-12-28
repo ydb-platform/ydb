@@ -57,6 +57,7 @@ public:
         Self->Domains.clear();
         Self->BlockedOwners.clear();
         Self->DeletedTabletsAwaitingParentRelease.clear();
+        Self->MigrationFilter.Clear();
         Self->BridgePiles.clear();
         Self->RecentNodeEvents.Clear();
         Self->RecentTabletEvents.Clear();
@@ -220,9 +221,14 @@ public:
                     case TSchemeIds::State::LastReassignStatus:
                         Self->LastReassignStatus = stateRowset.GetValue<Schema::State::StringValue>();
                         break;
+                    case TSchemeIds::State::ActiveMigrationFilter:
+                        Y_ABORT_UNLESS(Self->MigrationFilter.ParseFromString(stateRowset.GetValue<Schema::State::StringValue>()));
+                        break;
                     }
                 }
-                stateRowset.Next();
+                if (!stateRowset.Next()) {
+                    return false;
+                }
             }
         }
 
@@ -1075,7 +1081,7 @@ public:
         Self->ExpectedNodes = Self->Nodes.size();
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
-        Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
+        Self->MigrationState = Self->MigrationFilter.HasFilterDomain() ? NKikimrHive::MIGRATION_ACTIVE : NKikimrHive::MIGRATION_READY;
         SideEffects.Complete(ctx, Self->Requests);
         ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
 

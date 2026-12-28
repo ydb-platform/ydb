@@ -46,6 +46,7 @@ struct TEvPrivate {
         EvCheckNamedResourceEstimates,
         EvProcessPileDrains,
         EvApplyForcedReassign,
+        EvRetryCreateTablet,
         EvEnd
     };
 
@@ -112,6 +113,16 @@ struct TEvPrivate {
     };
 
     struct TEvProcessPendingOperations : TEventLocal<TEvProcessPendingOperations, EvProcessPendingOperations> {};
+
+    struct TEvRetryCreateTablet : TEventLocal<TEvRetryCreateTablet, EvRetryCreateTablet> {
+        NKikimrHive::TEvCreateTablet Record;
+        TTabletId ExpectedTabletId;
+
+        TEvRetryCreateTablet(NKikimrHive::TEvCreateTablet&& record, TTabletId expectedTabletId)
+            : Record(std::move(record))
+            , ExpectedTabletId(expectedTabletId)
+        {}
+    };
 
     struct TEvBalancerOut : TEventLocal<TEvBalancerOut, EvBalancerOut> {};
 

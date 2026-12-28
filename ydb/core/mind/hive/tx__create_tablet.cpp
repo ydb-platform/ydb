@@ -17,6 +17,7 @@ class TTxCreateTablet : public TTransactionBase<THive> {
 
     const TActorId Sender;
     const ui64 Cookie;
+    const TTabletId ExpectedTabletId;
 
     NKikimrHive::EErrorReason ErrorReason;
     ui64 TabletId;
@@ -39,7 +40,7 @@ class TTxCreateTablet : public TTransactionBase<THive> {
     TSideEffects SideEffects;
 
 public:
-    TTxCreateTablet(NKikimrHive::TEvCreateTablet record, const TActorId& sender, const ui64 cookie, THive* hive)
+    TTxCreateTablet(NKikimrHive::TEvCreateTablet record, const TActorId& sender, ui64 cookie, TTabletId expectedTabletId, THive* hive)
         : TBase(hive)
         , RequestData(std::move(record))
         , OwnerId(RequestData.GetOwner())
@@ -48,7 +49,8 @@ public:
         , BackupPileId(TBridgePileId::FromProto(&RequestData, &NKikimrHive::TEvCreateTablet::GetBackupPileId))
         , Sender(sender)
         , Cookie(cookie)
-        , TabletId(0)
+        , ExpectedTabletId(expectedTabletId)
+        , TabletId(expectedTabletId)
         , ObjectId(0)
         , ObjectDomain(RequestData.GetObjectDomain())
         , BoundChannels(RequestData.GetBindedChannels().begin(), RequestData.GetBindedChannels().end())
@@ -170,8 +172,9 @@ public:
         return true;
     }
 
-    void PostponeCreateTablet() {
-        Self->PendingCreateTablets[{OwnerId, OwnerIdx}].push_back({std::move(RequestData), Sender, Cookie});
+    void PostponeCreateTablet(TTabletId expectedTabletId = 0) {
+        auto retry = MakeHolder<TEvPrivate::TEvRetryCreateTablet>(std::move(RequestData), expectedTabletId);
+        Self->PendingCreateTablets[{OwnerId, OwnerIdx}].push_back(MakeHolder<IEventHandle>(Self->SelfId(), Sender, retry.Release(), 0, Cookie));
     }
 
     void RequestFreeSequence() {
@@ -252,9 +255,15 @@ public:
 
         {
             auto itOwner = Self->OwnerToTablet.find(ownerIdx);
+            auto* tablet = itOwner != Self->OwnerToTablet.end() ? Self->FindTablet(itOwner->second) : nullptr;
+            if (ExpectedTabletId && (!tablet || tablet->Id != ExpectedTabletId)) {
+                // A deferred alter can outlive its tablet or its ownership by this Hive.
+                const bool moved = Self->CheckForForwardTabletRequest(ExpectedTabletId, ForwardRequest);
+                ReplyToSender(moved ? NKikimrProto::INVALID_OWNER : NKikimrProto::ERROR);
+                return true;
+            }
             if (itOwner != Self->OwnerToTablet.end()) { // tablet is already created
                 const ui64 tabletId = itOwner->second;
-                TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
                 if (tablet != nullptr) {
                     // make sure tablet type matches the requested one
                     TTabletTypes::EType existingTabletType = tablet->Type;
@@ -266,9 +275,7 @@ public:
                         return true;
                     }
                     if (tablet->SeizedByChild || tablet->IsWaitingForParentRelease()) {
-                        // The parent needs the resolved ID to redirect owner/index-only requests after release.
-                        RequestData.SetTabletID(tabletId);
-                        PostponeCreateTablet();
+                        PostponeCreateTablet(tabletId);
                         return true;
                     }
                     if (existingTabletType != TabletType) {
@@ -576,8 +583,8 @@ public:
     }
 };
 
-ITransaction* THive::CreateCreateTablet(NKikimrHive::TEvCreateTablet rec, const TActorId& sender, const ui64 cookie) {
-    return new TTxCreateTablet(std::move(rec), sender, cookie, this);
+ITransaction* THive::CreateCreateTablet(NKikimrHive::TEvCreateTablet rec, const TActorId& sender, ui64 cookie, TTabletId expectedTabletId) {
+    return new TTxCreateTablet(std::move(rec), sender, cookie, expectedTabletId, this);
 }
 
 } // NHive

@@ -34,7 +34,7 @@ public:
         if (TabletsDone >= TabletsTotal) {
             YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete continuing migration",
                 {"logPrefix", GetLogPrefix()});
-            Hive->SendToRootHivePipe(new TEvHive::TEvSeizeTablets(Hive->MigrationFilter), true);
+            Hive->RequestNextMigrationBatch();
             PassAway();
         }
     }
@@ -44,7 +44,7 @@ public:
         if (TabletsTotal == 0) {
             YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete continuing migration",
                 {"logPrefix", GetLogPrefix()});
-            Hive->SendToRootHivePipe(new TEvHive::TEvSeizeTablets(Hive->MigrationFilter), true);
+            Hive->RequestNextMigrationBatch();
             PassAway();
         }
     }
@@ -78,6 +78,7 @@ public:
             {"request", request});
         NIceDb::TNiceDb db(txc.DB);
         for (const TTabletId tabletId : request.GetTabletIDs()) {
+            Self->PendingParentReleaseRequests.erase(tabletId);
             auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
             if (tablet && tablet->ParentReleaseState == EParentReleaseState::AwaitingReply) {
                 // Reject replayed snapshots now. Boot and channel operations wait for Complete.
@@ -103,7 +104,7 @@ public:
 
         TActorId waitActorId;
         TReleaseTabletsWaitActor* waitActor = nullptr;
-        if (!ReleasedTablets.empty() && Self->MigrationFilter.GetWaitForTabletsToRise()) {
+        if (Self->MigrationState == NKikimrHive::MIGRATION_ACTIVE && !ReleasedTablets.empty() && Self->MigrationFilter.GetWaitForTabletsToRise()) {
             waitActor = new TReleaseTabletsWaitActor(Self);
             waitActorId = ctx.RegisterWithSameMailbox(waitActor);
             Self->SubActors.emplace_back(waitActor);
@@ -143,7 +144,7 @@ public:
                 {"logPrefix", GetLogPrefix()});
             return; // waiting for tablets
         } else {
-            Self->SendToRootHivePipe(new TEvHive::TEvSeizeTablets(Self->MigrationFilter), true);
+            Self->RequestNextMigrationBatch();
         }
     }
 };

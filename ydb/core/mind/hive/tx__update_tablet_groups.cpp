@@ -140,8 +140,11 @@ public:
                 {"tabletId", TabletId});
             return true;
         }
+        if (tablet->SeizedByChild || tablet->IsWaitingForParentRelease()) {
+            return true;
+        }
         if (!ForcedReassign && Groups.empty()) {
-            if (tablet->SeizedByChild || tablet->IsWaitingForParentRelease() || tablet->ChannelProfileNewGroup.none()) {
+            if (tablet->ChannelProfileNewGroup.none()) {
                 return true;
             }
             // A refresh for a previous binding can arrive while a newly requested pool is still pending.

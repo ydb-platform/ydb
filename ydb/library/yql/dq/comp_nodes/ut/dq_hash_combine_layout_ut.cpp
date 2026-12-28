@@ -508,6 +508,50 @@ Y_UNIT_TEST_SUITE(TDqHashCombineLayoutTest) {
         }
     }
 
+    Y_UNIT_TEST(SpillInputListMemoryEstimation) {
+        TLayoutTestEnv env;
+        const size_t uvSize = sizeof(TUnboxedValuePod);
+        const size_t holderSize = sizeof(TDirectArrayHolderInplace);
+        auto* listType = TListType::Create(env.Data<char*>(), env.Env);
+        std::vector<TType*> fields = {env.Data<ui32>(), listType};
+        auto* partialType = env.Optional(TTupleType::Create(fields.size(), fields.data(), env.Env));
+        const auto estimate = [&](const TUnboxedValue& list) {
+            const auto partial = env.Array({TUnboxedValuePod(ui32{10}), list});
+            return TDqHashCombineTupleLayout::EstimateValueMemorySize(partial, partialType, true);
+        };
+
+        const size_t emptySize = 3 * uvSize + holderSize;
+        UNIT_ASSERT_VALUES_EQUAL(estimate(env.Array({})).value(), emptySize);
+        const TString text("a heap-backed member of a partial Set");
+        const auto list = env.Array({TUnboxedValuePod::Embedded("short"), MakeString(text)});
+        UNIT_ASSERT_VALUES_EQUAL(estimate(list).value(), emptySize + holderSize + 2 * uvSize + StringHeaderSize + text.size());
+        UNIT_ASSERT(!TDqHashCombineTupleLayout::EstimateValueMemorySize(list, listType));
+
+        class TLazyList final: public NUdf::TBoxedValue {
+        public:
+            explicit TLazyList(bool fast) : Fast(fast) {}
+
+            bool HasFastListLength() const final {
+                return Fast;
+            }
+
+            ui64 GetListLength() const final {
+                UNIT_ASSERT(Fast);
+                return 1;
+            }
+
+            TUnboxedValue GetListIterator() const final {
+                throw std::runtime_error("Memory estimation iterated a lazy list");
+            }
+
+        private:
+            const bool Fast;
+        };
+        for (const bool fast : {false, true}) {
+            UNIT_ASSERT(!estimate(TUnboxedValuePod(new TLazyList(fast))));
+        }
+    }
+
     Y_UNIT_TEST(NonDirectCompositeMemoryEstimation) {
         TLayoutTestEnv env;
         auto* number = env.Data<ui64>();

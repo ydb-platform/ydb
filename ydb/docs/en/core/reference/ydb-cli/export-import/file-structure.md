@@ -111,7 +111,7 @@ When the [`enable_backup_table_checksum`](../../configuration/feature_flags.md#f
 
 The hash excludes columns whose names start with `_yql_` or `__ydb_`. The backup includes their values.
 
-When export calculates a checksum for a main table or an index table, {{ ydb-short-name }} sets `"table_checksum_enabled": true` in that table's `metadata.json` and writes the checksum to `table_checksum.json`. For example, a server-side [`ydb export s3`](export-s3.md) export of `series` with table checksums enabled and with compression and encryption disabled produces the following files, among others, in the table directory:
+Server-side export writes the table metadata to `metadata.json` even when the flag is off. When export calculates a checksum for a main table or an index table, {{ ydb-short-name }} sets `"table_checksum_enabled": true` in that table's `metadata.json` and writes the checksum to `table_checksum.json`. For example, a server-side [`ydb export s3`](export-s3.md) export of `series` in CSV format with table checksums enabled and with compression and encryption disabled produces the following files, among others, in the table directory:
 
 ```text
 series/
@@ -141,7 +141,7 @@ The examples below show [client-side dumps to the local file system](tools-dump.
 
 ### Cluster {#example-cluster}
 
-When you export a cluster containing a database named `/Root/db1` and a database named `/Root/db2`, the system will create the following file structure:
+For a cluster with databases `/Root/db1` and `/Root/db2`, `ydb admin cluster dump -o backup` writes the cluster metadata to the `backup` directory:
 
 ```text
 backup
@@ -166,7 +166,7 @@ backup
 
 ### Database {#example-db}
 
-When you export a database containing a table named `episodes`, the system will create the following file structure:
+For a database with one small table named `episodes`, the output directory of `ydb admin database dump` contains the following files:
 
 ```text
 ├─ episodes
@@ -182,7 +182,7 @@ When you export a database containing a table named `episodes`, the system will 
 
 ### Tables {#example-table}
 
-This dump uses the [tables from the YQL tutorial](../../../dev/yql-tutorial/create_demo_tables.md). In this example, the `series` table also has a changefeed named `update_feed`. The tree shows the files for these tables:
+This dump uses the [row tables from the YQL tutorial](../../../dev/yql-tutorial/create_demo_tables.md). In this example, the `series` table also has a changefeed named `update_feed` with a consumer named `my_consumer`. The tree shows the files for these tables:
 
 ```text
 ├── episodes
@@ -274,7 +274,7 @@ consumers {
 
 ### Directories {#example-directory}
 
-When you export an empty directory `series`, the system will create the following file structure:
+Suppose the `shows` directory contains only an empty subdirectory named `series`. Running `ydb tools dump -p shows` produces the following entries in the output directory:
 
 ```markdown
 └── series
@@ -282,7 +282,7 @@ When you export an empty directory `series`, the system will create the followin
     └── empty_dir
 ```
 
-When you export a directory `series` with the nested table `episodes`, the system will create the following file structure:
+If you create a small `episodes` table in `shows/series` and dump `shows` again to a new directory, the output directory contains:
 
 ```markdown
 └── series

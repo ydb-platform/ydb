@@ -31,12 +31,14 @@ items:
     href: export-import/import-file.md
   - name: Exporting query results to a file
     href: export-import/export-file.md
-- name: Initial synchronization using backup and restore
+- name: Asynchronous replication
   href: async-replication/initial-sync.md
 - name: Backup and restore
   items:
   - name: Overview
     href: ../devops/backup-and-recovery/index.md
+  - name: Backup recipes
+    href: backup-and-recovery/recipes.md
   - name: Backup collections
     href: backup-and-recovery/backup-collections/index.md
     include:

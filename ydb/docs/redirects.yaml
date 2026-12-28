@@ -554,12 +554,10 @@ ru:
     to: /database-management/data-migration/index
   - from: /integrations/data-migration/?$
     to: /database-management/data-migration/index
-  - from: /database-management/backup-and-recovery/recipes(?:[.]html|[.]md)?/?$
-    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/index(?:[.]html|[.]md)?/?$
-    to: /devops/backup-and-recovery/index
+    to: /database-management/backup-and-recovery/recipes
   - from: /recipes/backup/?$
-    to: /devops/backup-and-recovery/index
+    to: /database-management/backup-and-recovery/recipes
   - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
     to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
   - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$
@@ -688,12 +686,10 @@ en:
     to: /database-management/data-migration/index
   - from: /integrations/data-migration/?$
     to: /database-management/data-migration/index
-  - from: /database-management/backup-and-recovery/recipes(?:[.]html|[.]md)?/?$
-    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/index(?:[.]html|[.]md)?/?$
-    to: /devops/backup-and-recovery/index
+    to: /database-management/backup-and-recovery/recipes
   - from: /recipes/backup/?$
-    to: /devops/backup-and-recovery/index
+    to: /database-management/backup-and-recovery/recipes
   - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
     to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
   - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$

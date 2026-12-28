@@ -44,7 +44,7 @@ The `source.example.com:2135` address in the example is the source endpoint. The
 
 The example explicitly selects the `'UNLIMITED'` availability period, which is also the default. For a finite period, specify a positive value of type `Interval`, for example, `AVAILABILITY_PERIOD = Interval('PT48H')`. This parameter cannot be changed using `ALTER ASYNC REPLICATION` after creation.
 
-Replication is created in the `PAUSED` state and prepares changefeeds on the source without exporting initial data. It may create `replica_table` in the `WAITING_IMPORT` state in advance. Import loads data into the prepared table; do not drop or recreate it manually.
+Replication is created in the `PAUSED` state and prepares changefeeds on the source without exporting initial data. With the parameters shown in the example (`INITIAL_SCAN = FALSE`, replication state `PAUSED`), it creates the destination table `replica_table` in the `WAITING_IMPORT` state for the subsequent import. Import loads data into the prepared table; do not drop or recreate it manually.
 
 ## 2. Wait for the Changefeeds to Be Ready {#wait-for-changefeeds}
 
@@ -72,7 +72,9 @@ In the `changefeeds` array, find the changefeed with the name from `source_chang
 
 For an ordinary synchronous secondary index, including a unique index, `source_path` points to the index. An example implementation table path is `source_path/indexImplTable`. Check the `changefeeds` array in that table description. This path example does not apply to other index types.
 
-Also use [`scheme describe`](../../reference/ydb-cli/commands/scheme-describe.md) to check the changefeed topic settings: the presence of the `replicationConsumer` consumer, its availability policy, and the `RetentionPeriod` value. The changefeed path depends on the object:
+Also use [`scheme describe`](../../reference/ydb-cli/commands/scheme-describe.md) to check the changefeed topic settings: the presence of the `replicationConsumer` consumer, its availability policy, and the `RetentionPeriod` value.
+
+### Changefeed paths {#changefeed-paths}
 
 | Object | Changefeed path |
 | --- | --- |
@@ -166,7 +168,7 @@ Make sure that `ready = true`, `status = SUCCESS`, and `progress = Done`. Check 
 {{ ydb-cli }} -p target scheme describe replica_table
 ```
 
-Until replication starts, the restored table is a regular table. Do not write application data to it: these writes are not synchronized with the source and may be overwritten when changes are applied.
+The restored table remains read-only. While replication is `PAUSED`, it does not apply changes from the source to the table.
 
 ## 5. Start Change Data Replication {#start-replication}
 
@@ -176,7 +178,7 @@ After all table imports are complete, run [ALTER ASYNC REPLICATION](../../yql/re
 ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
 ```
 
-The target checks that the restored table schemas match the source schemas and attaches the tables as replica objects. The check covers the primary key, columns, their types, column families, and indexes. Attached tables become read-only, and replication starts applying accumulated changes.
+The target checks that the restored table schemas match the source schemas and attaches the tables as replica objects. The check covers the primary key, columns, their types, column families, and indexes. Attached tables remain read-only, and replication starts applying accumulated changes.
 
 The target attaches vector, full-text, and JSON indexes if their data was restored from the backup. If the import rebuilt one of these indexes from the table rows, attachment fails. See [asynchronous replication restrictions](../../concepts/async-replication.md#restrictions) for the list of supported indexes.
 
@@ -190,7 +192,7 @@ Check the state and lag:
 
 After replication starts, the `paused` field in the description is replaced by `running`. Statistics include lag for replication and individual objects. Wait until the accumulated changes have been processed; a missing lag value does not mean zero lag. The value may be unavailable if a consumer stops, loses its session, or does not report fresh statistics. For more information, see [Change Data Replication](../../concepts/async-replication.md#replication-of-changes).
 
-Replication then continues transferring new changes. If the transfer is part of an application migration, follow the separate procedure for [completing asynchronous replication](../../concepts/async-replication.md#done) before switching writes to the target.
+Replication then continues transferring new changes. If the transfer is part of an application migration, [assess lag before stopping writes](../../recipes/async-replication/migration.md#replication-lag).
 
 ## Errors and Retries {#errors}
 

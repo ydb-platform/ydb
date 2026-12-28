@@ -588,6 +588,10 @@ ru:
     to: /database-management/export-import/nfs-backup
   - from: /concepts/synchronous-replication(?:[.]html|[.]md)?/?$
     to: /concepts/bridge
+  - from: /concepts/async-replication-management(?:[.]html|[.]md)?/?$
+    to: /database-management/async-replication/management
+  - from: /concepts/async-replication-overview(?:[.]html|[.]md)?/?$
+    to: /database-management/async-replication/index
   - from: /concepts/asynchronous-replication(?:[.]html|[.]md)?/?$
     to: /concepts/async-replication
   - from: /database-management/async-replication/principles(?:[.]html|[.]md)?/?$
@@ -720,6 +724,10 @@ en:
     to: /database-management/export-import/nfs-backup
   - from: /concepts/synchronous-replication(?:[.]html|[.]md)?/?$
     to: /concepts/bridge
+  - from: /concepts/async-replication-management(?:[.]html|[.]md)?/?$
+    to: /database-management/async-replication/management
+  - from: /concepts/async-replication-overview(?:[.]html|[.]md)?/?$
+    to: /database-management/async-replication/index
   - from: /concepts/asynchronous-replication(?:[.]html|[.]md)?/?$
     to: /concepts/async-replication
   - from: /database-management/async-replication/principles(?:[.]html|[.]md)?/?$

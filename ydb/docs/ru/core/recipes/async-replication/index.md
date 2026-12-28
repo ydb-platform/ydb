@@ -80,7 +80,7 @@
 Этапы миграции:
 
 1. [Создать асинхронную репликацию](migration.md#create) в принимающей базе данных.
-2. Дождаться [завершения первоначальной синхронизации](migration.md#initial-sync) и [уменьшения отставания репликации](migration.md#replication-lag). С момента её создания [проверять перегрузку источника и продвижение репликации](migration.md#replication-overload).
+2. При переносе через CDC [дождаться окончания сканирования](../../database-management/async-replication/initial-scan.md#check-scan). При переносе через S3 после импорта [запустить применение изменений и дождаться состояния `running`](../../database-management/async-replication/initial-sync.md#start-replication). В обоих случаях дождаться [уменьшения отставания репликации](../../database-management/async-replication/management.md#replication-lag). С момента её создания [проверять состояние репликации и разбирать ошибки](../../database-management/async-replication/management.md#replication-overload).
 3. [Отключить пишущую нагрузку](#stopping-traffic). **Начало простоя записи**. Дождаться завершения выполняющихся запросов и транзакций записи.
 4. Дождаться [применения оставшихся изменений](migration.md#check-replication) и [проверить готовность данных](migration.md#check-data).
 5. [Завершить репликацию](migration.md#cutover) и проверить доступность таблиц для записи.

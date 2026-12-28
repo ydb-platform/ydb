@@ -30,7 +30,15 @@ items:
   - name: Импорт данных из файла в существующую таблицу
     href: export-import/import-file.md
 - name: Асинхронная репликация
-  href: async-replication/initial-sync.md
+  items:
+  - name: "Обзор: назначение и сценарии применения"
+    href: async-replication/index.md
+  - name: Запуск репликации с первоначальным сканированием
+    href: async-replication/initial-scan.md
+  - name: Первоначальная синхронизация с помощью резервного копирования и восстановления
+    href: async-replication/initial-sync.md
+  - name: Управление репликацией
+    href: async-replication/management.md
 - name: Резервное копирование и восстановление
   items:
   - name: Обзор

@@ -31,6 +31,20 @@ items:
     href: export-import/import-file.md
 - name: Initial synchronization using backup and restore
   href: async-replication/initial-sync.md
+  when: feature_async_replication == false
+- name: Asynchronous replication
+  when: feature_async_replication
+  items:
+  - name: "Overview: purpose and use cases"
+    href: async-replication/index.md
+    when: feature_async_replication
+  - name: Start replication with an initial scan
+    href: async-replication/initial-scan.md
+  - name: Initial synchronization using backup and restore
+    href: async-replication/initial-sync.md
+  - name: Managing replication
+    href: async-replication/management.md
+    when: feature_async_replication
 - name: Backup and restore
   items:
   - name: Overview

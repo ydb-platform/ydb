@@ -5296,7 +5296,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             // The fourth node's timeout was armed with the clocks apart. Let it start a new round.
             runtime.SetWallClockOffset(TDuration::Hours(3));
             waitQuery();
-            UNIT_ASSERT_VALUES_EQUAL(runtime.GetClock(), start + timeout + timeout);
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GetClock(), start + timeout + timeout + TDuration::MilliSeconds(100));
         }
         runtime.Stop();
     }
@@ -5307,6 +5307,34 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
     Y_UNIT_TEST(GroupResolverNodeRetrySurvivesWallClockStepBack) {
         CheckGroupResolverClockStep(true);
+    }
+
+    Y_UNIT_TEST(GroupResolverBacksOffWhenNoPeerHostsGroup) {
+        TTestActorSystem runtime(1);
+        runtime.Start();
+        const auto edge = runtime.AllocateEdgeActor(1);
+        runtime.RegisterService(MakeBlobStorageNodeWardenID(1), edge);
+        const auto nameservice = runtime.AllocateEdgeActor(1);
+        runtime.RegisterService(GetNameserviceActorId(), nameservice);
+
+        NStorage::TNodeWarden warden(MakeIntrusive<TNodeWardenConfig>());
+        const ui32 groupId = TGroupID(EGroupConfigurationType::Dynamic, 1, 100).GetRaw();
+        const auto resolverId = runtime.Register(warden.CreateGroupResolverActor(groupId), 1);
+        runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvListNodes>(nameservice, false);
+        auto nodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
+        nodes->emplace_back().NodeId = 1;
+        runtime.Send(IEventHandle::Create(resolverId, nameservice, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)), 1);
+
+        auto query = runtime.WaitForEdgeActorEvent({edge});
+        UNIT_ASSERT_VALUES_EQUAL(query->GetTypeRewrite(), TEvNodeWardenQueryGroupInfo::EventType);
+        for (ui32 delayMs : {100, 200, 400, 800, 1000, 1000, 1000}) {
+            const auto start = runtime.GetClock();
+            runtime.Send(IEventHandle::Create(resolverId, edge, NActors::NewEvent<TEvNodeWardenGroupInfo>(), 0, query->Cookie), 1);
+            query = runtime.WaitForEdgeActorEvent({edge});
+            UNIT_ASSERT_VALUES_EQUAL(query->GetTypeRewrite(), TEvNodeWardenQueryGroupInfo::EventType);
+            UNIT_ASSERT_VALUES_EQUAL(runtime.GetClock(), start + TDuration::MilliSeconds(delayMs));
+        }
+        runtime.Stop();
     }
 
     void CheckGroupResolverReplies(bool duplicateIds) {

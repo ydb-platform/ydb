@@ -63,6 +63,8 @@ namespace NKikimr::NStorage {
         std::deque<TQueryTimeout> QueryTimeoutQ;
         std::deque<TNodeTimeout> NodeTimeoutQ;
         ui64 NextCookie = 1;
+        TDuration RetryDelay = TDuration::MilliSeconds(100);
+        bool RetryScheduled = false;
 
     public:
         TGroupResolverActor(ui32 groupId, TIntrusivePtr<TGroupResolverContext> groupResolverContext)
@@ -81,6 +83,7 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
         void StartResolving() {
+            RetryScheduled = false;
             YDB_LOG_INFO("TGroupResolverActor::StartResolving",
                 {"marker", "NW85"},
                 {"groupId", GroupId});
@@ -118,6 +121,10 @@ namespace NKikimr::NStorage {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
         void IssueQueriesAndCheckIfDone() {
+            // Late replies and timeouts from the previous round must not bypass the delay.
+            if (RetryScheduled) {
+                return;
+            }
             while (QueriesInFlight.size() < MaxQueriesInFlight && IssueQuery())
             {}
             if (QueriesInFlight.empty()) { // nothing more to do
@@ -274,8 +281,12 @@ namespace NKikimr::NStorage {
                 Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(TGroupId::FromValue(GroupId),
                     result->GetGroupGeneration(), *result));
                 PassAway();
-            } else { // restart from the beginning
-                StartResolving();
+            } else {
+                // No peer may host a VDisk of this group. Avoid polling all static nodes
+                // at network speed while waiting for the controller to recover.
+                RetryScheduled = true;
+                Schedule(RetryDelay, NActors::NewEvent<TEvents::TEvWakeup>());
+                RetryDelay = Min(RetryDelay * 2, TDuration::Seconds(1));
             }
         }
 
@@ -332,6 +343,7 @@ namespace NKikimr::NStorage {
         )
 
         STRICT_STFUNC(StateFunc,
+            cFunc(TEvents::TSystem::Wakeup, StartResolving);
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
             cFunc(TEvPrivate::EvNodeIdsObtained, HandleNodeIdsObtained);
 

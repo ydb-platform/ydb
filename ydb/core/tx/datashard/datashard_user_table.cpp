@@ -113,40 +113,29 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
-bool TUserTable::CheckGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId, bool allowUnowned) const {
-    if (!buildIndexId || columnIds.empty()) {
+bool TUserTable::CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, bool allowUnowned) const {
+    const auto* column = Columns.FindPtr(columnId);
+    if (!buildIndexId || !columnId || !column || column->IsKey || !column->IsStoredGenerated || !column->IsBuildInProgress
+        || (column->BuildIndexId != buildIndexId && !(allowUnowned && !column->BuildIndexId)))
+    {
         return false;
-    }
-
-    const auto* first = Columns.FindPtr(columnIds.front());
-    if (!first || (first->BuildIndexId != buildIndexId && !(allowUnowned && !first->BuildIndexId))) {
-        return false;
-    }
-
-    THashSet<ui32> targets;
-    for (ui32 id : columnIds) {
-        const auto* column = Columns.FindPtr(id);
-        if (!id || !column || column->IsKey || !column->IsStoredGenerated || !column->IsBuildInProgress
-            || column->BuildIndexId != first->BuildIndexId || !targets.insert(id).second)
-        {
-            return false;
-        }
     }
 
     return !AnyOf(Columns, [&](const auto& entry) {
-        return entry.second.MatchesActiveBuild(buildIndexId) && !targets.contains(entry.first);
+        return entry.first != columnId && entry.second.MatchesActiveBuild(buildIndexId);
     });
 }
 
-void TUserTable::InitiateGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) {
-    Y_ENSURE(CheckGeneratedColumnBuild(columnIds, buildIndexId, /*allowUnowned=*/true));
+void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
+    Y_ENSURE(CheckGeneratedColumnBuild(columnId, buildIndexId, /*allowUnowned=*/true));
 
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
     for (auto& description : *schema.MutableColumns()) {
-        if (IsIn(columnIds, description.GetId())) {
-            Columns.at(description.GetId()).BuildIndexId = buildIndexId;
+        if (description.GetId() == columnId) {
+            Columns.at(columnId).BuildIndexId = buildIndexId;
             description.SetBuildIndexId(buildIndexId);
+            break;
         }
     }
     SetSchema(schema);
@@ -177,20 +166,21 @@ bool TUserTable::FinishColumnBuilding() {
     return changed;
 }
 
-bool TUserTable::PublishGeneratedColumns(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) {
-    if (!CheckGeneratedColumnBuild(columnIds, buildIndexId, /*allowUnowned=*/false)) {
+bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
+    if (!CheckGeneratedColumnBuild(columnId, buildIndexId, /*allowUnowned=*/false)) {
         return false;
     }
 
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
     for (auto& description : *schema.MutableColumns()) {
-        if (IsIn(columnIds, description.GetId())) {
-            auto& column = Columns.at(description.GetId());
+        if (description.GetId() == columnId) {
+            auto& column = Columns.at(columnId);
             column.IsBuildInProgress = false;
             column.BuildIndexId = 0;
             description.SetIsBuildInProgress(false);
             description.ClearBuildIndexId();
+            break;
         }
     }
     SetSchema(schema);

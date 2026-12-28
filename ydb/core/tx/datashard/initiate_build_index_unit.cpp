@@ -34,7 +34,7 @@ public:
         const auto pathId = TPathId::FromProto(params.GetPathId());
         Y_ENSURE(pathId.OwnerId == DataShard.GetPathOwnerId());
 
-        const auto& columnIds = params.GetBuildColumnIds();
+        const auto columnId = params.BuildColumnIdsSize() ? params.GetBuildColumnIds(0) : 0u;
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
@@ -50,9 +50,9 @@ public:
             }
 
             tableInfo = DataShard.AlterTableAddIndex(ctx, txc, pathId, version, indexDesc);
-        } else if (!columnIds.empty()) {
+        } else if (columnId) {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            tableInfo->InitiateGeneratedColumnBuild(columnIds, params.GetBuildIndexId());
+            tableInfo->InitiateGeneratedColumnBuild(columnId, params.GetBuildIndexId());
             NIceDb::TNiceDb db(txc.DB);
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         } else {
@@ -71,7 +71,7 @@ public:
         ui64 txId = tx->GetTxId();
         Y_ENSURE(step != 0);
 
-        if (columnIds.empty()) {
+        if (!columnId) {
             const TSnapshotKey key(pathId, step, txId);
             const ui64 flags = TSnapshot::FlagScheme;
 

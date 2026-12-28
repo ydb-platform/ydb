@@ -1063,32 +1063,19 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(!restarted.GetBuildIndexScanManager().GetScans().contains(terminal.GetId()));
     }
 
-    Y_UNIT_TEST(DropRequiresAllColumnsOfGeneratedBuild) {
+    Y_UNIT_TEST_TWIN(GeneratedDropRetry, AfterCompletion) {
         TGeneratedColumnScanTest test;
         const auto terminal = test.RunScanAndWaitForTerminalReport();
         UNIT_ASSERT_VALUES_EQUAL_C(terminal.GetStatus(), NKikimrIndexBuilder::DONE, terminal.DebugString());
-        test.RestartShard();
 
         const auto pathId = test.GetTableId().PathId;
         auto& shard = test.FirstShard();
         const auto original = shard.GetUserTables().at(pathId.LocalPathId);
         const auto tags = NDataShard::GetAllTags(*original);
         const auto valueId = tags.at("value");
-        const auto secondId = tags.at("b");
-        const auto otherId = tags.at("a");
+        const auto ordinaryId = tags.at("b");
         const auto buildId = terminal.GetId();
-        const auto otherBuildId = buildId + 2;
-        NKikimrSchemeOp::TTableDescription schema;
-        original->GetSchema(schema);
-        for (auto& column : *schema.MutableColumns()) {
-            if (column.GetId() == secondId || column.GetId() == otherId) {
-                column.SetIsBuildInProgress(true);
-                column.SetBuildIndexId(column.GetId() == secondId ? buildId : otherBuildId);
-                column.MutableDefaultFromExpression()->SetStored(true);
-            }
-        }
-        shard.SetUserTable(pathId, MakeIntrusive<NDataShard::TUserTable>(*original, schema));
-        UNIT_ASSERT(shard.GetBuildIndexScanManager().GetScans().contains(buildId));
+        const auto version = original->GetTableSchemaVersion() + 1;
 
         NKikimrTxDataShard::TFlatSchemeTransaction tx;
         const auto seqNo = shard.GetLastSchemeOpSeqNo();
@@ -1097,45 +1084,63 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         auto& alter = *tx.MutableAlterTable();
         pathId.ToProto(alter.MutablePathId());
         alter.SetName(original->Name);
-        alter.SetTableSchemaVersion(original->GetTableSchemaVersion() + 1);
+        alter.SetTableSchemaVersion(version);
         auto& first = *alter.AddDropColumns();
         first.SetId(valueId);
         first.SetName("value");
+        auto& second = *alter.AddDropColumns();
+        second.SetId(ordinaryId);
+        second.SetName("b");
 
         const auto sender = test.Runtime.AllocateEdgeActor();
         const auto txId = buildId + 1;
-        test.ExpectSchemeChanged(txId, tx, sender);
-
-        auto retry = tx;
-        retry.MutableSeqNo()->SetRound(seqNo.Round + 2);
-        auto& secondDrop = *alter.AddDropColumns();
-        secondDrop.SetId(secondId);
-        secondDrop.SetName("b");
         const auto prepared = test.ProposeSchemeTx(txId, tx, sender);
         UNIT_ASSERT_C(prepared->Get()->IsPrepared(), prepared->Get()->Record.DebugString());
-        test.ExpectSchemeChanged(txId, retry, sender);
-
-        auto& retryAlter = *retry.MutableAlterTable();
-        retryAlter.ClearDropColumns();
-        test.ExpectSchemeChanged(txId, retry, sender);
-        auto& otherDrop = *retryAlter.AddDropColumns();
-        otherDrop.SetId(otherId);
-        otherDrop.SetName("a");
-        test.ExpectSchemeChanged(txId, retry, sender);
-
         tx.MutableSeqNo()->SetRound(seqNo.Round + 2);
-        alter.MutableDropColumns()->SwapElements(0, 1);
-        const auto accepted = test.ProposeSchemeTx(txId, tx, sender);
-        UNIT_ASSERT_C(accepted->Get()->IsPrepared(), accepted->Get()->Record.DebugString());
-        test.PlanSchemeTx(txId, accepted->Get()->Record, sender);
+
+        if constexpr (!AfterCompletion) {
+            test.RestartShard();
+            UNIT_ASSERT(test.FirstShard().GetBuildIndexScanManager().GetScans().contains(buildId));
+            auto changed = tx;
+            auto& changedAlter = *changed.MutableAlterTable();
+            changedAlter.SetTableSchemaVersion(version + 1);
+            test.ExpectSchemeChanged(txId, changed, sender);
+
+            changedAlter.SetTableSchemaVersion(version);
+            changedAlter.MutableDropColumns()->DeleteSubrange(0, 1);
+            test.ExpectSchemeChanged(txId, changed, sender);
+            changedAlter.ClearDropColumns();
+            test.ExpectSchemeChanged(txId, changed, sender);
+
+            alter.MutableDropColumns()->SwapElements(0, 1);
+            const auto retry = test.ProposeSchemeTx(txId, tx, sender);
+            UNIT_ASSERT_C(retry->Get()->IsPrepared(), retry->Get()->Record.DebugString());
+            UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == NDataShard::TSchemeOpSeqNo(tx.GetSeqNo()));
+        }
+
+        test.PlanSchemeTx(txId, prepared->Get()->Record, sender);
         const auto completed = test.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
         UNIT_ASSERT_C(completed->Get()->IsComplete(), completed->Get()->Record.DebugString());
+
+        if constexpr (AfterCompletion) {
+            const auto lastSeqNo = test.FirstShard().GetLastSchemeOpSeqNo();
+            tx.MutableSeqNo()->SetGeneration(lastSeqNo.Generation);
+            tx.MutableSeqNo()->SetRound(lastSeqNo.Round + 1);
+            const auto replay = test.ProposeSchemeTx(txId, tx, sender);
+            const auto& result = replay->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::ERROR,
+                result.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.ErrorSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetError(0).GetKind(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
+            UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == NDataShard::TSchemeOpSeqNo(tx.GetSeqNo()));
+        }
+
         test.RestartShard();
         const auto& restarted = test.FirstShard();
-        const auto& columns = restarted.GetUserTables().at(pathId.LocalPathId)->Columns;
-        UNIT_ASSERT(!columns.contains(valueId));
-        UNIT_ASSERT(!columns.contains(secondId));
-        UNIT_ASSERT(columns.at(otherId).MatchesActiveBuild(otherBuildId));
+        const auto& updated = *restarted.GetUserTables().at(pathId.LocalPathId);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetTableSchemaVersion(), version);
+        UNIT_ASSERT(!updated.Columns.contains(valueId));
+        UNIT_ASSERT(!updated.Columns.contains(ordinaryId));
         UNIT_ASSERT(!restarted.GetBuildIndexScanManager().GetScans().contains(buildId));
     }
 

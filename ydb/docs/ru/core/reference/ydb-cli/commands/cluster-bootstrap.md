@@ -1,6 +1,8 @@
 # Инициализация кластера
 
-Команда `admin cluster bootstrap` инициализирует хранилище кластера после запуска статических узлов. Подготовка узлов и пример подключения с сертификатами приведены в [инструкции по развёртыванию с конфигурацией V2](../../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#initialize-cluster).
+Команда `admin cluster bootstrap` инициализирует хранилище при первом развёртывании кластера с конфигурацией V2. Выполните её после запуска статических узлов и до создания первой базы данных. При обычном перезапуске узлов повторная инициализация не нужна.
+
+Подготовка узлов и пример подключения с сертификатами приведены в [инструкции по развёртыванию кластера](../../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#initialize-cluster).
 
 ```bash
 {{ ydb-cli }} [global options] admin cluster bootstrap --uuid <id> [--allow-unknown-fields]

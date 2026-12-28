@@ -1,6 +1,8 @@
 # Cluster initialization
 
-The `admin cluster bootstrap` command initializes cluster storage after the static nodes start. For prerequisites and an example using client certificates, see the [V2 deployment instructions](../../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#initialize-cluster).
+Use `admin cluster bootstrap` to initialize storage when you first deploy a cluster with a V2 configuration. Run it after starting the static nodes and before creating the first database. You do not need to run it again when you restart the nodes.
+
+For prerequisites and an example using client certificates, see the [cluster deployment instructions](../../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v2.md#initialize-cluster).
 
 ```bash
 {{ ydb-cli }} [global options] admin cluster bootstrap --uuid <id> [--allow-unknown-fields]

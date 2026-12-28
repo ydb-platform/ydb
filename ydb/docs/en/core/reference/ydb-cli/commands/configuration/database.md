@@ -8,7 +8,7 @@ Specify the [connection parameters](../../connect.md): the endpoint and database
 
 ## Fetch the configuration {#fetch}
 
-The `fetch` command (aliases: `get`, `dump`) prints the `DatabaseConfig` YAML document without changing `metadata.version`. The command fails if the database has no separate configuration.
+The `fetch` command (aliases: `get`, `dump`) prints the `DatabaseConfig` YAML document stored for the database, preserving `metadata.version`. It does not merge in settings inherited from the cluster. The command fails if the database has no separate configuration.
 
 When you connect to the domain root, the command may print a `DatabaseConfig` for one of the databases alongside `MainConfig`. To fetch only the cluster configuration, use [`admin cluster config fetch`](cluster/fetch.md).
 
@@ -24,7 +24,7 @@ The command accepts the same options as `admin cluster config fetch`. The `--v2-
 
 To replace a database configuration, the cluster must have the `database_yaml_config_allowed` flag enabled. [Check availability](../../../configuration/feature_flags.md#check-availability).
 
-The `replace` command replaces the entire database configuration. In the YAML document, set `metadata.kind` to `DatabaseConfig` and specify the database path in `metadata.database`. The path must match the database you connect to. When editing the output of [fetch](#fetch), leave `metadata.version` unchanged. The server checks this version to prevent overwriting concurrent changes.
+The `replace` command replaces the entire `DatabaseConfig` for this database. It does not change the cluster configuration (`MainConfig`). In the YAML document, set `metadata.kind` to `DatabaseConfig` and specify the database path in `metadata.database`. The path must match the database you connect to. When editing the output of [fetch](#fetch), leave `metadata.version` unchanged. The server checks this version to prevent overwriting concurrent changes.
 
 The command asks for confirmation before replacing the database configuration. To skip the prompt, use the [global option](../global-options.md) `-y` (`--assume-yes`).
 
@@ -59,13 +59,17 @@ Option | Description
 `--skip-volatile` | Exclude volatile configurations when resolving locally.
 `--output-directory DIR` | Write the results to files in the specified directory instead of standard output.
 
-## Generate a configuration {#generate}
+## Generate a cluster configuration {#generate}
 
-The `generate` command fetches the startup configuration and converts a static configuration into a `MainConfig` YAML document. This is a cluster configuration, not input for [replacing the database configuration](#replace). If the startup configuration is already dynamic, the command prints a message instead of YAML.
+The `generate` command produces a `MainConfig` for the entire cluster, even when you connect to an individual database. It uses the startup YAML of the node that hosts [Console](../../../../concepts/glossary.md#console). The output is the same as for [`admin cluster config generate`](cluster/generate.md#examples).
+
+If the startup YAML already contains a `metadata` section, the command prints `Startup config is already dynamic` instead of YAML.
 
 ```bash
 {{ ydb-cli }} [global options...] admin database config generate
 ```
+
+To edit settings for an individual database, start with the output of [`admin database config fetch`](#fetch). [Replacing a database configuration](#replace) requires `DatabaseConfig`, not `MainConfig`.
 
 ## Configuration versions on nodes {#version}
 

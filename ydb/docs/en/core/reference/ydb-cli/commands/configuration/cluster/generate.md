@@ -1,33 +1,28 @@
 # admin cluster config generate
 
-With the `admin cluster config generate` command, you can generate a [dynamic configuration](../../../../../devops/configuration-management/configuration-v1/dynamic-config.md) file based on the [static configuration](../../../../../reference/configuration/index.md) file on the {{ ydb-short-name }} cluster.
-The dynamic configuration uses the format of an extended static configuration; the command automates the conversion process.
+The `admin cluster config generate` command converts a static cluster configuration to a [dynamic configuration](../../../../../devops/configuration-management/configuration-v1/dynamic-config.md). It retrieves the startup YAML of the node that hosts the [Console](../../../../../concepts/glossary.md#console) system tablet.
+
+The CLI places the original settings under `config`, adds a `metadata` section, and writes the resulting `MainConfig` to standard output without changing the cluster configuration.
 
 {% include [experimental-command](../../_includes/experimental-command.md) %}
 
-General command syntax:
-
 ```bash
-ydb [global options...] admin cluster config generate
+{{ ydb-cli }} [global options...] admin cluster config generate
 ```
 
-* `global options` — Global parameters.
+Specify the cluster [connection parameters](../../../connect.md). You can omit the database path. If you use `-d`, specify the domain root, such as `/Root`.
 
-View the description of the dynamic configuration generation command:
+If the startup YAML already contains a `metadata` section, the command prints `Startup config is already dynamic` instead of YAML. To retrieve the current cluster configuration, use [`admin cluster config fetch`](fetch.md).
 
-```bash
-ydb admin cluster config generate --help
-```
+## Example {#examples}
 
-## Examples {#examples}
-
-Generate the dynamic configuration based on the static configuration:
+On the `mirror-3-dc-9nodes` tab of the [V1 deployment example](../../../../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v1.md#config), the static YAML starts with `static_erasure: mirror-3-dc`. This example assumes that the `cluster-admin` [profile](../../../profile/index.md) contains the connection settings and administrator credentials for this cluster.
 
 ```bash
-ydb admin cluster config generate > config.yaml
+{{ ydb-cli }} -p cluster-admin admin cluster config generate
 ```
 
-After executing this command, the `config.yaml` file will contain a YAML document in the following format:
+The start of the output shows `static_erasure` under `config`:
 
 ```yaml
 metadata:
@@ -35,12 +30,7 @@ metadata:
   cluster: ""
   version: 0
 config:
-  <static cluster configuration>
+  static_erasure: mirror-3-dc
 ```
 
-## Using the Generated Dynamic Configuration
-
-After generating the dynamic configuration, you can perform the following steps:
-
-1. Add configuration parameters to the dynamic configuration file.
-2. Apply the dynamic configuration to the cluster using the [`admin cluster config replace`](replace.md) command.
+When [migrating to V2](../../../../../devops/configuration-management/migration/migration-to-v2.md), use `generate` only if the cluster has no dynamic configuration. Follow the migration instructions to complete and apply the generated YAML.

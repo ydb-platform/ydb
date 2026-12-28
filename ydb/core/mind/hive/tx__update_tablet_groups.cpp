@@ -142,6 +142,10 @@ public:
         }
         // A deferred reassign can start from ReadyToWork. A late reply must respect a stop or storage block.
         if (!tablet->IsReadyToAssignGroups() && !tablet->IsReadyToReassignTablet()) {
+            // An in-flight block still owns the restart notification.
+            if (!tablet->CanParticipateInReassign()) {
+                NotifyCancel(tablet);
+            }
             return true;
         }
         auto& channelsToReassign = ForcedReassign ? forcedChannels : tablet->ChannelProfileNewGroup;

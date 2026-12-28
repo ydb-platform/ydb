@@ -13499,7 +13499,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         // Leave an ordinary assignment waiting for a pool refresh. A forced assignment
         // consumes the same channel mask before the refresh reply reaches Hive.
         TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> refresh(runtime);
-        SendReassignTablet(runtime, hiveTablet, tabletId, TVector<ui32>{0});
+        runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=ReassignTablet&tablet=" << tabletId << "&channel=0&wait=1", HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
         runtime.WaitFor("pending pool refresh", [&] { return !refresh.empty(); });
 
         const auto hiveActor = GetHiveActor(runtime, hiveTablet);
@@ -13526,6 +13528,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             blockResult.Stop().Unblock();
             MakeSureTabletIsUp(runtime, tabletId, 0);
         }
+        const auto reply = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender, TDuration::Seconds(10));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Json, "{\"total\":1}");
     }
 
     Y_UNIT_TEST(TestStaleGroupUpdateDuringStorageBlock) {
@@ -13540,12 +13545,16 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         TMonDiagnosticsTest test(true, 2);
         const auto tablet = test.Tablets.front();
         TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> refresh(test.Runtime);
-        SendReassignTablet(test.Runtime, test.HiveTablet, tablet, TVector<ui32>{0});
+        test.Runtime.SendToPipe(test.HiveTablet, test.Sender, new NMon::TEvRemoteHttpInfo(
+            TStringBuilder() << "/app?page=ReassignTablet&tablet=" << tablet << "&channel=0&wait=1", HTTP_METHOD_POST),
+            0, GetPipeConfigWithRetries());
         test.Runtime.WaitFor("pending pool refresh", [&] { return !refresh.empty(); });
 
         SendStopTablet(test.Runtime, test.HiveTablet, tablet, 0);
         refresh.Stop().Unblock();
-        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        const auto reply = test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(test.Sender, TDuration::Seconds(10));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Json, "{\"total\":0}");
         const auto info = GetHiveTabletInfo(test.Runtime, test.HiveTablet, tablet, test.Sender, true);
         UNIT_ASSERT_VALUES_EQUAL(info.GetState(), static_cast<ui32>(NHive::ETabletState::StoppingInGroupAssignment));
         UNIT_ASSERT_VALUES_EQUAL(info.GetTabletChannels(0).HistorySize(), 1);

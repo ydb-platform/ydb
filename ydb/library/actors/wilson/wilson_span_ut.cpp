@@ -47,6 +47,21 @@ Y_UNIT_TEST_SUITE(TSpan) {
         }
     }
 
+    Y_UNIT_TEST(ShardEventQuotaReservesLastAcknowledgementAndResets) {
+        TEventQuota quota;
+        for (ui32 i = 0; i < 31; ++i) {
+            UNIT_ASSERT(quota.TryTake(32, 1, false));
+        }
+        UNIT_ASSERT(!quota.TryTake(32, 1, false));
+        UNIT_ASSERT(quota.TryTake(32, 1, true));
+        UNIT_ASSERT(!quota.TryTake(32, 1, true));
+        UNIT_ASSERT_VALUES_EQUAL(quota.Recorded(), 32);
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetDropped(), 2);
+        quota = {};
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetDropped(), 0);
+        UNIT_ASSERT(quota.TryTake(32, 1, false));
+    }
+
     Y_UNIT_TEST(EventBudgetGuardsBeforeBuildingAttributes) {
         NActors::TTestActorRuntimeBase runtime;
         runtime.Initialize();

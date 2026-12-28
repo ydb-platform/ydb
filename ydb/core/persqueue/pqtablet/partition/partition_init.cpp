@@ -216,13 +216,9 @@ void TInitConfigStep::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorCon
         break;
 
     default:
-<<<<<<< HEAD
-        AFL_ENSURE(false)("status", response.GetStatus());
-=======
         RestartTablet(TStringBuilder() << "read config failed. status: " << response.GetStatus()
             << " message: " << response.GetMessage());
         return;
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
     };
 
     // There should be no consumers in the configuration of the background partition. When creating a partition,
@@ -329,13 +325,9 @@ bool TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
         case NKikimrProto::NODATA:
             return true;
         default:
-<<<<<<< HEAD
-            AFL_ENSURE(false)("status", response.GetStatus());
-=======
             RestartTablet(TStringBuilder() << "read meta failed. status: " << response.GetStatus()
                 << " message: " << response.GetMessage());
             return false;
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
         };
     };
 
@@ -441,17 +433,11 @@ void TInitInfoRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
                 const auto& pair = range.GetPair(i);
                 PQ_INIT_ENSURE(pair.HasStatus());
 
-<<<<<<< HEAD
-                AFL_ENSURE(pair.GetStatus() == NKikimrProto::OK)
-                    ("status", pair.GetStatus())
-                    ("key", pair.GetKey());
-=======
                 if (pair.GetStatus() != NKikimrProto::OK) {
                     RestartTablet(TStringBuilder() << "read info range pair failed. status: " << pair.GetStatus()
                         << " key: " << pair.GetKey());
                     return;
                 }
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
 
                 PQ_INIT_ENSURE(pair.HasKey());
                 PQ_INIT_ENSURE(pair.HasValue());
@@ -481,12 +467,8 @@ void TInitInfoRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
             PostProcessing(ctx);
             break;
         default:
-<<<<<<< HEAD
-            AFL_ENSURE(false)("status", range.GetStatus());
-=======
             RestartTablet(TStringBuilder() << "read info range failed. status: " << range.GetStatus());
             return;
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
     };
 }
 
@@ -546,12 +528,8 @@ void TInitDataRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
             Done(ctx);
             break;
         default:
-<<<<<<< HEAD
-            AFL_ENSURE(false)("status", range.GetStatus());
-=======
             RestartTablet(TStringBuilder() << "read data range failed. status: " << range.GetStatus());
             return;
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
     };
 }
 
@@ -563,12 +541,6 @@ THashSet<TString> FilterBlobsMetaData(const TVector<NKikimrClient::TKeyValueResp
     for (const auto& range : ranges) {
         for (ui32 i = 0; i < range.PairSize(); ++i) {
             const auto& pair = range.GetPair(i);
-<<<<<<< HEAD
-            AFL_ENSURE(pair.GetStatus() == NKikimrProto::OK) //this is readrange without keys, only OK could be here
-                ("status", pair.GetStatus())
-                ("key", pair.GetKey());
-=======
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
             keys.push_back(pair.GetKey());
         }
     }
@@ -1103,12 +1075,8 @@ void TInitMessageDeduplicatorStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, co
             Done(ctx);
             break;
         default:
-<<<<<<< HEAD
-            AFL_ENSURE(false && "bad status")("status", range->GetStatus());
-=======
             RestartTablet(TStringBuilder() << "read deduplicator range failed. status: " << range->GetStatus());
             return;
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
     };
 }
 
@@ -1206,13 +1174,6 @@ void TInitDataStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActorConte
                 break;
                 }
             case NKikimrProto::ERROR:
-<<<<<<< HEAD
-                AFL_ENSURE(false)
-                    ("m", read.GetMessage())
-                    ("e", response.GetErrorReason());
-            default:
-                AFL_ENSURE(false)("status", read.GetStatus());
-=======
                 RestartTablet(TStringBuilder() << "read head blob failed. index: " << i
                     << " message: " << read.GetMessage()
                     << " errorReason: " << response.GetErrorReason());
@@ -1222,7 +1183,6 @@ void TInitDataStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActorConte
                     << " status: " << read.GetStatus()
                     << " message: " << read.GetMessage());
                 return;
->>>>>>> c7b8e0fce8c (Restart PQ partition tablet on KV init read errors (#64818))
         };
     }
 

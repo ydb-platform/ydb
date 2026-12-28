@@ -1,41 +1,54 @@
 # syntax=docker/dockerfile:1
-FROM ubuntu:22.04 AS builder
+FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS build-base
 
 ARG DEBIAN_FRONTEND=noninteractive
 ENV TZ=Etc/UTC
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-      python3 curl lsb-release python3-dev libc6-dev libidn11-dev libaio1 libaio-dev libgcc-11-dev binutils tree git
+      python3 curl lsb-release python3-dev libc6-dev libidn11-dev libaio1 libaio-dev libgcc-11-dev tree git
 
+FROM build-base AS build-amd64
+ENV YA_PLATFORM=DEFAULT-LINUX-X86_64
+
+FROM build-base AS build-arm64
+ENV YA_PLATFORM=DEFAULT-LINUX-AARCH64
+
+FROM build-${TARGETARCH} AS builder
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
-RUN ./ya make -r -T -DFORCE_VCS_INFO_UPDATE \
+RUN --mount=type=cache,target=/root/.ya \
+    ./ya make --target-platform="$YA_PLATFORM" -r -T -DFORCE_VCS_INFO_UPDATE \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
-    && /ydbwork/out/ydb/apps/ydbd/ydbd -V \
     && tree /ydbwork/out/ \
-    && strip /ydbwork/out/ydb/apps/ydbd/ydbd \
-    && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
+    && ./ya tool strip /ydbwork/out/ydb/apps/ydbd/ydbd
 
 COPY cli/ /ydbwork/cli/
 WORKDIR /ydbwork/cli/
-RUN ./ya make -r -T \
+RUN --mount=type=cache,target=/root/.ya \
+    ./ya make --target-platform="$YA_PLATFORM" -r -T \
       -C ydb/apps/ydb/ydb \
       -o /ydbwork/out/ \
-    && /ydbwork/out/cli/apps/ydb/ydb version \
     && tree /ydbwork/out/ \
-    && strip /ydbwork/out/ydb/apps/ydb/ydb \
-    && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
+    && ./ya tool strip /ydbwork/out/ydb/apps/ydb/ydb
 
 COPY local_ydb/ /ydbwork/local_ydb/
 WORKDIR /ydbwork/local_ydb/
-RUN ./ya make -r -T \
+RUN --mount=type=cache,target=/root/.ya \
+    ./ya make --target-platform="$YA_PLATFORM" -r -T \
       -C ydb/public/tools/local_ydb/local_ydb \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \
-    && strip /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
-    && rm -rf ~/.ya  || echo 'unable to delete ~/.ya' # for reduce cache size
+    && ./ya tool strip /ydbwork/out/ydb/public/tools/local_ydb/local_ydb
+
+FROM scratch AS binaries
+ARG TARGETARCH
+COPY --from=builder \
+    /ydbwork/out/ydb/apps/ydbd/ydbd \
+    /ydbwork/out/ydb/apps/ydb/ydb \
+    /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
+    /${TARGETARCH}/
 
 FROM ubuntu:22.04
 RUN apt-get update  \
@@ -47,11 +60,8 @@ RUN mkdir -p /ydb_data/cluster/kikimr_configs \
     && touch /ydb_data/cluster/kikimr_configs/config.yaml
 
 COPY main/.github/docker/files/ /
-COPY --from=builder \
-    /ydbwork/out/ydb/apps/ydbd/ydbd \
-    /ydbwork/out/ydb/apps/ydb/ydb \
-    /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
-    /
+ARG TARGETARCH
+COPY --from=binaries --chmod=755 /${TARGETARCH}/ydbd /${TARGETARCH}/ydb /${TARGETARCH}/local_ydb /
 
 # Persist the setting in the image so it also applies when /ydb is used
 # as an overridden entrypoint.

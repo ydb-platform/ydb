@@ -65,20 +65,34 @@ class MoveDataScenario:
             )
         assert [(row.id, row.payload) for row in result[0].rows] == self.rows
 
-    def _finished_moves(self):
+    def _move_data_count(self, *sensors):
         return sum(
             value
-            for slot in self.cluster.slots.values()
-            for _, value in slot.monitor.fetch().get_by_name("Deriviative/MoveData/Finished/Count")
+            for monitor in (slot.monitor.fetch() for slot in self.cluster.slots.values())
+            for sensor in sensors
+            for _, value in monitor.get_by_name(sensor)
         )
 
-    def shrink(self, driver, timeout_seconds=180):
-        before = self._finished_moves()
+    def start_shrink(self):
         self.cluster.alter_database(self.database, storage_units_to_remove={"hdd": 1})
 
+    def wait_for_move_data(self):
+        # Slot restarts reset counters, so check the original binary before rolling.
+        def started():
+            return self._move_data_count("Aggregation/SUM/MoveData/Active", "Deriviative/MoveData/Finished/Count")
+
+        assert wait_for(started, timeout_seconds=120), "no ColumnShard started MoveData before the roll"
+
+    def wait_for_shrink(self, driver, timeout_seconds):
         def shrunk():
             self.write_and_read(driver)
             return self._allocated_units() == 2
 
         assert wait_for(shrunk, timeout_seconds=timeout_seconds, max_step_seconds=1), "pool did not shrink"
-        assert wait_for(lambda: self._finished_moves() > before, timeout_seconds=30), "no ColumnShard finished MoveData"
+
+    def shrink(self, driver):
+        finished = "Deriviative/MoveData/Finished/Count"
+        before = self._move_data_count(finished)
+        self.start_shrink()
+        self.wait_for_shrink(driver, timeout_seconds=180)
+        assert wait_for(lambda: self._move_data_count(finished) > before, timeout_seconds=30), "no ColumnShard finished MoveData"

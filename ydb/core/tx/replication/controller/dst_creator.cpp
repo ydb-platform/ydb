@@ -1669,7 +1669,7 @@ bool CheckReplicationConfig(
     return true;
 }
 
-static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TConsistencySettings& settings) {
+EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TConsistencySettings& settings) {
     switch (settings.GetLevelCase()) {
     case NKikimrReplication::TConsistencySettings::kRow:
         return EConsistencyLevel::Row;

@@ -13,6 +13,7 @@
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -92,6 +93,11 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         const auto& topic = result.GetTopicDescription();
+        if (!TCdcCreation::SupportsPartitions(topic)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "CDC mirroring requires fixed unsplit source partitions",
+                ECdcCreateFailure::UnsupportedPartitions);
+        }
+
         TString error;
         if (!Cdc.Prepare(topic, SourceStream, error)) {
             return Error(NKikimrScheme::StatusInvalidParameter, error);
@@ -205,12 +211,15 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     }
 
     void HandleCdcTable(const NKikimrScheme::TEvDescribeSchemeResult& record) {
+        if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
+            return Error(record.GetStatus(), record.GetReason(), ECdcCreateFailure::StreamAbsent);
+        }
         if (!CheckDescribe(record)) {
             return;
         }
 
         TString error;
-        if (!Cdc.CheckTable(record, PathId, SchemeShardId, Owner, error)) {
+        if (!Cdc.CheckTable(record, PathId, SchemeShardId, Consistency, Owner, error)) {
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
@@ -223,9 +232,9 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
                 return Error(record.GetStatus(), record.GetReason());
             }
             if (Cdc.TablePartitionCount != Cdc.Definition.GetTopicPartitions()) {
-                return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                    << "Cannot create CDC mirror: source feed has " << Cdc.Definition.GetTopicPartitions()
-                    << " partitions, destination table has " << Cdc.TablePartitionCount);
+                const TString reason = TStringBuilder() << "Source feed has " << Cdc.Definition.GetTopicPartitions()
+                    << " partitions, destination table has " << Cdc.TablePartitionCount;
+                return Error(NKikimrScheme::StatusPreconditionFailed, reason, ECdcCreateFailure::UnsupportedPartitions);
             }
 
             Cdc.FillCreate(TxBody);
@@ -238,7 +247,10 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
 
         TString error;
         if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
-            return Error(NKikimrScheme::StatusPreconditionFailed, error);
+            const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
+            const bool otherCreator = createTxId && createTxId != Cdc.InitialCreateTxId;
+            return Error(NKikimrScheme::StatusPreconditionFailed, error,
+                otherCreator ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
         }
 
         DescribeCdc(EPath::Topic);
@@ -268,7 +280,8 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         if (Refusal
             && google::protobuf::util::MessageDifferencer::Equivalent(TxBody, Refusal->Proposal))
         {
-            return Error(NKikimrScheme::StatusPreconditionFailed, Refusal->Reason);
+            return Error(Refusal->Status, Refusal->Reason,
+                TxBody.HasCreateCdcStream() ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
         }
         if (TxBody.HasCreateCdcStream() && Cdc.InitialCreateTxId) {
             TxId = Cdc.InitialCreateTxId;
@@ -282,9 +295,6 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
             return SubscribeTx(record.GetTxId());
         case NKikimrScheme::StatusMultipleModifications:
             return record.HasPathCreateTxId() ? SubscribeTx(record.GetPathCreateTxId()) : Retry();
-        case NKikimrScheme::StatusPreconditionFailed:
-            Refusal = TRefusal{TxBody, record.GetReason()};
-            [[fallthrough]];
         case NKikimrScheme::StatusAlreadyExists:
             return AllocateTxId();
         case NKikimrScheme::StatusResourceExhausted:
@@ -294,8 +304,25 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
             }
             [[fallthrough]];
         default:
+            if (RememberRefusal(record.GetStatus(), record.GetReason())) {
+                return AllocateTxId();
+            }
             return Error(record.GetStatus(), record.GetReason());
         }
+    }
+
+    bool RememberRefusal(NKikimrScheme::EStatus status, const TString& reason) {
+        const bool createRejected = TxBody.HasCreateCdcStream() && EqualToOneOf(status,
+            NKikimrScheme::StatusPathDoesNotExist, NKikimrScheme::StatusPathIsNotDirectory,
+            NKikimrScheme::StatusSchemeError, NKikimrScheme::StatusNameConflict,
+            NKikimrScheme::StatusInvalidParameter, NKikimrScheme::StatusReadOnly,
+            NKikimrScheme::StatusAccessDenied, NKikimrScheme::StatusQuotaExceeded,
+            NKikimrScheme::StatusResourceExhausted);
+        if (status != NKikimrScheme::StatusPreconditionFailed && !createRejected) {
+            return false;
+        }
+        Refusal = TRefusal{TxBody, status, reason};
+        return true;
     }
 
     void OnSchemeTxComplete() {
@@ -319,12 +346,20 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         PassAway();
     }
 
-    void Error(NKikimrScheme::EStatus status, const TString& error) {
-        YDB_LOG_ERROR("Error",
-            {"status", status},
-            {"reason", error});
+    void Error(NKikimrScheme::EStatus status, const TString& error,
+            ECdcCreateFailure failure = ECdcCreateFailure::Other)
+    {
+        if (failure == ECdcCreateFailure::UnsupportedPartitions) {
+            YDB_LOG_WARN("Skipping CDC mirror", {"reason", error});
+        } else {
+            YDB_LOG_ERROR("Error",
+                {"status", status},
+                {"reason", error});
+        }
 
-        Send(Parent, new TEvPrivate::TEvCreateDstResult(ReplicationId, TargetId, status, error));
+        auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, status, error);
+        result->CdcFailure = failure;
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -426,14 +461,17 @@ public:
 
     TDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
-            const NKikimrReplicationController::TCdcTarget& birth, const TString& consumer)
+            EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth,
+            const TString& consumer)
         : TDstCdcCreator(EMode::Attach, parent, schemeShardId, database, replicationPathId, rid, tid)
     {
+        Consistency = consistency;
         Cdc.Settings.TablePathId = TPathId::FromProto(birth.GetTablePathId());
         Cdc.Settings.Consumer = consumer;
         if (birth.HasStreamPathId()) {
             Cdc.Settings.StreamPathId = TPathId::FromProto(birth.GetStreamPathId());
         }
+        Cdc.ActivateOnDetach = birth.GetActivateOnDetach();
         Cdc.InitialCreateTxId = birth.GetInitialCreateTxId();
         Definition = birth.GetDefinition();
         Topic = birth.GetTopicSetup();
@@ -473,6 +511,7 @@ private:
     NKikimrSchemeOp::TCreateCdcStream Definition;
     NKikimrPQ::TPQTabletConfig Topic;
     TCdcCreation Cdc;
+    EConsistencyLevel Consistency = EConsistencyLevel::Row;
     EPath Describe = EPath::Table;
     TString Owner;
     ui64 RetryGeneration = 0;
@@ -480,6 +519,7 @@ private:
     NKikimrSchemeOp::TModifyScheme TxBody;
     struct TRefusal {
         NKikimrSchemeOp::TModifyScheme Proposal;
+        NKikimrScheme::EStatus Status;
         TString Reason;
     };
     std::optional<TRefusal> Refusal;
@@ -497,8 +537,9 @@ IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOn
     auto* replication = GetReplication();
     const auto& cdc = GetCdc();
     if (cdc.HasInitialCreateTxId()) {
+        const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
         return new TDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-            replication->GetPathId(), replication->GetId(), GetId(), cdc, GetStreamConsumerName());
+            replication->GetPathId(), replication->GetId(), GetId(), consistency, cdc, GetStreamConsumerName());
     }
 
     const auto* table = replication->FindTarget(cdc.GetParentTargetId());

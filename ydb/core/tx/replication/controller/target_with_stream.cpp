@@ -301,7 +301,7 @@ bool TTargetWithStream::ShouldWaitForCdcBeforeStartingWorkers() const {
         return false;
     }
 
-    const bool resuming = GetDstState() == EDstState::Alter
+    const bool resuming = GetDstState() == EDstState::Alter && GetDstPathId()
         && GetReplication()->GetDesiredState() == TReplication::EState::Ready;
     if (!EqualToOneOf(GetDstState(), EDstState::Ready, EDstState::PreparingCdc) && !resuming) {
         return false;

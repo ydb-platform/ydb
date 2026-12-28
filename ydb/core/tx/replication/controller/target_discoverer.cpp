@@ -18,6 +18,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
@@ -38,11 +39,6 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
 
     auto& target = result.emplace_back(TReplication::ETargetKind::Table,
         std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
-    target.CdcStreams = desc.GetChangefeedDescriptions();
-    EraseIf(target.CdcStreams, [](const auto& stream) {
-        return !TTargetCdcTopic::IsUserStream(stream);
-    });
-
     YDB_LOG_INFO("Add target",
         {"srcPath", target.Config->GetSrcPath()},
         {"dstPath", target.Config->GetDstPath()},
@@ -153,7 +149,31 @@ TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, c
     return {};
 }
 
+bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
+        const NYdb::NTable::TTableDescription& description)
+{
+    auto& streams = table.CdcStreams;
+    streams = description.GetChangefeedDescriptions();
+    EraseIf(streams, [&](const auto& stream) {
+        Ydb::Table::ChangefeedDescription feed;
+        stream.SerializeTo(feed);
+
+        const bool supported = TTargetCdcTopic::CanMirror(feed);
+        if (!supported && TTargetCdcTopic::IsUserStream(feed)) {
+            YDB_LOG_WARN("Skipping unsupported CDC settings",
+                {"table", table.Config->GetSrcPath()},
+                {"feed", feed.name()});
+        }
+        return !supported;
+    });
+
+    return !AnyOf(streams, [](const auto& stream) {
+        return stream.GetState() == NYdb::NTable::EChangefeedState::InitialScan;
+    });
+}
+
 class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
+
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
         Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(Paths.at(idx).first, {}), 0, idx);
@@ -244,7 +264,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"iteration", Backoff.GetIteration()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it);
+                return RetryDescribe(*it, Backoff);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -280,6 +300,12 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
+            if (CanMirrorChangefeeds()) {
+                if (!CollectChangefeeds(targets.front(), result.GetTableDescription())) {
+                    return RetryDescribe(*it, ScanBackoff);
+                }
+            }
+
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
         } else {
             YDB_LOG_ERROR("Describe table failed",
@@ -288,7 +314,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"issues", result.GetIssues().ToOneLineString()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it);
+                return RetryDescribe(*it, Backoff);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -347,7 +373,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"issues", result.GetIssues().ToOneLineString()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it);
+                return RetryDescribe(*it, Backoff);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -360,6 +386,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     bool AllowsTopicMirroring() const {
         const auto& consistency = Config.GetConsistencySettings();
         return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
+    }
+
+    bool CanMirrorChangefeeds() const {
+        return CdcOwner && AllowsTopicMirroring() && !Config.GetSrcConnectionParams().GetEndpoint().empty();
     }
 
     void AddFailure(const TString& src, const TString& error) {
@@ -510,19 +540,19 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    void ScheduleRetry() {
+    void ScheduleRetry(TBackoff& backoff) {
         if (DescribeRetries.empty() && ListingRetries.empty()) {
-            Schedule(Backoff.Next(), new TEvents::TEvWakeup);
+            Schedule(backoff.Next(), new TEvents::TEvWakeup);
         }
     }
 
-    void RetryDescribe(ui32 idx) {
-        ScheduleRetry();
+    void RetryDescribe(ui32 idx, TBackoff& backoff) {
+        ScheduleRetry(backoff);
         DescribeRetries.insert(idx);
     }
 
     void RetryListing(ui64 id) {
-        ScheduleRetry();
+        ScheduleRetry(Backoff);
         ListingRetries.insert(id);
     }
 
@@ -553,11 +583,12 @@ public:
     }
 
     explicit TTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-        const NKikimrReplication::TReplicationConfig& config)
+        const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner)
         : Parent(parent)
         , ReplicationId(rid)
         , YdbProxy(proxy)
         , Config(config)
+        , CdcOwner(cdcOwner)
         , LogPrefix(CreateActorLogPrefix("TargetDiscoverer", ReplicationId))
         , Backoff(5)
     {
@@ -605,6 +636,7 @@ private:
     const ui64 ReplicationId;
     const TActorId YdbProxy;
     const NKikimrReplication::TReplicationConfig Config;
+    const TPathId CdcOwner;
     TVector<std::pair<TString, TString>> Paths;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -622,13 +654,14 @@ private:
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry> Failed;
 
     TBackoff Backoff;
+    TBackoff ScanBackoff;
 
 }; // TTargetDiscoverer
 
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-    const NKikimrReplication::TReplicationConfig& config)
+    const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner)
 {
-    return new TTargetDiscoverer(parent, rid, proxy, config);
+    return new TTargetDiscoverer(parent, rid, proxy, config, cdcOwner);
 }
 
 }

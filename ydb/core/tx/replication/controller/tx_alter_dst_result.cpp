@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -53,7 +54,9 @@ public:
             return true;
         }
 
-        if (target->GetDstState() != TReplication::EDstState::Alter) {
+        if (target->GetDstState() != TReplication::EDstState::Alter
+            && target->GetDstState() != TReplication::EDstState::PreparingCdc)
+        {
             YDB_LOG_WARN_CTX(ctx, "Dst state mismatch",
                 {"rid", rid},
                 {"tid", tid},
@@ -134,7 +137,10 @@ public:
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
 
-        if (Replication->GetState() != TReplication::EState::Ready
+        const auto desiredState = Replication->GetDesiredState();
+        const bool progressCdcParent = TTargetCdcTopic::Cast(target) && Ev->Get()->IsSuccess()
+            && desiredState == TReplication::EState::Ready;
+        if (!progressCdcParent && Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Removing)
         {
             Replication.Reset();

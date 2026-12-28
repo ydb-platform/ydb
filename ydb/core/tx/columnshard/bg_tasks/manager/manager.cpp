@@ -123,4 +123,13 @@ bool TSessionsManager::IsSessionComplete(const TString& className, const TString
     return logic->IsFinished() || logic->IsReadyForRemoveOnFinished();
 }
 
+bool TSessionsManager::IsSessionReadyForStart(const TString& className, const TString& identifier) const {
+    auto session = Storage->GetSession(className, identifier);
+    if (!session) {
+        return false;
+    }
+    const auto& logic = session->GetLogicContainer();
+    return logic->IsReadyForStart() && !logic->IsFinished();
+}
+
 }   // namespace NKikimr::NOlap::NBackground

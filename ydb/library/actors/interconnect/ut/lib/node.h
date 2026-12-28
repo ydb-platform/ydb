@@ -18,6 +18,7 @@
 
 #include <library/cpp/logger/backend.h>
 
+#include <util/generic/maybe.h>
 #include <util/generic/yexception.h>
 #include <util/string/cast.h>
 #include <util/system/env.h>
@@ -29,8 +30,8 @@
 using namespace NActors;
 
 class TNode {
+    TMaybe<TTempFile> CaFile;
     THolder<TActorSystem> ActorSystem;
-    TString CaPath;
     TInterconnectProxyCommon::TPtr Common;
 
 public:
@@ -126,8 +127,8 @@ public:
         if (withTls) {
             common->Settings.Certificate = NInterconnect::GetCertificateForTest();
             common->Settings.PrivateKey = NInterconnect::GetPrivateKeyForTest();
-            CaPath = NInterconnect::GetTempCaPathForTest();
-            common->Settings.CaFilePath = CaPath;
+            CaFile = NInterconnect::MakeTempCaFileForTest();
+            common->Settings.CaFilePath = CaFile->Name();
             common->Settings.EncryptionMode = EEncryptionMode::REQUIRED;
         }
 
@@ -230,7 +231,6 @@ public:
 
     ~TNode() {
         Stop();
-        unlink(CaPath.c_str());
     }
 
     void Stop() {

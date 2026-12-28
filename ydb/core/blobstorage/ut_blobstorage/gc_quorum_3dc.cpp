@@ -345,6 +345,155 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         }
     };
 
+    Y_UNIT_TEST(AssimilateExportsLocallyAppliedHardBarrier) {
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env;
+        const TString data = "obsolete";
+        const TLogoBlobID id(100500, 1, 2, 0, data.size(), 0);
+        const auto disk = env.Initial->GetVDiskInSubgroup(0, id.Hash());
+        const auto service = env.Initial->GetActorId(env.Initial->GetOrderNumber(disk));
+        env.PutBlob(disk, TLogoBlobID(id, 1), data);
+
+        // Only this VDisk receives the commands. A single ingress bit can never confirm the soft barrier.
+        auto write = [&](bool hard, ui32 gen, ui32 counter, ui32 collectGen, ui32 step) {
+            env.WithQueueId(disk, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+                const auto edge = env.Runtime->AllocateEdgeActor(queue.NodeId());
+                auto request = std::make_unique<TEv::TEvVCollectGarbage>(id.TabletID(), gen, counter, id.Channel(),
+                    true, collectGen, step, hard, nullptr, nullptr, disk, env.Now() + TDuration::Seconds(30));
+                env.Runtime->Send(IEventHandle::Create(queue, edge, request.release()), queue.NodeId());
+                auto reply = env.WaitForEdgeActorEvent<TEv::TEvVCollectGarbageResult>(edge);
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrProto::OK);
+            });
+        };
+        auto check = [&](bool deleted) {
+            for (bool reverse : {false, true}) {
+                const auto edge = env.Runtime->AllocateEdgeActor(service.NodeId());
+                auto request = std::make_unique<TEv::TEvVAssimilate>(disk, std::nullopt, std::nullopt, std::nullopt,
+                    /*ignoreDecommitState=*/true, reverse);
+                env.Runtime->Send(IEventHandle::Create(service, edge, request.release()), service.NodeId());
+                auto reply = env.WaitForEdgeActorEvent<TEv::TEvVAssimilateResult>(edge);
+                const auto& record = reply->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(record.BlobsSize(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(record.BarriersSize(), 1);
+                const auto& barrier = record.GetBarriers(0);
+                UNIT_ASSERT_VALUES_EQUAL(barrier.GetTabletId(), id.TabletID());
+                UNIT_ASSERT_VALUES_EQUAL(barrier.GetChannel(), id.Channel());
+                UNIT_ASSERT(!barrier.HasSoft());
+                UNIT_ASSERT(barrier.HasHard());
+                const auto& hard = barrier.GetHard();
+                UNIT_ASSERT_VALUES_EQUAL(hard.GetRecordGeneration(), deleted ? Max<ui32>() : 7u);
+                UNIT_ASSERT_VALUES_EQUAL(hard.GetPerGenerationCounter(), deleted ? Max<ui32>() : 11u);
+                UNIT_ASSERT_VALUES_EQUAL(hard.GetCollectGeneration(), deleted ? Max<ui32>() : id.Generation());
+                UNIT_ASSERT_VALUES_EQUAL(hard.GetCollectStep(), deleted ? Max<ui32>() : id.Step());
+            }
+        };
+        write(false, 7, 10, id.Generation(), id.Step() + 1);
+        write(true, 7, 11, id.Generation(), id.Step());
+        check(false);
+        write(true, Max<ui32>(), Max<ui32>(), Max<ui32>(), Max<ui32>());
+        check(true);
+    }
+
+    Y_UNIT_TEST(RepairReissuesBarriersAfterKeep) {
+        using TEv = TEvBlobStorage;
+        using G = NKikimrBlobStorage::TGroupState;
+        TSoloRecoveryEnv env;
+        const auto client = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+        const TString data = "live";
+        const TLogoBlobID kept(100500, 1, 2, 0, data.size(), 0);
+        const ui32 primary = env.PutParts(kept, data);
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+
+        // A+C acknowledge both barriers in NORMAL. B can pull their ingress but never
+        // contributes a bit of its own. After excluding C neither mask has quorum.
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEv::EvVCollectGarbage) {
+                const auto& record = event->Get<TEv::TEvVCollectGarbage>()->Record;
+                return record.GetVDiskID().GetRing() != env.Other;
+            }
+            return true;
+        };
+        for (bool hard : {true, false}) {
+            env.Runtime->WrapInActorContext(client, [&] {
+                SendToBSProxy(client, env.Initial->GroupID, new TEv::TEvCollectGarbage(kept.TabletID(), 7,
+                    hard ? 10 : 11, kept.Channel(), true, 1, hard ? 1 : 2,
+                    hard ? nullptr : new TVector<TLogoBlobID>{kept}, nullptr, env.Now() + TDuration::Seconds(30), false, hard));
+            });
+            auto gc = env.WaitForEdgeActorEvent<TEv::TEvCollectGarbageResult>(client, false);
+            UNIT_ASSERT_VALUES_EQUAL(gc->Get()->Status, NKikimrProto::OK);
+        }
+        env.Sim(TDuration::Minutes(1));
+
+        bool allowKeep = false;
+        bool rejectedKeep = false;
+        bool confirmedKeep = false;
+        bool sawSoft = false;
+        bool sawHard = false;
+        TActorId waitingForKeep;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            const auto type = event->GetTypeRewrite();
+            if (type == TEv::EvAssimilateResult) {
+                auto& page = *event->Get<TEv::TEvAssimilateResult>();
+                if (!page.Barriers.empty()) {
+                    page.Blobs.clear(); // force the Keep onto a subsequent page
+                }
+            } else if (type == TEv::EvCollectGarbage) {
+                const auto& gc = *event->Get<TEv::TEvCollectGarbage>();
+                if (gc.WriteSource != TWriteSource::SyncerMergeGC) {
+                    return true;
+                }
+                UNIT_ASSERT(gc.ForceGroupGeneration && gc.RequirePromotionQuorum && gc.IgnoreBlock);
+                UNIT_ASSERT_VALUES_EQUAL(gc.TabletId, kept.TabletID());
+                UNIT_ASSERT_VALUES_EQUAL(gc.RecordGeneration, 7);
+                UNIT_ASSERT_VALUES_EQUAL(gc.PerGenerationCounter, gc.Hard ? 10 : 11);
+                if (!gc.Collect) {
+                    UNIT_ASSERT(gc.Keep && gc.Keep->size() == 1 && gc.Keep->front() == kept);
+                    waitingForKeep = event->Sender;
+                } else {
+                    UNIT_ASSERT(confirmedKeep);
+                    UNIT_ASSERT_VALUES_EQUAL(gc.CollectGeneration, 1);
+                    UNIT_ASSERT_VALUES_EQUAL(gc.CollectStep, gc.Hard ? 1 : 2);
+                    (gc.Hard ? sawHard : sawSoft) = true;
+                }
+            } else if (type == TEv::EvCollectGarbageResult && event->GetRecipientRewrite() == waitingForKeep) {
+                auto& reply = *event->Get<TEv::TEvCollectGarbageResult>();
+                UNIT_ASSERT_VALUES_EQUAL(reply.Status, NKikimrProto::OK);
+                waitingForKeep = {};
+                if (allowKeep) {
+                    confirmedKeep = true;
+                } else {
+                    reply.Status = NKikimrProto::ERROR;
+                    rejectedKeep = true;
+                }
+            }
+            return true;
+        };
+        env.SetPolicy({env.Survivor, env.Other});
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(rejectedKeep && !sawSoft && !sawHard);
+        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GetMirror3dcState().State, G::DC_FAILURE);
+        allowKeep = true;
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(sawSoft && sawHard);
+        const auto info = env.CurrentGroup();
+        UNIT_ASSERT_VALUES_EQUAL(info->GetMirror3dcState().State, G::DC_FAILURE_INV1);
+        env.Runtime->FilterFunction = {};
+        // Discard all in-memory cutoffs in the included realms and read the rebuilt views.
+        RestartRealm(env, *info, env.Survivor);
+        RestartRealm(env, *info, env.Other);
+        UNIT_ASSERT(HasKeep(env, client, info->GetVDiskInSubgroup(primary, kept.Hash()), kept));
+        env.Runtime->WrapInActorContext(client, [&] {
+            SendToBSProxy(client, info->GroupID, new TEv::TEvAssimilate(std::nullopt, std::nullopt, std::nullopt, true, true));
+        });
+        auto page = env.WaitForEdgeActorEvent<TEv::TEvAssimilateResult>(client, false);
+        UNIT_ASSERT_VALUES_EQUAL(page->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(page->Get()->Barriers.size(), 1);
+        const auto& barrier = page->Get()->Barriers.front();
+        UNIT_ASSERT_VALUES_EQUAL(barrier.Soft.PerGenerationCounter, 11);
+        UNIT_ASSERT_VALUES_EQUAL(barrier.Hard.PerGenerationCounter, 10);
+    }
+
     auto ReadDiskStatus(TSoloRecoveryEnv& env, ui32 order) {
         const auto info = env.CurrentGroup();
         const auto service = info->GetActorId(order);

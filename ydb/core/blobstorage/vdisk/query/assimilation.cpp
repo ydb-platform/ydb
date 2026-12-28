@@ -154,27 +154,39 @@ namespace NKikimr {
             pb->SetTabletId(key.TabletId);
             pb->SetChannel(key.Channel);
 
-            // During generation sync the raw index may already have quorum for a deferred
-            // soft barrier. Export the same cutoff that this snapshot uses to filter blobs.
-            const bool useAppliedSoft = Snap.HullCtx->WaitForMetadataOnStartup;
-            if (useAppliedSoft) {
+            // Export the cutoffs used by this snapshot to filter blobs. A soft barrier can
+            // still be deferred during generation sync. A hard barrier takes effect locally
+            // as soon as it is accepted, even if its ingress lacks the current group's quorum.
+            using T = NKikimrBlobStorage::TEvVAssimilateResult::TBarrier;
+            const bool useAppliedBarriers = Snap.HullCtx->WaitForMetadataOnStartup;
+            if (useAppliedBarriers) {
+                auto setValue = [](T::TValue* value, const NBarriers::TCurrentBarrier& barrier) {
+                    value->SetRecordGeneration(barrier.Gen);
+                    value->SetPerGenerationCounter(barrier.GenCounter);
+                    value->SetCollectGeneration(barrier.CollectGen);
+                    value->SetCollectStep(barrier.CollectStep);
+                };
                 TMaybe<NBarriers::TCurrentBarrier> soft, hard;
                 Snap.BarriersSnap.GetMemViewSnap().GetBarrier(key.TabletId, key.Channel, soft, hard);
+                if (hard) {
+                    setValue(pb->MutableHard(), *hard);
+                }
+                // A fully deleted channel has a synthetic maximum soft cutoff in MemView.
                 if (soft && !(hard && hard->IsDead())) {
-                    auto* value = pb->MutableSoft();
-                    value->SetRecordGeneration(soft->Gen);
-                    value->SetPerGenerationCounter(soft->GenCounter);
-                    value->SetCollectGeneration(soft->CollectGen);
-                    value->SetCollectStep(soft->CollectStep);
+                    setValue(pb->MutableSoft(), *soft);
                 }
             }
 
             for (; iter; iter.Next()) {
                 const TKeyBarrier& next = iter;
-                const TMemRecBarrier& memRec = iter;
                 if (next.TabletId != key.TabletId || next.Channel != key.Channel) {
                     break;
-                } else if ((next.Hard || !useAppliedSoft) && memRec.Ingress.IsQuorum(Snap.BarriersSnap.GetGroupInfo())) {
+                }
+                if (useAppliedBarriers) {
+                    continue;
+                }
+                const TMemRecBarrier& memRec = iter;
+                if (memRec.Ingress.IsQuorum(Snap.BarriersSnap.GetGroupInfo())) {
                     const bool hadBefore = next.Hard ? pb->HasHard() : pb->HasSoft();
                     auto *value = next.Hard ? pb->MutableHard() : pb->MutableSoft();
                     if (IsForward || !hadBefore ||
@@ -188,7 +200,6 @@ namespace NKikimr {
                 }
             }
 
-            using T = NKikimrBlobStorage::TEvVAssimilateResult::TBarrier;
             size_t len = CountFixed64(T::kTabletIdFieldNumber) + CountUnsigned(T::kChannelFieldNumber, key.Channel);
             for (const auto *value : {pb->HasHard() ? &pb->GetHard() : nullptr, pb->HasSoft() ? &pb->GetSoft() : nullptr}) {
                 if (value) {

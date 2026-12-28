@@ -2321,6 +2321,7 @@ struct TEvBlobStorage {
         bool IsMonitored = true;
 
         bool IgnoreBlock = false;
+        bool RequirePromotionQuorum = false; // Mirror3dc repair also needs the next configuration's acknowledgements
 
         bool Decommission = false;
         ui64 DecommissionTabletId = 0; // bind cleanup to the depot that issued it
@@ -2343,6 +2344,7 @@ struct TEvBlobStorage {
             , IsMultiCollectAllowed(origin.IsMultiCollectAllowed)
             , IsMonitored(origin.IsMonitored)
             , IgnoreBlock(origin.IgnoreBlock)
+            , RequirePromotionQuorum(origin.RequirePromotionQuorum)
             , Decommission(origin.Decommission)
             , DecommissionTabletId(origin.DecommissionTabletId)
             , WriteSource(origin.WriteSource)

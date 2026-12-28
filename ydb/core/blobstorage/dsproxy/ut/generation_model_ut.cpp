@@ -156,6 +156,13 @@ void CheckTransition(const TConfig& before, const TConfig& after) {
             context << " ReadWrite");
         UNIT_ASSERT_C(!CanRecoverIntact(after, current, missing), context << " FullSync Read");
         UNIT_ASSERT_C(!CanRecoverWithReadWrite(current, missing), context << " FullSync ReadWrite");
+        // The local slot can complete ReadWrite without providing its former Hull.
+        // Even with every non-carrier present, coverage must still reject this set.
+        for (TMask self = 1; self <= All; self <<= 1) {
+            if ((carriers & self) && !IsExcluded(after.Realms[std::countr_zero(self) / DomainsPerRealm])) {
+                UNIT_ASSERT_C(!CanRecoverWithReadWrite(current, missing | self, self), context << " lost self=" << self);
+            }
+        }
     };
     UNIT_ASSERT_C(CanRecoverIntact(after, current, All), trace);
     bool sawAck = false;
@@ -207,10 +214,19 @@ struct TCheckpoint {
     TConfig Config;
     ui32 Generation;
     std::optional<TMask> PendingSources;
-    ui64 Incarnation = 123;
-    ui32 Placement = 1;
-    // A replacement cannot contribute the former disk's local snapshot.
-    TMask LostHull = 0;
+    // PrepareMetadataSync clears the incarnation binding on any placement change.
+    // The local Hull may still be intact, even when DbBirthLsn records a past recovery.
+    TMask UnboundSelf = 0;
+    bool HasDbBirthLsn = false;
+    bool RecoveryPending = false;
+};
+
+enum class EDiskChange {
+    None,
+    PeerMoved,
+    IncarnationChanged, // GUID recovery found an intact local database.
+    Replaced,
+    Wiped,
 };
 
 TCheckpoint Seed(TState state) {
@@ -241,6 +257,20 @@ class TGenerationModel {
     TCheckpoint Disk;
     bool SoftBarriersSuspended = true;
 
+    void ApplyDiskChange(TMask self, EDiskChange change) {
+        if (change == EDiskChange::None) {
+            return;
+        }
+        UNIT_ASSERT(std::has_single_bit(self) && (self & All));
+        UNIT_ASSERT(!Disk.UnboundSelf || Disk.UnboundSelf == self);
+        Disk.PendingSources = 0u;
+        Disk.UnboundSelf = self;
+        if (change == EDiskChange::Replaced || change == EDiskChange::Wiped) {
+            Disk.RecoveryPending = true;
+            Disk.HasDbBirthLsn = false;
+        }
+    }
+
 public:
     explicit TGenerationModel(const TCheckpoint& disk)
         : Disk(disk)
@@ -250,12 +280,9 @@ public:
         return Disk;
     }
 
-    bool Accept(const TConfig& next, ui32 generation, ui64 incarnation = 123, ui32 placement = 1) {
-        if (incarnation != Disk.Incarnation || placement != Disk.Placement) {
-            return false;
-        }
+    bool Accept(const TConfig& next, ui32 generation, TMask self = 0, EDiskChange change = EDiskChange::None) {
         if (generation == Disk.Generation) {
-            return next == Disk.Config;
+            return next == Disk.Config && change == EDiskChange::None;
         }
         if (generation != Disk.Generation + 1 || !IsAllowedMirror3dcGroupTransition(Disk.Config, next)) {
             return false;
@@ -263,32 +290,49 @@ public:
         Disk.PendingSources = Disk.PendingSources ? 0u : SourcesForTransition(Disk.Config, next);
         Disk.Config = next;
         Disk.Generation = generation;
+        ApplyDiskChange(self, change);
         SoftBarriersSuspended = true;
         return true;
     }
 
-    void ReturnAfterGap(const TConfig& current, ui32 generation, TMask self,
-            ui64 incarnation = 123, ui32 placement = 1, bool wiped = false) {
+    void ReturnAfterGap(const TConfig& current, ui32 generation, TMask self, EDiskChange change = EDiskChange::None) {
         UNIT_ASSERT(generation > Disk.Generation + 1);
         UNIT_ASSERT(std::has_single_bit(self) && (self & All));
-        const bool intact = !wiped && !Disk.LostHull && incarnation && Disk.Incarnation == incarnation
-            && Disk.Placement == placement;
-        Disk = {current, generation, 0u, incarnation, placement, intact ? 0u : self};
+        Disk.Config = current;
+        Disk.Generation = generation;
+        Disk.PendingSources = 0u;
+        ApplyDiskChange(self, change);
         SoftBarriersSuspended = true;
     }
 
+    // RecoverLostData gathers its own committed FullSync quorum before publishing LocalFinal.
+    // A later GenerationSync may see a different set of snapshots.
+    bool FinishLostDataRecovery(ui32 generation, TMask committed) {
+        if (!Disk.RecoveryPending || generation != Disk.Generation) {
+            return false;
+        }
+        const auto info = Group(Disk.Config, generation);
+        const auto peers = TDisks::CreateFromMask(&info.GetTopology(), committed & ~Disk.UnboundSelf);
+        if (!info.CheckQuorumForConfiguredGroup(peers)) {
+            return false;
+        }
+        Disk.RecoveryPending = false;
+        Disk.HasDbBirthLsn = true;
+        return true;
+    }
+
     bool Sync(const TProgress& progress) {
-        if (progress.Generation != Disk.Generation) {
+        if (progress.Generation != Disk.Generation || Disk.RecoveryPending) {
             return false;
         }
         const auto info = Group(Disk.Config, Disk.Generation);
         const auto snapshots = progress.Completed() | (progress.LegacySnapshots & ~progress.Invalidated);
         bool synced;
-        if (Disk.LostHull) {
-            // Keep the separate lost-data recovery prerequisite. No self credit.
-            const auto peers = progress.Completed() & ~Disk.LostHull;
-            synced = info.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&info.GetTopology(), peers))
-                && CanRecoverWithReadWrite(info, snapshots | Disk.LostHull, Disk.LostHull);
+        if (Disk.UnboundSelf) {
+            // TryFinishGenerationSync adds self to Peers for ReadWrite, but only
+            // counts it towards inherited coverage if DbBirthLsn is zero.
+            const TMask lostHull = Disk.HasDbBirthLsn ? Disk.UnboundSelf : 0u;
+            synced = CanRecoverWithReadWrite(info, snapshots | Disk.UnboundSelf, lostHull);
         } else {
             const auto sources = Disk.PendingSources.value_or(Included(Disk.Config));
             const bool incremental = sources && CanSync(info, sources, progress.Applied & ~progress.Invalidated);
@@ -298,7 +342,7 @@ public:
         if (!synced) {
             return false;
         }
-        Disk.LostHull = 0;
+        Disk.UnboundSelf = 0;
         Disk.PendingSources.reset();
         SoftBarriersSuspended = false;
         return true;
@@ -850,6 +894,69 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         UNIT_ASSERT(disk.Vote(12, true));
     }
 
+    Y_UNIT_TEST(PlacementChangeNeedsFullSyncButCanCountIntactSelf) {
+        const auto target = Configuration(G::DC_FAILURE_INV1);
+        constexpr TMask a1 = 1, a2 = 2, b3 = 1u << 5;
+        constexpr TMask peers = (A ^ a1) | (B ^ b3);
+        for (const auto change : {EDiskChange::PeerMoved, EDiskChange::IncarnationChanged}) {
+            for (const bool gap : {false, true}) {
+                TGenerationModel disk(Seed(G::DC_FAILURE_INV1));
+                const ui32 g = gap ? 13 : 11;
+                if (gap) {
+                    disk.ReturnAfterGap(target, g, a1, change);
+                } else {
+                    UNIT_ASSERT(disk.Accept(target, g, a1, change));
+                }
+                // B3 moved or ordinary GUID recovery confirmed an intact A1 with a new binding.
+                // Neither a restart nor a settings change restores the binding before FullSync.
+                TGenerationModel restart(disk.Save());
+                UNIT_ASSERT(restart.Save().PendingSources == 0u);
+                UNIT_ASSERT(!restart.Sync({g, All, 0}));
+                UNIT_ASSERT(!restart.Sync({g, A, A}));
+                UNIT_ASSERT(!restart.Sync({g, peers, peers, a2}));
+                UNIT_ASSERT(!restart.CanApplySoftBarrier() && !restart.Vote(g, true));
+                auto renamed = restart;
+                UNIT_ASSERT(renamed.Accept(target, g + 1));
+                TGenerationModel again(renamed.Save());
+                UNIT_ASSERT(!again.Sync({g + 1, A, A}));
+                // A2+A3+B1+B2 alone do not form ReadWrite. A1 is still a valid fifth disk.
+                const TProgress full{g, peers, peers};
+                UNIT_ASSERT(!CanRecoverWithReadWrite(Group(target, g), peers));
+                const TMask carriers = (A ^ a1) | B;
+                UNIT_ASSERT(HasPromotionVotes(target, Group(target, g), carriers));
+                UNIT_ASSERT(full.SeesKeep(0, carriers & ~b3));
+                UNIT_ASSERT(restart.Sync(full) && restart.Vote(g, true));
+                UNIT_ASSERT(again.Sync({g + 1, peers, peers}));
+                TGenerationModel rebound(restart.Save());
+                UNIT_ASSERT(rebound.Sync({g, A, 0}));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PeerMoveAfterHistoricalWipe) {
+        constexpr TMask a1 = 1, a2 = 2, others = A ^ a1;
+        const auto solo = Configuration(G::DC_SOLO_INV2);
+        for (bool historicalWipe : {false, true}) {
+            TGenerationModel disk(Seed(G::DC_SOLO_INV2));
+            if (historicalWipe) {
+                disk.ReturnAfterGap(solo, 12, a1, EDiskChange::Wiped);
+                UNIT_ASSERT(disk.FinishLostDataRecovery(12, others));
+                UNIT_ASSERT(disk.Sync({12, others, others}));
+            }
+            const ui32 g = disk.Save().Generation + 1;
+            UNIT_ASSERT(disk.Accept(solo, g, a1, EDiskChange::PeerMoved));
+            TGenerationModel restart(disk.Save());
+            UNIT_ASSERT(!restart.Save().RecoveryPending);
+            UNIT_ASSERT_VALUES_EQUAL(restart.Save().HasDbBirthLsn, historicalWipe);
+            // A1+A2 satisfy ReadWrite. With DbBirthLsn != 0 the coverage check
+            // excludes A1, so a single remote snapshot is insufficient.
+            auto partial = restart;
+            UNIT_ASSERT_VALUES_EQUAL(partial.Sync({g, a2, a2}), !historicalWipe);
+            UNIT_ASSERT_VALUES_EQUAL(partial.CanApplySoftBarrier(), !historicalWipe);
+            UNIT_ASSERT(restart.Sync({g, others, others}) && restart.Vote(g, true));
+        }
+    }
+
     Y_UNIT_TEST(WipeAndReassignmentMustExcludeThePreviousHull) {
         const auto target = Configuration(G::DC_FAILURE_INV1);
         constexpr TMask a1 = 1, a2 = 2;
@@ -859,22 +966,31 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         const TProgress stale{13, A, A};
         UNIT_ASSERT(!stale.SeesKeep(B | C, B | C));
         UNIT_ASSERT(CanRecoverIntact(target, Group(target, 13), A));
-        for (const auto& [guid, placement, wipe] : {std::tuple{123u, 1u, true},
-                std::tuple{456u, 1u, false}, std::tuple{123u, 2u, false}}) {
+        for (const auto change : {EDiskChange::Wiped, EDiskChange::Replaced}) {
             // The former A1 voted in G11, missed G12 and was replaced
             // before a settings-only G13. A restart cannot undo the loss.
             TGenerationModel lost(Seed(G::DC_FAILURE));
             UNIT_ASSERT(lost.Accept(Configuration(G::DC_FAILURE), 11));
             UNIT_ASSERT(lost.Sync({11, A | B, 0}) && lost.Vote(11, true));
-            lost.ReturnAfterGap(target, 13, a1, guid, placement, wipe);
+            lost.ReturnAfterGap(target, 13, a1, change);
             TGenerationModel restart(lost.Save());
             UNIT_ASSERT(!restart.Sync(stale));
-            // Even a regular quorum must exclude the former local Hull.
-            UNIT_ASSERT(!restart.Sync({13, A | (B & (B >> 1)), A | B}));
+            // ReadWrite using self is insufficient for the lost-data phase.
+            UNIT_ASSERT(!restart.FinishLostDataRecovery(13, A | (B & (B >> 1))));
             UNIT_ASSERT(!restart.CanApplySoftBarrier() && !restart.Vote(13, true));
             const TProgress recovered{13, (A ^ a1) | B, (A ^ a1) | B};
             UNIT_ASSERT(recovered.SeesKeep(B | C, B | C));
-            UNIT_ASSERT(restart.Sync(recovered));
+            UNIT_ASSERT(!restart.Sync(recovered));
+            UNIT_ASSERT(!restart.FinishLostDataRecovery(12, recovered.Completed()));
+            UNIT_ASSERT(restart.FinishLostDataRecovery(13, recovered.Completed()));
+            TGenerationModel afterRecovery(restart.Save());
+            UNIT_ASSERT(!afterRecovery.CanApplySoftBarrier() && !afterRecovery.Vote(13, true));
+            UNIT_ASSERT(!afterRecovery.Sync(stale));
+            // B3 went offline after recovery. Four remote snapshots still cover
+            // E=1+1, and the recovered slot can now complete ReadWrite.
+            const TMask remaining = recovered.Completed() & ~(1u << 5);
+            UNIT_ASSERT(!CanRecoverWithReadWrite(Group(target, 13), remaining));
+            UNIT_ASSERT(afterRecovery.Sync({13, remaining, remaining}));
         }
     }
 
@@ -900,8 +1016,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         UNIT_ASSERT(!disk.Accept(next, 9)); // rollback
         UNIT_ASSERT(!disk.Accept(next, 10)); // same-generation substitution
         UNIT_ASSERT(!disk.Accept(next, 12)); // skipped configuration
-        UNIT_ASSERT(!disk.Accept(next, 11, 456)); // wipe or new incarnation
-        UNIT_ASSERT(!disk.Accept(next, 11, 123, 2)); // reassignment
+        UNIT_ASSERT(!disk.Accept(Configuration(G::DC_FAILURE), 10, 1, EDiskChange::PeerMoved));
         auto swapped = next;
         std::swap(swapped.Realms[0], swapped.Realms[2]);
         UNIT_ASSERT(!disk.Accept(swapped, 11));

@@ -236,6 +236,26 @@ TString TEvPrivate::TEvBootstrapMarkerVerified::ToString() const {
     << " }";
 }
 
+TEvPrivate::TEvBootstrapReleased::TEvBootstrapReleased(ui64 rid, ui64 exportId, ui64 importId,
+        const TString& error, TVector<std::pair<ui64, TPathId>>&& destinations)
+    : ReplicationId(rid)
+    , ExportId(exportId)
+    , ImportId(importId)
+    , Error(error)
+    , Destinations(std::move(destinations))
+{
+}
+
+TString TEvPrivate::TEvBootstrapReleased::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " ExportId: " << ExportId
+        << " ImportId: " << ImportId
+        << " Error: " << Error
+        << " Destinations: " << Destinations.size()
+    << " }";
+}
+
 TString TEvPrivate::TEvResolveResourceIdResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }

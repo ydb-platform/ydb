@@ -66,6 +66,7 @@ struct TEvPrivate {
         EvResolveSecretsResult,
         EvResolveBootstrapStorageResult,
         EvBootstrapMarkerVerified,
+        EvBootstrapReleased,
 
         EvEnd,
     };
@@ -306,6 +307,18 @@ struct TEvPrivate {
         explicit TEvBootstrapMarkerVerified(ui64 rid, const TString& error = {});
         TString ToString() const override;
         bool IsSuccess() const;
+    };
+
+    struct TEvBootstrapReleased: public TEventLocal<TEvBootstrapReleased, EvBootstrapReleased> {
+        const ui64 ReplicationId;
+        const ui64 ExportId;
+        const ui64 ImportId;
+        const TString Error;
+        const TVector<std::pair<ui64, TPathId>> Destinations;
+
+        explicit TEvBootstrapReleased(ui64 rid, ui64 exportId, ui64 importId, const TString& error,
+            TVector<std::pair<ui64, TPathId>>&& destinations = {});
+        TString ToString() const override;
     };
 
     struct TEvResolveResourceIdResult

@@ -67,6 +67,7 @@ struct TEvYdbProxy {
         EV_REQUEST_RESPONSE(GetExportToS3Operation),
         EV_REQUEST_RESPONSE(CancelOperation),
         EV_REQUEST_RESPONSE(ForgetOperation),
+        EV_REQUEST_RESPONSE(ListExportToS3Operations),
 
         EvEnd,
     };
@@ -330,6 +331,8 @@ struct TEvYdbProxy {
     DEFINE_GENERIC_REQUEST_RESPONSE(GetExportToS3Operation, NYdb::NExport::TExportToS3Response, NYdb::TOperation::TOperationId);
     DEFINE_GENERIC_REQUEST_RESPONSE(CancelOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
     DEFINE_GENERIC_REQUEST_RESPONSE(ForgetOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
+    DEFINE_GENERIC_REQUEST_RESPONSE(ListExportToS3Operations,
+        NYdb::NOperation::TOperationsList<NYdb::NExport::TExportToS3Response>, ui64, std::string);
 
     #undef DEFINE_GENERIC_REQUEST_RESPONSE
     #undef DEFINE_GENERIC_RESPONSE

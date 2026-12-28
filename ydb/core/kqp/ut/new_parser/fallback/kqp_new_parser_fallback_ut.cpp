@@ -1,7 +1,10 @@
+#include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/opt/rbo/kqp_plan_observer.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 
+#include <mutex>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -15,6 +18,28 @@ bool HasOptimizerFallbackIssue(const NYdb::NIssue::TIssues& issues) {
     }
     return false;
 }
+
+struct TFrontendObserver final : IRBOPlanObserver {
+    std::mutex Mutex;
+    TString FallbackReason;
+    bool LegacyStarted = false;
+    bool NativeSelected = false;
+
+    void OnFrontendSelected(bool native, TStringBuf reason) noexcept override {
+        std::lock_guard guard(Mutex);
+        // KQP reports the fallback reason first, then starts the legacy frontend.
+        if (native) {
+            NativeSelected = true;
+        } else if (reason.empty()) {
+            LegacyStarted = true;
+        } else {
+            FallbackReason = reason;
+        }
+    }
+
+    void OnPlanSerialized(const NKikimrKqpRbo::TPlanRoot&) noexcept override {}
+    void OnPlanSerializationFailed(TStringBuf) noexcept override {}
+};
 
 } // namespace
 
@@ -211,27 +236,38 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableNewRBOPhysicalStagePeephole(false);
-        TCapturedLog logs(true);
-        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
-        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
-        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
-        TKikimrRunner kikimr(settings);
-        auto table = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        const auto created = table.ExecuteSchemeQuery(
-            "CREATE TABLE `/Root/t` (id Int64 NOT NULL, PRIMARY KEY(id));").GetValueSync();
+        // Dispatch compile events through the test runtime so the observer can attach to this request.
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync().GetSession(); });
+        const auto created = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE `/Root/t` (id Int64 NOT NULL, PRIMARY KEY(id));",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto inserted = session.ExecuteQuery("UPSERT INTO `/Root/t` (id) VALUES (1), (2);",
-            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        const auto inserted = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO `/Root/t` (id) VALUES (1), (2);",
+                NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
         for (const bool sharedQuery : {true, false}) {
             const auto before = GetNewRBOCompileCounters(kikimr);
-            const auto logStart = logs.Snapshot().size();
+            const TString traceId = sharedQuery ? "fallback/shared-query" : "fallback/shared-scalar";
+            const auto frontend = std::make_shared<TFrontendObserver>();
+            auto observer = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvKqp::TEvCompileRequest>(
+                [traceId, frontend](TEvKqp::TEvCompileRequest::TPtr& event) {
+                    const auto& context = event->Get()->UserRequestContext;
+                    if (context && context->TraceId == traceId) {
+                        context->RBOPlanObserver = frontend;
+                    }
+                });
             const TString sql = sharedQuery
                 ? "$q = SELECT id, CAST(RandomUuid(id) AS Utf8) AS value FROM `/Root/t`; "
                     "$alias = $q; SELECT * FROM $q ORDER BY id; SELECT * FROM $alias ORDER BY id;"
                 : "$x = RandomUuid(1); SELECT CAST($x AS Utf8) AS a, CAST($x AS Utf8) AS b;";
-            const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto result = kikimr.RunCall([&] {
+                return session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
+                    NQuery::TExecuteQuerySettings().TraceId(traceId)).GetValueSync();
+            });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             if (sharedQuery) {
                 UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
@@ -251,14 +287,11 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 1);
             UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
             const TString reason = sharedQuery ? "Native multi-result named query sharing" : "shared scalar value bindings";
-            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-            while (!logs.Snapshot().substr(logStart).Contains(reason) && TInstant::Now() < deadline) {
-                Sleep(TDuration::MilliSeconds(10));
-            }
-            const auto evidence = logs.Snapshot().substr(logStart);
-            UNIT_ASSERT_C(evidence.Contains(reason), evidence);
-            UNIT_ASSERT_C(evidence.Contains("Legacy YQL graph compilation started"), evidence);
-            UNIT_ASSERT_C(!evidence.Contains("New YQL native execution contract built"), evidence);
+            std::lock_guard guard(frontend->Mutex);
+            UNIT_ASSERT_C(frontend->FallbackReason.Contains(reason), traceId << " expected " << reason
+                << ", got " << frontend->FallbackReason);
+            UNIT_ASSERT_C(frontend->LegacyStarted, traceId);
+            UNIT_ASSERT_C(!frontend->NativeSelected, traceId);
         }
     }
 

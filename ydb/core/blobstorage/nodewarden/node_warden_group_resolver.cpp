@@ -50,6 +50,7 @@ namespace NKikimr::NStorage {
         struct TNodeTimeout {
             TMonotonic Expires;
             ui32 NodeId;
+            ui64 Cookie;
         };
 
     private:
@@ -62,6 +63,7 @@ namespace NKikimr::NStorage {
         std::unordered_map<ui32, NKikimrBlobStorage::TGroupInfo> GroupInfoReceived;
         std::deque<TQueryTimeout> QueryTimeoutQ;
         std::deque<TNodeTimeout> NodeTimeoutQ;
+        std::unordered_map<ui32, ui64> PendingNodeRetries;
         ui64 NextCookie = 1;
         TDuration RetryDelay = TDuration::MilliSeconds(100);
         bool RetryScheduled = false;
@@ -135,6 +137,9 @@ namespace NKikimr::NStorage {
                     {"marker", "NW80"},
                     {"groupId", GroupId},
                     {"nodeId", nodeId});
+
+                // A new round can reach this node before its disconnect timer expires.
+                PendingNodeRetries.erase(nodeId);
 
                 // issue message to target node
                 Send(MakeBlobStorageNodeWardenID(nodeId), new TEvNodeWardenQueryGroupInfo(GroupId),
@@ -313,7 +318,9 @@ namespace NKikimr::NStorage {
                 {"groupId", GroupId},
                 {"nodeId", ev->Get()->NodeId});
             QueriesInFlight.erase(nodeId);
-            NodeTimeoutQ.push_back(TNodeTimeout{TActivationContext::Monotonic() + NodeTimeout, nodeId});
+            const ui64 cookie = NextCookie++;
+            PendingNodeRetries[nodeId] = cookie;
+            NodeTimeoutQ.push_back(TNodeTimeout{TActivationContext::Monotonic() + NodeTimeout, nodeId, cookie});
             if (NodeTimeoutQ.size() == 1) {
                 Schedule(NodeTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvNodeTimeout>());
             }
@@ -323,7 +330,11 @@ namespace NKikimr::NStorage {
             const TMonotonic now = TActivationContext::Monotonic();
             std::deque<TNodeTimeout>::iterator it;
             for (it = NodeTimeoutQ.begin(); it != NodeTimeoutQ.end() && it->Expires <= now; ++it) {
-                NodeIdsUnprocessed.insert(it->NodeId); // try processing for this node
+                const auto retry = PendingNodeRetries.find(it->NodeId);
+                if (retry != PendingNodeRetries.end() && retry->second == it->Cookie) {
+                    PendingNodeRetries.erase(retry);
+                    NodeIdsUnprocessed.insert(it->NodeId);
+                }
             }
             NodeTimeoutQ.erase(NodeTimeoutQ.begin(), it);
             if (!NodeTimeoutQ.empty()) {

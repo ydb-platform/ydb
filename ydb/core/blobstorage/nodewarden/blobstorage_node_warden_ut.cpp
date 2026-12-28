@@ -5309,6 +5309,55 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         CheckGroupResolverClockStep(true);
     }
 
+    Y_UNIT_TEST(GroupResolverDiscardsDisconnectTimersAfterNewRound) {
+        TTestActorSystem runtime(3);
+        runtime.Start();
+        std::set<TActorId> edges;
+        auto nodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
+        for (ui32 nodeId = 1; nodeId <= 3; ++nodeId) {
+            const auto edge = runtime.AllocateEdgeActor(nodeId);
+            runtime.RegisterService(MakeBlobStorageNodeWardenID(nodeId), edge);
+            edges.insert(edge);
+            nodes->emplace_back().NodeId = nodeId;
+        }
+        const auto nameservice = runtime.AllocateEdgeActor(1);
+        runtime.RegisterService(GetNameserviceActorId(), nameservice);
+        NStorage::TNodeWarden warden(MakeIntrusive<TNodeWardenConfig>());
+        const ui32 groupId = TGroupID(EGroupConfigurationType::Dynamic, 1, 100).GetRaw();
+        const auto resolver = runtime.Register(warden.CreateGroupResolverActor(groupId), 1);
+        runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvListNodes>(nameservice, false);
+        runtime.Send(IEventHandle::Create(resolver, nameservice, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)), 1);
+
+        auto round = [&](bool replyToAll) {
+            std::set<ui32> queried;
+            for (ui32 i = 0; i < 3; ++i) {
+                const auto query = runtime.WaitForEdgeActorEvent(edges);
+                UNIT_ASSERT_VALUES_EQUAL(query->GetTypeRewrite(), TEvNodeWardenQueryGroupInfo::EventType);
+                UNIT_ASSERT(queried.insert(query->Cookie).second);
+                if (replyToAll || query->Cookie == 1) {
+                    runtime.Send(IEventHandle::Create(resolver, query->GetRecipientRewrite(),
+                        NActors::NewEvent<TEvNodeWardenGroupInfo>(), 0, query->Cookie), 1);
+                }
+            }
+        };
+        round(true);
+        const auto start = runtime.GetClock();
+        for (ui32 nodeId : {2, 3}) {
+            runtime.Schedule(TDuration::MilliSeconds(nodeId == 2 ? 50 : 60), IEventHandle::Create(resolver, nameservice,
+                NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)), nullptr, 1);
+        }
+        round(false);
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GetClock(), start + TDuration::MilliSeconds(100));
+
+        // Both remote queries are still in flight when the old disconnect timers fire.
+        const auto done = runtime.AllocateEdgeActor(1);
+        edges.insert(done);
+        runtime.Schedule(TDuration::Seconds(1), IEventHandle::Create(done, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
+        const auto next = runtime.WaitForEdgeActorEvent(edges);
+        UNIT_ASSERT_VALUES_EQUAL(next->GetTypeRewrite(), TEvents::TSystem::Wakeup);
+        runtime.Stop();
+    }
+
     Y_UNIT_TEST(GroupResolverBacksOffWhenNoPeerHostsGroup) {
         TTestActorSystem runtime(1);
         runtime.Start();

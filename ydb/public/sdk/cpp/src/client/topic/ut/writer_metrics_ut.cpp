@@ -9,6 +9,7 @@
 #include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/integration/topic/utils/managed_executor.h>
+#include <ydb/public/sdk/cpp/tests/integration/topic/utils/setup.h>
 
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
@@ -957,7 +958,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         driver.Stop(true);
         UNIT_ASSERT(registry->GetRegistrations().empty());
 
-        TDriver noRegistry(server.MakeConfig());
+        TScopedDriver noRegistry(server.MakeConfig());
         TTopicClient noRegistryClient(noRegistry);
         auto named = noRegistryClient.CreateSimpleBlockingWriteSession(WriteSettings("named", "named"));
         UNIT_ASSERT(named->Write("named", std::nullopt, std::nullopt, Timeout));
@@ -1010,7 +1011,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(FatalStreamErrorFreesTheName) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto settings = WriteSettings("retry-write", "fatal").RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
         const auto freeAtClose = ProbeNameAtClose(settings, registry, "fatal");
@@ -1024,7 +1025,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(ProducerNameIsTakenUntilClose) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TWriterRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         TProducerSettings settings;
         settings.Path(Topic).WriterName("taken-producer").Codec(ECodec::RAW).DirectWriteToPartition(false);
@@ -1136,7 +1137,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(BufferLimitPublishedForIdleWriter) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto writer = client.CreateWriteSession(WriteSettings("direct", "idle").MaxMemoryUsage(1000));
 
@@ -1148,7 +1149,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(BufferUsedFollowsBudgetUntilAck) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto writer = client.CreateWriteSession(WriteSettings("admission-used", "used"));
 
@@ -1164,7 +1165,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(ProducerBufferIsItsOwnBudget) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto producer = client.CreateProducer(BufferProducerSettings("admission", "producer", 1000));
 
@@ -1182,7 +1183,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(ClosedWriterRemovesContribution) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto writer = client.CreateWriteSession(WriteSettings("withhold-ack", "closed").MaxMemoryUsage(1000));
 
@@ -1351,7 +1352,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(OldestAgeFollowsOldestUnfinished) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto writer = client.CreateWriteSession(WriteSettings("ack-each", "oldest"));
 
@@ -1375,7 +1376,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(OldestAgeIncludesUnsentWork) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         auto writer = client.CreateWriteSession(ReconnectSettings("reconnect-idle", "unsent"));
 
@@ -1549,7 +1550,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
     Y_UNIT_TEST(ProducerTerminalErrorRemovesContribution) {
         TWriterMetricServer server;
         auto registry = std::make_shared<TBufferRegistry>();
-        TDriver driver(server.MakeConfig().SetMetricRegistry(registry));
+        TScopedDriver driver(server.MakeConfig().SetMetricRegistry(registry));
         TTopicClient client(driver);
         // The default retry policy: the child's first DescribePartition is unimplemented by this server, and only a
         // retry falls back to an indirect write.

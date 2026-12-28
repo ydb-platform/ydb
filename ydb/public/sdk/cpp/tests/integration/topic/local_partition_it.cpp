@@ -161,7 +161,7 @@ class LocalPartition : public TTopicTestFixture {};
 TEST_F(LocalPartition, TEST_NAME(Basic)) {
     TMockDiscoveryService discovery;
     discovery.SetGoodEndpoints(*this);
-    TDriver driver(CreateConfig(*this, discovery.GetDiscoveryAddr()));
+    TScopedDriver driver(CreateConfig(*this, discovery.GetDiscoveryAddr()));
     TTopicClient client(driver);
 
     WriteMessage(*this, client);
@@ -184,7 +184,8 @@ TEST_F(LocalPartition, TEST_NAME(DescribeBadPartition)) {
     retryPolicy->ExpectBreakDown();
 
     std::cerr << "=== Create write session\n";
-    TTopicClient client(TDriver(CreateConfig(*this, discovery.GetDiscoveryAddr())));
+    TScopedDriver driver(CreateConfig(*this, discovery.GetDiscoveryAddr()));
+    TTopicClient client(driver);
     auto writeSession = client.CreateWriteSession(writeSettings);
 
     std::cerr << "=== Wait for retries\n";
@@ -216,7 +217,8 @@ TEST_F(LocalPartition, TEST_NAME(DiscoveryServiceBadPort)) {
     retryPolicy->ExpectBreakDown();
 
     std::cerr << "=== Create write session\n";
-    TTopicClient client(TDriver(CreateConfig(*this, discovery.GetDiscoveryAddr())));
+    TScopedDriver driver(CreateConfig(*this, discovery.GetDiscoveryAddr()));
+    TTopicClient client(driver);
     auto writeSession = client.CreateWriteSession(writeSettings);
 
     std::cerr << "=== Wait for retries\n";
@@ -244,7 +246,8 @@ TEST_F(LocalPartition, TEST_NAME(DiscoveryServiceBadNodeId)) {
     retryPolicy->ExpectBreakDown();
 
     std::cerr << "=== Create write session\n";
-    TTopicClient client(TDriver(CreateConfig(*this, discovery.GetDiscoveryAddr())));
+    TScopedDriver driver(CreateConfig(*this, discovery.GetDiscoveryAddr()));
+    TTopicClient client(driver);
     auto writeSession = client.CreateWriteSession(writeSettings);
 
     std::cerr << "=== Wait for retries\n";
@@ -272,16 +275,28 @@ TEST_F(LocalPartition, TEST_NAME(DescribeHang)) {
     retryPolicy->ExpectBreakDown();
 
     std::cerr << "=== Create write session\n";
-    TTopicClient client(TDriver(CreateConfig(*this, discovery.GetDiscoveryAddr())));
+    TScopedDriver driver(CreateConfig(*this, discovery.GetDiscoveryAddr()));
+    TTopicClient client(driver);
     auto writeSession = client.CreateWriteSession(writeSettings);
 
     std::cerr << "=== Close write session\n";
     writeSession->Close();
 }
 
+TEST_F(LocalPartition, TEST_NAME(ScopedDriverStopsWithOutstandingReference)) {
+    std::shared_ptr<TGRpcConnectionsImpl> connections;
+    {
+        auto driver = MakeScopedDriver();
+        // A pending write callback can keep the connections alive past the test body.
+        connections = CreateInternalInterface(driver);
+        ASSERT_TRUE(connections->CreateContext());
+    }
+    EXPECT_FALSE(connections->CreateContext());
+}
+
 TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDoesNotRetainDriver)) {
     auto responses = CreateSyncManagedExecutor();
-    TDriver driver(MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(responses));
+    TScopedDriver driver(MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(responses));
     TTopicClient client(driver);
     auto write = [&] { return client.CreateWriteSession(CreateWriteSessionSettings(*this)); };
     std::weak_ptr connections = CreateInternalInterface(driver);
@@ -348,7 +363,8 @@ TEST_F(LocalPartition, TEST_NAME(DiscoveryHang)) {
     discovery.SetDelay(std::chrono::days(1));
 
     std::cerr << "=== Create write session\n";
-    TTopicClient client(TDriver(CreateConfig(*this, discovery.GetDiscoveryAddr())));
+    TScopedDriver driver(CreateConfig(*this, discovery.GetDiscoveryAddr()));
+    TTopicClient client(driver);
     auto writeSession = client.CreateWriteSession(CreateWriteSessionSettings(*this));
 
     std::cerr << "=== Close write session\n";
@@ -365,7 +381,7 @@ TEST_F(LocalPartition, TEST_NAME(WithoutPartition)) {
     underlyingBackends.push_back(std::make_unique<TStreamLogBackend>(&Cerr));
     underlyingBackends.push_back(std::unique_ptr<TLogBackend>(tracingBackend));
     driverConfig.SetLog(std::make_unique<TCompositeLogBackend>(std::move(underlyingBackends)));
-    TDriver driver(driverConfig);
+    TScopedDriver driver(driverConfig);
     TTopicClient client(driver);
     auto sessionSettings = TWriteSessionSettings()
         .Path(GetTopicPath())
@@ -407,7 +423,7 @@ TEST_F(LocalPartition, TEST_NAME(WithoutPartitionDeadNode)) {
     underlyingBackends.push_back(std::make_unique<TStreamLogBackend>(&Cerr));
     underlyingBackends.push_back(std::unique_ptr<TLogBackend>(tracingBackend));
     driverConfig.SetLog(std::make_unique<TCompositeLogBackend>(std::move(underlyingBackends)));
-    TDriver driver(driverConfig);
+    TScopedDriver driver(driverConfig);
     TTopicClient client(driver);
     auto retryPolicy = std::make_shared<TYdbPqTestRetryPolicy>();
     auto sessionSettings = TWriteSessionSettings()

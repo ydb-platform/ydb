@@ -869,7 +869,8 @@ TEST_F(DirectReadWithClient, OneMessage) {
     The simplest case: write one message and read it back.
     */
 
-    TTopicClient client{MakeDriver()};
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     {
         // Write a message:
@@ -935,7 +936,8 @@ TEST_F(DirectReadWithClient, ManyMessages) {
     std::size_t messageCount = 100;
     std::size_t totalMessageCount = partitionCount * messageCount;
     CreateTopic(TEST_TOPIC, TEST_CONSUMER, partitionCount);
-    TTopicClient client{MakeDriver()};
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     std::string message(950_KB, 'x');
 
@@ -2079,7 +2081,7 @@ TEST_F(DirectReadWithServer, Devslice) {
         .SetLog(std::unique_ptr<TLogBackend>(CreateLogBackend("cerr", ELogPriority::TLOG_DEBUG).Release()))
         .SetAuthToken(std::getenv("YDB_TOKEN"));
 
-    auto driver = NYdb::TDriver(driverConfig);
+    TScopedDriver driver(driverConfig);
 
     auto clientSettings = TTopicClientSettings();
     auto client = TTopicClient(driver, clientSettings);

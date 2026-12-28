@@ -190,7 +190,7 @@ TIntrusivePtr<TOpRoot> Lower(const TString& text, TExprContext& ctx, TTypeAnnota
             child->SetTypeAnn(ctx.MakeType<TUnitExprType>());
         }
         table->SetTypeAnn(ctx.MakeType<TVoidExprType>());
-        return NNewYql::TRboTable{table, EStorageType::RowStorage};
+        return NNewYql::TRboTable{table, NYql::EStorageType::RowStorage};
     };
     const auto& statement = std::get<NNewYql::TQueryStatement>(script.Statements.back().Value);
     auto root = NNewYql::LowerToRbo(*statement.Query, script, *resolved.Names, *annotations, ctx, lookup);
@@ -226,7 +226,7 @@ TString Signature(TOpRoot& root, TRBOContext& rbo) {
         switch (op.Kind) {
             case EOperator::Source: {
                 const auto& read = CastOperator<TOpRead>(op);
-                Y_ENSURE(read.StorageType == EStorageType::RowStorage && !read.RangeInfo && !read.Limit
+                Y_ENSURE(read.StorageType == NYql::EStorageType::RowStorage && !read.RangeInfo && !read.Limit
                     && read.SortDir == ESortDir::None && !read.RequireSortedRead
                     && !read.OlapFilterLambda && !read.OriginalPredicate && !read.ForcePrimary && read.ForceIndex.empty());
                 const NNodes::TKqpTable table(read.GetTable());

@@ -6,6 +6,7 @@
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
@@ -26,6 +27,21 @@ namespace NKikimr::NReplication::NController {
 // (DataEnd not resent), and re-adopted workers that were never rebooted.
 Y_UNIT_TEST_SUITE(WorkerLifecycle) {
     using namespace NTestHelpers;
+
+    template <typename TLookupGeneration>
+    ui32 WaitForGenerationAbove(TLookupGeneration&& lookupGeneration, ui32 baseline) {
+        ui32 generation = 0;
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        while (TInstant::Now() < deadline) {
+            generation = lookupGeneration();
+            if (generation > baseline) {
+                return generation;
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_GT(generation, baseline);
+        return generation;
+    }
 
     struct TTransferErrorCounters {
         std::atomic<ui32> Starts{0};
@@ -177,18 +193,14 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
             const auto lookupEdge = runtime.AllocateEdgeActor();
             auto generation = [&]() {
-                runtime.Send(new IEventHandle(MakeStateStorageProxyID(), lookupEdge,
-                    new TEvStateStorage::TEvLookup(controllerId, 0)));
+                runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), lookupEdge,
+                    NActors::NewEvent<TEvStateStorage::TEvLookup>(controllerId, 0)));
                 auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(lookupEdge);
                 return info && info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
             };
-            const auto beforeRestart = generation();
+            const auto beforeRestart = WaitForGenerationAbove(generation, 0);
             ForwardToTablet(runtime, controllerId, env.GetSender(), new TEvents::TEvPoisonPill());
-            const auto rebootDeadline = TInstant::Now() + TDuration::Seconds(30);
-            while (TInstant::Now() < rebootDeadline && generation() <= beforeRestart) {
-                Sleep(TDuration::MilliSeconds(100));
-            }
-            UNIT_ASSERT_GT(generation(), beforeRestart);
+            WaitForGenerationAbove(generation, beforeRestart);
             InvalidateTabletResolverCache(runtime, controllerId);
             Sleep(TDuration::Seconds(2));
             checkError();
@@ -210,7 +222,9 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         TString StreamPath;
         TWorkerId Root{0, 0, 0};
 
-        explicit TSetup(bool mockService = true) {
+        explicit TSetup(bool mockService = true, bool keyRangeEnabled = false)
+            : Env(TFeatureFlags().SetEnableCdcKeyRangePartitioning(keyRangeEnabled))
+        {
             auto& runtime = Env.GetRuntime();
             LookupEdge = runtime.AllocateEdgeActor();
             runtime.SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -261,6 +275,8 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
             const auto desc = Env.GetDescription("/Root/table");
             for (const auto& stream : desc.GetPathDescription().GetTable().GetCdcStreams()) {
+                UNIT_ASSERT_VALUES_EQUAL(stream.GetPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
+                    keyRangeEnabled);
                 StreamPath = "/Root/table/" + stream.GetName();
             }
             UNIT_ASSERT_C(StreamPath, desc.ShortDebugString());
@@ -306,7 +322,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
         ui32 Generation() {
             auto& runtime = Env.GetRuntime();
-            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), LookupEdge, new TEvStateStorage::TEvLookup(ControllerId, 0)));
+            runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), LookupEdge, NActors::NewEvent<TEvStateStorage::TEvLookup>(ControllerId, 0)));
             const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(LookupEdge);
             return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
         }
@@ -314,12 +330,10 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
         void RebootController() {
             auto& runtime = Env.GetRuntime();
-            const auto generation = Generation();
+            const auto lookupGeneration = [this] { return Generation(); };
+            const auto generation = WaitForGenerationAbove(lookupGeneration, 0);
             ForwardToTablet(runtime, ControllerId, Env.GetSender(), new TEvents::TEvPoisonPill());
-            for (int i = 0; i < 300 && Generation() <= generation; ++i) {
-                Sleep(TDuration::MilliSeconds(100));
-            }
-            UNIT_ASSERT_GT(Generation(), generation);
+            WaitForGenerationAbove(lookupGeneration, generation);
             InvalidateTabletResolverCache(runtime, ControllerId);
         }
 
@@ -364,7 +378,11 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
             tx.MutableAlterPersQueueGroup()->SetName("streamImpl");
             auto& split = *tx.MutableAlterPersQueueGroup()->AddSplit();
             split.SetPartition(0);
-            split.SetSplitBoundary(TString(1, '\x80'));
+            if (Env.GetRuntime().GetAppData().FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+                split.SetSplitBoundary(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make<ui32>(150)}));
+            } else {
+                split.SetSplitBoundary(TString(1, '\x80'));
+            }
 
             auto resp = Env.Send<TEvTxUserProxy::TEvProposeTransactionStatus>(MakeTxProxyID(), ev.Release());
             const auto status = resp->Get()->Record.GetStatus();
@@ -481,11 +499,29 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(s.WaitStarted(children, TDuration::Seconds(30)).size(), 2);
     }
 
+    Y_UNIT_TEST(ShouldStartChildrenOnlyOnDataEndWhenControllerRestartsAfterSplit) {
+        // given
+        TSetup s;
+        auto& runtime = s.Env.GetRuntime();
+        const auto children = s.SplitRoot();
+
+        // when
+        s.RebootController();
+        s.Handshake({s.Root});
+
+        // then
+        const auto dispatchTimeout = runtime.SetDispatchTimeout(TDuration::Seconds(5));
+        UNIT_ASSERT_EXCEPTION(s.WaitStarted(children, TDuration::Seconds(30)), NActors::TEmptyEventQueueException);
+        runtime.SetDispatchTimeout(dispatchTimeout);
+        s.DataEnd(children);
+        UNIT_ASSERT_VALUES_EQUAL(s.WaitStarted(children, TDuration::Seconds(30)).size(), 2);
+    }
+
     // No faults: the real service reads the parent to the end, reports DataEnd,
     // and the controller starts the children. Rows written after the split
     // can only reach the replica through the children.
-    Y_UNIT_TEST(EndToEndSplit) {
-        TSetup s(false);
+    Y_UNIT_TEST_TWIN(EndToEndSplit, KeyRangeEnabled) {
+        TSetup s(false, KeyRangeEnabled);
         s.SplitRoot();
 
         s.Upsert(101, 200);
@@ -500,7 +536,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         TSetup s;
         auto& runtime = s.Env.GetRuntime();
 
-        s.Env.SendAsync(s.ControllerId, new TEvInterconnect::TEvNodeDisconnected(runtime.GetNodeId(0)));
+        s.Env.SendAsync(s.ControllerId, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(runtime.GetNodeId(0)));
 
         auto ev = runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Service, TDuration::Seconds(60));
         UNIT_ASSERT_C(ev, "no new session with the node after a transient disconnect");
@@ -519,7 +555,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         s.SplitRoot();
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvWorkerDataEnd>(edge));
 
-        s.Env.SendAsync(s.ControllerId, new TEvInterconnect::TEvNodeDisconnected(runtime.GetNodeId(0)));
+        s.Env.SendAsync(s.ControllerId, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(runtime.GetNodeId(0)));
 
         s.Upsert(101, 200);
         UNIT_ASSERT_VALUES_EQUAL_C(s.WaitReplicated(200, TDuration::Seconds(60)), 200,

@@ -164,7 +164,7 @@ typedef struct WaitEventSet WaitEventSet;
 /*
  * prototypes for functions in latch.c
  */
-extern void InitializeLatchSupport(void);
+extern void InitializeLatchSupport(bool setupSignal);
 extern void InitLatch(Latch *latch);
 extern void InitSharedLatch(Latch *latch);
 extern void OwnLatch(Latch *latch);

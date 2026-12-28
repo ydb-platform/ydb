@@ -33,6 +33,7 @@ struct TEvKqpSnapshot {
         const TVector<NKikimrTxUserProxy::TCreateVolatileSnapshotTx::TTable> Tables;
         const bool MvccSnapshot;
         const TVector<NKikimr::TTableId> TableIds;
+        TString SessionId;
         NLWTrace::TOrbit Orbit;
         ui64 Cookie;
     };

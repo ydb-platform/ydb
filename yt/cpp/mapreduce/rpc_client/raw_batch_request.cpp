@@ -199,13 +199,13 @@ TFuture<TNodeId> TRpcRawBatchRequest::Link(
     return AddRequest(std::move(request));
 }
 
-TFuture<TLockId> TRpcRawBatchRequest::Lock(
+TFuture<TRawLockResult> TRpcRawBatchRequest::Lock(
     const TTransactionId& transactionId,
     const TYPath& path,
     ELockMode mode,
     const TLockOptions& options)
 {
-    auto request = MakeIntrusive<TSingleRequest<TLockId>>(
+    auto request = MakeIntrusive<TSingleRequest<TRawLockResult>>(
         CreateDefaultRequestRetryPolicy(Config_),
         [=, this] (TMutationId& mutationId) {
             return RawClient_->Lock(mutationId, transactionId, path, mode, options);

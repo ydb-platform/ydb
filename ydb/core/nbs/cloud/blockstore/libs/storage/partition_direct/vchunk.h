@@ -120,7 +120,7 @@ public:
         const TWriteRequestResponse& response) override;
     void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
-        THostMask completedWrites) override;
+        TWriteHostsState hosts) override;
 
     // IRangeSyncClient implementation
     [[nodiscard]] std::optional<TBlockRange16> GetFreshRange(
@@ -172,10 +172,8 @@ private:
     void DoFlush(bool force);
     void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
 
-    void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);
+    void DoErase(bool force);
     void OnEraseResponse(const TEraseRequestExecutor::TResponse& response);
-    void OnEraseBelatedResponse(
-        const TEraseRequestExecutor::TResponse& response);
 
     void MaybeStartPersist();
     void DoPersistDirtyMap();
@@ -220,7 +218,7 @@ private:
     [[nodiscard]] THostMask GetDDisksFromUnavailableHostsForDemote() const;
     [[nodiscard]] THostMask GetUnnecessaryDDisksForDemote() const;
 
-    // Checks DirtyMap's initial readiness and waits it if need.
+    // Waits for the initial DirtyMap or for the stop, whichever comes first.
     void WaitForDirtyMapReady();
 
     [[nodiscard]] TString PrintHostAndNode(THostIndex host) const;
@@ -246,6 +244,8 @@ private:
     THostMask PersistedFreshDDisks;
     // One-shot signal of the INITIAL DirtyMap assembly at tablet start.
     NThreading::TPromise<void> DirtyMapReady = NThreading::NewPromise();
+    // Wakes IO waiting for DirtyMapReady without marking the dirty map ready.
+    NThreading::TPromise<void> StopRequested = NThreading::NewPromise();
     TMap<THostIndex, TDDiskDataCopierPtr> Copiers;
 
     size_t InflightWritesCount = 0;

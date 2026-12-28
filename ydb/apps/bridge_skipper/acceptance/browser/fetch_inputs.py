@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Preparation-only network fetch of SHA256-locked browser bundle inputs.
 
-Tests never invoke this file. No npm installation, resource upload or host
+Tests never run the network fetch. No npm installation, resource upload or host
 package installation occurs. All content is staged under the explicit output.
 """
 import argparse
@@ -86,8 +86,15 @@ def extract_libraries(archive, libraries, licenses):
                         raise ValueError("cyclic native symlink: %s" % source.name)
                     seen.add(source.name)
                     link = source.linkname
-                    destination = link[1:] if link.startswith("/") else posixpath.normpath(
-                        posixpath.join(posixpath.dirname(source.name.removeprefix("./")), link))
+                    # Tar hard links name archive members, while relative symlinks
+                    # start in the directory of the link itself.
+                    if link.startswith("/"):
+                        destination = link[1:]
+                    elif source.islnk():
+                        destination = posixpath.normpath(link)
+                    else:
+                        parent = posixpath.dirname(source.name.removeprefix("./"))
+                        destination = posixpath.normpath(posixpath.join(parent, link))
                     source = by_name.get(destination) or by_name.get(destination.removeprefix("usr/")) or by_name.get("usr/" + destination)
                     if source is None:
                         break

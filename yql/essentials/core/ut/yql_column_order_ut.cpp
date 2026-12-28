@@ -8,6 +8,17 @@ using namespace NYql;
 
 Y_UNIT_TEST_SUITE(TYqlColumnOrder) {
 
+Y_UNIT_TEST(EmptyNames) {
+    TColumnOrder order;
+    UNIT_ASSERT_VALUES_EQUAL(order.AddColumn(""), "_generated_1");
+    UNIT_ASSERT_VALUES_EQUAL(order.AddColumn("_generated_1"), "_generated_1_generated_2");
+    UNIT_ASSERT_VALUES_EQUAL(order.AddColumn(""), "_generated_2");
+    UNIT_ASSERT_VALUES_EQUAL(order.Find("_generated_1"), "");
+    UNIT_ASSERT_VALUES_EQUAL(order.Find("_generated_1_generated_2"), "_generated_1");
+    order.Shrink(2);
+    UNIT_ASSERT_VALUES_EQUAL(order.AddColumn(""), "_generated_2");
+}
+
 Y_UNIT_TEST(ColumnOrderShrink) {
     TColumnOrder order;
     UNIT_ASSERT_EQUAL(order.AddColumn("a"), "a");

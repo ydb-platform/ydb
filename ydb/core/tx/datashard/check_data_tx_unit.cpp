@@ -210,12 +210,12 @@ EExecutionStatus TCheckDataTxUnit::Execute(TOperation::TPtr op,
                             break;
 
                         default: {
-                            // Updates are not allowed when database is out of space
-                            TString err = "Cannot perform writes: database is out of disk space";
-
-                            DataShard.IncCounter(COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-
-                            BuildResult(op)->AddError(NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED, err);
+                            const TString err = DataShard.RecordSubDomainSpaceRejection();
+                            // Older proto2 readers interpret an unknown TError.Kind as OK.
+                            const auto kind = DataShard.IsSubDomainStorageSpaceExhausted() && !DataShard.IsSubDomainDiskQuotaExceeded()
+                                ? NKikimrTxDataShard::TError::UNKNOWN
+                                : NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED;
+                            BuildResult(op)->AddError(kind, err);
                             op->Abort(EExecutionUnitKind::FinishPropose);
 
                             if (DataShard.GetLogThrottler(TDataShard::ELogThrottlerType::CheckDataTxUnit_Execute).Kick()) {

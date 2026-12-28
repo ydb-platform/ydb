@@ -1,5 +1,6 @@
 #include "barriers_tree.h"
 
+#include <util/digest/numeric.h>
 #include <util/generic/algorithm.h>
 
 namespace NKikimr {
@@ -58,31 +59,31 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////////////////////////
         // TTree
         ////////////////////////////////////////////////////////////////////////////////////////////
-        TTree::TTree(TIntrusivePtr<TIngressCache> ingressCache, const TString &vdiskLogPrefix,
-                bool dropBarriersOnTabletDeletion)
+        TTree::TTree(TIntrusivePtr<TIngressCache> ingressCache, bool dropBarriersOnTabletDeletion)
             : IngressCache(std::move(ingressCache))
-            , VDiskLogPrefix(vdiskLogPrefix)
             , DropBarriersOnTabletDeletion(dropBarriersOnTabletDeletion)
         {}
+
+        TTree::TTree(const TTree &other)
+            : TAtomicRefCount<TTree>(other)
+            , IngressCache(other.IngressCache)
+            , DropBarriersOnTabletDeletion(other.DropBarriersOnTabletDeletion)
+            , Index(other.Index)
+            , Dead(other.Dead)
+            , DeadTablets(other.DeadTablets)
+        {}
+
+        bool TTree::IgnoresBarrier(const TKeyBarrier &key) const {
+            return CanDropBarriers(key.TabletId) || Dead->contains(TIndexKey(key.TabletId, key.Channel));
+        }
 
         void TTree::Update(
                 bool gcOnlySynced,
                 const TKeyBarrier &key,
                 const TMemRecBarrier &memRec)
         {
-            if (CanDropBarriers(key.TabletId)) {
-                return;
-            }
-
             LockWrite();
             TIndexKey indexKey(key.TabletId, key.Channel);
-            auto deadIt = Dead.find(indexKey);
-            if (deadIt != Dead.end()) {
-                // already dead table, ignore
-                UnlockWrite();
-                return;
-            }
-
             auto it = Index.find(indexKey);
             if (it == Index.end()) {
                 // inserts are rare
@@ -96,7 +97,7 @@ namespace NKikimr {
 
             auto hardBarrierOpt = it->second.GetHardBarrier();
             if (hardBarrierOpt && hardBarrierOpt->IsDead()) {
-                Dead.insert(indexKey);
+                Dead.Mutable()->insert(indexKey);
                 Index.erase(it);
             }
 
@@ -106,37 +107,37 @@ namespace NKikimr {
         void TTree::MarkTabletDeleted(ui64 tabletId) {
             LockWrite();
 
-            if (DeadTablets.insert(tabletId).second && DropBarriersOnTabletDeletion) {
+            DeadTablets.Mutable()->insert(tabletId);
+            if (DropBarriersOnTabletDeletion) {
                 for (ui32 channel = 0; channel < 256; ++channel) {
                     TIndexKey indexKey(tabletId, static_cast<ui8>(channel));
                     Index.erase(indexKey);
-                    Dead.erase(indexKey);
+                    if (Dead->contains(indexKey)) {
+                        Dead.Mutable()->erase(indexKey);
+                    }
                 }
             }
 
             UnlockWrite();
         }
 
-        void TTree::MarkTabletsDeleted(const THashSet<ui64> &tabletIds) {
+        void TTree::MarkTabletsDeleted(const TVector<ui64> &tabletIds) {
             LockWrite();
 
-            THashSet<ui64> added;
-            for (ui64 tabletId : tabletIds) {
-                if (DeadTablets.insert(tabletId).second && DropBarriersOnTabletDeletion) {
-                    added.insert(tabletId);
+            DeadTablets.Mutable()->insert(tabletIds.begin(), tabletIds.end());
+            if (DropBarriersOnTabletDeletion) {
+                const auto tabletDeleted = [this](const TIndexKey &key) {
+                    return DeadTablets->contains(key.GetTabletId());
+                };
+                // Recovery can pass every tablet ever deleted on this group. Sweep the index
+                // instead of probing all channels for each tablet.
+                EraseNodesIf(Index, [&tabletDeleted](const auto &item) {
+                    return tabletDeleted(item.first);
+                });
+                // A purge with no matching markers can keep the shared set.
+                if (!Dead.Shared() || AnyOf(*Dead, tabletDeleted)) {
+                    EraseNodesIf(*Dead.Mutable(), tabletDeleted);
                 }
-            }
-
-            if (!added.empty()) {
-                // One pass over the index, not 256 probes per tablet: this is called once per
-                // VDisk start with every tablet ever completely deleted on this group, and that
-                // set only grows.
-                EraseNodesIf(Index, [&added](const auto &item) {
-                    return added.contains(item.first.GetTabletId());
-                });
-                EraseNodesIf(Dead, [&added](const TIndexKey &key) {
-                    return added.contains(key.GetTabletId());
-                });
             }
 
             UnlockWrite();
@@ -144,7 +145,7 @@ namespace NKikimr {
 
         bool TTree::IsTabletDeleted(ui64 tabletId) const {
             LockRead();
-            const bool deleted = DeadTablets.contains(tabletId);
+            const bool deleted = DeadTablets->contains(tabletId);
             UnlockRead();
             return deleted;
         }
@@ -157,8 +158,7 @@ namespace NKikimr {
             LockRead();
 
             TIndexKey indexKey(tabletId, channel);
-            auto deadIt = Dead.find(indexKey);
-            if (deadIt != Dead.end()) {
+            if (Dead->contains(indexKey)) {
                 // already dead table, ignore
                 soft = TCurrentBarrier(Max<ui32>(), Max<ui32>(), Max<ui32>(), Max<ui32>());
                 hard = TCurrentBarrier(Max<ui32>(), Max<ui32>(), Max<ui32>(), Max<ui32>());
@@ -186,123 +186,115 @@ namespace NKikimr {
                 str << "} ";
             }
             str << "] Dead# [";
-            for (const auto &x : Dead) {
+            for (const auto &x : *Dead) {
                 str << "{key#" << x.ToString() << "} ";
             }
             str << "] DeadTablets# [";
-            for (const auto &x : DeadTablets) {
+            for (const auto &x : *DeadTablets) {
                 str << x << " ";
             }
             str << "]}";
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////
-        // TMemView::TTreeWithLog
+        // TMemViewSnap
         ////////////////////////////////////////////////////////////////////////////////////////////
-        TMemView::TTreeWithLog::TTreeWithLog(TIntrusivePtr<TIngressCache> ingressCache, const TString &vdiskLogPrefix,
-                bool dropBarriersOnTabletDeletion)
-            : Tree(std::make_shared<TTree>(std::move(ingressCache), vdiskLogPrefix, dropBarriersOnTabletDeletion))
-        {}
-
-        void TMemView::TTreeWithLog::RollUp(bool gcOnlySynced){
-            Y_DEBUG_ABORT_UNLESS(!Shared());
-            for (const auto &x : Log) {
-                Tree->Update(gcOnlySynced, x.first, x.second);
-            }
-            Log.clear();
-            for (ui64 tabletId : DeletedTabletsLog) {
-                Tree->MarkTabletDeleted(tabletId);
-            }
-            DeletedTabletsLog.clear();
+        size_t TMemViewSnap::TDirectory::GetShardIndex(ui64 tabletId) {
+            return IntHash(tabletId) % ShardCount;
         }
 
-        void TMemView::TTreeWithLog::Update(
-                bool gcOnlySynced,
-                const TKeyBarrier &key,
-                const TMemRecBarrier &memRec)
+        const TTree *TMemViewSnap::FindShard(ui64 tabletId) const {
+            return Directory->Shards[TDirectory::GetShardIndex(tabletId)].Get();
+        }
+
+        void TMemViewSnap::GetBarrier(ui64 tabletId, ui8 channel, TMaybe<TCurrentBarrier> &soft,
+                TMaybe<TCurrentBarrier> &hard) const
         {
-            if (Shared()) {
-                Log.push_back(TLogRec(key, memRec));
+            if (const TTree *shard = FindShard(tabletId)) {
+                shard->GetBarrier(tabletId, channel, soft, hard);
             } else {
-                RollUp(gcOnlySynced);
-                Tree->Update(gcOnlySynced, key, memRec);
+                soft.Clear();
+                hard.Clear();
             }
         }
 
-        void TMemView::TTreeWithLog::MarkTabletDeleted(bool gcOnlySynced, ui64 tabletId) {
-            if (Shared()) {
-                DeletedTabletsLog.push_back(tabletId);
-            } else {
-                RollUp(gcOnlySynced);
-                Tree->MarkTabletDeleted(tabletId);
+        bool TMemViewSnap::IsTabletDeleted(ui64 tabletId) const {
+            const TTree *shard = FindShard(tabletId);
+            return shard && shard->IsTabletDeleted(tabletId);
+        }
+
+        bool TMemViewSnap::CanDropBarriers(ui64 tabletId) const {
+            const TTree *shard = FindShard(tabletId);
+            return shard && shard->CanDropBarriers(tabletId);
+        }
+
+        void TMemViewSnap::Output(IOutputStream &str) const {
+            str << "{Shards# [";
+            for (const auto &shardPtr : Directory->Shards) {
+                if (const TTree *shard = shardPtr.Get()) {
+                    shard->Output(str);
+                    str << ' ';
+                }
             }
-        }
-
-        void TMemView::TTreeWithLog::MarkTabletsDeleted(bool gcOnlySynced, const THashSet<ui64> &tabletIds) {
-            if (Shared()) {
-                DeletedTabletsLog.insert(DeletedTabletsLog.end(), tabletIds.begin(), tabletIds.end());
-            } else {
-                RollUp(gcOnlySynced);
-                Tree->MarkTabletsDeleted(tabletIds);
-            }
-        }
-
-        bool TMemView::TTreeWithLog::Shared() const {
-            return Tree.use_count() > 1;
-        }
-
-        bool TMemView::TTreeWithLog::NeedRollUp() const {
-            return !Log.empty() || !DeletedTabletsLog.empty();
-        }
-
-        TMemViewSnap TMemView::TTreeWithLog::GetSnapshot() const {
-            return TMemViewSnap(Tree);
+            str << "]}";
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////
         // TMemView
         ////////////////////////////////////////////////////////////////////////////////////////////
-        TMemView::TMemView(TIntrusivePtr<TIngressCache> ingrCache, const TString &vdiskLogPrefix, bool gcOnlySynced,
+        TMemView::TMemView(TIntrusivePtr<TIngressCache> ingressCache, bool gcOnlySynced,
                 bool dropBarriersOnTabletDeletion)
-            : GCOnlySynced(gcOnlySynced)
-            , Active(std::make_unique<TTreeWithLog>(ingrCache, vdiskLogPrefix, dropBarriersOnTabletDeletion))
-            , Passive(std::make_unique<TTreeWithLog>(ingrCache, vdiskLogPrefix, dropBarriersOnTabletDeletion))
+            : IngressCache(std::move(ingressCache))
+            , GCOnlySynced(gcOnlySynced)
+            , DropBarriersOnTabletDeletion(dropBarriersOnTabletDeletion)
+            , Directory(new TDirectory)
         {}
 
+        TTree &TMemView::GetWritableShard(size_t shardIndex) {
+            // Only the writer captures and detaches the current directory. Detach it first so
+            // shards referenced by a reader's directory are counted as shared.
+            // RefCount also synchronizes in-place writes with the last reader's release.
+            auto &shard = Directory.Mutable()->Shards[shardIndex];
+            if (!shard) {
+                shard.Reset(new TTree(IngressCache, DropBarriersOnTabletDeletion));
+            }
+            return *shard.Mutable();
+        }
+
         void TMemView::Update(const TKeyBarrier &key, const TMemRecBarrier &memRec) {
-            Active->Update(GCOnlySynced, key, memRec);
-            Passive->Update(GCOnlySynced, key, memRec);
-            if (Active->Shared() && !Passive->Shared()) {
-                Active.swap(Passive);
+            const size_t shardIndex = TDirectory::GetShardIndex(key.TabletId);
+            const auto &shard = Directory->Shards[shardIndex];
+            if (!shard || !shard->IgnoresBarrier(key)) {
+                GetWritableShard(shardIndex).Update(GCOnlySynced, key, memRec);
             }
         }
 
         void TMemView::MarkTabletDeleted(ui64 tabletId) {
-            Active->MarkTabletDeleted(GCOnlySynced, tabletId);
-            Passive->MarkTabletDeleted(GCOnlySynced, tabletId);
-            if (Active->Shared() && !Passive->Shared()) {
-                Active.swap(Passive);
+            const size_t shardIndex = TDirectory::GetShardIndex(tabletId);
+            const auto &shard = Directory->Shards[shardIndex];
+            if (!shard || !shard->IsTabletDeleted(tabletId)) {
+                GetWritableShard(shardIndex).MarkTabletDeleted(tabletId);
             }
         }
 
         void TMemView::MarkTabletsDeleted(const THashSet<ui64> &tabletIds) {
-            Active->MarkTabletsDeleted(GCOnlySynced, tabletIds);
-            Passive->MarkTabletsDeleted(GCOnlySynced, tabletIds);
-            if (Active->Shared() && !Passive->Shared()) {
-                Active.swap(Passive);
+            std::array<TVector<ui64>, TDirectory::ShardCount> tabletsByShard;
+            for (ui64 tabletId : tabletIds) {
+                const size_t shardIndex = TDirectory::GetShardIndex(tabletId);
+                const auto &shard = Directory->Shards[shardIndex];
+                if (!shard || !shard->IsTabletDeleted(tabletId)) {
+                    tabletsByShard[shardIndex].push_back(tabletId);
+                }
+            }
+            for (size_t i = 0; i < tabletsByShard.size(); ++i) {
+                if (!tabletsByShard[i].empty()) {
+                    GetWritableShard(i).MarkTabletsDeleted(tabletsByShard[i]);
+                }
             }
         }
 
         TMemViewSnap TMemView::GetSnapshot() {
-            if (Active->NeedRollUp()) {
-                if (Active->Shared() && !Passive->Shared()) {
-                    Active.swap(Passive);
-                }
-                if (!Active->Shared()) {
-                    Active->RollUp(GCOnlySynced);
-                }
-            }
-            return Active->GetSnapshot();
+            return TMemViewSnap(Directory);
         }
 
     } // NBarriers

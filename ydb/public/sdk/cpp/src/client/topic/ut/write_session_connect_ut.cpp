@@ -3,6 +3,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/write_session.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/future.h>
@@ -11,6 +12,18 @@
 #include <cstdlib>
 #include <memory>
 #include <thread>
+
+namespace NYdb::inline Dev::NTopic {
+
+struct TWriteSessionConnectTestHelper {
+    static auto GetProcessor(IWriteSession& writer) {
+        auto impl = static_cast<TWriteSession&>(writer).TryGetImpl();
+        std::lock_guard guard(impl->Lock);
+        return impl->Processor;
+    }
+};
+
+} // namespace NYdb::NTopic
 
 namespace NYdb::inline Dev::NTopic::NTests {
 namespace {
@@ -85,6 +98,115 @@ TContinuationToken WaitForWriteToken(IWriteSession& session) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(WriteSessionConnect) {
+    Y_UNIT_TEST(DirectWriteRefreshesEndpointsWithDiscoveryOff) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        TDriver driver(setup.MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off));
+        TTopicClient client(driver);
+        auto session = client.CreateWriteSession(
+            TWriteSessionSettings()
+                .Path(setup.GetTopicPath())
+                .MessageGroupId(TEST_MESSAGE_GROUP_ID)
+                .PartitionId(0)
+                .DirectWriteToPartition(true));
+
+        UNIT_ASSERT_VALUES_EQUAL(session->GetInitSeqNo().GetValue(TDuration::Seconds(15)), 0u);
+    }
+
+    Y_UNIT_TEST(FlushCompletesInInitSeqNoSubscriber) {
+        constexpr auto timeout = TDuration::Seconds(15);
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        TDriver driver(setup.MakeDriverConfig().SetNetworkThreadsNum(2));
+        TTopicClient client(driver);
+        auto ready = NThreading::NewPromise<TContinuationToken>();
+        auto subscribed = NThreading::NewPromise<void>();
+        TWriteSessionSettings settings;
+        settings.Path(setup.GetTopicPath()).MessageGroupId(TEST_MESSAGE_GROUP_ID).DirectWriteToPartition(false)
+            .Codec(ECodec::RAW);
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
+        settings.EventHandlers_.ReadyToAcceptHandler([=](auto& event) mutable {
+            if (ready.TrySetValue(std::move(event.ContinuationToken))) {
+                subscribed.GetFuture().Wait(timeout);
+            }
+        });
+        auto session = client.CreateWriteSession(settings);
+        auto token = ready.GetFuture();
+        UNIT_ASSERT(token.Wait(timeout));
+        auto initSeqNo = session->GetInitSeqNo();
+        UNIT_ASSERT(!initSeqNo.IsReady());
+        auto flushed = initSeqNo.Apply([session, token, timeout](const auto& init) mutable {
+            session->Write(token.ExtractValue(), "payload", init.GetValue() + 1);
+            auto flush = session->Flush();
+            return flush.Wait(timeout) && flush.GetValue();
+        });
+        subscribed.SetValue();
+        UNIT_ASSERT_C(flushed.GetValue(timeout * 2), "Flush did not receive an ACK in the init sequence number subscriber");
+    }
+
+    Y_UNIT_TEST(ReleasesSessionDuringInlineReadCompletion) {
+        constexpr auto timeout = TDuration::Seconds(15);
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        TDriver driver(setup.MakeDriverConfig().SetNetworkThreadsNum(2));
+        TTopicClient client(driver);
+        auto ready = NThreading::NewPromise<TContinuationToken>();
+        auto finished = NThreading::NewPromise<void>();
+        auto finishedBeforeRead = NThreading::NewPromise<bool>();
+        TWriteSessionSettings settings;
+        settings.Path(setup.GetTopicPath()).MessageGroupId(TEST_MESSAGE_GROUP_ID).DirectWriteToPartition(false)
+            .Codec(ECodec::RAW)
+            .RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
+        settings.EventHandlers_.ReadyToAcceptHandler([=](auto& event) mutable {
+            if (ready.TrySetValue(std::move(event.ContinuationToken))) {
+                finishedBeforeRead.SetValue(finished.GetFuture().Wait(timeout));
+            }
+        });
+        auto session = client.CreateWriteSession(settings);
+        auto initSeqNo = session->GetInitSeqNo();
+        session->Write(ready.GetFuture().ExtractValue(timeout), "payload", 1);
+        auto flush = session->Flush();
+        UNIT_ASSERT(!flush.IsReady());
+        auto cancelled = initSeqNo.Apply([flush, timeout](const auto&) {
+            return flush.Wait(timeout) && !flush.GetValue();
+        });
+
+        auto closing = NThreading::NewPromise<void>();
+        auto released = NThreading::NewPromise<void>();
+        auto teardown = session->WaitEvent().Apply([=](const auto&) mutable {
+            closing.SetValue();
+            return released.GetFuture().Wait(timeout);
+        });
+        auto processor = TWriteSessionConnectTestHelper::GetProcessor(*session);
+        processor->AddFinishedCallback([finished](NYdbGrpc::TGrpcStatus&&) mutable { finished.SetValue(); });
+        processor->Cancel();
+        UNIT_ASSERT(closing.GetFuture().Wait(timeout * 2));
+        session.reset();
+        released.SetValue();
+        UNIT_ASSERT_C(finishedBeforeRead.GetFuture().GetValueSync(), "Stream did not finish before the next Read");
+        UNIT_ASSERT_C(teardown.GetValueSync(), "Inline close notification held the session borrow");
+        UNIT_ASSERT_C(cancelled.GetValue(timeout), "Inline read failure did not cancel Flush before the init subscriber returned");
+    }
+
+    Y_UNIT_TEST(CallsSessionClosedHandlerBeforeWaitEventOnStreamError) {
+        TTopicSdkTestSetup setup(TEST_CASE_NAME);
+        TDriver driver(setup.MakeDriverConfig());
+        TTopicClient client(driver);
+        auto closed = NThreading::NewPromise<void>();
+        TWriteSessionSettings settings;
+        settings.Path(setup.GetTopicPath()).MessageGroupId(TEST_MESSAGE_GROUP_ID).DirectWriteToPartition(false)
+            .RetryPolicy(IRetryPolicy::GetNoRetryPolicy());
+        settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor());
+        settings.EventHandlers_.SessionClosedHandler([closed](const TSessionClosedEvent&) mutable { closed.SetValue(); });
+        auto session = client.CreateWriteSession(settings);
+        Y_UNUSED(WaitForWriteToken(*session));
+
+        auto handlerRan = session->WaitEvent().Apply([closed = closed.GetFuture()](const auto&) {
+            return closed.HasValue();
+        });
+        TWriteSessionConnectTestHelper::GetProcessor(*session)->Cancel();
+        UNIT_ASSERT(handlerRan.Wait(TDuration::Seconds(15)));
+        UNIT_ASSERT_C(handlerRan.GetValue(), "WaitEvent ran before SessionClosedHandler");
+    }
+
     // After TDriver::Stop the driver scope is cancelled. DirectWriteToPartition
     // (false) makes reconnect call Connect() with a still-live ClientContext.
     // Connect must AbortImpl instead of creating children of that context.

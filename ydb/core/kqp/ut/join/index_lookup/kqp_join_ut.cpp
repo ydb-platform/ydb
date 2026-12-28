@@ -1,4 +1,6 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
@@ -503,14 +505,17 @@ Y_UNIT_TEST_SUITE(KqpJoin) {
             FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST(LeftJoinPushdownPredicate_Simple) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(LeftJoinPushdownPredicate_Simple, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
         CreateSampleTables(session);
 
+        // PRAGMA OrderedColumns makes both optimizers expand t2.* in schema order
+        // (Key1, Key2, Fk3, Value). Without it, legacy RBO puts Fk3 first.
         auto result = session.ExecuteDataQuery(Q_(R"(
+            PRAGMA OrderedColumns;
             PRAGMA FilterPushdownOverJoinOptionalSide;
 
             SELECT t2.*, t3.Key, t3.Value FROM `/Root/Join1_2` AS t2
@@ -521,7 +526,7 @@ Y_UNIT_TEST_SUITE(KqpJoin) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(
             R"([
-                [["Name4"];[105];["Two"];["Value28"];["Name4"];[1004]]
+                [[105];["Two"];["Name4"];["Value28"];["Name4"];[1004]]
             ])",
             FormatResultSetYson(result.GetResultSet(0))
         );
@@ -1660,11 +1665,15 @@ Y_UNIT_TEST_SUITE(KqpJoin) {
         }
     }
 
-    Y_UNIT_TEST(AllowJoinsForComplexPredicates) {
+    Y_UNIT_TEST_TWIN(AllowJoinsForComplexPredicates, NewRbo) {
         TKikimrSettings appsettings;
         appsettings.AppConfig.MutableTableServiceConfig()->SetIdxLookupJoinPointsLimit(10);
 
+        appsettings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         TKikimrRunner kikimr(appsettings);
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+        }
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

@@ -1,4 +1,5 @@
 from util.datetime.base cimport TInstant
+from util.system.types cimport ui32
 
 from library.python.monlib.labels cimport ILabels, TLabels
 from library.python.monlib.metric_consumer cimport IMetricConsumer
@@ -26,6 +27,7 @@ cdef extern from "library/cpp/monlib/metrics/metric_registry.h" namespace "NMoni
         TIntGauge* IntGaugeWithOpts(const TLabels&, TMetricOpts) except +
         TCounter* CounterWithOpts(const TLabels&, TMetricOpts) except +
         TRate* RateWithOpts(const TLabels&, TMetricOpts) except +
+        TRate* RateWithOpts(const TLabels&, TMetricOpts, ui32 startTimeSeconds) except +
         
         THistogram* HistogramCounterWithOpts(
             const TLabels&, 
@@ -37,6 +39,9 @@ cdef extern from "library/cpp/monlib/metrics/metric_registry.h" namespace "NMoni
             const TLabels&, 
             IHistogramCollectorPtr collector,
             TMetricOpts opts
+        ) except +
+        THistogram* HistogramRateWithOpts(
+            const TLabels&, IHistogramCollectorPtr collector, TMetricOpts opts, ui32 startTimeSeconds
         ) except +
 
         void Reset() except +

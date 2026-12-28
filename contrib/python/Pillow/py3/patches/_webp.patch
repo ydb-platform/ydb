@@ -1,10 +1,11 @@
-Удалил дублирующиеся функции, они уже определены в _imaging.c
+Use the ImagingSection functions from _imaging.c in the shared binary.
 --- a/_webp.c
 +++ b/_webp.c
-@@ -21,16 +21,6 @@
- 
+@@ -16,16 +16,6 @@
+ #if WEBP_MUX_ABI_VERSION < 0x0106 || WEBP_DEMUX_ABI_VERSION < 0x0107
+ #error libwebp 0.5.0 and above is required. Upgrade libwebp or build Pillow with --disable-webp flag
  #endif
- 
+-
 -void
 -ImagingSectionEnter(ImagingSectionCookie *cookie) {
 -    *cookie = (PyThreadState *)PyEval_SaveThread();
@@ -14,7 +15,6 @@
 -ImagingSectionLeave(ImagingSectionCookie *cookie) {
 -    PyEval_RestoreThread((PyThreadState *)*cookie);
 -}
--
+ 
  /* -------------------------------------------------------------------- */
  /* WebP Muxer Error Handling                                            */
- /* -------------------------------------------------------------------- */

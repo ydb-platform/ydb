@@ -457,6 +457,14 @@ Y_UNIT_TEST_SUITE(Login) {
             UNIT_ASSERT(!response1.Error);
         }
         {
+            auto response1 = provider.RenameGroup({.Group = "group3", .NewName = "root@builtin"});
+            UNIT_ASSERT(response1.Error == "Name is not allowed");
+
+            const auto& sids = provider.Sids;
+            UNIT_ASSERT(sids.count("group3") == 1);
+            UNIT_ASSERT(sids.count("root@builtin") == 0);
+        }
+        {
             auto groups = provider.GetGroupsMembership("user1");
             UNIT_ASSERT(groups.size() == 5);
             UNIT_ASSERT(Count(groups, "group1") == 1);

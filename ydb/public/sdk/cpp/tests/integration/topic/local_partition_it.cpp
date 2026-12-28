@@ -1,9 +1,13 @@
 #include "setup/fixture.h"
 
 #include "utils/local_partition.h"
+#include "utils/managed_executor.h"
 #include "utils/trace.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
+#undef INCLUDE_YDB_INTERNAL_H
 
 #include <library/cpp/logger/stream.h>
 
@@ -273,6 +277,69 @@ TEST_F(LocalPartition, TEST_NAME(DescribeHang)) {
 
     std::cerr << "=== Close write session\n";
     writeSession->Close();
+}
+
+TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDoesNotRetainDriver)) {
+    auto responses = CreateSyncManagedExecutor();
+    TDriver driver(MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(responses));
+    TTopicClient client(driver);
+    auto write = [&] { return client.CreateWriteSession(CreateWriteSessionSettings(*this)); };
+    std::weak_ptr connections = CreateInternalInterface(driver);
+    auto sent = write();
+    responses->RunAllTasks();
+    const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+    while (!responses->GetPlannedCount() && TInstant::Now() < deadline) {
+        Sleep(TDuration::MilliSeconds(1));
+    }
+    EXPECT_GT(responses->GetPlannedCount(), 0u);
+    EXPECT_TRUE(sent->Close()); // Its queued response arrives after close.
+    const auto ownersBeforeSession = connections.use_count();
+    std::weak_ptr dbState = connections.lock()->GetDriverState({}, {}, {}, {}, {});
+    const auto stateOwnersBeforeSession = dbState.use_count();
+    EXPECT_TRUE(write()->Close()); // This lookup has not been dispatched.
+    EXPECT_EQ(connections.use_count(), ownersBeforeSession);
+    EXPECT_EQ(dbState.use_count(), stateOwnersBeforeSession);
+    auto cancelled = client.CreateWriteSession(CreateWriteSessionSettings(*this).RetryPolicy(IRetryPolicy::GetNoRetryPolicy()));
+    auto seqNo = cancelled->GetInitSeqNo();
+    driver.Stop(false);
+    responses->RunAllTasks();
+    ASSERT_TRUE(seqNo.Wait(TDuration::Seconds(10)));
+    EXPECT_TRUE(seqNo.HasException());
+    auto event = cancelled->GetEvent(false);
+    ASSERT_TRUE(event && std::holds_alternative<TSessionClosedEvent>(*event));
+    EXPECT_EQ(std::get<TSessionClosedEvent>(*event).GetStatus(), EStatus::CLIENT_CANCELLED);
+}
+
+TEST_F(LocalPartition, TEST_NAME(QueuedDescribeDrainsDuringDriverShutdown)) {
+    class TDrainingExecutor final : public TManagedExecutor {
+    public:
+        TDrainingExecutor()
+            : TManagedExecutor(CreateSyncExecutor())
+        {}
+
+        void Stop() override {
+            RunAllTasks();
+            TManagedExecutor::Stop();
+        }
+    };
+
+    auto responses = std::make_shared<TDrainingExecutor>();
+    std::weak_ptr<TGRpcConnectionsImpl> connections;
+    {
+        TDriver driver(MakeDriverConfig().SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(responses));
+        connections = CreateInternalInterface(driver);
+        TTopicClient client(driver);
+        EXPECT_TRUE(client.CreateWriteSession(CreateWriteSessionSettings(*this))->Close());
+        EXPECT_EQ(responses->GetPlannedCount(), 1u);
+    }
+
+    EXPECT_EQ(responses->GetExecutedCount(), 1u);
+    EXPECT_TRUE(connections.expired());
+    if (auto retained = connections.lock()) {
+        // Keep cleanup off the response callback even if the lookup retained the driver.
+        retained->Stop(false);
+        responses->RunAllTasks();
+    }
 }
 
 TEST_F(LocalPartition, TEST_NAME(DiscoveryHang)) {

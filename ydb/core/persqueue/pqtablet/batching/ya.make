@@ -15,6 +15,7 @@ PEERDIR(
     ydb/library/persqueue/counter_time_keeper
     ydb/core/persqueue/public/write_meta
     ydb/core/protos
+    ydb/public/lib/base
 )
 
 END()

@@ -11,27 +11,9 @@ namespace NKikimr {
         {}
 
         TIntrusivePtr<TBarriersEssence> TBarriersEssence::Create(const THullCtxPtr &hullCtx,
-                const NBarriers::TBarriersDsSnapshot &snapshot)
+                NBarriers::TMemViewSnap snapshot)
         {
-            return MakeIntrusive<TBarriersEssence>(snapshot.GetMemViewSnap(), hullCtx->VCtx->Top->GType);
-        }
-
-        TIntrusivePtr<TBarriersEssence> TBarriersEssence::Create(const THullCtxPtr &hullCtx,
-                const NBarriers::TBarriersDsSnapshot &snapshot,
-                ui64 /*firstTabletId*/,
-                ui64 /*lastTabletId*/,
-                int /*debugLevel*/)
-        {
-            return Create(hullCtx, snapshot);
-        }
-
-        void TBarriersEssence::FindBarrier(
-                ui64 tabletId,
-                ui8 channel,
-                TMaybe<NBarriers::TCurrentBarrier> &soft,
-                TMaybe<NBarriers::TCurrentBarrier> &hard) const
-        {
-            MemViewSnap.GetBarrier(tabletId, channel, soft, hard);
+            return MakeIntrusive<TBarriersEssence>(std::move(snapshot), hullCtx->VCtx->Top->GType);
         }
 
         void TBarriersEssence::Output(IOutputStream &str) const {

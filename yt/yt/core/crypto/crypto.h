@@ -3,6 +3,8 @@
 #include <yt/yt_proto/yt/core/crypto/proto/crypto.pb.h>
 #include <yt/yt/core/misc/serialize.h>
 
+#include <yt/yt/core/yson/public.h>
+
 #include <library/cpp/yt/memory/ref.h>
 
 #include <util/generic/strbuf.h>
@@ -39,6 +41,10 @@ private:
     //! Erasing openssl struct type... brutally.
     TMD5State State_;
 };
+
+void Serialize(
+    const TMD5Hasher& hasher,
+    NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

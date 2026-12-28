@@ -31,7 +31,7 @@ namespace NKikimr {
             if (lsn != ui64(-1)) {
                 Y_VERIFY_S(!PreviousCutLsn || *PreviousCutLsn <= lsn, VCtx->VDiskLogPrefix);
                 if (!PreviousCutLsn || PreviousCutLsn < lsn) {
-                    ctx.Send(LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Hull, lsn));
+                    ctx.Send(LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::Hull, lsn));
                     PreviousCutLsn = lsn;
                 }
             }

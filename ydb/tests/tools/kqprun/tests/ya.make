@@ -32,4 +32,9 @@ SIZE(MEDIUM)
 
 END()
 
-RECURSE_FOR_TESTS(replication)
+RECURSE_FOR_TESTS(
+    cli
+    recipe_defaults
+    replication
+    trace
+)

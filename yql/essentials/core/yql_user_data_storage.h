@@ -12,11 +12,13 @@
 
 namespace NYql {
 
+struct TProjectSettings;
+
 class TUserDataStorage: public TThrRefBase {
 public:
     using TPtr = TIntrusivePtr<TUserDataStorage>;
 
-    TUserDataStorage(TFileStoragePtr fileStorage, TUserDataTable data, IUdfResolver::TPtr udfResolver, TUdfIndex::TPtr udfIndex);
+    TUserDataStorage(TFileStoragePtr fileStorage, TUserDataTable data, IUdfResolver::TPtr udfResolver, TUdfIndex::TPtr udfIndex, TUserDataTable projectData = {});
     void SetTokenResolver(TTokenResolver tokenResolver);
     void SetUrlPreprocessor(IUrlPreprocessing::TPtr urlPreprocessing);
     void SetUserDataTable(TUserDataTable data);
@@ -25,7 +27,7 @@ public:
     void AddUserDataBlock(const TUserDataKey& key, const TUserDataBlock& block);
 
     bool ContainsUserDataBlock(const TStringBuf& name) const;
-    bool ContainsUserDataBlock(const TUserDataKey& key) const;
+    bool ContainsUserDataBlock(const TUserDataKey& key, bool includeProjectData = true) const;
     TUserDataBlock& GetUserDataBlock(const TUserDataKey& key);
     const TUserDataBlock& GetUserDataBlock(const TUserDataKey& key) const;
     TUserDataBlock GetUserDataBlockForDownload(const TUserDataKey& key) const;
@@ -41,7 +43,7 @@ public:
 
     bool ContainsUserDataFolder(const TStringBuf& name) const;
     TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> FindUserDataFolder(const TStringBuf& name, ui32 maxFileCount = ~0U) const;
-    static TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> FindUserDataFolder(const TUserDataTable& userData, const TStringBuf& name, ui32 maxFileCount = ~0U);
+    static TMaybe<std::map<TUserDataKey, const TUserDataBlock*>> FindUserDataFolder(const TUserDataTable& userData, const TStringBuf& name, ui32 maxFileCount = ~0U, const TUserDataTable* projectData = nullptr);
 
     void FillUserDataUrls();
     std::map<TString, const TUserDataBlock*> GetDirectoryContent(const TStringBuf& path, ui32 maxFileCount = ~0U) const;
@@ -75,6 +77,7 @@ private:
 
     THoldingFileStorage FileStorage_;
     TUserDataTable UserData_;
+    TUserDataTable ProjectData_;
     IUdfResolver::TPtr UdfResolver_;
     TUdfIndex::TPtr UdfIndex_;
     TTokenResolver TokenResolver_;
@@ -86,6 +89,7 @@ private:
 };
 
 const TString& GetDefaultFilePrefix();
+TUserDataTable ProjectFilesToUserDataTable(const TProjectSettings& settings);
 void FillUserDataTableFromFileSystem(const NYqlMountConfig::TMountConfig& mount, TUserDataTable& userData);
 
 /*

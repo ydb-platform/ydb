@@ -349,10 +349,8 @@ public:
             if (!SeekDone) {
                 SeekDone = true;
                 if (StateProcessor) {
-                    const auto& state = StateProcessor->GetState();
-                    const auto it = state.find(StateSource);
-                    if (it != state.end()) {
-                        const size_t toSkip = Min<size_t>(it->second.Position, RowCount);
+                    if (const auto position = StateProcessor->GetPosition(StateSource)) {
+                        const size_t toSkip = Min<size_t>(*position, RowCount);
                         DoneRows = toSkip;
                         if (toSkip > 0) {
                             Cout << "Resuming generator from row " << toSkip << " / " << RowCount << Endl;
@@ -482,33 +480,10 @@ TWorkloadVectorDataInitializerBase::TWorkloadVectorDataInitializerBase(const TSt
 { }
 
 int TWorkloadVectorDataInitializerBase::PostImport() {
-    if (VectorParams.IndexType == "None") {
+    const auto ddlQuery = VectorParams.GetBuildIndexQuery();
+    if (ddlQuery.empty()) {
         return EXIT_SUCCESS;
     }
-
-    TStringBuilder ddlQuery;
-    ddlQuery << "ALTER TABLE `" << VectorParams.GetFullTableName(VectorParams.TableOpts.Name.c_str()) << "`\n";
-    ddlQuery << "ADD INDEX `" << VectorParams.IndexName << "`\n";
-    ddlQuery << "GLOBAL USING vector_kmeans_tree\n";
-    if (VectorParams.KmeansTreePrefixed) {
-        ddlQuery << "ON (prefix, embedding)\n";
-    } else {
-        ddlQuery << "ON (embedding)\n";
-    }
-    if (VectorParams.KmeansTreeCovering) {
-        ddlQuery << "COVER (id)\n";
-    }
-    ddlQuery << "WITH (\n";
-    ddlQuery << "    " << VectorParams.GetDistanceDDL() << ",\n";
-    ddlQuery << "    vector_type=" << VectorParams.VectorOpts.VectorType << ",\n";
-    ddlQuery << "    vector_dimension=" << VectorParams.VectorOpts.VectorDimension;
-    if (VectorParams.KmeansTreeLevels) {
-        ddlQuery << ",\n    levels=" << VectorParams.KmeansTreeLevels;
-    }
-    if (VectorParams.KmeansTreeClusters) {
-        ddlQuery << ",\n    clusters=" << VectorParams.KmeansTreeClusters;
-    }
-    ddlQuery << "\n);";
 
     Cout << "Building vector index ..." << Endl;
     auto result = VectorParams.QueryClient->RetryQuerySync([&ddlQuery](NYdb::NQuery::TSession session) {

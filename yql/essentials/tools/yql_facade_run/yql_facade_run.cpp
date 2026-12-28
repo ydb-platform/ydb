@@ -20,7 +20,7 @@
 #include <yql/essentials/core/pg_ext/yql_pg_ext.h>
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/core/services/yql_out_transformers.h>
-#include <yql/essentials/core/file_storage/file_storage.h>
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
 #include <yql/essentials/core/file_storage/proto/file_storage.pb.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/facade/yql_facade.h>
@@ -253,8 +253,15 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     opts.AddLongOption("params-file", "Query parameters values in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
         Params = TFileInput(file).ReadAll();
     });
-    opts.AddLongOption("project-settings-json", "Project settings in JSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
-        ProjectSettings = ProjectSettingsFromJson(TFileInput(file).ReadAll());
+    opts.AddLongOption("project-settings-file", "Project settings in YSON format").Optional().RequiredArgument("FILE").Handler1T<TString>([this](const TString& file) {
+        const auto yson = TFileInput(file).ReadAll();
+        NYT::TNode node;
+        try {
+            node = NYT::NodeFromYsonString(yson);
+        } catch (const std::exception& error) {
+            ythrow yexception() << "Failed to parse project settings YSON from " << file << ": " << error.what();
+        }
+        ProjectSettings = ProjectSettingsFromYson(node);
     });
     opts.AddLongOption("yson-attrs", "Provide operation yson attribues").Optional().RequiredArgument("VALUE").StoreResult(&YsonAttrs);
     opts.AddLongOption('G', "gateways", TStringBuilder() << "Used gateways, available: " << JoinSeq(",", SupportedGateways_)).DefaultValue(JoinSeq(",", GatewayTypes)).Handler1T<TString>([this](const TString& gateways) {
@@ -380,6 +387,9 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
         }
     });
     opts.AddLongOption("full-stat", "Output full execution statistics").Optional().NoArgument().SetFlag(&FullStatistics);
+    opts.AddLongOption("flexible-stats-file", "Write flexible statistics as YSON")
+        .RequiredArgument("FILE")
+        .StoreResult(&FlexibleStatsFile);
     opts.AddLongOption("diagnostics", "Output diagnostics").Optional().NoArgument().SetFlag(&PrintDiagnostics);
 
     opts.AddLongOption("sql-flags", "SQL translator pragma flags").SplitHandler(&sqlFlags, ',');
@@ -388,7 +398,6 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     opts.AddLongOption("auto-use-yql-libs", "Implicitly mark yql_libs/* files as libraries").NoArgument().SetFlag(&AutoUseYqlLibs);
     opts.AddLongOption("assume-ydb-on-slash", "Assume YDB provider if cluster name starts with '/'").NoArgument().SetFlag(&AssumeYdbOnClusterWithSlash);
 
-    opts.AddLongOption("with-final-issues", "Include some final messages (like statistic) in issues").NoArgument().SetFlag(&WithFinalIssues);
     if (FailureInjectionSupport) {
         opts.AddLongOption("failure-inject", "Activate failure injection")
             .Optional()
@@ -484,9 +493,6 @@ void TFacadeRunOptions::Parse(int argc, const char** argv) {
     }
 
     auto res = NLastGetopt::TOptsParseResult(&opts, argc, argv);
-    if (!res.Has("langver") && ProjectSettings.LangVer) {
-        LangVer = *ProjectSettings.LangVer;
-    }
 
     if (qstorageCrashAware && QPlayerMode != EQPlayerMode::Capture) {
         throw yexception() << "qstorage-crash-aware requires capture or capture-full";
@@ -864,7 +870,23 @@ int TFacadeRunner::DoMain(int argc, const char** argv) {
 }
 
 int TFacadeRunner::DoRun(TProgramFactory& factory) {
-    TProgramPtr program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext);
+    TMaybe<TFileOutput> statsFile;
+    const auto program = factory.Create(RunOptions_.ProgramFile, RunOptions_.ProgramText, RunOptions_.OperationId, EHiddenMode::Disable, RunOptions_.QPlayerContext);
+    const int result = ExecuteProgram(program);
+    if (result != 0) {
+        return result;
+    }
+    if (!RunOptions_.FlexibleStatsFile.empty()) {
+        program->SetFlexibleStatsOutput(&statsFile.ConstructInPlace(RunOptions_.FlexibleStatsFile), NYson::EYsonFormat::Pretty);
+    }
+    program->SaveFlexibleStats();
+    if (statsFile) {
+        statsFile->Finish();
+    }
+    return 0;
+}
+
+int TFacadeRunner::ExecuteProgram(const TProgramPtr& program) {
     program->SetLanguageVersion(RunOptions_.LangVer);
     program->SetMaxLanguageVersion(RunOptions_.MaxLangVer);
     if (RunOptions_.Params) {
@@ -1053,10 +1075,6 @@ int TFacadeRunner::DoRun(TProgramFactory& factory) {
 
     if (status == TProgram::TStatus::Ok && RunOptions_.TestPartialTypecheck) {
         status = program->TestPartialTypecheck();
-    }
-
-    if (RunOptions_.WithFinalIssues) {
-        program->FinalizeIssues();
     }
 
     program->PrintErrorsTo(*RunOptions_.ErrStream);

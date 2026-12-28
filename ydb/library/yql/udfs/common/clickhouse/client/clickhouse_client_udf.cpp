@@ -14,6 +14,7 @@
 #include "src/Columns/ColumnTuple.h"
 #include "src/Columns/ColumnsNumber.h"
 #include "src/Columns/ColumnString.h"
+#include "src/Common/typeid_cast.h"
 
 #include "src/DataStreams/NativeBlockInputStream.h"
 
@@ -22,6 +23,8 @@
 #include "src/DataTypes/DataTypeDate.h"
 #include "src/DataTypes/DataTypeDateTime64.h"
 #include "src/DataTypes/DataTypeFactory.h"
+#include "src/DataTypes/DataTypeLowCardinality.h"
+#include "src/DataTypes/DataTypesDecimal.h"
 #include "src/DataTypes/DataTypeArray.h"
 #include "src/DataTypes/DataTypeNothing.h"
 #include "src/DataTypes/DataTypeTuple.h"
@@ -321,17 +324,27 @@ void PermuteUuid(const char* src, char* dst) {
     }
 }
 
+const NDB::IColumn* UnwrapNullableColumn(const NDB::IColumn* col, ssize_t externalIndex) {
+    // LowCardinality(Nullable(T)) keeps the null map in its dictionary.
+    if (col->isNullAt(externalIndex)) {
+        return nullptr;
+    }
+    if (const auto* nullable = typeid_cast<const NDB::ColumnNullable*>(col)) {
+        return &nullable->getNestedColumn();
+    }
+    return col;
+}
+
 TUnboxedValuePod ConvertOutputValueForPgType(const NDB::IColumn* col, const TPgConvertInfo& meta,
     const IValueBuilder* valueBuilder, ssize_t externalIndex)
 {
-    Y_ENSURE(col->getDataType() == NDB::TypeIndex::Nullable);
-    NDB::StringRef ref;
-    if (col->isNullAt(externalIndex)) {
+    const NDB::IColumn* data = UnwrapNullableColumn(col, externalIndex);
+    if (!data) {
         return {};
     }
 
     auto& pgBuilder = valueBuilder->GetPgBuilder();
-    ref = static_cast<const NDB::ColumnNullable*>(col)->getNestedColumn().getDataAt(externalIndex);
+    NDB::StringRef ref = data->getDataAt(externalIndex);
     if (!meta.SourceLogicalSlot) {
         // just parse pg value
         TStringValue parseError("");
@@ -382,17 +395,25 @@ TUnboxedValuePod ConvertOutputValue(const NDB::IColumn* col, const TColumnMeta& 
         return ConvertOutputValueForPgType(col, *meta.PgConvertInfo, valueBuilder, externalIndex);
     }
 
+    const NDB::IColumn* data = UnwrapNullableColumn(col, externalIndex);
+    if (!data) {
+        if (meta.IsOptional || (!meta.Slot && meta.Enum.empty() && !meta.Aggregation && !meta.IsEmptyList && !meta.IsList && !meta.IsTuple)) {
+            return {};
+        }
+        ythrow yexception() << "Unexpected NULL value for non-optional column: " << col->getName();
+    }
+
     if (!meta.Enum.empty()) {
-        auto ref = col->getDataAt(externalIndex);
+        auto ref = data->getDataAt(externalIndex);
         i16 value;
-        if (col->getDataType() == NDB::TypeIndex::Int8) {
+        if (data->getDataType() == NDB::TypeIndex::Int8) {
             value = *(const i8*)ref.data;
         }
-        else if (col->getDataType() == NDB::TypeIndex::Int16) {
+        else if (data->getDataType() == NDB::TypeIndex::Int16) {
             value = *(const i16*)ref.data;
         }
         else {
-            ythrow yexception() << "Unsupported column type: " << col->getName();
+            ythrow yexception() << "Unsupported column type: " << data->getName();
         }
 
         Y_ENSURE(meta.EnumVar.size() == meta.Enum.size());
@@ -406,7 +427,7 @@ TUnboxedValuePod ConvertOutputValue(const NDB::IColumn* col, const TColumnMeta& 
     }
 
     if (meta.Aggregation) {
-        auto field = (*col)[externalIndex];
+        auto field = (*data)[externalIndex];
         const auto& state = field.get<NDB::AggregateFunctionStateData &>();
         if (state.data.size() > std::numeric_limits<ui32>::max()) {
             ythrow yexception() << "Too huge aggregation state to put it into string: " << state.data.size();
@@ -419,18 +440,20 @@ TUnboxedValuePod ConvertOutputValue(const NDB::IColumn* col, const TColumnMeta& 
         return valueBuilder->NewEmptyList().Release();
     }
 
-    const NDB::IColumn* data = col;
     if (meta.IsList) {
-        const NDB::ColumnArray& res = static_cast<const NDB::ColumnArray&>(*col);
-        const NDB::IColumn::Offsets& offsets = res.getOffsets();
-        data = &res.getData();
+        const auto* res = typeid_cast<const NDB::ColumnArray*>(data);
+        if (!res) {
+            ythrow yexception() << "Expected Array column, got: " << data->getName();
+        }
+        const NDB::IColumn::Offsets& offsets = res->getOffsets();
+        const NDB::IColumn* listData = &res->getData();
         ui64 start = offsets[externalIndex - 1];
         ui64 limit = offsets[externalIndex] - start;
         TUnboxedValue* items = nullptr;
         TUnboxedValue ret = valueBuilder->NewArray(limit, items);
         for (ui64 index = start; index < start + limit; ++index) {
             TUnboxedValue* current = items + index - start;
-            *current = ConvertOutputValue(data, meta.Items.front(), tzId, valueBuilder, index);
+            *current = ConvertOutputValue(listData, meta.Items.front(), tzId, valueBuilder, index);
         }
 
         return ret.Release();
@@ -440,9 +463,12 @@ TUnboxedValuePod ConvertOutputValue(const NDB::IColumn* col, const TColumnMeta& 
         auto count = meta.Items.size();
         TUnboxedValue* items = nullptr;
         TUnboxedValue ret = valueBuilder->NewArray(count, items);
-        const NDB::ColumnTuple& res = static_cast<const NDB::ColumnTuple&>(*col);
+        const auto* res = typeid_cast<const NDB::ColumnTuple*>(data);
+        if (!res) {
+            ythrow yexception() << "Expected Tuple column, got: " << data->getName();
+        }
         for (ui32 i = 0; i < count; ++i) {
-            items[i] = ConvertOutputValue(&res.getColumn(i), meta.Items[i], tzId, valueBuilder, externalIndex);
+            items[i] = ConvertOutputValue(&res->getColumn(i), meta.Items[i], tzId, valueBuilder, externalIndex);
         }
 
         return ret.Release();
@@ -452,19 +478,9 @@ TUnboxedValuePod ConvertOutputValue(const NDB::IColumn* col, const TColumnMeta& 
         return {};
     }
 
-    NDB::StringRef ref;
-    if (meta.IsOptional) {
-        if (data->isNullAt(externalIndex)) {
-            return {};
-        }
+    NDB::StringRef ref = data->getDataAt(externalIndex);
 
-        ref = static_cast<const NDB::ColumnNullable*>(data)->getNestedColumn().getDataAt(externalIndex);
-    }
-    else {
-        ref = data->getDataAt(externalIndex);
-    }
-
-    if (const auto slot = *meta.Slot; slot == EDataSlot::String) {
+    if (const auto slot = *meta.Slot; slot == EDataSlot::String || slot == EDataSlot::Yson) {
         if (ref.size > std::numeric_limits<ui32>::max()) {
             ythrow yexception() << "Too huge payload to build string: " << ref.size;
         }
@@ -625,6 +641,49 @@ void ConvertInputValue(const TUnboxedValuePod& value, NDB::IColumn* col, const T
     }
 }
 
+// Match the wire types emitted by TDataTypeRegistry::GetByYdbType in ydb/core/formats/clickhouse_block.cpp.
+bool IsCompatibleYdbColumn(const TColumnMeta& meta, const NDB::IDataType& type) {
+    using NDB::TypeIndex;
+    const auto id = type.getTypeId();
+    switch (*meta.Slot) {
+        case EDataSlot::Bool:
+        case EDataSlot::Uint8: return id == TypeIndex::UInt8;
+        case EDataSlot::Uint16: return id == TypeIndex::UInt16;
+        case EDataSlot::Uint32: return id == TypeIndex::UInt32;
+        case EDataSlot::Uint64: return id == TypeIndex::UInt64;
+        case EDataSlot::Int8: return id == TypeIndex::Int8;
+        case EDataSlot::Int16: return id == TypeIndex::Int16;
+        case EDataSlot::Int32: return id == TypeIndex::Int32;
+        case EDataSlot::Interval:
+        case EDataSlot::Interval64:
+        case EDataSlot::Datetime64:
+        case EDataSlot::TzDatetime64:
+        case EDataSlot::Int64: return id == TypeIndex::Int64;
+        case EDataSlot::Float: return id == TypeIndex::Float32;
+        case EDataSlot::Double: return id == TypeIndex::Float64;
+        case EDataSlot::String:
+        case EDataSlot::Utf8:
+        case EDataSlot::Json:
+        case EDataSlot::Yson: return id == TypeIndex::String || id == TypeIndex::FixedString;
+        case EDataSlot::Uuid: return id == TypeIndex::UUID;
+        case EDataSlot::Date:
+        case EDataSlot::TzDate: return id == TypeIndex::Date;
+        case EDataSlot::Date32:
+        case EDataSlot::TzDate32: return id == TypeIndex::Date32 || id == TypeIndex::Int32;
+        case EDataSlot::Datetime:
+        case EDataSlot::TzDatetime: return id == TypeIndex::DateTime;
+        case EDataSlot::Timestamp:
+        case EDataSlot::TzTimestamp:
+            return id == TypeIndex::UInt64 || (id == TypeIndex::DateTime64 && typeid_cast<const NDB::DataTypeDateTime64&>(type).getScale() == 6);
+        case EDataSlot::Timestamp64:
+        case EDataSlot::TzTimestamp64:
+            return id == TypeIndex::Int64 || (id == TypeIndex::DateTime64 && typeid_cast<const NDB::DataTypeDateTime64&>(type).getScale() == 6);
+        case EDataSlot::Decimal:
+            return id == TypeIndex::Decimal128 && NDB::getDecimalScale(type) == meta.Scale;
+        default: return false;
+    }
+}
+
 class TParseFromYdb : public TBoxedValue {
 public:
     class TStreamValue : public TBoxedValue {
@@ -657,6 +716,22 @@ public:
                     if (CurrentBlock = BlockStream->read(); !CurrentBlock) {
                         BlockStream.reset();
                         Buffer.reset();
+                        continue;
+                    }
+                    if (CurrentBlock.columns() != OutMeta.size()) {
+                        ythrow yexception() << "Block column count mismatch: expected " << OutMeta.size()
+                                            << ", got " << CurrentBlock.columns();
+                    }
+                    for (size_t i = 0; i < OutMeta.size(); ++i) {
+                        const auto& column = CurrentBlock.getByPosition(i);
+                        const auto type = NDB::removeNullable(NDB::removeLowCardinality(column.type));
+                        if (!IsCompatibleYdbColumn(OutMeta[i], *type)) {
+                            ythrow yexception() << "Block column type mismatch for '" << column.name
+                                                << "': expected " << GetDataTypeInfo(*OutMeta[i].Slot).Name
+                                                << ", got " << column.type->getName();
+                        }
+                    }
+                    if (!CurrentBlock.rows()) {
                         continue;
                     }
                 }
@@ -1777,7 +1852,8 @@ public:
             if (const auto structType = TStructTypeInspector(*typeHelper, userType)) {
                 std::vector<TColumnMeta> columns(structType.GetMembersCount());
                 for (ui32 i = 0U; i < structType.GetMembersCount(); ++i) {
-                    if (const auto dataType = TDataAndDecimalTypeInspector(*typeHelper, TOptionalTypeInspector(*typeHelper, structType.GetMemberType(i)).GetItemType())) {
+                    const auto memberType = structType.GetMemberType(i);
+                    if (const auto dataType = TDataAndDecimalTypeInspector(*typeHelper, TOptionalTypeInspector(*typeHelper, memberType).GetItemType())) {
                         auto& meta = columns[i];
                         meta.Slot = GetDataSlot(dataType.GetTypeId());
                         meta.IsOptional = true;
@@ -1786,7 +1862,7 @@ public:
                     } else {
                         ::TStringBuilder sb;
                         sb << "Incompatible column '" << structType.GetMemberName(i) << "' type: ";
-                        TTypePrinter(*typeHelper, structType.GetMemberType(i)).Out(sb.Out);
+                        TTypePrinter(*typeHelper, memberType).Out(sb.Out);
                         return builder.SetError(sb);
                     }
                 }

@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST('2000-03-15,Europe/Moscow' AS TzDate)) AS operand
+FROM
+    Input
+;

@@ -12,37 +12,27 @@ namespace {
 
 class TBlockVisitor {
 public:
-    void Visit(const TExprNode& node) {
-        auto [it, inserted] = Visited_.emplace(&node, nullptr);
+    void Visit(const TExprNode& node, const TExprNode* enclosingBlock = nullptr) {
+        auto [it, inserted] = Visited_.emplace(&node, enclosingBlock);
         if (!inserted) {
-            it->second = nullptr; // multiple paths
-            return;
-        }
-
-        const bool isBlock = node.IsCallable("Block");
-        if (isBlock) {
-            Blocks_.emplace(&node);
-            if (!BlockStack_.empty()) {
-                it->second = BlockStack_.back();
-                YQL_ENSURE(it->second);
+            if (!it->second || it->second == enclosingBlock) {
+                return;
             }
-
-            BlockStack_.push_back(&node);
-            Visit(node.Head().Tail());
-            BlockStack_.pop_back();
+            // Descendants of a shared expression can also be reached outside this block.
+            it->second = nullptr;
+            enclosingBlock = nullptr;
         }
 
-        if (node.Type() == TExprNode::Lambda) {
-            TVector<const TExprNode*> savedBlocks = std::move(BlockStack_);
-            BlockStack_.clear();
+        if (node.IsCallable("Block")) {
+            Blocks_.emplace(&node);
+            Visit(node.Head().Tail(), &node);
+        } else if (node.Type() == TExprNode::Lambda) {
             for (ui32 i = 1; i < node.ChildrenSize(); ++i) {
                 Visit(*node.Child(i));
             }
-
-            BlockStack_ = std::move(savedBlocks);
         } else {
             for (const auto& child : node.Children()) {
-                Visit(*child);
+                Visit(*child, enclosingBlock);
             }
         }
     }
@@ -77,7 +67,6 @@ public:
 
 private:
     TNodeMap<const TExprNode*> Visited_;
-    TVector<const TExprNode*> BlockStack_;
     TNodeSet Blocks_;
 };
 
@@ -99,7 +88,7 @@ IGraphTransformer::TStatus OptimizeBlocks(const TExprNode::TPtr& input, TExprNod
         auto lambda = NNodes::TCoLambda(node->HeadPtr());
         auto parentLambda = NNodes::TCoLambda(parent->HeadPtr());
         toOptimize[lambda.Args().Arg(0).Raw()] = parentLambda.Args().Arg(0).Ptr();
-        toOptimize[node] = lambda.Body().Ptr();
+        toOptimize[node] = ctx.ReplaceNode(lambda.Body().Ptr(), lambda.Args().Arg(0).Ref(), parentLambda.Args().Arg(0).Ptr());
     }
 
     TOptimizeExprSettings settings(&typeCtx);

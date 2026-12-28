@@ -5,6 +5,7 @@ import pytest
 import time
 from typing import Generator, Self
 
+from ydb.tests.compatibility.streaming.common import disabled_feature_flags
 from ydb.tests.library.compatibility.fixtures import (
     MixedClusterFixture,
     RestartToAnotherVersionFixture,
@@ -12,12 +13,11 @@ from ydb.tests.library.compatibility.fixtures import (
 )
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.library.test_meta import link_test_case
-from ydb.tests.tools.fq_runner.kikimr_runner import plain_or_under_sanitizer_wrapper
 from ydb.tests.fq.streaming_common.common import (
     MessageAcceptor,
     YdbClient,
     read_and_check_data,
-    wait_completed_checkpoints,
+    wait_zero_checkpoint,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ class StreamingTestBase:
         os.environ["YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"] = "200"
         os.environ["YDB_TEST_LEASE_DURATION_SEC"] = "15"
         for _ in super().setup_cluster(
-            disabled_feature_flags=["enable_drain_on_shutdown"],
+            disabled_feature_flags=disabled_feature_flags(self.versions),
             extra_feature_flags=extra_feature_flags,
             additional_log_configs={
                 'KQP_COMPUTE': LogLevels.TRACE,
@@ -115,7 +115,7 @@ class StreamingTestBase:
         logger.debug("create_streaming_query")
         self.query_name = "my_queries/query_name"
         self.ydb_client.query(f"""
-            CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+            CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
             $precompute_data = SELECT value FROM table_name LIMIT 1;
 
             $input = (
@@ -148,12 +148,13 @@ class StreamingTestBase:
             FROM $output;
             END DO;
         """)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def create_simple_streaming_query(self: Self) -> None:
         logger.debug("create_simple_streaming_query")
         self.query_name = "my_queries/query_name"
         self.ydb_client.query(f"""
-            CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+            CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
             $precompute_data = SELECT value FROM table_name LIMIT 1;
 
             $input = (
@@ -172,15 +173,7 @@ class StreamingTestBase:
             FROM $input;
             END DO;
         """)
-
-    def wait_first_checkpoint(self: Self) -> None:
-        wait_completed_checkpoints(
-            self.cluster,
-            f"/Root/{self.query_name}",
-            timeout=plain_or_under_sanitizer_wrapper(120, 300),
-            checkpoints_count=1,
-            wait_delta=False,
-        )
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def do_write_read(self: Self, input_data: list[str], acceptor: MessageAcceptor) -> None:
         logger.debug("do_write_read")
@@ -262,7 +255,6 @@ class TestWatermarksRestartToAnotherVersion(StreamingTestBase, RestartToAnotherV
     def test_restart_to_another_version(self: Self, external: bool) -> None:
         self.create_objects(external)
         self.create_streaming_query()
-        self.wait_first_checkpoint()
         acceptor = MessageAcceptor()
         self.do_test_part1(acceptor)
         self.change_cluster_version()

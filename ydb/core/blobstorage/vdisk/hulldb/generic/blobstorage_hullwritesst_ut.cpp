@@ -127,7 +127,7 @@ namespace NKikimr {
                 UNIT_ASSERT(!WriteSpan[msg->ChunkIdx].count(begin));
                 WriteSpan[msg->ChunkIdx].emplace(begin, end);
                 void *cookie = msg->Cookie;
-                auto res = std::make_unique<NPDisk::TEvChunkWriteResult>(NKikimrProto::OK, chunkIdx, partsPtr, cookie, 0, TString());
+                auto res = NActors::MakeEventUnique<NPDisk::TEvChunkWriteResult>(NKikimrProto::OK, chunkIdx, partsPtr, cookie, 0, TString());
                 msg.reset(nullptr);
             }
 

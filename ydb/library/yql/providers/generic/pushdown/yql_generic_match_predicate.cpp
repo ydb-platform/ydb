@@ -7,6 +7,7 @@ namespace NYql::NGenericPushDown {
 
 namespace {
 
+// True and False describe the whole range of non-null values. A partial match must stay Unknown under NOT.
 enum Triple {
     True = 1,
     False = 2,
@@ -94,111 +95,44 @@ bool GetTypedValue(const NYql::NConnector::NApi::TExpression& expression, Ydb::T
     }
 }
 
+Triple MatchRange(bool allMatch, bool noneMatch) {
+    if (allMatch) {
+        return Triple::True;
+    }
+
+    return noneMatch ? Triple::False : Triple::Unknown;
+}
+
 template <typename TStats, typename TConvert>
 Triple BetweenStats(const TColumnStatistics& column, const TMaybe<TStats>& statistics, const Ydb::TypedValue& least,
     const Ydb::TypedValue& greatest, TConvert convert) {
     if (!statistics || !statistics->lowValue || !statistics->highValue) {
         return Triple::Unknown;
     }
+
     if (!least.type().has_type_id() || !greatest.type().has_type_id() || column.ColumnType.type_id() != least.type().type_id() ||
         column.ColumnType.type_id() != greatest.type().type_id()) {
         return Triple::Unknown;
     }
+
     const auto leastValue = convert(least);
     const auto greatestValue = convert(greatest);
     if (!leastValue || !greatestValue) {
         return Triple::Unknown;
     }
+
     if (*leastValue > *greatestValue) {
         return Triple::False;
     }
-    return *statistics->lowValue <= *greatestValue && *statistics->highValue >= *leastValue ? Triple::True : Triple::False;
+
+    return MatchRange(*leastValue <= *statistics->lowValue && *statistics->highValue <= *greatestValue,
+        *statistics->highValue < *leastValue || *greatestValue < *statistics->lowValue);
 }
 
 Triple BetweenTimestamp(const TColumnStatistics& statistics, const Ydb::TypedValue& least, const Ydb::TypedValue& greatest, int64_t multiplier) {
     return BetweenStats(statistics, statistics.Timestamp, least, greatest, [multiplier](const Ydb::TypedValue& value) -> TMaybe<TInstant> {
         return TInstant::FromValue(value.value().int64_value() * multiplier);
     });
-}
-
-Triple ComparatorTimestamp(const TMaybe<TColumnStatistics>& lValue, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
-    const Ydb::TypedValue& rValue, int64_t multiplier) {
-    if (!lValue || !lValue->Timestamp || !lValue->Timestamp->lowValue || !lValue->Timestamp->highValue) {
-        return Triple::Unknown;
-    }
-    if (!rValue.type().has_type_id()) {
-        return Triple::Unknown;
-    }
-    if (lValue->ColumnType.type_id() != rValue.type().type_id()) {
-        return Triple::Unknown;
-    }
-    auto& timestampStatistics = *lValue->Timestamp;
-    auto rightValueTimestamp = TInstant::FromValue(rValue.value().int64_value() * multiplier);
-    switch (operation) {
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::EQ:
-            return timestampStatistics.lowValue <= rightValueTimestamp && rightValueTimestamp <= timestampStatistics.highValue ? Triple::True
-                                                                                                                               : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::LE:
-            return timestampStatistics.lowValue <= rightValueTimestamp ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::L:
-            return timestampStatistics.lowValue < rightValueTimestamp ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::GE:
-            return rightValueTimestamp <= timestampStatistics.highValue ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::G:
-            return rightValueTimestamp < timestampStatistics.highValue ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::NE:
-            return rightValueTimestamp < timestampStatistics.lowValue || timestampStatistics.highValue < rightValueTimestamp ? Triple::True
-                                                                                                                             : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::IND:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::ID:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::STARTS_WITH:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::ENDS_WITH:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::CONTAINS:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::COMPARISON_OPERATION_UNSPECIFIED:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MIN_SENTINEL_DO_NOT_USE_:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MAX_SENTINEL_DO_NOT_USE_:
-            return Triple::Unknown;
-    }
-}
-
-Triple ComparatorTimestamp(const Ydb::TypedValue& lValue, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
-    const TMaybe<TColumnStatistics>& rValue, int64_t multiplier) {
-    if (!rValue || !rValue->Timestamp || !rValue->Timestamp->lowValue || !rValue->Timestamp->highValue) {
-        return Triple::Unknown;
-    }
-    if (!lValue.type().has_type_id()) {
-        return Triple::Unknown;
-    }
-    if (lValue.type().type_id() != rValue->ColumnType.type_id()) {
-        return Triple::Unknown;
-    }
-    auto& timestampStatistics = *rValue->Timestamp;
-    auto leftValueTimestamp = TInstant::FromValue(lValue.value().int64_value() * multiplier);
-    switch (operation) {
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::EQ:
-            return timestampStatistics.lowValue <= leftValueTimestamp && leftValueTimestamp <= timestampStatistics.highValue ? Triple::True
-                                                                                                                             : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::LE:
-            return leftValueTimestamp <= timestampStatistics.highValue ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::L:
-            return leftValueTimestamp < timestampStatistics.highValue ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::GE:
-            return timestampStatistics.lowValue <= leftValueTimestamp ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::G:
-            return timestampStatistics.lowValue < leftValueTimestamp ? Triple::True : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::NE:
-            return leftValueTimestamp < timestampStatistics.lowValue || timestampStatistics.highValue < leftValueTimestamp ? Triple::True
-                                                                                                                           : Triple::False;
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::IND:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::ID:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::STARTS_WITH:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::ENDS_WITH:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::CONTAINS:
-        case ::NYql::NConnector::NApi::TPredicate::TComparison::COMPARISON_OPERATION_UNSPECIFIED:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MIN_SENTINEL_DO_NOT_USE_:
-        case ::NYql::NConnector::NApi::TPredicate_TComparison_EOperation_TPredicate_TComparison_EOperation_INT_MAX_SENTINEL_DO_NOT_USE_:
-            return Triple::Unknown;
-    }
 }
 
 TMaybe<TString> TypedValueToUuidBytes(const Ydb::TypedValue& value) {
@@ -239,21 +173,22 @@ TMaybe<TString> TypedValueToUuidBytes(const Ydb::TypedValue& value) {
 }
 
 template <typename T>
-Triple CompareMinMax(T lo, T hi, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation, T c) {
+Triple CompareMinMax(const T& lo, const T& hi, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation, const T& c) {
     using TComparison = ::NYql::NConnector::NApi::TPredicate::TComparison;
     switch (operation) {
         case TComparison::EQ:
-            return lo <= c && c <= hi ? Triple::True : Triple::False;
-        case TComparison::NE:
-            return (lo == hi && lo == c) ? Triple::False : Triple::True;
+        case TComparison::NE: {
+            const auto equal = MatchRange(lo == c && hi == c, c < lo || hi < c);
+            return operation == TComparison::EQ ? equal : Neg(equal);
+        }
         case TComparison::LE:
-            return lo <= c ? Triple::True : Triple::False;
+            return MatchRange(hi <= c, c < lo);
         case TComparison::L:
-            return lo < c ? Triple::True : Triple::False;
+            return MatchRange(hi < c, c <= lo);
         case TComparison::GE:
-            return c <= hi ? Triple::True : Triple::False;
+            return MatchRange(c <= lo, hi < c);
         case TComparison::G:
-            return c < hi ? Triple::True : Triple::False;
+            return MatchRange(c < lo, hi <= c);
         case TComparison::IND:
         case TComparison::ID:
         case TComparison::STARTS_WITH:
@@ -267,19 +202,36 @@ Triple CompareMinMax(T lo, T hi, ::NYql::NConnector::NApi::TPredicate::TComparis
     return Triple::Unknown;
 }
 
-Triple CompareUuidStats(const TMaybe<TColumnStatistics>& statistics, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
+Triple CompareTimestampStats(const TColumnStatistics& statistics, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
+    const Ydb::TypedValue& typedValue, int64_t multiplier) {
+    if (!statistics.Timestamp || !statistics.Timestamp->lowValue || !statistics.Timestamp->highValue) {
+        return Triple::Unknown;
+    }
+
+    if (!typedValue.type().has_type_id() || statistics.ColumnType.type_id() != typedValue.type().type_id()) {
+        return Triple::Unknown;
+    }
+
+    const auto constant = TInstant::FromValue(typedValue.value().int64_value() * multiplier);
+    return CompareMinMax(*statistics.Timestamp->lowValue, *statistics.Timestamp->highValue, operation, constant);
+}
+
+Triple CompareUuidStats(const TColumnStatistics& statistics, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
     const Ydb::TypedValue& typedValue) {
-    if (!statistics || !statistics->UuidStats || !statistics->UuidStats->lowValue || !statistics->UuidStats->highValue) {
+    if (!statistics.UuidStats || !statistics.UuidStats->lowValue || !statistics.UuidStats->highValue) {
         return Triple::Unknown;
     }
-    if (statistics->UuidStats->lowValue->size() != 16 || statistics->UuidStats->highValue->size() != 16) {
+
+    if (statistics.UuidStats->lowValue->size() != 16 || statistics.UuidStats->highValue->size() != 16) {
         return Triple::Unknown;
     }
+
     const auto constant = TypedValueToUuidBytes(typedValue);
     if (!constant || constant->size() != 16) {
         return Triple::Unknown;
     }
-    return CompareMinMax(*statistics->UuidStats->lowValue, *statistics->UuidStats->highValue, operation, *constant);
+
+    return CompareMinMax(*statistics.UuidStats->lowValue, *statistics.UuidStats->highValue, operation, *constant);
 }
 
 Triple MatchBetween(const TMap<TString, TColumnStatistics>& columns, const NYql::NConnector::NApi::TPredicate::TBetween& between) {
@@ -344,34 +296,17 @@ Triple MatchBetween(const TMap<TString, TColumnStatistics>& columns, const NYql:
     }
 }
 
-Triple MatchComparison(const Ydb::TypedValue& lValue, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
-    const TMaybe<TColumnStatistics>& rValue) {
-    switch (rValue->ColumnType.type_id()) {
+Triple MatchComparison(const TColumnStatistics& statistics, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
+    const Ydb::TypedValue& typedValue) {
+    switch (statistics.ColumnType.type_id()) {
         case Ydb::Type::TIMESTAMP:
-            return ComparatorTimestamp(lValue, operation, rValue, 1);
+            return CompareTimestampStats(statistics, operation, typedValue, /* multiplier */ 1);
         case Ydb::Type::DATETIME:
-            return ComparatorTimestamp(lValue, operation, rValue, 1000000);
+            return CompareTimestampStats(statistics, operation, typedValue, /* multiplier */ 1000000);
         case Ydb::Type::DATE:
-            return ComparatorTimestamp(lValue, operation, rValue, 24 * 3600 * 1000000LL);
+            return CompareTimestampStats(statistics, operation, typedValue, /* multiplier */ 24 * 3600 * 1000000LL);
         case Ydb::Type::UUID:
-            return CompareUuidStats(rValue, SwapComparison(operation), lValue);
-        // TODO: other types
-        default:
-            return Triple::Unknown;
-    }
-}
-
-Triple MatchComparison(const TMaybe<TColumnStatistics>& lValue, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
-    const Ydb::TypedValue& rValue) {
-    switch (lValue->ColumnType.type_id()) {
-        case Ydb::Type::TIMESTAMP:
-            return ComparatorTimestamp(lValue, operation, rValue, 1);
-        case Ydb::Type::DATETIME:
-            return ComparatorTimestamp(lValue, operation, rValue, 1000000);
-        case Ydb::Type::DATE:
-            return ComparatorTimestamp(lValue, operation, rValue, 24 * 3600 * 1000000LL);
-        case Ydb::Type::UUID:
-            return CompareUuidStats(lValue, operation, rValue);
+            return CompareUuidStats(statistics, operation, typedValue);
         // TODO: other types
         default:
             return Triple::Unknown;
@@ -424,7 +359,7 @@ Triple MatchComparison(const TMap<TString, TColumnStatistics>& columns, const NY
                 return Triple::Unknown;
             }
 
-            return MatchComparison(leftValue, comparison.operation(), statistics);
+            return MatchComparison(statistics, SwapComparison(comparison.operation()), leftValue);
         }
         case NYql::NConnector::NApi::TExpression::kArithmeticalExpression:
         case NYql::NConnector::NApi::TExpression::kNull:

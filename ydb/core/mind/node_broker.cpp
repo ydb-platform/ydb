@@ -490,9 +490,9 @@ void TNodeBroker::ScheduleEpochUpdate(const TActorContext &ctx)
 {
     auto now = ctx.Now();
     if (now >= Committed.Epoch.End) {
-        ctx.Schedule(TDuration::Zero(), new TEvPrivate::TEvUpdateEpoch);
+        ctx.Schedule(TDuration::Zero(), NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>());
     } else {
-        auto *ev = new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvUpdateEpoch);
+        auto *ev = IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>());
         EpochTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, Committed.Epoch.End - now, ev, AppData(ctx)->SystemPoolId,
                         EpochTimerCookieHolder.Get());
@@ -505,7 +505,7 @@ void TNodeBroker::ScheduleEpochUpdate(const TActorContext &ctx)
 void TNodeBroker::ScheduleProcessSubscribersQueue(const TActorContext &ctx)
 {
     if (!ScheduledProcessSubscribersQueue && !SubscribersQueue.Empty()) {
-        ctx.Schedule(TDuration::MilliSeconds(1), new TEvPrivate::TEvProcessSubscribersQueue);
+        ctx.Schedule(TDuration::MilliSeconds(1), NActors::NewEvent<TEvPrivate::TEvProcessSubscribersQueue>());
         ScheduledProcessSubscribersQueue = true;
     }
 }
@@ -1659,7 +1659,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
         NActors::TScopeId ScopeId;
         TSubDomainKey ServicedSubDomain;
         TString Error;
-        std::optional<TString> ImplicitPileName;
+        TBridgeInfo::TPtr BridgeInfo;
 
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -1675,7 +1675,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
             if (AppData()->BridgeModeEnabled) {
                 // pile names are resolved against pile registry of the cluster, which comes from the storage config
                 Become(&TThis::StateWaitStorageConfig);
-                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(false),
+                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(false),
                     IEventHandle::FlagTrackDelivery);
             } else {
                 // a pile name without bridge mode is refused when registering, unless the node has it already (the
@@ -1688,10 +1688,12 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
             return TNodeLocation(Ev->Get()->Record.GetLocation()).GetBridgePileName();
         }
 
-        void CheckBridgePile(const TBridgeInfo *bridgeInfo, const TActorContext& ctx) {
+        void CheckBridgePile(const TActorContext& ctx) {
             const auto bridgePileName = GetBridgePileName();
-            const bool resolved = bridgeInfo
-                ? static_cast<bool>(bridgeInfo->ResolvePile(bridgePileName))
+            // without bridge info, node without pile name is refused in multi-pile config, as only the pile registry
+            // knows whether the cluster has an implicit pile
+            const bool resolved = BridgeInfo
+                ? static_cast<bool>(BridgeInfo->ResolvePile(bridgePileName))
                 : NBridge::ResolvePileIndex(AppData()->BridgeConfig, bridgePileName).has_value();
             if (!resolved && bridgePileName) {
                 Error = TStringBuilder() << "Incorrect bridge pile name " << *bridgePileName;
@@ -1699,18 +1701,16 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 // pile name may be omitted only when there is implicit pile (for cluster converted from non-bridged one)
                 Error = "Bridge pile not specified while bridge mode is enabled";
             }
-            if (bridgeInfo && bridgeInfo->ImplicitPile) {
-                ImplicitPileName = bridgeInfo->ImplicitPile->Name;
-            }
             ResolveTenant(ctx);
         }
 
         void Handle(TEvNodeWardenStorageConfig::TPtr& ev, const TActorContext& ctx) {
-            CheckBridgePile(ev->Get()->BridgeInfo.get(), ctx);
+            BridgeInfo = std::move(ev->Get()->BridgeInfo);
+            CheckBridgePile(ctx);
         }
 
         void HandleStorageConfigUndelivered(const TActorContext& ctx) {
-            CheckBridgePile(nullptr, ctx);
+            CheckBridgePile(ctx);
         }
 
         void ResolveTenant(const TActorContext& ctx) {
@@ -1728,7 +1728,7 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 item.Path = NKikimr::SplitPath(record.GetPath());
                 item.RedirectRequired = false;
                 item.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-                ctx.Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(req), IEventHandle::FlagTrackDelivery, 0);
+                ctx.Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(req), IEventHandle::FlagTrackDelivery, 0);
             } else {
                 Finish(ctx);
             }
@@ -1769,8 +1769,8 @@ void TNodeBroker::Handle(TEvNodeBroker::TEvRegistrationRequest::TPtr &ev,
                 {"scopeId", ScopeIdToString(ScopeId)},
                 {"servicedSubDomain", ServicedSubDomain});
 
-            Send(ReplyTo, new TEvPrivate::TEvResolvedRegistrationRequest(Ev, ScopeId, ServicedSubDomain, std::move(Error),
-                std::move(ImplicitPileName)));
+            Send(ReplyTo, NActors::NewEvent<TEvPrivate::TEvResolvedRegistrationRequest>(Ev, ScopeId, ServicedSubDomain, std::move(Error),
+                std::move(BridgeInfo)));
             Die(ctx);
         }
 
@@ -2061,7 +2061,7 @@ bool TNodeBroker::TDbChanges::HasNodeUpdates() const {
 }
 
 TNodeBroker::TNodeBroker(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
         , Dirty(this)
         , Committed(this)

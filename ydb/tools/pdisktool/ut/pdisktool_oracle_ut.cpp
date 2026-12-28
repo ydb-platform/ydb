@@ -22,6 +22,7 @@
 #include <util/folder/tempdir.h>
 #include <util/stream/file.h>
 #include <util/system/fs.h>
+#include <util/system/unaligned_mem.h>
 #include <ydb/tools/pdisktool/lib/keys.h>
 
 using namespace NKikimr;
@@ -101,7 +102,7 @@ struct TYard {
 
     template <typename TRes>
     THolder<TRes> Call(IEventBase* ev) {
-        Runtime->Send(new IEventHandle(PDiskActor, Edge, ev));
+        Runtime->Send(IEventHandle::Create(PDiskActor, Edge, ev));
         auto res = Runtime->GrabEdgeEvent<TRes>();
         UNIT_ASSERT(res);
         UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ToString());
@@ -109,7 +110,7 @@ struct TYard {
     }
 
     void Stop() {
-        Call<TEvYardControlResult>(new TEvYardControl(TEvYardControl::PDiskStop, nullptr));
+        Call<TEvYardControlResult>(NActors::NewEvent<TEvYardControl>(TEvYardControl::PDiskStop, nullptr));
         Runtime->Send(new IEventHandle(PDiskActor, Edge, new NActors::TEvents::TEvPoisonPill));
     }
 };
@@ -201,37 +202,65 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
         UNIT_ASSERT(haveSystem);
     }
 
+    Y_UNIT_TEST(OwnerGroupSizesMatchWriter) {
+        TYard yard;
+        auto init = [&](ui32 group, ui32 units) {
+            auto result = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, TVDiskID(group, 1, 0, 0, 0),
+                yard.Guid, yard.Edge, TActorId(), Max<ui32>(), units));
+            return result->PDiskParams->Owner;
+        };
+        const auto small = init(1, 3);
+        const auto large = init(2, 1000);
+        yard.Stop();
+
+        auto session = OpenTool(yard.Map);
+        UNIT_ASSERT(session.SysLogRaw.Ok);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Record.Version, PDISK_SYS_LOG_RECORD_VERSION_9);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Owners[small].GroupSizeInUnits, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Owners[large].GroupSizeInUnits, 1000u);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Owners[large].VDiskId.GroupGeneration, Max<ui32>());
+        UNIT_ASSERT(session.State.Record.OwnerVDisks[0] == TVDiskID::InvalidId);
+
+        // A v8 reader sees the capped size in the legacy pair.
+        auto payload = session.SysLogRaw.Payload;
+        WriteUnaligned<ui64>(payload.Detach(), PDISK_SYS_LOG_RECORD_VERSION_8);
+        TIssueLog issues;
+        const auto legacy = ParseSysLogPayload(payload, session.Format, issues);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.Owners[small].GroupSizeInUnits, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.Owners[large].GroupSizeInUnits, 255u);
+    }
+
     Y_UNIT_TEST(OwnersChunksAndCommits) {
         TYard yard;
         const TVDiskID vdisk(1, 1, 0, 0, 0);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
 
-        auto reserved = yard.Call<TEvChunkReserveResult>(new TEvChunkReserve(owner, round, 1));
+        auto reserved = yard.Call<TEvChunkReserveResult>(NActors::NewEvent<TEvChunkReserve>(owner, round, 1));
         UNIT_ASSERT_VALUES_EQUAL(reserved->ChunkIds.size(), 1u);
         const TChunkIdx chunk = reserved->ChunkIds[0];
 
         NPDisk::TCommitRecord commit;
         commit.CommitChunks.push_back(chunk);
         commit.IsStartingPoint = true;
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::SignatureHullCutLog, commit,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::SignatureHullCutLog, commit,
             TRcBuf(TString("entry")), TLsnSeg(1, 1), nullptr));
 
         TString payload(4096, 'Z');
-        yard.Call<TEvChunkWriteResult>(new TEvChunkWrite(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+        yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
 
         NPDisk::TCommitRecord del;
         del.DeleteChunks.push_back(chunk);
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::First, del,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::First, del,
             TRcBuf(TString()), TLsnSeg(2, 2), nullptr));
 
-        auto reserved2 = yard.Call<TEvChunkReserveResult>(new TEvChunkReserve(owner, round, 1));
+        auto reserved2 = yard.Call<TEvChunkReserveResult>(NActors::NewEvent<TEvChunkReserve>(owner, round, 1));
         const TChunkIdx chunk2 = reserved2->ChunkIds[0];
         NPDisk::TCommitRecord commit2;
         commit2.CommitChunks.push_back(chunk2);
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::First, commit2,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::First, commit2,
             TRcBuf(TString()), TLsnSeg(3, 3), nullptr));
 
         yard.Stop();
@@ -269,18 +298,18 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
     Y_UNIT_TEST(LogBlobAndUnknownSignature) {
         TYard yard;
         const TVDiskID vdisk(7, 1, 0, 0, 1);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
 
         TLogoBlobID id(1001ull, 1, 1, 0, 16, 0, 1);
         TString data(16, 'B');
         TString rec = MakeLogoBlobOptPayload(id, data);
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::SignatureLogoBlobOpt,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::SignatureLogoBlobOpt,
             TRcBuf(rec), TLsnSeg(1, 1), nullptr));
 
         TString unknown(8, 'U');
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature(30),
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature(30),
             TRcBuf(unknown), TLsnSeg(2, 2), nullptr));
 
         NKikimrBlobStorage::TEvVBlock block;
@@ -288,7 +317,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
         block.SetGeneration(3);
         TString blockBytes;
         UNIT_ASSERT(block.SerializeToString(&blockBytes));
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::SignatureBlock,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::SignatureBlock,
             TRcBuf(blockBytes), TLsnSeg(3, 3), nullptr));
 
         yard.Stop();
@@ -342,12 +371,12 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
         // Signatures this tool does not replay must not produce one line per record.
         TYard yard;
         const TVDiskID vdisk(11, 1, 0, 0, 0);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
         const ui32 count = 25;
         for (ui32 i = 0; i < count; ++i) {
-            yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::SignatureLocalSyncData,
+            yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::SignatureLocalSyncData,
                 TRcBuf(TString(32, 'S')), TLsnSeg(i + 1, i + 1), nullptr));
         }
         yard.Stop();
@@ -416,22 +445,22 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
     Y_UNIT_TEST(SeveralCopiesOfPartAreComparedOnExport) {
         TYard yard;
         const TVDiskID vdisk(9, 1, 0, 0, 0);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
-        auto reserved = yard.Call<TEvChunkReserveResult>(new TEvChunkReserve(owner, round, 1));
+        auto reserved = yard.Call<TEvChunkReserveResult>(NActors::NewEvent<TEvChunkReserve>(owner, round, 1));
         const TChunkIdx chunk = reserved->ChunkIds[0];
         NPDisk::TCommitRecord commit;
         commit.CommitChunks.push_back(chunk);
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::First, commit,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::First, commit,
             TRcBuf(TString()), TLsnSeg(1, 1), nullptr));
 
         const ui32 blobSize = 16;
         TString payload(24576, 'A');
         // Second half differs, so two locations give two different copies of the same part.
         memset(payload.Detach() + 8192, 'B', payload.size() - 8192);
-        yard.Call<TEvChunkWriteResult>(new TEvChunkWrite(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+        yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
         yard.Stop();
 
         auto session = OpenTool(yard.Map);
@@ -519,18 +548,18 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
     Y_UNIT_TEST(DamagedDataSectorReportsGap) {
         TYard yard;
         const TVDiskID vdisk(2, 1, 0, 0, 0);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
-        auto reserved = yard.Call<TEvChunkReserveResult>(new TEvChunkReserve(owner, round, 1));
+        auto reserved = yard.Call<TEvChunkReserveResult>(NActors::NewEvent<TEvChunkReserve>(owner, round, 1));
         const TChunkIdx chunk = reserved->ChunkIds[0];
         NPDisk::TCommitRecord commit;
         commit.CommitChunks.push_back(chunk);
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::First, commit,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::First, commit,
             TRcBuf(TString()), TLsnSeg(1, 1), nullptr));
         TString payload(8192, 'X');
-        yard.Call<TEvChunkWriteResult>(new TEvChunkWrite(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+        yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
         yard.Stop();
 
         ui64 firstSectorOffset = 0;
@@ -562,20 +591,20 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
     Y_UNIT_TEST(UnwrittenSectorsAreQuietReferencedOnesAreReported) {
         TYard yard;
         const TVDiskID vdisk(3, 1, 0, 0, 0);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
-        auto reserved = yard.Call<TEvChunkReserveResult>(new TEvChunkReserve(owner, round, 1));
+        auto reserved = yard.Call<TEvChunkReserveResult>(NActors::NewEvent<TEvChunkReserve>(owner, round, 1));
         const TChunkIdx chunk = reserved->ChunkIds[0];
         NPDisk::TCommitRecord commit;
         commit.CommitChunks.push_back(chunk);
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::First, commit,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::First, commit,
             TRcBuf(TString()), TLsnSeg(1, 1), nullptr));
         // Only the head of the chunk is written; the tail stays untouched, like a reserved huge slot
         // or the free space in an SST.
         TString payload(8192, 'X');
-        yard.Call<TEvChunkWriteResult>(new TEvChunkWrite(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+        yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
         yard.Stop();
 
         auto hasBadHash = [](const TIssueLog& issues) {
@@ -740,11 +769,11 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
     Y_UNIT_TEST(ImplausibleLogPageSizesAreReportedAndScanTerminates) {
         TYard yard;
         const TVDiskID vdisk(31, 1, 0, 0, 0);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
         for (ui32 i = 0; i < 4; ++i) {
-            yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::First,
+            yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::First,
                 TRcBuf(TString(64, 'L')), TLsnSeg(i + 1, i + 1), nullptr));
         }
         yard.Stop();
@@ -859,14 +888,14 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
     Y_UNIT_TEST(HostileSstPlaceholderIsAbandoned) {
         TYard yard;
         const TVDiskID vdisk(41, 1, 0, 0, 0);
-        auto init = yard.Call<TEvYardInitResult>(new TEvYardInit(2, vdisk, yard.Guid));
+        auto init = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, vdisk, yard.Guid));
         const TOwner owner = init->PDiskParams->Owner;
         const TOwnerRound round = init->PDiskParams->OwnerRound;
-        auto reserved = yard.Call<TEvChunkReserveResult>(new TEvChunkReserve(owner, round, 1));
+        auto reserved = yard.Call<TEvChunkReserveResult>(NActors::NewEvent<TEvChunkReserve>(owner, round, 1));
         const TChunkIdx chunk = reserved->ChunkIds[0];
         NPDisk::TCommitRecord commit;
         commit.CommitChunks.push_back(chunk);
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::First, commit,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::First, commit,
             TRcBuf(TString()), TLsnSeg(1, 1), nullptr));
 
         const ui32 fragmentSize = 8192;
@@ -887,8 +916,8 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
             ph.PrevPart = TDiskPart(chunk, fragmentSize, fragmentSize);
             memcpy(image.Detach() + 2 * fragmentSize - sizeof(ph), &ph, sizeof(ph));
         }
-        yard.Call<TEvChunkWriteResult>(new TEvChunkWrite(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(image)), nullptr, true, 1));
+        yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(image)), nullptr, true, 1));
 
         NKikimrVDiskData::THullDbEntryPoint pb;
         auto* level0 = pb.MutableLevelIndex()->MutableLevel0();
@@ -902,7 +931,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
         memcpy(entry.Detach() + sizeof(hullEntryMagic), body.data(), body.size());
         NPDisk::TCommitRecord startingPoint;
         startingPoint.IsStartingPoint = true;
-        yard.Call<TEvLogResult>(new TEvLog(owner, round, TLogSignature::SignatureHullLogoBlobsDB,
+        yard.Call<TEvLogResult>(NActors::NewEvent<TEvLog>(owner, round, TLogSignature::SignatureHullLogoBlobsDB,
             startingPoint, TRcBuf(entry), TLsnSeg(2, 2), nullptr));
         yard.Stop();
 

@@ -1600,7 +1600,7 @@ Y_FORCE_INLINE NUdf::TUnboxedValue KindDataImport(const TType* type, const Ydb::
         }
         case NUdf::TDataType<NUdf::TInterval>::Id: {
             CheckTypeId(value.value_case(), Ydb::Value::kInt64Value, "Interval");
-            if ((ui64)std::abs(value.int64_value()) >= NUdf::MAX_TIMESTAMP) {
+            if (!NUdf::IsValidLayoutValue<NUdf::TInterval>(value.int64_value())) {
                 throw yexception() << "Invalid Interval value";
             }
             return NUdf::TUnboxedValuePod(value.int64_value());
@@ -1628,7 +1628,7 @@ Y_FORCE_INLINE NUdf::TUnboxedValue KindDataImport(const TType* type, const Ydb::
         }
         case NUdf::TDataType<NUdf::TInterval64>::Id: {
             CheckTypeId(value.value_case(), Ydb::Value::kInt64Value, "Interval64");
-            if (std::abs(value.int64_value()) > NUdf::MAX_INTERVAL64) {
+            if (!NUdf::IsValidLayoutValue<NUdf::TInterval64>(value.int64_value())) {
                 throw yexception() << "Invalid Interval64 value";
             }
             return NUdf::TUnboxedValuePod(value.int64_value());

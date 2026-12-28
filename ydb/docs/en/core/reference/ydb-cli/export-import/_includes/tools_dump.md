@@ -16,9 +16,13 @@ A [cluster configuration](../../../../devops/configuration-management/configurat
 
 ## Database {#db}
 
-The `admin database dump` command dumps the database' data and metadata to the client file system in the format described in [{#T}](../file-structure.md):
+{% note warning "Experimental API" %}
 
-{% include [limitation](./limitation-dump-column-tables.md) %}
+The `admin database dump` and `tools dump` commands use a draft {{ ydb-short-name }} API to export asynchronous replications and transfers. Support for exporting these objects may change in incompatible ways.
+
+{% endnote %}
+
+The `admin database dump` command dumps the database' data and metadata to the client file system in the format described in [{#T}](../file-structure.md):
 
 {% include [limitation](./limitation-dump-secrets.md) %}
 
@@ -35,8 +39,6 @@ A [database configuration](../../../../devops/configuration-management/configura
 ## Schema objects {#schema-objects}
 
 The `tools dump` command dumps the schema objects to the client file system in the format described in [{#T}](../file-structure.md):
-
-{% include [limitation](./limitation-dump-column-tables.md) %}
 
 {% include [limitation](./limitation-dump-secrets.md) %}
 

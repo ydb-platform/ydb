@@ -27,14 +27,15 @@ private:
 std::optional<TControllerCommand> ParseCommand(
     TStringBuf path, TStringBuf contentType, TStringBuf body, THttpResponse& error);
 
-TString RenderStateJson(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow);
+TString RenderStateJson(const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow, TStringBuf knownDatabaseRevision = {});
 TString RenderMetrics(const TSkipperSnapshot& snapshot, TMonotonic now);
 THttpResponse RouteHttpRequest(
     TStringBuf method,
     TStringBuf target,
     const TSkipperSnapshot& snapshot,
     TMonotonic now,
-    TInstant wallNow);
+    TInstant wallNow,
+    TStringBuf knownDatabaseRevision = {});
 
 // Registers a catch-all handler. Host and optional Origin checks precede routing;
 // every response is no-store and denies framing.

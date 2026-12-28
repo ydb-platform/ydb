@@ -98,6 +98,9 @@ class TableType(Enum):
 class TestSnapshotIsolation(RollingUpgradeAndDowngradeFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self):
+        if any(version[:2] == (26, 1) for version in self.versions):
+            pytest.skip("26.1 lacks the reader and lock-response behavior required by this scenario")
+
         yield from self.setup_cluster(
             table_service_config={
                 "enable_snapshot_isolation_rw": True,

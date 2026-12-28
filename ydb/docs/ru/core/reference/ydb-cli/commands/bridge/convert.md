@@ -4,6 +4,8 @@
 
 С помощью команды `admin cluster bridge convert` можно преобразовать обычный кластер в [кластер bridge](../../../../concepts/bridge.md) с одним pile. Существующие данные сохраняются. При соблюдении условий кластер можно [вернуть в обычный режим](rollback.md).
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 Общий вид команды:

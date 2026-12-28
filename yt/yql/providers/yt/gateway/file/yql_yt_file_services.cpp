@@ -1,6 +1,8 @@
 #include "yql_yt_file_services.h"
 #include "yql_yt_file_text_yson.h"
 
+#include <yql/essentials/core/file_storage/impl/file_storage.h>
+
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/utils/yql_panic.h>

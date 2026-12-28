@@ -9,6 +9,8 @@
 
 #include <yt/yt/core/concurrency/thread_affinity.h>
 
+#include <yt/yt/core/misc/protobuf_helpers.h>
+
 #include <yt/yt/library/syncmap/map.h>
 
 namespace NYT::NRpc {
@@ -167,6 +169,12 @@ struct TClientRequestPerformanceProfiler::TMethodPerformanceCounters
     TMethodPerformanceCounters(const NProfiling::TProfiler& profiler)
         : AckTimeCounter(profiler.Timer("/request_time/ack"))
         , ReplyTimeCounter(profiler.Timer("/request_time/reply"))
+        , ServerRemoteWaitTimeCounter(profiler
+            .WithTag("recognized", "true")
+            .Timer("/request_time/server_remote_wait"))
+        , UnrecognizedServerRemoteWaitTimeCounter(profiler
+            .WithTag("recognized", "false")
+            .Timer("/request_time/server_remote_wait"))
         , TimeoutTimeCounter(profiler.Timer("/request_time/timeout"))
         , CancelTimeCounter(profiler.Timer("/request_time/cancel"))
         , TotalTimeCounter(profiler.Timer("/request_time/total"))
@@ -192,6 +200,8 @@ struct TClientRequestPerformanceProfiler::TMethodPerformanceCounters
 
     NProfiling::TEventTimer AckTimeCounter;
     NProfiling::TEventTimer ReplyTimeCounter;
+    NProfiling::TEventTimer ServerRemoteWaitTimeCounter;
+    NProfiling::TEventTimer UnrecognizedServerRemoteWaitTimeCounter;
     NProfiling::TEventTimer TimeoutTimeCounter;
     NProfiling::TEventTimer CancelTimeCounter;
     NProfiling::TEventTimer TotalTimeCounter;
@@ -263,6 +273,14 @@ void TClientRequestPerformanceProfiler::ProfileReplyWithoutContext(
     } else {
         counters->UnrecognizedResponseMessageBodySizeCounter.Increment(GetMessageBodySize(responseMessage));
         counters->UnrecognizedResponseMessageAttachmentSizeCounter.Increment(GetTotalMessageAttachmentSize(responseMessage));
+    }
+
+    NProto::TResponseHeader header;
+    if (TryParseResponseHeader(responseMessage, &header) && header.has_server_remote_wait_time()) {
+        const auto& timer = recognized
+            ? counters->ServerRemoteWaitTimeCounter
+            : counters->UnrecognizedServerRemoteWaitTimeCounter;
+        timer.Record(NYT::FromProto<TDuration>(header.server_remote_wait_time()));
     }
 }
 

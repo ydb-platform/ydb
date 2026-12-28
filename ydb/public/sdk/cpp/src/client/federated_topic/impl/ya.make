@@ -19,6 +19,7 @@ PEERDIR(
     library/cpp/monlib/dynamic_counters
     library/cpp/monlib/metrics
     library/cpp/string_utils/url
+    library/cpp/threading/future/subscription
     ydb/public/api/grpc/draft
     ydb/public/api/grpc
     ydb/public/sdk/cpp/src/client/impl/internal/make_request

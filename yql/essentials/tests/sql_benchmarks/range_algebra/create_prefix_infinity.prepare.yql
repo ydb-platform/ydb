@@ -1,0 +1,5 @@
+SELECT
+    AsList(AsTuple(AsTuple(Just(10L), Nothing(Int64?), 1), AsTuple(Just(20L), Nothing(Int64?), 1))) AS ranges
+FROM
+    Input
+;

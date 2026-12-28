@@ -1,0 +1,5 @@
+SELECT
+    ListMap(ListFromRange(index, index + 4L), ($item) -> (IF($item % 2L == 0L, 0L, $item))) AS items
+FROM
+    Input
+;

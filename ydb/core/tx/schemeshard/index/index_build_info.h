@@ -77,6 +77,25 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     virtual ~TIndexBuildInfo() = default;
 
+    struct THnswBuildStatus {
+        bool ShardReady = false;
+        bool StatisticsReady = false;
+        bool Building = false;
+        bool Finished = false;
+        bool Released = false;
+        TString FallbackReason;
+    };
+    THashMap<ui64, THnswBuildStatus> HnswBuildStatuses;
+    TInstant HnswProbeSentAt;
+    enum class EHnswPhase : ui32 { Partitioning = 0, Building = 1, Releasing = 2 };
+    EHnswPhase HnswPhase = EHnswPhase::Partitioning;
+    TInstant HnswWaitStartedAt;
+    ui64 HnswProbeRound = 0;
+    TActorId HnswProbeReplyTo;
+    bool HnswProgressScheduled = false;
+    TPathId HnswPostingPathId;
+    THashSet<ui64> HnswProbeTablets;
+
     enum class EState: ui32 {
         Invalid = 0,
         AlterMainTable = 5,
@@ -323,7 +342,34 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
         NTableIndex::NKMeans::TClusterId ChildBegin = 1;  // included
         NTableIndex::NKMeans::TClusterId Child = ChildBegin;
 
+        struct TFilterBorderGroup {
+            struct TCandidate {
+                ui64 Parent;
+                double Distance;
+                TCell Foreign;
+                size_t PayloadIndex;
+            };
+
+            THashMap<TString, size_t> PayloadIndices;
+            TVector<TString> Payloads;
+            TVector<TCandidate> Candidates;
+
+            size_t AddPayload(TString data) {
+                const auto [it, inserted] = PayloadIndices.emplace(data, Payloads.size());
+                if (inserted) {
+                    Payloads.emplace_back(std::move(data));
+                }
+                return it->second;
+            }
+        };
+
         TVector<TString> FilterBorderRows;
+        TMap<TString, TFilterBorderGroup> CompactFilterBorders;
+        TMap<std::pair<ui32, TShardIdx>, ui32> StoredCompactFilterBorders;
+        TMeteringStats BorderUploadMetering;
+
+        void AddCompactFilterBorder(NKikimrTxDataShard::TKMeansFilterBorder& border);
+        void EraseStoredCompactFilterBorders(NIceDb::TNiceDb& db, TIndexBuildId buildId) const;
 
         ui64 TableSize = 0;
 
@@ -382,6 +428,7 @@ public:
     bool UnlockTxDone = false;
     bool DropColumnsTxDone = false;
     bool CreateBuildSequenceTxDone = false;
+    bool TxIdAllocationRequested = false;
 
     bool BillingEventIsScheduled = false;
 
@@ -695,6 +742,10 @@ public:
         indexInfo->ApplyTxStatus =
             row.template GetValueOrDefault<Schema::IndexBuild::ApplyTxStatus>(
                 indexInfo->ApplyTxStatus);
+        indexInfo->HnswWaitStartedAt = TInstant::MicroSeconds(
+            row.template GetValueOrDefault<Schema::IndexBuild::HnswWaitStartedAt>(0));
+        indexInfo->HnswProbeRound = row.template GetValueOrDefault<Schema::IndexBuild::HnswProbeRound>(0);
+        indexInfo->HnswPhase = EHnswPhase(row.template GetValueOrDefault<Schema::IndexBuild::HnswPhase>());
         indexInfo->ApplyTxDone =
             row.template GetValueOrDefault<Schema::IndexBuild::ApplyTxDone>(
                 indexInfo->ApplyTxDone);

@@ -1,10 +1,12 @@
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
-#include <yql/essentials/minikql/mkql_string_util.h>
-
 #include <yql/essentials/public/purecalc/io_specs/protobuf/spec.h>
 #include <yql/essentials/public/purecalc/ut/protos/test_structs.pb.h>
+#include <yql/essentials/public/purecalc/ut/empty_stream.h>
+#include <yql/essentials/public/udf/service/dispatch/udf_service_dispatch.h>
+#include <yql/essentials/public/udf/udf_registrator.h>
+
+#include <util/generic/scope.h>
 
 #include <utility>
 
@@ -43,9 +45,10 @@ public:
     }
 
     void OnObject(const NYql::NUdf::TUnboxedValue& value) override {
-        with_lock (Worker_->GetScopedAlloc()) {
+        {
+            auto guard = Worker_->BindAllocator();
             NYql::NUdf::TUnboxedValue* items = nullptr;
-            NYql::NUdf::TUnboxedValue result = Worker_->GetGraph().GetHolderFactory().CreateDirectArrayHolder(1, items);
+            NYql::NUdf::TUnboxedValue result = Worker_->GetValueBuilder()->NewArray(ui32(1), items);
 
             items[0] = value;
 
@@ -58,13 +61,22 @@ public:
     }
 
     void OnFinish() override {
-        with_lock (Worker_->GetScopedAlloc()) {
+        {
+            auto guard = Worker_->BindAllocator();
             Worker_->OnFinish();
         }
     }
 
 private:
     TWorkerHolder<IPushStreamWorker> Worker_;
+};
+
+class TAllocatorOutputSpec: public TOutputSpecBase {
+public:
+    const NYT::TNode& GetSchema() const override {
+        static const auto Schema = NYT::TNode::CreateEntity();
+        return Schema;
+    }
 };
 
 class TStatelessConsumer: public IConsumer<NPureCalcProto::TStringMessage*> {
@@ -102,7 +114,53 @@ struct TInputSpecTraits<TStatelessInputSpec> {
     }
 };
 
+template <>
+struct TOutputSpecTraits<TAllocatorOutputSpec> {
+    static constexpr bool IsPartial = false;
+    static constexpr bool SupportPullListMode = true;
+    using TPullListReturnType = TWorkerHolder<IPullListWorker>;
+
+    static TPullListReturnType ConvertPullListWorkerToOutputType(const TAllocatorOutputSpec&, TPullListReturnType worker) {
+        return worker;
+    }
+};
+
 Y_UNIT_TEST_SUITE(TestMixedAllocators) {
+Y_UNIT_TEST(UdfServiceSymbolsFollowWorkerAllocator) {
+    const auto factory = MakeProgramFactory();
+    const auto program = factory->MakePullListProgram(
+        TProtobufInputSpec<NPureCalcProto::TStringMessage>(), TAllocatorOutputSpec(), "SELECT X FROM Input");
+    const auto worker = program->Apply(EmptyStream<NPureCalcProto::TStringMessage*>());
+    const auto nestedWorker = program->Apply(EmptyStream<NPureCalcProto::TStringMessage*>());
+    const NYql::NUdf::TStaticSymbols hostSymbols{};
+    const auto* previous = YqlUdfExchangeThreadSymbols(&hostSymbols);
+    Y_DEFER {
+        YqlUdfExchangeThreadSymbols(previous);
+    };
+    {
+        auto guard = worker->BindAllocator();
+        const auto* workerSymbols = YqlUdfGetSymbols();
+        UNIT_ASSERT(workerSymbols);
+        UNIT_ASSERT(workerSymbols != &hostSymbols);
+        UNIT_ASSERT(workerSymbols->UdfAllocateWithSizeFunc);
+        {
+            auto nestedGuard = worker->BindAllocator();
+            UNIT_ASSERT_VALUES_EQUAL(YqlUdfGetSymbols(), workerSymbols);
+        }
+        {
+            const auto nestedSymbols = *workerSymbols;
+            NYql::NUdf::TScopedUdfServiceSymbols symbolsGuard(&YqlUdfExchangeThreadSymbols, &nestedSymbols);
+            {
+                auto nestedGuard = nestedWorker->BindAllocator();
+                UNIT_ASSERT_VALUES_EQUAL(YqlUdfGetSymbols(), workerSymbols);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(YqlUdfGetSymbols(), &nestedSymbols);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(YqlUdfGetSymbols(), workerSymbols);
+    }
+    UNIT_ASSERT_VALUES_EQUAL(YqlUdfGetSymbols(), &hostSymbols);
+}
+
 Y_UNIT_TEST(TestPushStream) {
     const auto targetString = "large string >= 14 bytes";
     const auto factory = MakeProgramFactory();
@@ -115,19 +173,23 @@ Y_UNIT_TEST(TestPushStream) {
 
     const ui64 numberRows = 5;
     const auto inputConsumer = program->Apply(MakeHolder<TStatelessConsumer>(targetString, numberRows));
-    NKikimr::NMiniKQL::TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), /*initiallyAcquired=*/false);
+    const auto donorProgram = factory->MakePullListProgram(
+        TProtobufInputSpec<NPureCalcProto::TStringMessage>(), TAllocatorOutputSpec(), "SELECT X FROM Input");
+    const auto donor = donorProgram->Apply(EmptyStream<NPureCalcProto::TStringMessage*>());
 
     const auto pushString = [&](TString inputValue) {
         NYql::NUdf::TUnboxedValue stringValue;
-        with_lock (alloc) {
-            stringValue = NKikimr::NMiniKQL::MakeString(inputValue);
-            alloc.Ref().LockObject(stringValue);
+        {
+            auto guard = donor->BindAllocator();
+            stringValue = donor->GetValueBuilder()->NewString(NYql::NUdf::TStringRef(inputValue.data(), inputValue.size()));
         }
+        const auto originalRefs = stringValue.LockRef();
 
         inputConsumer->OnObject(stringValue);
 
-        with_lock (alloc) {
-            alloc.Ref().UnlockObject(stringValue);
+        {
+            auto guard = donor->BindAllocator();
+            stringValue.UnlockRef(originalRefs);
             stringValue.Clear();
         }
     };

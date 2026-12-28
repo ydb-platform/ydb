@@ -38,6 +38,7 @@ private:
     NScheme::TSchemeClient Client;
 
     TString TraverseRoot;
+    TString ExclusionRoot;
     TDeque<TSchemeEntryWithPath> NextNodes;
 
     static const TVector<NScheme::ESchemeEntryType>& SupportedEntryTypes() {
@@ -57,6 +58,10 @@ private:
 
 public:
     TDbIterator(TDriver driver, const TString& fullPath)
+      : TDbIterator(driver, fullPath, fullPath)
+    {}
+
+    TDbIterator(TDriver driver, const TString& fullPath, const TString& exclusionPath)
       : Client(driver)
     {
         NScheme::TListDirectoryResult listResult = Client.ListDirectory(fullPath).GetValueSync();
@@ -64,12 +69,17 @@ public:
                 << fullPath.Quote());
 
         if (IsIn(SupportedEntryTypes(), listResult.GetEntry().Type)) {
-            TPathSplitUnix parentPath(fullPath);
-            parentPath.pop_back();
-            TraverseRoot = parentPath.Reconstruct();
+            const auto parent = [](const TString& source) {
+                TPathSplitUnix path(source);
+                path.pop_back();
+                return path.Reconstruct();
+            };
+            TraverseRoot = parent(fullPath);
+            ExclusionRoot = parent(exclusionPath);
             NextNodes.emplace_front(listResult.GetEntry(), "", true);
         } else {
             TraverseRoot = fullPath;
+            ExclusionRoot = exclusionPath;
             for (const auto& x : listResult.GetChildren()) {
                 NextNodes.emplace_front(x, "", false);
             }
@@ -117,13 +127,23 @@ public:
     }
 
     TString GetFullPath() const {
+        return GetPathUnder(TraverseRoot);
+    }
+
+    TString GetExclusionPath() const {
+        return GetPathUnder(ExclusionRoot);
+    }
+
+private:
+    TString GetPathUnder(const TString& root) const {
         Y_ENSURE(NextNodes, "Empty TDbIterator dereference");
-        TPathSplitUnix path(TraverseRoot);
+        TPathSplitUnix path(root);
         path.AppendComponent(NextNodes.front().RelParentPath);
         path.AppendComponent(NextNodes.front().Entry.Name);
         return path.Reconstruct();
     }
 
+public:
     TString GetTraverseRoot() const {
         return TraverseRoot;
     }

@@ -285,6 +285,15 @@ constexpr bool Dominates(const TDerived& lhs, const TDerived& rhs)
     return TDerived::All(lhs, rhs, [](auto x, auto y) { return x >= y; });
 }
 
+//! Checks componentwise dominance, ignoring zero components of rhs.
+template <class TDerived, class = std::enable_if_t<IsDoubleArray<TDerived>>>
+constexpr bool DominatesIgnoringZeros(const TDerived& lhs, const TDerived& rhs)
+{
+    return TDerived::All(lhs, rhs, [] (auto x, auto y) {
+        return y == 0.0 || x >= y;
+    });
+}
+
 template <class TDerived, class = std::enable_if_t<IsDoubleArray<TDerived>>>
 constexpr double MaxComponent(const TDerived& vec)
 {

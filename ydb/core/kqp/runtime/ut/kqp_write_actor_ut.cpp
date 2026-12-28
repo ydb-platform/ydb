@@ -82,12 +82,14 @@ struct TCallbacks : IDqComputeActorAsyncOutput::ICallbacks {
     TVector<ui64> SavedCheckpoints;
     bool Finished = false;
     NYql::TIssues Errors;
+    NYql::NDqProto::StatusIds::StatusCode ErrorStatus = {};
 
     void ResumeExecution(EResumeSource) override {
         ++Resumes;
     }
 
-    void OnAsyncOutputError(ui64, const NYql::TIssues& issues, NYql::NDqProto::StatusIds::StatusCode) override {
+    void OnAsyncOutputError(ui64, const NYql::TIssues& issues, NYql::NDqProto::StatusIds::StatusCode status) override {
+        ErrorStatus = status;
         Errors.AddIssues(issues);
     }
 
@@ -192,13 +194,8 @@ public:
     using TWrite = TEvPipeCache::TEvForward::TPtr;
 
     explicit TSinkFixture(ETableKind kind = ETableKind::Column, i64 memoryLimit = 64_MB,
-<<<<<<< HEAD
-            TPartitions partitions = {{ShardId, Nothing()}})
-=======
-            TPartitions partitions = {{ShardId, Nothing()}}, ui64 maxRetryResolvesPerShard = 5,
-            bool enableStreamingQueriesCounters = false, THashMap<TString, TString> taskParams = {},
+            TPartitions partitions = {{ShardId, Nothing()}},
             TMaybe<THashSharding::EHashFunction> hashFunction = Nothing())
->>>>>>> 1e6eb593724 (YDBBUGS-1471 [cs bulkupsert] [tx proxy] [cs splitter] [cs sharding] [kqp write] Fix node abort on empty Arrow batches (#63787))
         : PreviousSettings(GetWriteActorSettings())
         , Kind(kind)
         , RowPartitions(std::move(partitions))
@@ -274,58 +271,18 @@ public:
         Execute();
     }
 
-<<<<<<< HEAD
-=======
-    void SendWriteError(const TWrite& write, const NKikimrDataEvents::TEvWriteResult::EStatus& status) {
-        Runtime.Send(new IEventHandle(write->Sender, PipeCache,
-            NEvents::TDataEvents::TEvWriteResult::BuildError(
-                write->Get()->TabletId, /*txId*/ 0, status, "Shard is overloaded").release(),
-            0, write->Cookie));
-    }
-
-    void FailWrite(const TWrite& write, const NKikimrDataEvents::TEvWriteResult::EStatus& status) {
-        SendWriteError(write, status);
-        Execute();
-    }
-
-    void FailWriteTerminally(const TWrite& write, const NKikimrDataEvents::TEvWriteResult::EStatus& status) {
-        SendWriteError(write, status);
-        ExpectWriteError([](auto&, auto&) {}, "Expected the query to fail once the retry budget is exhausted");
+    void AssertNoWrites() {
+        UNIT_ASSERT_C(Runtime.CaptureMailboxEvents(PipeCache.Hint(), PipeCache.NodeId()).empty(),
+            "The writer must not send data to shards");
     }
 
     void ExpectWriteError(TSinkOwner::TAction action, TStringBuf message) {
         Runtime.Send(Owner, Edge, new TSinkOwner::TEvExecute(std::move(action)));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, TDuration::Seconds(1)));
         UNIT_ASSERT_C(!Callbacks.Errors.Empty(), message);
-        UNIT_ASSERT_C(Runtime.CaptureMailboxEvents(PipeCache.Hint(), PipeCache.NodeId()).empty(),
-            "The failed writer must not send data to shards");
+        AssertNoWrites();
     }
 
-    void FailWriteSubscribed(const TWrite& write) {
-        const auto* sent = static_cast<NEvents::TDataEvents::TEvWrite*>(write->Get()->Ev.Get());
-        // Mimics a DataShard probability rejection that acknowledges the writer's
-        // overload subscription (TDataShard::SetOverloadSubscribed): the reply
-        // carries the request cookie and the subscribed seqNo (which is one less
-        // than the writer's next expected seqNo), so the sink must wait for
-        // TEvOverloadReady instead of retrying on its own.
-        auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(
-            write->Get()->TabletId, /*txId*/ 0, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED,
-            "Shard is overloaded");
-        result->Record.SetOverloadSubscribed(sent->Record.GetOverloadSubscribe());
-        Runtime.Send(new IEventHandle(write->Sender, PipeCache, result.release(), 0, write->Cookie));
-        Execute();
-    }
-
-    void ShardReady(const TWrite& write) {
-        const auto* sent = static_cast<NEvents::TDataEvents::TEvWrite*>(write->Get()->Ev.Get());
-        // Mimics the shard's NotifyOverloadSubscribers for the acknowledged
-        // subscription: TEvOverloadReady with the subscribed seqNo.
-        Runtime.Send(new IEventHandle(write->Sender, Edge,
-            new TEvDataShard::TEvOverloadReady(write->Get()->TabletId, sent->Record.GetOverloadSubscribe())));
-        Execute();
-    }
-
->>>>>>> 1e6eb593724 (YDBBUGS-1471 [cs bulkupsert] [tx proxy] [cs splitter] [cs sharding] [kqp write] Fix node abort on empty Arrow batches (#63787))
     void Retry(const TWrite& write, TPartitions partitions = {}) {
         if (!partitions.empty()) {
             UNIT_ASSERT(Kind == ETableKind::Row);
@@ -459,7 +416,7 @@ Y_UNIT_TEST_SUITE(KqpDirectWriteActor) {
 
     Y_UNIT_TEST(RejectsMissingShardMapping) {
         // CLOUD_LOGS cannot assign rows with only one sharding column.
-        TSinkFixture fixture(ETableKind::Column, 64_MB, {}, 5, false, {}, THashSharding::HASH_FUNCTION_CLOUD_LOGS);
+        TSinkFixture fixture(ETableKind::Column, 64_MB, {}, THashSharding::HASH_FUNCTION_CLOUD_LOGS);
         fixture.ExpectWriteError([](auto& sink, auto& factory) {
             sink.SendData(MakeData(factory, {42}), 0, Nothing(), true);
         }, "Expected a non-empty batch without a target shard to fail");

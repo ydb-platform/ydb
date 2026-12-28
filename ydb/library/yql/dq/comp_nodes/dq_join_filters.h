@@ -8,8 +8,11 @@
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/public/udf/udf_terminator.h>
+#include <yql/essentials/public/udf/udf_types.h>
 
 #include <util/generic/hash.h>
+#include <util/string/builder.h>
 #include <util/system/unaligned_mem.h>
 
 #include <algorithm>
@@ -71,6 +74,7 @@ enum class EOp : ui8 {
     Not,
     Coalesce,
     Exists,
+    Unwrap,
     Widen,
 };
 
@@ -82,10 +86,12 @@ struct TColRef {
 struct TBoundCol {
     ESide Side = ESide::Probe;
     bool Nullable = true;
+    bool Required = false;
     ui32 BitmaskByte = 0;
     ui8 BitmaskMask = 0;
     ui32 DataOffset = 0;
     ui32 DataSize = 0;
+    ui32 UnwrapErrorIdx = 0;
 };
 
 struct TConstVal {
@@ -111,10 +117,17 @@ struct TInstr {
     EValKind Kind = EValKind::Bool;
     EValKind SrcKind = EValKind::Bool;
     ui8 SubOp = 0;
+    bool Required = false;
     TColRef ColRef{};
     TBoundCol Bound{};
     TConstVal Const{};
+    ui32 UnwrapErrorIdx = 0;
 };
+
+[[noreturn]] inline void ThrowUnwrapError(std::string_view message) {
+    const std::string text(message);
+    UdfTerminate(text.c_str());
+}
 
 struct TStrSeg {
     std::string_view Prefix;
@@ -435,11 +448,16 @@ struct TSimpleCmp {
     TBoundCol ColA{};
     TBoundCol ColB{};
     TConstVal Const{};
+    std::string UnwrapErrorA;
+    std::string UnwrapErrorB;
 
     template <typename T>
-    Y_FORCE_INLINE bool EvalFixed(TSingleTuple probe, TSingleTuple build, T TConstVal::* field) const noexcept {
+    Y_FORCE_INLINE bool EvalFixed(TSingleTuple probe, TSingleTuple build, T TConstVal::* field) const {
         const TSingleTuple tA = ColA.Side == ESide::Probe ? probe : build;
         if (IsColNull(tA, ColA)) {
+            if (ColA.Required) {
+                ThrowUnwrapError(UnwrapErrorA);
+            }
             return false;
         }
         const T a = ReadUnaligned<T>(tA.PackedData + ColA.DataOffset);
@@ -449,6 +467,9 @@ struct TSimpleCmp {
         } else {
             const TSingleTuple tB = ColB.Side == ESide::Probe ? probe : build;
             if (IsColNull(tB, ColB)) {
+                if (ColB.Required) {
+                    ThrowUnwrapError(UnwrapErrorB);
+                }
                 return false;
             }
             b = ReadUnaligned<T>(tB.PackedData + ColB.DataOffset);
@@ -464,7 +485,7 @@ struct TSimpleCmp {
         return ApplyCmp(Op, a, b);
     }
 
-    Y_FORCE_INLINE bool Eval(TSingleTuple probe, TSingleTuple build) const noexcept {
+    Y_FORCE_INLINE bool Eval(TSingleTuple probe, TSingleTuple build) const {
         switch (Kind) {
             case EValKind::Int8: return EvalFixed<i8>(probe, build, &TConstVal::I8);
             case EValKind::Uint8: return EvalFixed<ui8>(probe, build, &TConstVal::U8);
@@ -487,6 +508,7 @@ struct TProgram {
 
     TVector<TInstr> Code;
     TVector<std::string> Strings;
+    TVector<std::string> UnwrapErrors;
     TSimpleCmp Simple{};
     TSimpleCmp Second{};
 
@@ -603,10 +625,12 @@ struct TProgram {
             ins.Bound = TBoundCol{
                 .Side = side,
                 .Nullable = isOptional,
+                .Required = ins.Required,
                 .BitmaskByte = layout->BitmaskOffset + desc->ColumnIndex / 8,
                 .BitmaskMask = static_cast<ui8>(1u << (desc->ColumnIndex % 8)),
                 .DataOffset = dataOffset,
                 .DataSize = desc->DataSize,
+                .UnwrapErrorIdx = ins.UnwrapErrorIdx,
             };
         }
 
@@ -614,7 +638,7 @@ struct TProgram {
         return true;
     }
 
-    Y_FORCE_INLINE bool Eval(TSingleTuple probe, TSingleTuple build) const noexcept {
+    Y_FORCE_INLINE bool Eval(TSingleTuple probe, TSingleTuple build) const {
         if (Y_LIKELY(Simple.Active)) {
             // At the root of a filter only TRUE passes. A NULL comparison
             // therefore rejects the pair just like FALSE, even under AND.
@@ -624,7 +648,7 @@ struct TProgram {
     }
 
   private:
-    void TryBuildSimpleCmp() noexcept {
+    void TryBuildSimpleCmp() {
         Simple = {};
         Second = {};
         size_t n = Code.size();
@@ -635,18 +659,33 @@ struct TProgram {
         if (n >= 7 && Code[n - 1].Op == EOp::And) {
             // Postfix bytecode: each supported comparison takes 3 or 5 instructions.
             const size_t split = Code[2].Op == EOp::Cmp ? 3 : 5;
-            const auto first = MatchSimpleCmp(Code.data(), split);
-            const auto second = MatchSimpleCmp(Code.data() + split, n - 1 - split);
+            const auto first = MatchSimpleCmp(Code.data(), split, UnwrapErrors);
+            const auto second = MatchSimpleCmp(Code.data() + split, n - 1 - split, UnwrapErrors);
             if (first.Active && second.Active) {
                 Simple = first;
                 Second = second;
             }
         } else {
-            Simple = MatchSimpleCmp(Code.data(), n);
+            Simple = MatchSimpleCmp(Code.data(), n, UnwrapErrors);
         }
     }
 
-    static TSimpleCmp MatchSimpleCmp(const TInstr* code, size_t n) noexcept {
+    static void FillUnwrapError(TSimpleCmp& result, const TBoundCol& col, bool first,
+                                const TVector<std::string>& unwrapErrors) {
+        if (!col.Required) {
+            return;
+        }
+        const std::string& error = col.UnwrapErrorIdx < unwrapErrors.size()
+            ? unwrapErrors[col.UnwrapErrorIdx]
+            : std::string("Failed to unwrap empty optional");
+        if (first) {
+            result.UnwrapErrorA = error;
+        } else {
+            result.UnwrapErrorB = error;
+        }
+    }
+
+    static TSimpleCmp MatchSimpleCmp(const TInstr* code, size_t n, const TVector<std::string>& unwrapErrors) {
         TSimpleCmp result;
         if ((n != 3 && n != 5) || code[n - 1].Op != EOp::Cmp || !IsFixedNumeric(code[n - 1].Kind)) {
             return result;
@@ -663,6 +702,8 @@ struct TProgram {
                 result.Kind = kind;
                 result.ColA = i0.Bound;
                 result.ColB = i1.Bound;
+                FillUnwrapError(result, i0.Bound, true, unwrapErrors);
+                FillUnwrapError(result, i1.Bound, false, unwrapErrors);
                 return result;
             }
             if (i0.Op == EOp::LoadCol && i1.Op == EOp::PushConst && i0.Kind == kind && i1.Kind == kind) {
@@ -672,6 +713,7 @@ struct TProgram {
                 result.Kind = kind;
                 result.ColA = i0.Bound;
                 result.Const = i1.Const;
+                FillUnwrapError(result, i0.Bound, true, unwrapErrors);
                 return result;
             }
             if (i0.Op == EOp::PushConst && i1.Op == EOp::LoadCol && i0.Kind == kind && i1.Kind == kind) {
@@ -681,6 +723,7 @@ struct TProgram {
                 result.Kind = kind;
                 result.ColA = i1.Bound;
                 result.Const = i0.Const;
+                FillUnwrapError(result, i1.Bound, true, unwrapErrors);
                 return result;
             }
         } else if (n == 5) {
@@ -711,11 +754,13 @@ struct TProgram {
             result.ColA = plain.Bound;
             result.ColB = col.Bound;
             result.Const = literal.Const;
+            FillUnwrapError(result, plain.Bound, true, unwrapErrors);
+            FillUnwrapError(result, col.Bound, false, unwrapErrors);
         }
         return result;
     }
 
-    bool EvalProgram(TSingleTuple probe, TSingleTuple build) const noexcept {
+    bool EvalProgram(TSingleTuple probe, TSingleTuple build) const {
         TVal stack[MaxStack];
         size_t sp = 0;
 
@@ -723,7 +768,13 @@ struct TProgram {
             switch (ins.Op) {
                 case EOp::LoadCol: {
                     const TSingleTuple t = ins.Bound.Side == ESide::Probe ? probe : build;
-                    stack[sp++] = LoadBoundCol(t, ins.Kind, ins.Bound);
+                    stack[sp] = LoadBoundCol(t, ins.Kind, ins.Bound);
+                    if (ins.Bound.Required && stack[sp].Null) {
+                        ThrowUnwrapError(ins.Bound.UnwrapErrorIdx < UnwrapErrors.size()
+                                             ? UnwrapErrors[ins.Bound.UnwrapErrorIdx]
+                                             : std::string_view("Failed to unwrap empty optional"));
+                    }
+                    ++sp;
                     break;
                 }
                 case EOp::ColExists: {
@@ -908,6 +959,14 @@ struct TProgram {
                     a.Null = false;
                     break;
                 }
+                case EOp::Unwrap: {
+                    if (stack[sp - 1].Null) {
+                        ThrowUnwrapError(ins.UnwrapErrorIdx < UnwrapErrors.size()
+                                             ? UnwrapErrors[ins.UnwrapErrorIdx]
+                                             : std::string_view("Failed to unwrap empty optional"));
+                    }
+                    break;
+                }
             }
         }
         return sp == 1 && !stack[0].Null && stack[0].Bool;
@@ -1082,6 +1141,10 @@ class TCompiler {
             return CompileNode(call->GetInput(argStart), outKind, depth + 1);
         }
 
+        if (name == "Unwrap" && argc == 5) {
+            return CompileUnwrap(*call, argStart, outKind, depth);
+        }
+
         if (name == "Exists" && argc == 1) {
             const TRuntimeNode arg = call->GetInput(argStart);
             if (const auto it = ArgMap_.find(arg.GetNode()); it != ArgMap_.end()) {
@@ -1244,6 +1307,67 @@ class TCompiler {
         }
 
         return false;
+    }
+
+    bool ReadImmediateString(TRuntimeNode node, NUdf::TStringRef& out) const {
+        if (!node.IsImmediate() || !node.GetNode()->GetType()->IsData()) {
+            return false;
+        }
+        const auto* lit = AS_VALUE(TDataLiteral, node);
+        const auto slot = lit->GetType()->GetDataSlot();
+        if (!slot || (*slot != NUdf::EDataSlot::String && *slot != NUdf::EDataSlot::Utf8)) {
+            return false;
+        }
+        out = lit->AsValue().AsStringRef();
+        return true;
+    }
+
+    bool CompileUnwrap(const TCallable& call, ui32 argStart, EValKind& outKind, size_t depth) {
+        const TRuntimeNode optional = call.GetInput(argStart);
+        if (!optional.GetStaticType()->IsOptional()) {
+            return false;
+        }
+
+        NUdf::TStringRef message;
+        NUdf::TStringRef file;
+        if (!ReadImmediateString(call.GetInput(argStart + 1), message) ||
+            !ReadImmediateString(call.GetInput(argStart + 2), file)) {
+            return false;
+        }
+        const TRuntimeNode rowNode = call.GetInput(argStart + 3);
+        const TRuntimeNode columnNode = call.GetInput(argStart + 4);
+        if (!rowNode.IsImmediate() || !columnNode.IsImmediate() ||
+            !rowNode.GetNode()->GetType()->IsData() || !columnNode.GetNode()->GetType()->IsData()) {
+            return false;
+        }
+        const auto* rowLit = AS_VALUE(TDataLiteral, rowNode);
+        const auto* columnLit = AS_VALUE(TDataLiteral, columnNode);
+        const auto rowSlot = rowLit->GetType()->GetDataSlot();
+        const auto columnSlot = columnLit->GetType()->GetDataSlot();
+        if (!rowSlot || *rowSlot != NUdf::EDataSlot::Uint32 ||
+            !columnSlot || *columnSlot != NUdf::EDataSlot::Uint32) {
+            return false;
+        }
+
+        TStringBuilder error;
+        error << NUdf::TSourcePosition(rowLit->AsValue().Get<ui32>(), columnLit->AsValue().Get<ui32>(), file)
+              << " Failed to unwrap empty optional";
+        if (message.Size() > 0) {
+            error << ":\n\n" << TStringBuf(message) << "\n\n";
+        }
+        const ui32 errorIdx = static_cast<ui32>(Prog_.UnwrapErrors.size());
+        Prog_.UnwrapErrors.emplace_back(TString(error));
+
+        const size_t before = Prog_.Code.size();
+        if (!CompileNode(optional, outKind, depth + 1)) {
+            return false;
+        }
+        if (Prog_.Code.size() == before + 1 && Prog_.Code.back().Op == EOp::LoadCol) {
+            Prog_.Code.back().Required = true;
+            Prog_.Code.back().UnwrapErrorIdx = errorIdx;
+            return true;
+        }
+        return Emit(TInstr{.Op = EOp::Unwrap, .Kind = outKind, .UnwrapErrorIdx = errorIdx}, 0);
     }
 
     const THashMap<const TNode*, TColRef>& ArgMap_;

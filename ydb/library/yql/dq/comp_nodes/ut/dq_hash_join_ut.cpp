@@ -13,6 +13,7 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_terminator.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 
 // BlockJoin is not an LLVM toggle; register both twins under sanitizers.
@@ -5085,6 +5086,50 @@ TJoinTestData NativeFilterKindTestData(EJoinKind kind, EBuildSide buildSide) {
     return td;
 }
 
+TJoinTestData NativeFilterUnwrapTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2, 3};
+    TVector<i64> leftVals = {10, 20, 30};
+    TVector<ui64> rightKeys = {1, 2};
+    TVector<std::optional<i64>> rightVals = {5, 25};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = EJoinKind::Left;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        auto rhs = pb.Unwrap(right[1], pb.NewDataLiteral<NUdf::EDataSlot::String>("rhs"), "test", 1, 1);
+        return pb.Coalesce(
+            pb.And({pb.Greater(left[1], rhs), pb.Less(left[1], pb.Add(rhs, pb.NewDataLiteral<i64>(10)))}),
+            pb.NewDataLiteral<bool>(false));
+    };
+    td.Result = ConvertVectorsToTuples(
+        setup,
+        TVector<ui64>{1, 2, 3}, TVector<i64>{10, 20, 30},
+        TVector<std::optional<ui64>>{1, std::nullopt, std::nullopt},
+        TVector<std::optional<i64>>{5, std::nullopt, std::nullopt});
+    return td;
+}
+
+TJoinTestData NativeFilterUnwrapNullTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2};
+    TVector<i64> leftVals = {10, 20};
+    TVector<ui64> rightKeys = {1, 2};
+    TVector<std::optional<i64>> rightVals = {5, std::nullopt};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = EJoinKind::Inner;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        auto rhs = pb.Unwrap(right[1], pb.NewDataLiteral<NUdf::EDataSlot::String>("rhs"), "test", 1, 1);
+        return pb.Coalesce(pb.Greater(left[1], rhs), pb.NewDataLiteral<bool>(false));
+    };
+    td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{1}, TVector<i64>{10}, TVector<ui64>{1}, TVector<i64>{5});
+    return td;
+}
+
 TJoinTestData NativeFilterFallbackTestData() {
     TJoinTestData td;
     auto& setup = *td.Setup;
@@ -5145,6 +5190,10 @@ Y_UNIT_TEST_SUITE(TDqNativeJoinFilterTest) {
 
         const auto unsupported = pb.Equals(pb.Mod(buildI64, pb.NewDataLiteral<i64>(3)), pb.NewDataLiteral<i64>(0));
         UNIT_ASSERT(!static_cast<bool>(NNativeJoinFilter::TCompiler::TryCompile(unsupported, argMap)));
+
+        const auto unwrapped = pb.Unwrap(probeI64, pb.NewDataLiteral<NUdf::EDataSlot::String>("unwrap"), "test", 1, 1);
+        const auto unwrapCmp = pb.Coalesce(pb.Greater(unwrapped, buildI64), pb.NewDataLiteral<bool>(false));
+        UNIT_ASSERT(static_cast<bool>(NNativeJoinFilter::TCompiler::TryCompile(unwrapCmp, argMap)));
     }
 
     Y_UNIT_TEST_TWIN(NativeFilterNullsAndThreeValuedLogic, BlockJoin) {
@@ -5178,6 +5227,15 @@ Y_UNIT_TEST_SUITE(TDqNativeJoinFilterTest) {
 
     Y_UNIT_TEST_TWIN(NativeFilterFallbackForUnsupportedExpr, BlockJoin) {
         Test(NativeFilterFallbackTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterUnwrapPresentValues, BlockJoin) {
+        Test(NativeFilterUnwrapTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterUnwrapNullThrows, BlockJoin) {
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(NativeFilterUnwrapNullTestData(), BlockJoin), TTerminateException,
+                                       "Failed to unwrap empty optional");
     }
 }
 } // namespace NKikimr::NMiniKQL

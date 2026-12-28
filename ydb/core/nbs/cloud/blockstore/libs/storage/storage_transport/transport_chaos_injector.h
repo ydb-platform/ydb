@@ -31,6 +31,12 @@ public:
     // Returns true when nodeId is disabled.
     [[nodiscard]] bool IsNodeDisabled(ui32 nodeId) const override;
 
+    // Delivers subsequent direct writes to nodeId and loses their replies.
+    void LoseWriteRepliesFromNode(ui32 nodeId) override;
+
+    // Returns true when the replies to direct writes to nodeId are lost.
+    [[nodiscard]] bool AreWriteRepliesLost(ui32 nodeId) const override;
+
     // Arms a fault rule; armed rules are listed by GetFaultRules.
     void ArmFaultRule(TFaultRule rule) override;
 
@@ -135,7 +141,12 @@ private:
 
     const TStorageTransportPtr UnderlyingTransport;
 
+    static void AddNode(THotSwap<TDisabledNodes>& nodes, ui32 nodeId);
+    static void RemoveNode(THotSwap<TDisabledNodes>& nodes, ui32 nodeId);
+
     THotSwap<TDisabledNodes> DisabledNodes{MakeIntrusive<TDisabledNodes>()};
+    THotSwap<TDisabledNodes> NodesWithLostWriteReplies{
+        MakeIntrusive<TDisabledNodes>()};
 
     // Serializes writers of FaultRules. THotSwap replaces the pointer
     // without compare-and-swap, so concurrent stores lose updates.

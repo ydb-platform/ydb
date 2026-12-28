@@ -149,6 +149,7 @@ ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleSt
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt32
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt64
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKUInt32
+ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKUInt64
 ydb/core/tx/columnshard/ut_rw unittest.[*/*] chunk
 ydb/core/tx/datashard/build_index/ut TVectorResolveActor.LevelTableCache
 ydb/core/tx/datashard/ut_change_exchange Cdc.EmptyBroadcastsCountUntilLastPartitionIsReady
@@ -169,9 +170,12 @@ ydb/core/tx/replication/controller/ut_dst_creator TopicMirroring.MissingPartitio
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change unittest.[*/*] chunk
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedAsyncIndexKeepsReplicationRunning
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedSyncIndexFailsReplicationUnderStrictPolicy
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedSyncIndexKeepsReplicationRunning
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedUniqueIndexFailsReplicationUnderStrictPolicy
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedUniqueIndexKeepsReplicationRunning
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneFromPausedRetriesFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneIgnoresRemovalBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DropCascadeAfterFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedDstDropBacksOff
@@ -192,6 +196,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRe
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootOnAnotherSourceCancelsIndexStreamCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionCancelsDstCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionDropsOwnDstOfPathlessAlter
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWaitsForIndexStreamCreateOfParkedTable
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWaitsForIndexStreamCreateOfParkedTableAcrossReboot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWaitsForStreamCleanupOfBlockedJoin
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWithUnreachableSourceCancelsIndexStreamCreate
@@ -222,6 +227,8 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTopicPa
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTopicSplitBeforeAdoptionIsFollowed
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTopicSplitWithoutReplayReportsIssue
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTopicWithUnmarkedPrefixedConsumerKeepsDestination
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyWorkerErrorWaitsForAdoption
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.PartialFirstWalkKeepsDiscoveryWhilePaused
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.PauseAfterRootMismatchKeepsCreateBlocked
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncSensors.BlockedJoinIsCountedUntilThePathIsFreed
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncSensors.FailedJoinCleanupIsNotAFailedTarget
@@ -235,6 +242,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeld
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTargetAcrossReboot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTargetDuringBarrier
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsNotFollowedTopic+RebootBeforeDone
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsNotFollowedTopic-RebootBeforeDone
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsBlockedJoin
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsTableWithUnconfirmedScan
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneBeforeJoinAddsNoTarget

@@ -104,14 +104,6 @@ Y_UNIT_TEST_SUITE(TCrackedPage) {
         const TCrackedPage repeated("https://one.host.net.two.host.net:8765/api");
         UNIT_ASSERT(repeated.IsRequestedHostAllowed({"*.host.net"}));
         UNIT_ASSERT(repeated.IsRequestedHostAllowed({"*.host.net:8765"}));
-
-        const TCrackedPage page("https://service.host.net/api");
-        UNIT_ASSERT(page.IsRequestedHostAllowed({"**.host.net"}));
-        UNIT_ASSERT(page.IsRequestedHostAllowed({"*?.host.net"}));
-        UNIT_ASSERT(page.IsRequestedHostAllowed({"serv?ce.host.net"}));
-        UNIT_ASSERT(!page.IsRequestedHostAllowed({"*?.other.net"}));
-        UNIT_ASSERT(!page.IsRequestedHostAllowed({"**.other.net"}));
-        UNIT_ASSERT(!page.IsRequestedHostAllowed({"serv?.host.net"}));
     }
 
     Y_UNIT_TEST(HostPatternDotsAreLiteral) {

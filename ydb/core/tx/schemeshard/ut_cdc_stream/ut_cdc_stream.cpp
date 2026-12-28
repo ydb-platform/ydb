@@ -2881,109 +2881,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
     }
 
-    NKikimrSchemeOp::TCreateCdcStream KeyRangeChangefeed() {
-        NKikimrSchemeOp::TCreateCdcStream op;
-        op.SetTableName("Table");
-        op.SetTopicKeyRangePartitioning(true);
-        auto& descr = *op.MutableStreamDescription();
-        descr.SetName("Stream");
-        descr.SetMode(NKikimrSchemeOp::ECdcStreamModeNewAndOldImages);
-        descr.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
-        descr.SetVirtualTimestamps(true);
-        return op;
-    }
-
-    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenChangefeedRequestsIt) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangePartitioning(true));
-        ui64 txId = 100;
-        CreateSourceTable(runtime, env, txId);
-
-        // when
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", KeyRangeChangefeed().DebugString());
-        env.TestWaitNotification(runtime, txId);
-
-        // then
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamMode(NKikimrSchemeOp::ECdcStreamModeNewAndOldImages),
-            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
-        });
-        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
-        UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
-    }
-
-    Y_UNIT_TEST(ShouldRejectKeyRangeChangefeedWhenFlagDisabled) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangePartitioning(false));
-        ui64 txId = 100;
-        CreateSourceTable(runtime, env, txId);
-
-        // when
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", KeyRangeChangefeed().DebugString(),
-            {{NKikimrScheme::StatusPreconditionFailed, "key range partitioning is not supported yet"}});
-
-        // then
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
-    }
-
-    Y_UNIT_TEST(ShouldRejectKeyRangeChangefeedWhenTopicExceedsPathShardLimit) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangePartitioning(true));
-        ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "value" Type: "Uint64" }
-            KeyColumnNames: ["key"]
-            UniformPartitionsCount: 8
-        )");
-        env.TestWaitNotification(runtime, txId);
-        TSchemeLimits limits;
-        limits.MaxShardsInPath = 4;
-        SetSchemeshardSchemaLimits(runtime, limits);
-
-        // when
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", KeyRangeChangefeed().DebugString(),
-            {{NKikimrScheme::StatusResourceExhausted, "shards count limit exceeded"}});
-
-        // then
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
-    }
-
-    Y_UNIT_TEST_FLAG(ShouldRejectKeyRangeChangefeedWhenTopicPartitioningIsSet, topicAutoPartitioning) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangePartitioning(true));
-        ui64 txId = 100;
-        CreateSourceTable(runtime, env, txId);
-        auto changefeed = KeyRangeChangefeed();
-        if (topicAutoPartitioning) {
-            changefeed.SetTopicAutoPartitioning(true);
-            changefeed.SetMaxPartitionCount(10);
-        } else {
-            changefeed.SetTopicPartitions(4);
-        }
-
-        // when
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", changefeed.DebugString(),
-            {{NKikimrScheme::StatusInvalidParameter, "key range partitioning"}});
-
-        // then
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
-    }
-
-    Y_UNIT_TEST_FLAG(ShouldRotateToKeyRangeChangefeedOnlyWhenFlagEnabled, keyRangeEnabled) {
+    Y_UNIT_TEST_FLAG(ShouldUseKeyRangePartitioningWhenChangefeedPrefersIt, keyRangeEnabled) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
@@ -2991,27 +2889,28 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
             .EnableCdcKeyRangePartitioning(keyRangeEnabled));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
-        auto changefeed = KeyRangeChangefeed();
-        changefeed.ClearTopicKeyRangePartitioning();
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", changefeed.DebugString());
-        env.TestWaitNotification(runtime, txId);
-        auto rotated = KeyRangeChangefeed();
-        rotated.MutableStreamDescription()->SetName("RotatedStream");
 
         // when
-        const TVector<TExpectedResult> expected = keyRangeEnabled
-            ? TVector<TExpectedResult>{NKikimrScheme::StatusAccepted}
-            : TVector<TExpectedResult>{{NKikimrScheme::StatusPreconditionFailed, "key range partitioning is not supported yet"}};
-        RotateCdcStream(runtime, env, txId, rotated, true, expected);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeNewAndOldImages
+              Format: ECdcStreamFormatJson
+            }
+            PreferKeyRangePartitioning: true
+        )");
+        env.TestWaitNotification(runtime, txId);
 
         // then
-        if (keyRangeEnabled) {
-            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream"), {
-                NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
-            });
-        } else {
-            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream"), {NLs::PathNotExist});
-        }
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(keyRangeEnabled
+                ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
+                : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        UNIT_ASSERT_VALUES_EQUAL(
+            topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey(), keyRangeEnabled);
     }
 
     Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangePartitioning, topicAutoPartitioning) {

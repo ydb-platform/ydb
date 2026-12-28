@@ -93,6 +93,7 @@ public:
     FEATURE_FLAG_SETTER(EnableTopicDeferredPublish)
     FEATURE_FLAG_SETTER(TransferInternalDataDecompression)
     FEATURE_FLAG_SETTER(EnableCdcKeyRangePartitioning)
+    FEATURE_FLAG_SETTER(EnableChangefeedKeyRangePartitioningByDefault)
     #undef FEATURE_FLAG_SETTER
 };
 

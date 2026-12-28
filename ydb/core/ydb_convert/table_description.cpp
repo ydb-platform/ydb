@@ -986,22 +986,11 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             }
         }
 
-        switch (add.topic_partitioning_mode()) {
-        case Ydb::Table::ChangefeedTopicPartitioningMode::MODE_UNSPECIFIED:
-        case Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_HASH:
-            break;
-        case Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_RANGE:
-            if (!AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
-                code = Ydb::StatusIds::UNSUPPORTED;
-                error = "Changefeed topic key range partitioning is not supported yet";
-                return false;
-            }
-            op->SetTopicKeyRangePartitioning(true);
-            break;
-        default:
-            code = Ydb::StatusIds::BAD_REQUEST;
-            error = "Invalid changefeed topic partitioning mode";
-            return false;
+        if (AppData()->FeatureFlags.GetEnableChangefeedKeyRangePartitioningByDefault()
+            && !add.has_topic_partitioning_settings()
+            && !add.attributes().contains("__async_replication"))
+        {
+            op->SetPreferKeyRangePartitioning(true);
         }
 
         if (!FillChangefeedDescription(*op->MutableStreamDescription(), add, code, error)) {
@@ -3146,9 +3135,6 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     out.set_user_sids(in.GetUserSIDs());
     out.set_trace_ids(in.GetTraceIds());
     out.set_aws_region(in.GetAwsRegion());
-    if (in.GetPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange) {
-        out.set_topic_partitioning_mode(Ydb::Table::ChangefeedTopicPartitioningMode::MODE_KEY_RANGE);
-    }
 
     switch (in.GetCompression()) {
     case NKikimrSchemeOp::ECdcStreamCompressionZstd: {

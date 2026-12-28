@@ -96,14 +96,6 @@ enum class EChangefeedFormat {
     Unknown = std::numeric_limits<int>::max()
 };
 
-//! Selects how changefeed records are distributed among topic partitions.
-enum class EChangefeedTopicPartitioningMode {
-    KeyHash /* "KEY_HASH" */,
-    KeyRange /* "KEY_RANGE" */,
-
-    Unknown = std::numeric_limits<int>::max()
-};
-
 //! Reported state of a changefeed, including its initial scan phase.
 enum class EChangefeedState {
     Enabled,

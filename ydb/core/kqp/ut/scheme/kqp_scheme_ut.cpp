@@ -10108,6 +10108,53 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(ShouldPartitionChangefeedTopicByKeyRangesOnlyWhenEnabledByDefault, KeyRangeByDefault) {
+        using namespace NTopic;
+
+        // given
+        TKikimrRunner kikimr(TKikimrSettings()
+            .SetPQConfig(DefaultPQConfig())
+            .SetEnableCdcKeyRangePartitioning(true)
+            .SetEnableChangefeedKeyRangePartitioningByDefault(KeyRangeByDefault));
+        auto pq = TTopicClient(kikimr.GetDriver(), TTopicClientSettings().Database("/Root"));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto execute = [&session](const TString& query) {
+            const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        };
+        execute(R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/table` (
+                Key Uint64,
+                Value String,
+                PRIMARY KEY (Key)
+            ) WITH (
+                PARTITION_AT_KEYS = (10, 20)
+            );
+        )");
+
+        // when
+        execute(R"(
+            --!syntax_v1
+            ALTER TABLE `/Root/table` ADD CHANGEFEED `feed` WITH (MODE = 'UPDATES', FORMAT = 'JSON');
+        )");
+        execute(R"(
+            --!syntax_v1
+            ALTER TABLE `/Root/table` ADD CHANGEFEED `hash_feed` WITH (
+                MODE = 'UPDATES', FORMAT = 'JSON', TOPIC_AUTO_PARTITIONING = 'DISABLED'
+            );
+        )");
+
+        // then
+        const auto feed = DescribeTopic(pq, "/Root/table/feed");
+        UNIT_ASSERT_VALUES_EQUAL(feed.GetPartitions().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(feed.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy(),
+            KeyRangeByDefault ? EAutoPartitioningStrategy::ScaleUp : EAutoPartitioningStrategy::Disabled);
+        const auto hashFeed = DescribeTopic(pq, "/Root/table/hash_feed");
+        UNIT_ASSERT_VALUES_EQUAL(hashFeed.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy(),
+            EAutoPartitioningStrategy::Disabled);
+    }
+
     Y_UNIT_TEST(ChangefeedAttributes) {
         TKikimrRunner kikimr(TKikimrSettings().SetPQConfig(DefaultPQConfig()));
         auto db = kikimr.GetTableClient();

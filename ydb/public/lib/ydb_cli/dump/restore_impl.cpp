@@ -2253,21 +2253,9 @@ TRestoreResult TRestoreClient::RestoreChangefeeds(const TFsPath& fsPath, const T
 
     changefeedDesc = changefeedDesc.WithRetentionPeriod(topicDesc.GetRetentionPeriod());
 
-    auto addChangefeed = [&] {
-        return TableClient.RetryOperationSync([&changefeedDesc, &dbPath](TSession session) {
-            return session.AlterTable(dbPath, TAlterTableSettings().AppendAddChangefeeds(changefeedDesc)).GetValueSync();
-        });
-    };
-
-    auto result = addChangefeed();
-    if (result.GetStatus() == EStatus::UNSUPPORTED
-        && changefeedDesc.GetTopicPartitioningMode() == EChangefeedTopicPartitioningMode::KeyRange)
-    {
-        LOG_W("Key range partitioning of changefeed topics is not supported by the server, restore "
-            << fsPath.GetPath().Quote() << " without it");
-        changefeedDesc.WithTopicPartitioningMode(EChangefeedTopicPartitioningMode::KeyHash);
-        result = addChangefeed();
-    }
+    auto result = TableClient.RetryOperationSync([&changefeedDesc, &dbPath](TSession session) {
+        return session.AlterTable(dbPath, TAlterTableSettings().AppendAddChangefeeds(changefeedDesc)).GetValueSync();
+    });
     if (result.IsSuccess()) {
         LOG_D("Created " << fsPath.GetPath().Quote());
     } else {

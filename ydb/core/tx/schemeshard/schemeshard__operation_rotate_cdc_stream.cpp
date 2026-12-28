@@ -325,12 +325,6 @@ public:
             return result;
         }
 
-        if (newStreamOp.GetTopicKeyRangePartitioning() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "Changefeed topic key range partitioning is not supported yet");
-            return result;
-        }
-
         if (!newStreamDesc.GetAwsRegion().empty()) {
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:

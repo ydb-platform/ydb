@@ -2971,6 +2971,45 @@ waitForNavCache:
         }
     }
 
+    Y_UNIT_TEST(ShouldReturnHashKeyRangesByShardNumberWhenChangefeedUsesKeyRanges) {
+        // given
+        TInsecureDatastreamsTestServer testServer;
+        auto& runtime = *testServer.KikimrServer->GetRuntime();
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            auto& featureFlags = runtime.GetAppData(nodeIndex).FeatureFlags;
+            featureFlags.SetEnableCdcKeyRangePartitioning(true);
+            featureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
+        }
+        TTableClient tableClient(*testServer.Driver);
+        auto session = tableClient.GetSession().ExtractValueSync().GetSession();
+        const auto created = session.CreateTable("/Root/table",
+            TTableBuilder().AddNonNullableColumn("key", EPrimitiveType::Uint64).SetPrimaryKeyColumn("key").Build(),
+            TCreateTableSettings().PartitioningPolicy(TPartitioningPolicy().UniformPartitions(2))).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(created.GetStatus(), EStatus::SUCCESS, created.GetIssues().ToString());
+        const auto altered = session.AlterTable("/Root/table", TAlterTableSettings().AppendAddChangefeeds(
+            TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json))).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(altered.GetStatus(), EStatus::SUCCESS, altered.GetIssues().ToString());
+
+        // when
+        const auto described = testServer.DataStreamsClient->DescribeStream("table/feed").ExtractValueSync();
+        const auto listed = testServer.DataStreamsClient->ListShards("table/feed", {},
+            NYDS_V1::TListShardsSettings()).ExtractValueSync();
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(described.GetStatus(), EStatus::SUCCESS, described.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(listed.GetStatus(), EStatus::SUCCESS, listed.GetIssues().ToString());
+        const auto& description = described.GetResult().stream_description();
+        UNIT_ASSERT_VALUES_EQUAL(description.partitioning_settings().auto_partitioning_settings().strategy(),
+            ::Ydb::DataStreams::V1::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
+        for (const auto& shards : {description.shards(), listed.GetResult().shards()}) {
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(shards[0].hash_key_range().starting_hash_key(), "0");
+            UNIT_ASSERT_VALUES_EQUAL(shards[0].hash_key_range().ending_hash_key(), "170141183460469231731687303715884105726");
+            UNIT_ASSERT_VALUES_EQUAL(shards[1].hash_key_range().starting_hash_key(), "170141183460469231731687303715884105727");
+            UNIT_ASSERT_VALUES_EQUAL(shards[1].hash_key_range().ending_hash_key(), "340282366920938463463374607431768211455");
+        }
+    }
+
     Y_UNIT_TEST(Test_AutoPartitioning_Describe) {
         TInsecureDatastreamsTestServer testServer;
         SET_YDS_LOCALS;

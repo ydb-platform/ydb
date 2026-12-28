@@ -66,7 +66,7 @@ namespace TEvPrivate {
         EvKesusResourcesDescribeResult,
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
-        EvProgressHnswIndexBuild,
+        EvProgressIndexBuild,
         EvEnd
     };
 
@@ -115,8 +115,8 @@ namespace TEvPrivate {
         { }
     };
 
-    struct TEvProgressHnswIndexBuild : TEventLocal<TEvProgressHnswIndexBuild, EvProgressHnswIndexBuild> {
-        explicit TEvProgressHnswIndexBuild(ui64 buildId) : BuildId(buildId) {}
+    struct TEvProgressIndexBuild : TEventLocal<TEvProgressIndexBuild, EvProgressIndexBuild> {
+        explicit TEvProgressIndexBuild(ui64 buildId) : BuildId(buildId) {}
         const ui64 BuildId;
     };
 

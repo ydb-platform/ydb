@@ -498,6 +498,8 @@ public:
     ui32 MaxInProgressShards = 32;
 
     THashSet<TTxId> DependencyTxIds; // volatile set of concurrent tx(s)
+    ui32 RebuildCleanupRetryCount = 0;
+    bool RebuildCleanupPaused = false; // Cleared by a scheduled retry or by loading the build.
 
     TMeteringStats Processed = TMeteringStatsHelper::ZeroValue();
     TMeteringStats Billed = TMeteringStatsHelper::ZeroValue();
@@ -1040,22 +1042,8 @@ public:
         return IsDone() || IsCancelled();
     }
 
-    EState GetProgressState() const {
-        // Forget can start cleanup for a failed rebuild without reopening the build.
-        if (IsGlobalSyncRebuild() && ApplyTxId) {
-            if (State == EState::Cancelled) {
-                return EState::Cancellation_Applying;
-            }
-            if (State == EState::Rejected) {
-                return EState::Rejection_Applying;
-            }
-        }
-        return State;
-    }
-
     bool IsCleaningRebuild() const {
-        const auto state = GetProgressState();
-        return state == EState::Cancellation_Applying || state == EState::Rejection_Applying;
+        return State == EState::Cancellation_Applying || State == EState::Rejection_Applying;
     }
 
     bool IsValidatingUniqueIndex() const {

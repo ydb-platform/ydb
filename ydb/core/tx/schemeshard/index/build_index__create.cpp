@@ -368,8 +368,7 @@ public:
             std::vector<std::shared_ptr<TIndexBuildInfo>> toErase;
             for (auto& [timestamp, id]: Self->IndexBuildsByTime) {
                 auto olderBuild = Self->IndexBuilds.at(id);
-                if (olderBuild->IsFinished() && olderBuild->GetProgressState() == olderBuild->State
-                    && !olderBuild->HasRebuildCleanupResources(*Self)) {
+                if (olderBuild->IsFinished() && !olderBuild->HasRebuildCleanupResources(*Self)) {
                     toErase.push_back(olderBuild);
                     if (Self->IndexBuilds.size() - toErase.size() < Self->MaxStoredIndexBuilds) {
                         break;

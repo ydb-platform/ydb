@@ -108,9 +108,10 @@ void TSchemeShard::ClearHnswProbeAlias(TIndexBuildInfo& buildInfo) {
     }
 }
 
-void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const TActorContext& ctx) {
+void TSchemeShard::Handle(TEvPrivate::TEvProgressIndexBuild::TPtr& ev, const TActorContext& ctx) {
     if (const auto* build = IndexBuilds.FindPtr(TIndexBuildId(ev->Get()->BuildId))) {
         (*build)->HnswProgressScheduled = false;
+        (*build)->RebuildCleanupPaused = false;
         Execute(CreateTxProgress((*build)->Id), ctx);
     }
 }

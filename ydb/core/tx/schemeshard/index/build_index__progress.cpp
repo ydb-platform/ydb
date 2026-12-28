@@ -1150,11 +1150,11 @@ static bool HasCompletedRebuildApply(TSchemeShard* ss, const TIndexBuildInfo& bu
 }
 
 static bool IsObsoleteRebuildTxReply(const TIndexBuildInfo& buildInfo, TTxId txId) {
-    return buildInfo.IsGlobalSyncRebuild() && ((buildInfo.IsFinished() && txId != buildInfo.ApplyTxId)
+    return buildInfo.IsGlobalSyncRebuild() && (buildInfo.IsFinished()
         || (txId == buildInfo.LockTxId && buildInfo.LockTxDone)
         || (txId == buildInfo.InitiateTxId && (buildInfo.InitiateTxDone || buildInfo.State != TIndexBuildInfo::EState::Initiating))
         || (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone)
-        || (txId == buildInfo.UnlockTxId && buildInfo.UnlockTxDone));
+        || (txId == buildInfo.UnlockTxId && (buildInfo.UnlockTxDone || buildInfo.IsCleaningRebuild())));
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
@@ -3772,7 +3772,7 @@ public:
             return true;
         }
 
-        switch (const auto state = buildInfo.GetProgressState(); state) {
+        switch (const auto state = buildInfo.State; state) {
         case TIndexBuildInfo::EState::Invalid:
             Y_ENSURE(false, "Unreachable");
 
@@ -4279,11 +4279,15 @@ public:
         case TIndexBuildInfo::EState::Cancellation_Applying:
         case TIndexBuildInfo::EState::Rejection_Applying: {
             const bool globalSyncRebuild = buildInfo.IsGlobalSyncRebuild();
+            if (globalSyncRebuild && buildInfo.RebuildCleanupPaused) {
+                break;
+            }
             const bool cleanupTxInFlight = globalSyncRebuild
                 && (Self->Operations.contains(buildInfo.ApplyTxId) || Self->Publications.contains(buildInfo.ApplyTxId));
             // An operation may have finished before its proposal result was recorded.
-            const bool resourcesAlreadyGone = globalSyncRebuild && !cleanupTxInFlight
-                && buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess && !buildInfo.HasRebuildCleanupResources(*Self);
+            const bool hasResources = globalSyncRebuild && buildInfo.HasRebuildCleanupResources(*Self);
+            const bool resourcesAlreadyGone = globalSyncRebuild && !hasResources && !cleanupTxInFlight
+                && buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess;
             const bool applyTxDone = buildInfo.ApplyTxDone && (globalSyncRebuild
                 || (buildInfo.ApplyTxId != InvalidTxId && buildInfo.ApplyTxStatus != NKikimrScheme::StatusSuccess));
             if (resourcesAlreadyGone || applyTxDone) {
@@ -4291,7 +4295,7 @@ public:
                     NIceDb::TNiceDb db(txc.DB);
                     ResetApplyTx(Self, db, buildInfo);
                 }
-                if (!buildInfo.IsFinished()) {
+                if (!hasResources) {
                     ChangeState(BuildId, state == TIndexBuildInfo::EState::Cancellation_Applying
                         ? TIndexBuildInfo::EState::Cancellation_Unlocking : TIndexBuildInfo::EState::Rejection_Unlocking);
                 }
@@ -4451,7 +4455,7 @@ public:
             Self->IndexBuildPipes.CloseAll(BuildId, ctx);
         }
         if (ScheduleHnswProgress) {
-            ctx.Schedule(TDuration::Seconds(5), new TEvPrivate::TEvProgressHnswIndexBuild(ui64(BuildId)));
+            ctx.Schedule(TDuration::Seconds(5), new TEvPrivate::TEvProgressIndexBuild(ui64(BuildId)));
         }
         for (auto& [shardId, ev]: ToTabletSend) {
             Self->IndexBuildPipes.Send(BuildId, shardId, std::move(ev), ctx, HnswProbeReplyTo);
@@ -5318,7 +5322,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
-        switch (const auto state = buildInfo.GetProgressState(); state) {
+        switch (const auto state = buildInfo.State; state) {
         case TIndexBuildInfo::EState::Locking:
         {
             Y_ENSURE(txId == buildInfo.LockTxId);
@@ -5409,6 +5413,7 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
+    TDuration RetryCleanupAfter;
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
@@ -5473,7 +5478,7 @@ public:
             {"status", NKikimrScheme::EStatus_Name(record.GetStatus())},
         );
 
-        const auto state = buildInfo.GetProgressState();
+        const auto state = buildInfo.State;
         NIceDb::TNiceDb db(txc.DB);
 
         auto replyOnCreation = [&](NKikimrScheme::EStatus status) {
@@ -5494,6 +5499,17 @@ public:
             return true;
         };
 
+        auto waitFor = [&](TTxId dependency) {
+            if (buildInfo.DependencyTxIds.insert(dependency).second) {
+                YDB_LOG_INFO(LogPrefix << "TTxReply : Waiting for txId to retry index build",
+                    {"txId", dependency},
+                    {"buildId", BuildId},
+                );
+                Self->TxIdToDependentIndexBuild[dependency].insert(buildInfo.Id);
+                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(dependency)));
+            }
+        };
+
         auto shouldRetry = [&]() {
             if (record.GetStatus() == NKikimrScheme::StatusMultipleModifications) {
                 // most modifications are forbidden during index build, however,
@@ -5503,15 +5519,7 @@ public:
                 // copying finishes.
                 auto it = Self->PathsById.find(buildInfo.TablePathId);
                 if (it != Self->PathsById.end() && it->second->PathState == NKikimrSchemeOp::EPathStateCopying) {
-                    auto copyTxId = it->second->LastTxId;
-                    YDB_LOG_INFO(LogPrefix << "TTxReply : Waiting for txId to retry index build",
-                        {"txId", copyTxId},
-                        {"buildId", BuildId},
-                    );
-                    buildInfo.DependencyTxIds.insert(copyTxId);
-                    Self->TxIdToDependentIndexBuild[copyTxId].insert(buildInfo.Id);
-                    // subscribe to tx notification
-                    Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(copyTxId)));
+                    waitFor(it->second->LastTxId);
                     return true;
                 }
             }
@@ -5527,9 +5535,7 @@ public:
                 << "At " << state << " state got unsuccess propose result"
                 << ", status: " << NKikimrScheme::EStatus_Name(record.GetStatus())
                 << ", reason: " << record.GetReason());
-            if (!buildInfo.IsFinished()) {
-                ChangeState(buildInfo.Id, to);
-            }
+            ChangeState(buildInfo.Id, to);
         };
 
         switch (state) {
@@ -5691,17 +5697,42 @@ public:
 
             const auto status = globalSyncRebuild && (Self->Operations.contains(txId) || Self->Publications.contains(txId))
                 ? NKikimrScheme::StatusAccepted : record.GetStatus();
-            if (status != NKikimrScheme::StatusAccepted && !buildInfo.IsFinished() && shouldRetry()) {
+            if (status != NKikimrScheme::StatusAccepted && shouldRetry()) {
                 ResetApplyTx(Self, db, buildInfo);
                 break;
             }
 
             if (globalSyncRebuild && status != NKikimrScheme::StatusAccepted) {
                 ResetApplyTx(Self, db, buildInfo);
-            } else {
-                buildInfo.ApplyTxStatus = status;
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                if (!buildInfo.HasRebuildCleanupResources(*Self)) {
+                    break;
+                }
+                if (status == NKikimrScheme::StatusMultipleModifications) {
+                    if (const auto* table = Self->Tables.FindPtr(buildInfo.TablePathId)) {
+                        for (const auto& split : (*table)->GetSplitOpsInFlight()) {
+                            waitFor(split.GetTxId());
+                        }
+                    }
+                    if (!buildInfo.DependencyTxIds.empty()) {
+                        break;
+                    }
+                }
+
+                buildInfo.RebuildCleanupPaused = true;
+                if (status == NKikimrScheme::StatusMultipleModifications
+                    || status == NKikimrScheme::StatusResourceExhausted
+                    || status == NKikimrScheme::StatusReadOnly) {
+                    RetryCleanupAfter = NDataShard::GetRetryWakeupTimeoutBackoff(buildInfo.RebuildCleanupRetryCount++);
+                } else {
+                    Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
+                        << "GLOBAL SYNC rebuild cleanup paused until SchemeShard restart: "
+                        << NKikimrScheme::EStatus_Name(status) << ", reason: " << record.GetReason());
+                }
+                return true;
             }
+
+            buildInfo.ApplyTxStatus = status;
+            Self->PersistBuildIndexApplyTx(db, buildInfo);
             if (status != NKikimrScheme::StatusAccepted) {
                 ifErrorMoveTo(state == TIndexBuildInfo::EState::Cancellation_Applying
                     ? TIndexBuildInfo::EState::Cancellation_Unlocking : TIndexBuildInfo::EState::Rejection_Unlocking);
@@ -5794,6 +5825,12 @@ public:
         Progress(BuildId);
 
         return true;
+    }
+
+    void DoComplete(const TActorContext& ctx) override {
+        if (RetryCleanupAfter) {
+            ctx.Schedule(RetryCleanupAfter, new TEvPrivate::TEvProgressIndexBuild(ui64(BuildId)));
+        }
     }
 };
 

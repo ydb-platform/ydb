@@ -59,9 +59,12 @@ public:
         Y_ENSURE(version);
 
         const auto columnId = params.GetBuildColumnId();
+        const TConstArrayRef<ui32> columnIds = params.HasBuildColumnId()
+            ? TConstArrayRef<ui32>(&columnId, 1)
+            : TConstArrayRef<ui32>(params.GetBuildColumnIds());
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
-        if (!columnId && params.HasOutcome() && params.GetOutcome().HasApply()) {
+        if (columnIds.empty() && params.HasOutcome() && params.GetOutcome().HasApply()) {
             const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
@@ -70,7 +73,7 @@ public:
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
-        } else if (!columnId && params.HasOutcome() && params.GetOutcome().HasCancel()) {
+        } else if (columnIds.empty() && params.HasOutcome() && params.GetOutcome().HasCancel()) {
             const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetCancel().GetIndexPathId());
 
             const auto& userTables = DataShard.GetUserTables();
@@ -82,10 +85,10 @@ public:
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            if (!columnId) {
+            if (columnIds.empty()) {
                 schemaChanged = tableInfo->FinishColumnBuilding();
             } else if (params.GetOutcome().HasApply()) {
-                schemaChanged = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
+                schemaChanged = tableInfo->PublishGeneratedColumns(columnIds, params.GetBuildIndexId());
             }
             NIceDb::TNiceDb db(txc.DB);
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
@@ -103,7 +106,7 @@ public:
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
-        if (columnId) {
+        if (!columnIds.empty()) {
             DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc);
         } else {
             ui64 step = params.GetSnapshotStep();

@@ -644,12 +644,16 @@ struct TUserTable : public TThrRefBase {
     ui64 GetTableSchemaVersion() const { return TableSchemaVersion; }
     void SetTableSchemaVersion(ui64 schemaVersion);
     bool ResetTableSchemaVersion();
-    bool CanInitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) const;
-    void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
+    bool MatchesGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) const;
+    bool CanInitiateGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) const;
+    void InitiateGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId);
 
     // Returns whether a column became visible.
     bool FinishColumnBuilding();
-    bool PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId);
+    bool PublishGeneratedColumns(TConstArrayRef<ui32> columnIds, ui64 buildIndexId);
+    bool PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
+        return PublishGeneratedColumns({columnId}, buildIndexId);
+    }
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;

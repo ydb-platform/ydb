@@ -74,10 +74,10 @@ namespace NKikimr {
                 memRec.GetDiskData(&extr, outbound);
                 switch (extr.BlobType) {
                     case TBlobType::DiskBlob:
-                    case TBlobType::HugeBlob:
                         ReadQ.emplace_back(extr.SwearOne(), Item, local, TLogoBlobID());
                         break;
 
+                    case TBlobType::HugeBlob:
                     case TBlobType::ManyHugeBlobs:
                         for (ui32 i = local.FirstPosition(); i != local.GetSize(); i = local.NextPosition(i), ++extr.Begin) {
                             const TLogoBlobID partId(key.LogoBlobID(), i + 1);
@@ -155,10 +155,10 @@ namespace NKikimr {
                 }
             }
 
-            // filter out the read queue -- remove commands with no new parts or with the known corrupted location
+            // filter out commands with no new parts and known-corrupted huge parts; inline records may have healthy siblings
             auto remove = [](const TReadCmd& item) {
-                return (item.Parts - item.Item->GetAvailableParts()).Empty()
-                    || item.Location.Includes(item.Item->CorruptedPart);
+                return item.Item->GetAvailableParts().IsSupersetOf(item.Parts)
+                    || (item.HugeBlobId && item.Location.Includes(item.Item->CorruptedPart));
             };
             ReadQ.erase(std::remove_if(ReadQ.begin(), ReadQ.end(), remove), ReadQ.end());
 
@@ -188,18 +188,36 @@ namespace NKikimr {
 
             auto *msg = ev->Get();
             TReadCmd *cmd = static_cast<TReadCmd*>(msg->Cookie);
-            if (msg->Status == NKikimrProto::OK && msg->Data.IsReadable()) {
-                auto& item = *cmd->Item;
-                TRope rope(msg->Data.ToString());
-                TDiskBlob blob(&rope, cmd->Parts, Info->Type, item.BlobId);
-                for (auto it = blob.begin(); it != blob.end(); ++it) {
-                    item.SetPartData(TLogoBlobID(item.BlobId, it.GetPartId()), it.GetPart());
+            auto& item = *cmd->Item;
+            if (msg->Status == NKikimrProto::OK) {
+                if (msg->Data.IsReadable()) {
+                    TRope rope(msg->Data.ToString());
+                    TDiskBlob blob(&rope, cmd->Parts, Info->Type, item.BlobId);
+                    for (auto it = blob.begin(); it != blob.end(); ++it) {
+                        item.SetPartData(TLogoBlobID(item.BlobId, it.GetPartId()), it.GetPart());
+                    }
+                } else if (!cmd->HugeBlobId) {
+                    ui32 dataSize = 0;
+                    for (ui8 partIdx : cmd->Parts) {
+                        dataSize += Info->Type.PartSize(TLogoBlobID(item.BlobId, partIdx + 1));
+                    }
+                    ui32 offset = 0;
+                    TDiskBlob::DeriveBlobHeaderMode(dataSize, msg->Data.Size(), &offset);
+                    for (ui8 partIdx : cmd->Parts) {
+                        const TLogoBlobID partId(item.BlobId, partIdx + 1);
+                        const ui32 partSize = Info->Type.PartSize(partId);
+                        if (partSize && msg->Data.IsReadable(offset, partSize)) {
+                            item.SetPartData(partId, TRope(msg->Data.Substr(offset, partSize)));
+                        }
+                        offset += partSize;
+                    }
                 }
                 const NMatrix::TVectorType& avail = item.GetAvailableParts();
                 if (avail.IsSupersetOf(item.Needed)) {
                     item.Status = NKikimrProto::OK; // item has been fully read from local sources
                 }
-            } else {
+            }
+            if (msg->Status != NKikimrProto::OK || !msg->Data.IsReadable()) {
                 YDB_LOG_WARN(VDISKP(LogPrefix, "failed to read data from PDisk"),
                     {"marker", "VDS26"},
                     {"selfId", SelfId()},

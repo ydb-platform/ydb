@@ -295,7 +295,9 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
             TOlapIndexesDescription indexes;
             TSimpleErrorCollector errors;
             UNIT_ASSERT(!indexes.Parse(proto, errors));
-            UNIT_ASSERT_C(errors->GetErrorDescription().Contains("Duplicate"), errors->GetErrorDescription());
+            UNIT_ASSERT_VALUES_EQUAL(errors->GetStatus(), NKikimrScheme::StatusInvalidParameter);
+            UNIT_ASSERT_VALUES_EQUAL(errors->GetErrorMessage(),
+                duplicateName ? "Duplicate index name: 'test_index'" : "Duplicate index id: 3");
         }
     }
 

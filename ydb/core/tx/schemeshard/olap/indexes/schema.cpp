@@ -166,9 +166,14 @@ bool TOlapIndexesDescription::Parse(const NKikimrSchemeOp::TColumnTableSchema& t
                 TStringBuilder() << "Invalid index '" << indexProto.GetName() << "': " << status.GetErrorMessage());
             return false;
         }
-        if (IndexesByName.contains(index.GetName()) || Indexes.contains(index.GetId())) {
+        if (IndexesByName.contains(index.GetName())) {
             errors.AddError(NKikimrScheme::StatusInvalidParameter,
-                TStringBuilder() << "Duplicate index name or id: '" << index.GetName() << "', " << index.GetId());
+                TStringBuilder() << "Duplicate index name: '" << index.GetName() << "'");
+            return false;
+        }
+        if (Indexes.contains(index.GetId())) {
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Duplicate index id: " << index.GetId());
             return false;
         }
         IndexesByName.emplace(index.GetName(), index.GetId());

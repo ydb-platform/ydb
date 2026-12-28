@@ -23,7 +23,7 @@ private:
     const ui64 Cookie;
     const NOlap::TSnapshot MvccSnapshot;
     const ui64 LockId;
-    const ui32 LockNodeId;
+    const std::optional<ui32> LockNodeId;
     const NKikimrDataEvents::ELockMode LockMode;
     const NEvWrite::EModificationType ModificationType;
     const EOperationBehaviour Behaviour;
@@ -50,9 +50,10 @@ public:
 
     TWriteTask(const std::shared_ptr<TArrowData>& arrowData, const NOlap::ISnapshotSchema::TPtr& schema, const NActors::TActorId sourceId,
         const std::optional<ui32>& granuleShardingVersionId, const TUnifiedPathId pathId, const ui64 cookie,
-        const NOlap::TSnapshot& mvccSnapshot, const ui64 lockId, const ui64 lockNodeId, const NKikimrDataEvents::ELockMode lockMode,
-        const NEvWrite::EModificationType modificationType, const EOperationBehaviour behaviour, const std::optional<TDuration> timeout,
-        const ui64 txId, const bool isBulk, std::shared_ptr<NLWTrace::TOrbit> orbit, const TMonotonic receivedAt)
+        const NOlap::TSnapshot& mvccSnapshot, const ui64 lockId, const std::optional<ui32> lockNodeId,
+        const NKikimrDataEvents::ELockMode lockMode, const NEvWrite::EModificationType modificationType, const EOperationBehaviour behaviour,
+        const std::optional<TDuration> timeout, const ui64 txId, const bool isBulk, std::shared_ptr<NLWTrace::TOrbit> orbit,
+        const TMonotonic receivedAt)
         : ArrowData(arrowData)
         , Schema(schema)
         , SourceId(sourceId)

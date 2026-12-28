@@ -1,0 +1,34 @@
+{% extends '//builtin/pypi.ym' %}
+
+{% block pypi_package %}
+functools32
+{% endblock %}
+
+{% block current_version %}3.2.3-2{% endblock %}
+
+{% block keep_if_exists %}
+{{super()}}
+tests/ya.make
+.dist-info/top_level.txt
+{% endblock %}
+
+{% block original_yaml %}
+{% include 'yamaker.yaml' %}
+{% endblock %}
+
+{% block peerdir_policy %}
+# Backport for Python 2
+PEERDIR_FROM_POLICY(
+    ALLOW
+    .*
+)
+{% endblock %}
+
+{% block patch_after_pypi %}
+ls patches/*.diff | while read patch_file; do
+  patch --input=${patch_file} --strip 1 --no-backup-if-mismatch
+done
+{% endblock %}
+
+{% block patch_source %}
+{% endblock %}

@@ -39,6 +39,7 @@ private:
             return MultiHash(
                 lock.GetLockId(),
                 lock.GetDataShard(),
+                lock.GetCreatedOn(),
                 lock.GetSchemeShard(),
                 lock.GetPathId(),
                 lock.GetGeneration(),
@@ -51,6 +52,7 @@ private:
         bool operator()(const NKikimrDataEvents::TLock& lhs, const NKikimrDataEvents::TLock& rhs) {
             return lhs.GetLockId() == rhs.GetLockId()
                 && lhs.GetDataShard() == rhs.GetDataShard()
+                && lhs.GetCreatedOn() == rhs.GetCreatedOn()
                 && lhs.GetSchemeShard() == rhs.GetSchemeShard()
                 && lhs.GetPathId() == rhs.GetPathId()
                 && lhs.GetGeneration() == rhs.GetGeneration()
@@ -78,9 +80,9 @@ public:
     }
 
     TKqpScanComputeActor(NScheduler::TSchedulableOptions schedulableOptions, const TActorId& executerId, ui64 txId,
-        NYql::NDqProto::TDqTask* task, NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
+        NYql::NDq::TDqTaskSettings&& task, NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
         const NYql::NDq::TComputeRuntimeSettings& settings, const NYql::NDq::TComputeMemoryLimits& memoryLimits, NWilson::TTraceId traceId,
-        TIntrusivePtr<NActors::TProtoArenaHolder> arena, EBlockTrackingMode mode,
+        EBlockTrackingMode mode,
         TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& database);
 
     ~TKqpScanComputeActor();

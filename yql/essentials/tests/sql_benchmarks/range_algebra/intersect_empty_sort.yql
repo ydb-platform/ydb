@@ -1,0 +1,5 @@
+SELECT
+    YQL::RangeIntersect(left_ranges, right_ranges) AS value
+FROM
+    Input
+;

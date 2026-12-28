@@ -1,0 +1,8 @@
+$result = YQL::CommonJoinCore(
+    YQL::Iterator(YQL::Self(AsAtom('0'))), AsAtom('Inner'), AsTuple(AsAtom('lhs')), AsTuple(AsAtom('rhs')),
+    AsTuple(AsAtom('lhs'), AsAtom('rhs')), AsTuple(), AsTuple(AsTuple(AsAtom('memLimit'), AsAtom('1'))), AsAtom('table_index')
+);
+
+SELECT
+    ListLast(YQL::ForwardList($result)) AS value
+;

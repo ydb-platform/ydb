@@ -16,14 +16,14 @@ namespace NKikimr::NCms {
             const auto oldPublisher = runtime.AllocateEdgeActor();
             const auto publisher = runtime.AllocateEdgeActor();
             auto publish = [&](ui32 slot, TActorId source, double occupancy) {
-                auto* update = new TEvWhiteboard::TEvDDiskStateUpdate;
+                auto* update = NActors::NewEvent<TEvWhiteboard::TEvDDiskStateUpdate>();
                 update->OwnerRound = source == oldPublisher ? 1 : 2;
                 update->Lifetime = TDuration::Seconds(slot == 2 ? 90 : 15);
                 update->Record.SetPDiskId(1);
                 update->Record.SetDDiskSlotId(slot);
                 update->Record.SetDDiskOccupancy(occupancy);
                 update->Record.SetPersistentBufferOccupancy(0);
-                runtime.Send(new IEventHandle(board, source, update));
+                runtime.Send(IEventHandle::Create(board, source, update));
             };
             auto query = [&](bool include) {
                 auto* request = new TEvWhiteboard::TEvPDiskStateRequest;
@@ -49,7 +49,7 @@ namespace NKikimr::NCms {
             UNIT_ASSERT(!cluster.FindDDiskState(runtime.GetNodeId(0), 1, 3));
             cluster.ClearNode(runtime.GetNodeId(0));
             UNIT_ASSERT(!cluster.FindDDiskState(runtime.GetNodeId(0), 1, 1));
-            runtime.Send(new IEventHandle(board, oldPublisher, new TEvWhiteboard::TEvDDiskStateDelete(1, 1, 1, true)));
+            runtime.Send(IEventHandle::Create(board, oldPublisher, NActors::NewEvent<TEvWhiteboard::TEvDDiskStateDelete>(1, 1, 1, true)));
             UNIT_ASSERT_VALUES_EQUAL(query(true).DDiskStateInfoSize(), 2);
             publish(1, oldPublisher, 0.1);
             auto current = query(true);
@@ -58,7 +58,7 @@ namespace NKikimr::NCms {
                     UNIT_ASSERT_VALUES_EQUAL(info.GetDDiskOccupancy(), 0.8);
                 }
             }
-            runtime.Send(new IEventHandle(board, publisher, new TEvWhiteboard::TEvDDiskStateDelete(1, 1, 2, true)));
+            runtime.Send(IEventHandle::Create(board, publisher, NActors::NewEvent<TEvWhiteboard::TEvDDiskStateDelete>(1, 1, 2, true)));
             UNIT_ASSERT_VALUES_EQUAL(query(true).DDiskStateInfoSize(), 1);
             // Delayed updates cannot resurrect a deleted incarnation.
             publish(1, oldPublisher, 0.1);
@@ -88,17 +88,17 @@ namespace NKikimr::NCms {
 
             auto publish = [&](TActorId source, ui64 ownerRound, bool isBuffer, TStatus::EComponentStatus status,
                     TDuration lifetime, TString reason = {}) {
-                runtime.Send(new IEventHandle(board, source, new TEvWhiteboard::TEvDDiskHealthUpdate(
+                runtime.Send(IEventHandle::Create(board, source, NActors::NewEvent<TEvWhiteboard::TEvDDiskHealthUpdate>(
                     1, 2, ownerRound, isBuffer, status, std::move(reason), lifetime)));
             };
             auto publishSpace = [&] {
-                auto* update = new TEvWhiteboard::TEvDDiskStateUpdate;
+                auto* update = NActors::NewEvent<TEvWhiteboard::TEvDDiskStateUpdate>();
                 update->OwnerRound = 1;
                 update->Lifetime = TDuration::Seconds(45);
                 update->Record.SetPDiskId(1);
                 update->Record.SetDDiskSlotId(2);
                 update->Record.SetDDiskOccupancy(0.25);
-                runtime.Send(new IEventHandle(board, buffer, update));
+                runtime.Send(IEventHandle::Create(board, buffer, update));
             };
             auto query = [&] {
                 auto* request = new TEvWhiteboard::TEvPDiskStateRequest;
@@ -146,7 +146,7 @@ namespace NKikimr::NCms {
             UNIT_ASSERT(!sample.HasDDiskOccupancy());
 
             publish(buffer, 2, true, TStatus::Ready, TDuration::Seconds(15));
-            runtime.Send(new IEventHandle(board, buffer, new TEvWhiteboard::TEvDDiskStateDelete(1, 2, 2, true)));
+            runtime.Send(IEventHandle::Create(board, buffer, NActors::NewEvent<TEvWhiteboard::TEvDDiskStateDelete>(1, 2, 2, true)));
             publish(buffer, 2, true, TStatus::Ready, TDuration::Seconds(15));
             sample = query();
             UNIT_ASSERT(sample.GetDDiskStatus() == TStatus::Initializing);

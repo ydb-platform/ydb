@@ -43,15 +43,15 @@ void CheckRead(ERead operation, const TMirror3dcGroupState& realms, const TCount
         }
     }
     if (range) {
-        auto query = std::make_unique<TEvBlobStorage::TEvRange>(id.TabletID(), id, id,
-            false, TInstant::Max(), true);
-        runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), id, id,
+                false, TInstant::Max(), true)), 0, true);
     } else {
-        auto query = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+        auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
             NKikimrBlobStorage::FastRead, operation != ERead::Get, operation == ERead::Index || verify);
         query->VerifyKeepFlags = verify;
         query->PhantomCheck = phantomCheck;
-        runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
     }
     for (;;) {
         TAutoPtr<IEventHandle> handle;
@@ -190,6 +190,85 @@ void CheckPut(const TMirror3dcGroupState& realms, const TCounts& failures, NKiki
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDSProxyIndexRestoreGet) {
+    Y_UNIT_TEST(MalformedIndexReplies) {
+        TTestBasicRuntime runtime;
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+        TTestState state(runtime, env.Info);
+        const TLogoBlobID first(123456, 1, 1, 0, 8, 1);
+        const TLogoBlobID last(123456, 1, 1, 0, 8, 2);
+        for (auto operation : {ERead::Range, ERead::Index, ERead::VerifyKeep}) {
+            const bool range = operation == ERead::Range;
+            auto check = [&](const std::function<void(NKikimrBlobStorage::TEvVGetResult&)>& corrupt, bool reverse = false) {
+                if (range) {
+                    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                        NActors::NewEvent<TEvBlobStorage::TEvRange>(first.TabletID(), reverse ? last : first,
+                            reverse ? first : last, false, TInstant::Max(), true)));
+                } else {
+                    using TGet = TEvBlobStorage::TEvGet;
+                    TArrayHolder<TGet::TQuery> queries(new TGet::TQuery[2]);
+                    queries[0].Set(first);
+                    queries[1].Set(last);
+                    auto get = NActors::MakeEventUnique<TGet>(queries, 2, TInstant::Max(), NKikimrBlobStorage::FastRead, true, true);
+                    get->VerifyKeepFlags = operation == ERead::VerifyKeep;
+                    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, get.release()));
+                }
+                auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+                auto reply = state.CreateEventResultPtr(request, NKikimrProto::OK);
+                auto& record = reply->Get()->Record;
+                if (range) {
+                    reply->Get()->AddResult(NKikimrProto::OK, reverse ? last : first);
+                    reply->Get()->AddResult(NKikimrProto::OK, reverse ? first : last);
+                } else {
+                    record.SetCookie(request->Get()->Record.GetCookie());
+                    for (const auto& query : request->Get()->Record.GetExtremeQueries()) {
+                        const ui64 cookie = query.GetCookie();
+                        reply->Get()->AddResult(NKikimrProto::NODATA, LogoBlobIDFromLogoBlobID(query.GetId()), &cookie);
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 2);
+                corrupt(record);
+                runtime.Send(reply.Release());
+                if (range) {
+                    auto result = state.GrabEventPtr<TEvBlobStorage::TEvRangeResult>();
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+                    UNIT_ASSERT(!result->Get()->ErrorReason.empty());
+                    UNIT_ASSERT(result->Get()->Responses.empty());
+                } else {
+                    auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+                    UNIT_ASSERT(!result->Get()->ErrorReason.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[0].Status, NKikimrProto::ERROR);
+                    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[1].Status, NKikimrProto::ERROR);
+                }
+            };
+            check([](auto& r) { r.SetStatus(NKikimrProto::NOT_YET); });
+            check([](auto& r) { r.MutableResult(1)->ClearStatus(); });
+            check([](auto& r) { r.MutableResult(1)->SetStatus(NKikimrProto::ALREADY); });
+            check([](auto& r) { r.MutableResult(1)->ClearBlobID(); });
+            check([&](auto& r) { LogoBlobIDFromLogoBlobID(TLogoBlobID(last, 1), r.MutableResult(1)->MutableBlobID()); });
+            check([](auto& r) { r.MutableResult(1)->AddParts(0); });
+            check([](auto& r) { r.MutableResult(1)->AddParts(2); });
+            if (range) {
+                check([](auto& r) { r.MutableResult(1)->SetStatus(NKikimrProto::NODATA); });
+                for (bool reverse : {false, true}) {
+                    check([](auto& r) { r.MutableResult()->SwapElements(0, 1); }, reverse);
+                }
+            } else {
+                check([](auto& r) { r.ClearCookie(); });
+                check([](auto& r) { r.SetCookie(0); });
+                check([](auto& r) { r.SetCookie(2); });
+                check([](auto& r) { r.MutableResult(0)->ClearCookie(); });
+                check([](auto& r) { r.MutableResult(1)->SetCookie(2); });
+                check([](auto& r) { r.MutableResult(0)->SetCookie(ui64(1) << 32); });
+                check([&](auto& r) { LogoBlobIDFromLogoBlobID(first, r.MutableResult(1)->MutableBlobID()); });
+                check([](auto& r) { *r.MutableResult(1) = r.GetResult(0); });
+                check([](auto& r) { r.MutableResult()->RemoveLast(); });
+            }
+        }
+    }
+
     Y_UNIT_TEST(DoNotKeepOverridesKeepAcrossDisks) {
         const TMirror3dcGroupState normal{NKikimrBlobStorage::TGroupState::NORMAL,
             {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}};
@@ -219,6 +298,32 @@ Y_UNIT_TEST_SUITE(TDSProxyIndexRestoreGet) {
         CheckRead(ERead::VerifyKeep, recovery, {1, 0, 0}, {}, NKikimrProto::UNKNOWN);
     }
 
+    Y_UNIT_TEST(NewerGenerationErrorUpdatesGroup) {
+        for (auto status : {NKikimrProto::DEADLINE, NKikimrProto::ERROR}) {
+            TTestBasicRuntime runtime;
+            SetupRuntime(runtime);
+            TDSProxyEnv env;
+            env.Configure(runtime, TBlobStorageGroupType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+            TTestState state(runtime, env.Info);
+            const TActorId warden = runtime.AllocateEdgeActor();
+            runtime.RegisterService(MakeBlobStorageNodeWardenID(runtime.GetNodeId()), warden);
+
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                NActors::NewEvent<TEvBlobStorage::TEvGet>(TLogoBlobID(1, 1, 1, 0, 1, 0), 0, 0, TInstant::Max(),
+                    NKikimrBlobStorage::FastRead, true, true)));
+            auto vget = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+            auto reply = state.CreateEventResultPtr(vget, status);
+            reply->Get()->Record.MutableVDiskID()->SetGroupGeneration(env.Info->GroupGeneration + 1);
+            runtime.Send(reply.Release());
+
+            auto update = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvUpdateGroupInfo>(warden);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupId, env.Info->GroupID);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupGeneration, env.Info->GroupGeneration + 1);
+            auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+        }
+    }
+
     Y_UNIT_TEST(RestartPreservesForceBlockTabletData) {
         TTestBasicRuntime runtime(1, false);
         runtime.SetDispatchTimeout(TDuration::Seconds(10));
@@ -233,10 +338,10 @@ Y_UNIT_TEST_SUITE(TDSProxyIndexRestoreGet) {
         const ui64 tabletId = 72075186224047637;
         const ui32 blockedGeneration = 7;
         const TLogoBlobID id(tabletId, 3, 1, 0, 1, 0);
-        auto request = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+        auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
             NKikimrBlobStorage::FastRead, true /*mustRestoreFirst*/, true /*isIndexOnly*/,
             TEvBlobStorage::TEvGet::TForceBlockTabletData(tabletId, blockedGeneration));
-        runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, request.release()));
+        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, request.release()));
 
         auto vget = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
         const auto& record = vget->Get()->Record;

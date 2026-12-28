@@ -9,6 +9,7 @@ SRCS(
     bsc.h
     bsc_audit.h
     bsc_audit.cpp
+    backup_credentials.cpp
     bridge.cpp
     bridge_sync_counters.h
     bridge_storage.cpp

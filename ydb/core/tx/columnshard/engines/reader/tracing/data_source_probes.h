@@ -13,6 +13,10 @@ namespace NKikimr::NOlap::NReader {
         TYPES(ui64, ui64, ui64, ui64, ui32, TString, ui32, TDuration, TDuration, ui32, ui64, TString, TString),                                 \
         NAMES("pathId", "tabletId", "txId", "sourceId", "stepIndex", "name", "programNodeId", "durationMs", "executionDurationMs", "rowsCount", \
             "totalReservedBytes", "executionResult", "details"))                                                                                \
+    PROBE(ProgramDeduplication, GROUPS("DataSource"),                                                                                           \
+        TYPES(ui64, ui64, ui64, ui64, ui32, TString, ui32, TDuration, TDuration, ui32, ui64, TString, TString),                                 \
+        NAMES("pathId", "tabletId", "txId", "sourceId", "stepIndex", "name", "programNodeId", "durationMs", "executionDurationMs", "rowsCount", \
+            "totalReservedBytes", "executionResult", "details"))                                                                                \
     PROBE(ProgramProjection, GROUPS("DataSource"),                                                                                              \
         TYPES(ui64, ui64, ui64, ui64, ui32, TString, ui32, TDuration, TDuration, ui32, ui64, TString, TString),                                 \
         NAMES("pathId", "tabletId", "txId", "sourceId", "stepIndex", "name", "programNodeId", "durationMs", "executionDurationMs", "rowsCount", \
@@ -42,11 +46,12 @@ namespace NKikimr::NOlap::NReader {
         TYPES(ui64, ui64, ui64, ui64, ui32, TString, ui32, TDuration, TDuration, ui32, ui32, TString, ui64, TString, TString),                  \
         NAMES("pathId", "tabletId", "txId", "sourceId", "stepIndex", "name", "programNodeId", "durationMs", "executionDurationMs", "rowsCount", \
             "filteredRows", "indexStatus", "totalReservedBytes", "executionResult", "details"))                                                 \
+    /* Keep this probe registered for compatibility with saved LWTrace queries. */                                                              \
     PROBE(ProgramCheckHeaderData, GROUPS("DataSource"),                                                                                         \
         TYPES(ui64, ui64, ui64, ui64, ui32, TString, ui32, TDuration, TDuration, ui32, ui64, TString, TString),                                 \
         NAMES("pathId", "tabletId", "txId", "sourceId", "stepIndex", "name", "programNodeId", "durationMs", "executionDurationMs", "rowsCount", \
             "totalReservedBytes", "executionResult", "details"))                                                                                \
-    PROBE(ProgramStreamLogic, GROUPS("DataSource"),                                                                                             \
+    PROBE(ProgramShortCircuitLogic, GROUPS("DataSource"),                                                                                       \
         TYPES(ui64, ui64, ui64, ui64, ui32, TString, ui32, TDuration, TDuration, ui32, ui64, TString, TString),                                 \
         NAMES("pathId", "tabletId", "txId", "sourceId", "stepIndex", "name", "programNodeId", "durationMs", "executionDurationMs", "rowsCount", \
             "totalReservedBytes", "executionResult", "details"))                                                                                \

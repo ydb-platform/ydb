@@ -1,3 +1,4 @@
+#include "schemeshard_describe_scheme_result.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_path_describer.h"
 
@@ -57,7 +58,7 @@ struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
         }
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::SCHEMESHARD_DESCRIBE, "TTxDescribeScheme DoComplete",
-            {"result", Result->GetRecord().ShortDebugString()},
+            {"result", FormatDescribeResult(Result->GetRecord())},
             {"schemeshard", Self->TabletID()},
         );
 

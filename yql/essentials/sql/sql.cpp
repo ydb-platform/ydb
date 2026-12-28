@@ -50,7 +50,8 @@ NYql::TAstParseResult SqlToYql(const TTranslators& translators, const TString& q
         parsedSettings.Arena = &arena;
     }
 
-    if (!parsedSettings.DeclaredNamedExprs.empty() && !parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1) {
+    if (!parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1 &&
+        (!parsedSettings.DeclaredNamedExprs.empty() || !parsedSettings.ProjectSettings.Parameters.AsMap().empty())) {
         result.Issues.AddIssue(NYql::YqlIssue(NYql::TPosition(), NYql::TIssuesIds::DEFAULT_ERROR,
                                               "Externally declared named expressions not supported in V0 syntax"));
         return result;
@@ -234,7 +235,8 @@ TVector<NYql::TAstParseResult> SqlToAstStatements(const TTranslators& translator
         *actualSyntaxVersion = parsedSettings.SyntaxVersion;
     }
 
-    if (!parsedSettings.DeclaredNamedExprs.empty() && !parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1) {
+    if (!parsedSettings.PgParser && parsedSettings.SyntaxVersion != 1 &&
+        (!parsedSettings.DeclaredNamedExprs.empty() || !parsedSettings.ProjectSettings.Parameters.AsMap().empty())) {
         issues.AddIssue(NYql::YqlIssue(NYql::TPosition(), NYql::TIssuesIds::DEFAULT_ERROR,
                                        "Externally declared named expressions not supported in V0 syntax"));
         return {};

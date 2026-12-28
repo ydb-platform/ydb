@@ -8,6 +8,8 @@
 
 #include <optional>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -59,6 +61,7 @@ protected:
 template<>
 void TPrintable<TPartitionSession>::DebugString(TStringBuilder& res, bool) const;
 
+//! Implements commits and confirmations for the assigned partition session.
 struct TPartitionSessionControl: public TPartitionSession {
     //! Commit offsets range.
     //! Can be used from TDataReceivedEvent or TDeferredCommit.
@@ -76,12 +79,14 @@ struct TPartitionSessionControl: public TPartitionSession {
 
 //! Events for read session.
 struct TReadSessionEvent {
+    //! Provides access to the partition assignment associated with an event or message.
     class TPartitionSessionAccessor {
     public:
         TPartitionSessionAccessor(TPartitionSession::TPtr partitionSession);
 
         virtual ~TPartitionSessionAccessor() = default;
 
+        //! Returns the assignment for the current event or message.
         virtual const TPartitionSession::TPtr& GetPartitionSession() const;
 
     protected:
@@ -91,6 +96,7 @@ struct TReadSessionEvent {
     //! Event with new data.
     //! Contains batch of messages from single partition session.
     struct TDataReceivedEvent: public TPartitionSessionAccessor, public TPrintable<TDataReceivedEvent> {
+        //! Server and producer metadata associated with a message or encoded message batch.
         struct TMessageInformation {
             TMessageInformation(uint64_t offset,
                                 std::string_view producerId,
@@ -112,6 +118,7 @@ struct TReadSessionEvent {
             uint64_t UncompressedSize;
             std::string MessageGroupId;
             uint64_t LogicalMessageCount;
+            std::optional<uint64_t> CommitOffset;
         };
 
         class TMessageBase: public TPrintable<TMessageBase> {
@@ -127,6 +134,9 @@ struct TReadSessionEvent {
 
             //! Message offset.
             uint64_t GetOffset() const;
+
+            //! First offset to commit, which may be inside an encoded batch.
+            uint64_t GetCommitOffset() const;
 
             //! Number of logical messages covered by this message.
             uint64_t GetLogicalMessageCount() const;
@@ -173,6 +183,7 @@ struct TReadSessionEvent {
             //! Commits single message.
             void Commit() override;
 
+            //! Returns whether decompression failed. Use GetBrokenData() to inspect the encoded payload.
             bool HasException() const;
 
         private:
@@ -207,13 +218,19 @@ struct TReadSessionEvent {
         TDataReceivedEvent(std::vector<TMessage> messages, std::vector<TCompressedMessage> compressedMessages,
                            TPartitionSession::TPtr partitionSession);
 
+        //! Returns whether this event contains encoded messages. Use GetCompressedMessages() in that case.
         bool HasCompressedMessages() const {
             return !CompressedMessages.empty();
         }
 
+        //! Returns the count of message objects in this event, which may represent encoded batches.
         size_t GetMessagesCount() const {
             return Messages.size() + CompressedMessages.size();
         }
+
+        //! Number of logical messages in the event. A decompressed message is one logical message;
+        //! a message read with Decompress(false) is a batch and counts as GetLogicalMessageCount().
+        uint64_t GetLogicalMessagesCount() const;
 
         //! Get messages.
         std::vector<TMessage>& GetMessages() {
@@ -237,6 +254,7 @@ struct TReadSessionEvent {
             return CompressedMessages;
         }
 
+        //! Marks the offsets as managed by a transaction so the event cannot commit them independently.
         void SetReadInTransaction() {
             ReadInTransaction = true;
         }
@@ -341,7 +359,14 @@ struct TReadSessionEvent {
     //! Server command for ending partition session.
     //! This is a hint that all messages from the partition have been read and will no longer appear, and that the client must commit offsets.
     struct TEndPartitionSessionEvent: public TPartitionSessionAccessor, public TPrintable<TEndPartitionSessionEvent> {
+        struct TPartitionKeyRange {
+            std::optional<std::string> FromBound; //!< Inclusive, absent for an unbounded lower end.
+            std::optional<std::string> ToBound;   //!< Exclusive, absent for an unbounded upper end.
+        };
+
         TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds, std::vector<uint32_t>&& childPartitionIds);
+        TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds,
+                                  std::vector<uint32_t>&& childPartitionIds, std::vector<TPartitionKeyRange>&& childPartitionKeyRanges);
 
         //! A list of the partition IDs that also participated in the partition's merge.
         const std::vector<uint32_t>& GetAdjacentPartitionIds() const {
@@ -353,6 +378,11 @@ struct TReadSessionEvent {
             return ChildPartitionIds;
         }
 
+        //! Key ranges in the same order as GetChildPartitionIds(). Empty for older servers.
+        const std::vector<TPartitionKeyRange>& GetChildPartitionKeyRanges() const {
+            return ChildPartitionKeyRanges;
+        }
+
         //! Confirm partition session destruction.
         //! Confirm has no effect if TPartitionSessionClosedEvent for same partition session with is received.
         void Confirm();
@@ -360,6 +390,7 @@ struct TReadSessionEvent {
     private:
         std::vector<uint32_t> AdjacentPartitionIds;
         std::vector<uint32_t> ChildPartitionIds;
+        std::vector<TPartitionKeyRange> ChildPartitionKeyRanges;
     };
 
     //! Status for partition session requested via TPartitionSession::RequestStatus()
@@ -411,6 +442,7 @@ struct TReadSessionEvent {
     public:
         TPartitionSessionClosedEvent(TPartitionSession::TPtr partitionSession, EReason reason);
 
+        //! Returns the reason the partition session ended.
         EReason GetReason() const {
             return Reason;
         }
@@ -486,6 +518,7 @@ void TPrintable<TReadSessionEvent::TEndPartitionSessionEvent>::DebugString(TStri
 template<>
 void TPrintable<TSessionClosedEvent>::DebugString(TStringBuilder& ret, bool printData) const;
 
+//! Returns a diagnostic representation of a read event.
 std::string DebugString(const TReadSessionEvent::TEvent& event);
 
 } // namespace NYdb::NTopic

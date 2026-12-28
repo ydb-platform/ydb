@@ -6,6 +6,7 @@
 #include <ydb/core/tx/columnshard/bg_tasks/events/local.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
+#include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/engines/reader/actor/actor.h>
 #include <ydb/core/tx/columnshard/export/session/control.h>
 #include <ydb/core/tx/columnshard/export/session/session.h>
@@ -258,6 +259,19 @@ void WriteAndCommitToMain(TTestBasicRuntime& runtime, TActorId& sender, ui64& tx
     PlanCommit(runtime, sender, planStep, txId);
 }
 
+class TTxUnrelatedWrite: public NTabletFlatExecutor::ITransaction {
+public:
+    bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
+        // The key is not used by the shard, so the write does not affect its state.
+        NIceDb::TNiceDb db(txc.DB);
+        db.Table<NColumnShard::Schema::Value>().Key(Max<ui32>()).Update(NIceDb::TUpdate<NColumnShard::Schema::Value::Digit>(1));
+        return true;
+    }
+
+    void Complete(const TActorContext&) override {
+    }
+};
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
@@ -436,7 +450,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         const auto acksBeforeWait = acks;
         // The first wakeup may have been scheduled before enabling the actor's
         // timers. Trigger it explicitly and verify the following periodic pings.
-        runtime.Send(new IEventHandle(exportActor, sender, new TEvents::TEvWakeup()), 0, true);
+        runtime.Send(IEventHandle::Create(exportActor, sender, NActors::NewEvent<TEvents::TEvWakeup>()), 0, true);
         runtime.SimulateSleep(TDuration::Seconds(45));
         UNIT_ASSERT_VALUES_EQUAL(acks, acksBeforeWait);
         if (allowPings) {
@@ -447,7 +461,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
 
         if (failDuringSave) {
             const TString error = "injected uploader scan reset";
-            runtime.Send(new IEventHandle(exportActor, sender, new TEvPrivate::TEvBackupExportError(error)), 0, true);
+            runtime.Send(IEventHandle::Create(exportActor, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>(error)), 0, true);
             runtime.SimulateSleep(TDuration::Seconds(1));
             blockSave.Stop().Unblock();
             TestWaitCondition(runtime, "export failed after cursor save", [&]() {
@@ -706,6 +720,108 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         VerifyNoBackupOrRestoreArtifacts(runtime, csControllerGuard.operator->());
     }
 
+    Y_UNIT_TEST(DuplicateProposeAfterRebootWithFinishedCursorDoesNotCrash) {
+        Aws::S3::S3Client s3Client = NTestUtils::MakeS3Client();
+        NTestUtils::CreateBucket("test", s3Client);
+
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+
+        const ui64 tableId = 1;
+        const std::vector<NArrow::NTest::TTestColumn> schema = { NArrow::NTest::TTestColumn("key1", TTypeInfo(NTypeIds::Uint64)),
+            NArrow::NTest::TTestColumn("key2", TTypeInfo(NTypeIds::Uint64)), NArrow::NTest::TTestColumn("field", TTypeInfo(NTypeIds::Utf8)) };
+        auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NOlap::TWaitCompactionController>();
+        auto planStep = PrepareTablet(runtime, tableId, schema, 2);
+        ui64 txId = 111;
+
+        TActorId sender = runtime.AllocateEdgeActor();
+
+        std::vector<ui64> writeIds;
+        ui64 writeId = 1;
+        UNIT_ASSERT(WriteData(runtime, sender, writeId++, tableId, MakeTestBlob({ 0, 5 }, schema), schema, true, &writeIds));
+        planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
+        PlanCommit(runtime, sender, planStep, txId);
+
+        const NOlap::TSnapshot backupSnapshot(planStep.Val(), txId);
+        const auto txBody = MakeBackupTxBody(tableId, backupSnapshot);
+        const ui64 backupTxId = txId + 1;
+
+        // Keep the first export actor from learning that its final cursor is saved, so the tablet reboots with
+        // a finished cursor and a confirmed session, and without a reply to the propose.
+        bool uploadFinished = false;
+        auto uploadObserver =
+            runtime.AddObserver<TEvPrivate::TEvBackupExportRecordBatchResult>([&](TEvPrivate::TEvBackupExportRecordBatchResult::TPtr& ev) {
+                uploadFinished |= ev->Get()->IsFinish;
+            });
+        NActors::TBlockEvents<NOlap::NBackground::TEvLocalTransactionCompleted> blockFinalCursorSaved(runtime, [&](const auto&) {
+            return uploadFinished;
+        });
+
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
+            new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_BACKUP, sender, backupTxId, txBody.SerializeAsString()));
+        TestWaitCondition(runtime, "final_cursor_saved", [&]() {
+            return !blockFinalCursorSaved.empty();
+        }, TDuration::Seconds(30));
+        blockFinalCursorSaved.Stop();
+        uploadObserver.Remove();
+        const TActorId firstExportActor = blockFinalCursorSaved.front()->GetRecipientRewrite();
+
+        // After the reboot the new export actor finishes the session in memory and saves its state.
+        NActors::TBlockEvents<NOlap::NBackground::TEvLocalTransactionCompleted> blockStateSaved(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() != firstExportActor;
+        });
+        RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        TestWaitCondition(runtime, "session_state_saved", [&]() {
+            return !blockStateSaved.empty();
+        }, TDuration::Seconds(30));
+        blockStateSaved.Stop();
+
+        // Both finishing transactions are read-only, so they can overlap only while some write commit is in flight.
+        // The repeated propose resets the operator status and schedules TTxFinishAsyncTransaction on complete,
+        // while TTxProposeFinish executes behind an unrelated write and completes only after that write is committed.
+        NActors::TBlockEvents<TEvTablet::TEvCommitResult> blockCommits(runtime);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
+            new TEvColumnShard::TEvProposeTransaction(NKikimrTxColumnShard::TX_KIND_BACKUP, sender, backupTxId, txBody.SerializeAsString()));
+        TestWaitCondition(runtime, "repeated_propose_committing", [&]() {
+            return blockCommits.size() == 1;
+        }, TDuration::Seconds(30));
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
+            new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::make_unique<TTxUnrelatedWrite>()));
+        TestWaitCondition(runtime, "unrelated_write_committing", [&]() {
+            return blockCommits.size() == 2;
+        }, TDuration::Seconds(30));
+
+        bool proposeFinishScheduled = false;
+        auto proposeFinishObserver = runtime.AddObserver<NOlap::NBackground::TEvExecuteGeneralLocalTransaction>(
+            [&](NOlap::NBackground::TEvExecuteGeneralLocalTransaction::TPtr&) {
+                proposeFinishScheduled = true;
+            });
+        blockStateSaved.Unblock();
+        TestWaitCondition(runtime, "propose_finish_scheduled", [&]() {
+            return proposeFinishScheduled;
+        }, TDuration::Seconds(30));
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        proposeFinishObserver.Remove();
+        blockCommits.Stop();
+        while (!blockCommits.empty()) {
+            blockCommits.Unblock(1);
+            runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        }
+
+        auto ev = runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender);
+        UNIT_ASSERT(ev);
+        UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetTxId(), backupTxId);
+        UNIT_ASSERT_EQUAL(ev->Get()->Record.GetStatus(), NKikimrTxColumnShard::PREPARED);
+        planStep = TPlanStep{ ev->Get()->Record.GetMinStep() };
+
+        PlanTx(runtime, sender, NKikimrTxColumnShard::TX_KIND_BACKUP, NOlap::TSnapshot(planStep, backupTxId), true);
+
+        runtime.SimulateSleep(TDuration::Seconds(1));
+
+        UNIT_ASSERT_VALUES_EQUAL(GetExportActorsAliveCounter(runtime), 0);
+        VerifyNoBackupOrRestoreArtifacts(runtime, csControllerGuard.operator->());
+    }
+
     Y_UNIT_TEST(RepeatedCopyExportDropCycle) {
         Aws::S3::S3Client s3Client = NTestUtils::MakeS3Client();
         NTestUtils::CreateBucket("test", s3Client);
@@ -790,7 +906,15 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
 
         runtime.SimulateSleep(TDuration::Seconds(1));
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        const TActorId cancelSender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        auto cancelled = runtime.GrabEdgeEvent<TEvColumnShard::TEvNotifyTxCompletionResult>(cancelSender, TDuration::Seconds(5));
+        UNIT_ASSERT_C(cancelled, "Active backup must reply to TEvCancelBackup without a completion subscription");
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOrigin(), TTestTxConfig::TxTablet0);
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetTxId(), backupTxId);
+        UNIT_ASSERT(cancelled->Get()->Record.HasOpResult());
+        UNIT_ASSERT(!cancelled->Get()->Record.GetOpResult().GetSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOpResult().GetExplain(), "Cancelled");
 
         TestWaitCondition(runtime, "export_cancel_slow_s3", [&]() {
             return csControllerGuard->GetFinishedExportsCount() >= 1;
@@ -1077,9 +1201,14 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender, TDuration::Seconds(1)));
         VerifyNoBackupOrRestoreArtifacts(runtime, csControllerGuard.operator->());
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
-
-        runtime.SimulateSleep(TDuration::Seconds(1));
+        const TActorId cancelSender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        auto cancelled = runtime.GrabEdgeEvent<TEvColumnShard::TEvNotifyTxCompletionResult>(cancelSender, TDuration::Seconds(5));
+        UNIT_ASSERT_C(cancelled, "Completed backup must reply to cancel after a duplicate propose");
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOrigin(), TTestTxConfig::TxTablet0);
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetTxId(), backupTxId);
+        UNIT_ASSERT(cancelled->Get()->Record.HasOpResult());
+        UNIT_ASSERT(cancelled->Get()->Record.GetOpResult().GetSuccess());
 
         UNIT_ASSERT_VALUES_EQUAL(GetExportActorsAliveCounter(runtime), 0);
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvColumnShard::TEvNotifyTxCompletion(backupTxId));
@@ -1218,8 +1347,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         {
             auto& batchEv = blockExportBatch.front();
             const TActorId exportActorId = batchEv->GetRecipientRewrite();
-            runtime.Send(
-                new IEventHandle(exportActorId, sender, new TEvPrivate::TEvBackupExportError("injected export error for scan-abort repro")));
+            runtime.Send(IEventHandle::Create(
+                exportActorId, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>("injected export error for scan-abort repro")));
         }
 
         TestWaitCondition(runtime, "export_finished_after_error", [&]() {

@@ -1,6 +1,8 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/executer_actor/kqp_planner.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
+#include <ydb/core/kqp/query_data/kqp_query_data.h>
+#include <ydb/core/kqp/rm_service/kqp_resource_estimation.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -17,6 +19,8 @@ struct TCreationState {
     ui32 Aborted = 0;
     TVector<TActorId> StartedActors;
     std::weak_ptr<IQueryQuotaManager> QueryQuota;
+    NYql::NDq::IMemoryQuotaManager::TWeakPtr ArrowQuota;
+    bool SharedArrowQuota = true;
     TIntrusivePtr<NRm::TTxState> Tx;
 };
 
@@ -26,7 +30,7 @@ public:
         std::shared_ptr<TCreationState> creationState)
         : TActor(&TThis::StateFunc)
         , Executer(args.ExecuterId)
-        , TaskId(args.Task->GetId())
+        , TaskId(args.Task.GetId())
         , InitialMemoryLimit(args.InitialMemoryLimit)
         , QueryQuota(args.QueryQuotaManager)
         , NodeState(args.State)
@@ -69,6 +73,12 @@ public:
 
     TActorId CreateKqpComputeActor(TCreateArgs&& args) override {
         CreationState->QueryQuota = args.QueryQuotaManager;
+        if (!CreationState->Attempts) {
+            CreationState->ArrowQuota = args.ArrowQuotaManager;
+        }
+        if (!args.ArrowQuotaManager || args.ArrowQuotaManager != CreationState->ArrowQuota.lock()) {
+            CreationState->SharedArrowQuota = false;
+        }
         CreationState->Tx = args.TxInfo;
         if (++CreationState->Attempts == FailOnAttempt) {
             if (UnknownException) {
@@ -96,6 +106,8 @@ void CheckResourcesReleased(TTestActorRuntime& runtime, const TCreationState& st
     runtime.WaitFor("compute actor creation cleanup", [&] {
         return state.Aborted == startedTasks && state.QueryQuota.expired();
     });
+    UNIT_ASSERT(state.SharedArrowQuota);
+    UNIT_ASSERT(state.ArrowQuota.expired());
     UNIT_ASSERT(state.Tx);
     UNIT_ASSERT_VALUES_EQUAL(state.Tx->TxExecutionUnits.load(), 0);
     UNIT_ASSERT_VALUES_EQUAL(state.Tx->TxScanQueryMemory.load(), 0);
@@ -108,6 +120,108 @@ void CheckResourcesReleased(TTestActorRuntime& runtime, const TCreationState& st
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
+    Y_UNIT_TEST(TaskParamsOverrideStageDefaults) {
+        TEvKqpNode::TEvStartKqpTasksRequest start;
+        auto& shared = (*start.Record.MutableStagePrograms())[7];
+        (*shared.MutableTaskParams())["partition"] = "default";
+        for (bool overridePartition : {false, true}) {
+            auto* task = start.Record.AddTasks();
+            task->SetStageId(7);
+            if (overridePartition) {
+                (*task->MutableTaskParams())["partition"] = "custom";
+            }
+            auto settings = start.GetTaskSettings(*task);
+            const auto* partition = settings.FindTaskParam("partition");
+            UNIT_ASSERT(partition);
+            UNIT_ASSERT_VALUES_EQUAL(*partition, overridePartition ? "custom" : "default");
+            THashMap<TString, TString> params;
+            settings.CopyTaskParamsTo(params);
+            UNIT_ASSERT_VALUES_EQUAL(params.at("partition"), *partition);
+        }
+    }
+
+    Y_UNIT_TEST(SharedProgramSurvivesStartRequest) {
+        class TCaptureFactory final : public TThrowingComputeActorFactory {
+        public:
+            TCaptureFactory()
+                : TThrowingComputeActorFactory(3, false)
+            {
+                MkqlHeavyProgramMemoryLimit = 2 * InitialMemory;
+            }
+
+            TActorId CreateKqpComputeActor(TCreateArgs&& args) override {
+                Tasks.push_back(args.Task);
+                Limits.push_back(args.InitialMemoryLimit);
+                return TThrowingComputeActorFactory::CreateKqpComputeActor(std::move(args));
+            }
+
+            TVector<NYql::NDq::TDqTaskSettings> Tasks;
+            TVector<ui64> Limits;
+        };
+
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto executer = runtime.AllocateEdgeActor();
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        auto state = std::make_shared<TNodeState>();
+        auto rm = GetKqpResourceManager(runtime.GetNodeId());
+        auto factory = std::make_shared<TCaptureFactory>();
+        std::shared_ptr<NComputeActor::IKqpNodeComputeActorFactory> caFactory = factory;
+        const auto manager = runtime.Register(CreateKqpQueryManager(counters, state, rm, caFactory, false, false));
+        bool cancelled = false;
+        TActorId registeredManager;
+        UNIT_ASSERT(state->AddRequest(executer, manager, cancelled, registeredManager));
+
+        auto& app = runtime.GetAppData();
+        TQueryData data(app.FunctionRegistry, app.TimeProvider, app.RandomProvider);
+        Ydb::TypedValue param;
+        param.mutable_type()->set_type_id(Ydb::Type::STRING);
+        param.mutable_value()->set_bytes_value("shared parameter");
+        UNIT_ASSERT(data.AddTypedValueParam("$p", param));
+        auto start = MakeHolder<TEvKqpNode::TEvStartKqpTasksRequest>();
+        start->Record.SetTxId(TxId);
+        auto& shared = (*start->Record.MutableStagePrograms())[7];
+        shared.MutableProgram()->SetRaw(TString(64_KB, 'p'));
+        shared.MutableProgram()->MutableSettings()->SetHasMapJoin(true);
+        (*shared.MutableParameters())["$p"] = data.SerializeParamValue("$p");
+        for (ui64 id : {1u, 2u, 3u}) {
+            auto* task = start->Record.AddTasks();
+            task->SetId(id);
+            task->SetStageId(id == 3 ? 8 : 7);
+            (*task->MutableTaskParams())["partition"] = ToString(id);
+            if (id == 3) {
+                task->MutableProgram()->SetRaw("inline");
+            }
+        }
+        const auto* program = &shared.GetProgram();
+        const auto* parameters = &shared.GetParameters();
+        runtime.Send(new IEventHandle(manager, executer, start.Release()));
+        auto reply = runtime.GrabEdgeEventRethrow<TEvKqpNode::TEvStartKqpTasksResponse>(executer, TDuration::Seconds(5));
+        UNIT_ASSERT(reply);
+        // Failure on the third start tears down the request and both actors. Only
+        // the settings retained by the factory should be needed to read the data.
+        CheckResourcesReleased(runtime, *factory->CreationState, 2);
+        UNIT_ASSERT_VALUES_EQUAL(factory->Tasks.size(), 3);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& task = factory->Tasks[i];
+            UNIT_ASSERT(!task.GetTask()->HasProgram());
+            UNIT_ASSERT(task.GetTask()->GetParameters().empty());
+            UNIT_ASSERT(&task.GetProgram() == program);
+            UNIT_ASSERT(&task.GetParameters() == parameters);
+            UNIT_ASSERT_VALUES_EQUAL(task.GetProgram().GetRaw().size(), 64_KB);
+            UNIT_ASSERT_VALUES_EQUAL(factory->Limits[i], 2 * InitialMemory);
+            UNIT_ASSERT(BuildInitialTaskResources(*task.GetTask(), task.GetProgram()).HeavyProgram);
+            UNIT_ASSERT(task.FindTaskParam("partition"));
+            UNIT_ASSERT_VALUES_EQUAL(*task.FindTaskParam("partition"), ToString(i + 1));
+            auto guard = data.TypeEnv().BindAllocator();
+            NUdf::TUnboxedValue value;
+            task.GetParameterValue("$p", data.GetParameterType("$p"), data.TypeEnv(), data.HolderFactory(), value);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(value.AsStringRef()), "shared parameter");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(factory->Tasks[2].GetProgram().GetRaw(), "inline");
+        UNIT_ASSERT_VALUES_EQUAL(factory->Limits[2], InitialMemory);
+    }
+
     Y_UNIT_TEST(CancelledBeforeActorCreation) {
         TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
@@ -283,6 +397,121 @@ Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
             UNIT_ASSERT_VALUES_EQUAL(factory->CreationState->Attempts, failOnAttempt);
             CheckResourcesReleased(runtime, *factory->CreationState, failOnAttempt - 1);
         }
+    }
+}
+
+Y_UNIT_TEST_SUITE(KqpTaskPlacement) {
+    enum class ELocalSnapshot {
+        Current,
+        StaleMemory,
+        StaleExecutionUnits,
+    };
+
+    struct TPlacementScenario {
+        ELocalSnapshot LocalSnapshot = ELocalSnapshot::Current;
+        bool PinResultStage = false;
+        ui32 PeerExecutionUnits = 1;
+    };
+
+    void CheckLocalCapacityPlacement(const TPlacementScenario& scenario) {
+        TKikimrSettings settings;
+        settings.SetUseRealThreads(false).SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->MutableResourceManager()->SetComputeActorsCount(1);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto executer = runtime.AllocateEdgeActor();
+        auto rm = GetKqpResourceManager(executer.NodeId());
+
+        runtime.RunCall([&] {
+            const auto live = rm->GetLocalResources();
+            UNIT_ASSERT_VALUES_EQUAL(live.ExecutionUnits, 1u);
+            // One live local slot makes the local fast path unavailable for the two tasks.
+            TVector<NKikimrKqp::TKqpNodeResources> snapshot(2);
+            const ui32 peerId = executer.NodeId() + 1;
+            snapshot[0].SetNodeId(executer.NodeId());
+            snapshot[0].SetTotalMemory(live.Memory);
+            snapshot[0].SetUsedMemory(scenario.LocalSnapshot == ELocalSnapshot::StaleMemory ? live.Memory : 0);
+            snapshot[0].SetAvailableComputeActors(scenario.LocalSnapshot == ELocalSnapshot::StaleExecutionUnits ? 0 : live.ExecutionUnits);
+            snapshot[1].SetNodeId(peerId);
+            snapshot[1].SetTotalMemory(live.Memory / 2);
+            snapshot[1].SetAvailableComputeActors(scenario.PeerExecutionUnits);
+
+            NKqpProto::TKqpPhyTx txProto;
+            txProto.AddStages()->MutableProgram()->MutableSettings()->SetHasMapJoin(scenario.PinResultStage);
+            if (scenario.PinResultStage) {
+                txProto.AddStages()->MutableProgram()->MutableSettings()->SetStageLevel(1);
+            }
+            const IKqpGateway::TPhysicalTxData tx(std::make_shared<TKqpPhyTxHolder>(nullptr, &txProto, nullptr, nullptr), nullptr);
+            const TVector<IKqpGateway::TPhysicalTxData> transactions;
+            const NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+            TKqpTasksGraph graph("/Root", transactions, nullptr, {}, aggregation, nullptr, {}, nullptr, false);
+            graph.GetMeta().UserRequestContext = MakeIntrusive<TUserRequestContext>();
+            const NYql::NDq::TStageId rootStageId(0, 0);
+            const NYql::NDq::TStageId resultStageId(0, scenario.PinResultStage ? 1 : 0);
+            graph.AddStageInfo(TStageInfo(rootStageId, 0, 0, TStageInfoMeta(tx)));
+            if (scenario.PinResultStage) {
+                graph.AddStageInfo(TStageInfo(resultStageId, 0, 0, TStageInfoMeta(tx)));
+            }
+            const ui64 rootTaskId = graph.AddTask(graph.GetStageInfo(rootStageId)).Id;
+            const ui64 resultTaskId = graph.AddTask(graph.GetStageInfo(resultStageId)).Id;
+
+            NWilson::TSpan span;
+            NKikimrConfig::TTableServiceConfig::TExecuterRetriesConfig retries;
+            TKqpPlanner planner({
+                .TasksGraph = graph,
+                .TxId = TxId,
+                .Executer = executer,
+                .Database = "/Root",
+                .UserToken = {},
+                .Deadline = {},
+                .StatsMode = Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE,
+                .StatsReportingSettings = {},
+                .RlPath = {},
+                .ExecuterSpan = span,
+                .ResourcesSnapshot = std::move(snapshot),
+                .ExecuterRetriesConfig = retries,
+                .MkqlMemoryLimit = 0,
+                .AsyncIoFactory = nullptr,
+                .AllowSinglePartitionOpt = false,
+                .FederatedQuerySetup = std::nullopt,
+                .ResourceManager_ = rm,
+                .CaFactory_ = {},
+                .BlockTrackingMode = {},
+                .ArrayBufferMinFillPercentage = {},
+                .BufferPageAllocSize = {},
+                .EnableCheckpoints = false,
+                .EnableWatermarks = false,
+            });
+            if (auto error = planner.AssignTasksToNodes()) {
+                UNIT_FAIL(error->Get<TEvKqp::TEvAbortExecution>()->GetIssues().ToString());
+            }
+            const auto rootNode = graph.GetTask(rootTaskId).Meta.ExpectedNodeId.value();
+            const auto resultNode = graph.GetTask(resultTaskId).Meta.ExpectedNodeId.value();
+            if (scenario.PinResultStage) {
+                UNIT_ASSERT_VALUES_EQUAL(resultNode, executer.NodeId());
+                UNIT_ASSERT_VALUES_EQUAL(rootNode, peerId);
+            } else if (scenario.PeerExecutionUnits == 2) {
+                UNIT_ASSERT_VALUES_EQUAL(resultNode, peerId);
+                UNIT_ASSERT_VALUES_EQUAL(rootNode, peerId);
+            } else {
+                const auto localId = executer.NodeId();
+                UNIT_ASSERT((rootNode == localId && resultNode == peerId) || (rootNode == peerId && resultNode == localId));
+            }
+            return true;
+        });
+    }
+
+    Y_UNIT_TEST(ReservePinnedResultOnSnapshot) {
+        CheckLocalCapacityPlacement({.PinResultStage = true});
+    }
+
+    Y_UNIT_TEST_TWIN(StaleLocalCapacity, StaleMemory) {
+        CheckLocalCapacityPlacement({.LocalSnapshot = StaleMemory ? ELocalSnapshot::StaleMemory : ELocalSnapshot::StaleExecutionUnits});
+    }
+
+    Y_UNIT_TEST(PreserveSuccessfulSnapshotPlacement) {
+        // The original plan fits both unpinned tasks on the peer despite the stale local entry.
+        CheckLocalCapacityPlacement({.LocalSnapshot = ELocalSnapshot::StaleExecutionUnits, .PeerExecutionUnits = 2});
     }
 }
 

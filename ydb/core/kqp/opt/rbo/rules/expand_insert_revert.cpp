@@ -37,8 +37,8 @@ TIntrusivePtr<IOperator> RequireNoConflicts(TVector<TIntrusivePtr<IOperator>> co
 
 // Add two conflict streams for one constraint: duplicate input keys and keys
 // already present in storage. Grouping serves both checks: it counts duplicates
-// globally and reduces storage lookups to one per distinct key. Replicate ports
-// share the grouped input; the primary port keeps its IUs, while the lookup port
+// globally and reduces storage lookups to one per distinct key. Replicate outputs
+// share the grouped input; the primary output keeps its IUs, while the lookup output
 // rebinds them so both branches can coexist in the plan.
 void CollectInsertKeyConflicts(const TIntrusivePtr<TOpReplicate>& rows,
     const TExprNode::TPtr& table, const TVector<TString>& keyNames,

@@ -1,0 +1,10 @@
+$apply = ($items) -> {
+    $combined = YQL::CombineCore(YQL::ToFlow($items), ($item) -> ($item), ($key, $item) -> (1UL), ($key, $item, $state) -> ($state + 1UL), ($key, $state) -> (AsList($state)));
+    RETURN ListLast(YQL::ForwardList($combined));
+};
+
+SELECT
+    $apply(items) AS value
+FROM
+    Input
+;

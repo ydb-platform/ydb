@@ -11,8 +11,10 @@
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_plan_conversion_utils.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_cbo.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
+#include <ydb/core/kqp/opt/rbo/rules/kqp_cbo_trees.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_test_helpers.h>
 #include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_output.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
@@ -25,6 +27,8 @@
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/aclib/aclib.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
+#include <yql/essentials/core/type_ann/type_ann_core.h>
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
@@ -69,6 +73,12 @@ using namespace NKikimr::NKqp::NYqlTests;
 
 void AssertLogicalCardinality(ELogicalCardinality actual, ELogicalCardinality expected) {
     UNIT_ASSERT_VALUES_EQUAL(ui32(actual), ui32(expected));
+}
+
+void EliminateZeroLimits(TOpRoot& root, TRBOContext& ctx) {
+    TVector<std::unique_ptr<IRule>> rules;
+    rules.emplace_back(std::make_unique<TEliminateZeroLimitRule>());
+    TRuleBasedStage("Eliminate zero limits", std::move(rules)).RunStage(root, ctx);
 }
 
 size_t CountOperatorInTraversal(TOpRoot& root, const IOperator* expected) {
@@ -335,6 +345,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(ReplaceAliasSubqueryDoesNotDuplicateVisibleColumns) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -377,6 +388,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(DistinctAllTypeMatchesLogicalOutputColumns) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
@@ -447,6 +459,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(TPCH_YQL_CBO4_ColumnLineageMapping) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -478,6 +492,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(MapAliasCleanupSemanticRenameAndDeadSortKey) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -544,12 +560,515 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto read = f.Read({id, payload});
         read->Props.Metadata.emplace();
         read->Props.Metadata->KeyColumns = {id};
-        read->Props.Metadata->ShuffledByColumns = {id};
+        read->Props.Metadata->ShuffledByColumns = TOrderedIUs<>{id};
         auto map = f.Copies(std::move(read), {{alias, id}});
         map->ComputeMetadata(f.RboCtx, f.Props);
         UNIT_ASSERT(map->Props.Metadata);
         UNIT_ASSERT(map->Props.Metadata->KeyColumns == TOrderedIUs<>{id});
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+    }
+
+    Y_UNIT_TEST(ReadShuffleMetadata) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->PartitionedByColumns = {"b", "a"};
+        const auto a = f.Id("a"), b = f.Id("b");
+        const auto check = [&](EKikimrTableKind kind, NYql::EStorageType storage, TUnorderedIUs columns,
+                               std::optional<TOrderedIUs<>> expected) {
+            table.Metadata->Kind = kind;
+            auto read = f.Read(std::move(columns));
+            read->StorageType = storage;
+            read->Props.StageId = f.Props.StageGraph.AddSourceStage(storage).Id();
+            f.Props.ColumnLineage.Clear();
+            read->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(read->Props.Metadata->ShuffledByColumns == expected);
+        };
+        check(EKikimrTableKind::Datashard, NYql::EStorageType::RowStorage, {a, b}, std::nullopt);
+        check(EKikimrTableKind::Olap, NYql::EStorageType::ColumnStorage, {a, b}, TOrderedIUs<>{b, a});
+        check(EKikimrTableKind::Olap, NYql::EStorageType::ColumnStorage, {a}, std::nullopt);
+        table.Metadata->PartitionedByColumns.clear();
+        check(EKikimrTableKind::Olap, NYql::EStorageType::ColumnStorage, {a}, TOrderedIUs<>{});
+    }
+
+    Y_UNIT_TEST(MapAndStreamLookupPreserveInputShuffle) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->KeyColumnNames = {"key"};
+        const auto key = f.Id("key"), other = f.Id("other");
+        auto input = f.Read({key, other});
+        input->Props.Metadata.emplace();
+        auto filter = MakeIntrusive<TOpFilter>(input, f.Pos, f.Constant());
+        auto lookup = MakeIntrusive<TOpTableLookup>(filter, f.Pos, input->TableCallable,
+            TUnorderedIUs{}, TOpTableLookup::TLookupKeys{{key, "key"}}, "Inner", std::nullopt);
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& middle = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        input->Props.StageId = producer.Id();
+        filter->Props.StageId = middle.Id();
+        lookup->Props.StageId = consumer.Id();
+        f.Props.BindStageInput(*filter, 0, graph.Connect(producer, middle, MakeIntrusive<TMapConnection>(0)));
+        f.Props.BindStageInput(*lookup, 0, graph.Connect(middle, consumer,
+            MakeIntrusive<TStreamLookupConnection>(0, input->TableCallable, TExprNode::TPtr{})));
+        const auto check = [&](std::optional<TOrderedIUs<>> shuffle) {
+            input->Props.Metadata->ShuffledByColumns = shuffle;
+            filter->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns == shuffle);
+            lookup->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(lookup->Props.Metadata->ShuffledByColumns == shuffle);
+        };
+        check(std::nullopt);
+        check(TOrderedIUs<>{});
+        check(TOrderedIUs<>{other, key});
+    }
+
+    Y_UNIT_TEST(UnionAllShuffleDependsOnParallelConnections) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), output = f.Id();
+        auto left = f.Read({a}), right = f.Read({b});
+        left->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};
+        right->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{b};
+        auto op = f.Union(left, right, {{output, a, b}});
+        const auto check = [&](std::optional<TOrderedIUs<>> expected) {
+            op->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(op->Props.Metadata->ShuffledByColumns == expected);
+        };
+        f.Config->SetEnableParallelUnionAllConnectionsForExtend(false);
+        check(TOrderedIUs<>{});
+        f.Config->SetEnableParallelUnionAllConnectionsForExtend(true);
+        check(std::nullopt);
+
+        // Physical connections take precedence over the configuration.
+        auto& graph = f.Props.StageGraph;
+        const auto& lhs = graph.AddStage();
+        const auto& rhs = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        left->Props.StageId = lhs.Id();
+        right->Props.StageId = rhs.Id();
+        op->Props.StageId = consumer.Id();
+        auto& first = graph.Connect(lhs, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        auto& second = graph.Connect(rhs, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        f.Props.BindStageInput(*op, 0, first);
+        f.Props.BindStageInput(*op, 1, second);
+        check(TOrderedIUs<>{});
+        second.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        check(std::nullopt);
+        first.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        check(std::nullopt);
+    }
+
+    Y_UNIT_TEST(SharedReadGatherClearsPartitioning) {
+        NTests::TIdTestContext f;
+        const auto id = f.Id("id");
+        auto read = f.Read({id});
+        read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{id};
+        auto hub = TReplicate::Create(read, f.Pos, f.Props.InfoUnitRegistry);
+        auto first = hub->AddOutput(), second = hub->AddOutput();
+        first->ComputeMetadata(f.RboCtx, f.Props);
+        second->ComputeMetadata(f.RboCtx, f.Props);
+        const auto secondId = second->GetRebindings().At(id);
+
+        auto map = f.Copies(first, {{f.Id(), id}});
+        auto filter = MakeIntrusive<TOpFilter>(second, f.Pos, f.Constant());
+        const auto check = [&](TOrderedIUs<> mapKeys, TOrderedIUs<> filterKeys) {
+            map->ComputeMetadata(f.RboCtx, f.Props);
+            filter->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == mapKeys);
+            UNIT_ASSERT(filter->Props.Metadata->ShuffledByColumns == filterKeys);
+            UNIT_ASSERT(first->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+            UNIT_ASSERT(second->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{secondId});
+        };
+        check({id}, {secondId});
+
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        read->Props.StageId = first->Props.StageId = second->Props.StageId = producer.Id();
+        map->Props.StageId = filter->Props.StageId = producer.Id();
+        check({id}, {secondId});
+
+        const auto& consumer = graph.AddStage();
+        map->Props.StageId = filter->Props.StageId = consumer.Id();
+        auto& mapEdge = graph.Connect(producer, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        auto& filterEdge = graph.Connect(producer, consumer, MakeIntrusive<TUnionAllConnection>(1));
+        f.Props.BindStageInput(*map, 0, mapEdge);
+        f.Props.BindStageInput(*filter, 0, filterEdge);
+        check({}, {});
+
+        mapEdge.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        map->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!map->Props.Metadata->ShuffledByColumns);
+        mapEdge.ReplaceConnection(MakeIntrusive<TMapConnection>(0));
+        check({id}, {});
+        filterEdge.ReplaceConnection(MakeIntrusive<TMapConnection>(1));
+        mapEdge.ReplaceConnection(MakeIntrusive<TBroadcastConnection>(0));
+        check({}, {secondId});
+        filterEdge.ReplaceConnection(MakeIntrusive<TMergeConnection>(TSortIUs{{secondId, {true, true}}}, 1));
+        check({}, {});
+        mapEdge.ReplaceConnection(MakeIntrusive<TMaterializeConnection>(false, 0));
+        map->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!map->Props.Metadata->ShuffledByColumns);
+    }
+
+    Y_UNIT_TEST(JoinMetadataUsesBoundInputShuffle) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto left = f.Read({a, b}), right = f.Read({x, y});
+        left->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};
+        right->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{x};
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        left->Props.StageId = right->Props.StageId = producer.Id();
+        // Parallel edges are bound by child index, independent of insertion order.
+        const auto& rhs = graph.Connect(producer, consumer, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{y, x}, 1));
+        const auto& lhs = graph.Connect(producer, consumer, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{b, a}, 0));
+        const auto check = [&](const TString& kind, std::optional<TOrderedIUs<>> expected) {
+            auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, TJoinIUs{{a, x}, {b, y}});
+            join->Props.StageId = consumer.Id();
+            f.Props.BindStageInput(*join, 0, lhs);
+            f.Props.BindStageInput(*join, 1, rhs);
+            join->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT_C(join->Props.Metadata->ShuffledByColumns == expected, kind);
+        };
+        check("Left", TOrderedIUs<>{b, a});
+        check("Right", TOrderedIUs<>{y, x});
+        check("Full", std::nullopt);
+    }
+
+    Y_UNIT_TEST(MultipleMapConnectionsRequireMatchingShuffles) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto left = f.Read({a, b}), right = f.Read({x, y});
+        left->Props.Metadata.emplace();
+        right->Props.Metadata.emplace();
+        auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{a, x}, {b, y}});
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        left->Props.StageId = right->Props.StageId = producer.Id();
+        join->Props.StageId = consumer.Id();
+        auto& rhs = graph.Connect(producer, consumer, MakeIntrusive<TMapConnection>(1));
+        auto& lhs = graph.Connect(producer, consumer, MakeIntrusive<TMapConnection>(0));
+        f.Props.BindStageInput(*join, 0, lhs);
+        f.Props.BindStageInput(*join, 1, rhs);
+
+        using TShuffle = std::optional<TOrderedIUs<>>;
+        const auto check = [&](TShuffle l, TShuffle r, TShuffle expected) {
+            left->Props.Metadata->ShuffledByColumns = l;
+            right->Props.Metadata->ShuffledByColumns = r;
+            join->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == expected);
+            UNIT_ASSERT(left->Props.Metadata->ShuffledByColumns == l);
+            UNIT_ASSERT(right->Props.Metadata->ShuffledByColumns == r);
+        };
+        const TOrderedIUs<> keys{a, b}, empty;
+        check(keys, keys, keys);
+        check(keys, TOrderedIUs<>{b, a}, std::nullopt);
+        check(keys, TOrderedIUs<>{x, y}, std::nullopt);
+        check(empty, empty, empty);
+        check(empty, std::nullopt, std::nullopt);
+        check(std::nullopt, std::nullopt, std::nullopt);
+
+        // A broadcast does not participate in the comparison.
+        rhs.ReplaceConnection(MakeIntrusive<TBroadcastConnection>(1));
+        check(keys, TOrderedIUs<>{x, y}, keys);
+    }
+
+    Y_UNIT_TEST(MapConnectionsThroughSameStageOperators) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), c = f.Id(), output = f.Id();
+        auto left = f.Read({a}), right = f.Read({b}), third = f.Read({c});
+        left->Props.Metadata.emplace().ShuffledByColumns.emplace();
+        right->Props.Metadata.emplace().ShuffledByColumns.emplace();
+        third->Props.Metadata.emplace().ShuffledByColumns.emplace();
+        auto filter = MakeIntrusive<TOpFilter>(left, f.Pos, f.Constant());
+        TUnionAllIUs columns(TUnionInputPolicy{3});
+        columns.Add(output, TUnionInputRow{{a, b, c}});
+        auto op = MakeIntrusive<TOpUnionAll>(TVector<TIntrusivePtr<IOperator>>{filter, right, third},
+            f.Pos, std::move(columns));
+        auto& graph = f.Props.StageGraph;
+        const auto& consumer = graph.AddStage();
+        filter->Props.StageId = op->Props.StageId = consumer.Id();
+        const auto connect = [&](IOperator& parent, ui32 index) {
+            const auto& source = graph.AddStage();
+            parent.GetChild(index)->Props.StageId = source.Id();
+            f.Props.BindStageInput(parent, index, graph.Connect(source, consumer, MakeIntrusive<TMapConnection>(0)));
+        };
+        connect(*filter, 0);
+        connect(*op, 1);
+        connect(*op, 2);
+        filter->ComputeMetadata(f.RboCtx, f.Props);
+        op->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(op->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+        left->Props.Metadata->ShuffledByColumns.reset();
+        filter->ComputeMetadata(f.RboCtx, f.Props);
+        op->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!op->Props.Metadata->ShuffledByColumns);
+    }
+
+    Y_UNIT_TEST(DistinctMetadataFollowsStageConnection) {
+        NTests::TIdTestContext f;
+        f.Config->OptShuffleElimination = false;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto read = f.Read({a, b});
+        read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};
+        TAggregationIUs traits;
+        traits.Add(x, TOpAggregationTraits{a, "distinct"});
+        traits.Add(y, TOpAggregationTraits{b, "distinct"});
+        auto aggregate = MakeIntrusive<TOpAggregate>(read, std::move(traits), TOrderedIUs<>{a, b}, EOpPhase::Final, true, f.Pos);
+        auto& graph = f.Props.StageGraph;
+        const auto& producer = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        aggregate->Props.StageId = consumer.Id();
+        auto& edge = graph.Connect(producer, consumer, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{b, a}, 0));
+        f.Props.BindStageInput(*aggregate, 0, edge);
+        const auto check = [&](TOrderedIUs<> expected) {
+            f.Props.ColumnLineage.Clear();
+            aggregate->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(aggregate->Props.Metadata->ShuffledByColumns == expected);
+        };
+        check({y, x});
+        edge.ReplaceConnection(MakeIntrusive<TMapConnection>(0));
+        check({x});
+        edge.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0));
+        check({});
+    }
+
+    Y_UNIT_TEST(ReverseBlockJoinPreservesRequestedShuffleOrder) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
+        auto relation = [&](const TString& name, TUnorderedIUs columns) {
+            return std::make_shared<NOpt::TRBORelOptimizerNode>(
+                TVector<TString>{name}, TOptimizerStatistics{}, f.Read(std::move(columns)));
+        };
+        auto plan = std::make_shared<TJoinOptimizerNode>(relation("L", {a, b}), relation("R", {x, y}),
+            TVector<TJoinColumn>{MakeCBOColumn("L", a), MakeCBOColumn("L", b)},
+            TVector<TJoinColumn>{MakeCBOColumn("R", x), MakeCBOColumn("R", y)},
+            EJoinKind::LeftJoin, EJoinAlgoType::ReverseBlockJoin, false, false);
+        plan->ShuffleLeftSideBy = plan->LeftJoinKeys;
+        plan->ShuffleRightSideBy = plan->RightJoinKeys;
+
+        // A parent join may rely on the requested order even if the scan offers the reverse.
+        auto join = CastOperator<TOpJoin>(ConvertOptimizedTree(plan, {}, f.Pos, f.ExprCtx, f.Props));
+        join->GetLeftInput()->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{b, a};
+        join->GetRightInput()->Props.Metadata.emplace();
+        const auto [left, right] = GetInputPartitioning(*join, true);
+        UNIT_ASSERT((left == TOrderedIUs<>{a, b}));
+        UNIT_ASSERT((right == TOrderedIUs<>{x, y}));
+    }
+
+    Y_UNIT_TEST(JoinPartitioningFromMetadata) {
+        NTests::TIdTestContext f;
+        f.Config->OptShuffleElimination = true;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Olap;
+        table.Metadata->PartitionedByColumns = {"b", "a"};
+
+        const auto a = f.Id("a"), b = f.Id("b"), c = f.Id("c");
+        const auto x = f.Id("a"), y = f.Id("b"), z = f.Id("c");
+        auto join = MakeIntrusive<TOpJoin>(f.Read({a, b, c}), f.Read({x, y, z}), f.Pos, "Inner",
+            TJoinIUs{{a, x}, {b, y}, {c, z}});
+        auto root = f.Root(join, {});
+        const auto check = [&](TOrderedIUs<> lhs, TOrderedIUs<> rhs) {
+            root->ComputePlanMetadata(f.RboCtx);
+            const auto [left, right] = GetInputPartitioning(*join, f.Config->GetEnableShuffleElimination());
+            UNIT_ASSERT(left == lhs && right == rhs);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == lhs);
+        };
+
+        // Preserve the storage order and subset, independently of predicate order.
+        check({b, a}, {y, x});
+        check({b, a}, {y, x});
+        join->JoinKeys = TJoinIUs{{a, y}, {b, x}, {c, z}};
+        check({b, a}, {x, y});
+        UNIT_ASSERT(!join->Props.JoinAlgo && !join->HasShuffleRequests());
+
+        // Empty CBO requests still have to match the current key pairs.
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join->LeftShuffleBy.emplace();
+        join->RightShuffleBy.emplace();
+        check({b, a}, {x, y});
+        join->JoinKeys = TJoinIUs{{a, x}, {b, y}, {c, z}};
+        check({b, a}, {y, x});
+
+        // CBO can preserve one side or request a different order on both.
+        join->RightShuffleBy = TOrderedIUs<>{y, x};
+        check({b, a}, {y, x});
+        UNIT_ASSERT(join->LeftShuffleBy->Items().empty());
+        join->LeftShuffleBy = TOrderedIUs<>{a, b};
+        join->RightShuffleBy = TOrderedIUs<>{x, y};
+        check({a, b}, {x, y});
+
+        // Copying physical properties onto a reordered join must not carry over the old requests.
+        auto swapped = join->WithInputs(join->GetRightInput(), join->GetLeftInput(), TJoinIUs{{x, a}, {y, b}, {z, c}});
+        swapped->Props = join->Props;
+        UNIT_ASSERT(!swapped->HasShuffleRequests());
+        swapped->ComputeMetadata(f.RboCtx, root->PlanProps);
+        UNIT_ASSERT((swapped->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{y, x}));
+    }
+
+    Y_UNIT_TEST(JoinShuffleReuseAfterCastsRequiresOrderedIds) {
+        auto check = [](TVector<TString> partition, bool reuse, bool useAlias = false, EDataSlot rightType = EDataSlot::Int16) {
+            NTests::TIdTestContext f;
+            auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+            table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+            table.Metadata->DoesExist = true;
+            table.Metadata->Kind = EKikimrTableKind::Olap;
+            table.Metadata->PartitionedByColumns = std::move(partition);
+            const auto a = f.Id("a"), b = f.Id("b"), alias = f.Id(), x = f.Id("x"), y = f.Id("y");
+            auto left = f.Copies(f.Read({a, b}), {{alias, a}});
+            auto right = f.Read({x, y});
+            auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{useAlias ? alias : a, x}, {b, y}});
+            join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+            join->LeftShuffleBy.emplace();
+            join->RightShuffleBy = TOrderedIUs<>{x, y};
+            auto root = f.Root(join, {});
+            f.SetType(*left);
+            auto& ctx = f.ExprCtx;
+            const auto* type = ctx.MakeType<TDataExprType>(rightType);
+            const TVector<const TItemExprType*> fields = {
+                ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(x), type),
+                ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(y), type)
+            };
+            right->Type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(fields));
+
+            TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
+            const auto lhs = join->LeftShuffleBy;
+            const auto rhs = join->RightShuffleBy;
+            UNIT_ASSERT(lhs && rhs);
+            UNIT_ASSERT_VALUES_EQUAL(lhs->Items().empty(), reuse);
+            root->ComputePlanMetadata(f.RboCtx);
+            UNIT_ASSERT(join->LeftShuffleBy == lhs && join->RightShuffleBy == rhs);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == (reuse ? left->Props.Metadata->ShuffledByColumns : lhs));
+        };
+        // Casting the right input preserves the left hash only on an exact match.
+        check({"a", "b"}, true);
+        check({"b", "a"}, false);
+        check({"a"}, false);
+        check({}, false);
+        // Only a type-preserving path can rely on CBO's inferred alias equivalence.
+        check({"a", "b"}, false, true);
+        check({"a", "b"}, true, true, EDataSlot::Int32);
+    }
+
+    Y_UNIT_TEST(ShuffleReuseAcrossMixedBroadcasts) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Olap;
+        table.Metadata->PartitionedByColumns = {"a"};
+        const auto a = f.Id("a"), b = f.Id(), c = f.Id(), d = f.Id(), e = f.Id();
+        auto ab = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, "Inner", TJoinIUs{{a, b}});
+        auto abc = MakeIntrusive<TOpJoin>(ab, f.Read({c}), f.Pos, "Inner", TJoinIUs{{b, c}});
+        auto join = MakeIntrusive<TOpJoin>(abc, f.Read({d}), f.Pos, "Inner", TJoinIUs{{c, d}});
+        auto map = f.Copies(join, {{f.Id(), a}});
+        auto parent = MakeIntrusive<TOpJoin>(map, f.Read({e}), f.Pos, "Inner", TJoinIUs{{c, e}});
+        ab->Props.JoinAlgo = abc->Props.JoinAlgo = EJoinAlgoType::MapJoin;
+        join->Props.JoinAlgo = parent->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join->LeftShuffleBy.emplace();
+        join->RightShuffleBy = TOrderedIUs<>{d};
+        parent->LeftShuffleBy.emplace();
+        parent->RightShuffleBy = TOrderedIUs<>{e};
+        auto root = f.Root(parent, {});
+
+        // Equal Double representations of a and c do not imply equal Int64 values.
+        for (const auto& item : *root) {
+            auto& op = *item.Current;
+            TVector<const TItemExprType*> fields;
+            for (auto id : op.GetOutputIUs()) {
+                auto type = f.ExprCtx.MakeType<TDataExprType>(id == b ? EDataSlot::Double : EDataSlot::Int64);
+                fields.push_back(f.ExprCtx.MakeType<TItemExprType>(f.ExprCtx.GetIndexAsString(id), type));
+            }
+            op.Type = f.ExprCtx.MakeType<TListExprType>(f.ExprCtx.MakeType<TStructExprType>(fields));
+        }
+        TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
+        UNIT_ASSERT(join->LeftShuffleBy == TOrderedIUs<>{c});
+        UNIT_ASSERT(join->RightShuffleBy == TOrderedIUs<>{d});
+        // The parent can reuse the corrected hash through the intervening Map.
+        UNIT_ASSERT(parent->LeftShuffleBy == TOrderedIUs<>{});
+        root->ComputePlanMetadata(f.RboCtx);
+        UNIT_ASSERT(abc->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{a});
+        UNIT_ASSERT(parent->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{c});
+    }
+
+    Y_UNIT_TEST(LimitZeroInputTypeAnnotation) {
+        NTests::TIdTestContext f;
+        auto annotator = NYql::CreateTypeAnnotationTransformer(
+            NYql::CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
+        TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, ctx);
+
+        const auto& rows = CastOperator<TOpEmptySource>(*root->GetInput()).Input;
+        UNIT_ASSERT(rows && !rows->GetTypeAnn());
+        UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(rows->GetTypeAnn());
+        UNIT_ASSERT(rows->Head().GetTypeAnn());
+    }
+
+    Y_UNIT_TEST(LimitZeroCardinality) {
+        NTests::TIdTestContext f;
+        const auto zero = MakeConstant("Uint32", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, f.RboCtx);
+
+        const auto check = [&](const TIntrusivePtr<IOperator>& source, ELogicalCardinality card, double rows) {
+            UNIT_ASSERT(source->Kind == EOperator::EmptySource);
+            source->ComputeMetadata(f.RboCtx, root->PlanProps);
+            source->ComputeStatistics(f.RboCtx, root->PlanProps);
+            AssertLogicalCardinality(source->Props.Metadata->LogicalCard, card);
+            UNIT_ASSERT_VALUES_EQUAL(source->Props.Statistics->ERows, rows);
+            UNIT_ASSERT_VALUES_EQUAL(source->Props.Statistics->EBytes, rows);
+        };
+        check(root->GetInput(), ELogicalCardinality::Zero, 0);
+        check(MakeIntrusive<TOpEmptySource>(f.Pos), ELogicalCardinality::One, 1);
+        auto parameter = f.ExprCtx.NewCallable(f.Pos, "Parameter", {f.ExprCtx.NewAtom(f.Pos, "$rows")});
+        check(MakeIntrusive<TOpEmptySource>(f.Pos, parameter), ELogicalCardinality::ZeroOrMore, 1);
+    }
+
+    Y_UNIT_TEST(LimitZeroOnPrimaryReplicateOutput) {
+        NTests::TIdTestContext f;
+        const auto value = f.Id("value"), output = f.Id();
+        const auto* field = f.ExprCtx.MakeType<TItemExprType>("value", f.ExprCtx.MakeType<TDataExprType>(EDataSlot::Int32));
+        const auto* row = f.ExprCtx.MakeType<TStructExprType>(TVector<const TItemExprType*>{field});
+        auto parameter = f.ExprCtx.NewCallable(f.Pos, "Parameter", {f.ExprCtx.NewAtom(f.Pos, "$rows")});
+        parameter->SetTypeAnn(f.ExprCtx.MakeType<TListExprType>(row));
+        auto input = MakeIntrusive<TOpEmptySource>(f.Pos, parameter, TUnorderedIUs{value});
+        auto hub = TReplicate::Create(input, f.Pos, f.Props.InfoUnitRegistry);
+        auto first = hub->AddOutput(), second = hub->AddOutput();
+        const auto other = second->GetRebindings().At(value);
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(first, f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(f.Union(limit, second, {{output, value, other}}), {{output, "result"}});
+
+        EliminateZeroLimits(*root, f.RboCtx);
+        TGlobalInliningStage("Inline copies").RunStage(*root, f.RboCtx);
+        NTests::AssertIdInvariants(*root, root->PlanProps);
+        const auto& merge = CastOperator<TOpUnionAll>(*root->GetInput());
+        UNIT_ASSERT(merge.GetInput(1) == input);
+        UNIT_ASSERT_VALUES_EQUAL(merge.GetColumns().At(output).Inputs[1], value);
+    }
+
+    Y_UNIT_TEST(LimitZeroPreservesEffectfulOffset) {
+        NTests::TIdTestContext f;
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        const auto offset = f.Constant();
+        offset.GetExpressionBody()->SetSideEffects(NYql::ESideEffects::General);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, offset, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, f.RboCtx);
+        UNIT_ASSERT(root->GetInput() == limit);
     }
 
     Y_UNIT_TEST(LogicalCardinalityLimits) {
@@ -608,13 +1127,32 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(f.Constant().IsLiteralOne());
         const auto maxCount = MakeConstant("Uint64", "18446744073709551615", f.Pos, &f.ExprCtx);
         UNIT_ASSERT_VALUES_EQUAL(*maxCount.GetUnsignedLiteral(), Max<ui64>());
-        auto input = f.Read({});
-        TOpLimit limit(input, f.Pos, f.Constant(), EOpPhase::Undefined);
-        TOpSort top(input, f.Pos, TSortIUs{}, f.Constant());
-        limit.ComputeMetadata(f.RboCtx, f.Props);
-        top.ComputeMetadata(f.RboCtx, f.Props);
-        UNIT_ASSERT(!limit.Props.Metadata);
-        UNIT_ASSERT(!top.Props.Metadata);
+    }
+
+    Y_UNIT_TEST(CtasReadPropagatesMetadataWithoutTableStatistics) {
+        NTests::TIdTestContext f;
+        const auto key = f.Id("key");
+        auto read = f.Read({key});
+        read->TableCallable = NNodes::Build<NNodes::TKqpTable>(f.ExprCtx, f.Pos)
+            .Path().Build("/Root/pending").PathId().Build("")
+            .SysView().Build("").Version().Build("0").Done().Ptr();
+        // Recomputing must discard facts from a previous pass.
+        read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{key};
+        read->Props.Statistics.emplace();
+        read->Props.Cost = 1.0;
+        auto limit = MakeIntrusive<TOpLimit>(read, f.Pos, f.Constant(), EOpPhase::Undefined);
+        auto top = MakeIntrusive<TOpSort>(limit, f.Pos, TSortIUs{}, f.Constant());
+        auto root = f.Root(top, {{key, "key"}});
+
+        root->ComputePlanMetadata(f.RboCtx);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Metadata->ColumnsCount, 1);
+        UNIT_ASSERT(!read->Props.Metadata->ShuffledByColumns);
+        UNIT_ASSERT(limit->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+        UNIT_ASSERT(top->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{});
+
+        root->ComputePlanStatistics(f.RboCtx);
+        UNIT_ASSERT(!top->Props.Statistics);
+        UNIT_ASSERT(!top->Props.Cost);
     }
 
     Y_UNIT_TEST(LogicalCardinalityLimitBoundsContainConcreteResults) {
@@ -734,6 +1272,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(LogicalCardinalityScalarSubqueryLimitKeepsOuterRow) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
         appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -762,6 +1301,70 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ReadStatisticsUseDefaultsForZeroTableEstimates, ColumnStore) {
+        struct TCase {
+            ui64 Rows;
+            ui64 Bytes;
+            double ExpectedRows;
+            double ExpectedBytes;
+        };
+        const TCase cases[] = {
+            {0, 0, 1000, 100000},
+            {0, 4000, 1000, 100000},
+            {10, 0, 1000, 100000},
+            {10, 4000, 10, 4000},
+            {1, 1, 1, 1},
+        };
+        for (const auto& test : cases) {
+            NTests::TIdTestContext f;
+            auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+            table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+            table.Metadata->DoesExist = true;
+            table.Metadata->Kind = ColumnStore ? EKikimrTableKind::Olap : EKikimrTableKind::Datashard;
+            table.Metadata->RecordsCount = test.Rows;
+            table.Metadata->DataSize = test.Bytes;
+            table.Metadata->Columns["key"].Id = 1;
+            auto read = f.Read({f.Id("key")});
+            read->ComputeMetadata(f.RboCtx, f.Props);
+            read->ComputeStatistics(f.RboCtx, f.Props);
+
+            UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, test.ExpectedRows);
+            UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, test.ExpectedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(table.Metadata->RecordsCount, test.Rows);
+            UNIT_ASSERT_VALUES_EQUAL(table.Metadata->DataSize, test.Bytes);
+        }
+    }
+
+    Y_UNIT_TEST(ReadStatisticsDefaultsBeforeAdjustments) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Datashard;
+        table.Metadata->RecordsCount = 0;
+        table.Metadata->DataSize = 0;
+        table.Metadata->Columns["key"].Id = 1;
+        table.Metadata->Columns["value"].Id = 2;
+        auto read = f.Read({f.Id("key")});
+        read->ComputeMetadata(f.RboCtx, f.Props);
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 1000);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 50000);
+
+        read->OriginalPredicate = TExpression(f.ExprCtx.NewLambda(f.Pos,
+            f.ExprCtx.NewArguments(f.Pos, {f.ExprCtx.NewArgument(f.Pos, "row")}),
+            f.ExprCtx.NewCallable(f.Pos, "Bool", {f.ExprCtx.NewAtom(f.Pos, "false")})), &f.ExprCtx, &f.Props);
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 0);
+
+        read->OriginalPredicate.reset();
+        f.Config->OptOverrideStatistics = R"({"/Root/table": {"n_rows": 0, "byte_size": 84}})";
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 42);
     }
 
     Y_UNIT_TEST(GlobalAggregateStatisticsEstimateOneRow) {
@@ -869,7 +1472,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(lineage.GetAliases(second->Props.Metadata->HintRelations) == TVector<TString>{"_aggregate"});
     }
 
-    Y_UNIT_TEST(CopiesAndReplicatePortsTranslateSourceStatisticsEligibility) {
+    Y_UNIT_TEST(CopiesAndReplicateOutputsTranslateSourceStatisticsEligibility) {
         NTests::TIdTestContext f;
         const auto source = f.Id(), copy = f.Id();
         auto read = f.Read({source});
@@ -1000,6 +1603,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST_TWIN(ColumnStatistics, ColumnStore) {
         auto enableNewRbo = [](Tests::TServerSettings& settings) {
             settings.AppConfig->MutableTableServiceConfig()->SetEnableNewRBO(true);
+            settings.AppConfig->MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             // Fallback is enabled, because analyze uses UDAF which are not supported in NEW RBO.
             settings.AppConfig->MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
             settings.AppConfig->MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
@@ -1067,6 +1671,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(AggregateKeyColumnsNotLeakedToInputMap) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1113,6 +1718,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(MapAliasCleanupComplexQuery) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());

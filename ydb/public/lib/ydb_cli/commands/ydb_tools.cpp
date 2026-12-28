@@ -97,6 +97,9 @@ void TCommandDump::ExtractParams(TConfig& config) {
 }
 
 int TCommandDump::Run(TConfig& config) {
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Backup commands require an absolute database path.";
+    }
     NDump::TDumpSettings::EConsistencyLevel consistencyLevel;
     if (!TryFromString<NDump::TDumpSettings::EConsistencyLevel>(ConsistencyLevel, consistencyLevel)) {
         throw yexception() << "Incorrect consistency level."
@@ -247,6 +250,9 @@ void TCommandRestore::ExtractParams(TConfig& config) {
 }
 
 int TCommandRestore::Run(TConfig& config) {
+    if (!config.Database.empty() && !config.Database.StartsWith('/')) {
+        throw TMisuseException() << "Backup commands require an absolute database path.";
+    }
     auto settings = NDump::TRestoreSettings()
         .DryRun(IsDryRun)
         .RestoreData(RestoreData)

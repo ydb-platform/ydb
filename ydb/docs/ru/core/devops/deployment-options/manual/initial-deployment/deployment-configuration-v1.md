@@ -665,9 +665,9 @@ sudo -u ydb test -r /opt/ydb/certs/web.pem
 - Вручную
 
   Запустите сервис хранения данных {{ ydb-short-name }} на каждом статическом узле кластера. Поочередно выполните команды ниже. Не вставляйте все строки разом вместе с `sudo su - ydb` — иначе следующие команды могут выполниться не от пользователя `ydb`.
-  
+
   После шага 1 дождитесь приглашения `ydb@...$`.
-  
+
   На шаге 4 дождитесь вывода `ydbd` в этом же терминале.
 
   1. Переключитесь на пользователя `ydb`:
@@ -688,7 +688,7 @@ sudo -u ydb test -r /opt/ydb/certs/web.pem
      export LD_LIBRARY_PATH=/opt/ydb/lib
      ```
 
-  4. Запустите статический узел:
+  4. Запустите статический узел командой [`ydbd server`](../../../../reference/ydbd/server.md):
 
      ```bash
      /opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp --yaml-config /opt/ydb/cfg/config.yaml --grpcs-port 2135 --ic-port 19001 --mon-port 8765 --mon-cert /opt/ydb/certs/web.pem --node static

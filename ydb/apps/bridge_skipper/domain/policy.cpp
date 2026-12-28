@@ -196,22 +196,22 @@ TDecision Decide(
     const bool sameGeneration = confirmations.Generation == view.Generation;
     std::set<TString> down;
     std::set<TString> unknown;
-    bool confirming = false;
+    std::set<TString> unconfirmed;
     for (const auto& pile : health.Participating) {
         const auto verdict = PileVerdict(health, pile).Verdict;
         if (IsDown(verdict)) {
             down.insert(pile);
             if (!sameGeneration || !confirmations.IsConfirmed(pile, confirmDuration)) {
-                confirming = true;
+                unconfirmed.insert(pile);
             }
         } else if (verdict != EPileVerdict::Healthy && verdict != EPileVerdict::Replicating) {
             unknown.insert(pile);
         }
     }
-    if (confirming) {
+    if (!unconfirmed.empty()) {
         TDecision decision;
         decision.Kind = EDecisionKind::Confirming;
-        decision.Reason = "CONFIRMING: " + PileList(down);
+        decision.Reason = "CONFIRMING: " + PileList(unconfirmed);
         return decision;
     }
     if (down.empty()) {

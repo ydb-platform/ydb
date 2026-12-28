@@ -93,21 +93,21 @@ Y_UNIT_TEST_SUITE(THostMaskTest)
 
     Y_UNIT_TEST(ShouldDoLogicalOps)
     {
-        auto first = THostMask::MakeOne(0).Include(THostMask::MakeOne(1));
-        auto second = THostMask::MakeOne(1).Include(THostMask::MakeOne(2));
+        auto first = THostMask::MakeOne(0).Union(THostMask::MakeOne(1));
+        auto second = THostMask::MakeOne(1).Union(THostMask::MakeOne(2));
 
         UNIT_ASSERT_VALUES_EQUAL(1u, first.LogicalAnd(second).Count());
         UNIT_ASSERT(first.LogicalAnd(second).Get(1));
 
-        UNIT_ASSERT_VALUES_EQUAL(3u, first.Include(second).Count());
+        UNIT_ASSERT_VALUES_EQUAL(3u, first.Union(second).Count());
         UNIT_ASSERT_VALUES_EQUAL(1u, first.Exclude(second).Count());
         UNIT_ASSERT(first.Exclude(second).Get(0));
     }
 
     Y_UNIT_TEST(ShouldIterateAscending)
     {
-        auto mask = THostMask::MakeOne(5).Include(
-            THostMask::MakeOne(0).Include(THostMask::MakeOne(2)));
+        auto mask = THostMask::MakeOne(5).Union(
+            THostMask::MakeOne(0).Union(THostMask::MakeOne(2)));
 
         TVector<THostIndex> seen;
         for (auto host: mask) {
@@ -124,7 +124,7 @@ Y_UNIT_TEST_SUITE(THostMaskTest)
         UNIT_ASSERT(!THostMask::MakeEmpty().First().has_value());
         UNIT_ASSERT_VALUES_EQUAL(
             3u,
-            *THostMask::MakeOne(7).Include(THostMask::MakeOne(3)).First());
+            *THostMask::MakeOne(7).Union(THostMask::MakeOne(3)).First());
     }
 
     Y_UNIT_TEST(ShouldCompareHostRoutesLexicographically)
@@ -157,6 +157,26 @@ Y_UNIT_TEST_SUITE(THostMaskTest)
         UNIT_ASSERT_VALUES_EQUAL(0u, keys[1].SourceHostIndex);
         UNIT_ASSERT_VALUES_EQUAL(5u, keys[1].DestinationHostIndex);
         UNIT_ASSERT_VALUES_EQUAL(1u, keys[2].SourceHostIndex);
+    }
+
+    Y_UNIT_TEST(ShouldFilterWriteHostsState)
+    {
+        const auto h0 = THostMask::MakeOne(THostIndex{0});
+        const auto h1 = THostMask::MakeOne(THostIndex{1});
+        const auto h2 = THostMask::MakeOne(THostIndex{2});
+        const auto h3 = THostMask::MakeOne(THostIndex{3});
+        // Every mask has a host inside the filter and a host outside.
+        const TWriteHostsState state{
+            .Requested = h0.Union(h1).Union(h2).Union(h3),
+            .WithCopy = h0.Union(h1).Union(h2),
+            .Confirmed = h0.Union(h2),
+            .Uncertain = h1.Union(h3)};
+
+        const auto filtered = state.Filter(h1.Union(h2));
+        UNIT_ASSERT_EQUAL(h1.Union(h2), filtered.Requested);
+        UNIT_ASSERT_EQUAL(h1.Union(h2), filtered.WithCopy);
+        UNIT_ASSERT_EQUAL(h2, filtered.Confirmed);
+        UNIT_ASSERT_EQUAL(h1, filtered.Uncertain);
     }
 }
 

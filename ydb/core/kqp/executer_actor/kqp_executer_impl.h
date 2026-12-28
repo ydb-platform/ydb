@@ -177,7 +177,7 @@ public:
         if (BatchOperationSettings) {
             TasksGraph.GetMeta().MaxBatchSize = BatchOperationSettings->MaxBatchSize;
         }
-        ResponseEv = std::make_unique<TEvKqpExecuter::TEvTxResponse>(Request.TxAlloc, ExecType);
+        ResponseEv = NActors::MakeEventUnique<TEvKqpExecuter::TEvTxResponse>(Request.TxAlloc, ExecType);
         ResponseEv->Orbit = std::move(Request.Orbit);
         Stats = std::make_unique<TQueryExecutionStats>(Request.StatsMode, &TasksGraph,
             ResponseEv->Record.MutableResponse()->MutableResult()->MutableStats(), executerConfig.TableServiceConfig.GetQueryDeadlockTimeoutMs(),
@@ -853,7 +853,7 @@ protected:
                         Stats->ExportExecStats(execStats);
                         for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                             const auto& tx = Request.Transactions[txId].Body;
-                            auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
+                            auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled, Stats->GetColumnResolverFactory());
                             execStats.AddTxPlansWithStats(planWithStats);
                         }
                         this->Send(Target, progress.Release());
@@ -873,7 +873,7 @@ protected:
                 const auto now = TActivationContext::Monotonic();
                 if (!LastCurrentQueryStatsReport || *LastCurrentQueryStatsReport + GetUserRequestContext()->CurrentQueryStatsInterval <= now) {
                     LastCurrentQueryStatsReport = now;
-                    this->Send(Target, new TEvKqpExecuter::TEvCurrentExecutionStats(Stats->TakeCurrentStats()));
+                    this->Send(Target, NActors::NewEvent<TEvKqpExecuter::TEvCurrentExecutionStats>(Stats->TakeCurrentStats()));
                 }
             }
             ProcessStreamingQueryCounters();
@@ -964,6 +964,13 @@ protected:
         }
     }
 
+    void HandleCsScanStats(TEvKqp::TEvSendCsScanStats::TPtr& ev) {
+        auto& record = ev->Get()->Record;
+        if (record.HasStageId() && record.HasStats()) {
+            Stats->AddCsScanStats(record.GetStageId(), std::move(*record.MutableStats()));
+        }
+    }
+
     void HandleHttpInfo(NMon::TEvHttpInfo::TPtr& ev) {
 
         TStringStream str;
@@ -983,7 +990,7 @@ protected:
                 // parses the tx plan with throwing accessors, and the loader
                 // rejects plans it does not understand.
                 try {
-                    auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
+                    auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled, Stats->GetColumnResolverFactory());
 
                     NJson::TJsonReaderConfig jsonConfig;
                     NJson::TJsonValue jsonNode;
@@ -999,7 +1006,7 @@ protected:
                 str << viz.PrintSvgSafe() << Endl;
             }
 
-            this->Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+            this->Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             return;
         }
 
@@ -1028,8 +1035,8 @@ protected:
                     TABLEBODY() {
                         for (const auto& [stageId, stageStat] : Stats->StageStats) {
                             TABLER() {
-                                TABLED() {str << stageId.TxId;}
-                                TABLED() {str << stageId.StageId;}
+                                TABLED() {str << stageStat.StageId.TxId;}
+                                TABLED() {str << stageId;}
                                 TABLED() {str << stageStat.Task2Index.size();}
                                 TABLED() {str << stageStat.FinishedCount;}
                                 TABLED() {str << stageStat.IsDeadlocked(60'000'000);}
@@ -1081,7 +1088,7 @@ protected:
             }
         }
 
-        this->Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        this->Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     STATEFN(ReadyState) {
@@ -1116,11 +1123,11 @@ protected:
         if (IsSchedulable()) {
             const auto schedulerServiceId = MakeKqpSchedulerServiceId(SelfId().NodeId());
 
-            auto addQueryEvent = MakeHolder<NScheduler::TEvAddQuery>();
+            auto addQueryEvent = NActors::MakeEventUnique<NScheduler::TEvAddQuery>();
             addQueryEvent->DatabaseId = databaseId;
             addQueryEvent->PoolId = poolId;
             addQueryEvent->QueryId = TxId;
-            this->Send(schedulerServiceId, addQueryEvent.Release(), 0, TxId);
+            this->Send(schedulerServiceId, addQueryEvent.release(), 0, TxId);
 
             Query = (co_await ActorWaitForEvent<NScheduler::TEvQueryResponse>(TxId))->Get()->Query; // TODO: Y_DEFER
         }
@@ -1232,8 +1239,7 @@ protected:
 
     void InvalidateNode(ui64 node) {
         for (auto tablet : TasksGraph.GetMeta().ShardsOnNode[node]) {
-            auto ev = MakeHolder<TEvPipeCache::TEvForcePipeReconnect>(tablet);
-            this->Send(MakePipePerNodeCacheID(false), ev.Release());
+            this->Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvForcePipeReconnect>(tablet));
         }
     }
 
@@ -1282,8 +1288,14 @@ protected:
     }
 
     void HandleRetry(typename TEvPrivate::TEvRetry::TPtr& ev) {
-        if (Planner && Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target)) {
-            return;
+        if (Planner) {
+            auto [sent, error] = Planner->SendStartKqpTasksRequest(ev->Get()->RequestId, ev->Get()->Target);
+            if (sent) {
+                return;
+            }
+            if (error) {
+                return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+            }
         }
         const ui32 nodeId = ev->Get()->Target.NodeId();
         InvalidateNode(nodeId);
@@ -1385,7 +1397,11 @@ protected:
                     auto localNode = MakeKqpNodeServiceID(SelfId().NodeId());
 
                     // changes requests nodeId when redirect tasks on local node: used to check on disconnected
-                    if (!Planner->SendStartKqpTasksRequest(requestId, localNode, true)) {
+                    auto [sent, error] = Planner->SendStartKqpTasksRequest(requestId, localNode, true);
+                    if (!sent) {
+                        if (error) {
+                            return HandleAbortExecution(error->Record.GetStatusCode(), error->GetIssues(), false);
+                        }
                         ReplyErrorAndDie(Ydb::StatusIds::UNAVAILABLE,
                             MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE,
                                 "Compute node is unavailable"));
@@ -1877,7 +1893,8 @@ protected:
                     response.MutableResult()->MutableStats()->ClearTxPlansWithStats();
                     for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                         const auto& tx = Request.Transactions[txId].Body;
-                        auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), response.GetResult().GetStats(), NewRboEnabled);
+                        auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), response.GetResult().GetStats(), NewRboEnabled,
+                                                                 Stats->GetColumnResolverFactory());
                         jsonSize += planWithStats.size();
                         response.MutableResult()->MutableStats()->AddTxPlansWithStats(planWithStats);
                     }
@@ -1957,9 +1974,9 @@ protected:
         this->Send(Target, ResponseEv.release());
 
         if (IsSchedulable()) {
-            auto removeQueryEvent = MakeHolder<NScheduler::TEvRemoveQuery>();
+            auto removeQueryEvent = NActors::MakeEventUnique<NScheduler::TEvRemoveQuery>();
             removeQueryEvent->QueryId = TxId;
-            this->Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), removeQueryEvent.Release());
+            this->Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), removeQueryEvent.release());
         }
 
         for (auto channelPair: ResultChannelProxies) {

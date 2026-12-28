@@ -1,6 +1,32 @@
+import time
+
+import ydb
+
 from ydb.tests.sql.lib.test_query import Query
 
 from ydb.tests.datashard.lib.types_of_variables import cleanup_type_name, format_sql_value
+
+
+def wait_for_index(query, timeout_seconds=60, stop_event=None):
+    """Retry a read while a newly built index is being published. Return None if stopped."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return None
+        try:
+            return query()
+        except ydb.issues.Error as error:
+            message = str(error)
+            if not (
+                "No global indexes for table" in message
+                or "Required global index not found" in message
+                or ("Requested index:" in message and "is not ready to use" in message)
+            ) or time.monotonic() >= deadline:
+                raise
+        if stop_event is None:
+            time.sleep(1)
+        else:
+            stop_event.wait(1)
 
 
 class BinaryStringConverter:

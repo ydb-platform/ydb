@@ -49,7 +49,7 @@ Y_UNIT_TEST_SUITE(BlobStorageRetroTracing) {
             TString data = MakeData(1_MB);
             TLogoBlobID blobId(1, 1, 1, 1, data.size(), 123);
             Env->Runtime->WrapInActorContext(Edge, [&] {
-                SendToBSProxy(Edge, GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()),
+                SendToBSProxy(Edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max()),
                         0, NWilson::TTraceId::NewTraceId(verbosity, ttl, true));
             });
             auto res = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(Edge, false, TInstant::Max());
@@ -88,7 +88,7 @@ Y_UNIT_TEST_SUITE(BlobStorageRetroTracing) {
             TString data = MakeData(1_MB);
             TLogoBlobID blobId(1, 1, 1, 1, data.size(), cookie);
             Env->Runtime->WrapInActorContext(Edge, [&] {
-                SendToBSProxy(Edge, GroupId, new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()), 0);
+                SendToBSProxy(Edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max()), 0);
             });
             auto res = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(Edge, false, TInstant::Max());
             UNIT_ASSERT(res);
@@ -148,7 +148,7 @@ Y_UNIT_TEST_SUITE(BlobStorageRetroTracing) {
                         NWilson::EFlags::AUTO_END);
                 span.GetRetroSpanPtr()->SetName("TestDistributedSpan");
             }
-            Send(EdgeActorId, new NActors::TEvents::TEvGone);
+            Send(EdgeActorId, NActors::NewEvent<NActors::TEvents::TEvGone>());
             PassAway();
         }
 
@@ -261,7 +261,7 @@ Y_UNIT_TEST_SUITE(BlobStorageRetroTracing) {
         TLogoBlobID blobId(1, 1, 1, 1, data.size(), 1);
         ctx.Env->Runtime->WrapInActorContext(ctx.Edge, [&] {
             SendToBSProxy(ctx.Edge, ctx.GroupId,
-                    new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max()), 0);
+                    NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max()), 0);
         });
         auto res = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(ctx.Edge, false, TInstant::Max());
         UNIT_ASSERT(res);

@@ -9,6 +9,21 @@ namespace NHive {
 class TTxUpdateTabletMetrics : public TTransactionBase<THive> {
     TEvHive::TEvTabletMetrics::TPtr Event;
     TAutoPtr<TEvLocal::TEvTabletMetricsAck> Reply;
+
+    static bool HasOnlyNamedResources(const NKikimrTabletBase::TMetrics& metrics,
+                                      std::vector<const google::protobuf::FieldDescriptor*>& fields) {
+        if (!metrics.NamedResourcesSize() || metrics.HasCPU() || metrics.HasMemory() || metrics.HasNetwork()) {
+            return false;
+        }
+        // A present zero, an unknown field, or any future metric still requires a heartbeat.
+        const auto* reflection = metrics.GetReflection();
+        if (!reflection->GetUnknownFields(metrics).empty()) {
+            return false;
+        }
+        reflection->ListFields(metrics, &fields);
+        return fields.size() == 1;
+    }
+
 public:
     TTxUpdateTabletMetrics(TEvHive::TEvTabletMetrics::TPtr& ev, THive* hive)
         : TBase(hive)
@@ -28,6 +43,7 @@ public:
             // Validate tablet metrics against the limits advertised in this batch.
             node->UpdateResourceMaximum(record.GetResourceMaximum());
         }
+        std::vector<const google::protobuf::FieldDescriptor*> fields;
         for (const auto& metrics : record.GetTabletMetrics()) {
             TTabletId tabletId = metrics.GetTabletID();
             TFollowerId followerId = metrics.GetFollowerID();
@@ -36,21 +52,18 @@ public:
             if (tablet != nullptr && metrics.HasResourceUsage()) {
                 const NKikimrTabletBase::TMetrics* resourceUsage = &metrics.GetResourceUsage();
                 NKikimrTabletBase::TMetrics withoutNamed;
-                if (resourceUsage->NamedResourcesSize() > 0) {
+                if (resourceUsage->NamedResourcesSize() && (!tablet->Node || tablet->Node->Id != nodeId)) {
+                    // A late report from the previous node must not replace the new node's estimate.
+                    YDB_LOG_DEBUG("THive::TTxUpdateTabletMetrics::Execute ignoring named resources from another node",
+                        {"logPrefix", GetLogPrefix()},
+                        {"tablet", tablet->ToString()},
+                        {"nodeId", nodeId});
                     withoutNamed = *resourceUsage;
                     withoutNamed.ClearNamedResources();
-                    if (tablet->Node == nullptr || tablet->Node->Id != nodeId) {
-                        // e.g. a late report from the previous node of a moved tablet: it would replace
-                        // the estimate on the new node with a value which nobody would ever change
-                        YDB_LOG_DEBUG("THive::TTxUpdateTabletMetrics::Execute ignoring named resources from another node",
-                            {"logPrefix", GetLogPrefix()},
-                            {"tablet", tablet->ToString()},
-                            {"nodeId", nodeId});
-                        resourceUsage = &withoutNamed;
-                    }
+                    resourceUsage = &withoutNamed;
                 }
-                const bool onlyNamed = resourceUsage->NamedResourcesSize() > 0 && withoutNamed.ByteSizeLong() == 0;
-                const auto namedBefore = tablet->GetResourceValues().NamedResources;
+                const bool onlyNamed = HasOnlyNamedResources(*resourceUsage, fields);
+                const auto namedBefore = onlyNamed ? tablet->GetResourceValues().NamedResources : TNamedResourceValues{};
                 tablet->UpdateResourceUsage(*resourceUsage);
                 // a periodic resend of named resources by local, which changed nothing, is not persisted
                 const bool unchangedResend = onlyNamed && tablet->GetResourceValues().NamedResources == namedBefore;

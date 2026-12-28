@@ -31,6 +31,9 @@ struct TChaosLeasePingOptions
     : public TTimeoutOptions
 {
     bool PingAncestors = false;
+
+    //! Internal routing hint. RPC proxy sets it according to its dynamic config.
+    bool UseChaosCache = false;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

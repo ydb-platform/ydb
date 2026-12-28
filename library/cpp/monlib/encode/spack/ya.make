@@ -3,7 +3,6 @@ LIBRARY()
 SRCS(
     spack_v1_decoder.cpp
     spack_v1_encoder.cpp
-    varint.cpp
     compression.cpp
 )
 

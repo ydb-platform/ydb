@@ -63,8 +63,8 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
         }
     }
 
-    size_t plannedCount = 0;
-    if (step > Self->LastPlannedStep) {
+    const ui64 lastPlannedStep = Self->SnapshotOrdering.GetLastPlannedSnapshot().GetPlanStep();
+    if (step > lastPlannedStep) {
         ui64 lastTxId = 0;
         for (ui64 txId : txIds) {
             Y_ABORT_UNLESS(lastTxId < txId, "Transactions must be sorted and unique");
@@ -88,25 +88,22 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
                         {"tabletId", Self->TabletID()});
                     break;
                 }
-                case TTxController::EPlanResult::Planned: {
-                    ++plannedCount;
+                case TTxController::EPlanResult::Planned:
                     break;
-                }
             }
             lastTxId = txId;
         }
-        Self->LastPlannedStep = step;
-        Self->LastPlannedTxId = lastTxId;
-        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, Self->LastPlannedStep);
-        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, Self->LastPlannedTxId);
-        Self->RescheduleWaitingReads();
+        Self->SnapshotOrdering.SetLastPlannedSnapshot({ step, lastTxId });
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, step);
+        Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, lastTxId);
+        Self->OnPlanStepAdvanced(ctx);
     } else {
         YDB_LOG_ERROR("Ignore old txIds for step with known last planned step",
             {"step", "plan"},
             {"tabletTxNo", TabletTxNo},
             {"txIds", JoinStrings(txIds.begin(), txIds.end(), ", ")},
             {"step", step},
-            {"lastPlannedStep", Self->LastPlannedStep},
+            {"lastPlannedStep", lastPlannedStep},
             {"tabletId", Self->TabletID()});
     }
 
@@ -114,7 +111,7 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
 
     Self->Counters.GetTabletCounters()->IncCounter(COUNTER_PLAN_STEP_ACCEPTED);
 
-    if (plannedCount > 0 || Self->ProgressTxController->HaveOutdatedTxs()) {
+    if (Self->ProgressTxController->GetNextTxToExecute() || Self->ProgressTxController->HaveOutdatedTxs()) {
         Self->EnqueueProgressTx(ctx);
     }
     return true;

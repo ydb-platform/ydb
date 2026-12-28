@@ -1,23 +1,50 @@
 #include "constructor.h"
 
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/blobs_reader/actor.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/conveyor/usage/service.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
 void TBlobsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    auto task = std::make_shared<TBlobsFetcherTask>(ReadActions, std::move(sourceLease), Step, TaskCustomer);
+    sourceLease->GetSource().StartStepWait(Step.GetCurrentStep());
+    auto task = std::make_shared<TBlobsFetcherTask>(ReadActions, std::move(sourceLease), std::move(Step), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
 
 void TBlobsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::NSubscribe::TResourcesGuard>& /*resourcesGuard*/) {
     auto& source = SourceLease->GetSource();
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("fbf"));
-    source.MutableStageData().AddBlobs(source.DecodeBlobAddresses(ExtractBlobsData()));
+    auto blobsData = ExtractBlobsData();
+    auto chunks = source.DecodeBlobAddresses(std::move(blobsData));
+    const auto& fetching = Step.GetCurrentStep();
+    const auto& stepCounters = source.GetStepCounters();
+    if (fetching.GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
+        NColumnShard::TStep description;
+        description.SetName(fetching.GetName());
+        fetching.BuildStatisticsDetails(description, source.GetContext().get());
+        auto& bytes = *description.MutableFetchColumns()->MutableReadBytesPerColumn();
+        // BuildStatisticsDetails emits the requested column IDs in ascending order.
+        for (const auto& [address, data] : chunks) {
+            const auto id = address.GetColumnId();
+            const auto column = std::ranges::lower_bound(bytes, id, {}, &NColumnShard::TFetchColumnsDetails::TColumnReadBytes::GetColumnId);
+            YDB_LOG_VERIFY(column != bytes.end() && column->GetColumnId() == id);
+            auto& read = *column->MutableReadBytes();
+            read.SetSum(read.GetSum() + data.size());
+        }
+        for (auto& column : bytes) {
+            auto& read = *column.MutableReadBytes();
+            NKqp::SetSingleMeasurement(read, read.GetSum());
+        }
+        stepCounters->AddStepDetails(fetching.GetMetastepKind(), description);
+    }
+    source.MutableStageData().AddBlobs(std::move(chunks));
     YDB_LOG_VERIFY(Step.Next());
     auto task = std::make_shared<TStepAction>(std::move(SourceLease), std::move(Step), Context->GetCommonContext()->GetScanActorId(), false);
     Context->GetCommonContext()->SendTaskToExecute(task);
@@ -40,10 +67,10 @@ bool TBlobsFetcherTask::DoOnError(const TString& storageId, const TBlobRange& ra
 }
 
 TBlobsFetcherTask::TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsReadingAction>>& readActions,
-    std::unique_ptr<TDataSourceLease> sourceLease, const TFetchingScriptCursor& step, const TString& taskCustomer)
+    std::unique_ptr<TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const TString& taskCustomer)
     : TBase(readActions, taskCustomer, "")
     , SourceLease(std::move(sourceLease))
-    , Step(step)
+    , Step(std::move(step))
     , Context(SourceLease->GetSource().GetContext())
     , Guard(Context->GetCommonContext()->GetCounters().GetFetchBlobsGuard())
 {
@@ -51,7 +78,8 @@ TBlobsFetcherTask::TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsRea
 }
 
 void TColumnsFetcherTask::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    auto task = std::make_shared<TColumnsFetcherTask>(std::move(ReadActions), Fetchers, std::move(sourceLease), Cursor, TaskCustomer);
+    sourceLease->GetSource().StartStepWait(Cursor.GetCurrentStep());
+    auto task = std::make_shared<TColumnsFetcherTask>(std::move(ReadActions), Fetchers, std::move(sourceLease), std::move(Cursor), TaskCustomer);
     NActors::TActivationContext::AsActorContext().Register(new NBlobOperations::NRead::TActor(task));
 }
 

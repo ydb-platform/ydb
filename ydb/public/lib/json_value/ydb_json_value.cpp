@@ -481,6 +481,17 @@ namespace NYdb {
                 Parser.CloseDict();
                 Writer.EndList();
                 break;
+            case TTypeParser::ETypeKind::Variant:
+                Writer.BeginList();
+                Writer.WriteULongLong(Parser.GetVariantIndex());
+                Parser.OpenVariant();
+                ParseValue();
+                Parser.CloseVariant();
+                Writer.EndList();
+                break;
+            case TTypeParser::ETypeKind::Void:
+                Writer.WriteString("Void");
+                break;
             case TTypeParser::ETypeKind::Null:
                 Writer.WriteNull();
                 break;

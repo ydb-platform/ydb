@@ -1602,6 +1602,40 @@ Y_UNIT_TEST_TWIN(FulltextReadYourOwnWrite, Compact) {
     CompareYson(R"([[[150u]]])", NYdb::FormatResultSetYson(selectResult.GetResultSet(0)));
 }
 
+Y_UNIT_TEST_TWIN(FulltextMatchRespectsReadOnlySnapshotAfterDelete, Compact) {
+    auto kikimr = KikimrWithCompact(Compact);
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db);
+    UpsertSomeTexts(db);
+    AddIndex(db, "fulltext_plain");
+
+    const TString reads = R"sql(
+        SELECT Key FROM `/Root/Texts` VIEW PRIMARY KEY ORDER BY Key;
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx WHERE FulltextMatch(Text, "love") ORDER BY Key;
+    )sql";
+    auto checkKeys = [](const NQuery::TExecuteQueryResult& result, const TString& expected) {
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        CompareYson(expected, NYdb::FormatResultSetYson(result.GetResultSet(0)), "primary scan");
+        CompareYson(expected, NYdb::FormatResultSetYson(result.GetResultSet(1)), "FulltextMatch");
+    };
+
+    auto session = db.GetSession().GetValueSync().GetSession();
+    auto before = session.ExecuteQuery(reads,
+        NQuery::TTxControl::BeginTx(NQuery::TTxSettings::SnapshotRO())).ExtractValueSync();
+    const TString originalKeys = "[[[100u]];[[200u]]]";
+    checkKeys(before, originalKeys);
+    auto tx = before.GetTransaction();
+    UNIT_ASSERT(tx && tx->IsActive());
+
+    ExecuteQuery(db, "DELETE FROM `/Root/Texts` WHERE Key = 100u;");
+    auto fresh = db.ExecuteQuery(reads,
+        NQuery::TTxControl::BeginTx(NQuery::TTxSettings::SnapshotRO()).CommitTx()).ExtractValueSync();
+    checkKeys(fresh, "[[[200u]]]");
+
+    auto held = session.ExecuteQuery(reads, NQuery::TTxControl::Tx(*tx).CommitTx()).ExtractValueSync();
+    checkKeys(held, originalKeys);
+}
+
 Y_UNIT_TEST_TWIN(FulltextTxIsolation, Compact) {
     auto kikimr = KikimrWithCompact(Compact);
     auto db = kikimr.GetQueryClient();

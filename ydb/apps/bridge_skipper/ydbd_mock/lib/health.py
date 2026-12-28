@@ -2,7 +2,7 @@
 
 This models one representative group, not the tablet/whiteboard collection path.
 Besides group parts it emits the server's three other issue kinds the skipper reads: BLUE
-`Replication in progress` VDISK reasons of stage-2 piles, PILE_* state storage issues and
+`Replication in progress` VDISK reasons of stage-2 piles, state storage ring issues and
 HEALTHCHECK_STATUS on request. Messages are the server's; reason chains are shallower.
 """
 import binascii
@@ -113,10 +113,11 @@ def _issue(node, pile_name: str, pile_index: int, cause: str):
 
 
 def _pile_issues(instance, node, result) -> int:
-    """PILE_* issues of SYNCHRONIZED piles, one ring per static node; returns the worst status.
+    """Ring issues of SYNCHRONIZED piles, one ring per static node; returns the worst status.
 
     The server attaches ring and node reason chains; the mock omits them.
     """
+    bridged = instance.state.bridged
     worst = StatusFlag.GREEN
     for p, name in enumerate(instance.names):
         if instance.state.stored(p) != model.Stored.SYNCHRONIZED:
@@ -132,14 +133,22 @@ def _pile_issues(instance, node, result) -> int:
         else:
             status, message = StatusFlag.BLUE, "One ring has unavailable replicas"
         for kind in ("STATE_STORAGE", "SCHEME_BOARD", "BOARD"):
-            issue = result.issue_log.add(id="%d-pile-%s-%s" % (node.node_id, kind.lower(), name),
-                                         type="PILE_" + kind, status=status, level=2, message=message)
-            issue.location.compute.state_storage.pile.name = name
+            if bridged:
+                issue_id = "%d-pile-%s-%s" % (node.node_id, kind.lower(), name)
+            else:
+                issue_id = "%d-%s-%d" % (node.node_id, kind.lower(), p)
+            issue = result.issue_log.add(
+                id=issue_id,
+                type="PILE_" + kind if bridged else kind,
+                status=status, level=2 if bridged else 1, message=message,
+            )
+            if bridged:
+                issue.location.compute.state_storage.pile.name = name
         worst = max(worst, status)
     return worst
 
 
-def build(instance, node) -> ydb_monitoring_pb2.SelfCheckResult:
+def build(instance, node, request=None) -> ydb_monitoring_pb2.SelfCheckResult:
     faults = instance.node_faults[node.index_in_pile]
     blamed = blame(instance, node.index_in_pile)
     style = instance.policies.issue_style
@@ -199,6 +208,16 @@ def build(instance, node) -> ydb_monitoring_pb2.SelfCheckResult:
     database.storage.overall = overall
     pool = database.storage.pools.add(id=POOL_NAME, overall=overall)
     pool.groups.add(id=PROXY_GROUP_ID, overall=overall)
+    # The server filters ordinary issues before adding the response size warning.
+    if request is not None:
+        if not request.return_verbose_status:
+            result.ClearField("database_status")
+        if request.minimum_status or request.maximum_level:
+            issues = [issue for issue in result.issue_log
+                      if issue.status >= request.minimum_status
+                      and (not request.maximum_level or issue.level <= request.maximum_level)]
+            result.ClearField("issue_log")
+            result.issue_log.extend(issues)
     if faults.healthcheck_status is not None:
         if faults.healthcheck_status == "RED":
             for i in reversed(range(len(result.issue_log))):

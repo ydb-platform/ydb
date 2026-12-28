@@ -394,6 +394,8 @@ private:
                     return Ydb::Bridge::PileState::SYNCHRONIZED;
                 case NKikimrBridge::TClusterState::INACTIVE:
                     return Ydb::Bridge::PileState::INACTIVE;
+                case NKikimrBridge::TClusterState::SUSPENDED:
+                    return Ydb::Bridge::PileState::SUSPENDED;
                 case NKikimrBridge::TClusterState::HOT_STANDBY:
                     return Ydb::Bridge::PileState::HOT_STANDBY;
                 default:
@@ -1325,6 +1327,9 @@ private:
         }
         const auto& snapshot = response.GetPiles();
         bridgeInfo.SetBridgeDatabases(snapshot.bridge_databases());
+        if (snapshot.has_non_bridge_databases()) {
+            bridgeInfo.SetNonBridgeDatabases(snapshot.non_bridge_databases());
+        }
         if (!snapshot.has_bridge_databases_by_sync_status()) {
             return;
         }
@@ -1480,7 +1485,7 @@ private:
                 Info.SetBytesRemaining(Info.GetBytesRemaining());
                 Info.SetBytesPerSecond(Info.GetBytesPerSecond());
                 Info.SetGroupsNotEstimated(Info.GetGroupsNotEstimated());
-                if (Info.GetBytesPerSecond()) {
+                if (Info.GetBytesPerSecond() && !Info.GetGroupsNotEstimated()) {
                     Info.SetSecondsLeft(Info.GetBytesRemaining() / Info.GetBytesPerSecond());
                 }
             }

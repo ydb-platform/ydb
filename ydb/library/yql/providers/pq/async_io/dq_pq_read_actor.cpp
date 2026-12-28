@@ -95,8 +95,8 @@ public:
 
 private:
     void OnConsumerOffsetsInitialized() override {
-        TActivationContext::Send(new IEventHandle(ComputeActorId, TActivationContext::AsActorContext().SelfID,
-            new IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived(InputIndex)));
+        TActivationContext::Send(IEventHandle::Create(ComputeActorId, TActivationContext::AsActorContext().SelfID,
+            NActors::NewEvent<IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived>(InputIndex)));
     }
 
     std::vector<TClusterInfo> Clusters;

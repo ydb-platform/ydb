@@ -4,9 +4,11 @@
 #include "skiff_yson_converter.h"
 #endif
 
-#include <yt/yt/library/tz_types/tz_types.h>
-
 #include <library/cpp/yt/string/stream.h>
+
+#include <util/charset/utf8.h>
+
+#include <util/string/cast.h>
 
 #include <util/system/byteorder.h>
 
@@ -19,55 +21,111 @@ namespace NYT::NFormats {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+template <typename TValue>
+[[noreturn]] void ThrowValueOutOfRange(NSkiff::EWireType wireType, const TValue& value)
+{
+    THROW_ERROR_EXCEPTION("Value %v is out of range of wire type %Qlv",
+        value,
+        wireType);
+}
+
+template <NSkiff::EWireType, typename TValue>
+void DoNotValidate(TValue /*value*/)
+{ }
+
+template <NSkiff::EWireType WireType, typename TValue>
+void ValidateIntegerInRange(TValue value)
+{
+    using TWire = typename TDirectSkiffTypeTraits<WireType>::TWire;
+    if (!std::in_range<TWire>(value)) {
+        ThrowValueOutOfRange(WireType, value);
+    }
+}
+
+template <NSkiff::EWireType WireType>
+void ValidateFloatInRange(double value)
+{
+    if (std::isfinite(value) &&
+        (value < std::numeric_limits<float>::lowest() || value > std::numeric_limits<float>::max()))
+    {
+        ThrowValueOutOfRange(WireType, FloatToString(value));
+    }
+}
+
+template <NSkiff::EWireType WireType>
+void ValidateUtf8(TStringBuf value)
+{
+    THROW_ERROR_EXCEPTION_UNLESS(IsUtf<StrictUTF8::Yes>(value), "Value of wire type %Qlv "
+        "contains an invalid UTF-8 sequence",
+        WireType);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 template <>
 struct TDirectSkiffTypeTraits<NSkiff::EWireType::Nothing>
 {
     using TWire = std::monostate;
     using TPhysical = std::monostate;
 
+    static constexpr auto ValidateParsedValue = DoNotValidate<NSkiff::EWireType::Nothing, TWire>;
+    static constexpr auto ValidateValueToWrite = DoNotValidate<NSkiff::EWireType::Nothing, TPhysical>;
+
     static TWire Parse(NSkiff::TCheckedInDebugSkiffParser* /*parser*/)
     {
         return {};
     }
 
-    static void Write(TPhysical /*value*/, NSkiff::TCheckedInDebugSkiffWriter* /*writer*/)
+    static void Write(TWire /*value*/, NSkiff::TCheckedInDebugSkiffWriter* /*writer*/)
     { }
 };
 
-#define XX(WireType, TWireType, TPhysicalType)                                         \
-    template <>                                                                        \
-    struct TDirectSkiffTypeTraits<NSkiff::EWireType::WireType>                         \
-    {                                                                                  \
-        using TWire = TWireType;                                                       \
-        using TPhysical = TPhysicalType;                                               \
-                                                                                       \
-        static TWire Parse(NSkiff::TCheckedInDebugSkiffParser* parser)                 \
-        {                                                                              \
-            return parser->Parse##WireType();                                          \
-        }                                                                              \
-                                                                                       \
-        static void Write(TPhysical value, NSkiff::TCheckedInDebugSkiffWriter* writer) \
-        {                                                                              \
-            writer->Write##WireType(value);                                            \
-        }                                                                              \
+#define DEFINE_DIRECT_TYPE(WireType, TWireType, TPhysicalType, ParseValidator, WriteValidator) \
+    template <>                                                                                \
+    struct TDirectSkiffTypeTraits<NSkiff::EWireType::WireType>                                 \
+    {                                                                                          \
+        using TWire = TWireType;                                                               \
+        using TPhysical = TPhysicalType;                                                       \
+                                                                                               \
+        static void ValidateParsedValue(TWire value)                                           \
+        {                                                                                      \
+            ParseValidator<NSkiff::EWireType::WireType>(value);                                \
+        }                                                                                      \
+                                                                                               \
+        static void ValidateValueToWrite(TPhysical value)                                      \
+        {                                                                                      \
+            WriteValidator<NSkiff::EWireType::WireType>(value);                                \
+        }                                                                                      \
+                                                                                               \
+        static TWire Parse(NSkiff::TCheckedInDebugSkiffParser* parser)                         \
+        {                                                                                      \
+            return parser->Parse##WireType();                                                  \
+        }                                                                                      \
+                                                                                               \
+        static void Write(TWire value, NSkiff::TCheckedInDebugSkiffWriter* writer)             \
+        {                                                                                      \
+            writer->Write##WireType(value);                                                    \
+        }                                                                                      \
     };
 
-XX(Boolean, bool, bool)
-XX(Int8, i8, i64)
-XX(Int16, i16, i64)
-XX(Int32, i32, i64)
-XX(Int64, i64, i64)
-XX(VarInt32, i32, i64)
-XX(VarInt64, i64, i64)
-XX(Uint8, ui8, ui64)
-XX(Uint16, ui16, ui64)
-XX(Uint32, ui32, ui64)
-XX(Uint64, ui64, ui64)
-XX(Float, float, double)
-XX(Double, double, double)
-XX(String32, TStringBuf, TStringBuf)
-XX(StringVar, TStringBuf, TStringBuf)
-#undef XX
+//                 WireType   TWire       TPhysical   ValidateParsedValue  ValidateValueToWrite
+DEFINE_DIRECT_TYPE(Boolean,   bool,       bool,       DoNotValidate,       DoNotValidate)
+DEFINE_DIRECT_TYPE(Int8,      i8,         i64,        DoNotValidate,       ValidateIntegerInRange)
+DEFINE_DIRECT_TYPE(Int16,     i16,        i64,        DoNotValidate,       ValidateIntegerInRange)
+DEFINE_DIRECT_TYPE(Int32,     i32,        i64,        DoNotValidate,       ValidateIntegerInRange)
+DEFINE_DIRECT_TYPE(Int64,     i64,        i64,        DoNotValidate,       DoNotValidate)
+DEFINE_DIRECT_TYPE(VarInt32,  i32,        i64,        DoNotValidate,       ValidateIntegerInRange)
+DEFINE_DIRECT_TYPE(VarInt64,  i64,        i64,        DoNotValidate,       DoNotValidate)
+DEFINE_DIRECT_TYPE(Uint8,     ui8,        ui64,       DoNotValidate,       ValidateIntegerInRange)
+DEFINE_DIRECT_TYPE(Uint16,    ui16,       ui64,       DoNotValidate,       ValidateIntegerInRange)
+DEFINE_DIRECT_TYPE(Uint32,    ui32,       ui64,       DoNotValidate,       ValidateIntegerInRange)
+DEFINE_DIRECT_TYPE(Uint64,    ui64,       ui64,       DoNotValidate,       DoNotValidate)
+DEFINE_DIRECT_TYPE(Float,     float,      double,     DoNotValidate,       ValidateFloatInRange)
+DEFINE_DIRECT_TYPE(Double,    double,     double,     DoNotValidate,       DoNotValidate)
+DEFINE_DIRECT_TYPE(String32,  TStringBuf, TStringBuf, DoNotValidate,       DoNotValidate)
+DEFINE_DIRECT_TYPE(StringVar, TStringBuf, TStringBuf, DoNotValidate,       DoNotValidate)
+DEFINE_DIRECT_TYPE(Utf8Var,   TStringBuf, TStringBuf, ValidateUtf8,        ValidateUtf8)
+#undef DEFINE_DIRECT_TYPE
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -75,7 +133,9 @@ template <NSkiff::EWireType WireType>
 Y_FORCE_INLINE auto TDirectParseFunction<WireType>::operator()(
     NSkiff::TCheckedInDebugSkiffParser* parser) const -> typename TTraits::TPhysical
 {
-    return TTraits::Parse(parser);
+    auto value = TTraits::Parse(parser);
+    TTraits::ValidateParsedValue(value);
+    return value;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -85,79 +145,33 @@ Y_FORCE_INLINE void TDirectWriteFunction<WireType>::operator()(
     typename TTraits::TPhysical value,
     NSkiff::TCheckedInDebugSkiffWriter* writer) const
 {
-    if (!IsInRange<typename TTraits::TWire>(value)) {
-        THROW_ERROR_EXCEPTION("Value %v is out of range of wire type %Qlv",
-            value,
-            WireType);
-    }
+    TTraits::ValidateValueToWrite(value);
     TTraits::Write(value, writer);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
-TTzTupleParseFunction<internalWireType>::TTzTupleParseFunction()
+template <NSkiff::EWireType TimeValueWireType>
+Y_FORCE_INLINE TStringBuf TTzTupleParseFunction<TimeValueWireType>::operator()(
+    NSkiff::TCheckedInDebugSkiffParser* parser)
 {
-    Buffer_.resize(NTzTypes::GetMaxPossibleTzStringSize());
-}
-
-template <NSkiff::EWireType internalWireType>
-Y_FORCE_INLINE TStringBuf TTzTupleParseFunction<internalWireType>::operator()(NSkiff::TCheckedInDebugSkiffParser* parser)
-{
-    using namespace NSkiff;
-    using namespace NTzTypes;
-
-#define XX(wireType)                                                        \
-    if constexpr (internalWireType == EWireType::wireType) {                \
-        auto value = parser->Parse##wireType();                           \
-        auto tzId = parser->ParseUint16();                                  \
-        return MakeTzString(value, tzId, Buffer_.data(), Buffer_.size());   \
-    } else
-
-    XX(Int32)
-    XX(Int64)
-    XX(Uint16)
-    XX(Uint32)
-    XX(Uint64)
-    /*else*/ {
-        static_assert(internalWireType == EWireType::Int64);
-    }
-#undef XX
+    auto timeValue = TTraits::Parse(parser);
+    auto tzId = parser->ParseUint16();
+    return NTzTypes::MakeTzString(timeValue, tzId, Buffer_.data(), Buffer_.size());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <NSkiff::EWireType internalWireType>
-void TTzTupleWriteFunction<internalWireType>::operator()(TStringBuf value, NSkiff::TCheckedInDebugSkiffWriter* writer) const
+template <NSkiff::EWireType TimeValueWireType>
+void TTzTupleWriteFunction<TimeValueWireType>::operator()(
+    TStringBuf value,
+    NSkiff::TCheckedInDebugSkiffWriter* writer) const
 {
-    using namespace NSkiff;
-    using namespace NTzTypes;
+    using TTraits = TDirectSkiffTypeTraits<TimeValueWireType>;
 
-    ui16 resultTzId;
-    if constexpr (internalWireType == EWireType::Int32) {
-        const auto& [timestamp, tzId] = ParseTzValue<i32>(value);
-        writer->WriteInt32(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Int64) {
-        const auto& [timestamp, tzId] = ParseTzValue<i64>(value);
-        writer->WriteInt64(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Uint16) {
-        const auto& [timestamp, tzId] = ParseTzValue<ui16>(value);
-        writer->WriteUint16(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Uint32) {
-        const auto& [timestamp, tzId] = ParseTzValue<ui32>(value);
-        writer->WriteUint32(timestamp);
-        resultTzId = tzId;
-    } else if constexpr (internalWireType == EWireType::Uint64) {
-        const auto& [timestamp, tzId] = ParseTzValue<ui64>(value);
-        writer->WriteUint64(timestamp);
-        resultTzId = tzId;
-    } else {
-        static_assert(internalWireType == EWireType::Int64);
-    }
-    writer->WriteUint16(resultTzId);
+    auto [timeValue, tzId] = NTzTypes::ParseTzValue<typename TTraits::TWire>(value);
+    TTraits::Write(timeValue, writer);
+    writer->WriteUint16(tzId);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -346,6 +360,7 @@ auto DispatchNonComplexWireType(NSkiff::EWireType wireType, TFunction&& function
         CASE(Double)
         CASE(String32)
         CASE(StringVar)
+        CASE(Utf8Var)
         CASE(Yson32)
         CASE(StringFixed)
 #undef CASE
@@ -490,20 +505,6 @@ TConverter CreateDecimalConverter(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-
-template <typename TWire, typename TValue>
-bool IsInRange(TValue value)
-{
-    if constexpr (std::is_same_v<TValue, i64> || std::is_same_v<TValue, ui64>) {
-        return std::in_range<TWire>(value);
-    }
-    if constexpr (std::is_same_v<TWire, float>) {
-        return std::isinf(value) ||
-            std::isnan(value) ||
-            (std::numeric_limits<TWire>::lowest() <= value && value <= std::numeric_limits<TWire>::max());
-    }
-    return true;
-}
 
 template <typename TContainer>
 std::string FormatExpectedTypes(const TContainer& expected)

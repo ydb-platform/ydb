@@ -82,6 +82,8 @@ void TServerConfig::Register(TRegistrar registrar)
     registrar.Parameter("addresses", &TThis::Addresses);
     registrar.Parameter("grpc_arguments", &TThis::GrpcArguments)
         .Default();
+    registrar.Parameter("enable_grpc_deadline_tracker", &TThis::EnableGrpcDeadlineTracker)
+        .Default();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

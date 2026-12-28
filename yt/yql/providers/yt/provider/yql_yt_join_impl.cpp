@@ -243,7 +243,18 @@ TStatus UpdateInMemorySizeUsingBlocksSetting(TMapJoinSettings& settings, TYtSect
     }
 
     const ui64 rows = isLeft ? settings.LeftRows : settings.RightRows;
-    const ui64 indexSize = NKikimr::NMiniKQL::EstimateBlockMapJoinIndexSize(rows);
+    ui64 indexSize = 0;
+    if (!op.JoinKind->IsAtom("Cross")) {
+        const ui64 maxRows = NKikimr::NMiniKQL::GetMaxSupportedBlockMapJoinRowCount();
+        // This is an aggregate estimate; each actual shard is checked against the row limit below.
+        indexSize = NKikimr::NMiniKQL::EstimateBlockMapJoinIndexSize(std::min(rows, maxRows));
+        if (rows > maxRows) {
+            indexSize *= rows / maxRows;
+            if (const ui64 remainingRows = rows % maxRows) {
+                indexSize += NKikimr::NMiniKQL::EstimateBlockMapJoinIndexSize(remainingRows);
+            }
+        }
+    }
     YQL_CLOG(INFO, ProviderYt) << "Estimated block map join index size for " << (isLeft ? "left" : "right") << " table: " << indexSize << " bytes";
 
     const ui64 result = dataSize + indexSize;
@@ -1780,12 +1791,8 @@ bool RewriteYtMapJoin(TYtEquiJoin equiJoin, const TJoinLabels& labels, bool isLo
         }
     }
 
-    ui64 partCount = 1;
-    ui64 partRows = settings.RightRows;
-    if (settings.RightRows && settings.RightSize && useShards) {
-        partCount = std::min((settings.RightMemSize + settings.MapJoinLimit - 1) / settings.MapJoinLimit, settings.RightRows);
-        partRows = (settings.RightRows + partCount - 1) / partCount;
-    }
+    const ui64 partCount = settings.CalculatePartCount(settings.RightRows, settings.RightSize, settings.RightMemSize, useShards);
+    const ui64 partRows = (settings.RightRows + partCount - 1) / partCount;
 
     if (partCount > 1) {
         YQL_ENSURE(!isLookupJoin);
@@ -3840,14 +3847,21 @@ TStatus RewriteYtEquiJoinLeaf(TYtEquiJoin equiJoin, TYtJoinNodeOp& op, TYtJoinNo
                 << ", right is present: " << rightTablesReady
                 << ", right size limit: " << rightLimit << ", right mem size: " << mapSettings.RightMemSize;
 
+            const ui64 leftParts = mapSettings.CalculatePartCount(mapSettings.LeftRows, mapSettings.LeftSize, mapSettings.LeftMemSize, allowShardLeft);
+            const ui64 rightParts = mapSettings.CalculatePartCount(mapSettings.RightRows, mapSettings.RightSize, mapSettings.RightMemSize, allowShardRight);
+            const bool leftRowsSupported = !useBlocks || joinType == "Cross" ||
+                (mapSettings.LeftRows + leftParts - 1) / leftParts <= NKikimr::NMiniKQL::GetMaxSupportedBlockMapJoinRowCount();
+            const bool rightRowsSupported = !useBlocks || joinType == "Cross" ||
+                (mapSettings.RightRows + rightParts - 1) / rightParts <= NKikimr::NMiniKQL::GetMaxSupportedBlockMapJoinRowCount();
+
             bool leftAny = linkSettings.LeftHints.contains("any");
             bool rightAny = linkSettings.RightHints.contains("any");
 
-            const bool isLeftAllowMapJoin = !leftAny && rightTablesReady &&
+            const bool isLeftAllowMapJoin = !leftAny && rightTablesReady && rightRowsSupported &&
                 (mapSettings.RightMemSize <= rightLimit) &&
                 (joinType == "Inner" || joinType == "Left" || joinType == "LeftOnly" || joinType == "LeftSemi" || joinType == "Cross")
                 && !rightStats.IsDynamic;
-            const bool isRightAllowMapJoin = !rightAny && leftTablesReady &&
+            const bool isRightAllowMapJoin = !rightAny && leftTablesReady && leftRowsSupported &&
                 (mapSettings.LeftMemSize <= leftLimit) &&
                 (joinType == "Inner" || joinType == "Right" || joinType == "RightOnly" || joinType == "RightSemi" || joinType == "Cross")
                 && !leftStats.IsDynamic;

@@ -6,7 +6,13 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/driver_lib/version/ut/ut_helpers.h>
 
+namespace NKikimrMiniKQL {
+    class TResult;
+}
+
 namespace NKikimr {
+
+NKikimrMiniKQL::TResult RunTabletLocalQuery(TEnvironmentSetup& env, ui64 tabletId, const TString& program);
 
 TString MakeData(ui32 dataSize, ui32 step = 1);
 
@@ -71,7 +77,7 @@ protected:
                 SendRequest();
                 continue;
             } else if (!WakeupScheduled) {
-                Schedule(Settings.Delay - timePassed, new TEvents::TEvWakeup);
+                Schedule(Settings.Delay - timePassed, NActors::NewEvent<TEvents::TEvWakeup>());
                 WakeupScheduled = true;
             }
             break;
@@ -126,7 +132,7 @@ public:
 
     void EstablishSession() override {
         // dummy request to establish the session
-        auto ev = new TEvBlobStorage::TEvStatus(TInstant::Max());
+        auto ev = NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max());
         SendToBSProxy(SelfId(), GroupId, ev, 0);
         Become(&TInflightActorPut::StateWork);
     }
@@ -135,7 +141,7 @@ protected:
     void SendRequest() override {
         for (ui32 i = 0; i < PutsInBatch; ++i) {
             TString data = MakeData(DataSize);
-            auto ev = new TEvBlobStorage::TEvPut(TLogoBlobID(1, 1, 1, 10, DataSize, Cookie++),
+            auto ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 10, DataSize, Cookie++),
                     data, TInstant::Max(), NKikimrBlobStorage::TabletLog);
             SendToBSProxy(SelfId(), GroupId, ev, 0);
         }
@@ -169,7 +175,7 @@ public:
 
     void EstablishSession() override {
         // dummy request to establish the session
-        auto ev = new TEvBlobStorage::TEvStatus(TInstant::Max());
+        auto ev = NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max());
         SendToBSProxy(SelfId(), GroupId, ev, 0);
         Become(&TInflightActorGet::StateWork);
     }
@@ -178,14 +184,14 @@ public:
         for (ui32 i = 0; i < Settings.Requests; ++i) {
             TString data = MakeData(DataSize);
             TLogoBlobID blobId = TLogoBlobID(1, 1, 1, 10, DataSize, Cookie++);
-            auto ev = new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max());
+            auto ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
             SendToBSProxy(SelfId(), GroupId, ev, 0);
         }
     }
 
 protected:
     void SendRequest() override {
-        auto ev = new TEvBlobStorage::TEvGet(BlobIds[RequestsSent - 1], 0, DataSize, TInstant::Max(),
+        auto ev = NActors::NewEvent<TEvBlobStorage::TEvGet>(BlobIds[RequestsSent - 1], 0, DataSize, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead);
         SendToBSProxy(SelfId(), GroupId, ev, 0);
     }
@@ -227,7 +233,7 @@ public:
 
     void EstablishSession() override {
         // dummy request to establish the session
-        auto ev = new TEvBlobStorage::TEvStatus(TInstant::Max());
+        auto ev = NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max());
         SendToBSProxy(SelfId(), GroupId, ev, 0);
         Become(&TInflightActorPatch::StateWork);
     }
@@ -236,7 +242,7 @@ public:
         TString data = MakeData(DataSize);
         for (ui32 i = 0; i < RequestInFlight; ++i) {
             TLogoBlobID blobId(1, 1, 1, 10, DataSize, Cookie++);
-            auto ev = new TEvBlobStorage::TEvPut(blobId, data, TInstant::Max());
+            auto ev = NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, data, TInstant::Max());
             SendToBSProxy(SelfId(), GroupId, ev, 0);
         }
     }
@@ -250,7 +256,7 @@ protected:
         TArrayHolder<TEvBlobStorage::TEvPatch::TDiff> diffs(new TEvBlobStorage::TEvPatch::TDiff[1]);
         char c = 'a' + RequestsToSend % 26;
         diffs[0].Set(TString(DataSize, c), 0);
-        auto ev = new TEvBlobStorage::TEvPatch(GroupId, oldId, newId, BlobIdMask, std::move(diffs), 1, TInstant::Max());
+        auto ev = NActors::NewEvent<TEvBlobStorage::TEvPatch>(GroupId, oldId, newId, BlobIdMask, std::move(diffs), 1, TInstant::Max());
         SendToBSProxy(SelfId(), GroupId, ev, 0);
     }
 
@@ -326,7 +332,7 @@ public:
             TDuration waitTime = TDuration::Max()) {
         TInstant ts = (waitTime == TDuration::Max()) ? TInstant::Max() : Env->Now() + waitTime;
         Env->Runtime->WrapInActorContext(Edge, [&] {
-            SendToBSProxy(Edge, groupId, new TEvBlobStorage::TEvStatus(ts));
+            SendToBSProxy(Edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(ts));
         });
         return Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(Edge, false, ts);
     }
@@ -423,7 +429,7 @@ public:
                         Y_FAIL();
                 }
 
-                SendToBSProxy(Edge, profile.GroupId, new TEvBlobStorage::TEvPut(batch.back(), data, TInstant::Max()),
+                SendToBSProxy(Edge, profile.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(batch.back(), data, TInstant::Max()),
                         NKikimrBlobStorage::TabletLog);
             });
 

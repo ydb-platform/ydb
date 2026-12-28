@@ -277,6 +277,10 @@ public:
                 return;
 
             case TOperationId::SCRIPT_EXECUTION:
+                if (!CheckScriptExecutionApi()) {
+                    return;
+                }
+
                 SendCancelScriptExecutionOperation();
                 break;
 

@@ -10,6 +10,8 @@ As with other binary operators, if the data on either side is `NULL`, the result
 
 Don't confuse this operator with a logical "or": in SQL, it's denoted by the `OR` keyword. It's also not worth doing concatenation using `+`.
 
+There is a similar function for this operator [Concat](../builtins/basic.md#concat), which supports an arbitrary number of arguments.
+
 ### Examples
 
 ```yql
@@ -89,7 +91,23 @@ The operators `+`, `-`, `*`, `/`, `%` are defined for [primitive data types](../
 
 For the Decimal data type, bankers rounding is used (to the nearest even integer).
 
-#### Examples
+{% note info %}
+
+Starting from language version [YQL 2026.02](https://github.com/ydb-platform/ydb/blob/7402b1bc5fce2db81cb0d8a2248dfa0fdf7c6751/yql/essentials/docs/en/changelog/2026.02.md), arithmetic operators support operands with different `Decimal(N, M)` types. Both operands are implicitly converted to a common Decimal type.
+
+In the default YDB configuration, this feature is also available with YQL 2025.01 because backports are enabled.
+
+This conversion is possible only if a common `Decimal` type exists for the operand types. For example, `Decimal(35, 0)` and `Decimal(35, 35)` have no common type: it would need to store both 35 digits before and 35 digits after the decimal point, while the maximum `Decimal` precision is 35.
+
+```yql
+-- `sum` has type `Decimal(11, 3)` and value `20`
+SELECT
+    Decimal("10", 10, 3) + Decimal("10", 10, 2) AS sum;
+```
+
+{% endnote %}
+
+### Examples
 
 ```yql
 SELECT 2 + 2;
@@ -229,6 +247,20 @@ The `COMPACT` modifier must be used with care. Since the hash table is built in-
 {% if feature_mapreduce %}
 Since YQL imposes a limit on the query size in bytes (it's about 1Mb), add large lists of values to your query by URLs and use the [ParseFile](../builtins/basic.md#parsefile) function.
 {% endif %}
+
+### Comparisons with NULL {#in-null}
+
+Query Service uses ANSI semantics by default. When the left operand of `IN` is a non-null scalar and the right operand is a list, the result is:
+
+| Condition | Result |
+| --- | --- |
+| The list contains an equal value, whether or not it also contains `NULL` | `TRUE` |
+| No value matches and the list contains `NULL` | `NULL` |
+| No value matches and the list contains no `NULL` | `FALSE` |
+
+A `WHERE` clause keeps only rows for which its condition is `TRUE`. To distinguish `FALSE` from `NULL`, return the result of `IN` in the `SELECT` list.
+
+To explicitly select ANSI or legacy behavior, use the [pragmas for `IN`](pragma.md#ansiinforemptyornullableitemscollections).
 
 ### Examples
 
@@ -449,8 +481,11 @@ A table expression is an expression that returns a table. Table expressions in Y
 
 * Subqueries: `(SELECT key, subkey FROM T)`
 * [Named subqueries](#named-nodes): `$foo = SELECT * FROM T;` (in this case, `$foo` is also a table expression)
+
 {% if feature_subquery %}
+
 * [Subquery templates](subquery.md#define-subquery): `DEFINE SUBQUERY $foo($name) AS ... END DEFINE;` (`$foo("InputTable")` is a table expression).
+
 {% endif %}
 
 Semantics of a table expression depends on the context where it is used. In YQL, table expressions can be used in the following contexts:
@@ -575,6 +610,3 @@ FROM my_table AS t;
 SELECT
   Sample::ReturnsStruct().member;
 ```
-
-
-

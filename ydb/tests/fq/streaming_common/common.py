@@ -110,7 +110,6 @@ def get_ydb_config(request, enable_fq_connector=None):
     else:
         disabled_feature_flags.append("enable_shared_reading_in_streaming_queries")
 
-    disabled_feature_flags.append("enable_streaming_query_scheme_operations")
     if enable_streaming_queries:
         extra_feature_flags.add("enable_streaming_queries")
     else:
@@ -269,6 +268,17 @@ def wait_completed_checkpoints(
             time.time() < deadline
         ), f"Wait checkpoint failed, actual completed: {completed}, expected {checkpoints_count}"
         time.sleep(plain_or_under_sanitizer_wrapper(0.5, 2))
+
+
+def wait_zero_checkpoint(cluster: KiKiMR, path: str) -> None:
+    # A retried CREATE can return after the query has already completed its first checkpoint.
+    wait_completed_checkpoints(
+        cluster,
+        path,
+        timeout=plain_or_under_sanitizer_wrapper(plain=120, sanitized=300),
+        checkpoints_count=1,
+        wait_delta=False,
+    )
 
 
 class YdbClient:

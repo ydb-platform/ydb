@@ -125,7 +125,7 @@ namespace NKikimr::NKll {
 
         void EnsureLevel(size_t lvl) {
             while (Levels_.size() <= lvl) {
-                Levels_.emplace_back(CurrentWeight_, Cap_);
+                Levels_.emplace_back(CurrentWeight_);
                 CurrentWeight_ <<= 1;
             }
         }
@@ -192,11 +192,9 @@ namespace NKikimr::NKll {
 
     private:
         struct TLevel {
-            TLevel(ui64 weight, size_t levelSize)
+            explicit TLevel(ui64 weight)
                 : Weight(weight)
-            {
-                Items.reserve(levelSize);
-            }
+            {}
 
             TVector<T> Items;
             ui64 Weight;

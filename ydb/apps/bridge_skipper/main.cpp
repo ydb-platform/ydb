@@ -81,8 +81,10 @@ int Run(
     seed->ControllerBootId = bootId;
     seed->Diagnostics = diagnostics;
     seed->BootUtc = TInstant::Now();
+    seed->EvidenceTtl = config.Timing.EvidenceTtl;
     seed->PersistentState = stateFile->GetState();
     seed->GenerationHighWater = seed->PersistentState.GenerationHighWater;
+    seed->MayApplyElsewhere = seed->PersistentState.PendingMutation.has_value();
     seed->Selection.Blocker = EBlockerReason::NoView;
     seed->Decision.Kind = EDecisionKind::Blocked;
     seed->Decision.Blocker = EBlockerReason::NoView;

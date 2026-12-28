@@ -72,8 +72,9 @@ bool AddEdgeConditions(const TJoinInputs<TNodeSet>& inputs, IBaseOptimizerNode* 
             }
         }
         // A displaced INNER equality can filter this output once its eligibility set is present.
+        // For ANY this filters the selected row. ANY's own keys must stay in the join.
         if (edge.JoinKind == EJoinKind::InnerJoin && edge.IsCommutative && !edge.LeftJoinKeys.empty() &&
-            !edge.LeftAny && !edge.RightAny && !join.LeftAny && !join.RightAny) {
+            !edge.LeftAny && !edge.RightAny) {
             for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
                 if (!ContainsCondition(join.PostJoinConditions, left, right)) {
                     join.PostJoinConditions.emplace_back(left, right);

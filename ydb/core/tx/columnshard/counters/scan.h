@@ -1,7 +1,9 @@
 #pragma once
+
 #include "sub_columns.h"
 
 #include <ydb/core/kqp/common/events/scan_stats.h>
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/tx/columnshard/counters/duplicate_filtering.h>
 #include <ydb/core/tx/columnshard/counters/thread_safe_value.h>
@@ -13,6 +15,11 @@
 #include <ydb/library/signals/owner.h>
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
+
+#include <bitset>
+#include <memory>
+#include <optional>
+#include <vector>
 
 namespace NKikimr::NArrow::NSSA::NGraph::NExecution {
 class TCompiledGraph;
@@ -292,6 +299,25 @@ public:
             YDB_LOG_VERIFY(Counter->Dec() >= 0);
         }
     }
+};
+
+class TMetastepCounters {
+    TScanStats Stats;
+    std::bitset<EMetastepKind_ARRAYSIZE> EnteredMetasteps;
+    TDuration ActiveTimeReduction = TDuration::Zero();
+
+    TMetastep& GetMetastep(EMetastepKind kind);
+
+public:
+    // Exclude work already recorded by the nested cursor from the next AddStepExecution.
+    void ReduceActiveTime(TDuration duration) {
+        ActiveTimeReduction += duration;
+    }
+
+    void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime);
+    void AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime);
+    void AddStepDetails(EMetastepKind kind, const TStep& description);
+    std::optional<TScanStats> TakeStepStats(std::optional<TScanStats> pending = std::nullopt);
 };
 
 class TConcreteScanCounters: public TScanCounters {

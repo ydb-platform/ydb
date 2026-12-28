@@ -581,7 +581,6 @@ struct TStateStorageInfo : public TThrRefBase {
         bool UseRingSpecificNodeSelection;
         TVector<TActorId> Replicas;
 
-        TActorId SelectReplica(ui32 hash) const;
         ui32 ContentHash() const;
     };
 
@@ -591,9 +590,13 @@ struct TStateStorageInfo : public TThrRefBase {
         ui32 NToSelect = 0;
         TBridgePileId BridgePileId;
         TVector<TRing> Rings;
+        bool UseRingIndexForNodeSelection = false;
+
+        TActorId SelectReplica(ui32 ringIdx, ui64 key, ui32 legacyHash) const;
 
         TString ToString() const;
-        bool SameConfiguration(const TStateStorageInfo::TRingGroup& rg);
+        bool SameSelectionParameters(const TRingGroup& rg) const;
+        bool SameConfiguration(const TStateStorageInfo::TRingGroup& rg) const;
     };
 
     TVector<TRingGroup> RingGroups;

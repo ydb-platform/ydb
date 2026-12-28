@@ -274,15 +274,20 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
     // A kept row and a not-replicated entry at its path are different generations unless their creations match.
     Y_UNIT_TEST(KeptRowMatchesEntryOfItsGeneration) {
         using EKind = TReplication::ETargetKind;
-        for (const auto state : {ESchemaObjectState::Active, ESchemaObjectState::Blocked, ESchemaObjectState::Pending}) {
-            const TSchemaObject row{.Id = 1, .SrcPath = "/Root/src/t", .SrcIdentity = "5", .State = state, .Kind = EKind::Table};
-            UNIT_ASSERT(IsSameObject(row, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
-            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "9"}));
-            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/t", "Topics are not followed", EKind::Topic, "5"}));
-            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/u", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
-            UNIT_ASSERT(!IsSameObject(row, {"/Root/src/t", "Nested database is not entered"}));
-            UNIT_ASSERT(IsSameObject(row, {"/Root/src/t", "stored by an earlier version", EKind::Table}));
-        }
+        TKeptObjects kept;
+        kept.Add("/Root/src/t", EKind::Table, "5");
+        UNIT_ASSERT(kept.Contains({"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "9"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "Topics are not followed", EKind::Topic, "5"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/u", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "Nested database is not entered"}));
+        UNIT_ASSERT(kept.Contains({"/Root/src/t", "stored by an earlier version", EKind::Table}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "stored by an earlier version", EKind::Topic}));
+
+        // A row kept without an identity is another generation than any entry that has one.
+        kept.Add("/Root/src/v", EKind::Table, "");
+        UNIT_ASSERT(!kept.Contains({"/Root/src/v", "Cannot describe table: UNAUTHORIZED", EKind::Table, "7"}));
+        UNIT_ASSERT(kept.Contains({"/Root/src/v", "stored by an earlier version", EKind::Table}));
     }
 
     Y_UNIT_TEST(NotReplicatedObjectsOrderIsCanonical) {
@@ -347,7 +352,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         run([&] { PersistNotReplicatedObjects(db, 7, {}); });
         UNIT_ASSERT(load().empty());
 
-        // An entry stored before the kind became a oneof: field 3 set, no identity.
+        // An entry stored by an earlier controller: only the bool field 3, no identity.
         NKikimrReplication::TSchemaSyncState earlier;
         auto& item = *earlier.AddNotReplicatedObjects();
         item.SetSrcPath("/Root/src/topic");

@@ -918,11 +918,16 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         kept.emplace(id, std::move(object));
     }
     // The last walk's topics and tables that are not replicated stay listed as rows with their reasons.
+    TKeptObjects keptObjects;
+    for (const auto& [_, object] : kept) {
+        keptObjects.Add(object.SrcPath, object.Kind, object.SrcIdentity);
+    }
     for (const auto& entry : state.NotReplicatedObjects) {
-        if (!entry.Kind || AnyOf(kept, [&](const auto& row) { return IsSameObject(row.second, entry); })) {
+        if (!entry.Kind || keptObjects.Contains(entry)) {
             continue;
         }
         const auto kind = *entry.Kind;
+        keptObjects.Add(entry.SrcPath, kind, entry.SrcIdentity);
         // An unadopted legacy target at the path may still follow an earlier object there.
         const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
         const TStringBuf prefix = legacy && legacy->GetKind() == kind

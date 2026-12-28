@@ -186,8 +186,26 @@ bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<
     return true;
 }
 
-bool IsSameObject(const TSchemaObject& row, const TNotReplicatedObject& entry) {
-    return entry.Kind == row.Kind && entry.SrcPath == row.SrcPath && (!entry.SrcIdentity || entry.SrcIdentity == row.SrcIdentity);
+namespace {
+
+TString KeptKey(const TString& path, TReplication::ETargetKind kind) {
+    return TStringBuilder() << static_cast<ui32>(kind) << ':' << path;
+}
+
+}
+
+void TKeptObjects::Add(const TString& path, TReplication::ETargetKind kind, const TString& identity) {
+    auto key = KeptKey(path, kind);
+    Objects.insert(TStringBuilder() << identity << ':' << key);
+    Paths.insert(std::move(key));
+}
+
+bool TKeptObjects::Contains(const TNotReplicatedObject& entry) const {
+    if (!entry.Kind) {
+        return false;
+    }
+    const auto key = KeptKey(entry.SrcPath, *entry.Kind);
+    return entry.SrcIdentity ? Objects.contains(TStringBuilder() << entry.SrcIdentity << ':' << key) : Paths.contains(key);
 }
 
 bool SetNotReplicatedObjects(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked) {
@@ -329,9 +347,9 @@ void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TN
         item.SetSrcPath(entry.SrcPath);
         item.SetReason(entry.Reason);
         if (entry.Kind == TReplication::ETargetKind::Topic) {
-            item.SetTopic(true);
+            item.MutableTopicKind();
         } else if (entry.Kind == TReplication::ETargetKind::Table) {
-            item.SetTable(true);
+            item.MutableTableKind();
         }
         if (entry.SrcIdentity) {
             item.SetSrcIdentity(entry.SrcIdentity);
@@ -348,9 +366,9 @@ TVector<TNotReplicatedObject> ParseNotReplicatedObjects(const TString& data) {
     }
     for (const auto& item : proto.GetNotReplicatedObjects()) {
         auto& entry = entries.emplace_back(TNotReplicatedObject{item.GetSrcPath(), item.GetReason()});
-        if (item.GetTopic()) {
+        if (item.HasTopicKind() || (!item.HasTableKind() && item.GetTopic())) {
             entry.Kind = TReplication::ETargetKind::Topic;
-        } else if (item.GetTable()) {
+        } else if (item.HasTableKind()) {
             entry.Kind = TReplication::ETargetKind::Table;
         }
         entry.SrcIdentity = item.GetSrcIdentity();

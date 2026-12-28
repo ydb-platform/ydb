@@ -1,9 +1,4 @@
 ydb/core/blobstorage/dsproxy/ut_fat TBlobStorageProxyTest.TestPutGetRestoreDropped_CrcNone_ErasureMirror3of4
-ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterIntactRestart+inv2
-ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterIntactRestart-inv2
-ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterRenameWithFreshVotes+inv2
-ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryAfterRenameWithFreshVotes-inv2
-ydb/core/blobstorage/ut_blobstorage Mirror3dc.CancelSoloRecoveryPreservesKeep
 ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionDrainsAndReopens

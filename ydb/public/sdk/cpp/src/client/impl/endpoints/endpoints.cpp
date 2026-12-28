@@ -1,5 +1,7 @@
 #include "endpoints.h"
 
+#include <grpcpp/alarm.h>
+
 #include <library/cpp/monlib/metrics/metric_registry.h>
 #include <library/cpp/string_utils/quote/quote.h>
 #include <ranges>
@@ -72,49 +74,53 @@ static std::int32_t GetBestK(const std::vector<TEndpointRecord>& records) {
     return pos - 1;
 }
 
-std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records) {
+std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpointRecord>&& records, TDuration closeTimeout) {
     std::unordered_set<std::string> index;
-    std::vector<TEndpointRecord> uniqRec;
-
-    for (auto&& record : records) {
-        if (index.insert(record.Endpoint).second) {
-            uniqRec.emplace_back(std::move(record));
-        }
-    }
-
+    auto uniqRec = std::move(records);
+    index.reserve(uniqRec.size());
+    std::erase_if(uniqRec, [&](const TEndpointRecord& record) {
+        return !index.insert(record.Endpoint).second;
+    });
     Sort(uniqRec.begin(), uniqRec.end());
 
     auto bestK = GetBestK(uniqRec);
 
     std::vector<std::string> removed;
+    std::vector<std::shared_ptr<TEndpointCancellation>> retired;
     std::vector<std::shared_ptr<TObjRegistry>> notifyRemoved;
 
     {
         std::unique_lock guard(Mutex_);
-        // Find endpoins which were removed
-        for (const auto& record : Records_) {
+        for (auto& [nodeId, node] : KnownEndpointsByNodeId_) {
+            node.Record = nullptr;
+        }
+        for (auto& record : Records_) {
             if (index.find(record.Endpoint) == index.end()) {
                 removed.emplace_back(record.Endpoint);
-
-                auto it = KnownEndpoints_.find(record.Endpoint);
-                Y_ABORT_UNLESS(it != KnownEndpoints_.end());
-                KnownEndpoints_.erase(it);
-
-                auto nodeIdIt = KnownEndpointsByNodeId_.find(record.NodeId);
-                if (nodeIdIt != KnownEndpointsByNodeId_.end()) {
-                    for (const auto& registry : nodeIdIt->second.TaggedObjs) {
-                        notifyRemoved.emplace_back(registry.second);
-                    }
-                    KnownEndpointsByNodeId_.erase(nodeIdIt);
+                if (record.Cancellation) {
+                    retired.emplace_back(std::move(record.Cancellation));
                 }
+                Y_ABORT_UNLESS(KnownEndpoints_.erase(record.Endpoint));
             }
         }
-        // Find endpoints which were added
-        Records_ = std::move(uniqRec);
-        for (const auto& record : Records_) {
-            KnownEndpoints_[record.Endpoint] = record;
-            KnownEndpointsByNodeId_[record.NodeId].Record = record;
+        Records_.swap(uniqRec);
+        for (auto& record : Records_) {
+            auto& known = KnownEndpoints_[record.Endpoint];
+            if (closeTimeout != TDuration::Max()) {
+                record.Cancellation = known.Cancellation ? known.Cancellation : std::make_shared<TEndpointCancellation>();
+            }
+            known = record;
+            KnownEndpointsByNodeId_[record.NodeId].Record = &known;
         }
+        std::erase_if(KnownEndpointsByNodeId_, [&](const auto& entry) {
+            if (entry.second.Record) {
+                return false;
+            }
+            for (const auto& registry : entry.second.TaggedObjs) {
+                notifyRemoved.emplace_back(registry.second);
+            }
+            return true;
+        });
         Y_ABORT_UNLESS(Records_.size() == KnownEndpoints_.size());
         EndpointCountGauge_.SetValue(Records_.size());
         EndpointActiveGauge_.SetValue(Records_.size());
@@ -124,6 +130,22 @@ std::vector<std::string> TEndpointElectorSafe::SetNewState(std::vector<TEndpoint
         PessimizationRatioGauge_.SetValue(0);
     }
 
+    if (!retired.empty()) {
+        const auto deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
+            {static_cast<int64_t>(closeTimeout.Seconds()), static_cast<int32_t>(closeTimeout.NanoSecondsOfSecond()), GPR_TIMESPAN});
+        for (const auto& channel : retired) {
+            if (closeTimeout == TDuration::Zero()) {
+                channel->Stop.request_stop();
+            } else if (channel.use_count() > 1) {
+                channel->Alarm = std::make_shared<grpc::Alarm>();
+                channel->Alarm->Set(deadline, [stop = channel->Stop](bool expired) mutable {
+                    if (expired) {
+                        stop.request_stop();
+                    }
+                });
+            }
+        }
+    }
     for (auto& obj : notifyRemoved) {
         obj->NotifyEndpointRemoved();
     }
@@ -136,8 +158,8 @@ TEndpointRecord TEndpointElectorSafe::GetEndpoint(const TEndpointKey& preferredE
 
     if (preferredEndpoint.GetNodeId()) {
         auto it = KnownEndpointsByNodeId_.find(preferredEndpoint.GetNodeId());
-        if (it != KnownEndpointsByNodeId_.end()) {
-            return it->second.Record;
+        if (it != KnownEndpointsByNodeId_.end() && it->second.Record) {
+            return *it->second.Record;
         }
     }
 
@@ -160,25 +182,19 @@ TEndpointRecord TEndpointElectorSafe::GetEndpoint(const TEndpointKey& preferredE
         return Records_[idx];
     }
 }
-bool TEndpointElectorSafe::PessimizeEndpointUnlocked(const std::string& endpoint) {
+bool TEndpointElectorSafe::PessimizeEndpointUnlocked(const std::string& endpoint, const TEndpointCancellation* cancellation) {
     const auto recordIt = std::ranges::find_if(Records_, [&](const TEndpointRecord& r) {
         return r.Endpoint == endpoint && r.Priority != PessimizedPriority;
     });
-    if (recordIt == Records_.end()) {
+    if (recordIt == Records_.end() ||
+        (cancellation && cancellation != recordIt->Cancellation.get())) {
         return false;
     }
 
-    const auto nodeId = recordIt->NodeId;
     recordIt->Priority = PessimizedPriority;
 
     if (auto it = KnownEndpoints_.find(endpoint); it != KnownEndpoints_.end()) {
         it->second.Priority = PessimizedPriority;
-    }
-
-    if (auto it = KnownEndpointsByNodeId_.find(nodeId); it != KnownEndpointsByNodeId_.end()
-        && it->second.Record.Endpoint == endpoint)
-    {
-        it->second.Record.Priority = PessimizedPriority;
     }
 
     ++PessimizedEndpointCount_;
@@ -190,9 +206,9 @@ bool TEndpointElectorSafe::PessimizeEndpointUnlocked(const std::string& endpoint
     return true;
 }
 
-void TEndpointElectorSafe::PessimizeEndpoint(const std::string& endpoint) {
+void TEndpointElectorSafe::PessimizeEndpoint(const std::string& endpoint, const TEndpointCancellation* cancellation) {
     std::unique_lock guard(Mutex_);
-    if (PessimizeEndpointUnlocked(endpoint)) {
+    if (PessimizeEndpointUnlocked(endpoint, cancellation)) {
         Sort(Records_.begin(), Records_.end());
         BestK_ = GetBestK(Records_);
     }

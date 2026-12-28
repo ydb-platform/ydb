@@ -176,14 +176,14 @@ namespace NKikimr {
                     {"marker", "BSVDD01"});
                 ParentId = parentId;
                 // sample the stripe chunks before taking the snapshot: the set has to stay fixed for the whole scan
-                TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvHugeQueryStripeChunks, 0,
+                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvHugeQueryStripeChunks, 0,
                     DCtx->HugeKeeperId, SelfId(), nullptr, 0));
                 Become(&TThis::StateFunc);
             }
 
             void Handle(TEvHugeStripeChunks::TPtr ev) {
                 StripeChunks = std::move(ev->Get()->StripeChunks);
-                Send(DCtx->SkeletonId, new TEvTakeHullSnapshot(false));
+                Send(DCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
             }
 
             void Handle(TEvTakeHullSnapshotResult::TPtr ev) {
@@ -215,13 +215,13 @@ namespace NKikimr {
                             {"marker", "BSVDD10"},
                             {"spaceCouldBeFreedViaCompaction", spaceCouldBeFreedViaCompaction},
                             {"garbageThresholdToRunCompaction", garbageThresholdToRunCompaction});
-                        Send(CompactionManagerId, new TEvStartCompactionFromDefrag());
+                        Send(CompactionManagerId, NActors::NewEvent<TEvStartCompactionFromDefrag>());
                     }
 
                     // check if we need to run defragmentation
                     if (HugeHeapDefragmentationRequired(oos, canBeFreedChunks - freedChunks, totalChunks - freedChunks, defaultPercent, hugeDefragFreeSpaceBorder)) {
                         TChunksToDefrag chunksToDefrag = calcStat.GetChunksToDefrag(MaxInflightDefragChunks(DCtx->VCfg->MaxChunksToDefragInflight, canBeFreedChunks - freedChunks));
-                        res = std::make_unique<TEvDefragStartQuantum>(std::move(chunksToDefrag));
+                        res = NActors::MakeEventUnique<TEvDefragStartQuantum>(std::move(chunksToDefrag));
                     }
 
                     YDB_LOG_INFO_COMP(BS_VDISK_DEFRAG, VDISKP(DCtx->VCtx->VDiskLogPrefix, "scan finished"),
@@ -235,7 +235,7 @@ namespace NKikimr {
                         {"garbageThresholdToRunCompaction", garbageThresholdToRunCompaction});
                 }
                 if (!res) {
-                    res = std::make_unique<TEvDefragStartQuantum>(TChunksToDefrag());
+                    res = NActors::MakeEventUnique<TEvDefragStartQuantum>(TChunksToDefrag());
                 }
                 Send(ParentId, res.release());
                 PassAway();
@@ -268,23 +268,23 @@ namespace NKikimr {
             Y_VERIFY_S(ev->Sender == PlannerId, DCtx->VCtx->VDiskLogPrefix);
             PlannerId = {};
             if (ev->Get()->ChunksToDefrag) {
-                ctx.Send(new IEventHandle(DefragActorId, SelfId(), ev->ReleaseBase().Release()));
+                ctx.Send(IEventHandle::Create(DefragActorId, SelfId(), ev->ReleaseBase().Release()));
             } else {
-                ctx.Schedule(GeneratePause(), new TEvents::TEvWakeup);
+                ctx.Schedule(GeneratePause(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
         void Bootstrap(const TActorContext &ctx) {
             CompactionManagerId = RunInBatchPool(ctx, new TDefragCompactionManager(DCtx));
-            Become(&TThis::StateFunc, ctx, TDuration::FromValue(RandomNumber<ui64>(PauseMin.GetValue() + 1)), new TEvents::TEvWakeup);
+            Become(&TThis::StateFunc, ctx, TDuration::FromValue(RandomNumber<ui64>(PauseMin.GetValue() + 1)), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Die(const TActorContext& ctx) override {
             if (PlannerId) {
-                ctx.Send(new IEventHandle(TEvents::TSystem::Poison, 0, PlannerId, {}, nullptr, 0));
+                ctx.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, PlannerId, {}, nullptr, 0));
             }
             if (CompactionManagerId) {
-                ctx.Send(new IEventHandle(TEvents::TSystem::Poison, 0, CompactionManagerId, {}, nullptr, 0));
+                ctx.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, CompactionManagerId, {}, nullptr, 0));
             }
             TActorBootstrapped::Die(ctx);
         }
@@ -425,7 +425,7 @@ namespace NKikimr {
                 },
                 [&](TEvHullShredDefrag::TPtr& ev) {
                     if (mstat.Eof) {
-                        Send(ev->Sender, new TEvHullShredDefragResult, 0, ev->Cookie);
+                        Send(ev->Sender, NActors::NewEvent<TEvHullShredDefragResult>(), 0, ev->Cookie);
                         return true;
                     } else {
                         return false;
@@ -489,7 +489,7 @@ namespace NKikimr {
             Y_VERIFY_S(subrequest == TDbMon::Defrag, DCtx->VCtx->VDiskLogPrefix);
             TStringStream str;
             RenderHtml(str);
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), subrequest));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), subrequest));
         }
 
         void RenderHtml(IOutputStream &str) const {

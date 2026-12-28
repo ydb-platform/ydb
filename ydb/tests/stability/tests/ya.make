@@ -20,6 +20,11 @@ PY3TEST()
         ydb/tests/stress/common
     )
 
+    DEPENDS (
+        ydb/tests/stability/nemesis
+        ydb/tests/stability/tool
+    )
+
     IF(NOT NOT_INCLUDE_CLI)
         DEPENDS (
             ydb/apps/ydb
@@ -46,7 +51,6 @@ PY3TEST()
             ydb/tests/stress/streaming
             ydb/tests/stress/kv_volume
             ydb/tests/stress/sqs_topic
-            ydb/tests/stability/nemesis
             ydb/tests/stress/min_max_workload
             ydb/tests/stress/result_set_format
             ydb/tests/stress/remove_storage_groups

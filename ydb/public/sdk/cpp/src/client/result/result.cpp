@@ -140,6 +140,20 @@ const std::vector<std::string>& TResultSet::GetBytesData() const {
     return Impl_->BytesData_;
 }
 
+void TResultSet::AppendArrowDataTo(std::string& schema, std::vector<std::string>& batches) && {
+    if (schema.empty()) {
+        schema = std::move(Impl_->ArrowSchema_);
+    }
+
+    if (batches.empty()) {
+        batches = std::move(Impl_->BytesData_);
+    } else {
+        for (auto& batch : Impl_->BytesData_) {
+            batches.emplace_back(std::move(batch));
+        }
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 class TResultSetParser::TImpl {

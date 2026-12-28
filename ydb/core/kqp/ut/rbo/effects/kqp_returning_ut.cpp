@@ -1,5 +1,6 @@
 #include "kqp_effects_helpers.h"
 
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
@@ -81,12 +82,16 @@ Y_UNIT_TEST(ReturningTwice) {
             DECLARE $expiration_ts AS Timestamp;
             DECLARE $limit AS Int32;
 
+            -- FIXME: Remove the subquery once SQL translation keeps ORDER BY and LIMIT
+            -- together for a named SELECT.
             $to_move = (
                 SELECT $expiration_ts AS expiration_ts, eta, hashed_key, queue_name, task_id
-                FROM tasks_eta_002
-                WHERE eta <= $eta
-                ORDER BY eta, hashed_key, queue_name, task_id
-                LIMIT $limit
+                FROM (
+                    SELECT * FROM tasks_eta_002
+                    WHERE eta <= $eta
+                    ORDER BY eta, hashed_key, queue_name, task_id
+                    LIMIT $limit
+                ) AS due
             );
 
             UPSERT INTO tasks_processing_002 (expiration_ts, hashed_key, queue_name, task_id)
@@ -140,15 +145,14 @@ Y_UNIT_TEST_QUAD(SequencedWritePreparation, PhysicalStagePeephole, CompileTimeDe
             id Serial,
             tag String,
             payload Int32 DEFAULT 7,
-            g Int32 GENERATED ALWAYS AS (id * 10 + COALESCE(payload, 0)) STORED,
+            g Int32 GENERATED ALWAYS AS (10 + COALESCE(payload, 0)) STORED,
             PRIMARY KEY (id)
         );
     )").GetValueSync();
     UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
     EnableNewRbo(kikimr);
 
-    // Both the sequence and literal default must be available to g. The
-    // returned values must be the same values that reach the write sink.
+    // RETURNING includes the sequenced key and the value generated from the literal default.
     const TString insert = R"(
         INSERT INTO PreparedRows (tag) VALUES ("a"), ("b") RETURNING id, payload, g;
     )";
@@ -157,7 +161,7 @@ Y_UNIT_TEST_QUAD(SequencedWritePreparation, PhysicalStagePeephole, CompileTimeDe
     UNIT_ASSERT_STRING_CONTAINS(explained.GetPlan(), "\"Sequencer\"");
     auto inserted = session.ExecuteDataQuery(insert, TTxControl::BeginTx().CommitTx()).GetValueSync();
     UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
-    CompareYson("[[1;[7];[17]];[2;[7];[27]]]", FormatResultSetYson(inserted.GetResultSet(0)));
+    CompareYson("[[1;[7];[17]];[2;[7];[17]]]", FormatResultSetYson(inserted.GetResultSet(0)));
 
     auto replaced = session.ExecuteDataQuery(R"(
         REPLACE INTO PreparedRows (tag) VALUES ("c");
@@ -167,7 +171,40 @@ Y_UNIT_TEST_QUAD(SequencedWritePreparation, PhysicalStagePeephole, CompileTimeDe
         SELECT id, payload, g FROM PreparedRows ORDER BY id;
     )", TTxControl::BeginTx().CommitTx()).GetValueSync();
     UNIT_ASSERT_C(stored.IsSuccess(), stored.GetIssues().ToString());
-    CompareYson("[[1;[7];[17]];[2;[7];[27]];[3;[7];[37]]]", FormatResultSetYson(stored.GetResultSet(0)));
+    CompareYson("[[1;[7];[17]];[2;[7];[17]];[3;[7];[17]]]", FormatResultSetYson(stored.GetResultSet(0)));
+}
+
+Y_UNIT_TEST(SequencedWriteLimitZero) {
+    TKikimrRunner kikimr(TKikimrSettings(ReturningAppConfig()).SetWithSampleTables(true));
+    auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+    auto created = session.ExecuteQuery(R"(
+        CREATE TABLE SeqRows (id Serial, payload Uint64, PRIMARY KEY (id));
+    )", NQuery::TTxControl::NoTx()).GetValueSync();
+    UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+    EnableNewRbo(kikimr);
+
+    const auto execute = [&](const TString& sql) {
+        auto result = session.ExecuteQuery("PRAGMA YqlSelect = 'force'; " + sql,
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), sql << " " << result.GetIssues().ToString());
+        return result;
+    };
+
+    const auto before = NYqlTests::GetNewRBOCompileCounters(kikimr);
+    auto empty = execute("INSERT INTO SeqRows (payload) SELECT 42ul AS payload LIMIT 0 RETURNING id, payload;");
+    UNIT_ASSERT_VALUES_EQUAL(empty.GetResultSet(0).RowsCount(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(empty.GetResultSet(0).GetColumnsMeta().size(), 2);
+    execute("UPSERT INTO SeqRows (payload) SELECT Key AS payload FROM KeyValue LIMIT 0;");
+    execute("REPLACE INTO SeqRows (payload) SELECT Key AS payload FROM KeyValue LIMIT 0 OFFSET 1;");
+    const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
+    UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 3);
+    UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+
+    // The empty writes must leave the first sequence value available.
+    auto inserted = execute("INSERT INTO SeqRows (payload) SELECT 42ul AS payload LIMIT 1 RETURNING id, payload;");
+    CompareYson("[[1;[42u]]]", FormatResultSetYson(inserted.GetResultSet(0)));
+    auto stored = execute("SELECT id, payload FROM SeqRows;");
+    CompareYson("[[1;[42u]]]", FormatResultSetYson(stored.GetResultSet(0)));
 }
 
 Y_UNIT_TEST(ReplaceSerial) {

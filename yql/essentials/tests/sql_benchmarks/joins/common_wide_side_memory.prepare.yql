@@ -1,0 +1,8 @@
+SELECT
+    AsList(
+        AsStruct(Just(index) AS lhs, 0U AS table_index),
+        AsStruct(Just(index + 1L) AS lhs, 0U AS table_index)
+    ) AS items
+FROM
+    Input
+;

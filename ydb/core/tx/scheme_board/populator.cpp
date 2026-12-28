@@ -93,7 +93,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     void ProcessSync(NInternalEvents::TEvDescribeResult* msg = nullptr, const TPathId& pathId = TPathId()) {
         if (msg == nullptr) {
             BatchSize = 0;
-            Send(Parent, new NInternalEvents::TEvRequestDescribe(pathId, Replica));
+            Send(Parent, NActors::NewEvent<NInternalEvents::TEvRequestDescribe>(pathId, Replica));
             return;
         }
 
@@ -142,7 +142,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
 
         if (++BatchSize < BatchSizeLimit) {
             CurPathId = CurPathId.NextId();
-            Send(Parent, new NInternalEvents::TEvRequestDescribe(CurPathId, Replica));
+            Send(Parent, NActors::NewEvent<NInternalEvents::TEvRequestDescribe>(CurPathId, Replica));
         } else {
             update->Record.SetNeedAck(true);
             BatchSize = 0;
@@ -255,7 +255,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
         }
 
         UpdatesRequested[it->first].Merge(it->second);
-        Send(Parent, new NInternalEvents::TEvRequestUpdate(it->first));
+        Send(Parent, NActors::NewEvent<NInternalEvents::TEvRequestUpdate>(it->first));
         Updates.erase(it);
 
         return true;
@@ -370,7 +370,7 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
             LastAckedPathId = CurPathId;
 
             CurPathId = CurPathId.NextId();
-            Send(Parent, new NInternalEvents::TEvRequestDescribe(CurPathId, Replica));
+            Send(Parent, NActors::NewEvent<NInternalEvents::TEvRequestDescribe>(CurPathId, Replica));
         }
 
         DequeueUpdate(ev);
@@ -446,12 +446,12 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     }
 
     void SomeSleep() {
-        Become(&TThis::StateSleep, TDuration::MilliSeconds(50), new TEvents::TEvWakeup());
+        Become(&TThis::StateSleep, TDuration::MilliSeconds(50), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void PassAway() override {
         if (Replica.NodeId() != SelfId().NodeId()) {
-            Send(MakeInterconnectProxyId(Replica.NodeId()), new TEvents::TEvUnsubscribe());
+            Send(MakeInterconnectProxyId(Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
 
         TMonitorableActor::PassAway();
@@ -696,7 +696,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
 
         if (Descriptions.empty()) {
-            Send(replicaPopulator, new NInternalEvents::TEvDescribeResult(true));
+            Send(replicaPopulator, NActors::NewEvent<NInternalEvents::TEvDescribeResult>(true));
             return;
         }
 
@@ -734,14 +734,14 @@ class TPopulator: public TMonitorableActor<TPopulator> {
 
         if (it == Descriptions.end()) {
             if (startPathId >= MaxPathId) {
-                Send(replicaPopulator, new NInternalEvents::TEvDescribeResult(true));
+                Send(replicaPopulator, NActors::NewEvent<NInternalEvents::TEvDescribeResult>(true));
                 return;
             }
 
             if (startPathId.OwnerId == Owner) {
-                Send(replicaPopulator, new NInternalEvents::TEvDescribeResult(startPathId.LocalPathId, MaxPathId.LocalPathId));
+                Send(replicaPopulator, NActors::NewEvent<NInternalEvents::TEvDescribeResult>(startPathId.LocalPathId, MaxPathId.LocalPathId));
             } else {
-                Send(replicaPopulator, new NInternalEvents::TEvDescribeResult(1, MaxPathId.LocalPathId));
+                Send(replicaPopulator, NActors::NewEvent<NInternalEvents::TEvDescribeResult>(1, MaxPathId.LocalPathId));
             }
             return;
         }
@@ -750,7 +750,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
 
         if (description.PathId.OwnerId != Owner) {
             // this is an alien migrated migrated path from another owner, push it as a dot
-            Send(replicaPopulator, new NInternalEvents::TEvDescribeResult(0, 0, description));
+            Send(replicaPopulator, NActors::NewEvent<NInternalEvents::TEvDescribeResult>(0, 0, description));
             return;
         }
 
@@ -770,11 +770,11 @@ class TPopulator: public TMonitorableActor<TPopulator> {
 
         if (description.Status == NKikimrScheme::EStatus::StatusRedirectDomain) {
             // this path has been migrated to another owner
-            Send(replicaPopulator, new NInternalEvents::TEvDescribeResult(deletedBegin, deletedEnd, it->first.LocalPathId));
+            Send(replicaPopulator, NActors::NewEvent<NInternalEvents::TEvDescribeResult>(deletedBegin, deletedEnd, it->first.LocalPathId));
             return;
         }
 
-        Send(replicaPopulator, new NInternalEvents::TEvDescribeResult(deletedBegin, deletedEnd, description));
+        Send(replicaPopulator, NActors::NewEvent<NInternalEvents::TEvDescribeResult>(deletedBegin, deletedEnd, description));
     }
 
     void Handle(NInternalEvents::TEvRequestUpdate::TPtr& ev) {
@@ -796,7 +796,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
         update->Record.SetNeedAck(true);
 
-        Send(ev->Sender, new TEvPrivate::TEvRefreshUpdate(std::move(update)));
+        Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvRefreshUpdate>(std::move(update)));
     }
 
     void DelayUpdate(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
@@ -959,7 +959,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
                 if (pathComplete || completedVersion < pendingPath->first.second) {
                     const ui64 releaseVersion = pathComplete ? Max<ui64>() : completedVersion;
                     for (const auto& replicaPopulator : route->ReplicaPopulators) {
-                        Send(replicaPopulator, new TEvPrivate::TEvPublicationComplete(pathId, releaseVersion, ev->Cookie));
+                        Send(replicaPopulator, NActors::NewEvent<TEvPrivate::TEvPublicationComplete>(pathId, releaseVersion, ev->Cookie));
                     }
                 }
                 if (pathComplete) {
@@ -1153,7 +1153,7 @@ public:
         TMonitorableActor::Bootstrap();
 
         const TActorId proxy = MakeStateStorageProxyID();
-        Send(proxy, new TEvStateStorage::TEvListSchemeBoard(true), IEventHandle::FlagTrackDelivery);
+        Send(proxy, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoard>(true), IEventHandle::FlagTrackDelivery);
         Become(&TThis::StateResolve);
     }
 

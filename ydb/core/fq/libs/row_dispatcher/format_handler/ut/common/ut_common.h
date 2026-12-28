@@ -9,6 +9,13 @@
 
 #include <functional>
 
+using TAllocStateTls = NTls::TValue<NKikimr::NMiniKQL::TAllocState*>;
+
+template <>
+inline void Out<TAllocStateTls>(IOutputStream& out, TTypeTraits<TAllocStateTls>::TFuncParam value) {
+    out << static_cast<const void*>(value.Get());
+}
+
 namespace NFq::NRowDispatcher::NTests {
 
 static constexpr TDuration WAIT_TIMEOUT = TDuration::Seconds(20);
@@ -76,7 +83,7 @@ public:
     static TMessageStreamRecord GetRecord(ui64 offset, const TString& data);
 
 public:
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemoryInfo;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemoryInfo;
     std::unique_ptr<NKikimr::NMiniKQL::THolderFactory> HolderFactory;
 
 protected:

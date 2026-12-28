@@ -100,7 +100,7 @@ jobs:
         with:
           revision: "${{ github.sha }}"
           src-root: ${{ vars.SRC_ROOT }}
-          cli-version: "stable"
+          cli-version: "5.72.0"
           use-ya-opensource: false
 
   upload:
@@ -120,6 +120,7 @@ jobs:
           storage-access-key-id: ${{ secrets.DOCS_AWS_KEY_ID }}
           storage-secret-access-key: ${{ secrets.DOCS_AWS_SECRET_ACCESS_KEY }}
           storage-region: ${{ vars.DOCS_AWS_REGION }}
+          cli-version: "5.72.0"
 
   release:
     needs: upload

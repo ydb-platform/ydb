@@ -21,7 +21,7 @@ namespace NKikimr {
 
     void TBlobRecoveryActor::StopQueues() {
         for (const auto& [vdiskId, queue] : Queues) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, queue.QueueActorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queue.QueueActorId, {}, nullptr, 0));
         }
     }
 
@@ -71,7 +71,7 @@ namespace NKikimr {
                 connected |= {&Info->GetTopology(), vdiskId};
             }
         }
-        IsConnected = Info->GetQuorumChecker().CheckReadFailModelForGroup(*Info, ~connected);
+        IsConnected = Info->CheckQuorumForGroup(connected, TBlobStorageGroupInfo::EQuorum::Read);
         if (IsConnected) {
             SendPendingQueries();
         }

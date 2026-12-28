@@ -10,24 +10,90 @@
 
 namespace NKikimr::NColumnShard {
 
-bool TDeferredPortionLoader::DecideOnStart() {
-    Enabled = HasAppData() && AppDataVerified().ColumnShardConfig.GetDeferredPortionLoadingSettings().GetEnabled();
-    for (const auto& [_, granule] : TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().GetTables()) {
+namespace {
+
+using NOlap::NDataLocks::ELockCategory;
+
+class TDeferredLoadingLock final: public NOlap::NDataLocks::ILock {
+private:
+    const NOlap::TColumnEngineForLogs& Engine;
+
+    std::optional<TString> DoIsLocked(const NOlap::TPortionInfo& portion, ELockCategory category, const THashSet<TString>&) const override {
+        if (category == ELockCategory::Compaction && portion.GetMeta().GetDeletionsCount()) {
+            const auto& loaded = Engine.GetGranuleVerified(portion.GetPathId()).GetLoadedKeyRanges();
+            if (!loaded.CoversAll() && !loaded.Covers(portion.IndexKeyStart(), portion.IndexKeyEnd())) {
+                return GetLockName();
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<TString> DoIsLocked(const NOlap::TGranuleMeta&, ELockCategory, const THashSet<TString>&) const override {
+        return std::nullopt;
+    }
+
+    bool DoIsEmpty() const override {
+        return false;
+    }
+
+public:
+    explicit TDeferredLoadingLock(const NOlap::TColumnEngineForLogs& engine)
+        : ILock("DeferredPortionLoading", ELockCategory::Compaction)
+        , Engine(engine)
+    {
+    }
+};
+
+// local-db orders Decimal numerically and columnshard by bytes, so with a Decimal key the index is not in the order of the keys
+bool IsIndexInKeyOrder(const NOlap::TColumnEngineForLogs& engine) {
+    // TODO: allow Decimal once the tablet's numeric Decimal comparison mode (#56893) is on
+    const auto& keyColumns = engine.GetVersionedIndex().GetLastSchema()->GetIndexInfo().GetPrimaryKeyColumns();
+    return std::none_of(keyColumns.begin(), keyColumns.end(), [](const NOlap::TNameTypeInfo& column) {
+        return column.second.GetTypeId() == NScheme::NTypeIds::Decimal;
+    });
+}
+
+}   // namespace
+
+TDeferredPortionLoader::~TDeferredPortionLoader() {
+    ReleaseCompactionLock();
+}
+
+void TDeferredPortionLoader::ReleaseCompactionLock() {
+    if (CompactionLock) {
+        CompactionLock->Release(DataLocksManager);
+        CompactionLock.reset();
+    }
+}
+
+bool TDeferredPortionLoader::EnableIfSupported() {
+    const auto& engine = TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
+    Enabled = HasAppData() && AppDataVerified().ColumnShardConfig.GetDeferredPortionLoadingSettings().GetEnabled() && IsIndexInKeyOrder(engine);
+    for (const auto& [_, granule] : engine.GetTables()) {
         // in_mem reads the column chunks at the start, so it needs all the portions loaded right away
         Enabled &= !granule->LoadsChunksAtStart();
+    }
+    if (Enabled) {
+        CompactionLock = DataLocksManager.RegisterLock<TDeferredLoadingLock>(engine);
     }
     return Enabled;
 }
 
 bool TDeferredPortionLoader::Start() {
     YDB_LOG_VERIFY(Enabled);
+    YDB_LOG_VERIFY(CompactionLock);
     YDB_LOG_VERIFY(TablesToLoad.empty());
-    for (const auto& [pathId, granule] : TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().GetTables()) {
+    const auto& engine = TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
+    for (const auto& [pathId, granule] : engine.GetTables()) {
         if (!granule->GetLoadedKeyRanges().CoversAll()) {
             TablesToLoad.emplace_back(pathId);
         }
     }
-    return !TablesToLoad.empty();
+    if (TablesToLoad.empty()) {
+        ReleaseCompactionLock();
+        return false;
+    }
+    return true;
 }
 
 bool TDeferredPortionLoader::TryStartBatch() {
@@ -96,7 +162,11 @@ bool TDeferredPortionLoader::OnBatchLoaded(TBatch&& batch) {
         NextBatchBelow.insert_or_assign(batch.PathId, std::move(*batch.LastKey));
         TablesToLoad.emplace_back(batch.PathId);
     }
-    return TablesToLoad.empty();
+    if (TablesToLoad.empty()) {
+        ReleaseCompactionLock();
+        return true;
+    }
+    return false;
 }
 
 }   // namespace NKikimr::NColumnShard

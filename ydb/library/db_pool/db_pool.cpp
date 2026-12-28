@@ -124,7 +124,8 @@ private:
             .Subscribe([state = std::weak_ptr<int>(State), actorSystem = TActivationContext::ActorSystem(), selfId = SelfId(),
                            cookie = Request.Cookie](const NThreading::TFuture<NYdb::TStatus>& statusFuture) {
                 if (state.lock()) {
-                    actorSystem->Send(new IEventHandle(selfId, selfId, new TEvents::TEvDbFunctionResponse(statusFuture.GetValue()), 0, cookie));
+                    actorSystem->Send(IEventHandle::Create(
+                        selfId, selfId, NActors::NewEvent<TEvents::TEvDbFunctionResponse>(statusFuture.GetValue()), 0, cookie));
                 }
             });
     }
@@ -154,7 +155,7 @@ private:
 
         if (!WakeupScheduled) {
             WakeupScheduled = true;
-            Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         }
     }
 
@@ -229,11 +230,11 @@ public:
         const auto cancelled = NYdb::TStatus(NYdb::EStatus::CANCELLED, std::move(issues));
 
         for (const auto& pRequest : Requests) {
-            Send(pRequest.Sender, new TEvents::TEvDbFunctionResponse(cancelled), 0, pRequest.Cookie);
+            Send(pRequest.Sender, NActors::NewEvent<TEvents::TEvDbFunctionResponse>(cancelled), 0, pRequest.Cookie);
         }
 
         for (const auto& [_, pRequest] : InflightRequests) {
-            Send(pRequest.Sender, new TEvents::TEvDbFunctionResponse(cancelled), 0, pRequest.Cookie);
+            Send(pRequest.Sender, NActors::NewEvent<TEvents::TEvDbFunctionResponse>(cancelled), 0, pRequest.Cookie);
         }
 
         TBase::PassAway();
@@ -327,7 +328,7 @@ private:
         const auto worker = *FreeWorkers.begin();
         FreeWorkers.erase(FreeWorkers.begin());
         Y_VALIDATE(InflightRequests.emplace(worker, request).second, "Unexpected worker state: " << worker);
-        Send(worker, new TEvents::TEvDbFunctionRequest(request.Handler), 0, request.Cookie);
+        Send(worker, NActors::NewEvent<TEvents::TEvDbFunctionRequest>(request.Handler), 0, request.Cookie);
     }
 
     void ReportStats() {
@@ -335,7 +336,7 @@ private:
 
         if (!WakeupScheduled) {
             WakeupScheduled = true;
-            Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         }
     }
 
@@ -414,7 +415,7 @@ public:
             {"logPrefix", LogPrefix()},
             {"to", proxyId});
         Become(&TDbRequest::StateFunc);
-        Send(proxyId, new TEvents::TEvDbFunctionRequest(Handler), IEventHandle::FlagTrackDelivery);
+        Send(proxyId, NActors::NewEvent<TEvents::TEvDbFunctionRequest>(Handler), IEventHandle::FlagTrackDelivery);
     }
 
 private:
@@ -435,7 +436,7 @@ private:
             {"from", ev->Sender},
             {"reason", ev->Get()->Reason},
             {"to", proxyId});
-        Send(proxyId, new TEvents::TEvDbFunctionRequest(Handler), IEventHandle::FlagTrackDelivery);
+        Send(proxyId, NActors::NewEvent<TEvents::TEvDbFunctionRequest>(Handler), IEventHandle::FlagTrackDelivery);
     }
 
     TString LogPrefix() const {

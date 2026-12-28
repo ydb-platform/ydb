@@ -9,13 +9,14 @@
 
 namespace NYdb::NConsoleClient {
 
-TCommandConfig::TCommandConfig(TClientCommandTree* rootTree)
+TCommandConfig::TCommandConfig(TClientCommandTree* completionRoot)
     : TClientCommandTree("config", {}, "Manage YDB CLI configuration")
-    , RootTree(rootTree)
 {
     AddCommand(std::make_unique<TCommandProfile>());
     AddCommand(std::make_unique<TCommandConnectionInfo>());
-    AddCommand(std::make_unique<TCommandCompletion>(RootTree));
+    if (completionRoot) {
+        AddCommand(std::make_unique<TCommandCompletion>(completionRoot));
+    }
 }
 
 void TCommandConfig::Config(TConfig& config) {

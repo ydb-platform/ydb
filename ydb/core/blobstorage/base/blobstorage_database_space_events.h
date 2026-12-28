@@ -20,9 +20,12 @@ namespace NKikimr {
             NKikimrBlobStorage::TEvControllerDatabaseSpaceState, TEvBlobStorage::EvControllerDatabaseSpaceState> {
         TEvControllerDatabaseSpaceState() = default;
 
-        TEvControllerDatabaseSpaceState(TPathId scope, bool exhausted) {
+        TEvControllerDatabaseSpaceState(TPathId scope, bool exhausted, bool separateStorageSpaceErrors = false) {
             scope.ToProto(Record.MutableScope());
             Record.SetExhausted(exhausted);
+            if (exhausted && separateStorageSpaceErrors) {
+                Record.SetSeparateStorageSpaceErrors(true);
+            }
         }
     };
 

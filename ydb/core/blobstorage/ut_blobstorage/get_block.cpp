@@ -8,7 +8,7 @@ Y_UNIT_TEST_SUITE(GetBlock) {
         auto& runtime = env.Runtime;
         env.CreateBoxAndPool(1, 1);
         auto info = env.GetGroupInfo(env.GetGroups().front());
-        auto ev = std::make_unique<TEvBlobStorage::TEvGetBlock>(1u, TInstant::Max());
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGetBlock>(1u, TInstant::Max());
         const TActorId edge = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         runtime->WrapInActorContext(edge, [&] {
             SendToBSProxy(edge, info->GroupID, ev.release());

@@ -1,0 +1,1 @@
+SELECT id FROM t ASSUME ORDER BY id;

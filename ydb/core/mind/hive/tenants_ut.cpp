@@ -11,12 +11,73 @@
 
 #include "ut_common.h"
 
+#include <util/generic/hash_set.h>
+#include <util/string/join.h>
+
 #include <random>
 #include <vector>
 
 using namespace NKikimr;
 
 Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
+    static NSchemeCache::TDomainInfo::TPtr GetTenantDomain(TTestActorRuntime& runtime, const TActorId& sender, const TString& path) {
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Path = SplitPath(path);
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
+        runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.release()))), 0);
+
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
+        const auto& result = reply->Request->ResultSet.front();
+        UNIT_ASSERT_C(result.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
+            "SchemeCache navigate for " << path << " failed with status " << static_cast<int>(result.Status));
+        UNIT_ASSERT(result.DomainInfo);
+        UNIT_ASSERT(result.DomainInfo->Params.GetHive());
+        return result.DomainInfo;
+    }
+
+    enum class ETenantNodeState {
+        Registered,
+        Disconnected,
+    };
+
+    static void WaitForTenantNodes(TTestActorRuntime& runtime, const TActorId& sender, ui64 rootHive,
+            const NSchemeCache::TDomainInfo& tenantDomain, const THashSet<ui32>& nodeIds,
+            ETenantNodeState expected = ETenantNodeState::Registered) {
+        for (const auto hive : {rootHive, tenantDomain.Params.GetHive()}) {
+            const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+            while (true) {
+                runtime.SendToPipe(hive, sender, new TEvHive::TEvRequestHiveNodeStats(), 0, GetPipeConfigWithRetries());
+                TAutoPtr<IEventHandle> handle;
+                auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveNodeStats>(handle, TDuration::Seconds(30));
+                UNIT_ASSERT_C(reply, "No node stats from Hive " << hive);
+                THashSet<ui32> pending;
+                if (expected == ETenantNodeState::Registered) {
+                    pending = nodeIds;
+                }
+                for (const auto& node : reply->Record.GetNodeStats()) {
+                    const ui32 nodeId = node.GetNodeId();
+                    if (node.HasLastAliveTimestamp() || !nodeIds.contains(nodeId)) {
+                        continue;
+                    }
+                    if (expected == ETenantNodeState::Disconnected) {
+                        pending.insert(nodeId);
+                    } else if (TPathId::FromDomainKey(node.GetNodeDomain()) == tenantDomain.DomainKey) {
+                        pending.erase(nodeId);
+                    }
+                }
+                if (pending.empty()) {
+                    break;
+                }
+                UNIT_ASSERT_C(TInstant::Now() < deadline, "Hive " << hive << " still waiting for nodes " << JoinSeq(", ", pending)
+                    << (expected == ETenantNodeState::Disconnected ? " to disconnect" : " to register"));
+                Sleep(TDuration::MilliSeconds(100));
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestDrain) {
         TPortManager pm;
         Tests::TServerSettings serverSettings(pm.GetPort(2134));
@@ -78,6 +139,8 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         Cerr << "3.Drain" << Endl;
 
         const auto nodeId = runtime.GetNodeId(tenants.List("/Root/db1").front());
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
 
         {
             runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvDrainNode(nodeId));
@@ -142,35 +205,14 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             tenants.CreateTenant(request, 2, TDuration::Minutes(1));
         }
 
-        ui64 tenantHiveTablet;
-        {
-            auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Path = SplitPath("/Root/db1");
-            entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-            runtime.Send(new IEventHandle(
-                MakeSchemeCacheID(),
-                sender,
-                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())),
-                0);
-
-            TAutoPtr<IEventHandle> handle;
-            auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
-            auto& resultEntry = reply->Request->ResultSet.front();
-            UNIT_ASSERT_C(resultEntry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
-                    "SchemeCache navigate for /Root/db1 failed with status " << static_cast<int>(resultEntry.Status));
-            UNIT_ASSERT(resultEntry.DomainInfo);
-            tenantHiveTablet = resultEntry.DomainInfo->Params.GetHive();
-            UNIT_ASSERT(tenantHiveTablet != 0);
-
-        }
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
 
         auto checkCounter = [&](ui64 value) {
             static constexpr int MAX_RETRIES = 10;
             int i = 0;
             while (true) {
                 auto rootCounter = GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_NODES_DOWN);
-                auto tenantCounter = GetSimpleCounter(runtime, tenantHiveTablet, NHive::COUNTER_NODES_DOWN);
+                auto tenantCounter = GetSimpleCounter(runtime, tenantDomain->Params.GetHive(), NHive::COUNTER_NODES_DOWN);
                 if (rootCounter == value && tenantCounter == value) {
                     return;
                 }
@@ -184,6 +226,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         };
 
         const auto nodeId = runtime.GetNodeId(tenants.List("/Root/db1").back());
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
 
         {
             Ydb::Maintenance::CreateMaintenanceTaskRequest request;
@@ -203,7 +246,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
 
         checkCounter(1);
         tenants.Free("/Root/db1", 1);
-        Sleep(TDuration::MilliSeconds(100));
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId}, ETenantNodeState::Disconnected);
 
         {
             Ydb::Maintenance::DropMaintenanceTaskRequest request;
@@ -218,7 +261,199 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
         }
 
         tenants.Add("/Root/db1", 1);
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
         checkCounter(0);
+    }
+
+    Y_UNIT_TEST(TestCordonMultipleNodes) {
+        TPortManager pm;
+        Tests::TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetNodeCount(1)
+            .SetDynamicNodeCount(2)
+            .SetUseRealThreads(true)
+            .AddStoragePoolType("ssd");
+
+        Tests::TServer::TPtr server = new Tests::TServer(serverSettings);
+
+        auto& runtime = *server->GetRuntime();
+        auto cms = CreateTestBootstrapper(runtime, CreateTestTabletInfo(MakeCmsID(), TTabletTypes::Cms), &NCms::CreateCms);
+        runtime.EnableScheduleForActor(cms);
+        if (ENABLE_DETAILED_HIVE_LOG) {
+            runtime.SetLogPriority(NKikimrServices::HIVE, NActors::NLog::PRI_TRACE);
+            runtime.SetLogPriority(NKikimrServices::CMS, NActors::NLog::PRI_TRACE);
+        }
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = Tests::ChangeStateStorage(Tests::Hive, serverSettings.Domain);
+
+        Tests::TTenants tenants(server);
+
+        {
+            Ydb::Cms::CreateDatabaseRequest request;
+            request.set_path("/Root/db1");
+            auto* resources = request.mutable_resources();
+            auto* storage = resources->add_storage_units();
+            storage->set_unit_kind("ssd");
+            storage->set_count(1);
+            tenants.CreateTenant(request, 2, TDuration::Minutes(1));
+        }
+
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
+
+        auto checkCounter = [&](ui64 value) {
+            static constexpr int MAX_RETRIES = 10;
+            int i = 0;
+            while (true) {
+                auto rootCounter = GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_NODES_DOWN);
+                auto tenantCounter = GetSimpleCounter(runtime, tenantDomain->Params.GetHive(), NHive::COUNTER_NODES_DOWN);
+                if (rootCounter == value && tenantCounter == value) {
+                    return;
+                }
+                if (++i == MAX_RETRIES) {
+                    UNIT_ASSERT_VALUES_EQUAL(rootCounter, value);
+                    UNIT_ASSERT_VALUES_EQUAL(tenantCounter, value);
+                    return;
+                }
+                Sleep(TDuration::MilliSeconds(100));
+            }
+        };
+
+        THashSet<ui32> nodeIds;
+        for (const auto nodeIdx : tenants.List("/Root/db1")) {
+            nodeIds.insert(runtime.GetNodeId(nodeIdx));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(nodeIds.size(), 2);
+
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, nodeIds);
+
+        // Each Hive reply is matched to its action by cookie, so all of them must carry it through the tenant hive
+        {
+            Ydb::Maintenance::CreateMaintenanceTaskRequest request;
+            request.mutable_task_options()->set_availability_mode(Ydb::Maintenance::AVAILABILITY_MODE_WEAK);
+            request.mutable_task_options()->set_task_uid("cordon-task");
+            for (const auto nodeId : nodeIds) {
+                auto* cordon = request.add_action_groups()->add_actions()->mutable_cordon_action();
+                cordon->mutable_scope()->set_node_id(nodeId);
+            }
+
+            auto ev = std::make_unique<NCms::TEvCms::TEvCreateMaintenanceTaskRequest>();
+            ev->Record.SetUserSID("test-user");
+            *ev->Record.MutableRequest() = std::move(request);
+            runtime.SendToPipe(MakeCmsID(), sender, ev.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<NCms::TEvCms::TEvMaintenanceTaskResponse>(handle, TDuration::Seconds(30));
+            UNIT_ASSERT_C(reply, "No reply to CreateMaintenanceTask");
+            Cerr << "Cordon result: " << reply->Record.ShortDebugString() << Endl;
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        }
+
+        checkCounter(2);
+
+        {
+            Ydb::Maintenance::DropMaintenanceTaskRequest request;
+            request.set_task_uid("cordon-task");
+
+            auto ev = std::make_unique<NCms::TEvCms::TEvDropMaintenanceTaskRequest>();
+            *ev->Record.MutableRequest() = std::move(request);
+            runtime.SendToPipe(MakeCmsID(), sender, ev.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<NCms::TEvCms::TEvManageMaintenanceTaskResponse>(handle, TDuration::Seconds(30));
+            UNIT_ASSERT_C(reply, "No reply to DropMaintenanceTask");
+            Cerr << "Uncordon result: " << reply->Record.ShortDebugString() << Endl;
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        }
+
+        checkCounter(0);
+    }
+
+    Y_UNIT_TEST(TestDrainViaMaintenanceApi) {
+        TPortManager pm;
+        Tests::TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetNodeCount(1)
+            .SetDynamicNodeCount(2)
+            .SetUseRealThreads(true)
+            .AddStoragePoolType("ssd");
+
+        Tests::TServer::TPtr server = new Tests::TServer(serverSettings);
+
+        auto& runtime = *server->GetRuntime();
+        auto cms = CreateTestBootstrapper(runtime, CreateTestTabletInfo(MakeCmsID(), TTabletTypes::Cms), &NCms::CreateCms);
+        runtime.EnableScheduleForActor(cms);
+        if (ENABLE_DETAILED_HIVE_LOG) {
+            runtime.SetLogPriority(NKikimrServices::HIVE, NActors::NLog::PRI_TRACE);
+            runtime.SetLogPriority(NKikimrServices::CMS, NActors::NLog::PRI_TRACE);
+        }
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 hiveTablet = Tests::ChangeStateStorage(Tests::Hive, serverSettings.Domain);
+
+        Tests::TTenants tenants(server);
+
+        {
+            Ydb::Cms::CreateDatabaseRequest request;
+            request.set_path("/Root/db1");
+            auto* resources = request.mutable_resources();
+            auto* storage = resources->add_storage_units();
+            storage->set_unit_kind("ssd");
+            storage->set_count(1);
+            tenants.CreateTenant(request, 2, TDuration::Minutes(1));
+        }
+
+        // The node is served by the tenant hive, so the root hive forwards drain info requests there
+        const auto nodeId = runtime.GetNodeId(tenants.List("/Root/db1").back());
+        const auto tenantDomain = GetTenantDomain(runtime, sender, "/Root/db1");
+        WaitForTenantNodes(runtime, sender, hiveTablet, *tenantDomain, {nodeId});
+
+        {
+            Ydb::Maintenance::CreateMaintenanceTaskRequest request;
+            request.mutable_task_options()->set_availability_mode(Ydb::Maintenance::AVAILABILITY_MODE_WEAK);
+            request.mutable_task_options()->set_task_uid("drain-task");
+            auto* drain = request.add_action_groups()->add_actions()->mutable_drain_action();
+            drain->mutable_scope()->set_node_id(nodeId);
+
+            auto ev = std::make_unique<NCms::TEvCms::TEvCreateMaintenanceTaskRequest>();
+            ev->Record.SetUserSID("test-user");
+            *ev->Record.MutableRequest() = std::move(request);
+            runtime.SendToPipe(MakeCmsID(), sender, ev.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<NCms::TEvCms::TEvMaintenanceTaskResponse>(handle, TDuration::Seconds(30));
+            UNIT_ASSERT(reply);
+            Cerr << "Drain result: " << reply->Record.ShortDebugString() << Endl;
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        }
+
+        auto getActionStatus = [&] {
+            auto ev = std::make_unique<NCms::TEvCms::TEvGetMaintenanceTaskRequest>();
+            ev->Record.MutableRequest()->set_task_uid("drain-task");
+            runtime.SendToPipe(MakeCmsID(), sender, ev.release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<NCms::TEvCms::TEvGetMaintenanceTaskResponse>(handle, TDuration::Seconds(30));
+            UNIT_ASSERT_C(reply, "No reply to GetMaintenanceTask");
+            Cerr << "Get result: " << reply->Record.ShortDebugString() << Endl;
+            UNIT_ASSERT_VALUES_EQUAL_C(reply->Record.GetStatus(), Ydb::StatusIds::SUCCESS, reply->Record.ShortDebugString());
+            const auto& result = reply->Record.GetResult();
+            UNIT_ASSERT_VALUES_EQUAL(result.action_group_states_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.action_group_states(0).action_states_size(), 1);
+            return result.action_group_states(0).action_states(0).status();
+        };
+
+        static constexpr int MAX_RETRIES = 100;
+        bool drainStarted = false;
+        for (int i = 0;; ++i) {
+            const auto status = getActionStatus();
+            if (status == Ydb::Maintenance::ActionState::ACTION_STATUS_PERFORMED) {
+                break;
+            }
+            // CMS may acknowledge the task before the tenant Hive sees the drain.
+            if (status == Ydb::Maintenance::ActionState::ACTION_STATUS_IN_PROGRESS) {
+                drainStarted = true;
+            } else {
+                UNIT_ASSERT_C(!drainStarted && status == Ydb::Maintenance::ActionState::ACTION_STATUS_UNSPECIFIED,
+                    "Unexpected action status " << Ydb::Maintenance::ActionState::ActionStatus_Name(status));
+            }
+            UNIT_ASSERT_C(i < MAX_RETRIES, "Drain did not finish");
+            Sleep(TDuration::MilliSeconds(100));
+        }
     }
 
     Y_UNIT_TEST(TestShrinkStoragePool) {
@@ -253,28 +488,7 @@ Y_UNIT_TEST_SUITE(THiveTestWithTenants) {
             tenants.CreateTenant(request, 1, TDuration::Minutes(1));
         }
 
-        ui64 tenantHiveTablet;
-        {
-            auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
-            auto& entry = request->ResultSet.emplace_back();
-            entry.Path = SplitPath("/Root/db1");
-            entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-            runtime.Send(new IEventHandle(
-                MakeSchemeCacheID(),
-                sender,
-                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release())),
-                0);
-
-            TAutoPtr<IEventHandle> handle;
-            auto reply = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);
-            auto& resultEntry = reply->Request->ResultSet.front();
-            UNIT_ASSERT_C(resultEntry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok,
-                    "SchemeCache navigate for /Root/db1 failed with status " << static_cast<int>(resultEntry.Status));
-            UNIT_ASSERT(resultEntry.DomainInfo);
-            tenantHiveTablet = resultEntry.DomainInfo->Params.GetHive();
-            UNIT_ASSERT(tenantHiveTablet != 0);
-
-        }
+        const ui64 tenantHiveTablet = GetTenantDomain(runtime, sender, "/Root/db1")->Params.GetHive();
 
         Cerr << "--Add Groups" << Endl;
         {

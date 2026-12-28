@@ -54,7 +54,7 @@ void TEvBlobStorage::TEvPut::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvPutResult> TEvBlobStorage::TEvPut::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId groupId) {
-    auto res = std::make_unique<TEvPutResult>(status, Id, TStorageStatusFlags(), groupId, 0.0f);
+    auto res = NActors::MakeEventUnique<TEvPutResult>(status, Id, TStorageStatusFlags(), groupId, 0.0f);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -91,7 +91,7 @@ void TEvBlobStorage::TEvGet::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvGetResult> TEvBlobStorage::TEvGet::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId groupId) {
-    auto res = std::make_unique<TEvGetResult>(status, QuerySize, groupId);
+    auto res = NActors::MakeEventUnique<TEvGetResult>(status, QuerySize, groupId);
     for (ui32 i = 0; i < QuerySize; ++i) {
         const auto& from = Queries[i];
         auto& to = res->Responses[i];
@@ -113,7 +113,7 @@ void TEvBlobStorage::TEvCheckIntegrity::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvCheckIntegrityResult> TEvBlobStorage::TEvCheckIntegrity::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId /*groupId*/) {
-    auto res = std::make_unique<TEvCheckIntegrityResult>(status);
+    auto res = NActors::MakeEventUnique<TEvCheckIntegrityResult>(status);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -129,7 +129,7 @@ void TEvBlobStorage::TEvBlock::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvBlockResult> TEvBlobStorage::TEvBlock::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId /*groupId*/) {
-    auto res = std::make_unique<TEvBlockResult>(status);
+    auto res = NActors::MakeEventUnique<TEvBlockResult>(status);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -141,7 +141,7 @@ void TEvBlobStorage::TEvGetBlock::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvGetBlockResult> TEvBlobStorage::TEvGetBlock::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId /*groupId*/) {
-    auto res = std::make_unique<TEvGetBlockResult>(status, TabletId, 0);
+    auto res = NActors::MakeEventUnique<TEvGetBlockResult>(status, TabletId, 0);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -155,7 +155,7 @@ void TEvBlobStorage::TEvPatch::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvPatchResult> TEvBlobStorage::TEvPatch::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId groupId) {
-    auto res = std::make_unique<TEvPatchResult>(status, PatchedId, TStorageStatusFlags(), groupId, 0.0f);
+    auto res = NActors::MakeEventUnique<TEvPatchResult>(status, PatchedId, TStorageStatusFlags(), groupId, 0.0f);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -165,7 +165,7 @@ void TEvBlobStorage::TEvInplacePatch::ToSpan(NWilson::TSpan& /*span*/) const {
 
 std::unique_ptr<TEvBlobStorage::TEvInplacePatchResult> TEvBlobStorage::TEvInplacePatch::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason) {
-    auto res = std::make_unique<TEvInplacePatchResult>(status, PatchedId, TStorageStatusFlags(), 0.0f);
+    auto res = NActors::MakeEventUnique<TEvInplacePatchResult>(status, PatchedId, TStorageStatusFlags(), 0.0f);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -178,7 +178,7 @@ void TEvBlobStorage::TEvDiscover::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> TEvBlobStorage::TEvDiscover::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId/*groupId*/) {
-    auto res = std::make_unique<TEvDiscoverResult>(status, MinGeneration, 0);
+    auto res = NActors::MakeEventUnique<TEvDiscoverResult>(status, MinGeneration, 0);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -194,7 +194,7 @@ void TEvBlobStorage::TEvRange::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvRangeResult> TEvBlobStorage::TEvRange::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId groupId) {
-    auto res = std::make_unique<TEvRangeResult>(status, From, To, groupId);
+    auto res = NActors::MakeEventUnique<TEvRangeResult>(status, From, To, groupId);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -237,7 +237,7 @@ void TEvBlobStorage::TEvCollectGarbage::ToSpan(NWilson::TSpan& span) const {
 
 std::unique_ptr<TEvBlobStorage::TEvCollectGarbageResult> TEvBlobStorage::TEvCollectGarbage::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId /*groupId*/) {
-    auto res = std::make_unique<TEvCollectGarbageResult>(status, TabletId, RecordGeneration, PerGenerationCounter, Channel);
+    auto res = NActors::MakeEventUnique<TEvCollectGarbageResult>(status, TabletId, RecordGeneration, PerGenerationCounter, Channel);
     res->ErrorReason = errorReason;
     return res;
 }
@@ -247,7 +247,7 @@ void TEvBlobStorage::TEvStatus::ToSpan(NWilson::TSpan& /*span*/) const
 
 std::unique_ptr<TEvBlobStorage::TEvStatusResult> TEvBlobStorage::TEvStatus::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId /*groupId*/) {
-    auto res = std::make_unique<TEvStatusResult>(status, TStorageStatusFlags());
+    auto res = NActors::MakeEventUnique<TEvStatusResult>(status, TStorageStatusFlags());
     res->ErrorReason = errorReason;
     return res;
 }
@@ -257,7 +257,7 @@ void TEvBlobStorage::TEvAssimilate::ToSpan(NWilson::TSpan& /*span*/) const
 
 std::unique_ptr<TEvBlobStorage::TEvAssimilateResult> TEvBlobStorage::TEvAssimilate::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId/*groupId*/) {
-    return std::make_unique<TEvBlobStorage::TEvAssimilateResult>(status, errorReason);
+    return NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilateResult>(status, errorReason);
 }
 
 };

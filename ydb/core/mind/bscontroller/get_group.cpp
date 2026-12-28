@@ -37,8 +37,7 @@ public:
         for (const ui32 groupIdProto : Request->Get()->Record.GetGroupIDs()) {
             auto groupId = TGroupId::FromValue(groupIdProto);
             groupIDsToRead.insert(groupId);
-            node.GroupsRequested.insert(groupId);
-            Self->GroupToNode.emplace(groupId, NodeId);
+            Self->SubscribeNodeToGroup(NodeId, node, groupId);
         }
 
         Response = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, NodeId);

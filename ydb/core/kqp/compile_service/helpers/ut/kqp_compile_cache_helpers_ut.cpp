@@ -12,6 +12,17 @@ namespace NKikimr {
 namespace NKqp {
 
 Y_UNIT_TEST_SUITE(KqpCompileServiceHelpers) {
+    Y_UNIT_TEST(CompilerOptimizationsInvalidateCache) {
+        NKikimrConfig::TTableServiceConfig disabled;
+        UNIT_ASSERT(!disabled.GetEnableCompilerOptimizations());
+        auto enabled = disabled;
+        enabled.SetEnableCompilerOptimizations(true);
+        UNIT_ASSERT(ShouldInvalidateCompileCache(disabled, enabled));
+        UNIT_ASSERT(ShouldInvalidateCompileCache(enabled, disabled));
+        disabled.SetEnableCompilerOptimizations(false);
+        UNIT_ASSERT(!ShouldInvalidateCompileCache({}, disabled));
+    }
+
     Y_UNIT_TEST(CheckInvalidator) {
 
         NKikimrConfig::TTableServiceConfig prev;

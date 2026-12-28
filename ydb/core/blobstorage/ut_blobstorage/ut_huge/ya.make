@@ -4,6 +4,7 @@ FORK_SUBTESTS()
 
 SRCS(
     huge.cpp
+    per_pool_huge_blob_size.cpp
 )
 
 PEERDIR(

@@ -124,6 +124,7 @@ cdef class Rate:
     cdef Rate from_ptr(TRate* native):
         cdef Rate wrapper = Rate.__new__(Rate)
         wrapper.__wrapped = native
+        wrapper.start_time = native.StartTimeSeconds()
 
         return wrapper
 
@@ -152,6 +153,7 @@ cdef class Histogram:
         cdef Histogram wrapper = Histogram.__new__(Histogram, 0)
         wrapper.__is_owner = False
         wrapper.__wrapped = native
+        wrapper.start_time = native.StartTimeSeconds()
 
         return wrapper
 

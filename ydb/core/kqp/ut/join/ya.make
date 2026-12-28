@@ -21,6 +21,7 @@ ENDIF()
 
 SRCS(
     kqp_block_hash_join_ut.cpp
+    kqp_hash_join_core_ut.cpp
     kqp_join_order_ut.cpp
     kqp_scalar_hash_join_ut.cpp
     kqp_benches_ut.cpp
@@ -30,6 +31,7 @@ PEERDIR(
     ydb/core/kqp
     ydb/core/kqp/opt/cbo/bench
     ydb/core/kqp/ut/common
+    ydb/library/yql/dq/comp_nodes/ut/utils
     yql/essentials/sql/pg_dummy
     yql/essentials/udfs/common/digest
 )

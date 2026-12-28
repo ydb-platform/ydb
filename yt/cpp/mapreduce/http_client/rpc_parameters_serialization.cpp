@@ -192,6 +192,9 @@ TNode SerializeParamsForGet(
     SerializeMasterReadOptions(&result, options);
     SerializeSuppressableAccessTrackingOptions(&result, options);
     SerializePrerequisiteOptions(&result, options);
+    if (TConfig::Get()->ApiVersion == "v4") {
+        result["return_only_value"] = true;
+    }
     if (options.AttributeFilter_) {
         result["attributes"] = SerializeAttributeFilter(*options.AttributeFilter_);
     }
@@ -981,7 +984,9 @@ TNode SerializeParamsForGetTablePartitions(
         result["paths"].Add(PathToNode(path));
     }
     result["partition_mode"] = ToString(options.PartitionMode_);
-    result["data_weight_per_partition"] = options.DataWeightPerPartition_;
+    if (options.DataWeightPerPartition_) {
+        result["data_weight_per_partition"] = *options.DataWeightPerPartition_;
+    }
     if (options.MaxPartitionCount_) {
         result["max_partition_count"] = *options.MaxPartitionCount_;
     }

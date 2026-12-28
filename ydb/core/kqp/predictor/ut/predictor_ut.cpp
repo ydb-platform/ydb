@@ -61,9 +61,9 @@ Y_UNIT_TEST_SUITE(TStagePredictorTest) {
         settings.SetLevelDataPrediction(4);
         TStagePredictor predictor;
         predictor.DeserializeFromKqpSettings(settings);
-        UNIT_ASSERT_VALUES_EQUAL(predictor.CalcTasksOptimalCount(8, std::nullopt), 4);
-        UNIT_ASSERT_VALUES_EQUAL(predictor.CalcTasksOptimalCount(8, 2), 2);
-        UNIT_ASSERT_VALUES_EQUAL(predictor.CalcTasksOptimalCount(0, std::nullopt), 1);
+        UNIT_ASSERT_VALUES_EQUAL(predictor.CalcTasksOptimalCount(8, 1, std::nullopt), 4);
+        UNIT_ASSERT_VALUES_EQUAL(predictor.CalcTasksOptimalCount(8, 1, 2), 2);
+        UNIT_ASSERT_VALUES_EQUAL(predictor.CalcTasksOptimalCount(0, 1, std::nullopt), 1);
     }
 
     Y_UNIT_TEST(ScanCollectsDistinctUdfModules) {

@@ -5,6 +5,7 @@
 #include "engines/column_engine_logs.h"
 #include "engines/writer/buffer/actor2.h"
 #include "hooks/abstract/abstract.h"
+#include "maintenance/move_data/coordinator.h"
 #include "resource_subscriber/actor.h"
 #include "transactions/locks/read_finished.h"
 
@@ -49,6 +50,7 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     for (auto&& i : ActorsToStop) {
         ctx.Send(i, new TEvents::TEvPoisonPill);
     }
+    MoveDataCoordinator->Stop(ctx);
     StopLocalDbBackup(ctx);
 
     StoragesManager->Stop();
@@ -79,7 +81,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
         return;
     }
     YDB_LOG_VERIFY(!WriteGate);
-    WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, Counters, TabletID());
+    WriteGate.emplace(*Executor(), TablesManager, *OperationsManager, *SpaceWatcher, MediatorTime, Counters, TabletID());
     ProgressTxController->OnTabletInit();
     AbortNotProposedTransactions();
     {
@@ -95,13 +97,15 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
         YDB_LOG_INFO("",
             {"event", "initialize_shard"},
             {"step", "SignalTabletActive"});
-        TryRegisterMediatorTimeCast();
         EnqueueProgressTx(ctx);
         OnTieringModified();
     }
     Counters.GetCSCounters().OnIndexMetadataLimit(NOlap::IColumnEngine::GetMetadataLimit());
-    EnqueueBackgroundActivities();
-    BackgroundSessionsManager->Start();
+    if (MediatorTime.Ready()) {
+        OnMediatorTimeReady();
+    } else {
+        TryMakeMediatorTimeReady(ctx);
+    }
     ctx.Send(SelfId(), new NActors::TEvents::TEvWakeup());
     ctx.Send(SelfId(), new TEvPrivate::TEvPeriodicWakeup());
     ctx.Send(SelfId(), new TEvPrivate::TEvPingSnapshotsUsage());
@@ -109,9 +113,10 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     ctx.Send(SelfId(), new TEvPrivate::TEvReportExecutorStatistics);
     ScheduleBaseStatistics();
 
+    BackgroundSessionsManager->Start();
     NYDBTest::TControllers::GetColumnShardController()->OnSwitchToWork(TabletID());
     ui64 portionsCount = 0;
-    if (TablesManager.HasPrimaryIndex()) {
+    if (!DeferredPortionLoader.IsEnabled() && TablesManager.HasPrimaryIndex()) {
         for (auto&& [_, granule] : TablesManager.GetPrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().GetTables()) {
             portionsCount += granule->GetPortions().size();
         }
@@ -121,6 +126,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     if (DeferredPortionLoader.IsEnabled()) {
         StartDeferredPortionLoading(ctx);
     } else {
+        MoveDataCoordinator->OnAllPortionsLoaded(ctx);
         // the request for every portion takes long to build, so it is not part of the start
         ctx.Send(SelfId(), new TEvPrivate::TEvPrefetchPortionsMetadata());
     }
@@ -359,10 +365,10 @@ void TColumnShard::Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorC
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup"},
             {"tabletId", TabletID()});
-        SendWaitPlanStep(GetOutdatedStep());
         EnqueueBackgroundActivities();
         ctx.Schedule(PeriodicWakeupActivationPeriod, new TEvPrivate::TEvPeriodicWakeup());
     }
+    MoveDataCoordinator->OnShardWakeup();
 }
 
 void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
@@ -370,79 +376,38 @@ void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorCon
         YDB_LOG_DEBUG("",
             {"event", "TEvPrivate::TEvPeriodicWakeup::MANUAL"},
             {"tabletId", TabletID()});
-        const TMonotonic now = TMonotonic::Now();
-        GetProgressTxController().PingTimeouts(now);
+        GetProgressTxController().OnWakeup(ctx.Monotonic());
         ctx.Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup(0));
     } else if (ev->Get()->Tag == 1) {
         DrainWriteQueue(ctx, true);
     }
 }
 
-void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext&) {
-    const auto* msg = ev->Get();
-    Y_ABORT_UNLESS(msg->TabletId == TabletID());
-    MediatorTimeCastEntry = msg->Entry;
-    Y_ABORT_UNLESS(MediatorTimeCastEntry);
-    YDB_LOG_DEBUG_COMP(TX_COLUMNSHARD, "Registered with mediator time cast at tablet",
-        {"tabletId", TabletID()});
-
-    RescheduleWaitingReads();
-}
-
-void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext&) {
-    const auto* msg = ev->Get();
-    Y_ABORT_UNLESS(msg->TabletId == TabletID());
-
-    Y_ABORT_UNLESS(MediatorTimeCastEntry);
-    ui64 step = MediatorTimeCastEntry->Get(TabletID());
-    YDB_LOG_DEBUG_COMP(TX_COLUMNSHARD, "Notified by mediator time cast at tablet",
-        {"planStep", step},
-        {"tabletId", TabletID()});
-
-    for (auto it = MediatorTimeCastWaitingSteps.begin(); it != MediatorTimeCastWaitingSteps.end();) {
-        if (step < *it) {
-            break;
-        }
-        it = MediatorTimeCastWaitingSteps.erase(it);
-    }
-
-    RescheduleWaitingReads();
-    EnqueueBackgroundActivities(true);
-}
-
-void TColumnShard::UpdateIndexCounters() {
-    if (!TablesManager.HasPrimaryIndex()) {
+void TColumnShard::PublishShardCounters() {
+    if (!TablesManager.HasPrimaryIndex() || !TablesManager.GetPrimaryIndexSafe().AreAllPortionsLoaded(std::nullopt)) {
         return;
     }
-    DataStats->UpdateTabletCounters(*Counters.GetTabletCounters());
+    DataStats->PublishShardCounters(*Counters.GetTabletCounters());
 }
 
-ui64 TColumnShard::MemoryUsage() const {
+ui64 TColumnShard::GetMemoryUsage() const {
     ui64 memory = ProgressTxController->GetMemoryUsage() + ScanTxInFlight.size() * (sizeof(ui64) + sizeof(TInstant)) +
                   ScanGate.GetMemoryUsage() + (WriteGate ? WriteGate->GetMemoryUsage() : 0);
     memory += TablesManager.GetMemoryUsage();
     return memory;
 }
 
-void TColumnShard::UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage) {
+void TColumnShard::PublishTabletResourceUsage(const TActorContext& ctx) {
     auto* metrics = Executor()->GetResourceMetrics();
     if (!metrics) {
         return;
     }
 
-    ui64 blobStorageBytes = DataStats->GetBlobStorageBytes();
-
-    ui64 memory = MemoryUsage();
-
-    TInstant now = TAppData::TimeProvider->Now();
-    metrics->CPU.Increment(usage.CPUExecTime, now);
-    metrics->Network.Increment(usage.Network, now);
-    //metrics->StorageSystem
-    metrics->StorageUser.Set(blobStorageBytes);
-    metrics->Memory.Set(memory);
-    //metrics->ReadThroughput
-    //metrics->WriteThroughput
-
+    const TInstant now = TAppData::TimeProvider->Now();
+    metrics->CPU.Increment(0, now);
+    metrics->Network.Increment(0, now);
+    metrics->StorageUser.Set(DataStats->GetBlobStorageBytes());
+    metrics->Memory.Set(GetMemoryUsage());
     metrics->TryUpdate(ctx);
 }
 
@@ -469,7 +434,7 @@ void TColumnShard::FillOlapStats(const TActorContext& ctx, std::unique_ptr<TEvDa
         tableStats->SetInFlightTxCount(executor->GetStats().TxInFly);
         tableStats->SetHasLoanedParts(executor->HasLoanedParts());
     }
-    DataStats->FillTotalTableStats(*tableStats);
+    DataStats->FillTotalEssentials(*tableStats);
 }
 
 void TColumnShard::FillColumnTableStats(
@@ -501,7 +466,7 @@ void TColumnShard::FillColumnTableStats(
             }
 
             Counters.FillTableStats(internalPathId, *periodicTableStats->MutableTableStats());
-            DataStats->FillTableStats(internalPathId, *periodicTableStats->MutableTableStats());
+            DataStats->FillTableEssentials(internalPathId, *periodicTableStats->MutableTableStats());
             YDB_LOG_DEBUG("",
                 {"event", "Add stats for table"},
                 {"tableLocalID", schemeShardLocalPathId});

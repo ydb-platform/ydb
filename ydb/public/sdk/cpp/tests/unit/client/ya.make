@@ -1,8 +1,10 @@
 RECURSE(
     build_info
+    cms
     config
     connection_string
     coordination
+    discovery
     discovery_mutator
     draft
     driver

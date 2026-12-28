@@ -172,7 +172,7 @@ Y_UNIT_TEST_SUITE(TScanSnapshotGuardIntegration) {
         // 3) Older than minSnapshotForScans, but active same snapshot exists -> allowed, sees old value.
         AssertScanHasSingleMessageValue(context, sharedSnapshot, "1");
         // 4) Fresh snapshot -> allowed, sees new value.
-        AssertScanHasSingleMessageValue(context, NOlap::TSnapshot(passedStep, 0), "3");
+        AssertScanHasSingleMessageValue(context, NOlap::TSnapshot(passedStep, 1), "3");
 
         // Finalize active scan reader.
         activeReader.Ack();
@@ -249,8 +249,8 @@ Y_UNIT_TEST_SUITE(TScanSnapshotGuardIntegration) {
         UNIT_ASSERT(minStep > activeSnapshot.GetPlanStep() + 1);
         RunCleanupAndWait(context);
 
-        // Exactly at minSnapshotForNewScans (last allowed moment) -> allowed, sees new value.
-        AssertScanHasSingleMessageValue(context, NOlap::TSnapshot(minStep, 0), "3");
+        // The first valid scan snapshot at the freshness floor sees the new value.
+        AssertScanHasSingleMessageValue(context, NOlap::TSnapshot(minStep, 1), "3");
         // Older than minSnapshotForNewScans, but active in registry -> allowed, sees old value.
         AssertScanHasSingleMessageValue(context, activeSnapshot, "1");
         // One step older than minSnapshotForNewScans and not active -> rejected.

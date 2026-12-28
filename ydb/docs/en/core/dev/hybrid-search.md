@@ -68,7 +68,7 @@ Both inputs come from the same user query: `$queryText` is the search text (matc
 
 Note that, unlike fulltext and vector search, a hybrid query does **not** use `VIEW IndexName`: the indexes are selected from the `HybridRank` arguments, and the query reads through the base table.
 
-`PRAGMA ydb.KMeansTreeSearchTopSize` controls the recall of the vector branch — see [KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#KMeansTreeSearchTopSize). As with plain vector search, it should be set explicitly.
+`PRAGMA ydb.KMeansTreeSearchTopSize` controls the recall of the vector branch — see [KMeansTreeSearchTopSize](../yql/reference/syntax/select/vector_index.md#kmeanstreesearchtopsize). As with plain vector search, it should be set explicitly.
 
 ## Tuning the fusion {#tuning}
 

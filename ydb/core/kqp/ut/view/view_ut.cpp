@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <yql/essentials/sql/sql.h>
 #include <yql/essentials/sql/v1/translation/sql.h>
@@ -681,8 +682,8 @@ Y_UNIT_TEST_SUITE(TSelectFromViewTest) {
         );
     }
 
-    Y_UNIT_TEST(ReadTestCasesFromFiles) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(ReadTestCasesFromFiles, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto session = kikimr.GetQueryClient().GetSession().ExtractValueSync().GetSession();
 
         InitializeTablesAndSecondaryViews(session);
@@ -704,8 +705,10 @@ Y_UNIT_TEST_SUITE(TSelectFromViewTest) {
         }
     }
 
-    Y_UNIT_TEST(QueryCacheIsUpdated) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+    Y_UNIT_TEST_TWIN(QueryCacheIsUpdated, CompileCacheV2) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(settings);
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
 
         constexpr const char* viewName = "TheView";

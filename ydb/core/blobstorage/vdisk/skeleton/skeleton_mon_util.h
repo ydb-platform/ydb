@@ -37,7 +37,7 @@ namespace NKikimr {
             HTML(str) {
                 DIV_CLASS("alert alert-error") {str << "ERROR: " << explanation;}
             }
-            return new NMon::TEvHttpInfoRes(str.Str());
+            return NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str());
         }
 
     } // NMonUtil

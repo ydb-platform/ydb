@@ -233,6 +233,8 @@ struct TReportStatsSettings {
     TDuration MinInterval;
     // Max interval to sent stats in case of no activity.
     TDuration MaxInterval;
+    // Do not send stats right after the start: the first message is sent after MinInterval.
+    bool DelayFirstReport = false;
 };
 
 inline TCollectStatsLevel StatsModeToCollectStatsLevel(NDqProto::EDqStatsMode statsMode) {
@@ -375,10 +377,12 @@ struct TComputeMemoryLimits {
 
     IMemoryQuotaManager::TPtr MemoryQuotaManager;
     IMemoryQuotaManager::TPtr ChannelQuotaManager;
+    IMemoryQuotaManager::TPtr ArrowQuotaManager; // Shared by the query's compute actors on this node.
 
     // Bind the compute actor memory quota to the memory hungry operators (DqHashCombine, DqHashAggregate,
     // DqBlockHashJoin), see IDqOperatorMemoryQuota. Off: operators use the allocator heuristics only.
     bool EnableOperatorMemoryQuota = false;
+    bool EnableArrowQuotedAllocator = false;
 };
 
 using TTaskRunnerFactory = std::function<

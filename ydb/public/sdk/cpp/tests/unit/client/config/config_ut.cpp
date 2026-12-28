@@ -26,14 +26,18 @@ public:
         {
             std::lock_guard lock(Mutex_);
             Request_ = request->SerializeAsString();
+            response->mutable_operation()->mutable_result()->PackFrom(Result_);
         }
 
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
         operation->set_status(Ydb::StatusIds::SUCCESS);
-        Ydb::Config::FetchConfigResult result;
-        operation->mutable_result()->PackFrom(result);
         return grpc::Status::OK;
+    }
+
+    void SetResult(const Ydb::Config::FetchConfigResult& result) {
+        std::lock_guard lock(Mutex_);
+        Result_ = result;
     }
 
     Ydb::Config::FetchConfigRequest GetRequest() {
@@ -46,6 +50,7 @@ public:
 private:
     std::mutex Mutex_;
     std::string Request_;
+    Ydb::Config::FetchConfigResult Result_;
 };
 
 template <typename TCallback>
@@ -69,6 +74,43 @@ void WithClient(TCallback callback) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(ConfigFetchRequest) {
+    Y_UNIT_TEST(RejectsSplitConfigurationWithoutReturningPartialResults) {
+        WithClient([](TConfigClient& client, TMockConfigService& service) {
+            Ydb::Config::FetchConfigResult reply;
+            auto* main = reply.add_config();
+            main->mutable_identity()->mutable_main();
+            main->set_config("config: {}");
+            auto* storage = reply.add_config();
+            storage->mutable_identity()->mutable_storage();
+            storage->set_config("config: {domain_name: StorageRoot}");
+            service.SetResult(reply);
+
+            for (const auto& future : {client.FetchAllConfigs(), client.FetchAllConfigs({"node.example.org"}, 19001)}) {
+                UNIT_ASSERT(future.Wait(TDuration::Seconds(10)));
+                const auto& result = future.GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::PRECONDITION_FAILED);
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "storage.yaml");
+                UNIT_ASSERT(result.GetConfigs().empty());
+            }
+        });
+    }
+
+    Y_UNIT_TEST(RejectsDedicatedStorageOperationsLocally) {
+        WithClient([](TConfigClient& client, TMockConfigService& service) {
+            for (const auto& future : {client.ReplaceConfig("main", "storage"),
+                                       client.ReplaceConfigEnableDedicatedStorageSection("main", "storage"),
+                                       client.ReplaceConfigDisableDedicatedStorageSection("main")}) {
+                UNIT_ASSERT_VALUES_EQUAL(future.GetValueSync().GetStatus(), EStatus::BAD_REQUEST);
+            }
+            for (auto transform : {EFetchAllConfigsTransform::DETACH_STORAGE_CONFIG_SECTION,
+                                   EFetchAllConfigsTransform::ATTACH_STORAGE_CONFIG_SECTION}) {
+                const auto result = client.FetchAllConfigs(TFetchAllConfigsSettings().Transform(transform)).GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::BAD_REQUEST);
+            }
+            UNIT_ASSERT(!service.GetRequest().has_all());
+        });
+    }
+
     Y_UNIT_TEST(SeedNodeMarkerDistinguishesOverloads) {
         struct TTestCase {
             const char* Name;

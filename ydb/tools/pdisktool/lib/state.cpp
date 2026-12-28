@@ -144,10 +144,13 @@ TParsedSysLog ParseSysLogPayload(
             issues.Warning("syslog", "Truncated groupSizeInUnits payload", true);
             return parsed;
         }
-        for (ui32 i = 0; i < protoSize / 2; ++i) {
-            const TOwner owner = ptr[i * 2 + 0];
-            const ui8 units = ptr[i * 2 + 1];
-            parsed.Owners[owner].GroupSizeInUnits = units;
+        if (protoSize % 2) {
+            issues.Warning("syslog", "Odd groupSizeInUnits payload size", true);
+            return parsed;
+        }
+        for (ui32 i = 0; i < protoSize; i += 2) {
+            const TOwner owner = ptr[i];
+            parsed.Owners[owner].GroupSizeInUnits = parsed.Record.GetGroupSizeInUnits(owner, ptr[i + 1]);
         }
         ptr += protoSize;
     }

@@ -26,7 +26,7 @@ def get_jobs_summary(ch: Clickhouse):
     FROM
     (
         SELECT
-            arraySort(groupArray(status))[-1] AS last_status,
+            argMax(status, updated_at) AS last_status,
             labels,
             id,
             run_id,
@@ -47,11 +47,12 @@ def get_jobs_summary(ch: Clickhouse):
     logger.info("ch_result=%r", ch_result)
 
     result = []
+    preset_prefix = "build-preset-"
     for r in ch_result:
-        preset_name = "default"
-        for k in r['labels']:
-            if k.startswith('build-preset'):
-                preset_name = k.replace('build-preset-', '')
+        presets = {label.removeprefix(preset_prefix) for label in r["labels"] if label.startswith(preset_prefix)}
+        if "" in presets or len(presets) > 1:
+            continue
+        preset_name = next(iter(presets), "default")
 
         result.append(
             #

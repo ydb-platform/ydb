@@ -124,6 +124,12 @@ public:
         sourceSettings.SetUseSsl(clusterInfo.UseSsl);
         sourceSettings.SetAddBearerToToken(clusterInfo.AddBearerToToken);
 
+        for (auto setting : maybeReadTopic.Cast().Settings()) {
+            if (setting.Name() == "consumer") {
+                sourceSettings.SetConsumerPath(setting.Value().Cast<TCoAtom>().StringValue());
+            }
+        }
+
         settings.PackFrom(sourceSettings);
     }
 

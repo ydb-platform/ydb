@@ -18,6 +18,8 @@ private:
     TEvColumnShard::TEvProposeTransaction::TPtr Ev;
     std::shared_ptr<TTxController::ITransactionOperator> TxOperator;
     std::optional<TTxController::TTxInfo> TxInfo;
+    bool ProcessingParamsSaved = false;
+    bool OperatorRegistered = false;
 
 public:
     TTxProposeTransaction(TColumnShard* self, TEvColumnShard::TEvProposeTransaction::TPtr& ev)
@@ -45,6 +47,7 @@ public:
         if (!Self->ProcessingParams && record.HasProcessingParams()) {
             Self->ProcessingParams.emplace().CopyFrom(record.GetProcessingParams());
             Schema::SaveSpecialProtoValue(db, Schema::EValueIds::ProcessingParams, *Self->ProcessingParams);
+            ProcessingParamsSaved = true;
         }
 
         if (record.HasSchemeShardId()) {
@@ -79,8 +82,10 @@ public:
                 msgSeqNo = SeqNoFromProto(schemaTxBody.GetSeqNo());
             }
         }
-        TxInfo.emplace(txKind, txId, Ev->Get()->GetSource(), Self->GetProgressTxController().GetAllowedStep(), Ev->Cookie, msgSeqNo);
+        TxInfo.emplace(txKind, txId, Ev->Get()->GetSource(), Self->GetSnapshotOrdering().GetMinStepForTxProposal(), Ev->Cookie, msgSeqNo);
+        const bool txExists = Self->GetProgressTxController().GetTxInfo(txId, ETxOperatorStatus::Any).has_value();
         TxOperator = Self->GetProgressTxController().StartProposeOnExecute(*TxInfo, txBody, txc);
+        OperatorRegistered = !txExists && !TxOperator->IsFail();
         return true;
     }
 
@@ -95,7 +100,10 @@ public:
             {"this", (ui64)this},
             {"opTx", TxOperator->GetTxInfo().DebugString()});
 
-        Self->TryRegisterMediatorTimeCast();
+        if (ProcessingParamsSaved) {
+            Self->StartupTimeline.OnMediatorTimeRegistrationStarted();
+            Self->MediatorTime.Register(*Self->ProcessingParams, ctx);
+        }
 
         if (TxOperator->IsFail()) {
             TxOperator->SendReply(*Self, ctx);
@@ -111,14 +119,25 @@ public:
         YDB_LOG_UPDATE_CONTEXT(
             {"intOpTx", internalOp->GetTxInfo().DebugString()},
             {"intThis", (ui64)internalOp.get()});
-        if (!internalOp->CheckTxInfoForReply(*TxInfo)) {
+        if (!OperatorRegistered) {
+            // A repeated propose only updates the reply destination: the propose that registered the operator drives it
+            // to the reply, which is sent to the latest source.
+            if (internalOp->IsReplySent()) {
+                YDB_LOG_INFO("",
+                    {"event", "repeated propose: resend reply"});
+                internalOp->SendReply(*Self, ctx);
+            } else {
+                YDB_LOG_INFO("",
+                    {"event", "repeated propose: reply is pending"});
+            }
+            return;
+        }
+        if (internalOp != TxOperator) {
             YDB_LOG_WARN("",
-                {"event", "deprecated tx operator"});
+                {"event", "replaced tx operator"});
             return;
         }
 
-        YDB_LOG_DEBUG("",
-            {"event", "actual tx operator"});
         if (internalOp->IsAsync()) {
             Self->GetProgressTxController().StartProposeOnComplete(*internalOp, ctx);
         } else {

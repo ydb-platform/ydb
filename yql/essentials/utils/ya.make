@@ -7,8 +7,6 @@ SRCS(
     chunked_buffer.h
     debug_info.cpp
     debug_info.h
-    exception_utils.cpp
-    exception_utils.h
     future_action.cpp
     future_action.h
     hash.cpp
@@ -69,6 +67,14 @@ SRCS(
     utf8.h
 )
 
+IF (OS_DARWIN)
+    SRCS(thread_count_darwin.cpp)
+ELSEIF (OS_LINUX OR OS_ANDROID)
+    SRCS(thread_count_linux.cpp)
+ELSE()
+    SRCS(thread_count_stub.cpp)
+ENDIF()
+
 PEERDIR(
     contrib/libs/miniselect
     library/cpp/time_provider
@@ -81,7 +87,6 @@ PEERDIR(
 
 PEERDIR_FROM_POLICY(
     ALLOW
-    statbox/uv
     yabs/telegram/rt/lib/distribution_interface/posts_history_client
     yabs/telegram/rt/lib/xiva_client
     yabs/telegram/uroboros/worker/lib/avatars_client

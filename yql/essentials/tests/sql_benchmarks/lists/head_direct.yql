@@ -1,0 +1,5 @@
+SELECT
+    ListHead(items) AS value
+FROM
+    Input
+;

@@ -5,6 +5,7 @@
 #include <yql/essentials/public/decimal/yql_decimal.h>
 #include <yql/essentials/public/decimal/yql_decimal_serialize.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
@@ -263,11 +264,10 @@ TString WriteYsonValue(const NUdf::TUnboxedValuePod& value, TType* type, const T
 
 TCodecContext::TCodecContext(
     const TTypeEnvironment& env,
-    const IFunctionRegistry& functionRegistry,
     const NKikimr::NMiniKQL::THolderFactory* holderFactory /* = nullptr */
     )
     : Env(env)
-    , Builder(Env, functionRegistry)
+    , Builder(Env)
     , HolderFactory(holderFactory)
 {
 }
@@ -938,12 +938,16 @@ NUdf::TUnboxedValue ReadYsonValue(TType* type,
 
                 case NUdf::TDataType<NUdf::TJsonDocument>::Id: {
                     const auto json = ReadYsonStringInResultFormat(cmd, buf);
-                    return ValueFromString(EDataSlot::JsonDocument, json.AsStringRef());
+                    auto value = ValueFromString(EDataSlot::JsonDocument, json.AsStringRef());
+                    YQL_ENSURE(value, "Invalid JsonDocument value");
+                    return value;
                 }
 
                 case NUdf::TDataType<NUdf::TDyNumber>::Id: {
                     const auto str = ReadYsonStringInResultFormat(cmd, buf);
-                    return ValueFromString(EDataSlot::DyNumber, str.AsStringRef());
+                    auto value = ValueFromString(EDataSlot::DyNumber, str.AsStringRef());
+                    YQL_ENSURE(value, "Invalid DyNumber value");
+                    return value;
                 }
 
                 case NUdf::TDataType<NUdf::TTzDate32>::Id: {

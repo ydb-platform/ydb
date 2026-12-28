@@ -106,7 +106,7 @@ namespace NWilson {
 
     void TSpan::Send() {
         if (Data->ActorSystem) {
-            Data->ActorSystem->Send(new IEventHandle(MakeWilsonUploaderId(), {}, new TEvWilson(&Data->Span)));
+            Data->ActorSystem->Send(IEventHandle::Create(MakeWilsonUploaderId(), {}, NActors::NewEvent<TEvWilson>(&Data->Span)));
         }
         Data->Sent = true;
     }
@@ -126,11 +126,19 @@ namespace NWilson {
 
     void TSpan::End() {
         if (Y_UNLIKELY(*this)) {
+            EndAt(Data->EndAsIs ? 0 : NowUnixNano());
+        } else {
+            VerifyNotSent();
+        }
+    }
+
+    void TSpan::EndAt(ui64 endUnixNano) {
+        if (Y_UNLIKELY(*this)) {
             if (!Data->EndAsIs) {
                 Data->Span.set_trace_id(Data->TraceId.GetTraceIdPtr(), Data->TraceId.GetTraceIdSize());
                 Data->Span.set_span_id(Data->TraceId.GetSpanIdPtr(), Data->TraceId.GetSpanIdSize());
                 // A clock step back must not produce a negative duration.
-                Data->Span.set_end_time_unix_nano(std::max(NowUnixNano(), Data->StartTimeUnixNano));
+                Data->Span.set_end_time_unix_nano(std::max(endUnixNano, Data->StartTimeUnixNano));
             }
             Send();
         } else {

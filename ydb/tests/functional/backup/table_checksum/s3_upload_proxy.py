@@ -1,0 +1,38 @@
+from contextlib import closing
+import os
+import select
+import socket
+import socketserver
+from threading import Event
+from urllib.parse import urlsplit
+
+
+class S3UploadProxy(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, port, paused=False):
+        endpoint = urlsplit(os.environ["S3_ENDPOINT"])
+        self.destination = (endpoint.hostname, endpoint.port)
+        self.paused = paused
+        self.connected = Event()
+        self.release = Event()
+        super().__init__(("127.0.0.1", port), self.Handler)
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            if self.server.paused:
+                self.server.connected.set()
+                if not self.server.release.wait(300):
+                    return
+            with closing(socket.create_connection(self.server.destination, timeout=60)) as backend:
+                peers = {self.request: backend, backend: self.request}
+                while True:
+                    readable, _, _ = select.select(list(peers), [], [], 60)
+                    if not readable:
+                        return
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        peers[source].sendall(data)

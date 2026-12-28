@@ -30,17 +30,34 @@ public:
     virtual int Run(TConfig& config) override;
 };
 
-class TCommandRemoveDirectory : public TYdbOperationCommand, public TCommandWithPath {
+class TCommandRemoveSchemeObject : public TYdbOperationCommand, public TCommandWithPath {
 public:
-    TCommandRemoveDirectory();
+    explicit TCommandRemoveSchemeObject(bool directoryOnly);
     virtual void Config(TConfig& config) override;
     virtual void ExtractParams(TConfig& config) override;
     virtual int Run(TConfig& config) override;
 
 private:
+    const bool DirectoryOnly;
     bool Recursive = false;
     TMaybe<ERecursiveRemovePrompt> Prompt;
     ui32 InFlight = TRemoveDirectoryRecursiveSettings().Threads_;
+};
+
+class TCommandCopySchemeObject : public TYdbOperationCommand {
+public:
+    TCommandCopySchemeObject();
+    void Config(TConfig& config) override;
+    void ExtractParams(TConfig& config) override;
+    int Run(TConfig& config) override;
+
+private:
+    void ResolveDestination(NScheme::TSchemeClient& schemeClient, const TString& database);
+
+    TString Source;
+    TString Destination;
+    bool Recursive = false;
+    bool BestEffort = false;
 };
 
 // Pretty print consumer info ('scheme describe' and 'topic consumer describe' commands)
@@ -157,6 +174,7 @@ public:
 
 private:
     TString Owner;
+    bool Recursive = false;
 };
 
 class TCommandPermissionClear : public TYdbOperationCommand, public TCommandWithPath {

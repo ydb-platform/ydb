@@ -40,7 +40,6 @@ public:
     }
 
     bool AddPortion(const TPortionInfo::TConstPtr& info) {
-        YDB_LOG_VERIFY(!info->HasRemoveSnapshot());
         return Portions.emplace(info->GetAddress(), info).second;
     }
 };

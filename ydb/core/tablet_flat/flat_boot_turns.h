@@ -82,7 +82,7 @@ namespace NBoot {
                     << ", table " << entry.Table << ", bundles [";
 
                 for (const auto &one : entry.Bundles) {
-                    logl << " " << one.LargeGlobIds[0].Lead;
+                    logl << " " << one.PageCollections[0].Label();
                     if (one.Epoch != NTable::TEpoch::Max()) {
                         logl << "{epoch " << one.Epoch << "}";
                     }
@@ -164,10 +164,10 @@ namespace NBoot {
                 }
 
                 for (auto &bundle : front.Bundles) {
-                    if (!bundle.LargeGlobIds) {
+                    if (!bundle.PageCollections) {
                         Y_TABLET_ERROR("Part switch has bundle without page collections");
                     }
-                    const auto &bundleId = bundle.LargeGlobIds[0].Lead;
+                    const auto &bundleId = bundle.PageCollections[0].Label();
                     if (Bundles.contains(bundleId)) {
                         Y_TABLET_ERROR("Part switch has a duplicate bundle " << bundleId);
                     }
@@ -193,9 +193,10 @@ namespace NBoot {
                         snapshot.State.PartLevels.erase(move.Label);
                     }
 
-                    // Make a copy of the source bundle state, changing epoch
+                    // The destination assigns moved bundles its own compaction level.
                     auto &bundle = front.MovedBundles[index];
                     bundle = std::move(*source);
+                    bundle.Level = front.Level;
                     if (move.RebasedEpoch != NTable::TEpoch::Max()) {
                         bundle.Epoch = move.RebasedEpoch;
                     }

@@ -1,0 +1,8 @@
+$alternatives = ListReplicate(TypeHandle(String), 64u);
+$variantType = EvaluateType(VariantTypeHandle(TupleTypeHandle($alternatives)));
+
+SELECT
+    Variant(EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u)))), '63', $variantType) AS operand
+FROM
+    Input
+;

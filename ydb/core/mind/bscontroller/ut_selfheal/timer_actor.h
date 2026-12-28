@@ -31,7 +31,7 @@ public:
     {}
 
     void Handle(TEvArmTimer::TPtr ev) {
-        Schedule(ev->Get()->Timeout, new TEvTimer(*ev));
+        Schedule(ev->Get()->Timeout, NActors::NewEvent<TEvTimer>(*ev));
     }
 
     void Handle(TEvTimer::TPtr ev) {

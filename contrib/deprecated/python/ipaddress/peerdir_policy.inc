@@ -1,0 +1,20 @@
+PEERDIR_FROM_POLICY(
+    ALLOW
+    crypta/lib/python/yt/schemas/metrica
+    infra/iss_local/iss
+    infra/netmon/agent/agent
+    infra/skybone-coord/tools/simple-client/lib
+    infra/ya_salt/vendor/salt
+    ipreg/python/ipreg-parse-noc
+    ipreg/python/util
+    market/sre/conf/fslb/prod/tests
+    market/sre/conf/fslb/test/tests
+    market/sre/conf/slb-haproxy/common/tests
+    market/sre/conf/slb-nginx/common/tests
+    market/sre/services/balancer_api/tests
+    metrika/pylib/ip
+    samogon/services/balancer_net_daemon
+    yql/udfs/common/python/python_arc
+    yweb/antimalware/visual_html_parser/yandex-search-antivirus-common
+    yweb/antimalware/wrappers/lib
+)

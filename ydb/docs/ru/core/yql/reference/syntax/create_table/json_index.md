@@ -52,4 +52,4 @@ CREATE TABLE documents (
 );
 ```
 
-В запросе к такому индексу нужно указать `user_id = <значение>` вместе с условием по JSON. См. [пример запроса](../select/json_index.md#filtered).
+В запросе к такому индексу нужно указать `user_id = <value>` вместе с условием по JSON. См. [пример запроса](../select/json_index.md#filtered).

@@ -1,14 +1,19 @@
 #include "controller_impl.h"
 
 #include <ydb/core/base/hive.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/algorithm.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NReplication::NController {
@@ -35,7 +40,7 @@ public:
             Held.clear();
         } else if (Holding && Predicate(*ev)) {
             Held.emplace_back(ev.Release());
-            Send(Edge, new TEvents::TEvWakeup());
+            Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             Send(ev->Forward(Destination));
         }
@@ -109,6 +114,12 @@ struct TTransactionsEnv: TEnv<> {
         SendAsync(Controller, new TEvService::TEvStatus());
     }
 
+    void RestartWithRunningWorker() {
+        SendAsync(TabletId, new TEvents::TEvPoisonPill());
+        Handshake();
+        AttachWorkers(*this, TabletId, {TWorkerId::Parse(Worker)});
+    }
+
     TEvController::TEvDescribeReplication* Request() const {
         auto* request = new TEvController::TEvDescribeReplication();
         PathId.ToProto(request->Record.MutablePathId());
@@ -143,16 +154,31 @@ struct TTransactionsEnv: TEnv<> {
         return result->Get()->Record.GetVersionTxIds(0).GetTxId();
     }
 
-    void Heartbeat() {
-        auto* heartbeat = new TEvService::TEvHeartbeat(TRowVersion(10000, 0));
+    void Heartbeat(ui64 step = 10000) {
+        auto* heartbeat = new TEvService::TEvHeartbeat(TRowVersion(step, 0));
         heartbeat->Record.MutableWorker()->CopyFrom(Worker);
         SendAsync(Controller, heartbeat);
     }
 
     void CommitStatus(ui64 txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) {
+        CommitStatus(Controller, txId, status);
+    }
+
+    void CommitStatus(const TActorId& controller, ui64 txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) {
         auto* event = new TEvTxUserProxy::TEvProposeTransactionStatus();
         event->Record.SetStatus(status);
-        GetRuntime().Send(new IEventHandle(Controller, GetSender(), event, 0, txId));
+        GetRuntime().Send(new IEventHandle(controller, GetSender(), event, 0, txId));
+    }
+
+    void RequestDone() {
+        RunCall([&] {
+            NYdb::NTable::TTableClient client(GetDriver());
+            auto session = client.CreateSession().GetValueSync().GetSession();
+            auto result = session.ExecuteSchemeQuery(R"(
+                ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = "DONE", FAILOVER_MODE = "FORCE");
+            )").GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        });
     }
 
     void HoldCommits() {
@@ -163,6 +189,40 @@ struct TTransactionsEnv: TEnv<> {
                 && ev.Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().HasCommitWrites();
         })));
     }
+};
+
+class TCommitProposals {
+public:
+    explicit TCommitProposals(TTransactionsEnv& env)
+        : Env(env)
+        , Observer(env.GetRuntime().AddObserver<TEvTxUserProxy::TEvProposeTransaction>([this](auto& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ProposedAt.push_back(Env.GetRuntime().GetCurrentTime());
+                ev.Reset();
+            }
+        }))
+    {
+    }
+
+    void WaitForProposals(size_t count) {
+        Env.GetRuntime().WaitFor("commit proposals", [&] { return ProposedAt.size() == count; });
+    }
+
+    size_t Count() const {
+        return ProposedAt.size();
+    }
+
+    TDuration FailAndWaitForRetry(ui64 txId) {
+        const auto failedAt = Env.GetRuntime().GetCurrentTime();
+        Env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError);
+        WaitForProposals(ProposedAt.size() + 1);
+        return ProposedAt.back() - failedAt;
+    }
+
+private:
+    TTransactionsEnv& Env;
+    TVector<TInstant> ProposedAt;
+    NActors::TTestActorRuntimeBase::TEventObserverHolder Observer;
 };
 } // namespace
 
@@ -232,8 +292,8 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         // Supply just one of the real allocated IDs. The next allocation stays
         // held, exposing assigned and pending entries in the same snapshot.
         const auto firstTxId = allocations[0]->Get()->TxIds.front();
-        runtime.Send(new IEventHandle(env.Controller, env.GetSender(),
-            new TEvTxAllocatorClient::TEvAllocateResult(firstTxId)));
+        runtime.Send(IEventHandle::Create(env.Controller, env.GetSender(),
+            NActors::NewEvent<TEvTxAllocatorClient::TEvAllocateResult>(firstTxId)));
         runtime.WaitFor("refill held", [&] { return allocations.size() == 2; });
         auto first = runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(env.GetSender());
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Record.VersionTxIdsSize(), 1);
@@ -250,10 +310,55 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         Check(env, expected);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldAssignPendingVersionWhenAllocationRacesDeferredAssignment, AllocationFirst) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        NActors::TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == env.Controller;
+        });
+        env.SendAsync(env.TabletId, new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(1, 0)}));
+        runtime.WaitFor("allocation held", [&] { return allocations.size() == 1; });
+        const auto allocatedTxIds = allocations.front()->Get()->TxIds;
+
+        NActors::TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) {
+            return ev->Get()->TabletID == env.TabletId;
+        });
+        auto* heartbeat = new TEvService::TEvHeartbeat(TRowVersion(1, 0));
+        heartbeat->Record.MutableWorker()->CopyFrom(env.Worker);
+        env.SendAsync(env.Controller, heartbeat);
+        runtime.WaitFor("heartbeat commit held", [&] { return !commits.empty(); });
+        env.SendAsync(env.TabletId, new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(1, 0)}));
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        if (AllocationFirst) {
+            allocations.Stop().Unblock();
+        } else {
+            commits.Stop().Unblock();
+        }
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+
+        // when
+        if (AllocationFirst) {
+            commits.Stop().Unblock();
+        } else {
+            allocations.Stop().Unblock();
+        }
+
+        // then
+        const auto result = runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(env.GetSender(), TDuration::Seconds(10));
+        UNIT_ASSERT_C(result, "pending version is not assigned");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.VersionTxIdsSize(), 1);
+        const auto writeTxId = result->Get()->Record.GetVersionTxIds(0).GetTxId();
+        UNIT_ASSERT(IsIn(allocatedTxIds, writeTxId));
+        Check(env, {{10000, writeTxId}});
+    }
+
     Y_UNIT_TEST(RowConsistencyDoesNotReportGlobalTransactions) {
         TTransactionsEnv env(false);
         auto response = env.Send<TEvController::TEvDescribeReplicationResult>(env.TabletId, env.Request());
-        UNIT_ASSERT(!response->Get()->Record.HasTransactions());
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(ui32(record.GetStatus()), ui32(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS));
+        UNIT_ASSERT(!record.HasTransactions());
         UNIT_ASSERT(!env.SdkTransactions(false));
         UNIT_ASSERT(!env.SdkTransactions(true));
     }
@@ -271,6 +376,487 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
         UNIT_ASSERT_VALUES_EQUAL(env.Count(), 0);
         UNIT_ASSERT_VALUES_EQUAL(env.SdkTransactions(true).value().Assigned.size(), 0);
+    }
+
+    Y_UNIT_TEST(ShouldDelayCommitRetryWhenCommitFails) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+
+        // when
+        const auto delay = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_GE_C(delay, TDuration::MilliSeconds(100), "A failed commit was proposed again without a delay");
+    }
+
+    Y_UNIT_TEST(ShouldIncreaseCommitRetryDelayWhenCommitKeepsFailing) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        proposals.FailAndWaitForRetry(txId);
+        proposals.FailAndWaitForRetry(txId);
+
+        // when
+        const auto third = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_GE_C(third, TDuration::MilliSeconds(200), "Repeated commit failures must back off further");
+    }
+
+    Y_UNIT_TEST(ShouldCapCommitRetryDelayWhenCommitKeepsFailing) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        constexpr ui32 failuresBeforeCap = 11;
+        constexpr auto retryCap = TDuration::Seconds(10);
+        constexpr auto tolerance = TDuration::MilliSeconds(10);
+        for (ui32 failure = 0; failure < failuresBeforeCap; ++failure) {
+            proposals.FailAndWaitForRetry(txId);
+        }
+
+        // when
+        const auto capped = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_GE_C(capped, retryCap, "Repeated commit failures must reach the retry cap");
+        UNIT_ASSERT_LT_C(capped, retryCap + tolerance, "Commit retry delay must not exceed its cap");
+    }
+
+    Y_UNIT_TEST(ShouldKeepWorkersWhenDoneIsRequestedDuringGlobalCommit) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TCommitProposals proposals(env);
+        env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+
+        // when
+        env.RequestDone();
+
+        // then
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE stopped workers while a GLOBAL commit was in flight");
+    }
+
+    Y_UNIT_TEST(ShouldCommitReadyGroupWhenEarlierGlobalCommitCompletesAfterDone) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TCommitProposals proposals(env);
+        const auto committing = env.Assign(1);
+        env.Assign(10001);
+        env.Heartbeat(20000);
+        proposals.WaitForProposals(1);
+        env.RequestDone();
+
+        // when
+        env.CommitStatus(committing, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        // then
+        proposals.WaitForProposals(2);
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE stopped workers before the group ready at DONE was committed");
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersWhenGroupsReadyAtDoneAreCommitted) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TCommitProposals proposals(env);
+        const auto first = env.Assign(1);
+        const auto second = env.Assign(10001);
+        env.Heartbeat(20000);
+        proposals.WaitForProposals(1);
+        env.RequestDone();
+        env.CommitStatus(first, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        proposals.WaitForProposals(2);
+
+        // when
+        env.CommitStatus(second, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after the groups ready at DONE were committed");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.Count(), 2);
+    }
+
+    Y_UNIT_TEST(ShouldRetryGlobalCommitWhenItFailsAfterDone) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        env.RequestDone();
+
+        // when
+        proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE stopped workers while a retry of the GLOBAL commit was in flight");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.Count(), 2);
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersAfterDoneTimeoutWhenGlobalCommitIsRejectedRepeatedly) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        size_t proposals = 0;
+        auto failCommits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Sender == env.Controller && ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ++proposals;
+                env.CommitStatus(ev->Cookie, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardOverloaded);
+                ev.Reset();
+            }
+        });
+        env.Assign(1);
+        env.Heartbeat();
+        runtime.WaitFor("failed commit retry", [&] { return proposals >= 2; });
+
+        // when
+        env.RequestDone();
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after its GLOBAL commit timeout");
+        const auto proposedBeforeStop = proposals;
+        runtime.SimulateSleep(TDuration::Seconds(20));
+        UNIT_ASSERT_VALUES_EQUAL_C(proposals, proposedBeforeStop, "A failed GLOBAL commit was retried after DONE resumed");
+    }
+
+    Y_UNIT_TEST(ShouldNotProposeGlobalCommitAfterRestartWhenDoneHasResumed) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        size_t proposals = 0;
+        auto failCommits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ++proposals;
+                env.CommitStatus(ev->Cookie, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardOverloaded);
+                ev.Reset();
+            }
+        });
+        env.Assign(1);
+        env.Heartbeat();
+        runtime.WaitFor("commit retry backoff longer than the DONE timeout", [&] { return proposals >= 11; });
+        env.RequestDone();
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after its GLOBAL commit timeout");
+        const auto proposedBeforeRestart = proposals;
+
+        // when
+        env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
+        runtime.SimulateSleep(TDuration::Seconds(20));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(proposals, proposedBeforeRestart,
+            "A GLOBAL commit was proposed after restart although DONE had resumed");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldStopWorkersWhenGlobalCommitFailsAfterDoneTimeout, OutcomeUnknown) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        env.RequestDone();
+        runtime.SimulateSleep(TDuration::Seconds(2));
+
+        // when
+        env.CommitStatus(txId, OutcomeUnknown
+            ? TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecTimeout
+            : TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable);
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after its GLOBAL commit failed past the timeout");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.Count(), 1);
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersAfterCommitInFlightWhenDoneTimeoutExpiresWithReadyGroups) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        TCommitProposals proposals(env);
+        const auto committing = env.Assign(1);
+        env.Assign(10001);
+        env.Assign(20001);
+        env.Heartbeat(30000);
+        proposals.WaitForProposals(1);
+        env.RequestDone();
+        runtime.SimulateSleep(TDuration::Seconds(2));
+
+        // when
+        env.CommitStatus(committing, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after the GLOBAL commit in flight completed past the timeout");
+        UNIT_ASSERT_VALUES_EQUAL(proposals.Count(), 1);
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersWhenCommitProposedAgainAfterRestartCompletes) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        env.RequestDone();
+        env.RestartWithRunningWorker();
+        proposals.WaitForProposals(2);
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE stopped workers before the group ready before restart was committed");
+
+        // when
+        env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after the group ready before restart was committed");
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersAfterDoneTimeoutWhenControllerRestartedBeforeRejectedCommitRetry) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        size_t proposals = 0;
+        auto rejectCommits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ++proposals;
+                env.CommitStatus(ev->Sender, ev->Cookie, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+                ev.Reset();
+            }
+        });
+        env.Assign(1);
+        env.Heartbeat();
+        runtime.WaitFor("commit retry backoff longer than the restart", [&] { return proposals >= 9; });
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        const auto proposedBeforeRestart = proposals;
+        env.RestartWithRunningWorker();
+
+        // when
+        env.RequestDone();
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after its timeout although every GLOBAL commit proposal was rejected");
+        UNIT_ASSERT_GT_C(proposals, proposedBeforeRestart, "A ready GLOBAL commit was not proposed after restart");
+    }
+
+    Y_UNIT_TEST(ShouldStartDoneTimeoutAgainWhenControllerRestartsDuringDone) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        THashSet<TActorId> proposers;
+        auto rejectCommits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                proposers.insert(ev->Sender);
+                env.CommitStatus(ev->Sender, ev->Cookie, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+                ev.Reset();
+            }
+        });
+        env.Assign(1);
+        env.Heartbeat();
+        runtime.WaitFor("rejected GLOBAL commit", [&] { return !proposers.empty(); });
+        env.RequestDone();
+        TControlBoard::SetValue(30, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+
+        // when
+        env.RestartWithRunningWorker();
+
+        // then
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE resumed after restart without waiting for the ready GLOBAL commit");
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(60)),
+            "DONE did not count its timeout from the controller restart");
+        UNIT_ASSERT_C(proposers.contains(env.Controller), "The restarted controller did not propose the ready GLOBAL commit");
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersAfterDoneTimeoutWhenWallClockStepsBack) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        env.Assign(1);
+        env.RequestDone();
+        TControlBoard::SetValue(30, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        env.RestartWithRunningWorker();
+
+        // when
+        runtime.UpdateCurrentWallTime(runtime.GetCurrentTime() - TDuration::Minutes(1));
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(60)),
+            "DONE did not resume after its timeout because the wall clock stepped back");
+    }
+
+    Y_UNIT_TEST(ShouldWaitForHeartbeatsOfAllWorkersWhenControllerRestartsDuringDone) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        TCommitProposals proposals(env);
+        env.Assign(1);
+        env.RequestDone();
+        env.RestartWithRunningWorker();
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE stopped workers before every worker reported a heartbeat");
+
+        // when
+        env.Heartbeat();
+
+        // then
+        proposals.WaitForProposals(1);
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE stopped workers before the group assigned before it was committed");
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersWhenDoneIsRequestedWithRowConsistency) {
+        // given
+        TTransactionsEnv env(false, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+
+        // when
+        env.RequestDone();
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not stop ROW workers");
+    }
+
+    Y_UNIT_TEST(ShouldCompleteCommitWhenEarlierWriteTxIsOpenedDuringIt) {
+        // given
+        TTransactionsEnv env;
+        const auto committing = env.Assign(10001);
+        env.HoldCommits();
+        env.Heartbeat(20000);
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto earlier = env.Assign(1);
+        UNIT_ASSERT_VALUES_UNEQUAL(earlier, committing);
+
+        // when
+        env.CommitStatus(committing, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+
+        // then
+        Check(env, {{10000, earlier}});
+    }
+
+    Y_UNIT_TEST(ShouldReuseOpenTxIdWhenCommittedVersionIsReplayed) {
+        // given
+        TTransactionsEnv env;
+        env.HoldCommits();
+        const auto committed = env.Assign(1);
+        env.Heartbeat(10000);
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        env.CommitStatus(committed, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        const auto openTxId = env.Assign(10001);
+
+        // when
+        const auto replayed = env.Assign(1);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(replayed, openTxId);
+        Check(env, {{20000, openTxId}});
+    }
+
+    Y_UNIT_TEST(ShouldReplyIntervalBeginWhenKeyRangeHeartbeatsAreEnabled) {
+        // given
+        TTransactionsEnv env;
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+
+        // when
+        const auto result = env.Send<TEvService::TEvTxIdResult>(env.TabletId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
+
+        // then
+        const auto& assigned = result->Get()->Record.GetVersionTxIds(0);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetVersion()), TRowVersion(20000, 0));
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetBegin()), TRowVersion(10000, 0));
+    }
+
+    Y_UNIT_TEST(ShouldNotReplyIntervalBeginWhenKeyRangeHeartbeatsAreDisabled) {
+        // given
+        TTransactionsEnv env;
+        env.GetRuntime().GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        const auto result = env.Send<TEvService::TEvTxIdResult>(env.TabletId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
+
+        // then
+        const auto& assigned = result->Get()->Record.GetVersionTxIds(0);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(assigned.GetVersion()), TRowVersion(20000, 0));
+        UNIT_ASSERT(!assigned.HasBegin());
+    }
+
+    Y_UNIT_TEST(ShouldReuseExtendedTxIdForItsFirstIntervalWhenEarlierTxIdIsCommitted) {
+        // given
+        TTransactionsEnv env;
+        const auto first = env.Assign(1);
+        env.Assign(19999);
+        env.Assign(29999);
+        env.Assign(39999);
+        const auto last = env.Assign(49999);
+        UNIT_ASSERT_VALUES_EQUAL(env.Assign(59999), last);
+        env.HoldCommits();
+        env.Heartbeat();
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        env.CommitStatus(first, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        UNIT_ASSERT_VALUES_EQUAL(env.Count(), 4);
+
+        // when
+        const auto repeated = env.Assign(49999);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(repeated, last);
+    }
+
+    Y_UNIT_TEST(ShouldReuseExtendedTxIdForItsFirstIntervalWhenControllerRestarts) {
+        // given
+        TTransactionsEnv env;
+        const auto first = env.Assign(1);
+        env.Assign(19999);
+        env.Assign(29999);
+        env.Assign(39999);
+        const auto last = env.Assign(49999);
+        UNIT_ASSERT_VALUES_EQUAL(env.Assign(59999), last);
+        env.HoldCommits();
+        env.Heartbeat();
+        env.GetRuntime().GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        env.CommitStatus(first, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        UNIT_ASSERT_VALUES_EQUAL(env.Count(), 4);
+        env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
+        env.Handshake();
+
+        // when
+        const auto repeated = env.Assign(49999);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(repeated, last);
     }
 
     Y_UNIT_TEST(RestoresAssignedTransactionsAfterRestart) {
@@ -317,7 +903,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
             env.Handshake();
             UNIT_ASSERT_VALUES_EQUAL(env.Count(), 1);
         } else {
-            env.SendAsync(gate, new TEvents::TEvWakeup());
+            env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>());
             UNIT_ASSERT(future.Wait(TDuration::Seconds(30)));
             const auto result = future.GetValueSync();
             UNIT_ASSERT(result.HasTransactions());

@@ -95,7 +95,7 @@ Y_UNIT_TEST_SUITE(GroupReconfiguration) {
             auto edge = env.Runtime->AllocateEdgeActor(nodeId);
 
             env.Runtime->WrapInActorContext(edge, [&] {
-                env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge,
+                env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
                         new TEvNodeWardenQueryGroupInfo(groupId), nodeId));
             });
             auto res = env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(edge, true, TInstant::Max());
@@ -298,7 +298,7 @@ Y_UNIT_TEST_SUITE(GroupReconfiguration) {
             if (ReassignReqests > 0) {
                 SendReassign();
                 ReassignReqests -= 1;
-                Schedule(ReassignDelay, new TEvents::TEvWakeup);
+                Schedule(ReassignDelay, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 SendBscRequest();
             }
@@ -612,7 +612,7 @@ Y_UNIT_TEST_SUITE(GroupAllocation) {
         auto checkGroupStatus = [&]() {
             TActorId edge = env.Runtime->AllocateEdgeActor(1);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(edge, true, TInstant::Max());
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);

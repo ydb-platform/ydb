@@ -1,0 +1,23 @@
+/* sort outputs */
+
+USE plato;
+
+PRAGMA Engine = "ytflow";
+PRAGMA Ytflow.Cluster = "plato";
+PRAGMA Ytflow.PipelineDirectory = "pipelines";
+PRAGMA Ytflow.PipelineName = "test";
+
+INSERT INTO Output
+SELECT
+    key,
+    HOP_START() AS window_start,
+    HOP_END() AS window_end,
+    SUM(DISTINCT value) AS sum_values,
+    COUNT(DISTINCT value) AS count_values,
+    AVG(DISTINCT value) AS avg_values,
+    COUNT(DISTINCT AsTuple(value, value % 2)) AS count_tuples,
+    COUNT(DISTINCT AsStruct(value AS x, value % 2 AS y)) AS count_structs,
+    SUM(value) AS sum_all,
+    COUNT(*) AS count_all
+FROM Input
+GROUP BY key, HOP(Datetime::FromSeconds(Unwrap(ts)), "PT5S", "PT10S", "PT10S");

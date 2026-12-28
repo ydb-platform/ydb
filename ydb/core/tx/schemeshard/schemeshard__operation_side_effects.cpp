@@ -6,6 +6,8 @@
 
 #include <ydb/core/tx/tx_processing.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
@@ -191,6 +193,7 @@ void TSideEffects::ApplyOnExecute(TSchemeShard* ss, NTabletFlatExecutor::TTransa
     DoWaitShardCreated(ss, ctx);
     DoActivateShardCreated(ss, ctx);
 
+    DoBumpDatabaseSchemaVersion(ss, txc);
     DoPersistPublishPaths(ss, txc, ctx); // before DoReadyToNotify
 
     DoReadyToNotify(ss, ctx);
@@ -275,7 +278,7 @@ void TSideEffects::DoActivateOps(TSchemeShard* ss, const TActorContext& ctx) {
             YDB_LOG_TRACE_CTX(ctx, "Activate send for suboperation",
                 {"subopId", TOperationId(txId, partIdx)},
             );
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvProgressOperation(ui64(txId), partIdx));
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvProgressOperation>(ui64(txId), partIdx));
         }
     }
 
@@ -300,7 +303,7 @@ void TSideEffects::DoActivateOps(TSchemeShard* ss, const TActorContext& ctx) {
         YDB_LOG_TRACE_CTX(ctx, "Activate send for suboperation",
             {"subopId", subopId},
         );
-        ctx.Send(ctx.SelfID, new TEvPrivate::TEvProgressOperation(ui64(subopId.GetTxId()), subopId.GetSubTxId()));
+        ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvProgressOperation>(ui64(subopId.GetTxId()), subopId.GetSubTxId()));
     }
 }
 
@@ -626,6 +629,51 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
     }
 }
 
+// Split, merge and changes of access rights, owner, logins or user attributes do not move the database schema version.
+static bool ChangesDatabaseSchema(TSchemeShard* ss, TTxId txId, const TOperation& operation) {
+    for (ui32 partId = 0; partId < operation.Parts.size(); ++partId) {
+        if (const auto* txState = ss->FindTx(TOperationId(txId, partId))) {
+            switch (txState->TxType) {
+            case TTxState::TxSplitTablePartition:
+            case TTxState::TxMergeTablePartition:
+            case TTxState::TxAlterUserAttributes:
+                continue;
+            default:
+                return true;
+            }
+        }
+        // done at propose, has no tx state
+        switch (operation.Parts[partId]->GetModifyScheme().GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterLogin:
+            continue;
+        default:
+            return true;
+        }
+    }
+    return operation.Parts.empty();
+}
+
+// The version moves in every local transaction in which such an operation is accepted, finishes a state or a part, or publishes a path.
+void TSideEffects::DoBumpDatabaseSchemaVersion(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc) {
+    const auto changesSchema = [&](TTxId txId) {
+        const auto* operation = ss->Operations.FindPtr(txId);
+        return operation && ChangesDatabaseSchema(ss, txId, **operation);
+    };
+    const auto partChangesSchema = [&](const TOperationId& opId) {
+        return changesSchema(opId.GetTxId());
+    };
+
+    const bool changed = AnyOf(ActivationParts, partChangesSchema)
+        || AnyOf(DoneOperations, partChangesSchema)
+        || AnyOf(PublishPaths, [&](const auto& kv) { return !kv.second.empty() && changesSchema(kv.first); });
+
+    if (changed) {
+        NIceDb::TNiceDb db(txc.DB);
+        ss->BumpDatabaseSchemaVersion(db);
+    }
+}
+
 void TSideEffects::DoPersistPublishPaths(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
     NIceDb::TNiceDb db(txc.DB);
 
@@ -933,8 +981,8 @@ void TSideEffects::DoUpdateTempDirsToRemoveState(TSchemeShard* ss, const TActorC
                 }
                 if (itStates->second.Owners.empty()) {
                     nodeStates.erase(itStates);
-                    ctx.Send(new IEventHandle(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
-                        new TEvents::TEvUnsubscribe, 0));
+                    ctx.Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
+                        NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
                 }
             }
         }
@@ -1027,7 +1075,7 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
             {"success", success},
         );
         ctx.Send(ss->SelfId(),
-            new TEvPrivate::TEvFullBackupItemDone(id, dstPathId, success));
+            NActors::NewEvent<TEvPrivate::TEvFullBackupItemDone>(id, dstPathId, success));
     }
     PendingFullBackupItemDone.clear();
 }
@@ -1232,9 +1280,8 @@ void TSideEffects::DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTrans
         TStorageChanges dbChanges;
         TOperationContext context{ss, txc, ctx, *this, dbChanges};
 
-        THolder<TEvPrivate::TEvCompleteBarrier> msg = MakeHolder<TEvPrivate::TEvCompleteBarrier>(txId, name);
-        TEvPrivate::TEvCompleteBarrier::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompleteBarrier>*) new IEventHandle(
-                    context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::Create(
+            context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCompleteBarrier>(txId, name)));
 
         for (auto& partId: blockedParts) {
             operation->Parts.at(partId)->HandleReply(personalEv, context);

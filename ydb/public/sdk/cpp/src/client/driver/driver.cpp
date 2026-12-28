@@ -50,6 +50,7 @@ public:
     std::string GetGRpcLoadBalancingPolicy() const override { return GRpcLoadBalancingPolicy; }
     EGrpcCompressionAlgorithm GetGRpcCompressionAlgorithm() const override { return GRpcCompressionAlgorithm; }
     TDuration GetSocketIdleTimeout() const override { return SocketIdleTimeout; }
+    TDuration GetGrpcChannelCloseTimeout() const override { return GrpcChannelCloseTimeout; }
     uint64_t GetMemoryQuota() const override { return MemoryQuota; }
     uint64_t GetMaxInboundMessageSize() const override { return MaxInboundMessageSize; }
     uint64_t GetMaxOutboundMessageSize() const override { return MaxOutboundMessageSize; }
@@ -85,6 +86,7 @@ public:
     std::string GRpcLoadBalancingPolicy = "round_robin";
     EGrpcCompressionAlgorithm GRpcCompressionAlgorithm = EGrpcCompressionAlgorithm::None;
     TDuration SocketIdleTimeout = TDuration::Minutes(6);
+    TDuration GrpcChannelCloseTimeout = TDuration::Max();
     uint64_t MemoryQuota = 0;
     uint64_t MaxInboundMessageSize = 0;
     uint64_t MaxOutboundMessageSize = 0;
@@ -230,6 +232,11 @@ TDriverConfig& TDriverConfig::SetGRpcCompressionAlgorithm(EGrpcCompressionAlgori
 
 TDriverConfig& TDriverConfig::SetSocketIdleTimeout(TDuration timeout) {
     Impl_->SocketIdleTimeout = timeout;
+    return *this;
+}
+
+TDriverConfig& TDriverConfig::SetGrpcChannelCloseTimeout(TDuration timeout) {
+    Impl_->GrpcChannelCloseTimeout = timeout;
     return *this;
 }
 
@@ -402,6 +409,7 @@ TDriverConfig TDriver::GetConfig() const {
     config.SetGRpcLoadBalancingPolicy(Impl_->GRpcLoadBalancingPolicy_);
     config.SetGRpcCompressionAlgorithm(Impl_->GRpcCompressionAlgorithm_);
     config.SetSocketIdleTimeout(std::chrono::duration_cast<std::chrono::microseconds>(Impl_->SocketIdleTimeout_));
+    config.SetGrpcChannelCloseTimeout(Impl_->GrpcChannelCloseTimeout_);
     config.SetMaxInboundMessageSize(Impl_->MaxInboundMessageSize_);
     config.SetMaxOutboundMessageSize(Impl_->MaxOutboundMessageSize_);
     config.SetMaxMessageSize(Impl_->MaxMessageSize_);

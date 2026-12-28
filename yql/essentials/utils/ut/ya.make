@@ -11,4 +11,8 @@ SRCS(
     url_builder_ut.cpp
 )
 
+IF (OS_DARWIN OR OS_LINUX OR OS_ANDROID)
+    SRCS(debug_info_ut.cpp)
+ENDIF()
+
 END()

@@ -157,7 +157,7 @@ bool Validate(const TParsedTokenList& query, const TParsedTokenList& formattedQu
             if (inToken.Name != outToken.Name) {
                 return false;
             }
-            if (IsProbablyKeyword(inToken)) {
+            if (inToken.Name == "TSKIP" || IsProbablyKeyword(inToken)) {
                 if (!AsciiEqualsIgnoreCase(inToken.Content, outToken.Content)) {
                     return false;
                 }
@@ -3315,6 +3315,8 @@ TStaticData::TStaticData()
           {TRule_id_table::GetDescriptor(), EScope::Identifier},
           {TRule_id_without::GetDescriptor(), EScope::Identifier},
           {TRule_id_hint::GetDescriptor(), EScope::Identifier},
+          {TRule_id_pattern::GetDescriptor(), EScope::Identifier},
+          {TRule_id_skip::GetDescriptor(), EScope::Identifier},
           {TRule_identifier::GetDescriptor(), EScope::Identifier},
           {TRule_id_table_or_type::GetDescriptor(), EScope::Identifier},
           {TRule_bind_parameter::GetDescriptor(), EScope::Identifier},
@@ -3706,9 +3708,8 @@ THashSet<TString> GetKeywords() {
         auto after = s.substr(pos1 + 1, pos2 - pos1 - 1);
         SubstGlobal(after, " ", "");
         SubstGlobal(after, "'", "");
-        if (after == before) {
-            // Cerr << before << "\n";
-            res.insert(before);
+        if (after == before || (before.StartsWith("T") && after == TStringBuf(before).substr(1))) {
+            res.insert(after);
         }
     }
 

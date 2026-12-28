@@ -7,6 +7,7 @@
 #include <ydb/services/bg_tasks/abstract/interface.h>
 
 #include <library/cpp/object_factory/object_factory.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -26,8 +27,6 @@ private:
     virtual TString DoDebugString() const {
         return "";
     }
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& item) const = 0;
-
     virtual TBlobWithAdditionalAccessorData DoSerializeToBlobAndMeta(
         const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const = 0;
 
@@ -48,9 +47,7 @@ public:
     TBlobWithAdditionalAccessorData SerializeToBlobAndMeta(
         const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const;
 
-    bool IsEqualWithSameTypeTo(const IConstructor& item) const {
-        return DoIsEqualWithSameTypeTo(item);
-    }
+    bool IsEqualWithSameTypeTo(const IConstructor& item) const;
 
     TString DebugString() const {
         return TStringBuilder() << GetClassName() << ":" << DoDebugString();
@@ -67,20 +64,15 @@ public:
 
     TConclusion<std::shared_ptr<IChunkedArray>> Construct(
         const std::shared_ptr<IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const {
-        YDB_LOG_VERIFY(originalArray);
+        YDB_LOG_VERIFY_OR_THROW(originalArray);
         if (originalArray->GetType() == GetType()) {
             return originalArray;
-        } else {
-            auto result = DoConstruct(originalArray, externalInfo);
-            if (result.IsFail()) {
-                return result;
-            }
-            YDB_LOG_VERIFY(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount(),
-                {"result", result.GetResult()->GetRecordsCount()},
-                {"original", originalArray->GetRecordsCount()});
-            return result;
         }
+        return Reconstruct(originalArray, externalInfo);
     }
+
+    TConclusion<std::shared_ptr<IChunkedArray>> Reconstruct(
+        const std::shared_ptr<IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const;
 
     bool DeserializeFromProto(const NKikimrArrowAccessorProto::TConstructor& proto) {
         return DoDeserializeFromProto(proto);
@@ -119,13 +111,13 @@ public:
 
     TBlobWithAdditionalAccessorData SerializeToBlobAndMeta(
         const std::shared_ptr<IChunkedArray>& batch, const TChunkConstructionData& externalInfo) const {
-        YDB_LOG_VERIFY(!!GetObjectPtr());
+        YDB_LOG_VERIFY_OR_THROW(!!GetObjectPtr());
         return GetObjectPtr()->SerializeToBlobAndMeta(batch, externalInfo);
     }
 
     TConclusion<std::shared_ptr<IChunkedArray>> DeserializeFromString(
         const TString& originalData, const TChunkConstructionData& externalInfo) const {
-        YDB_LOG_VERIFY(!!GetObjectPtr());
+        YDB_LOG_VERIFY_OR_THROW(!!GetObjectPtr());
         return GetObjectPtr()->DeserializeFromString(originalData, externalInfo);
     }
 

@@ -32,14 +32,15 @@ struct TEmaCounter
     std::optional<TInstant> LastTimestamp;
     //! First update time.
     std::optional<TInstant> StartTimestamp;
-    //! Rate (measured in units per second) calculated based on the last update,
-    //! i.e. #Count delta divided by the time delta measured in seconds
-    //! according to the last update.
+    //! Rate (measured in units per second) over the last observed interval,
+    //! i.e. the total #Count delta divided by the interval duration in seconds.
+    //! Updates at the same timestamp contribute to the same interval.
+    //! Zero before the first interval or after merging.
     double ImmediateRate = 0.0;
     //! Duration of the last observed interval; zero before the first interval or after merging.
     TDuration LastUpdateInterval;
 
-    //! Durations of configured time windows.
+    //! Durations of configured time windows; the decay time constant is half of each window.
     TEmaCounterWindowDurations<WindowCount> WindowDurations;
     //! Estimates of a rate over corresponding time windows.
     TEmaCounterWindowRates<WindowCount> WindowRates;
@@ -53,27 +54,18 @@ struct TEmaCounter
 
     void Scale(double scaleFactor);
 
-    void Merge(const TEmaCounter<T, WindowCount>& other, TInstant currentTimestamp = TInstant::Now());
+    //! Adds independent history after decaying both operands to |currentTimestamp|.
+    //! Nonempty history advances even if the other operand is empty.
+    //! Two empty counters remain uninitialized. The target time is clamped to the latest operand timestamp.
+    void Merge(const TEmaCounter<T, WindowCount>& other, TInstant currentTimestamp);
 
-    //! Returns the rate for the given window after enough time has passed
-    //! for the values to be accurate (at least the duration of the window itself).
-    //! Optionally a current timestamp can be provided.
-    std::optional<double> GetRate(int windowIndex, TInstant currentTimestamp = TInstant::Now()) const;
+    //! Returns the last observed EMA after at least one window of observation.
+    std::optional<double> GetLastRate(int windowIndex) const;
+
+    //! Assumes no increments after the last observation; does not change the counter.
+    //! Earlier timestamps are clamped to the last observation.
+    std::optional<double> GetDecayedRate(int windowIndex, TInstant currentTimestamp = TInstant::Now()) const;
 };
-
-// Operators for linear transformations (addition, scaling) of counters over the fixed set of windows.
-
-template <class T, int WindowCount>
-    requires std::is_arithmetic_v<T>
-TEmaCounter<T, WindowCount> operator+(const TEmaCounter<T, WindowCount>& lhs, const TEmaCounter<T, WindowCount>& rhs);
-
-template <class T, int WindowCount>
-    requires std::is_arithmetic_v<T>
-TEmaCounter<T, WindowCount>& operator+=(TEmaCounter<T, WindowCount>& lhs, const TEmaCounter<T, WindowCount>& rhs);
-
-template <class T, int WindowCount>
-    requires std::is_arithmetic_v<T>
-TEmaCounter<T, WindowCount>& operator*=(TEmaCounter<T, WindowCount>& lhs, double coefficient);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -2,6 +2,7 @@
 
 #include <yql/essentials/utils/log/log.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/guid.h>
 
 namespace NKikimr::NKqp {
@@ -93,7 +94,7 @@ TExprNode::TPtr TSourceConnection::BuildConnection(TExprNode::TPtr inputStage, T
 }
 
 TExprNode::TPtr TStreamLookupConnection::BuildConnection(TExprNode::TPtr inputStage, TPositionHandle pos, TExprContext& ctx, const TPhysicalNames&) const {
-    Y_ENSURE(InputType, "Stream lookup input type has not been set");
+    Y_ENSURE(InputType && Columns, "Stream lookup schema has not been set");
     // clang-format off
     return Build<TKqpCnStreamLookup>(ctx, pos)
         .Output()
@@ -132,10 +133,11 @@ TStage& TStageGraph::AddStage() {
     return result;
 }
 
-TStage& TStageGraph::AddSourceStage(NYql::EStorageType storage) {
+TStage& TStageGraph::AddSourceStage(NYql::EStorageType storage, bool singleKeyRead) {
     Y_ENSURE(storage != NYql::EStorageType::NA, "Source storage must be specified");
     auto& stage = AddStage();
     stage.StorageType_ = storage;
+    stage.SingleKeyRead_ = singleKeyRead;
     return stage;
 }
 
@@ -160,7 +162,7 @@ const TStage& TStageGraph::GetStage(TStageId id) const {
 
 TStageEdge& TStageGraph::GetEdge(TStageEdgeId id) {
     const auto index = static_cast<ui32>(id);
-    Y_ENSURE(index < Edges_.size(), "Unknown stage edge " << index);
+    Y_ENSURE(index < Edges_.size() && Edges_[index], "Unknown stage edge " << index);
     return *Edges_[index];
 }
 
@@ -211,7 +213,7 @@ TStageEdge* TStageGraph::FindUniqueEdge(const TStage& producer, const TStage& co
 
 const TStageEdge& TStageGraph::GetEdge(TStageEdgeId id) const {
     const auto index = static_cast<ui32>(id);
-    Y_ENSURE(index < Edges_.size(), "Unknown stage edge " << index);
+    Y_ENSURE(index < Edges_.size() && Edges_[index], "Unknown stage edge " << index);
     return *Edges_[index];
 }
 
@@ -282,6 +284,36 @@ TStageEdge& TStageGraph::Connect(const TStage& producer, const TStage& consumer,
     return result;
 }
 
+bool TStageGraph::TryFuseColumnRead(const TStageEdge& edge) {
+    Y_ENSURE(&GetEdge(edge.Id()) == &edge, "Edge belongs to another graph");
+    const auto& source = edge.Producer();
+    auto& consumer = MutableStage(edge.Consumer());
+    if (!IsConnection<TMapConnection>(edge.Connection()) || source.StorageType() != NYql::EStorageType::ColumnStorage
+        || consumer.IsSource() || consumer.IsSink() || !Incoming_.at(source.Id()).empty() || Outgoing_.at(source.Id()).size() != 1) {
+        return false;
+    }
+    auto& inputs = Incoming_.at(consumer.Id());
+    // The scan fixes task placement. A second Map requires its own producer's layout.
+    if (AnyOf(inputs, [&](const auto* other) { return other != &edge && IsConnection<TMapConnection>(other->Connection()); })) {
+        return false;
+    }
+
+    consumer.StorageType_ = source.StorageType_;
+    consumer.FusedRead_ = true;
+
+    const auto sourceId = source.Id();
+    Between_.erase(std::make_pair(sourceId, consumer.Id()));
+    Outgoing_.erase(sourceId);
+    EraseIf(inputs, [&](const auto* e) { return e == &edge; });
+    Incoming_.erase(sourceId);
+    EraseIf(EdgeOrder_, [&](const auto* e) { return e == &edge; });
+    EraseIf(StageOrder_, [&](const auto* s) { return s == &source; });
+    // Edge IDs index this vector and are also stored in operator input bindings.
+    Edges_[static_cast<ui32>(edge.Id())].reset();
+    Stages_.erase(sourceId);
+    return true;
+}
+
 void TStageEdge::ReplaceConnection(TIntrusivePtr<TConnection> connection) {
     Y_ENSURE(connection, "Connection settings must be specified");
     Y_ENSURE(connection->GetOutputIndex() == OutputIndex(), "Replacing a connection must preserve its output index");
@@ -294,10 +326,11 @@ void TStageEdge::SetShuffleHashFunction(NDq::EHashShuffleFuncType type) {
     shuffle->HashFuncType = type;
 }
 
-void TStageEdge::SetStreamLookupInputType(TExprNode::TPtr type) {
+void TStageEdge::SetStreamLookupSchema(TExprNode::TPtr inputType, TExprNode::TPtr columns) {
     auto* lookup = dynamic_cast<TStreamLookupConnection*>(Connection_.Get());
     Y_ENSURE(lookup, "Edge is not a stream lookup");
-    lookup->SetInputType(std::move(type));
+    lookup->InputType = std::move(inputType);
+    lookup->Columns = std::move(columns);
 }
 
 TVector<const TStage*> TStageGraph::OrderAcyclicStages() const {

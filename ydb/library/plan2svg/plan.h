@@ -105,6 +105,7 @@ public:
     void PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY);
     void PrepareStageSvg(const std::shared_ptr<TStage>& s, ui64 maxTime, ui32 timelineDelta);
     void PrintStageOperators(const std::shared_ptr<TStage>& s);
+    void PrintCsScanPanel(TStringBuilder& out, const TStage& stage, ui32 y) const;
     void PrintStageBackground(const std::shared_ptr<TStage>& s);
     void PrintEgressStrip(const std::shared_ptr<TStage>& s, ui32& y0, ui64 px, ui64 pw);
     void PrintOutputStrip(const std::shared_ptr<TStage>& s, ui32& y0, ui64 px, ui64 pw);

@@ -1,0 +1,1 @@
+SELECT MAX_BY(id, NULL), MIN_BY(NULL, id) FROM t;

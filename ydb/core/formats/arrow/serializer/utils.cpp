@@ -4,6 +4,7 @@
 #include <ydb/library/formats/arrow/validation/validation.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/util/compression.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 bool SupportsCompressionLevel(const arrow::Compression::type compression, const std::optional<i32>& compressionLevel) {
@@ -24,12 +25,12 @@ std::optional<int> MinimumCompressionLevel(const arrow::Compression::type compre
     if (!SupportsCompressionLevel(compression)) {
         return {};
     }
-    return NArrow::TStatusValidator::GetValid(arrow::util::Codec::MinimumCompressionLevel(compression));
+    return NArrow::TStatusValidator::GetValidOrThrow(arrow::util::Codec::MinimumCompressionLevel(compression));
 }
 std::optional<int> MaximumCompressionLevel(const arrow::Compression::type compression) {
     if (!SupportsCompressionLevel(compression)) {
         return {};
     }
-    return NArrow::TStatusValidator::GetValid(arrow::util::Codec::MaximumCompressionLevel(compression));
+    return NArrow::TStatusValidator::GetValidOrThrow(arrow::util::Codec::MaximumCompressionLevel(compression));
 }
 }  // namespace NKikimr::NArrow

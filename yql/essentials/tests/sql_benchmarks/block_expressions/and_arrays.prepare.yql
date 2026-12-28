@@ -1,0 +1,6 @@
+SELECT
+    Coalesce(index % 2 == 0, FALSE) AS left_value,
+    Coalesce(index % 3 == 0, FALSE) AS right_value
+FROM
+    Input
+;

@@ -3,11 +3,9 @@
 `TRUNCATE TABLE` removes all rows from a [row-oriented](../../../concepts/glossary.md#row-oriented-table) or [column-oriented](../../../concepts/glossary.md#column-oriented-table) table and clears its indexes. The table schema stays intact.
 
 {% if feature_flags.enable_truncate_column_table == false %}
-{% note info "Column-oriented tables" %}
 
 In this version, `TRUNCATE TABLE` is disabled by default for column-oriented tables. [Check whether the cluster has the `enable_truncate_column_table` flag enabled](../../../reference/configuration/feature_flags.md#check-availability).
 
-{% endnote %}
 {% endif %}
 
 ## Syntax
@@ -21,7 +19,7 @@ For `<table_name>`, specify the table name or its full path, for example `/Root/
 ## Concurrent reads and writes
 
 * **Row-oriented tables** are locked for reads and writes while the operation runs.
-* **Column-oriented tables** remain readable. A [Snapshot Read-Only](../../../concepts/transactions.md#snapshot-read-only) transaction that took its snapshot before `TRUNCATE TABLE` can continue reading the original data. New snapshots no longer include the deleted rows. A concurrent read-write transaction may abort if it conflicts with `TRUNCATE TABLE`.
+* **Column-oriented tables** remain readable. New snapshots no longer include the deleted rows. A [Snapshot Read-Only](../../../concepts/transactions.md#snapshot-read-only) transaction that took its snapshot before `TRUNCATE TABLE` can continue reading the original data. {{ ydb-short-name }} physically deletes the data in the background once older snapshots no longer need it. A concurrent read-write transaction may abort if it conflicts with `TRUNCATE TABLE`.
 
 ## Limitations
 

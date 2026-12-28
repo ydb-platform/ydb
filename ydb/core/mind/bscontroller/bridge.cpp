@@ -1,6 +1,7 @@
 #include "impl.h"
 #include "config.h"
 
+#include <ydb/core/base/nameservice.h>
 #include <ydb/core/util/format.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/blobstorage/base/utility.h>

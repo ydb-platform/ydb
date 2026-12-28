@@ -1005,6 +1005,36 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         });
     }
 
+    CUSTOM_UNIT_TEST(SectorMapSerialIsRestoredOnlyOnCreation) {
+        TTestActorSystem runtime(1);
+        runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {
+            setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
+        };
+        runtime.Start();
+        const TActorId wardenId = runtime.Register(CreateBSNodeWarden(MakeIntrusive<TNodeWardenConfig>()), 1);
+        UNIT_ASSERT(runtime.WrapInActorContext(wardenId, [](IActor* actor) {
+            NStorage::TNodeWarden& warden = *dynamic_cast<NStorage::TNodeWarden*>(actor);
+            NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk pdisk;
+            pdisk.SetNodeID(1);
+            pdisk.SetPDiskID(1);
+            pdisk.SetPDiskGuid(12345);
+            pdisk.SetPath("SectorMap:serial-test");
+
+            auto* const drive = NStorage::TNodeWardenTestPeer::AddMockDevice(warden);
+            drive->SetPath(pdisk.GetPath());
+            drive->SetSerialNumber("original");
+            const TIntrusivePtr<TPDiskConfig> initial = warden.CreatePDiskConfig(pdisk);
+            UNIT_ASSERT(initial->SectorMap);
+            UNIT_ASSERT_VALUES_EQUAL(initial->SectorMap->Serial, "original");
+
+            // Make a second assignment observable without relying on a race with PDisk startup.
+            drive->SetSerialNumber("changed");
+            const TIntrusivePtr<TPDiskConfig> refreshed = warden.CreatePDiskConfig(pdisk);
+            UNIT_ASSERT(initial->SectorMap == refreshed->SectorMap);
+            UNIT_ASSERT_VALUES_EQUAL(refreshed->SectorMap->Serial, "original");
+        }));
+    }
+
     CUSTOM_UNIT_TEST(PDiskSchedulerFallbackWarning) {
         TTestActorSystem runtime(1);
         runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {

@@ -2213,6 +2213,22 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
         TManager::ReleaseResources(1, softLimit);
     }
 
+    Y_UNIT_TEST(AddResourcesCountsWhileOverloaded) {
+        using TManager = NOverload::TOverloadManagerServiceOperator;
+        const ui64 limit = TManager::GetShardWritesSizeInFlyLimit();
+        UNIT_ASSERT(TManager::RequestResources(1, limit) == NOverload::EResourcesStatus::Ok);
+        UNIT_ASSERT(TManager::IsWriteSideOverloaded());
+        UNIT_ASSERT(TManager::RequestResources(0, 1) != NOverload::EResourcesStatus::Ok);
+
+        TManager::AddResources(0, limit);
+        UNIT_ASSERT_VALUES_EQUAL(TManager::GetShardWritesSizeInFly(), 2 * limit);
+        TManager::ReleaseResources(1, limit);
+        UNIT_ASSERT(TManager::IsWriteSideOverloaded());
+        TManager::ReleaseResources(0, limit);
+        UNIT_ASSERT(!TManager::IsWriteSideOverloaded());
+        UNIT_ASSERT_VALUES_EQUAL(TManager::GetShardWritesSizeInFly(), 0);
+    }
+
     Y_UNIT_TEST(RequestResourcesPublishesOverloadAndReady) {
         TTestBasicRuntime runtime;
         TFlowControlManagerTestEnv env(runtime);

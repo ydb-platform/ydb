@@ -30,8 +30,11 @@ class TPKRangesFilter {
         }
 
         void Reset(const ui64 mem) {
-            TotalFiltersMemorySize += mem;
-            TotalFiltersMemorySize.Sub(Bytes);
+            if (mem > Bytes) {
+                TotalFiltersMemorySize += mem - Bytes;
+            } else {
+                TotalFiltersMemorySize.Sub(Bytes - mem);
+            }
             Bytes = mem;
         }
     };

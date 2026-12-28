@@ -33,9 +33,8 @@ std::unique_ptr<TEvColumnShard::TEvInternalScan> TModificationRestoreTask::DoBui
 }
 
 void TRestoredDataMemoryGuard::Add(const ui64 bytes) {
-    if (NColumnShard::NOverload::TOverloadManagerServiceOperator::RequestResources(0, bytes) == NColumnShard::NOverload::EResourcesStatus::Ok) {
-        Bytes += bytes;
-    }
+    NColumnShard::NOverload::TOverloadManagerServiceOperator::AddResources(0, bytes);
+    Bytes += bytes;
 }
 
 void TRestoredDataMemoryGuard::Release() {

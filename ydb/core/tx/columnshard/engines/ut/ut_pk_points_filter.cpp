@@ -197,6 +197,18 @@ Y_UNIT_TEST_SUITE(TPKRangesFilterPoints) {
         UNIT_ASSERT(points->BuildFilter(data)->BuildSimpleFilter() == std::vector<bool>({ false, true, false, true, true, false }));
     }
 
+    Y_UNIT_TEST(DataColumnsInOtherOrder) {
+        const std::vector<TKey> keys = { { 1, "a" }, { 1, "c" }, { 7, "b" } };
+        const auto points = NOlap::TPKRangesFilter::BuildFromRecordBatchLines(MakeKeys(keys));
+        const auto batch = MakeKeys({ { 0, "a" }, { 1, "a" }, { 1, "b" }, { 1, "c" }, { 7, "b" }, { 8, "a" } });
+        const auto reordered =
+            arrow::RecordBatch::Make(std::make_shared<arrow::Schema>(arrow::FieldVector{ batch->schema()->field(1), batch->schema()->field(0) }),
+                batch->num_rows(), { batch->column(1), batch->column(0) });
+        const auto data = std::make_shared<NArrow::TGeneralContainer>(reordered);
+        CheckSameFilter(*MakeLegacyPoints(keys), *points, data, "reordered columns");
+        UNIT_ASSERT(points->BuildFilter(data)->BuildSimpleFilter() == std::vector<bool>({ false, true, false, true, true, false }));
+    }
+
     Y_UNIT_TEST(DebugStringIsShort) {
         std::vector<TKey> keys;
         for (ui64 i = 0; i < 100000; ++i) {

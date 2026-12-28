@@ -56,7 +56,10 @@ inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullM
         }
         return false;
     }
-    return !fullMatch || srcPos == srcSize;
+    if (fullMatch && srcPos != srcSize) {
+        return false;
+    }
+    return true;
 }
 
 inline bool IsMatchesWildcards(TStringBuf source, TStringBuf wildcards) {

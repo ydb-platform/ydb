@@ -1363,6 +1363,88 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         return result;
     }
 
+    Y_UNIT_TEST(RebuildGlobalSyncAfterDetachingReplica) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto originalId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+        const auto setReplication = [&](TStringBuf config) {
+            AsyncSend(runtime, schemeShard, InternalTransaction(AlterTableRequest(++txId, "/MyRoot/Table/Index",
+                TStringBuilder() << "Name: \"indexImplTable\" ReplicationConfig { " << config << " }")));
+            TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+            env.TestWaitNotification(runtime, txId);
+        };
+        const auto checkRefusal = [&] {
+            const auto result = RebuildGlobalSyncIndex(runtime, env, ++txId);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.DebugString(), "unsupported implementation table metadata");
+            UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), originalId);
+        };
+        setReplication("Mode: REPLICATION_MODE_READ_ONLY ConsistencyLevel: CONSISTENCY_LEVEL_ROW");
+        checkRefusal();
+        setReplication("Mode: REPLICATION_MODE_NONE SnapshotSourceDatabase: \"/Source\"");
+        checkRefusal();
+        setReplication("Mode: REPLICATION_MODE_NONE");
+
+        const auto result = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, result.DebugString());
+        const auto rebuilt = DescribeGlobalSyncImplTable(runtime);
+        UNIT_ASSERT_UNEQUAL(rebuilt.GetPathId(), originalId);
+        const auto& config = rebuilt.GetPathDescription().GetTable().GetReplicationConfig();
+        UNIT_ASSERT(config.HasMode());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetMode(), NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+    }
+
+    Y_UNIT_TEST_FLAG(RebuildGlobalSyncPreservesDetailedMetrics, Configured) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableDataShardDetailedMetrics(true);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            DetailedMetricsSettings { Configured { MetricsLevel: MetricsLevelTable } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        auto* alter = AlterTableRequest(++txId, "/MyRoot/Table/Index", Configured
+            ? R"(Name: "indexImplTable" DetailedMetricsSettings { Configured { MetricsLevel: MetricsLevelPartition } })"
+            : R"(Name: "indexImplTable" DetailedMetricsSettings { NotConfigured {} })");
+        alter->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+        AsyncSend(runtime, schemeShard, alter);
+        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+        env.TestWaitNotification(runtime, txId);
+
+        const auto original = DescribeGlobalSyncImplTable(runtime);
+        const auto getSettings = [](const auto& result) -> const auto& {
+            return result.GetPathDescription().GetTable().GetDetailedMetricsSettings();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(getSettings(original).HasConfigured(), Configured);
+        if constexpr (Configured) {
+            UNIT_ASSERT_C(getSettings(original).GetConfigured().GetMetricsLevel()
+                == NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelPartition, getSettings(original).ShortDebugString());
+            flags.SetEnableDataShardDetailedMetrics(false);
+            const auto rejected = RebuildGlobalSyncIndex(runtime, env, ++txId);
+            UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "Cannot preserve index detailed metrics settings");
+            const auto unchanged = DescribeGlobalSyncImplTable(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(unchanged.GetPathId(), original.GetPathId());
+            UNIT_ASSERT_VALUES_EQUAL(unchanged.GetPathDescription().GetSelf().GetOwner(), original.GetPathDescription().GetSelf().GetOwner());
+            flags.SetEnableDataShardDetailedMetrics(true);
+            UNIT_ASSERT_VALUES_EQUAL(getSettings(DescribeGlobalSyncImplTable(runtime)).SerializeAsString(), getSettings(original).SerializeAsString());
+        }
+
+        const auto result = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, result.DebugString());
+        const auto rebuilt = DescribeGlobalSyncImplTable(runtime);
+        UNIT_ASSERT_UNEQUAL(rebuilt.GetPathId(), original.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(getSettings(rebuilt).SerializeAsString(), getSettings(original).SerializeAsString());
+    }
+
     Y_UNIT_TEST(RebuildGlobalSyncAfterUnfreeze) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

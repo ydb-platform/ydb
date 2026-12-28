@@ -16,9 +16,18 @@ using namespace NTableIndex;
 namespace {
 
 bool HasUnsupportedGlobalSyncRebuildMetadata(const TTableInfo& impl, const TPathElement& indexPath, const TPathElement& implPath) {
-    const bool hasReplicationOrBackup = impl.HasReplicationConfig() || impl.HasIncrementalBackupConfig();
-    const bool hasUnsupportedSettings = impl.HasTTLSettings() || impl.HasMultiColumnStatistics() || impl.HasDetailedMetricsSettings();
-    if (hasReplicationOrBackup || hasUnsupportedSettings) {
+    if (impl.HasReplicationConfig()) {
+        auto replication = impl.ReplicationConfig();
+        if (replication.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE) {
+            return true;
+        }
+        replication.ClearMode();
+        if (replication.ByteSizeLong() != 0) {
+            return true;
+        }
+    }
+
+    if (impl.HasIncrementalBackupConfig() || impl.HasTTLSettings() || impl.HasMultiColumnStatistics()) {
         return true;
     }
 
@@ -143,6 +152,8 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     auto tableInfo = context.SS->Tables.at(table.Base()->PathId);
+    const TTableInfo* metricsSource = tableInfo.Get();
+    const bool enableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics();
     const bool forReplication = op.GetForReplication();
     if (forReplication && (!tx.GetInternal() || !table.IsAsyncReplicaTable()
         || indexType != NKikimrSchemeOp::EIndexTypeGlobal || op.GetIsRebuild()))
@@ -204,10 +215,18 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
                 return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
                     "GLOBAL SYNC index has unsupported implementation table metadata for rebuild")};
             }
+            if (impl->HasDetailedMetricsSettings() && !enableDetailedMetrics) {
+                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot preserve index detailed metrics settings while EnableDataShardDetailedMetrics is disabled")};
+            }
+            metricsSource = impl.Get();
 
             // Preserve the live index's partition policy, storage settings and split boundaries.
             indexDesc.ClearIndexImplTableDescriptions();
             auto& desc = *indexDesc.AddIndexImplTableDescriptions();
+            if (impl->HasReplicationConfig()) {
+                *desc.MutableReplicationConfig() = impl->ReplicationConfig();
+            }
             auto& replacementConfig = *desc.MutablePartitionConfig();
             replacementConfig = sourceConfig;
             replacementConfig.ClearFreezeState();
@@ -353,11 +372,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     }
 
     auto createImplTable = [&](NKikimrSchemeOp::TTableDescription&& implTableDesc, const THashSet<TString>& localSequences = {}) {
-        // Index impl tables inherit their base table's detailed metrics level. Gated on the
-        // feature flag: the base table's setting may have been persisted while the flag was on,
-        // and an unguarded copy would make the impl table's TCreateTable reject the whole build.
-        if (!isGlobalSyncRebuild && AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics() && tableInfo->HasDetailedMetricsSettings()) {
-            *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = tableInfo->GetDetailedMetricsSettings();
+        // A rebuild retains the live implementation's setting. New indexes inherit it from the base table.
+        if (enableDetailedMetrics && metricsSource->HasDetailedMetricsSettings()) {
+            *implTableDesc.MutableDetailedMetricsSettings()->MutableConfigured() = metricsSource->GetDetailedMetricsSettings();
         }
 
         // Only the posting table is written incrementally (by the build, the delta scan
@@ -380,7 +397,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
 
         // Index tables with independent replication targets get the replica config even when they
         // are populated by the builder during bootstrap import.
-        if (forReplication || (tableInfo->IsImportingReplica()
+        if (forReplication || (!isGlobalSyncRebuild && tableInfo->IsImportingReplica()
             && NTableIndex::HasReplicatedImplTables(indexType)))
         {
             *outTx.MutableCreateTable()->MutableReplicationConfig() = tableInfo->ReplicationConfig();

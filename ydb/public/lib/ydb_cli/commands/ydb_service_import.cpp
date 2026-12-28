@@ -702,7 +702,7 @@ void TCommandImportFromCsv::Config(TConfig& config) {
             "String with column names that replaces header")
         .RequiredArgument("STR").StoreResult(&HeaderRow);
     config.Opts->AddLongOption("newline-delimited",
-            "No newline characters inside records, enables some import optimizations (see docs)")
+            "Use the optimized protobuf importer for input with no newlines inside records")
         .StoreTrue(&NewlineDelimited);
     TStringStream description;
     description << "Format that data will be serialized to before sending to YDB. Available options: ";
@@ -711,6 +711,7 @@ void TCommandImportFromCsv::Config(TConfig& config) {
         << "\n    " << "A default YDB protobuf format";
     description << "\n  " << colors.BoldColor() << "arrow" << colors.OldColor()
         << "\n    " << "Apache Arrow format";
+    description << "\nWith --newline-delimited, the importer always uses tvalue.";
     description << "\nDefault: " << colors.CyanColor() << "\"" << "tvalue" << "\"" << colors.OldColor() << ".";
     config.Opts->AddLongOption("send-format", description.Str())
         .RequiredArgument("STRING").StoreResult(&SendFormat)
@@ -726,7 +727,9 @@ void TCommandImportFromCsv::Config(TConfig& config) {
 
 void TCommandImportFromCsv::Parse(TConfig& config) {
     TCommandImportFileBase::Parse(config);
-    if (SendFormat == ESendFormat::ApacheArrow && !config.ParseResult->Has("max-in-flight")) {
+    // UpsertCsvByBlocks always sends TValue batches, including when reading from stdin.
+    const bool sendsArrow = !NewlineDelimited && SendFormat == ESendFormat::ApacheArrow;
+    if (sendsArrow && !config.ParseResult->Has("max-in-flight")) {
         MaxInFlightRequests = TImportFileSettings().MaxInFlightRequests_;
     }
 }

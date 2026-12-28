@@ -32,6 +32,17 @@ Y_UNIT_TEST_SUITE(ImportFileInFlight) {
         UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromJson>({"json"}), 100);
     }
 
+    Y_UNIT_TEST(NewlineDelimitedUsesProtobufLimitEvenWithArrowRequested) {
+        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromCsv>(
+            {"csv", "--newline-delimited", "--send-format", "arrow"}), 50);
+        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromTsv>(
+            {"tsv", "--send-format", "arrow", "--newline-delimited", "data.tsv"}), 50);
+        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromTsv>(
+            {"tsv", "--send-format", "arrow", "data.tsv"}), 100);
+        UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromCsv>(
+            {"csv", "--max-in-flight", "23", "--send-format", "arrow", "--newline-delimited"}), 23);
+    }
+
     Y_UNIT_TEST(RespectExplicitLimit) {
         UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromCsv>({"csv", "--max-in-flight", "100"}), 100);
         UNIT_ASSERT_VALUES_EQUAL(ParseInFlightLimit<TCommandImportFromTsv>({"tsv", "--max-in-flight", "1"}), 1);

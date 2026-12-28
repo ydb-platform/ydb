@@ -1797,7 +1797,8 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
 Y_UNIT_TEST_SUITE(EvWrite) {
     Y_UNIT_TEST_TWIN(SplitterRejectsMissingShardMapping, EmptyBatch) {
         using THashSharding = NKikimrSchemeOp::TColumnTableSharding::THashSharding;
-        struct TBatch : NEvWrite::IShardsSplitter::IEvWriteDataAccessor {
+
+        struct TBatch: NEvWrite::IShardsSplitter::IEvWriteDataAccessor {
             using IEvWriteDataAccessor::IEvWriteDataAccessor;
             std::shared_ptr<arrow::RecordBatch> Batch;
 
@@ -1833,7 +1834,7 @@ Y_UNIT_TEST_SUITE(EvWrite) {
         TBatch data(0);
         const auto rows = EmptyBatch ? 0 : 1;
         auto values = arrow::MakeArrayFromScalar(arrow::UInt64Scalar(42), rows).ValueOrDie();
-        data.Batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", arrow::uint64())}), rows, {values});
+        data.Batch = arrow::RecordBatch::Make(arrow::schema({ arrow::field("id", arrow::uint64()) }), rows, { values });
         auto split = [&] {
             return NEvWrite::IShardsSplitter::BuildSplitter(entry)->SplitData(entry, data);
         };

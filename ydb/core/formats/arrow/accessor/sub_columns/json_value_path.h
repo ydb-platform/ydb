@@ -37,10 +37,10 @@ struct TJsonPathSplitSettings {
 
 TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonPathSplitSettings& settings = {});
 
-TConclusionStatus ValidateJsonPath(TJsonPathBuf jsonPath);
+TConclusionStatus ValidateSubcolumnPath(TJsonPathBuf jsonPath);
 
-inline bool IsValidJsonPath(TJsonPathBuf jsonPath) {
-    return ValidateJsonPath(jsonPath).IsSuccess();
+inline bool IsValidSubcolumnPath(TJsonPathBuf jsonPath) {
+    return ValidateSubcolumnPath(jsonPath).IsSuccess();
 }
 
 TString ToSubcolumnName(TStringBuf path);

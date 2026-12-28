@@ -88,7 +88,7 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
     return result;
 }
 
-TConclusionStatus ValidateJsonPath(TJsonPathBuf jsonPath) {
+TConclusionStatus ValidateSubcolumnPath(TJsonPathBuf jsonPath) {
     const auto result = SplitJsonPath(jsonPath, TJsonPathSplitSettings{.FillTypes = false, .FillStartPositions = false});
     if (result.IsSuccess()) {
         return TConclusionStatus::Success();

@@ -1025,7 +1025,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         auto observe = test.Runtime.AddObserver<TUpload>([&](const auto& event) {
             auto& record = event->Get()->Record;
             UNIT_ASSERT(record.HasFillIfUnset());
-            UNIT_ASSERT(!record.GetFillIfUnset().HasColumnId());
             UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetBuildIndexId(), test.BuildId);
             UNIT_ASSERT_VALUES_EQUAL(record.GetRowScheme().ValueColumnIdsSize(), 2);
             UNIT_ASSERT_VALUES_EQUAL(record.GetRowScheme().GetValueColumnIds(0), test.SecondColumn);

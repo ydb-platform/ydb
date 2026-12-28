@@ -170,22 +170,15 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
     if (fillIfUnset) {
-        const auto& target = record.GetFillIfUnset();
-        if (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow || valueIds.empty()
-            || (target.HasColumnId() && valueIds.size() != 1))
-        {
+        if (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow || valueIds.empty()) {
             SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
             return true;
         }
 
-        const auto buildId = target.GetBuildIndexId();
-        const auto firstId = valueIds.Get(0);
-        const auto* firstColumn = tableInfo.Columns.FindPtr(firstId);
-        const bool legacyOrdinaryFill = target.HasColumnId() && firstColumn && !firstColumn->IsStoredGenerated
-            && firstColumn->MatchesActiveBuild(buildId);
-        if ((target.HasColumnId() && target.GetColumnId() != firstId)
-            || (!legacyOrdinaryFill && !tableInfo.MatchesGeneratedColumnBuild(valueIds, buildId)))
-        {
+        const auto buildId = record.GetFillIfUnset().GetBuildIndexId();
+        const auto* singleColumn = valueIds.size() == 1 ? tableInfo.Columns.FindPtr(valueIds.Get(0)) : nullptr;
+        const bool ordinaryFill = singleColumn && !singleColumn->IsStoredGenerated && singleColumn->MatchesActiveBuild(buildId);
+        if (!ordinaryFill && !tableInfo.MatchesGeneratedColumnBuild(valueIds, buildId)) {
             SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Generated-column build is no longer active for these columns");
             return true;
         }

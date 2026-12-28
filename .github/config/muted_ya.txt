@@ -43,8 +43,6 @@ ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGeneri
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.InnerProductMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.ManhattanMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.MatchesGenericAndFallsBack
-ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract+CompilerOptimizations
-ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapScanCleanup.OrphanedScanKeepsItsPortions
 ydb/core/kqp/ut/olap KqpOlapSysView.StatsSysViewTierNameAfterIndexChanges

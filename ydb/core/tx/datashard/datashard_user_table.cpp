@@ -113,62 +113,31 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
-bool TUserTable::MatchesGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) const {
-    if (!buildIndexId || columnIds.empty()) {
+bool TUserTable::CanInitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) const {
+    const auto* column = Columns.FindPtr(columnId);
+    if (!column || !column->IsStoredGenerated || !column->IsBuildInProgress
+        || (column->BuildIndexId && column->BuildIndexId != buildIndexId))
+    {
         return false;
-    }
-
-    THashSet<ui32> members;
-    for (ui32 id : columnIds) {
-        const auto* column = Columns.FindPtr(id);
-        if (!id || !column || column->IsKey || !column->IsStoredGenerated
-            || !column->MatchesActiveBuild(buildIndexId) || !members.insert(id).second)
-        {
-            return false;
-        }
     }
 
     return !AnyOf(Columns, [&](const auto& entry) {
-        return entry.second.MatchesActiveBuild(buildIndexId) && !members.contains(entry.first);
+        return entry.first != columnId && entry.second.MatchesActiveBuild(buildIndexId);
     });
 }
 
-bool TUserTable::CanInitiateGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) const {
-    if (!buildIndexId || columnIds.empty()) {
-        return false;
-    }
+void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
+    Y_ENSURE(buildIndexId);
+    auto& column = Columns.at(columnId);
+    Y_ENSURE(column.IsBuildInProgress);
+    Y_ENSURE(!column.BuildIndexId || column.BuildIndexId == buildIndexId);
+    column.BuildIndexId = buildIndexId;
 
-    THashSet<ui32> members;
-    for (ui32 id : columnIds) {
-        const auto* column = Columns.FindPtr(id);
-        if (!id || !column || column->IsKey || !column->IsStoredGenerated || !column->IsBuildInProgress
-            || (column->BuildIndexId && column->BuildIndexId != buildIndexId) || !members.insert(id).second)
-        {
-            return false;
-        }
-    }
-
-    // Either none of the targets are owned or this is the exact current group.
-    size_t owned = 0;
-    for (const auto& [id, column] : Columns) {
-        if (column.MatchesActiveBuild(buildIndexId)) {
-            if (!members.contains(id)) {
-                return false;
-            }
-            ++owned;
-        }
-    }
-    return owned == 0 || owned == members.size();
-}
-
-void TUserTable::InitiateGeneratedColumnBuild(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) {
-    Y_ENSURE(CanInitiateGeneratedColumnBuild(columnIds, buildIndexId));
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
-    for (auto& description : *schema.MutableColumns()) {
-        if (IsIn(columnIds, description.GetId())) {
-            Columns.at(description.GetId()).BuildIndexId = buildIndexId;
-            description.SetBuildIndexId(buildIndexId);
+    for (auto& columnDescription : *schema.MutableColumns()) {
+        if (columnDescription.GetId() == columnId) {
+            columnDescription.SetBuildIndexId(buildIndexId);
         }
     }
     SetSchema(schema);
@@ -199,24 +168,25 @@ bool TUserTable::FinishColumnBuilding() {
     return changed;
 }
 
-bool TUserTable::PublishGeneratedColumns(TConstArrayRef<ui32> columnIds, ui64 buildIndexId) {
-    if (!MatchesGeneratedColumnBuild(columnIds, buildIndexId)) {
+bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
+    auto* column = Columns.FindPtr(columnId);
+    if (!column || !column->IsStoredGenerated || !column->MatchesActiveBuild(buildIndexId)) {
         return false;
     }
-
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
     for (auto& description : *schema.MutableColumns()) {
-        if (IsIn(columnIds, description.GetId())) {
-            auto& column = Columns.at(description.GetId());
-            column.IsBuildInProgress = false;
-            column.BuildIndexId = 0;
-            description.SetIsBuildInProgress(false);
-            description.ClearBuildIndexId();
+        if (description.GetId() != columnId) {
+            continue;
         }
+        column->IsBuildInProgress = false;
+        column->BuildIndexId = 0;
+        description.SetIsBuildInProgress(false);
+        description.ClearBuildIndexId();
+        SetSchema(schema);
+        return true;
     }
-    SetSchema(schema);
-    return true;
+    return false;
 }
 
 void TUserTable::UpdateLocalHnswIndex(const NKikimrSchemeOp::TTableDescription& description) {

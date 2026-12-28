@@ -1144,6 +1144,60 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(!restarted.GetBuildIndexScanManager().GetScans().contains(buildId));
     }
 
+    Y_UNIT_TEST_TWIN(PreparedDropRetryChecksStoredTargets, BeforeInitiate) {
+        TGeneratedColumnScanTest test(/*seedRow=*/false, /*preassignBuildId=*/!BeforeInitiate);
+        const auto pathId = test.GetTableId().PathId;
+        auto& shard = test.FirstShard();
+        const auto& table = *shard.GetUserTables().at(pathId.LocalPathId);
+        const auto tags = NDataShard::GetAllTags(table);
+        const auto valueId = tags.at("value");
+        const auto ordinaryId = tags.at("b");
+        const auto seqNo = shard.GetLastSchemeOpSeqNo();
+        constexpr ui64 buildId = TGeneratedColumnScanTest::BuildId;
+        constexpr ui64 txId = buildId + 1;
+
+        NKikimrTxDataShard::TFlatSchemeTransaction alter;
+        alter.MutableSeqNo()->SetGeneration(seqNo.Generation);
+        alter.MutableSeqNo()->SetRound(seqNo.Round + 1);
+        auto& tableAlter = *alter.MutableAlterTable();
+        pathId.ToProto(tableAlter.MutablePathId());
+        tableAlter.SetName(table.Name);
+        tableAlter.SetTableSchemaVersion(table.GetTableSchemaVersion() + 1);
+        auto drop = alter;
+        auto& target = *drop.MutableAlterTable()->AddDropColumns();
+        target.SetId(valueId);
+        target.SetName("value");
+
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        const auto prepared = test.ProposeSchemeTx(txId, BeforeInitiate ? drop : alter, sender);
+        UNIT_ASSERT_C(prepared->Get()->IsPrepared(), prepared->Get()->Record.DebugString());
+        test.RestartShard();
+        const auto& restored = test.FirstShard().GetUserTables().at(pathId.LocalPathId)->Columns.at(valueId);
+        UNIT_ASSERT(restored.IsStoredGenerated && restored.IsBuildInProgress);
+        UNIT_ASSERT_VALUES_EQUAL(restored.BuildIndexId, BeforeInitiate ? 0u : buildId);
+
+        auto changed = BeforeInitiate ? alter : drop;
+        changed.MutableSeqNo()->SetRound(seqNo.Round + 2);
+        test.ExpectSchemeChanged(txId, changed, sender);
+
+        if constexpr (!BeforeInitiate) {
+            // An ordinary retry can still replace the prepared ALTER.
+            auto& ordinaryDrop = *changed.MutableAlterTable()->MutableDropColumns(0);
+            ordinaryDrop.SetId(ordinaryId);
+            ordinaryDrop.SetName("b");
+            const auto retry = test.ProposeSchemeTx(txId, changed, sender);
+            UNIT_ASSERT_C(retry->Get()->IsPrepared(), retry->Get()->Record.DebugString());
+            UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == NDataShard::TSchemeOpSeqNo(changed.GetSeqNo()));
+        }
+
+        test.PlanSchemeTx(txId, prepared->Get()->Record, sender);
+        const auto completed = test.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
+        UNIT_ASSERT_C(completed->Get()->IsComplete(), completed->Get()->Record.DebugString());
+        const auto& columns = test.FirstShard().GetUserTables().at(pathId.LocalPathId)->Columns;
+        UNIT_ASSERT_VALUES_EQUAL(columns.contains(valueId), !BeforeInitiate);
+        UNIT_ASSERT_VALUES_EQUAL(columns.contains(ordinaryId), BeforeInitiate);
+    }
+
     Y_UNIT_TEST_TWIN(RawStoredValuesSurviveGeneratedBackfill, BeforeAcknowledgement) {
         TGeneratedColumnScanTest test;
         auto& runtime = test.Runtime;

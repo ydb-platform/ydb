@@ -8,6 +8,8 @@
 
 #include <util/generic/algorithm.h>
 
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
@@ -36,9 +38,7 @@ public:
                   const TActorContext &ctx) override;
 
 private:
-    enum class EBuildRetry { Accept, Reject, Restart };
-    EBuildRetry CheckBuildRetry(ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry,
-        TTransactionContext& txc);
+    std::optional<EExecutionStatus> CheckBuildRetry(TActiveTransaction* activeTx, TTransactionContext& txc);
 
     bool CheckSchemeTx(TActiveTransaction *activeTx);
     bool CheckCreate(TActiveTransaction *activeTx);
@@ -93,23 +93,23 @@ bool TCheckSchemeTxUnit::IsReadyToExecute(TOperation::TPtr) const
     return true;
 }
 
-TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckBuildRetry(
-    ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry, TTransactionContext& txc)
-{
+std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckBuildRetry(TActiveTransaction* activeTx, TTransactionContext& txc) {
     using TTxDetails = TDataShard::Schema::TxDetails;
+    const auto txId = activeTx->GetTxId();
     NIceDb::TNiceDb db(txc.DB);
     auto row = db.Table<TTxDetails>().Key(txId, DataShard.TabletID()).Select<TTxDetails::Body>();
     if (!row.IsReady()) {
-        return EBuildRetry::Restart;
+        return EExecutionStatus::Restart;
     }
 
     Y_ENSURE(!row.EndOfSet(), "Cannot find details for tx " << txId);
     NKikimrTxDataShard::TFlatSchemeTransaction prepared;
     Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid scheme tx body for tx " << txId);
+    const auto& retry = activeTx->GetSchemeTx();
     if (!IsGeneratedBuildTx(prepared) && !IsGeneratedBuildTx(retry)
         && !DropsGeneratedBuild(prepared.GetAlterTable()) && !DropsGeneratedBuild(retry.GetAlterTable()))
     {
-        return EBuildRetry::Accept;
+        return std::nullopt;
     }
 
     const auto normalize = [](auto& body) {
@@ -124,8 +124,14 @@ TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckBuildRetry(
     auto retryBody = retry;
     normalize(prepared);
     normalize(retryBody);
-    return prepared.SerializeAsString() == retryBody.SerializeAsString()
-        ? EBuildRetry::Accept : EBuildRetry::Reject;
+    if (prepared.SerializeAsString() == retryBody.SerializeAsString()) {
+        return std::nullopt;
+    }
+
+    BuildResult(activeTx)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
+        "Retry changed the prepared generated column build");
+    activeTx->Abort(EExecutionUnitKind::FinishPropose);
+    return EExecutionStatus::Executed;
 }
 
 EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
@@ -220,16 +226,8 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
     {
         // A prepared ALTER may replace its body on retry before planning.
         // A planned transaction can still be in flight. Validate the retry before advancing the sequence number.
-        switch (CheckBuildRetry(op->GetTxId(), tx, txc)) {
-            case EBuildRetry::Accept:
-                break;
-            case EBuildRetry::Restart:
-                return EExecutionStatus::Restart;
-            case EBuildRetry::Reject:
-                BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
-                    "Retry changed the prepared generated column build");
-                op->Abort(EExecutionUnitKind::FinishPropose);
-                return EExecutionStatus::Executed;
+        if (const auto status = CheckBuildRetry(activeTx, txc)) {
+            return *status;
         }
     }
 
@@ -759,7 +757,8 @@ bool TCheckSchemeTxUnit::DropsGeneratedBuild(const NKikimrSchemeOp::TTableDescri
     const auto table = DataShard.FindUserTable(GetAlterTablePathId(alter));
     return table && AnyOf(alter.GetDropColumns(), [&](const auto& drop) {
         const auto* column = table->Columns.FindPtr(drop.GetId());
-        return column && column->IsStoredGenerated && column->MatchesActiveBuild(column->BuildIndexId);
+        // Rollback can drop the hidden column before Initiate assigns a build ID.
+        return column && column->IsStoredGenerated && column->IsBuildInProgress;
     });
 }
 

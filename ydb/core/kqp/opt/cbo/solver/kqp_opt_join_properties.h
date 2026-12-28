@@ -45,7 +45,15 @@ public:
             visit(actions);
         } else {
             const auto& rule = std::get<I>(std::tie(rules...));
-            for (const auto& next : rule.Choices(std::get<I>(left.Slots_).Value, std::get<I>(right.Slots_).Value, actions)) {
+            const auto& a = std::get<I>(left.Slots_).Value;
+            const auto& b = std::get<I>(right.Slots_).Value;
+            auto&& choices = rule.Choices(a, b, actions);
+            // Another property can observe actions with the same effect on
+            // this one. Only a sole rule can prove dominance on its own.
+            if constexpr (sizeof...(rules) == 1 && requires { rule.Prune(choices, a, b); }) {
+                rule.Prune(choices, a, b);
+            }
+            for (const auto& next : choices) {
                 ForEachChoice<I + 1>(left, right, next, visit, rules...);
             }
         }

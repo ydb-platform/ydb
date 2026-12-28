@@ -4,6 +4,7 @@
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
+#include <array>
 #include <limits>
 
 namespace NKikimr::NKqp {
@@ -17,12 +18,13 @@ namespace NKikimr::NKqp {
 // Grouping and Order Optimization" (VLDB 2004), Section 2.5.
 class TDistributionProperty {
     using TStats = TOptimizerStatistics;
+    using TLayout = TOrderingsStateMachine::TLogicalOrderings;
     using TFDSet = TOrderingsStateMachine::TFDSet;
 
 public:
     // Cache the facts used in repeated dominance tests when the plan is built.
     struct TState {
-        TOrderingsStateMachine::TLogicalOrderings Orderings;
+        TLayout Orderings;
         TFDSet FDs;
         i64 Arity;
         bool HasOrdering;
@@ -92,51 +94,96 @@ public:
         TInput Left;
         TInput Right;
         const TOrderingsStateMachine& FSM;
+        i64 ExchangeKey;
         TFDSet FDs;
-        bool Reversed;
         bool AllowBothSides;
         size_t Edge = 0;
 
-        TStackVec<TJoinActions, 2> Choices(const TState& left, const TState& right, TJoinActions actions) const {
+        static constexpr size_t Placements = 4;
+        using TChoices = TStackOnlyVec<TJoinActions, Placements>;
+
+        TChoices Choices(const TState& left, const TState& right, TJoinActions actions) const {
             actions.Alternative |= Edge != 0;
-            TStackVec<TJoinActions, 2> result;
-            if (Left.Partitioned) {
-                actions.Exchange = TJoinExchange{Edge, !Left.Compatible(left), !Right.Compatible(right)};
-                // If A and B are both partitioned on id, A.id = B.id needs
-                // no exchange when AllowBothSides is set. Otherwise price
-                // both placements since the provider may charge by row.
-                // Offer the smaller input by bytes first to break ties.
-                if (!AllowBothSides && !actions.ShuffleLeft() && !actions.ShuffleRight()) {
-                    auto other = actions;
-                    actions.Exchange->Left = true;
-                    other.Exchange->Right = true;
-                    if (left.ByteSize < right.ByteSize) {
-                        std::swap(actions, other);
-                    }
-                    result.push_back(other);
-                }
+            TChoices result;
+            if (!Left.Partitioned) {
+                result.push_back(actions);
+                return result;
             }
-            result.push_back(actions);
+            auto offer = [&](bool shuffleLeft, bool shuffleRight) {
+                actions.Exchange = TJoinExchange{Edge, shuffleLeft, shuffleRight};
+                result.push_back(actions);
+            };
+
+            // Prefer reuse on cost ties. When only one exchange is needed,
+            // offer the smaller input by bytes first but price both placements.
+            const bool reuseLeft = Left.Compatible(left);
+            const bool reuseRight = Right.Compatible(right);
+            if (reuseLeft && reuseRight) {
+                if (AllowBothSides) {
+                    offer(false, false);
+                }
+                const bool leftFirst = left.ByteSize < right.ByteSize;
+                offer(leftFirst, !leftFirst);
+                offer(!leftFirst, leftFirst);
+            } else if (reuseLeft || reuseRight) {
+                offer(!reuseLeft, !reuseRight);
+            }
+
+            // Always allow the original two exchanges. The ordering machine
+            // may lack the equality A.x = B.y. Reusing B.y can then lose an
+            // A.x layout that would save a much larger exchange at the parent.
+            offer(true, true);
             return result;
         }
 
+        // All placements inherit the same FDs. Exchanges have nonnegative
+        // cost, so a subset of the moves is no more expensive. A left-only
+        // and a right-only exchange are incomparable until costing.
+        void Prune(TChoices& choices, const TState& left, const TState& right) const {
+            if (choices.size() == 1) {
+                return;
+            }
+            std::array<TLayout, Placements> layouts;
+            size_t kept = 0;
+            for (const auto& action : choices) {
+                auto layout = OutputLayout(left, right, action);
+                bool dominated = false;
+                for (size_t i = 0; i < kept; ++i) {
+                    if ((choices[i].ShuffleLeft() && !action.ShuffleLeft()) ||
+                        (choices[i].ShuffleRight() && !action.ShuffleRight())) {
+                        continue;
+                    }
+                    if (!layout.HasState() || (layout.GetShuffleHashFuncArgsCount() == layouts[i].GetShuffleHashFuncArgsCount() &&
+                                               layout.IsSubsetOf(layouts[i]))) {
+                        dominated = true;
+                        break;
+                    }
+                }
+                if (!dominated) {
+                    choices[kept] = action;
+                    layouts[kept++] = layout;
+                }
+            }
+            choices.erase(choices.begin() + kept, choices.end());
+        }
+
         TState Deliver(TStats& out, const TState& left, const TState& right, const TJoinActions& actions) const {
-            auto state = FSM.CreateState();
+            out.LogicalOrderings = OutputLayout(left, right, actions);
+            return TState(out);
+        }
+
+    private:
+        TLayout OutputLayout(const TState& left, const TState& right, const TJoinActions& actions) const {
             // Retain a preserved input's state even when the machine lacks
             // the join equality. For an inner join, prefer the physical left
-            // input if both are reused. After two exchanges prefer a registered
-            // key, breaking ties in favor of the original edge's left key.
+            // input if both are reused.
+            TLayout state;
             if (Left.Preserve && !actions.ShuffleLeft()) {
                 state = left.Orderings;
             } else if (Right.Preserve && !actions.ShuffleRight()) {
                 state = right.Orderings;
-            } else if (Left.Preserve && Right.Preserve) {
-                const bool useLeft = Right.Key < 0 || (Left.Key >= 0 && !Reversed);
-                state.SetOrdering(useLeft ? Left.Key : Right.Key);
-            } else if (Left.Preserve) {
-                state.SetOrdering(Left.Key);
-            } else if (Right.Preserve) {
-                state.SetOrdering(Right.Key);
+            } else {
+                state = FSM.CreateState(ExchangeKey);
             }
             auto fds = FDs;
             if (Left.UseFDs) {
@@ -146,8 +193,7 @@ public:
                 fds |= right.FDs;
             }
             state.InduceNewOrderings(fds);
-            out.LogicalOrderings = state;
-            return TState(out);
+            return state;
         }
     };
 
@@ -173,7 +219,14 @@ public:
             .Partitioned = partitioned,
             .Preserve = ((right || kind == InnerJoin) && partitioned) || ((right || both) && probeRight),
             .UseFDs = right || both};
-        return {lhs, rhs, FSM_, kind == InnerJoin ? edge.FDs : TFDSet{}, edge.IsReversed, AllowBothSides_};
+
+        // After two exchanges prefer a registered output key. Break ties in
+        // the original edge direction, independent of join orientation.
+        const auto leftKey = lhs.Preserve ? lhs.Key : -1;
+        const auto rightKey = rhs.Preserve ? rhs.Key : -1;
+        const bool useLeft = rightKey < 0 || (leftKey >= 0 && !edge.IsReversed);
+        return {lhs, rhs, FSM_, useLeft ? leftKey : rightKey,
+                kind == InnerJoin ? edge.FDs : TFDSet{}, AllowBothSides_};
     }
 
     // Each distinct registered key pair on a crossing edge gives a possible

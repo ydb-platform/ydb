@@ -6,6 +6,7 @@
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
+#include <cmath>
 #include <vector>
 
 #include <ranges>
@@ -1770,6 +1771,69 @@ size_t TStorage::GetMessageCount() const {
 
 ui64 TStorage::GetLastOffset() const {
     return FirstOffset + Messages.size();
+}
+
+static ui64 SaturatedDiff(ui64 a, ui64 b) {
+    return a >= b ? a - b : 0;
+}
+
+ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
+    const auto& metrics = storage.GetMetrics();
+    ui64 uncommited = SaturatedDiff(metrics.InflightMessageCount, metrics.CommittedMessageCount);
+    ui64 unreaded = SaturatedDiff(partitionEndOffset, storage.GetLastOffset());
+    return uncommited + unreaded;
+}
+
+ui64 TStorage::GetExpiredReadyMessageCount() const {
+    const auto retentionDeadlineDelta = GetRetentionDeadlineDelta();
+    if (!retentionDeadlineDelta) {
+        return 0;
+    }
+
+    // Write timestamps are not monotonic, so Compact may leave expired messages behind a live one.
+    ui64 count = 0;
+    auto process = [&](ui64 offset, const TMessage& message) {
+        if (message.GetStatus() != EMessageStatus::Unprocessed || !RetentionExpired(message, retentionDeadlineDelta)) {
+            return;
+        }
+        if (message.HasMessageGroupId && (!CanReadMessageGroupIdHash(message.MessageGroupIdHash) || IsBehindHeadOfOrderedGroup(offset, message))) {
+            return;
+        }
+        ++count;
+    };
+
+    for (const auto& [offset, message] : SlowMessages) {
+        process(offset, message);
+    }
+    for (size_t i = 0; i < Messages.size(); ++i) {
+        process(FirstOffset + i, Messages[i]);
+    }
+    return count;
+}
+
+ui64 TStorage::GetReadyMessageCount(ui64 partitionEndOffset) const {
+    if (KeepMessageOrder) {
+        if (ReadWithKeepOrder() == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL) {
+            return 0;
+        }
+        return SaturatedDiff(MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size(), GetExpiredReadyMessageCount());
+    }
+
+    const ui64 ready = SaturatedDiff(Metrics.UnprocessedMessageCount, GetExpiredReadyMessageCount());
+    const ui64 notFetched = SaturatedDiff(partitionEndOffset, GetLastOffset());
+    if (notFetched == 0 || Metrics.InflightMessageCount >= MaxMessages) {
+        // There is nothing to fetch or no room for it.
+        return ready;
+    }
+
+    const ui64 uncommitted = SaturatedDiff(Metrics.InflightMessageCount, Metrics.CommittedMessageCount);
+    if (uncommitted == 0) {
+        return ready + notFetched;
+    }
+
+    // Locked messages are taken into account: when readers keep up with fetching, all inflight messages are locked.
+    const ui64 notDelayed = SaturatedDiff(uncommitted, Metrics.DelayedMessageCount);
+    return ready + static_cast<ui64>(std::ceil(static_cast<double>(notFetched) * notDelayed / uncommitted));
 }
 
 ui64 TStorage::GetFirstUncommittedOffset() const {

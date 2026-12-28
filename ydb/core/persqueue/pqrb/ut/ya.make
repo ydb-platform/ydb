@@ -14,6 +14,7 @@ SRCS(
     describes_ut.cpp
     graph_cmp_ut.cpp
     metrics_ut.cpp
+    mlp_partition_selector_ut.cpp
     mlp_ut.cpp
     partition_scale_manager_graph_cmp_ut.cpp
     partition_scale_manager_ut.cpp

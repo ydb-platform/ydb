@@ -499,4 +499,7 @@ message TFeatureFlags {
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+    // Route reads of shared (MLP) consumers by the number of ready messages and waiting read requests
+    // in partitions instead of plain round-robin.
+    optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
 }

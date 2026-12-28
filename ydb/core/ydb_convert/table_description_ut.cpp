@@ -208,7 +208,7 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
 
     NKikimrSchemeOp::TModifyScheme BuildPublicAlterWithChangefeed(Ydb::Table::Changefeed changefeed, bool keyRangeByDefault = false) {
         TActorSystemStub actorSystem;
-        AppData()->FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(keyRangeByDefault);
+        actorSystem.AppData.FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(keyRangeByDefault);
         Ydb::Table::AlterTableRequest request;
         request.set_path("/Root/Table");
         changefeed.set_name("feed");

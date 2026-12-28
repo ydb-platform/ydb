@@ -2,6 +2,7 @@
 #include "meta.h"
 
 #include <ydb/core/formats/arrow/hash/calcer.h>
+#include <ydb/core/local_indexes/bloom/probability.h>
 #include <ydb/core/tx/columnshard/engines/protos/index.pb.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
 #include <ydb/core/tx/program/program.h>
@@ -226,7 +227,7 @@ TConclusionStatus TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOla
     }
     FalsePositiveProbability =
         bFilter.HasFalsePositiveProbability() ? bFilter.GetFalsePositiveProbability() : NDefaults::FalsePositiveProbability;
-    if (!std::isfinite(FalsePositiveProbability) || FalsePositiveProbability < 0.01 || FalsePositiveProbability >= 1) {
+    if (!NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01)) {
         return TConclusionStatus::Fail("false_positive_probability must be in interval [0.01, 1)");
     }
     if (bFilter.ColumnIdsSize() != 1 || !bFilter.GetColumnIds(0)) {

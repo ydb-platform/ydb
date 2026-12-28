@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/local_indexes/bloom/probability.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 
 #include <ydb/library/conclusion/status.h>
@@ -38,7 +39,7 @@ struct TRequestSettings {
 
 inline TConclusionStatus ValidateRequest(const TRequestSettings& request) {
     const double fpp = request.ResolvedFalsePositiveProbability();
-    if (!std::isfinite(fpp) || fpp <= 0 || fpp >= 1) {
+    if (!NLocalIndex::NBloom::IsValidFalsePositiveProbability(fpp)) {
         return TConclusionStatus::Fail("false_positive_probability have to be in bloom filter features as double field in interval (0, 1)");
     }
 

@@ -1,10 +1,9 @@
 #include "constructor.h"
 #include "meta.h"
 
+#include <ydb/core/local_indexes/bloom/probability.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/schemeshard/olap/schema/schema.h>
-
-#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -37,7 +36,7 @@ NKikimr::TConclusionStatus TBloomIndexConstructor::DoDeserializeFromJson(const N
         return TConclusionStatus::Fail("false_positive_probability have to be in bloom filter features as double field");
     }
     FalsePositiveProbability = jsonInfo["false_positive_probability"].GetDouble();
-    if (!std::isfinite(FalsePositiveProbability) || FalsePositiveProbability < 0.01 || FalsePositiveProbability >= 1) {
+    if (!NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01)) {
         return TConclusionStatus::Fail("false_positive_probability have to be in bloom filter features as double field in interval [0.01, 1)");
     }
     return TConclusionStatus::Success();
@@ -59,7 +58,7 @@ NKikimr::TConclusionStatus TBloomIndexConstructor::DoDeserializeFromProto(const 
     }
     FalsePositiveProbability =
         bFilter.HasFalsePositiveProbability() ? bFilter.GetFalsePositiveProbability() : NDefaults::FalsePositiveProbability;
-    if (!std::isfinite(FalsePositiveProbability) || FalsePositiveProbability < 0.01 || FalsePositiveProbability >= 1) {
+    if (!NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01)) {
         const TString errorMessage = "FalsePositiveProbability have to be in interval[0.01, 1)";
         YDB_LOG_ERROR("",
             {"problem", errorMessage});

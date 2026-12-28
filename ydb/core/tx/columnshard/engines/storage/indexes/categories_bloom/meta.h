@@ -1,4 +1,5 @@
 #pragma once
+#include <ydb/core/local_indexes/bloom/probability.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/skip_index/meta.h>
@@ -18,7 +19,7 @@ private:
     static inline auto Registrator = TFactory::TRegistrator<TIndexMeta>(GetClassNameStatic());
 
     void Initialize() {
-        YDB_LOG_VERIFY(FalsePositiveProbability < 1 && FalsePositiveProbability >= 0.01);
+        YDB_LOG_VERIFY(NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01));
         HashesCount = -1 * std::log(FalsePositiveProbability) / std::log(2);
     }
 
@@ -46,7 +47,7 @@ protected:
             return TConclusionStatus::Fail(
                 "cannot read meta as appropriate class: " + GetClassName() + ". Meta said that class name is " + newMeta.GetClassName());
         }
-        YDB_LOG_VERIFY(FalsePositiveProbability < 1 && FalsePositiveProbability >= 0.01);
+        YDB_LOG_VERIFY(NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01));
         return TBase::CheckSameColumnsForModification(newMeta);
     }
 

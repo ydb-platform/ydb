@@ -1,5 +1,7 @@
 #pragma once
 
+#include "probability.h"
+
 #include <ydb/library/conclusion/result.h>
 #include <ydb/library/conclusion/status.h>
 
@@ -131,9 +133,8 @@ public:
     }
 
     static ui32 CalcDeprecatedFilterSizeBytes(const double falsePositiveProbability) {
-        const double probability = (std::isfinite(falsePositiveProbability) && falsePositiveProbability > 0.0 && falsePositiveProbability < 1.0)
-                                       ? falsePositiveProbability
-                                       : NDefaults::FalsePositiveProbability;
+        const double probability =
+            IsValidFalsePositiveProbability(falsePositiveProbability) ? falsePositiveProbability : NDefaults::FalsePositiveProbability;
         const double hashesCount = static_cast<double>(CalcHashesCount(probability));
         const double recordsCount = static_cast<double>(CalcDeprecatedRecordsCount(probability));
         const double bitsCount = std::ceil((-hashesCount * recordsCount) / std::log(1.0 - std::pow(probability, 1.0 / hashesCount)));
@@ -171,7 +172,7 @@ public:
 
     static TConclusionStatus ValidateParams(const double falsePositiveProbability, const ui32 nGrammSize, const std::optional<ui32>& hashesCount,
         const std::optional<ui32>& filterSizeBytes) {
-        if (!std::isfinite(falsePositiveProbability) || falsePositiveProbability <= 0 || falsePositiveProbability >= 1) {
+        if (!IsValidFalsePositiveProbability(falsePositiveProbability)) {
             return TConclusionStatus::Fail("FalsePositiveProbability have to be in interval (0, 1)");
         }
 
@@ -195,7 +196,7 @@ public:
 
     static TConclusionStatus ValidateRequest(const TRequestSettings& request) {
         const double probability = request.ResolvedFalsePositiveProbability();
-        if (!std::isfinite(probability) || probability <= 0 || probability >= 1) {
+        if (!IsValidFalsePositiveProbability(probability)) {
             return TConclusionStatus::Fail("FalsePositiveProbability have to be in interval (0, 1)");
         }
         if (request.IsOldSizingMode() && !CheckRecordsCount(request.ResolvedRecordsCount())) {

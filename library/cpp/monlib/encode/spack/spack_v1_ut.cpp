@@ -1,5 +1,6 @@
 #include "spack_v1.h"
 
+#include <library/cpp/monlib/consumers/collecting_consumer.h>
 #include <library/cpp/monlib/encode/protobuf/protobuf.h>
 #include <library/cpp/monlib/metrics/labels.h>
 #include <library/cpp/monlib/metrics/histogram_snapshot.h>
@@ -1221,6 +1222,226 @@ Y_UNIT_TEST_SUITE(TSpackTest) {
         UNIT_ASSERT_VALUES_EQUAL(header->Version, static_cast<ui16>(SV1_03));
         UNIT_ASSERT_VALUES_EQUAL(header->MetricCount, 0u);
         UNIT_ASSERT_VALUES_EQUAL(header->PointsCount, 0u);
+    }
+
+    Y_UNIT_TEST(V14PreservesUnknownStartWhenConvertingV13) {
+        const auto timestamp = TInstant::Seconds(1'500'000'000);
+        TBuffer original;
+        TBufferOutput source(original);
+        auto legacy = EncoderSpackV13(&source, ETimePrecision::SECONDS, ECompression::IDENTITY);
+        legacy->OnStreamBegin();
+        legacy->OnMetricBegin(EMetricType::RATE);
+        legacy->OnLabelsBegin();
+        legacy->OnLabel("sensor", "requests");
+        legacy->OnLabelsEnd();
+        legacy->OnUint64(timestamp, 7);
+        legacy->OnMetricEnd();
+        legacy->OnStreamEnd();
+        legacy->Close();
+
+        TBuffer converted;
+        TBufferOutput out(converted);
+        auto writer = EncoderSpackV14(&out, ETimePrecision::SECONDS, ECompression::IDENTITY);
+        TBufferInput in(original);
+        DecodeSpackV1(&in, writer.Get());
+        writer->Close();
+
+        TCollectingConsumer consumer;
+        TBufferInput result(converted);
+        DecodeSpackV1(&result, &consumer);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1u);
+        const auto& metric = consumer.Metrics.front();
+        UNIT_ASSERT_VALUES_EQUAL(metric.Values->Size(), 1u);
+        UNIT_ASSERT_EQUAL((*metric.Values)[0].GetTime(), timestamp);
+        UNIT_ASSERT_VALUES_EQUAL((*metric.Values)[0].GetValue().AsUint64(), 7u);
+        UNIT_ASSERT(!metric.HasStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.CommonStartTimeSeconds, 0u);
+    }
+
+    Y_UNIT_TEST(V14StartTimeSeconds) {
+        constexpr ui32 commonStartTimeSeconds = 1'700'000'000;
+        constexpr ui32 metricStartTimeSeconds = 1'700'000'100;
+        constexpr ui32 histogramStartTimeSeconds = 1'700'000'200;
+        const TInstant commonTime = TInstant::Seconds(commonStartTimeSeconds + 15);
+
+        TBuffer buffer;
+        {
+            TBufferOutput out(buffer);
+            auto e = EncoderSpackV14(&out, ETimePrecision::SECONDS, ECompression::IDENTITY);
+
+            auto writeLabels = [&](TStringBuf sensor) {
+                e->OnLabelsBegin();
+                e->OnLabel("sensor", sensor);
+                e->OnLabelsEnd();
+            };
+
+            e->OnStreamBegin();
+            e->OnCommonTime(commonTime);
+            e->OnCommonStartTimeSeconds(commonStartTimeSeconds);
+
+            e->OnMetricBegin(EMetricType::RATE);
+            writeLabels("shared");
+            e->OnStartTimeSeconds(commonStartTimeSeconds);
+            e->OnUint64(commonTime, 10);
+            e->OnMetricEnd();
+
+            e->OnMetricBegin(EMetricType::GAUGE);
+            writeLabels("noStart");
+            e->OnStartTimeSeconds(metricStartTimeSeconds + 1);
+            e->OnDouble(commonTime, 1.5);
+            e->OnMetricEnd();
+
+            e->OnMetricBegin(EMetricType::RATE);
+            writeLabels("zero");
+            e->OnStartTimeSeconds(0);
+            e->OnUint64(commonTime, 1);
+            e->OnMetricEnd();
+
+            e->OnMetricBegin(EMetricType::RATE);
+            writeLabels("own");
+            e->OnStartTimeSeconds(metricStartTimeSeconds);
+            e->OnUint64(TInstant::Seconds(metricStartTimeSeconds + 5), 20);
+            e->OnMetricEnd();
+
+            e->OnMetricBegin(EMetricType::HIST_RATE);
+            writeLabels("histogram");
+            e->OnStartTimeSeconds(histogramStartTimeSeconds);
+            e->OnHistogram(
+                TInstant::Seconds(histogramStartTimeSeconds + 5),
+                ExplicitHistogramSnapshot({10, 20, Max<double>()}, {1, 2, 3}));
+            e->OnMetricEnd();
+
+            e->OnStreamEnd();
+            e->Close();
+        }
+
+        const auto* header = reinterpret_cast<const TSpackHeader*>(buffer.Data());
+        UNIT_ASSERT_VALUES_EQUAL(header->Version, static_cast<ui16>(SV1_04));
+        UNIT_ASSERT_VALUES_EQUAL(header->MetricCount, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(header->PointsCount, 5u);
+
+        TCollectingConsumer consumer;
+        TBufferInput in(buffer);
+        DecodeSpackV1(&in, &consumer);
+
+        UNIT_ASSERT_VALUES_EQUAL(consumer.CommonStartTimeSeconds, commonStartTimeSeconds);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 5u);
+        UNIT_ASSERT(!consumer.Metrics[0].HasStartTime);
+        UNIT_ASSERT(!consumer.Metrics[1].HasStartTime);
+        UNIT_ASSERT(consumer.Metrics[2].HasStartTime);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[2].StartTimeSeconds, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[3].StartTimeSeconds, metricStartTimeSeconds);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[4].StartTimeSeconds, histogramStartTimeSeconds);
+    }
+
+    Y_UNIT_TEST(V14DecoderForwardsStartTimeFlagForNonRate) {
+        constexpr ui32 startTimeSeconds = 1'700'000'100;
+        TSpackHeader header;
+        header.Version = SV1_04;
+        header.TimePrecision = EncodeTimePrecision(ETimePrecision::SECONDS);
+        header.Compression = EncodeCompression(ECompression::IDENTITY);
+        header.LabelNamesSize = 1;
+        header.LabelValuesSize = 1;
+        header.MetricCount = 1;
+        header.PointsCount = 0;
+
+        TBuffer buffer;
+        TBufferOutput out(buffer);
+        out.Write(&header, sizeof(header));
+
+        constexpr TStringBuf labelName = "sensor";
+        constexpr TStringBuf labelValue = "gauge";
+        const ui8 labelNameSize = labelName.size();
+        const ui8 labelValueSize = labelValue.size();
+        out.Write(&labelNameSize, sizeof(labelNameSize));
+        out.Write(labelName.data(), labelName.size());
+        out.Write(&labelValueSize, sizeof(labelValueSize));
+        out.Write(labelValue.data(), labelValue.size());
+
+        constexpr ui32 commonTime = 0;
+        constexpr ui32 commonStartTimeSeconds = 0;
+        constexpr ui8 noLabels = 0;
+        constexpr ui8 oneLabel = 1;
+        constexpr ui8 typesByte = EncodeMetricType(EMetricType::GAUGE) << 2;
+        constexpr ui8 flagsByte = 0x02;
+        out.Write(&commonTime, sizeof(commonTime));
+        out.Write(&commonStartTimeSeconds, sizeof(commonStartTimeSeconds));
+        out.Write(&noLabels, sizeof(noLabels));
+        out.Write(&typesByte, sizeof(typesByte));
+        out.Write(&flagsByte, sizeof(flagsByte));
+        out.Write(&startTimeSeconds, sizeof(startTimeSeconds));
+        out.Write(&oneLabel, sizeof(oneLabel));
+        out.Write(&noLabels, sizeof(noLabels));
+        out.Write(&noLabels, sizeof(noLabels));
+
+        TCollectingConsumer consumer;
+        TBufferInput in(buffer);
+        DecodeSpackV1(&in, &consumer);
+
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].Kind, EMetricType::GAUGE);
+        UNIT_ASSERT_VALUES_EQUAL(consumer.Metrics[0].StartTimeSeconds, startTimeSeconds);
+    }
+
+    Y_UNIT_TEST(V13AndV14RejectOversizedLabelCount) {
+        // EzoEARgAAAD///8tAQAAAFsAAAAIABGrAPY=
+        ui8 corpus[] = {
+            0x13, 0x3a, 0x04, 0x01, 0x18, 0x00, 0x00, 0x00,
+            0xff, 0xff, 0xff, 0x2d, 0x01, 0x00, 0x00, 0x00,
+            0x5b, 0x00, 0x00, 0x00, 0x08, 0x00, 0x11, 0xab,
+            0x00, 0xf6,
+        };
+        for (ui8 version : {ui8{3}, ui8{4}}) {
+            corpus[2] = version;
+            TBuffer buffer;
+            buffer.Append(reinterpret_cast<const char*>(corpus), sizeof(corpus));
+            TBufferInput in(buffer);
+            TCollectingConsumer consumer;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeSpackV1(&in, &consumer), TSpackDecodeError, "limit");
+        }
+    }
+
+    Y_UNIT_TEST(V13AndV14RejectCombinedLabelCount) {
+        for (auto version : {SV1_03, SV1_04}) {
+            TSpackHeader header;
+            header.Version = version;
+            header.TimePrecision = EncodeTimePrecision(ETimePrecision::SECONDS);
+            header.Compression = EncodeCompression(ECompression::IDENTITY);
+            header.LabelNamesSize = 3'000'000;
+            header.LabelValuesSize = 3'000'000;
+            header.MetricCount = 1;
+            header.PointsCount = 0;
+
+            TBuffer buffer;
+            TBufferOutput out(buffer);
+            out.Write(&header, sizeof(header));
+            TBufferInput in(buffer);
+            TCollectingConsumer consumer;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeSpackV1(&in, &consumer), TSpackDecodeError, "limit");
+        }
+    }
+
+    Y_UNIT_TEST(V13AndV14RejectOversizedLabelString) {
+        for (auto version : {SV1_03, SV1_04}) {
+            TSpackHeader header;
+            header.Version = version;
+            header.TimePrecision = EncodeTimePrecision(ETimePrecision::SECONDS);
+            header.Compression = EncodeCompression(ECompression::IDENTITY);
+            header.LabelNamesSize = 1;
+            header.LabelValuesSize = 0;
+            header.MetricCount = 1;
+            header.PointsCount = 0;
+
+            TBuffer buffer;
+            TBufferOutput out(buffer);
+            out.Write(&header, sizeof(header));
+            const ui8 oversizedLength[] = {0x80, 0x80, 0x80, 0x80, 0x01};
+            out.Write(oversizedLength, sizeof(oversizedLength));
+
+            TBufferInput in(buffer);
+            TCollectingConsumer consumer;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeSpackV1(&in, &consumer), TSpackDecodeError, "limit");
+        }
     }
 
     Y_UNIT_TEST(V12MissingNameForOneMetric) {

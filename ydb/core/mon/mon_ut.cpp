@@ -542,7 +542,10 @@ Y_UNIT_TEST_SUITE(TMemOnlyCountersTest) {
             }
             return flags;
         };
-        auto fromSpack = [](const TString& body) {
+        auto fromSpack = [](const TString& body, ui16 version) {
+            TSpackHeader header;
+            TStringInput(body).LoadOrFail(&header, sizeof(header));
+            UNIT_ASSERT_VALUES_EQUAL(header.Version, version);
             TStringInput in(body);
             TCollectingConsumer consumer;
             DecodeSpackV1(&in, &consumer);
@@ -559,14 +562,15 @@ Y_UNIT_TEST_SUITE(TMemOnlyCountersTest) {
             UNIT_ASSERT_C(IsIn(flags, std::pair(false, false)), format << ": no plain metric");
         };
 
-        // A request's sensors are recorded once its reply is built, so a scrape never shows its own request.
-        const auto hasMon = [&] { return AnyOf(fromJson(fetch("json")), [](const auto& flag) { return flag.first; }); };
+        // Both SPACK versions share a proxy metric because its URL excludes the query.
+        const auto hasMon = [&] { return AnyOf(fromSpack(fetch("spack"), SV1_01), [](const auto& flag) { return flag.first; }); };
         for (const TInstant deadline = TInstant::Now() + TDuration::Seconds(30); !hasMon() && TInstant::Now() < deadline;) {
             Sleep(TDuration::MilliSeconds(100));
         }
         // The series may be registered during the last poll scrape; it gets memOnly from the next scrape on.
+        check(fromSpack(fetch("spack"), SV1_01), "spack");
+        check(fromSpack(fetch("spack?spackVersion=1.4"), SV1_04), "spack 1.4");
         check(fromJson(fetch("json")), "json");
-        check(fromSpack(fetch("spack")), "spack");
     }
 }
 

@@ -239,7 +239,9 @@ public:
             // next, if snapshot is already defined, so in this case followers are not allowed.
             !GetSnapshot().IsValid() &&
             // ensure that followers are allowed only for read only transactions.
-            ReadOnlyTx
+            ReadOnlyTx &&
+            // if we are forced to acquire snapshot by some reason, so we cannot use followers.
+            !ForceAcquireSnapshot()
         );
     }
 
@@ -904,7 +906,7 @@ private:
         }
 
         ComputeTasks = std::move(computeTasks);
-        TasksGraph.GetMeta().UseFollowers = GetUseFollowers() && !ForceAcquireSnapshot();
+        TasksGraph.GetMeta().UseFollowers = GetUseFollowers();
 
         // TODO: use coroutines here.
         if (Request.SaveQueryPhysicalGraph) {
@@ -1004,7 +1006,7 @@ private:
             // An older remote worker may lack the shared-snapshot fallback.
             // Only defer the snapshot after admitting the query on this node.
             if (Planner->TryReserveLocalCompute()) {
-                ContinueExecute();
+                ContinueExecute(/* snapshotDeferredForLocalHnswSearch */ true);
                 return;
             }
 
@@ -1268,13 +1270,13 @@ private:
     using TEvWriteTxs = THashMap<ui64, NKikimrDataEvents::TEvWrite*>;
     using TTopicTabletTxs = NTopic::TTopicOperationTransactions;
 
-    void ContinueExecute() {
+    void ContinueExecute(bool snapshotDeferredForLocalHnswSearch = false) {
         if (VectorExecution) {
             Become(&TThis::VectorExecuteState);
             RunVectorWork(&TThis::StartVectorExecution);
             return;
         }
-        TasksGraph.GetMeta().UseFollowers = GetUseFollowers();
+        TasksGraph.GetMeta().UseFollowers = snapshotDeferredForLocalHnswSearch || GetUseFollowers();
         OnEmptyResult();
 
         StartStreamingQueryActors();
@@ -1330,7 +1332,7 @@ private:
             {"readOnly", ReadOnlyTx},
             {"immediate", ImmediateTx},
             {"pendingComputeTasks", Planner ? Planner->GetPendingComputeTasks().size() : 0},
-            {"useFollowers", GetUseFollowers()},
+            {"useFollowers", TasksGraph.GetMeta().UseFollowers},
             {"traceId", TraceId()});
 
         // error

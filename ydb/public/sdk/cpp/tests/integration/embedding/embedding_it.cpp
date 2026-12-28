@@ -61,6 +61,18 @@ TEST(Embedding, MatchesKnnSerialization) {
     CheckEmbedding(client, "Double",
         TValueBuilder().BeginList().AddListItem().Double(-2.5).AddListItem().Double(1.00000001).EndList().Build(),
         NValueHelpers::Embedding(std::vector<double>{-2.5, 1.00000001}));
+}
+
+TEST(Embedding, MatchesKnnFloat8Serialization) {
+    const char* version = std::getenv("YDB_VERSION");
+    if (version && std::string_view(version) < "26.4") {
+        GTEST_SKIP() << "YDB " << version << " does not support FP8 KNN functions";
+    }
+
+    TDriver driver(TDriverConfig()
+        .SetEndpoint(std::getenv("YDB_ENDPOINT"))
+        .SetDatabase(std::getenv("YDB_DATABASE")));
+    NQuery::TQueryClient client(driver);
 
     const std::array fp8Values = {1.0625f, 1.12501f, -2.0f, 0x1p-9f, 0x1p-16f, 100000.0f};
     TValueBuilder listBuilder;

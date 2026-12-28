@@ -1735,6 +1735,91 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         }
     };
 
+    ui64 LoseRebuildUnlockReply(TGlobalSyncRebuildCleanupTest& test) {
+        auto& runtime = test.Runtime;
+        auto unlock = BlockIndexBuildUnlock(runtime, test.BuildId);
+        test.Proposals.Stop().Unblock();
+        runtime.WaitFor("rebuild unlock", [&] { return !unlock.empty(); }, TDuration::Seconds(30));
+        const auto txId = unlock.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> accepted(runtime, [txId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == txId;
+        });
+        unlock.Stop().Unblock();
+        runtime.WaitFor("accepted unlock reply", [&] { return !accepted.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(accepted.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        accepted.Stop();
+        accepted.clear();
+        UNIT_ASSERT(!test.SchemeShard->LockedPaths.contains(test.Build().TablePathId));
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().UnlockTxStatus, NKikimrScheme::StatusSuccess);
+        return txId;
+    }
+
+    Y_UNIT_TEST_FLAG(GlobalSyncRebuildRecoversCleanupUnlock, Cancel) {
+        TGlobalSyncRebuildCleanupTest test;
+        if constexpr (Cancel) {
+            test.StartCancellation();
+        } else {
+            StartGlobalSyncRebuild(test.Runtime, test.BuildId);
+            test.WaitForProposal(NKikimrSchemeOp::ESchemeOpMoveIndex);
+            test.Proposals.front()->Get()->Record.MutableTransaction(0)->MutableMoveIndex()->SetAllowOverwrite(false);
+        }
+        const auto unlockId = LoseRebuildUnlockReply(test);
+        test.Env.TestWaitNotification(test.Runtime, unlockId);
+        const auto issue = test.Build().GetIssue();
+        RebootTablet(test.Runtime, TTestTxConfig::SchemeShard, test.Runtime.AllocateEdgeActor());
+        test.Env.TestWaitNotification(test.Runtime, test.BuildId);
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, Cancel ? TIndexBuildInfo::EState::Cancelled : TIndexBuildInfo::EState::Rejected);
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().GetIssue(), issue);
+        UNIT_ASSERT(test.Build().UnlockTxDone);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(test.Runtime).GetPathId(), test.OriginalImplId);
+    }
+
+    Y_UNIT_TEST(GlobalSyncRebuildRecoversUnlockAfterTableDrop) {
+        TGlobalSyncRebuildCleanupTest test;
+        StartGlobalSyncRebuild(test.Runtime, test.BuildId);
+        test.WaitForProposal(NKikimrSchemeOp::ESchemeOpMoveIndex);
+        const auto unlockId = LoseRebuildUnlockReply(test);
+        test.Env.TestWaitNotification(test.Runtime, unlockId);
+
+        const auto tableId = test.Build().TablePathId;
+        TestDropTable(test.Runtime, ++test.TxId, "/MyRoot", "Table");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        test.Runtime.WaitFor("dropped table path cleanup", [&] {
+            return !test.SchemeShard->PathsById.contains(tableId);
+        }, TDuration::Seconds(30));
+        RebootTablet(test.Runtime, TTestTxConfig::SchemeShard, test.Runtime.AllocateEdgeActor());
+        test.Env.TestWaitNotification(test.Runtime, test.BuildId);
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, TIndexBuildInfo::EState::Done);
+        UNIT_ASSERT(test.Build().UnlockTxDone);
+    }
+
+    Y_UNIT_TEST(GlobalSyncRebuildWaitsForUnlockPlanAfterRestart) {
+        TGlobalSyncRebuildCleanupTest test;
+        auto& runtime = test.Runtime;
+        test.StartCancellation();
+        ui64 unlockId = 0;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plan(runtime, [&](const auto& ev) {
+            const auto target = unlockId ? unlockId : ui64(test.Build().UnlockTxId);
+            return AnyOf(ev->Get()->Record.GetTransactions(), [target](const auto& tx) {
+                return tx.GetTxId() == target;
+            });
+        });
+        unlockId = LoseRebuildUnlockReply(test);
+        runtime.WaitFor("DropLock at planning", [&] { return !plan.empty(); }, TDuration::Seconds(30));
+
+        TWaitForFirstEvent<TEvSchemeShard::TEvNotifyTxCompletionRegistered> subscribed(runtime, [unlockId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == unlockId;
+        });
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        subscribed.Wait(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, TIndexBuildInfo::EState::Cancellation_Unlocking);
+        UNIT_ASSERT(!test.Build().UnlockTxDone);
+
+        plan.Stop().Unblock();
+        test.Env.TestWaitNotification(runtime, test.BuildId);
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, TIndexBuildInfo::EState::Cancelled);
+    }
+
     Y_UNIT_TEST(GlobalSyncRebuildCleanupSkipsCompletedProposalAfterRestart) {
         TGlobalSyncRebuildCleanupTest test;
         test.StartCancellation();

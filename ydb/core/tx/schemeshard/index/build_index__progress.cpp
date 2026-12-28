@@ -3712,6 +3712,35 @@ private:
         return true;
     }
 
+    void ProgressUnlock(TIndexBuildInfo& buildInfo, TTransactionContext& txc, TIndexBuildInfo::EState finalState) {
+        if (buildInfo.UnlockTxId == InvalidTxId) {
+            AllocateTxId(BuildId);
+            return;
+        }
+        if (buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
+            if (!buildInfo.IsGlobalSyncRebuild() || OwnsRebuildLock(Self, buildInfo)) {
+                Send(Self->SelfId(), UnlockPropose(Self, buildInfo), 0, ui64(BuildId));
+                return;
+            }
+
+            // DropLock released the lock before we recorded its reply. The table may
+            // already be gone, but we can still wait for completion by transaction id.
+            buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
+            NIceDb::TNiceDb db(txc.DB);
+            Self->PersistBuildIndexUnlockTx(db, buildInfo);
+        }
+        if (!buildInfo.UnlockTxDone) {
+            Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.UnlockTxId)));
+            return;
+        }
+        if (finalState == TIndexBuildInfo::EState::Done) {
+            // A timeout can open pipes for a final best-effort release.
+            CloseHnswPipes = bool(buildInfo.HnswWaitStartedAt);
+        }
+        ChangeState(BuildId, finalState);
+        Progress(BuildId);
+    }
+
 public:
     explicit TTxProgress(TSelf* self, TIndexBuildId buildId)
         : TTxBase(self, buildId, TXTYPE_PROGRESS_INDEX_BUILD)
@@ -4211,18 +4240,7 @@ public:
             }
             break;
         case TIndexBuildInfo::EState::Unlocking:
-            if (buildInfo.UnlockTxId == InvalidTxId) {
-                AllocateTxId(BuildId);
-            } else if (buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
-                Send(Self->SelfId(), UnlockPropose(Self, buildInfo), 0, ui64(BuildId));
-            } else if (!buildInfo.UnlockTxDone) {
-                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.UnlockTxId)));
-            } else {
-                // A timeout can open pipes for a final best-effort release.
-                CloseHnswPipes = bool(buildInfo.HnswWaitStartedAt);
-                ChangeState(BuildId, TIndexBuildInfo::EState::Done);
-                Progress(BuildId);
-            }
+            ProgressUnlock(buildInfo, txc, TIndexBuildInfo::EState::Done);
             break;
         case TIndexBuildInfo::EState::Done:
             SendNotificationsIfFinished(buildInfo);
@@ -4273,16 +4291,7 @@ public:
             break;
         }
         case TIndexBuildInfo::EState::Cancellation_Unlocking:
-            if (buildInfo.UnlockTxId == InvalidTxId) {
-                AllocateTxId(BuildId);
-            } else if (buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
-                Send(Self->SelfId(), UnlockPropose(Self, buildInfo), 0, ui64(BuildId));
-            } else if (!buildInfo.UnlockTxDone) {
-                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.UnlockTxId)));
-            } else {
-                ChangeState(BuildId, TIndexBuildInfo::EState::Cancelled);
-                Progress(BuildId);
-            }
+            ProgressUnlock(buildInfo, txc, TIndexBuildInfo::EState::Cancelled);
             break;
         case TIndexBuildInfo::EState::Cancelled:
             SendNotificationsIfFinished(buildInfo);
@@ -4310,16 +4319,7 @@ public:
             }
             break;
         case TIndexBuildInfo::EState::Rejection_Unlocking:
-            if (buildInfo.UnlockTxId == InvalidTxId) {
-                AllocateTxId(BuildId);
-            } else if (buildInfo.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
-                Send(Self->SelfId(), UnlockPropose(Self, buildInfo), 0, ui64(BuildId));
-            } else if (!buildInfo.UnlockTxDone) {
-                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.UnlockTxId)));
-            } else {
-                ChangeState(BuildId, TIndexBuildInfo::EState::Rejected);
-                Progress(BuildId);
-            }
+            ProgressUnlock(buildInfo, txc, TIndexBuildInfo::EState::Rejected);
             break;
         case TIndexBuildInfo::EState::Rejected:
             SendNotificationsIfFinished(buildInfo);
@@ -5503,16 +5503,6 @@ public:
             return false;
         };
 
-        auto resetUnlockTx = [&] {
-            if (buildInfo.IsGlobalSyncRebuild()) {
-                Self->TxIdToIndexBuilds.erase(buildInfo.UnlockTxId);
-            }
-            buildInfo.UnlockTxId = InvalidTxId;
-            buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-            buildInfo.UnlockTxDone = false;
-            Self->PersistBuildIndexUnlockTx(db, buildInfo);
-        };
-
         auto ifErrorMoveTo = [&] (TIndexBuildInfo::EState to) {
             if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
                 // no op
@@ -5702,26 +5692,36 @@ public:
             break;
         }
         case TIndexBuildInfo::EState::Unlocking:
+        case TIndexBuildInfo::EState::Cancellation_Unlocking:
+        case TIndexBuildInfo::EState::Rejection_Unlocking:
         {
             Y_ENSURE(txId == buildInfo.UnlockTxId);
 
-            // The unlock can commit before its proposal result is recorded.
-            const bool recovered = buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
-                && !Self->Operations.contains(txId) && !OwnsRebuildLock(Self, buildInfo);
-            if (recovered) {
-                buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
-                buildInfo.UnlockTxDone = true;
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
-            } else if (shouldRetry()) {
-                resetUnlockTx();
-            } else {
-                buildInfo.UnlockTxStatus = record.GetStatus();
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
-                if (buildInfo.IsBuildColumns()) {
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_DroppingColumns);
-                } else {
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Unlocking);
+            if (buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !OwnsRebuildLock(Self, buildInfo)) {
+                // ProgressUnlock will subscribe to the original DropLock.
+                break;
+            }
+            if (shouldRetry()) {
+                if (buildInfo.IsGlobalSyncRebuild()) {
+                    Self->TxIdToIndexBuilds.erase(buildInfo.UnlockTxId);
                 }
+                buildInfo.UnlockTxId = InvalidTxId;
+                buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
+                buildInfo.UnlockTxDone = false;
+                Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                break;
+            }
+
+            buildInfo.UnlockTxStatus = record.GetStatus();
+            Self->PersistBuildIndexUnlockTx(db, buildInfo);
+            if (state == TIndexBuildInfo::EState::Cancellation_Unlocking) {
+                ifErrorMoveTo(TIndexBuildInfo::EState::Cancelled);
+            } else if (state == TIndexBuildInfo::EState::Rejection_Unlocking) {
+                ifErrorMoveTo(TIndexBuildInfo::EState::Rejected);
+            } else {
+                ifErrorMoveTo(buildInfo.IsBuildColumns()
+                    ? TIndexBuildInfo::EState::Rejection_DroppingColumns : TIndexBuildInfo::EState::Rejection_Unlocking);
             }
             break;
         }
@@ -5759,32 +5759,6 @@ public:
                 } else {
                     ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Unlocking);
                 }
-            }
-            break;
-        }
-        case TIndexBuildInfo::EState::Cancellation_Unlocking:
-        {
-            Y_ENSURE(txId == buildInfo.UnlockTxId);
-
-            if (shouldRetry()) {
-                resetUnlockTx();
-            } else {
-                buildInfo.UnlockTxStatus = record.GetStatus();
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
-                ifErrorMoveTo(TIndexBuildInfo::EState::Cancelled);
-            }
-            break;
-        }
-        case TIndexBuildInfo::EState::Rejection_Unlocking:
-        {
-            Y_ENSURE(txId == buildInfo.UnlockTxId);
-
-            if (shouldRetry()) {
-                resetUnlockTx();
-            } else {
-                buildInfo.UnlockTxStatus = record.GetStatus();
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
-                ifErrorMoveTo(TIndexBuildInfo::EState::Rejected);
             }
             break;
         }

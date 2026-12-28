@@ -35,7 +35,8 @@ public:
 
     explicit TProcessGuard(const ESpecialTaskCategory category, const TString& scopeId, const ui64 externalProcessId,
         const TCPULimitsConfig& cpuLimits, const std::optional<NActors::TActorId>& actorId,
-        ui64 txId = 0, const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt);
+        std::optional<ui64> txId = std::nullopt,
+        const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt);
 
     bool SendTaskToExecute(const std::shared_ptr<ITask>& task) const;
 

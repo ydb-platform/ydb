@@ -9,8 +9,7 @@ TDuration TWorker::GetWakeupDuration() const {
     return (*ExecutionDuration) * (1 - CPULimit) / CPULimit;
 }
 
-// Own the tasks so their process guards are released while the worker still has an actor context.
-void TWorker::ExecuteTask(std::vector<TWorkerTask> workerTasks, TSchedulerLease schedulerLease) {
+void TWorker::ExecuteTask(std::vector<TWorkerTask>&& workerTasks, TSchedulerLease schedulerLease) {
     YDB_LOG_VERIFY(!ExecutionDuration && Results.empty());
     std::vector<TWorkerTaskResult> results;
     results.reserve(workerTasks.size());

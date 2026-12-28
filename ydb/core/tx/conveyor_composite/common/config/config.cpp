@@ -27,7 +27,6 @@ TConclusionStatus TConfig::DeserializeFromProto(const NKikimrConfig::TCompositeC
     } else {
         EnabledFlag = config.GetEnabled();
     }
-    BulkUpsertProcessesPerQuery = config.GetBulkUpsertProcessesPerQuery();
     for (auto&& i : GetEnumAllValues<ESpecialTaskCategory>()) {
         Categories.emplace_back(TCategory(i));
     }
@@ -130,7 +129,6 @@ TString TConfig::DebugString() const {
     }
     sb << "]};";
     sb << "Enabled=" << EnabledFlag << ";";
-    sb << "BulkUpsertProcessesPerQuery=" << BulkUpsertProcessesPerQuery << ";";
     sb << "}";
     return sb;
 }
@@ -198,9 +196,6 @@ TConclusion<NKikimrConfig::TCompositeConveyorConfig> TConfig::OverlayYamlOnDefau
     NKikimrConfig::TCompositeConveyorConfig result = defaults;
     if (yaml.HasEnabled()) {
         result.SetEnabled(yaml.GetEnabled());
-    }
-    if (yaml.HasBulkUpsertProcessesPerQuery()) {
-        result.SetBulkUpsertProcessesPerQuery(yaml.GetBulkUpsertProcessesPerQuery());
     }
     if (yaml.GetCategories().size()) {
         const ui32 allCategoryCount = GetEnumAllValues<ESpecialTaskCategory>().size();
@@ -406,6 +401,7 @@ TString TCategory::DebugString() const {
     sb << "{";
     sb << "category=" << Category << ";";
     sb << "queue_limit=" << QueueSizeLimit << ";";
+    sb << "processes_per_scheduler_query=" << ProcessesPerSchedulerQuery << ";";
     sb << "pools=" << JoinSeq(",", WorkerPools) << ";";
     sb << "}";
     return sb;

@@ -185,47 +185,53 @@ void TDistributor::HandleMain(TEvInternal::TEvTaskProcessedResult::TPtr& evExt) 
     Y_UNUSED(Manager->DrainTasks());
 }
 
-ui64 TDistributor::AssignBulkUpsertQuery(const TFullPoolId& pool, ui64 processId) {
-    auto& group = BulkUpsertGroups[pool];
-    const ui64 limit = Config.GetBulkUpsertProcessesPerQuery();
+TSchedulerQueryIdentity TDistributor::ResolveSchedulerQueryIdentity(const TEvExecution::TEvRegisterProcess& event) {
+    const auto& pool = event.GetSchedulerPool();
+    if (!pool || !HasAppData() || !AppData()->FeatureFlags.GetEnableCompositeConveyorScheduling()) {
+        return kServiceQueryIdentity;
+    }
+    const auto& scheduler = AppData()->KqpComputeScheduler;
+    if (!scheduler || !scheduler->IsEnabled()) {
+        return kServiceQueryIdentity;
+    }
+    if (const auto txId = event.GetTxId()) {
+        return TSchedulerQueryIdentity{*txId};
+    }
+    return TSchedulerQueryIdentity{AssignSchedulerQueryId(event.GetCategory(), *pool, event.GetInternalProcessId())};
+}
+
+ui64 TDistributor::AssignSchedulerQueryId(ESpecialTaskCategory category, const TFullPoolId& pool, ui64 processId) {
+    const TSchedulerQueryGroupKey key{category, pool};
+    auto& group = SchedulerQueryGroups[key];
+    const ui64 limit = Config.GetCategoryConfig(category).GetProcessesPerSchedulerQuery();
     if (!group.AssignedProcesses || (limit && group.AssignedProcesses >= limit)) {
         // TxAllocator sets a nonzero marker in the upper 16 bits of KQP transaction IDs.
-        Y_ENSURE(processId && processId < (ui64{1} << 48), "Invalid local BulkUpsert query ID: " << processId);
+        Y_ENSURE(processId && processId < (ui64{1} << 48), "Invalid local scheduler query ID: " << processId);
         if (group.AssignedProcesses) {
-            BulkUpsertPools.erase(group.QueryId);
+            SchedulerQueryGroupKeys.erase(group.QueryId);
         }
         group = {processId};
-        Y_ENSURE(BulkUpsertPools.emplace(processId, pool).second);
+        Y_ENSURE(SchedulerQueryGroupKeys.emplace(processId, key).second);
     }
     ++group.AssignedProcesses;
     return group.QueryId;
 }
 
-void TDistributor::ForgetBulkUpsertQuery(ui64 queryId) {
-    if (auto it = BulkUpsertPools.find(queryId); it != BulkUpsertPools.end()) {
-        BulkUpsertGroups.erase(it->second);
-        BulkUpsertPools.erase(it);
+void TDistributor::ForgetSchedulerQueryId(ui64 queryId) {
+    if (auto it = SchedulerQueryGroupKeys.find(queryId); it != SchedulerQueryGroupKeys.end()) {
+        SchedulerQueryGroups.erase(it->second);
+        SchedulerQueryGroupKeys.erase(it);
     }
 }
 
 void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
     const auto& event = *ev->Get();
-    const auto& schedulerPool = event.GetSchedulerPool();
-    const auto scheduler = HasAppData() ? AppData()->KqpComputeScheduler : nullptr;
-    const bool schedulerDisabled = !scheduler || !scheduler->IsEnabled();
-    const bool useScheduler = HasAppData() && AppData()->FeatureFlags.GetEnableCompositeConveyorScheduling()
-        && schedulerPool && !schedulerDisabled;
-    auto identity = kServiceQueryIdentity;
-    if (useScheduler) {
-        const ui64 queryId = event.GetCategory() == ESpecialTaskCategory::Insert
-            ? AssignBulkUpsertQuery(*schedulerPool, event.GetInternalProcessId())
-            : event.GetTxId();
-        identity = TSchedulerQueryIdentity{queryId};
-    }
+    const auto identity = ResolveSchedulerQueryIdentity(event);
     LWPROBE(RegisterProcess, ConveyorName, ToString(event.GetCategory()), event.GetScopeId(), event.GetInternalProcessId());
     const bool isNewIdentity = Manager->RegisterProcess(event.GetCategory(), event.GetScopeId(), event.GetInternalProcessId(),
         event.GetCPULimits(), identity);
     if (isNewIdentity && !identity.IsServiceQuery) {
+        const auto& schedulerPool = event.GetSchedulerPool();
         const auto schedulerId = NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId());
         Send(schedulerId, new NKqp::NScheduler::TEvAddDatabase(schedulerPool->DatabaseId));
         auto addQuery = MakeHolder<NKqp::NScheduler::TEvAddQuery>();
@@ -239,7 +245,7 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
             Manager->SetQuery(identity, std::move(query));
             TryReleaseQuery(identity);
         } else {
-            ForgetBulkUpsertQuery(identity.QueryId);
+            ForgetSchedulerQueryId(identity.QueryId);
             Manager->MovePendingQueryToService(identity);
         }
     }
@@ -249,7 +255,7 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
 
 void TDistributor::TryReleaseQuery(const TSchedulerQueryIdentity& identity) {
     if (Manager->TryReleaseQuery(identity) && !identity.IsServiceQuery) {
-        ForgetBulkUpsertQuery(identity.QueryId);
+        ForgetSchedulerQueryId(identity.QueryId);
         auto removeQuery = MakeHolder<NKqp::NScheduler::TEvRemoveQuery>();
         removeQuery->QueryId = identity.QueryId;
         Send(NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()), removeQuery.Release());

@@ -32,21 +32,23 @@ TWriteOperation::TWriteOperation(const TUnifiedPathId& pathId, const TOperationW
 }
 
 void TWriteOperation::Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source,
-    const NOlap::TWritingContext& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId, const TMonotonic orbitStartInstant) {
+    const std::shared_ptr<NOlap::TWritingContext>& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId,
+    const TMonotonic orbitStartInstant) {
     Y_ABORT_UNLESS(Status == EOperationStatus::Draft);
 
     auto writeMeta = std::make_shared<NEvWrite::TWriteMeta>((ui64)WriteId, PathId, source, GranuleShardingVersionId, GetIdentifier(),
-        context.GetWritingCounters()->GetWriteFlowCounters(), orbit, context.GetTabletId(), Cookie, txId, orbitStartInstant);
+        context->GetWritingCounters()->GetWriteFlowCounters(), orbit, context->GetTabletId(), Cookie, txId, orbitStartInstant);
     writeMeta->SetModificationType(ModificationType);
     writeMeta->SetBulk(IsBulk());
     auto writingAction = owner.StoragesManager->GetInsertOperator()->StartWritingAction(NOlap::NBlobOperations::EConsumer::WRITING_OPERATOR);
     writingAction->SetBulk(IsBulk());
-    writingAction->SetCacheAfterWrite(NBlobCache::ShouldCacheAfterWrite(context.GetActualSchema()->GetIndexInfo().GetCacheBlobsAfterWrite(),
+    writingAction->SetCacheAfterWrite(NBlobCache::ShouldCacheAfterWrite(context->GetActualSchema()->GetIndexInfo().GetCacheBlobsAfterWrite(),
         NOlap::NBlobOperations::EConsumer::WRITING_OPERATOR, (ui64)owner.Settings.CacheDataAfterIndexing != 0,
         (ui64)owner.Settings.CacheDataAfterCompaction != 0));
     NEvWrite::TWriteData writeData(writeMeta, data, owner.TablesManager.GetPrimaryIndex()->GetReplaceKey(), std::move(writingAction));
     std::shared_ptr<NConveyor::ITask> task = std::make_shared<NOlap::TBuildBatchesTask>(std::move(writeData), context);
-    context.SendTaskToExecute(task);
+    WritingContext = context;
+    WritingContext->SendTaskToExecute(task);
 
     Status = EOperationStatus::Started;
 }

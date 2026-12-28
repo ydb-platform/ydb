@@ -132,6 +132,8 @@ class TCategory {
 private:
     YDB_READONLY(ESpecialTaskCategory, Category, ESpecialTaskCategory::Insert);
     YDB_READONLY(ui32, QueueSizeLimit, 256 * 1024);
+    YDB_READONLY(ui64, ProcessesPerSchedulerQuery,
+        NKikimrConfig::TCompositeConveyorConfig::TCategory::default_instance().GetProcessesPerSchedulerQuery());
     YDB_READONLY_DEF(std::vector<ui64>, WorkerPools);
 
 public:
@@ -153,6 +155,7 @@ public:
         if (!TryFromString<ESpecialTaskCategory>(proto.GetName(), Category)) {
             return TConclusionStatus::Fail("cannot parse category: " + proto.GetName());
         }
+        ProcessesPerSchedulerQuery = proto.GetProcessesPerSchedulerQuery();
         if (proto.HasQueueSizeLimit()) {
             QueueSizeLimit = proto.GetQueueSizeLimit();
         }
@@ -169,7 +172,6 @@ private:
     YDB_READONLY_DEF(std::vector<TCategory>, Categories);
     YDB_READONLY_DEF(std::vector<TWorkersPool>, WorkerPools);
     YDB_READONLY_FLAG(Enabled, true);
-    YDB_READONLY(ui64, BulkUpsertProcessesPerQuery, 0);
 
     TConfig() = default;
     [[nodiscard]] TConclusionStatus DeserializeFromProto(const NKikimrConfig::TCompositeConveyorConfig& config);

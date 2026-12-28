@@ -44,17 +44,18 @@ public:
     }
     static TProcessGuard StartProcess(
         const ESpecialTaskCategory category, const TString& scopeId, const ui64 externalProcessId, const TCPULimitsConfig& cpuLimits,
-        ui64 txId = 0, const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt,
+        std::optional<ui64> txId = std::nullopt,
+        const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt,
         const bool useBatchPool = false);
 };
 
 class TInsertServiceOperator {
 public:
     static TProcessGuard StartProcess(
-        ui64 lockId, const NKqp::NScheduler::NHdrf::TFullPoolId& schedulerPool) {
-        const TString scopeId = "BulkUpsert/" + schedulerPool.DatabaseId + "/" + schedulerPool.PoolId;
-        // Match the DEFAULT scope's in-flight limit independently for each resource pool.
-        return TServiceOperator::StartProcess(ESpecialTaskCategory::Insert, scopeId, lockId, TCPULimitsConfig(1000), /*txId=*/0, schedulerPool);
+        const ui64 externalProcessId, const TString& scopeId, const TCPULimitsConfig& cpuLimits,
+        const NKqp::NScheduler::NHdrf::TFullPoolId& schedulerPool) {
+        return TServiceOperator::StartProcess(
+            ESpecialTaskCategory::Insert, scopeId, externalProcessId, cpuLimits, /*txId=*/std::nullopt, schedulerPool);
     }
 
     static bool SendTaskToExecute(const std::shared_ptr<ITask>& task) {

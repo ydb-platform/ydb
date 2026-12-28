@@ -325,6 +325,8 @@ void TOperationsManager::RemoveOperationOnComplete(const TWriteOperation::TPtr& 
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
         {"event", "remove_operation"},
         {"operationId", op->GetWriteId()});
+    // Immediate NoTx writes can bypass SetOperationFinished().
+    op->ReleaseWritingContext();
     Operations.erase(op->GetWriteId());
 }
 
@@ -488,6 +490,7 @@ void TOperationsManager::AddEventForLock(ui64 lockId, const std::shared_ptr<NOla
 
 void TOperationsManager::SetOperationFinished(const TOperationWriteId writeId) {
     auto operation = GetOperationVerified(writeId);
+    operation->ReleaseWritingContext();
     auto& lock = GetLockVerified(operation->GetLockId());
     lock.OnWriteOperationFinished();
 }

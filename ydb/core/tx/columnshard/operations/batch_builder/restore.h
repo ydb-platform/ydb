@@ -16,7 +16,7 @@ private:
     NEvWrite::TWriteData WriteData;
     std::shared_ptr<IMerger> Merger;
     NArrow::TContainerWithIndexes<arrow::RecordBatch> IncomingData;
-    const TWritingContext Context;
+    const std::shared_ptr<TWritingContext> Context;
     const EReadMode ReadMode;
     virtual std::unique_ptr<TEvColumnShard::TEvInternalScan> DoBuildRequestInitiator() const override;
 
@@ -30,17 +30,18 @@ private:
 
 public:
     virtual bool IsActive() const override {
-        return Context.IsActive();
+        return Context->IsActive();
     }
 
     virtual TString GetErrorMessage() const override {
-        return Context.GetErrorMessage();
+        return Context->GetErrorMessage();
     }
 
     virtual TDuration GetTimeout() const override;
 
     TModificationRestoreTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<IMerger>& merger,
-        const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const EReadMode readMode);
+        const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const std::shared_ptr<TWritingContext>& context,
+        const EReadMode readMode);
 };
 
 }   // namespace NKikimr::NOlap

@@ -52,8 +52,7 @@ void TActor::Handle(TEvFlushBuffer::TPtr& /*ev*/) {
     Flush();
 }
 
-// A merged write can drop its last process guard here. Destroy the event in actor context.
-void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr ev) {
+void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
     auto* evBase = ev->Get();
     YDB_LOG_VERIFY(evBase->GetWriteData()->GetBlobsAction()->GetStorageId() == NOlap::IStoragesManager::DefaultStorageId);
     bool isBulkUpsert = evBase->GetContext()->GetIsBulk();
@@ -66,7 +65,7 @@ void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr ev) {
     auto it = Aggregations.find(aggrId);
     if (it == Aggregations.end()) {
         it = Aggregations
-                 .emplace(aggrId, TWriteAggregation(*evBase->GetContext(), pathId, evBase->GetWriteData()->GetWriteMeta().GetModificationType()))
+                 .emplace(aggrId, TWriteAggregation(evBase->GetContext(), pathId, evBase->GetWriteData()->GetWriteMeta().GetModificationType()))
                  .first;
     } else {
         it->second.MergeContext(*evBase->GetContext());
@@ -87,10 +86,10 @@ void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr ev) {
 
 void TWriteAggregation::Flush(const ui64 tabletId) {
     if (Units.size()) {
-        Context.GetWritingCounters()->OnAggregationWrite(Units.size(), SumSize);
+        Context->GetWritingCounters()->OnAggregationWrite(Units.size(), SumSize);
         std::shared_ptr<NConveyor::ITask> task =
             std::make_shared<TBuildPackSlicesTask>(std::move(Units), Context, PathId, tabletId, ModificationType);
-        Context.SendTaskToExecute(task);
+        Context->SendTaskToExecute(task);
         Units.clear();
         SumSize = 0;
     }

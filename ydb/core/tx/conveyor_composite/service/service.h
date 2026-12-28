@@ -18,6 +18,7 @@
 
 #include <optional>
 #include <queue>
+#include <utility>
 
 namespace NKikimr::NConveyorComposite {
 class TTasksManager;
@@ -30,17 +31,19 @@ private:
     TCounters Counters;
 
     using TFullPoolId = NKqp::NScheduler::NHdrf::TFullPoolId;
-    struct TBulkUpsertGroup {
+    using TSchedulerQueryGroupKey = std::pair<ESpecialTaskCategory, TFullPoolId>;
+    struct TSchedulerQueryGroup {
         ui64 QueryId;
         ui64 AssignedProcesses = 0;
     };
 
     // Only the current group accepts new processes. Older groups drain in TQueryRegistry.
-    THashMap<TFullPoolId, TBulkUpsertGroup> BulkUpsertGroups;
-    THashMap<ui64, TFullPoolId> BulkUpsertPools;
+    THashMap<TSchedulerQueryGroupKey, TSchedulerQueryGroup> SchedulerQueryGroups;
+    THashMap<ui64, TSchedulerQueryGroupKey> SchedulerQueryGroupKeys;
 
-    ui64 AssignBulkUpsertQuery(const TFullPoolId& pool, ui64 processId);
-    void ForgetBulkUpsertQuery(ui64 queryId);
+    TSchedulerQueryIdentity ResolveSchedulerQueryIdentity(const TEvExecution::TEvRegisterProcess& event);
+    ui64 AssignSchedulerQueryId(ESpecialTaskCategory category, const TFullPoolId& pool, ui64 processId);
+    void ForgetSchedulerQueryId(ui64 queryId);
 
     bool IsUpdateInProcess = false;
     void HandleMain(TEvExecution::TEvNewTask::TPtr& ev);

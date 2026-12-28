@@ -58,22 +58,29 @@ void AssertInvalid(const NKikimrConfig::TCompositeConveyorConfig& proto) {
 }
 
 Y_UNIT_TEST_SUITE(TCompositeConveyorConfig) {
-    Y_UNIT_TEST(BulkUpsertProcessesPerQuery) {
+    Y_UNIT_TEST(ProcessesPerSchedulerQuery) {
         using NConfig::TConfig;
-        UNIT_ASSERT_VALUES_EQUAL(TConfig::BuildDefault().GetBulkUpsertProcessesPerQuery(), 0);
-
-        auto defaults = TConfig::BuildDefaultProto();
-        defaults.SetBulkUpsertProcessesPerQuery(100);
+        constexpr auto insert = ESpecialTaskCategory::Insert;
+        constexpr auto scan = ESpecialTaskCategory::Scan;
+        NKikimrConfig::TCompositeConveyorConfig defaults;
+        auto* category = defaults.AddCategories();
+        category->SetName(::ToString(insert));
+        category->SetProcessesPerSchedulerQuery(100);
         NKikimrConfig::TCompositeConveyorConfig yaml;
-        auto readLimit = [&]() {
+        auto readLimit = [&](ESpecialTaskCategory id) {
             auto merged = TConfig::OverlayYamlOnDefaults(defaults, yaml).DetachResult();
-            return TConfig::BuildFromProto(merged).DetachResult().GetBulkUpsertProcessesPerQuery();
+            auto config = TConfig::BuildFromProto(merged).DetachResult();
+            return config.GetCategoryConfig(id).GetProcessesPerSchedulerQuery();
         };
-        UNIT_ASSERT_VALUES_EQUAL(readLimit(), 100);
-        yaml.SetBulkUpsertProcessesPerQuery(1);
-        UNIT_ASSERT_VALUES_EQUAL(readLimit(), 1);
-        yaml.SetBulkUpsertProcessesPerQuery(0);
-        UNIT_ASSERT_VALUES_EQUAL(readLimit(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(insert), 100);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(scan), 500);
+        auto* overrideCategory = yaml.AddCategories();
+        overrideCategory->SetName(::ToString(insert));
+        overrideCategory->SetProcessesPerSchedulerQuery(1);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(insert), 1);
+        overrideCategory->SetProcessesPerSchedulerQuery(0);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(insert), 0);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(scan), 500);
     }
 
     /* Scenario:

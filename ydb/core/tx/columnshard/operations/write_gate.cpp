@@ -227,7 +227,7 @@ TWriteGate::EBatchDecision TWriteGate::PassPreparedBatch(NOlap::TEvPassWriteGate
     if (!IsTableWritable(ev->Get()->GetWriteData().GetWriteMeta().GetPathId().InternalPathId)) {
         return EBatchDecision::TableDropped;
     }
-    if (const std::optional<ui64> lockId = ev->Get()->GetContext().GetLockId(); lockId && IsLockAborted(*lockId)) {
+    if (const std::optional<ui64> lockId = ev->Get()->GetContext()->GetLockId(); lockId && IsLockAborted(*lockId)) {
         return EBatchDecision::LockAborted;
     }
     if (!WaitsForLoadedPortions(*ev->Get())) {
@@ -278,7 +278,7 @@ TWriteGate::TWritesOfLock TWriteGate::ExtractWritesOfLock(const ui64 lockId) {
 
     const auto firstOfLock =
         std::stable_partition(WaitingForLoadedPortions.begin(), WaitingForLoadedPortions.end(), [&](const TWaitingForLoadedPortions& waiting) {
-            return waiting.Event->Get()->GetContext().GetLockId() != lockId;
+            return waiting.Event->Get()->GetContext()->GetLockId() != lockId;
         });
     for (auto it = firstOfLock; it != WaitingForLoadedPortions.end(); ++it) {
         extracted.WaitingForLoadedPortions.push_back(it->Event.Release());

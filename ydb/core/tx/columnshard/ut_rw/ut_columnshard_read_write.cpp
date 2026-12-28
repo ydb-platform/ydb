@@ -3009,14 +3009,16 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
     constexpr ui64 TableId = 1;
     constexpr ui32 Completed = NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
 
-    // Only writes without a lock reach the writing buffer.
-    void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk,
-        const TString& database = {}, const TString& pool = {}) {
+    void SendImmediateWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk,
+        const TString& database = {}, const TString& pool = {}, const std::optional<ui64> lockId = std::nullopt) {
         auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
         auto& operation = write->AddOperation(
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, TTableId(0, TableId, 1), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
         *operation.MutablePayloadSchema() = NArrow::SerializeSchema(*NArrow::MakeArrowSchema(Schema));
         operation.SetIsBulk(isBulk);
+        if (lockId) {
+            write->SetLockId(*lockId, 1);
+        }
         if (database) {
             write->Record.SetDatabaseId(database);
         }
@@ -3029,7 +3031,7 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
     }
 
     ui32 NoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
-        SendNoTxWrite(runtime, sender, keys, isBulk);
+        SendImmediateWrite(runtime, sender, keys, isBulk);
         return WaitWriteResult(runtime, TTestTxConfig::TxTablet0);
     }
 
@@ -3096,16 +3098,18 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
 
         THashMap<ui64, TString> active;
         THashSet<ui64> processIds;
+        THashSet<TString> registeredPools;
         THashMap<TString, ui32> packs;
         auto registrations = runtime.AddObserver<TEvExecution::TEvRegisterProcess>([&](auto& ev) {
             const auto& process = *ev->Get();
             UNIT_ASSERT(process.GetCategory() == ESpecialTaskCategory::Insert);
             UNIT_ASSERT(process.GetSchedulerPool());
-            UNIT_ASSERT_VALUES_EQUAL(process.GetTxId(), 0);
+            UNIT_ASSERT(!process.GetTxId().has_value());
             UNIT_ASSERT(process.GetInternalProcessId() && processIds.insert(process.GetInternalProcessId()).second);
             const auto& pool = *process.GetSchedulerPool();
             const TString poolKey = pool.DatabaseId + "/" + pool.PoolId;
-            UNIT_ASSERT_VALUES_EQUAL(process.GetScopeId(), "BulkUpsert/" + poolKey);
+            registeredPools.insert(poolKey);
+            UNIT_ASSERT_VALUES_EQUAL(process.GetScopeId(), poolKey);
             UNIT_ASSERT_VALUES_EQUAL(process.GetCPULimits().GetCPUGroupThreadsLimitDef(0), 1000);
             UNIT_ASSERT(active.emplace(process.GetInternalProcessId(), poolKey).second);
         });
@@ -3123,13 +3127,13 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         auto removals = runtime.AddObserver<TEvExecution::TEvUnregisterProcess>([&](auto& ev) {
             UNIT_ASSERT_VALUES_EQUAL(active.erase(ev->Get()->GetInternalProcessId()), 1);
         });
-        SendNoTxWrite(runtime, test.Sender, { 0, 100 }, true, "db", "A");
-        SendNoTxWrite(runtime, test.Sender, { 100, 200 }, true, "db", "B");
-        SendNoTxWrite(runtime, test.Sender, { 200, 300 }, true, "db", "A");
-        SendNoTxWrite(runtime, test.Sender, { 300, 400 }, true, "other", "A");
-        SendNoTxWrite(runtime, test.Sender, { 400, 500 }, true);
-        SendNoTxWrite(runtime, test.Sender, { 500, 600 }, true, "", "A");
-        SendNoTxWrite(runtime, test.Sender, { 600, 700 }, true, "db", "");
+        SendImmediateWrite(runtime, test.Sender, { 0, 100 }, true, "db", "A");
+        SendImmediateWrite(runtime, test.Sender, { 100, 200 }, true, "db", "B");
+        SendImmediateWrite(runtime, test.Sender, { 200, 300 }, true, "db", "A");
+        SendImmediateWrite(runtime, test.Sender, { 300, 400 }, true, "other", "A");
+        SendImmediateWrite(runtime, test.Sender, { 400, 500 }, true);
+        SendImmediateWrite(runtime, test.Sender, { 500, 600 }, true, "", "A");
+        SendImmediateWrite(runtime, test.Sender, { 600, 700 }, true, "db", "");
         for (ui32 i = 0; i < 7; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
         }
@@ -3141,6 +3145,20 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         for (const auto* pool : { "db/A", "db/B", "other/A", "" }) {
             UNIT_ASSERT_VALUES_EQUAL(packs.at(pool), 1);
         }
+
+        // Non-bulk writes use the supplied pool both with and without a lock.
+        SendImmediateWrite(runtime, test.Sender, { 700, 800 }, false, "db", "C");
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(packs.at("db/C"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(processIds.size(), 5);
+
+        SendImmediateWrite(runtime, test.Sender, { 800, 900 }, false, "db", "D", 42);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(processIds.size(), 6);
+        UNIT_ASSERT(active.empty());
+        UNIT_ASSERT(registeredPools.contains("db/D"));
+        UNIT_ASSERT(!packs.contains("db/D"));
     }
 
     Y_UNIT_TEST(IdleShardDoesNotFlush) {
@@ -3172,8 +3190,8 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
 
     Y_UNIT_TEST(BufferedAndImmediateWritesFlushOnce) {
         TFlushCounter test;
-        SendNoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true);
-        SendNoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/false);
+        SendImmediateWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true);
+        SendImmediateWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/false);
         UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
         UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
         UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);

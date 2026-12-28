@@ -632,7 +632,7 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     LWTRACK(WriteEnqueued, *orbit, rawPathId, TabletID(), record.GetTxId(), cookie, TMonotonic::Now() - receivedAt);
 
     std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> schedulerPool;
-    if (isBulk && behaviour == EOperationBehaviour::NoTxWrite && !record.GetDatabaseId().empty() && !record.GetPoolId().empty()) {
+    if (!record.GetDatabaseId().empty() && !record.GetPoolId().empty()) {
         schedulerPool.emplace(record.GetDatabaseId(), record.GetPoolId());
     }
     GetWriteGate().AddToWriteQueue(
@@ -688,10 +688,10 @@ void TColumnShard::FinishFailedWrite(const TWriteOperation& operation) {
     }
 }
 
-void TColumnShard::Handle(NOlap::TEvPassWriteGate::TPtr ev, const TActorContext& ctx) {
+void TColumnShard::Handle(NOlap::TEvPassWriteGate::TPtr& ev, const TActorContext& ctx) {
     switch (GetWriteGate().PassPreparedBatch(ev, ctx)) {
         case TWriteGate::EBatchDecision::Pass:
-            ev->Get()->GetContext().SendTaskToExecute(std::make_shared<NOlap::TStartWritingPreparedBatchTask>(
+            ev->Get()->GetContext()->SendTaskToExecute(std::make_shared<NOlap::TStartWritingPreparedBatchTask>(
                 std::move(ev->Get()->MutableWriteData()), ev->Get()->GetBatch(), ev->Get()->GetContext()));
             return;
         case TWriteGate::EBatchDecision::Hold:

@@ -901,6 +901,10 @@ message TCompositeConveyorConfig {
     message TCategory {
         optional string Name = 1;
         optional uint64 QueueSizeLimit = 2; // Currently unused.
+        // Processes without a TxId share a scheduler query per category and resource pool on a node.
+        // Zero disables rotation while the group is active. One creates a query per process.
+        // TODO: Revisit the default after optimizing DrainTasks.
+        optional uint64 ProcessesPerSchedulerQuery = 3 [default = 500];
     }
 
     message TWorkerPoolCategoryLink {
@@ -932,9 +936,6 @@ message TCompositeConveyorConfig {
     optional bool Enabled = 1 [default = true];
     repeated TWorkersPool WorkerPools = 2;
     repeated TCategory Categories = 3;
-    // Number of BulkUpsert processes assigned to one scheduler query per resource pool on a node.
-    // Zero shares one query while the pool is active. One gives each process its own query.
-    optional uint64 BulkUpsertProcessesPerQuery = 4 [default = 0];
 }
 
 message TPrioritiesQueueConfig {

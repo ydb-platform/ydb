@@ -50,11 +50,12 @@ private:
     const TInternalPathId PathId;
     const NEvWrite::EModificationType ModificationType;
     std::vector<TWriteUnit> Units;
-    NOlap::TWritingContext Context;
+    const std::shared_ptr<NOlap::TWritingContext> Context;
     ui64 SumSize = 0;
 
 public:
-    TWriteAggregation(const NOlap::TWritingContext& context, const TInternalPathId pathId, const NEvWrite::EModificationType modificationType)
+    TWriteAggregation(
+        const std::shared_ptr<NOlap::TWritingContext>& context, const TInternalPathId pathId, const NEvWrite::EModificationType modificationType)
         : PathId(pathId)
         , ModificationType(modificationType)
         , Context(context)
@@ -62,7 +63,7 @@ public:
     }
 
     void MergeContext(const NOlap::TWritingContext& newContext) {
-        Context.MergeFrom(newContext);
+        Context->MergeFrom(newContext);
     }
 
     void AddUnit(TWriteUnit&& unit) {
@@ -92,7 +93,7 @@ public:
     TActor(ui64 tabletId, const TActorId& parent);
     ~TActor() = default;
 
-    void Handle(TEvAddInsertedDataToBuffer::TPtr ev);
+    void Handle(TEvAddInsertedDataToBuffer::TPtr& ev);
     void Handle(TEvFlushBuffer::TPtr& ev);
     void Bootstrap();
 

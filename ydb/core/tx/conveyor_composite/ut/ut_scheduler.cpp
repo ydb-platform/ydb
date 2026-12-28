@@ -96,6 +96,12 @@ namespace NKikimr::NConveyorComposite {
             return result;
         }
 
+        void AddCategoryLimit(NKikimrConfig::TCompositeConveyorConfig& config, ESpecialTaskCategory category, ui64 limit) {
+            auto* entry = config.AddCategories();
+            entry->SetName(::ToString(category));
+            entry->SetProcessesPerSchedulerQuery(limit);
+        }
+
         NConfig::TConfig ParseConfig(const NKikimrConfig::TCompositeConveyorConfig& proto) {
             auto result = NConfig::TConfig::BuildFromProto(proto);
             UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
@@ -241,6 +247,12 @@ namespace NKikimr::NConveyorComposite {
                 Runtime.Send(Distributor, Sink, new TEvExecution::TEvRegisterProcess(TCPULimitsConfig(scopeLimit), category, scopeId, processId, identity.QueryId, schedulerPool));
             }
 
+            void RegisterProcessWithoutTxId(ui64 processId, ESpecialTaskCategory category,
+                                            const NKqp::NScheduler::NHdrf::TFullPoolId& pool = MakeSchedulerPool()) {
+                Runtime.Send(Distributor, Sink, new TEvExecution::TEvRegisterProcess(
+                    TCPULimitsConfig(1000), category, "scope", processId, std::nullopt, pool));
+            }
+
             void SendQueryResponse(const NKqp::NScheduler::NHdrf::NDynamic::TQueryPtr& query,
                                    const NKqp::NScheduler::NHdrf::TFullPoolId& pool = MakeSchedulerPool()) {
                 auto database = Runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddDatabase>(Scheduler);
@@ -324,22 +336,55 @@ namespace NKikimr::NConveyorComposite {
     } // namespace
 
     Y_UNIT_TEST_SUITE(CompositeConveyorScheduler) {
+        Y_UNIT_TEST(SchedulerQueryGroupsRespectCategoryPoolAndTxId) {
+            constexpr auto insert = ESpecialTaskCategory::Insert;
+            constexpr auto scan = ESpecialTaskCategory::Scan;
+            auto config = BuildConfig({1}, {{{insert, 1}, {scan, 1}}});
+            AddCategoryLimit(config, insert, 0);
+            AddCategoryLimit(config, scan, 1);
+            TSchedulerRuntimeFixture fixture(config, true);
+            const NKqp::NScheduler::NHdrf::TFullPoolId other{"database", "other"};
+            fixture.RegisterProcessWithoutTxId(11, insert);
+            fixture.RegisterProcessWithoutTxId(12, scan);
+            fixture.RegisterProcessWithoutTxId(13, scan);
+            fixture.RegisterProcessWithoutTxId(14, insert);
+            fixture.RegisterProcessWithoutTxId(15, insert, other);
+            fixture.RegisterProcess(16, MakeIdentity(42), insert);
+            fixture.RegisterProcess(17, MakeIdentity(42), scan);
+            fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Adds.size(), 5);
+            for (ui64 id : {11, 12, 13, 15, 42}) {
+                UNIT_ASSERT_VALUES_EQUAL(fixture.Adds[id], 1);
+            }
+            for (ui64 id : {11, 12, 13, 15, 42}) {
+                fixture.SendQueryResponse(nullptr, id == 15 ? other : MakeSchedulerPool());
+            }
+            for (ui64 id : {11, 14, 15, 16}) {
+                fixture.UnregisterProcess(id, insert);
+            }
+            for (ui64 id : {12, 13, 17}) {
+                fixture.UnregisterProcess(id, scan);
+            }
+            fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(fixture.Removes.empty());
+        }
+
         Y_UNIT_TEST(InsertRotatesAfterAssignedProcesses) {
             constexpr auto insert = ESpecialTaskCategory::Insert;
             auto config = BuildConfig({1}, {{{insert, 1}}});
-            config.SetBulkUpsertProcessesPerQuery(2);
+            AddCategoryLimit(config, insert, 2);
             auto first = MakeSchedulerQuery(MakeIdentity(11));
             auto second = MakeSchedulerQuery(MakeIdentity(13));
             auto third = MakeSchedulerQuery(MakeIdentity(15));
             TSchedulerRuntimeFixture fixture(config, true);
 
             // The second process joins while the first registration is still pending.
-            fixture.RegisterProcess(11, MakeIdentity(0), insert);
-            fixture.RegisterProcess(12, MakeIdentity(0), insert);
+            fixture.RegisterProcessWithoutTxId(11, insert);
+            fixture.RegisterProcessWithoutTxId(12, insert);
             fixture.SendQueryResponse(first.Query);
             fixture.UnregisterProcess(11, insert);
             // Finishing a process does not restore its assignment slot.
-            fixture.RegisterProcess(13, MakeIdentity(0), insert);
+            fixture.RegisterProcessWithoutTxId(13, insert);
             fixture.WaitFor([&] { return fixture.Adds.contains(13); });
             fixture.SendQueryResponse(second.Query);
             UNIT_ASSERT(fixture.Removes.empty());
@@ -347,7 +392,7 @@ namespace NKikimr::NConveyorComposite {
             fixture.WaitFor([&] { return fixture.Removes.contains(11); });
 
             // Releasing the old query must leave the current group intact.
-            fixture.RegisterProcess(14, MakeIdentity(0), insert);
+            fixture.RegisterProcessWithoutTxId(14, insert);
             fixture.UnregisterProcess(13, insert);
             TAtomicCounter executed;
             fixture.Submit(executed, 14, insert);
@@ -356,7 +401,7 @@ namespace NKikimr::NConveyorComposite {
             fixture.UnregisterProcess(14, insert);
             fixture.WaitFor([&] { return fixture.Removes.contains(13); });
 
-            fixture.RegisterProcess(15, MakeIdentity(0), insert);
+            fixture.RegisterProcessWithoutTxId(15, insert);
             fixture.SendQueryResponse(third.Query);
             fixture.UnregisterProcess(15, insert);
             fixture.WaitFor([&] { return fixture.Removes.contains(15); });
@@ -369,26 +414,26 @@ namespace NKikimr::NConveyorComposite {
             auto first = MakeSchedulerQuery(MakeIdentity(21));
             auto next = MakeSchedulerQuery(MakeIdentity(25));
             TSchedulerRuntimeFixture fixture(config, true);
-            fixture.RegisterProcess(21, MakeIdentity(0), insert);
+            fixture.RegisterProcessWithoutTxId(21, insert);
             fixture.SendQueryResponse(first.Query);
-            fixture.RegisterProcess(22, MakeIdentity(0), insert);
+            fixture.RegisterProcessWithoutTxId(22, insert);
             fixture.UnregisterProcess(21, insert);
             const NKqp::NScheduler::NHdrf::TFullPoolId other{"other-db", "pool"};
-            fixture.RegisterProcess(23, MakeIdentity(0), insert, "other", 1000, other);
+            fixture.RegisterProcessWithoutTxId(23, insert, other);
             fixture.WaitFor([&] { return fixture.Adds.contains(23); });
             fixture.SendQueryResponse(nullptr, other);
             TAtomicCounter executed;
             fixture.Submit(executed, 23, insert);
             fixture.WaitFor([&] { return executed.Val() == 1; });
-            fixture.RegisterProcess(24, MakeIdentity(0), insert, "other", 1000, other);
+            fixture.RegisterProcessWithoutTxId(24, insert, other);
             fixture.WaitFor([&] { return fixture.Adds.contains(24); });
             fixture.SendQueryResponse(nullptr, other);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Adds.size(), 3);
             UNIT_ASSERT(fixture.Removes.empty());
 
-            config.SetBulkUpsertProcessesPerQuery(1);
+            AddCategoryLimit(config, insert, 1);
             fixture.UpdateConfig(config);
-            fixture.RegisterProcess(25, MakeIdentity(0), insert);
+            fixture.RegisterProcessWithoutTxId(25, insert);
             fixture.WaitFor([&] { return fixture.Adds.contains(25); });
             fixture.SendQueryResponse(next.Query);
             for (ui64 id : {22, 23, 24, 25}) {
@@ -402,7 +447,7 @@ namespace NKikimr::NConveyorComposite {
             using namespace NKqp::NScheduler;
             constexpr auto insert = ESpecialTaskCategory::Insert;
             auto config = BuildConfig({2}, {{{insert, 1}}});
-            config.SetBulkUpsertProcessesPerQuery(1);
+            AddCategoryLimit(config, insert, 1);
             config.MutableWorkerPools(0)->SetSchedulingMode(NConfig::TProtoWorkerPool::Schedulable);
             auto first = MakeSchedulerQuery(MakeIdentity(1));
             auto second = std::make_shared<NHdrf::NDynamic::TQuery>(2, first.DelayParams.get(), false);
@@ -414,11 +459,11 @@ namespace NKikimr::NConveyorComposite {
             const NHdrf::TFullPoolId poolB{"database", "other"};
             auto other = MakeSchedulerQuery(MakeIdentity(3), TDuration::MicroSeconds(10), 1, std::nullopt, poolB.PoolId);
             TSchedulerRuntimeFixture fixture(config, true);
-            fixture.RegisterProcess(1, MakeIdentity(1), insert);
+            fixture.RegisterProcessWithoutTxId(1, insert);
             fixture.SendQueryResponse(first.Query);
-            fixture.RegisterProcess(2, MakeIdentity(2), insert);
+            fixture.RegisterProcessWithoutTxId(2, insert);
             fixture.SendQueryResponse(second);
-            fixture.RegisterProcess(3, MakeIdentity(3), insert, "scope", 1000, poolB);
+            fixture.RegisterProcessWithoutTxId(3, insert, poolB);
             fixture.SendQueryResponse(other.Query, poolB);
 
             TAtomicCounter a1, a2, b;
@@ -1435,11 +1480,12 @@ namespace NKikimr::NConveyorComposite {
                 fixture.RegisterProcess(id, identity, ESpecialTaskCategory::Scan, "scope", 1);
                 fixture.Submit(scans, id);
             }
-            fixture.RegisterProcess(3, MakeIdentity(0), ESpecialTaskCategory::Insert);
+            fixture.RegisterProcessWithoutTxId(3, ESpecialTaskCategory::Insert);
             fixture.Submit(inserts, 3, ESpecialTaskCategory::Insert);
             fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
             UNIT_ASSERT_VALUES_EQUAL(scans.Val() + inserts.Val(), 0);
             UNIT_ASSERT_VALUES_EQUAL(fixture.Adds[identity.QueryId], 1);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Adds[3], 1);
 
             fixture.SetLocalSchedulerEnabled(false);
             fixture.RegisterProcess(4, identity, ESpecialTaskCategory::Scan, "other-scope");

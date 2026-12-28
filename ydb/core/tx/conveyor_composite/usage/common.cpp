@@ -30,7 +30,7 @@ void TProcessGuard::Finish() {
 
 TProcessGuard::TProcessGuard(const ESpecialTaskCategory category, const TString& scopeId, const ui64 externalProcessId,
     const TCPULimitsConfig& cpuLimits, const std::optional<NActors::TActorId>& actorId,
-    const ui64 txId, const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool)
+    const std::optional<ui64> txId, const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool)
     : Category(category)
     , ScopeId(scopeId)
     , ExternalProcessId(externalProcessId)

@@ -260,6 +260,77 @@ Y_UNIT_TEST_SUITE(Discover) {
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->Buffer, data);
     }
 
+    // The newest blob is confirmed, but the drive of one of its VDisks is replaced before the others learn about the copy
+    // written there. The rest of the copies are still readable, so Discover has to find the blob.
+    void NewestBlobWithForgottenCopyTest(EMirror3dcGroupState state, std::optional<ui32> stoppedIdx,
+            const std::vector<ui32>& copies, ui32 replacedIdx) {
+        const TBlobStorageGroupType type = TBlobStorageGroupType::ErasureMirror3dc;
+        TEnvironmentSetup env{{.NodeCount = type.BlobSubgroupSize(), .Erasure = type}};
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const ui32 groupId = env.GetGroups().front();
+        auto info = env.GetGroupInfo(groupId);
+        const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+
+        const ui64 tabletId = 1;
+        const TString data(1000, 'x');
+        const TLogoBlobID older(tabletId, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID newest = PickNewestBlobId(env, *info, tabletId, data.size());
+        if (state != NKikimrBlobStorage::TGroupState::NORMAL) { // the third data center of the subgroup is not in use
+            const auto roles = GetMirror3dcRealmStates(state);
+            UNIT_ASSERT(roles);
+            const ui32 firstRealm = info->GetVDiskInSubgroup(0, newest.Hash()).FailRealm;
+            NKikimrBlobStorage::TConfigRequest request;
+            request.SetIgnoreGroupFailModelChecks(true);
+            request.SetIgnoreDegradedGroupsChecks(true);
+            auto *group = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+            group->SetGroupId(groupId);
+            group->SetGroupState(state);
+            for (ui32 realm = 0; realm < roles->size(); ++realm) {
+                group->AddFailRealmStates((*roles)[(realm + roles->size() - firstRealm) % roles->size()]);
+            }
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+            env.Sim(TDuration::Seconds(30));
+            info = env.GetGroupInfo(groupId);
+        }
+        PutBlobs(env, edge, groupId, {older}, data);
+        env.Sim(TDuration::Seconds(30));
+
+        if (stoppedIdx) { // a handoff disk gets the copy instead
+            env.StopNode(GetSubgroupNodeId(*info, newest, *stoppedIdx));
+            env.Sim(TDuration::Seconds(30));
+        }
+        const ui32 replacedNode = GetSubgroupNodeId(*info, newest, replacedIdx);
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            return ev->GetTypeRewrite() != TEvBlobStorage::EvVSyncResult || ev->Sender.NodeId() != replacedNode;
+        };
+        PutBlobs(env, edge, groupId, {newest}, data);
+        for (const ui32 idx : copies) {
+            const TVDiskID vdiskId = info->GetVDiskInSubgroup(idx, newest.Hash());
+            env.CheckBlob(info->GetActorId(vdiskId), vdiskId, TLogoBlobID(newest, idx % 3 + 1), data);
+        }
+        ReplaceDrive(env, *info, newest, replacedIdx);
+        env.Runtime->FilterFunction = {};
+        if (stoppedIdx) {
+            env.StartNode(GetSubgroupNodeId(*info, newest, *stoppedIdx));
+        }
+        env.Sim(TDuration::Minutes(1));
+
+        const auto res = RunDiscover(env, edge, groupId, tabletId, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ErrorReason);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Id, newest);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Buffer, data);
+    }
+
+    Y_UNIT_TEST(NewestBlobWithForgottenHandoffCopy_mirror3dc) {
+        NewestBlobWithForgottenCopyTest(NKikimrBlobStorage::TGroupState::NORMAL, 1, {0, 2, 4}, 4);
+    }
+
+    Y_UNIT_TEST(NewestBlobWithForgottenCopyAndExcludedDataCenter_mirror3dc) {
+        NewestBlobWithForgottenCopyTest(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2, {}, {0, 1, 3, 4}, 0);
+    }
+
     // The writer of the newest blob fails when only four parts are written, so the blob isn't confirmed. Then the drive of
     // a VDisk with one of these parts may be replaced, and two nodes go down after that. The group is within its failure
     // model, so Discover has to return the older blob, otherwise the tablet couldn't boot until the nodes are back.

@@ -200,6 +200,8 @@ public:
         bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TSubgroupVDisks& unknownDisks) const;
         ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
             bool allowNormalOsiris22 = false) const;
+        // The copy that the VDisk may have had before it lost its data.
+        ui32 GetForgottenParts(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
         EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
     };
 
@@ -408,7 +410,7 @@ public:
     // Check recoverability using part presence without checking their placement.
     EBlobState GetGeometryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
     ui32 GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
-        bool allowNormalOsiris22 = false) const;
+        bool allowNormalOsiris22 = false, bool lostData = false) const;
     // Prepare the realm roles in the blob's subgroup order for repeated checks.
     std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
     static bool HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& unconfirmed);

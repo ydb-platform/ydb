@@ -1340,8 +1340,6 @@ message TCreateCdcStream {
 
     // Exclusive upper bounds of static topic partitions, serialized as TSerializedCellVec.
     repeated bytes TopicPartitionBoundaries = 7;
-
-    optional bool PreferKeyRangePartitioning = 8 [default = false];
 }
 
 message TAlterCdcStream {

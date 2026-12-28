@@ -51,6 +51,17 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
     return false;
 }
 
+bool ShouldUseKeyRangeByDefault(const NKikimrSchemeOp::TCreateCdcStream& op, const TFeatureFlags& featureFlags) {
+    const auto& streamDesc = op.GetStreamDescription();
+    const bool isBackup = streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto;
+    const bool isReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
+    const bool hasOwnPartitioning = op.HasTopicPartitions() || op.HasTopicAutoPartitioning();
+    return featureFlags.GetEnableChangefeedKeyRangePartitioningByDefault()
+        && !isBackup && !isReplication && !hasOwnPartitioning;
+}
+
 bool ShouldUseKeyRangePartitioning(
     const NKikimrSchemeOp::TCreateCdcStream& op,
     ui64 tablePartitionCount,
@@ -59,7 +70,7 @@ bool ShouldUseKeyRangePartitioning(
 {
     const auto& streamDesc = op.GetStreamDescription();
     if (!featureFlags.GetEnableCdcKeyRangePartitioning()
-        || (!op.GetPreferKeyRangePartitioning() && !IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning")))
+        || !(IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning") || ShouldUseKeyRangeByDefault(op, featureFlags)))
     {
         return false;
     }

@@ -2881,36 +2881,85 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
     }
 
-    Y_UNIT_TEST_FLAG(ShouldUseKeyRangePartitioningWhenChangefeedPrefersIt, keyRangeEnabled) {
+    NKikimrSchemeOp::TCreateCdcStream OrdinaryChangefeed() {
+        NKikimrSchemeOp::TCreateCdcStream op;
+        op.SetTableName("Table");
+        auto& descr = *op.MutableStreamDescription();
+        descr.SetName("Stream");
+        descr.SetMode(NKikimrSchemeOp::ECdcStreamModeNewAndOldImages);
+        descr.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
+        return op;
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldUseKeyRangePartitioningForChangefeedOnlyWhenEnabledByDefault, keyRangeByDefault) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangePartitioning(keyRangeEnabled));
+            .EnableCdcKeyRangePartitioning(true));
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(keyRangeByDefault);
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
 
         // when
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-              Name: "Stream"
-              Mode: ECdcStreamModeNewAndOldImages
-              Format: ECdcStreamFormatJson
-            }
-            PreferKeyRangePartitioning: true
-        )");
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", OrdinaryChangefeed().DebugString());
         env.TestWaitNotification(runtime, txId);
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamPartitioningMode(keyRangeEnabled
+            NLs::StreamPartitioningMode(keyRangeByDefault
                 ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
                 : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
         UNIT_ASSERT_VALUES_EQUAL(
-            topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey(), keyRangeEnabled);
+            topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey(), keyRangeByDefault);
+    }
+
+    Y_UNIT_TEST(ShouldKeepHashPartitioningForContinuousBackupWhenKeyRangeIsDefault) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        // when
+        TestCreateContinuousBackup(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            ContinuousBackupDescription { StreamName: "0_continuousBackupImpl" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/0_continuousBackupImpl"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        });
+    }
+
+    void CheckHashPartitioningWhenKeyRangeIsDefault(const NKikimrSchemeOp::TCreateCdcStream& op) {
+        TFeatureFlags featureFlags;
+        featureFlags.SetEnableCdcKeyRangePartitioning(true);
+        featureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
+        const auto choice = NCdc::ChoosePartitioningMode(op, 4, TSchemeLimits{}.MaxShardsInPath, featureFlags);
+        UNIT_ASSERT_C(choice.first, choice.second);
+        UNIT_ASSERT(*choice.first == NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+    }
+
+    Y_UNIT_TEST(ShouldKeepHashPartitioningForReplicationWithoutKeyRangeSupportWhenKeyRangeIsDefault) {
+        CheckHashPartitioningWhenKeyRangeIsDefault(ReplicationStream(false));
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldKeepHashPartitioningForExplicitTopicPartitioningWhenKeyRangeIsDefault, topicAutoPartitioning) {
+        auto changefeed = OrdinaryChangefeed();
+        if (topicAutoPartitioning) {
+            changefeed.SetTopicAutoPartitioning(true);
+        } else {
+            changefeed.SetTopicPartitions(4);
+        }
+        CheckHashPartitioningWhenKeyRangeIsDefault(changefeed);
     }
 
     Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangePartitioning, topicAutoPartitioning) {

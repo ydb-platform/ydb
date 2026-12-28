@@ -206,9 +206,8 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_VALUES_EQUAL(result.DependencyColumnNamesSize(), 0);
     }
 
-    NKikimrSchemeOp::TModifyScheme BuildPublicAlterWithChangefeed(Ydb::Table::Changefeed changefeed, bool keyRangeByDefault = false) {
+    NKikimrSchemeOp::TModifyScheme BuildPublicAlterWithChangefeed(Ydb::Table::Changefeed changefeed) {
         TActorSystemStub actorSystem;
-        actorSystem.AppData.FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(keyRangeByDefault);
         Ydb::Table::AlterTableRequest request;
         request.set_path("/Root/Table");
         changefeed.set_name("feed");
@@ -304,39 +303,6 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT(!BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_STRING_CONTAINS(error, "must not exceed");
-    }
-
-    Y_UNIT_TEST_TWIN(ShouldPreferKeyRangeForChangefeedOnlyWhenFlagEnabled, KeyRangeByDefault) {
-        // when
-        const auto result = BuildPublicAlterWithChangefeed({}, KeyRangeByDefault);
-
-        // then
-        UNIT_ASSERT_VALUES_EQUAL(result.GetCreateCdcStream().GetPreferKeyRangePartitioning(), KeyRangeByDefault);
-    }
-
-    Y_UNIT_TEST(ShouldNotPreferKeyRangeWhenChangefeedSetsTopicPartitioning) {
-        // given
-        Ydb::Table::Changefeed changefeed;
-        changefeed.mutable_topic_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(
-            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
-
-        // when
-        const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed), true);
-
-        // then
-        UNIT_ASSERT(!result.GetCreateCdcStream().GetPreferKeyRangePartitioning());
-    }
-
-    Y_UNIT_TEST(ShouldNotPreferKeyRangeWhenChangefeedBelongsToReplication) {
-        // given
-        Ydb::Table::Changefeed changefeed;
-        (*changefeed.mutable_attributes())["__async_replication"] = R"({"supports_key_range_autopartitioning":false})";
-
-        // when
-        const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed), true);
-
-        // then
-        UNIT_ASSERT(!result.GetCreateCdcStream().GetPreferKeyRangePartitioning());
     }
 
     Y_UNIT_TEST(InternalGeneratedColumnPreservesExpression) {

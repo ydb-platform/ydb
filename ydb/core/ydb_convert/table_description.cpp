@@ -986,13 +986,6 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             }
         }
 
-        if (AppData()->FeatureFlags.GetEnableChangefeedKeyRangePartitioningByDefault()
-            && !add.has_topic_partitioning_settings()
-            && !add.attributes().contains("__async_replication"))
-        {
-            op->SetPreferKeyRangePartitioning(true);
-        }
-
         if (!FillChangefeedDescription(*op->MutableStreamDescription(), add, code, error)) {
             return false;
         }

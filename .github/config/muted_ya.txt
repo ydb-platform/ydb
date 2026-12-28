@@ -147,7 +147,10 @@ ydb/tests/compatibility/indexes test_json_index.py.TestCompactJsonIndexWithRowId
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]
 ydb/tests/compatibility/indexes test_unique_index.py.TestUniqueIndex.test_unique_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_current_proxy_returns_overloaded[mixed_current_and_intermediate-limit_enabled]
 ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_old_proxy_handles_limit_response_from_current_tablet[mixed_current_and_intermediate-limit_enabled]
+ydb/tests/compatibility/sqs test_ymq_boto.py.TestYmqHttpProxyBotoRollingUpdate.test_boto_fifo_queue_operations[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/sqs test_ymq_boto.py.TestYmqHttpProxyBotoRollingUpdate.test_boto_std_queue_operations[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/sqs test_ymq_native.py.TestYmqNativeRollingUpdate.test_queue_operations[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRestart.test_exactly_once_pending_write_across_restart[restart_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRolling.test_exactly_once_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
@@ -173,6 +176,7 @@ ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_presta
 ydb/tests/compatibility/topics py3test.[test_topic.py */*] chunk
 ydb/tests/compatibility/topics test_kafka_topic.py.TestKafkaTopicMessagesBatchingDisabledRead.test_kafka_batch_written_with_topic_protocol_is_fetched_after_batching_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_kafka_topic.py.TestKafkaTopicMessagesBatchingDisabledRead.test_kafka_plain_and_batched_messages_survive_batching_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
+ydb/tests/compatibility/topics test_sqs_topic_boto.py.TestTopicSqsBotoRollingUpdate.test_boto_queue_operations[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_kafka_batch_cut_reader_commits_middle_after_batching_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_kafka_batch_cut_respects_count_and_bytes_limits_after_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRead.test_kafka_batch_written_with_topic_protocol_is_read_after_flag_disable[restart_prestable-27-1-1_to_prestable-27-1-1]

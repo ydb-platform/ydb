@@ -158,7 +158,8 @@ NKikimrBlockStore::TVolumeConfig MakeTestVolumeConfig(
     config.SetDiskId(TestDiskId);
     config.SetBlockSize(blockSize);
     config.AddPartitions()->SetBlockCount(blocksCount);
-    config.SetStorageMediaKind(NProto::STORAGE_MEDIA_SSD);
+    config.SetStorageMediaKind(
+        NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP);
     config.SetVersion(42);
     config.SetProjectId("project");
     config.SetFolderId("folder");

@@ -27,6 +27,9 @@ using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
 
 namespace NCompatProto = NNbs1CompatApi::NBlockStore::NProto;
 
+constexpr auto DirectMediaKind =
+    NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP;
+
 // The test controls when the applied disk description becomes available.
 class TFakePartitionActor final
     : public NKikimr::NTabletFlatExecutor::TTabletActor<
@@ -130,6 +133,7 @@ public:
         volume->SetBlockSize(4096);
         volume->SetBlocksCount(1024);
         volume->SetPartitionsCount(1);
+        volume->SetStorageMediaKind(DirectMediaKind);
 
         BootObserver = Runtime.AddObserver<TEvTablet::TEvBoot>(
             [this](TEvTablet::TEvBoot::TPtr& ev)
@@ -416,6 +420,9 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         UNIT_ASSERT_VALUES_EQUAL(4096u, ready.GetVolume().GetBlockSize());
         UNIT_ASSERT_VALUES_EQUAL(1024u, ready.GetVolume().GetBlocksCount());
         UNIT_ASSERT_VALUES_EQUAL(7u, ready.GetVolume().GetConfigVersion());
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<ui32>(DirectMediaKind),
+            static_cast<ui32>(ready.GetVolume().GetStorageMediaKind()));
         UNIT_ASSERT_VALUES_EQUAL(1u, env.Deliveries);
     }
 
@@ -493,6 +500,9 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         UNIT_ASSERT_VALUES_EQUAL(4096u, response.GetVolume().GetBlockSize());
         UNIT_ASSERT_VALUES_EQUAL(1024u, response.GetVolume().GetBlocksCount());
         UNIT_ASSERT_VALUES_EQUAL(1u, response.GetVolume().GetPartitionsCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<ui32>(DirectMediaKind),
+            static_cast<ui32>(response.GetVolume().GetStorageMediaKind()));
     }
 
     Y_UNIT_TEST(ShouldRejectStatVolumeWithInvalidDiskId)
@@ -569,6 +579,9 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
             UNIT_ASSERT_VALUES_EQUAL(
                 4096u,
                 response.GetVolume().GetBlockSize());
+            UNIT_ASSERT_VALUES_EQUAL(
+                static_cast<ui32>(DirectMediaKind),
+                static_cast<ui32>(response.GetVolume().GetStorageMediaKind()));
         }
 
         const std::array removePipes = {pipeA, pipeB};

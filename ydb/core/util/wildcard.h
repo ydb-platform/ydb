@@ -22,7 +22,6 @@ inline bool IsMatchesWildcard(TStringBuf source, TStringBuf wildcard, bool fullM
                 starSourcePos = srcPos;
                 continue;
             }
-            // Keep the legacy search and early success behavior when fullMatch is disabled.
             size_t partPos = wldPos;
             while (wldPos < wldSize && wildcard[wldPos] != '*' && wildcard[wldPos] != '?') {
                 ++wldPos;

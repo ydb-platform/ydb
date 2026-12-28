@@ -266,6 +266,19 @@ public:
         bool ApplyRelease(ui64 exportId, ui64 importId, bool failed);
     };
 
+    const TBootstrap& GetBootstrap() const;
+    TBootstrap& MutableBootstrap();
+    bool IsAutoImport() const;
+    const TActorId& GetBootstrapper() const;
+    void ResetBootstrapper(const TActorContext& ctx);
+    const TActorId& GetBootstrapReleaser() const;
+    void ResetBootstrapReleaser();
+    // Drains the bootstrapper; what it started is released from the persisted ids afterwards.
+    void EndBootstrap(const TActorContext& ctx);
+    // FORCE: stops the bootstrapper at once (drains a local import create) and restarts the release.
+    void AbandonBootstrap(const TActorContext& ctx);
+    // FORCE issues the bootstrap's cancels but does not wait for them.
+    void SetDropSourceCleanupAbandon(bool value);
     void UpdateSecret(const TString& secretValue);
     bool IsExpectedSecretResolver(const TActorId& actorId, ui64 cookie) const;
 

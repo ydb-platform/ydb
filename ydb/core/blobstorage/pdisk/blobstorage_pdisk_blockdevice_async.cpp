@@ -26,6 +26,7 @@
 
 #include <util/generic/deque.h>
 #include <util/generic/bitops.h>
+#include <util/generic/map.h>
 #include <util/system/file.h>
 #include <util/system/mutex.h>
 #include <util/system/sanitizers.h>
@@ -41,8 +42,6 @@ namespace NKikimr {
 namespace NPDisk {
 
 LWTRACE_USING(BLOBSTORAGE_PROVIDER);
-
-constexpr ui64 MaxWaitingNoops = 256;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TRealBlockDevice
@@ -430,7 +429,6 @@ class TRealBlockDevice : public IBlockDevice {
 
 
     class TSharedCallback : public ICallback {
-        ui64 NextPossibleNoop = 0;
         ui64 EndOffset = 0;
         NHPTimer::STime PrevEventGotAtCycle = HPNow();
         NHPTimer::STime PrevEstimationAtCycle = HPNow();
@@ -442,7 +440,8 @@ class TRealBlockDevice : public IBlockDevice {
         ui64 MergedEstimatedNs = 0;
         ui64 MergedActualNs = 0;
 
-        TCompletionAction* WaitingNoops[MaxWaitingNoops] = {nullptr};
+        // Bytes flight control bounds outstanding work, but not the distance between operation indexes.
+        TMap<ui64, TCompletionAction*> WaitingNoops;
         // The first failed completion that its action cannot handle, that is one that moves the device to the error
         // state (failed reads are handled per request and are not counted). Flush actions released after it fail too:
         // a chunk or log write answers through the flush action of its last buffer only, so an earlier failed buffer
@@ -529,9 +528,8 @@ class TRealBlockDevice : public IBlockDevice {
 
             if (opSize == 0) { // Special case for flush operation, which is a read operation with 0 bytes size
                 if (op->GetType() == IAsyncIoOperation::EType::PRead) {
-                    Y_VERIFY_S(WaitingNoops[completionAction->OperationIdx % MaxWaitingNoops] == nullptr,
-                        PCtx->PDiskLogPrefix);
-                    WaitingNoops[completionAction->OperationIdx % MaxWaitingNoops] = completionAction;
+                    Y_VERIFY_S(WaitingNoops.emplace(completionAction->OperationIdx, completionAction).second,
+                            PCtx->PDiskLogPrefix);
                 } else {
                     Y_DEBUG_ABORT_S(PCtx->PDiskLogPrefix << "Threre must not be writes of size 0 in TRealBlockDevice");
                 }
@@ -574,9 +572,8 @@ class TRealBlockDevice : public IBlockDevice {
                     {"offset", op->GetOffset()},
                     {"size", opSize});
                 if (completionAction->FlushAction) {
-                    ui64 idx = completionAction->FlushAction->OperationIdx;
-                    Y_VERIFY_S(WaitingNoops[idx % MaxWaitingNoops] == nullptr, PCtx->PDiskLogPrefix);
-                    WaitingNoops[idx % MaxWaitingNoops] = completionAction->FlushAction;
+                    auto* flush = completionAction->FlushAction;
+                    Y_VERIFY_S(WaitingNoops.emplace(flush->OperationIdx, flush).second, PCtx->PDiskLogPrefix);
                     completionAction->FlushAction = nullptr;
                 }
                 Device.CompletionThreads->Schedule(completionAction);
@@ -590,22 +587,19 @@ class TRealBlockDevice : public IBlockDevice {
             }
 
             Device.IoContext->DestroyAsyncIoOperation(op);
-            ui64 firstIncompleteIdx = Device.FlightControl.FirstIncompleteIdx();
-            while (NextPossibleNoop < firstIncompleteIdx) {
-                ui64 i = NextPossibleNoop % MaxWaitingNoops;
-                if (WaitingNoops[i] && WaitingNoops[i]->OperationIdx == NextPossibleNoop) {
-                    LWTRACK(PDiskDeviceGetFromWaiting, WaitingNoops[i]->Orbit);
-                    double durationMs = HPMilliSecondsFloat(HPNow() - WaitingNoops[i]->GetTime);
-                    Device.Mon.DeviceFlushDuration.Increment(durationMs);
-                    if (FailedCompletionReason && WaitingNoops[i]->Result == EIoResult::Ok) {
-                        WaitingNoops[i]->SetResult(EIoResult::IOError);
-                        WaitingNoops[i]->SetErrorReason(TStringBuilder() << " an earlier device operation failed,"
-                                << FailedCompletionReason);
-                    }
-                    Device.CompletionThreads->Schedule(WaitingNoops[i]);
-                    WaitingNoops[i] = nullptr;
+            const ui64 firstIncompleteIdx = Device.FlightControl.FirstIncompleteIdx();
+            while (!WaitingNoops.empty() && WaitingNoops.begin()->first < firstIncompleteIdx) {
+                auto* flush = WaitingNoops.begin()->second;
+                WaitingNoops.erase(WaitingNoops.begin());
+                LWTRACK(PDiskDeviceGetFromWaiting, flush->Orbit);
+                double durationMs = HPMilliSecondsFloat(HPNow() - flush->GetTime);
+                Device.Mon.DeviceFlushDuration.Increment(durationMs);
+                if (FailedCompletionReason && flush->Result == EIoResult::Ok) {
+                    flush->SetResult(EIoResult::IOError);
+                    flush->SetErrorReason(TStringBuilder() << " an earlier device operation failed,"
+                            << FailedCompletionReason);
                 }
-                ++NextPossibleNoop;
+                Device.CompletionThreads->Schedule(flush);
             }
             *Device.Mon.DeviceEstimatedCostNs += totalCostNs;
             *Device.Mon.DeviceActualCostNs += HPNanoSeconds(totalExecutionCycles);
@@ -660,11 +654,10 @@ class TRealBlockDevice : public IBlockDevice {
 
         void Destroy() {
             // There are no Schedule() calls in progress
-            for (ui64 idx = 0; idx < MaxWaitingNoops; ++idx) {
-                if (WaitingNoops[idx]) {
-                    WaitingNoops[idx]->Release(Device.PCtx->ActorSystem);
-                }
+            for (auto& [idx, flush] : WaitingNoops) {
+                flush->Release(Device.PCtx->ActorSystem);
             }
+            WaitingNoops.clear();
             // Stop the completion thread
             Device.CompletionThreads->Schedule(nullptr);
         }
@@ -743,7 +736,9 @@ class TRealBlockDevice : public IBlockDevice {
                 action->FlushAction->OperationIdx = action->OperationIdx;
             }
 
+            Device.IncrementMonInFlight(op->GetType(), opSize);
             if (opSize == 0) {
+                action->SubmitTime = HPNow();
                 TAsyncIoOperationResult result;
                 result.Operation = op;
                 result.Result = EIoResult::Ok;
@@ -751,8 +746,6 @@ class TRealBlockDevice : public IBlockDevice {
                 (*inFlight)--;
                 return true;
             }
-
-            Device.IncrementMonInFlight(op->GetType(), opSize);
 
             EIoResult ret = EIoResult::TryAgain;
             while (ret == EIoResult::TryAgain) {
@@ -821,12 +814,12 @@ class TRealBlockDevice : public IBlockDevice {
                 // Get events
                 do {
                     i64 ret = Device.IoContext->GetEvents(0, MaxEvents, events, TDuration::MilliSeconds(WaitTimeoutMs));
-                    // TODO Stop working here in case of error
                     if (ret < 0) {
                         Device.BecomeErrorState(TStringBuilder() << " error in IoContext->GetEvents, reason# "
                                 << (EIoResult)-ret);
+                    } else {
+                        inFlight -= ret;
                     }
-                    inFlight -= ret;
                     Y_VERIFY_S(inFlight >= 0, PCtx->PDiskLogPrefix << "Error in inFlight# " << inFlight);
                 } while (inFlight == (i64)Device.DeviceInFlight || isExiting && inFlight > 0);
             }
@@ -999,9 +992,7 @@ protected:
         FlightControl.Initialize(PCtx->PDiskLogPrefix);
 
         TString errStr = TDeviceMode::Validate(Flags);
-        if (errStr) {
-            Y_FAIL_S(IoContext->GetPDiskInfo() << " Error in device flags: " << errStr);
-        }
+        Y_ENSURE(!errStr, PCtx->PDiskLogPrefix << " Error in device flags: " << errStr);
 
         Y_VERIFY_S(PCtx->ActorSystem->AppData<TAppData>(), PCtx->PDiskLogPrefix);
         Y_VERIFY_S(PCtx->ActorSystem->AppData<TAppData>()->IoContextFactory, PCtx->PDiskLogPrefix);
@@ -1249,6 +1240,7 @@ protected:
     void TrimAsync(ui64 size, ui64 offset, TCompletionAction *completionAction, TReqId reqId) override {
         Y_VERIFY_S(completionAction, PCtx->PDiskLogPrefix);
         if (!IsInitialized || QuitCounter.IsBlocked()) {
+            completionAction->Release(PCtx ? PCtx->ActorSystem : nullptr);
             return;
         }
 
@@ -1650,10 +1642,10 @@ IBlockDevice* CreateRealBlockDeviceWithDefaults(const TString &path, TPDiskMon &
         TIntrusivePtr<TSectorMap> sectorMap, TActorSystem *actorSystem,
         TPDisk * const pdisk, bool readOnly, bool useBytesFlightControl,
         std::optional<TCpuMask> threadAffinity) {
-    IBlockDevice *device = CreateRealBlockDevice(path, mon, 0, 0, 4, flags, 8, 1, sectorMap, 512ull << 10,
-            pdisk, readOnly, useBytesFlightControl, std::move(threadAffinity));
+    THolder<IBlockDevice> device(CreateRealBlockDevice(path, mon, 0, 0, 4, flags, 8, 1, sectorMap, 512ull << 10,
+            pdisk, readOnly, useBytesFlightControl, std::move(threadAffinity)));
     device->Initialize(std::make_shared<TPDiskCtx>(actorSystem));
-    return device;
+    return device.Release();
 }
 
 } // NPDisk

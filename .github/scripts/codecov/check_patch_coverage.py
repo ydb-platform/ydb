@@ -235,9 +235,9 @@ class UploadReceipt:
 
 
 def load_upload_receipt(path: Path, head: str, flag: str, run_id: int) -> UploadReceipt:
-    """Bind the local report to the successful suite job, not a merged API view.
+    """Bind the local report to the suite attempt, not a merged API view.
 
-    The trusted artifact records the upload identity and preserved LCOV digest.
+    The trusted artifact records the intended upload identity and preserved LCOV digest.
     Successful suites can retain their previous-attempt artifact when GitHub
     reruns only failed jobs. Codecov processing is deliberately not consulted.
     """
@@ -248,7 +248,7 @@ def load_upload_receipt(path: Path, head: str, flag: str, run_id: int) -> Upload
             raise CoverageError("upload receipt exceeds the safety limit")
         receipt = json.loads(raw)
     except (OSError, ValueError) as exc:
-        raise CoverageError("could not read the trusted upload receipt") from exc
+        raise CoverageError("could not read the pinned LCOV receipt; check the component coverage job") from exc
     if not isinstance(receipt, dict) or type(receipt.get("version")) is not int or receipt["version"] != 2:
         raise CoverageError("unsupported upload receipt")
     if receipt.get("head_sha") != head or receipt.get("flag") != flag or receipt.get("run_id") != str(run_id):
@@ -286,7 +286,7 @@ def load_lcov(path: Path, receipt: UploadReceipt, flag: str) -> dict:
             raise CoverageError("LCOV report does not match the upload receipt digest")
         text = raw.decode("utf-8")
     except (OSError, UnicodeError) as exc:
-        raise CoverageError("could not read the exact uploaded LCOV report") from exc
+        raise CoverageError("could not read the pinned LCOV report") from exc
 
     def number(value: str) -> int:
         if not re.fullmatch(r"[0-9]+", value):
@@ -418,7 +418,7 @@ class Totals:
 
     def description(self, flag: str, threshold: Decimal) -> str:
         if not self.lines:
-            return f"{flag}: not applicable (no changed lines measured in the uploaded LCOV)"
+            return f"{flag}: not applicable (no changed lines measured in the pinned LCOV)"
         percent = Decimal(100 * self.hits) / self.lines
         verdict = "PASS" if self.passes(threshold) else "FAIL"
         return (
@@ -462,10 +462,10 @@ def check(args: argparse.Namespace) -> int:
     description = totals.description(args.flag, policy.minimum)
     print(description)
     print(policy.description())
-    print(f"Measured HEAD {args.head_sha}; original PR base {args.base_sha}; upload {receipt.name}")
-    print(f"Exact uploaded LCOV SHA-256: {receipt.report_sha256}")
+    print(f"Measured HEAD {args.head_sha}; original PR base {args.base_sha}; report {receipt.name}")
+    print(f"Pinned LCOV SHA-256: {receipt.report_sha256}")
     if absent:
-        print("Files absent from the exact uploaded LCOV (not counted as covered):")
+        print("Files absent from the pinned LCOV (not counted as covered):")
         for path in absent:
             print(json.dumps(path))
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -474,8 +474,8 @@ def check(args: argparse.Namespace) -> int:
             output.write(f"### Patch coverage: {args.flag}\n\n{description}\n\n")
             output.write(policy.description() + "\n\n")
             output.write(f"Base `{args.base_sha}` → HEAD `{args.head_sha}`.\n\n")
-            output.write(f"Upload `{receipt.name}`; LCOV SHA-256 `{receipt.report_sha256}`.\n\n")
-            output.write("Uses the exact uploaded LCOV and Codecov's branch/partial semantics for the original PR diff; partial lines are not hits.\n\n")
+            output.write(f"Report `{receipt.name}`; LCOV SHA-256 `{receipt.report_sha256}`.\n\n")
+            output.write("Uses the pinned LCOV and Codecov's branch/partial semantics for the original PR diff; partial lines are not hits.\n\n")
             output.write("Calculated offline; Codecov processing and main baseline availability do not affect this verdict.\n\n")
             if absent:
                 output.write("Files absent from that LCOV (excluded from the denominator, not assumed covered):\n\n")
@@ -508,12 +508,12 @@ def main(argv: list[str] | None = None) -> int:
     collect_parser.add_argument("--base-sha", type=sha, required=True)
     collect_parser.add_argument("--head-sha", type=sha, required=True)
     collect_parser.add_argument("--output", type=Path, required=True)
-    check_parser = subparsers.add_parser("check", help="check one flag offline using the exact uploaded LCOV")
+    check_parser = subparsers.add_parser("check", help="check one flag offline using the pinned LCOV")
     check_parser.add_argument("--base-sha", type=sha, required=True)
     check_parser.add_argument("--head-sha", type=sha, required=True)
     check_parser.add_argument("--flag", choices=sorted(SUITES), required=True)
-    check_parser.add_argument("--upload-receipt", type=Path, required=True, help="trusted artifact recording this suite job's exact upload")
-    check_parser.add_argument("--coverage-report", type=Path, required=True, help="exact uploaded LCOV bound to the receipt digest")
+    check_parser.add_argument("--upload-receipt", type=Path, required=True, help="trusted artifact recording this suite job's pinned report")
+    check_parser.add_argument("--coverage-report", type=Path, required=True, help="pinned LCOV bound to the receipt digest")
     check_parser.add_argument("--run-id", type=positive, required=True, help="expected workflow run ID")
     check_parser.add_argument("--changed-lines-file", type=Path, required=True)
     check_parser.add_argument("--policy-file", type=Path, required=True, help="trusted .github/codecov.yml converted to JSON")

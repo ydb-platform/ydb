@@ -25,7 +25,10 @@ class TestTopicArchive(BaseCliTestWithDatabase):
         producer = "order-import"
         cli = self.execute_ydb_cli_command
 
-        cli(["topic", "create", topic, "--retention-period", "12h", "--supported-codecs", "raw,gzip"])
+        cli([
+            "topic", "create", topic, "--retention-period", "12h", "--supported-codecs", "raw,gzip",
+            "--metrics-level", "2",
+        ])
         cli(["topic", "consumer", "add", topic, "--consumer", consumer])
 
         # Read one base64-encoded message per line of the input archive and publish
@@ -39,12 +42,16 @@ class TestTopicArchive(BaseCliTestWithDatabase):
         ])
 
         # Keep the archive available for longer while exporting it.
-        cli(["topic", "alter", topic, "--retention-period", "24h", "--partition-write-speed-kbps", "512"])
+        cli([
+            "topic", "alter", topic, "--retention-period", "24h", "--retention-storage-mb", "128",
+            "--partition-write-speed-kbps", "512",
+        ])
         description = self.driver.topic_client.describe_topic(topic_path)
         assert description.retention_period == timedelta(hours=24)
         assert description.partition_write_speed_bytes_per_second == 512 * 1024
         topic_stats = cli(["scheme", "describe", topic, "--stats", "--partition-stats"]).stdout
         assert "PartitionWriteSpeed: 512 KB" in topic_stats and "Topic stats:" in topic_stats, topic_stats
+        assert "StorageRetention: 128 MB" in topic_stats and "MetricsLevel: 2" in topic_stats, topic_stats
         partition = self.partition_stats(topic_stats)
         assert (partition["#"], partition["Start offset"], partition["End offset"]) == ("0", "0", "4")
 
@@ -130,10 +137,12 @@ class TestTopicArchive(BaseCliTestWithDatabase):
         cli(["topic", "drop", topic])
         assert topic not in {entry.name for entry in self.driver.scheme_client.list_directory(self.root_dir).children}
 
-    def test_replay_sensor_events_with_metadata(self):
+    def test_replay_sensor_events_with_metadata(self, tmp_path):
         cli = self.execute_ydb_cli_command
         topic = "readings"
-        cli(["topic", "create", topic])
+        cli([
+            "topic", "create", topic, "--auto-partitioning-strategy", "up", "--auto-partitioning-max-partitions-count", "2",
+        ])
 
         # An offline gateway uploads readings with the original sampling time.
         sampled = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
@@ -178,6 +187,34 @@ class TestTopicArchive(BaseCliTestWithDatabase):
             assert json.loads(metadata[field]) == events[1][field]
         for field in ("create_time", "write_time"):
             assert metadata[field] == events[1][field]
+
+        # Allow more gateways to upload concurrently and scale down again after the backlog clears.
+        cli([
+            "topic", "alter", topic, "--auto-partitioning-strategy", "up-and-down", "--metrics-level", "3",
+            "--auto-partitioning-max-partitions-count", "4", "--auto-partitioning-stabilization-window-seconds", "600",
+            "--auto-partitioning-up-utilization-percent", "85", "--auto-partitioning-down-utilization-percent", "25",
+        ])
+        # Requesting more partitions than the configured maximum must leave the policy intact.
+        rejected = cli(["topic", "alter", topic, "--partitions-count", "5"], check_exit_code=False)
+        assert rejected.exit_code != 0 and "Max active partitions" in rejected.stderr, rejected
+        summary = set(cli(["scheme", "describe", topic]).stdout.splitlines())
+        assert {"Strategy: up-and-down", "MinActivePartitions: 1", "MaxActivePartitions: 4", "MetricsLevel: 3"} <= summary
+        assert {"StabilizationWindowSeconds: 600", "UpUtilizationPercent: 85", "DownUtilizationPercent: 25"} <= summary
+
+        # A legacy gateway sends a tab-separated stream with no trailing delimiter or producer ID.
+        readings = tmp_path / "readings.tsv"
+        readings.write_bytes(b"22 C\t19 C")
+        with readings.open("rb") as stream:
+            cli(["topic", "write", topic, "--delimiter", r"\t"], stdin=stream)
+        replay = cli([
+            "topic", "read", topic, "--partitions", "0", "--start-offset", "2", "--limit", "2",
+            "--format", "json-array", "--metadata-fields", "body,producer_id,seq_no",
+        ])
+        first, second = json.loads(replay.stdout)
+        producer = first["producer_id"]
+        assert producer and producer != "gateway"
+        assert first == {"body": "22 C", "producer_id": producer, "seq_no": 1}
+        assert second == {"body": "19 C", "producer_id": producer, "seq_no": 2}
 
 
 class TestSqsWorkload(BaseCliTestWithDatabase):

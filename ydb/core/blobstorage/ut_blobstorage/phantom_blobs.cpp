@@ -1270,6 +1270,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             if (mode == EFullSyncMode::OlderPeer) {
                 record.ClearSessionAttempt();
                 record.ClearSessionAction();
+                record.ClearLostDataRecovery();
             }
             Env.Runtime->Send(std::move(open), Service.NodeId());
         }
@@ -2027,11 +2028,13 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT(t.Env.Runtime->GetActor(t.Job));
         };
         const auto provider = VDiskIDFromVDiskID(t.OpeningRequest.GetTargetVDiskID());
+        std::set<ui64> epochs;
         auto writeBlock = [&](ui32 generation) {
             t.Env.WithQueueId(provider, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
                 const auto res = t.Env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
                     queue, 1, generation, provider, TInstant::Max());
                 UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::OK);
+                epochs.insert(res->Record.GetRecoveryEpoch());
             });
         };
         waitForExpiry(worker);
@@ -2069,6 +2072,8 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             page = t.DataPage(NKikimrBlobStorage::UnorderedData, cookie);
         }
         UNIT_ASSERT_C(foundUpdatedBlock, "Replacement snapshot skipped the prefix delivered by the expired worker");
+        writeBlock(4);
+        UNIT_ASSERT_VALUES_EQUAL_C(epochs.size(), 3, "Every replacement snapshot must change the RecoveryEpoch");
         t.FinishFullSync(std::move(page));
         foundUpdatedBlock = false;
         auto next = t.TakeIncremental(t.Job.NodeId());

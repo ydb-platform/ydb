@@ -524,7 +524,9 @@ public:
         } else {
             Y_ENSURE(buf.Current() == NYson::NDetail::DoubleMarker);
             buf.Next();
-            val = FixedToDatum<T>(buf.NextDouble());
+            double value;
+            buf.ReadMany(&value, sizeof(value));
+            val = FixedToDatum<T>(value);
         }
         return NUdf::TBlockItem(val);
     }

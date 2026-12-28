@@ -57,7 +57,7 @@ public:
             [computeActorId = ComputeActorId_, inputIndex = InputIndex_, actorSystem = TActivationContext::ActorSystem(), selfId = SelfId()](
                 const NThreading::TFuture<TGenericCredentials>& future) {
                 try {
-                    actorSystem->Send(selfId, new TEvGotCredentials(ExtractFromConstFuture(future)));
+                    actorSystem->Send(selfId, NActors::NewEvent<TEvGotCredentials>(ExtractFromConstFuture(future)));
                 } catch (std::exception& ex) {
                     // GetAuthInfoAsync handles retries internally
                     NConnector::NApi::TError error;
@@ -225,18 +225,18 @@ private:
     }
 
     void NotifyComputeActorWithData() {
-        Send(ComputeActorId_, new TEvNewAsyncInputDataArrived(InputIndex_));
+        Send(ComputeActorId_, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex_));
     }
 
     static void NotifyComputeActorWithError(
         TActorSystem* actorSystem, NActors::TActorId computeActorId, ui64 inputIndex, const NConnector::NApi::TError& error) {
-        actorSystem->Send(
-            computeActorId, new TEvAsyncInputError(inputIndex, NConnector::ErrorToIssues(error), NConnector::ErrorToDqStatus(error)));
+        actorSystem->Send(computeActorId,
+            NActors::NewEvent<TEvAsyncInputError>(inputIndex, NConnector::ErrorToIssues(error), NConnector::ErrorToDqStatus(error)));
         return;
     }
 
     static void NotifyComputeActorWithIssue(TActorSystem* actorSystem, NActors::TActorId computeActorId, ui64 inputIndex, TIssue issue) {
-        actorSystem->Send(computeActorId, new TEvAsyncInputError(inputIndex, TIssues{ std::move(issue) },
+        actorSystem->Send(computeActorId, NActors::NewEvent<TEvAsyncInputError>(inputIndex, TIssues{ std::move(issue) },
                                               NDqProto::StatusIds::StatusCode::StatusIds_StatusCode_INTERNAL_ERROR));
         return;
     }

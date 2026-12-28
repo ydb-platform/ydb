@@ -12,10 +12,9 @@ void TWriteAction::DoSendWriteBlobRequest(const TString& data, const TUnifiedBlo
     auto awsRequest = Aws::S3::Model::PutObjectRequest().WithKey(TObjectKey(GetStorageId()).Make(blobId.GetLogoBlobId()));
 
     TString moveData = data;
-    auto request = std::make_unique<NWrappers::NExternalStorage::TEvPutObjectRequest>(awsRequest, std::move(moveData));
-    auto hRequest = std::make_unique<IEventHandle>(NActors::TActorId(), TActorContext::AsActorContext().SelfID, request.release());
-    TAutoPtr<TEventHandle<NWrappers::NExternalStorage::TEvPutObjectRequest>> evPtr(
-        (TEventHandle<NWrappers::NExternalStorage::TEvPutObjectRequest>*)hRequest.release());
+    auto evPtr = IEventHandle::Downcast<NWrappers::NExternalStorage::TEvPutObjectRequest>(
+        IEventHandle::Create(NActors::TActorId(), TActorContext::AsActorContext().SelfID,
+            NActors::NewEvent<NWrappers::NExternalStorage::TEvPutObjectRequest>(awsRequest, std::move(moveData))));
     ExternalStorageOperator->Execute(evPtr);
 }
 

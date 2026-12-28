@@ -12,9 +12,9 @@ LICENSE(
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(1.5.7)
+VERSION(1.6.0)
 
-ORIGINAL_SOURCE(https://github.com/facebook/zstd/archive/v1.5.7.tar.gz)
+ORIGINAL_SOURCE(https://github.com/facebook/zstd/archive/v1.6.0.tar.gz)
 
 PEERDIR(
     contrib/libs/xxhash

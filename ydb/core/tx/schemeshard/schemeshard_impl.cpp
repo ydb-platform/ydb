@@ -373,9 +373,8 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     domainPtr->UpdateSecurityState(LoginProvider.GetSecurityState());
 
     TTabletId sysViewProcessorId = domainPtr->GetTenantSysViewProcessorID();
-    auto evInit = MakeHolder<NSysView::TEvSysView::TEvInitPartitionStatsCollector>(
-        GetDomainKey(subDomainPathId), sysViewProcessorId ? sysViewProcessorId.GetValue() : 0);
-    Send(SysPartitionStatsCollector, evInit.Release());
+    Send(SysPartitionStatsCollector, NActors::NewEvent<NSysView::TEvSysView::TEvInitPartitionStatsCollector>(
+        GetDomainKey(subDomainPathId), sysViewProcessorId ? sysViewProcessorId.GetValue() : 0));
 
     Execute(CreateTxInitPopulator(std::move(opts.DelayPublications)), ctx);
 
@@ -420,7 +419,7 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
 
     StartStopShred();
 
-    ctx.Send(TxAllocatorClient, MakeHolder<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
+    ctx.Send(TxAllocatorClient, NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
 
     // Start local index migration if feature flag is enabled
     // This ensures migration starts even if we don't receive a new TEvAllocateResult
@@ -635,7 +634,7 @@ TTxId TSchemeShard::GetCachedTxId(const TActorContext &ctx) {
     }
 
     if (CachedTxIds.size() == InitiateCachedTxIdsCount / 3) {
-        ctx.Send(TxAllocatorClient, MakeHolder<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
+        ctx.Send(TxAllocatorClient, NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
     }
 
     return txId;
@@ -2893,14 +2892,6 @@ void TSchemeShard::PersistSubDomainSchemeQuotas(NIceDb::TNiceDb& db, const TPath
 void TSchemeShard::PersistRemoveSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId) {
     Y_ABORT_UNLESS(IsLocalId(pathId));
 
-    db.Table<Schema::DatabaseFreezes>().Key(pathId.LocalPathId).Delete();
-    DatabaseFreezeStates.erase(pathId);
-    DatabaseFreezeProgress.erase(pathId);
-    if (const auto worker = DatabaseFreezeWorkers.find(pathId); worker != DatabaseFreezeWorkers.end()) {
-        Send(worker->second, new TEvents::TEvPoisonPill);
-        DatabaseFreezeWorkers.erase(worker);
-    }
-
     auto it = SubDomains.find(pathId);
     if (it != SubDomains.end()) {
         TSubDomainInfo::TPtr subDomain = it->second;
@@ -4252,7 +4243,7 @@ void TSchemeShard::ResumeStreamingQueriesOperations(const TVector<TPathId>& ids)
         Y_ABORT_UNLESS(streamingQuery->OperationOwnerActorId);
 
         const auto path = TPath::Init(id, this);
-        auto ev = MakeHolder<NMetadata::NProvider::TEvTrackOperationCompletion>();
+        auto ev = THolder(NActors::NewEvent<NMetadata::NProvider::TEvTrackOperationCompletion>());
         ev->SetTypeId("STREAMING_QUERY");
         ev->SetPathId(id);
         ev->SetRequestGeneration(Generation());
@@ -5010,8 +5001,7 @@ void TSchemeShard::PersistColumnTableRemove(NIceDb::TNiceDb& db, TPathId pathId,
     ColumnTables.Drop(pathId);
     ReleaseOwnDbRef(pathId);
 
-    auto ev = MakeHolder<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, NActors::NewEvent<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId));
 }
 
 void TSchemeShard::PersistColumnTableAlter(NIceDb::TNiceDb& db, TPathId pathId, const TColumnTableInfo& tableInfo) {
@@ -5368,8 +5358,7 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
 
     Tables.erase(pathId);
 
-    auto ev = MakeHolder<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, NActors::NewEvent<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId));
 }
 
 void TSchemeShard::PersistRemoveTableIndex(NIceDb::TNiceDb &db, TPathId pathId)
@@ -6117,11 +6106,7 @@ void TSchemeShard::DefaultSignalTabletActive(const TActorContext &ctx) {
 }
 
 void TSchemeShard::Cleanup(const TActorContext &ctx) {
-    for (const auto& [_, worker] : DatabaseFreezeWorkers) {
-        ctx.Send(worker, new TEvents::TEvPoisonPill);
-    }
-    DatabaseFreezeWorkers.clear();
-    DatabaseFreezeProgress.clear();
+    Y_UNUSED(ctx);
 }
 
 void TSchemeShard::Enqueue(STFUNC_SIG) {
@@ -6283,8 +6268,6 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
-        HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
-        HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -8155,7 +8138,7 @@ void TSchemeShard::Handle(TEvDataShard::TEvMigrateSchemeShardResponse::TPtr &ev,
 }
 
 void TSchemeShard::ScheduleConditionalEraseRun(const TActorContext& ctx) {
-    ctx.Schedule(TDuration::Minutes(1), new TEvPrivate::TEvRunConditionalErase());
+    ctx.Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvPrivate::TEvRunConditionalErase>());
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvRunConditionalErase::TPtr& ev, const TActorContext& ctx) {
@@ -8261,7 +8244,7 @@ void TSchemeShard::Handle(TEvDataShard::TEvConditionalEraseRowsResponse::TPtr& e
 
             // for the new batch schedule end of time event
             if (PendingCondEraseResponsesStartTime == now) {
-                ctx.Schedule(CondEraseResponseBatchMaxTime, new TEvPrivate::TEvFlushConditionalEraseBatch(PendingCondEraseResponsesStartTime));
+                ctx.Schedule(CondEraseResponseBatchMaxTime, NActors::NewEvent<TEvPrivate::TEvFlushConditionalEraseBatch>(PendingCondEraseResponsesStartTime));
             }
         }
     } else {
@@ -8272,7 +8255,7 @@ void TSchemeShard::Handle(TEvDataShard::TEvConditionalEraseRowsResponse::TPtr& e
 }
 
 void TSchemeShard::ScheduleServerlessStorageBilling(const TActorContext &ctx) {
-    ctx.Send(SelfId(), new TEvPrivate::TEvServerlessStorageBilling());
+    ctx.Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvServerlessStorageBilling>());
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvServerlessStorageBilling::TPtr &, const TActorContext &ctx) {
@@ -8895,9 +8878,9 @@ void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>&
     }
 
     auto path = TPath::Init(pathId, this);
-    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 }
 
 void TSchemeShard::SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo) {
@@ -8918,9 +8901,9 @@ void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, T
     }
 
     auto path = TPath::Init(pathId, this);
-    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 
     tableInfo->SetPartitioning(std::move(newPartitioning));
 
@@ -8937,9 +8920,9 @@ void TSchemeShard::MovePartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, 
         );
     }
     auto path = TPath::Init(pathId, this);
-    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 
     if (!tableInfo->IsBackup) {
         const auto& partitionStats = tableInfo->GetStats().PartitionStats;
@@ -8969,9 +8952,9 @@ void TSchemeShard::CopyPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, 
         );
     }
     auto path = TPath::Init(pathId, this);
-    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 
     if (!tableInfo->IsBackup) {
         for (const auto& shardIdx : tableInfo->GetPartitionStore() | std::views::keys) {
@@ -9025,9 +9008,9 @@ void TSchemeShard::ApplySplitMerge(
         );
     }
     auto path = TPath::Init(pathId, this);
-    auto ev = MakeHolder<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 }
 
 void TSchemeShard::OnShardRemoved(const TShardIdx& shardIdx) {
@@ -9093,7 +9076,7 @@ bool TSchemeShard::ReadSysValue(NIceDb::TNiceDb &db, ui64 sysTag, ui64 &value, u
 void TSchemeShard::SubscribeConsoleConfigs(const TActorContext &ctx) {
     ctx.Send(
         NConsole::MakeConfigsDispatcherID(ctx.SelfID.NodeId()),
-        new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({
+        NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(std::initializer_list<ui32>{
             (ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem,
             (ui32)NKikimrConsole::TConfigItem::CompactionConfigItem,
             (ui32)NKikimrConsole::TConfigItem::SchemeShardConfigItem,
@@ -9102,7 +9085,7 @@ void TSchemeShard::SubscribeConsoleConfigs(const TActorContext &ctx) {
         }),
         IEventHandle::FlagTrackDelivery
     );
-    ctx.Schedule(TDuration::Seconds(15), new TEvPrivate::TEvConsoleConfigsTimeout);
+    ctx.Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvPrivate::TEvConsoleConfigsTimeout>());
 }
 
 void TSchemeShard::Handle(TEvPrivate::TEvConsoleConfigsTimeout::TPtr&, const TActorContext& ctx) {
@@ -9888,7 +9871,7 @@ void TSchemeShard::Handle(TEvPrivate::TEvSendBaseStatsToSA::TPtr&, const TActorC
         {"intervalSeconds", delta},
         {"schemeshard", TabletID()},
     );
-    ctx.Schedule(delta, new TEvPrivate::TEvSendBaseStatsToSA());
+    ctx.Schedule(delta, NActors::NewEvent<TEvPrivate::TEvSendBaseStatsToSA>());
 }
 
 void TSchemeShard::InitializeStatistics(const TActorContext& ctx) {
@@ -9897,7 +9880,7 @@ void TSchemeShard::InitializeStatistics(const TActorContext& ctx) {
     // but if we tried to send the statistics right away, info for all paths would probably
     // be incomplete.
     const auto initialDelay = AppData()->StatisticsConfig.GetBaseStatsSendInitialDelaySeconds();
-    ctx.Schedule(TDuration::Seconds(initialDelay), new TEvPrivate::TEvSendBaseStatsToSA());
+    ctx.Schedule(TDuration::Seconds(initialDelay), NActors::NewEvent<TEvPrivate::TEvSendBaseStatsToSA>());
 }
 
 void TSchemeShard::ResolveSA() {
@@ -9914,7 +9897,7 @@ void TSchemeShard::ResolveSA() {
         entry.RequestType = TNavigate::TEntry::ERequestType::ByTableId;
         entry.RedirectRequired = false;
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.release()));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(navigate.release())));
     } else {
         StatisticsAggregatorId = subDomainInfo->GetTenantStatisticsAggregatorID();
         YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "ResolveSA()",

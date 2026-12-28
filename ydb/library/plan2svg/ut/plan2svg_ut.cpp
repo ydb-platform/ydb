@@ -210,6 +210,31 @@ Y_UNIT_TEST_SUITE(TPlan2SvgStageNodes) {
         return viz.PrintSvg();
     }
 
+    Y_UNIT_TEST(ColumnShardScanPanel) {
+        const auto svg = RenderStage(StagePlan(R"(
+            "PhysicalStageId":7,
+            "CsScanStats":{"SourcesCount":4,"ActiveTimeUs":20,"WaitTimeUs":0,
+                "RequestedMemoryBytes":{"Count":1,"Sum":0,"Min":0,"Max":0},
+                "Metasteps":[{"Name":"FETCH_PROJECTION_COLUMNS","Calls":3,"ActiveTimeUs":20,"WaitTimeUs":0,
+                    "Steps":[{"Name":"ASSEMBLER::LAST","Calls":3,"ActiveTimeUs":20,"WaitTimeUs":0,
+                        "Details":{"TotalInputBytes":90,"Columns":[
+                            {"Column":"a<&b","Codec":"ZSTD","Encoding":"PLAIN",
+                             "InputBytes":{"Count":3,"Sum":90,"Min":10,"Max":60}}]}}]}]})"));
+        AssertWellFormed(svg, "ColumnShard scan");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "ColumnShard Stage 7");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "3 / 4");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "FETCH_PROJECTION_COLUMNS");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "ASSEMBLER::LAST");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "a&lt;&amp;b");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "ZSTD");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "PLAIN");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "Requested memory");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "Total 0B  Min 0B  Avg 0B  Max 0B  Count 1");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "<span>90B</span><span>10B</span><span>30B</span><span>60B</span>");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "—");
+        UNIT_ASSERT(!RenderStage(StagePlan(R"("CsScanStats":{})")).Contains("data-cs-panel"));
+    }
+
     size_t CountAreas(const TString& svg) {
         size_t count = 0;
         for (size_t pos = svg.find(AreaEnd()); pos != TString::npos; pos = svg.find(AreaEnd(), pos + 1)) {
@@ -445,6 +470,30 @@ Y_UNIT_TEST_SUITE(TPlan2SvgLoad) {
         viz.LoadPlans(TString(R"({"queries":[{"Plan":{"Node Type":"Query","Plans":[{"Node Type":"ResultSet"}]}}]})"));
         UNIT_ASSERT_VALUES_EQUAL(viz.Plans.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->NodeType, "ResultSet");
+    }
+
+    Y_UNIT_TEST(PeakMemoryBarAndCurrentMemoryTimeline) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","Plans":[{"Node Type":"Stage","PlanNodeId":1,"Stats":{"Tasks":2,
+                "MaxMemoryUsage":{"Count":2,"Sum":12582912,"Min":4194304,"Max":8388608},
+                "MemoryUsageMB":{"Count":2,"Sum":3,"Min":1,"Max":2,"History":[0,8,1,3]}}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 12.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 100%, ∑12.00MB, 4.00MB | 6.00MB | 8.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Max MEM 8.00MB</title>"), svg);
+    }
+
+    Y_UNIT_TEST(LegacyPeakHistoryDoesNotDrawCurrentUsage) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","Plans":[{"Node Type":"Stage","PlanNodeId":1,"Stats":{"Tasks":1,
+                "MaxMemoryUsage":{"Count":1,"Sum":4194304,"History":[0,1048576,1,4194304]}}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 100%, 4.00MB</title>"), svg);
+        UNIT_ASSERT_C(!svg.Contains("<title>Max MEM "), svg);
     }
 
     Y_UNIT_TEST(SimplifiedSelectsSimplifiedPlan) {

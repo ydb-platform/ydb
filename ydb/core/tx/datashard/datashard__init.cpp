@@ -61,10 +61,6 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
 
     try {
         Self->State = TShardState::Unknown;
-        Self->DatabaseFreeze.Clear();
-        Self->DatabaseFreeze.SetStage(NKikimrTxDataShard::TDatabaseFreezeState::OPEN);
-        Self->DatabaseFreezeAcceptedTxIds.clear();
-        Self->DatabaseFreezeLocalWrites = 0;
         Self->LastLocalTid = Schema::MinLocalTid;
         Self->LastLoanTableTid = 0;
         Self->NextSeqno = 1;
@@ -156,6 +152,11 @@ bool TDataShard::TTxInitRestored::Execute(TTransactionContext& txc, const TActor
         if (wasEmpty && Self->TransQueue.GetPlan().size()) {
             Self->Pipeline.AddCandidateUnit(EExecutionUnitKind::PlanQueue);
         }
+    }
+
+    if (Self->SubDomainSpaceReasons) {
+        NIceDb::TNiceDb db(txc.DB);
+        Self->PersistSys(db, Schema::Sys_SubDomainSpaceReasonsGeneration, Self->Generation());
     }
 
     InMemoryStateActorStarted = Self->StartInMemoryStateActor();
@@ -371,19 +372,6 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
 
     // Reads from Sys table
     LOAD_SYS_UI64(db, Schema::Sys_State, Self->State);
-    {
-        TString data;
-        LOAD_SYS_BYTES(db, Schema::Sys_DatabaseFreeze, data);
-        if (data) {
-            Y_ENSURE(Self->DatabaseFreeze.ParseFromString(data),
-                "Cannot parse Sys_DatabaseFreeze"
-                << ": tabletId# " << Self->TabletID()
-                << " bytes# " << data.size());
-            for (const auto txId : Self->DatabaseFreeze.GetAcceptedTxIds()) {
-                Self->DatabaseFreezeAcceptedTxIds.insert(txId);
-            }
-        }
-    }
     LOAD_SYS_UI64(db, Schema::Sys_LastLocalTid, Self->LastLocalTid);
     LOAD_SYS_UI64(db, Schema::Sys_LastLoanTableTid, Self->LastLoanTableTid);
     LOAD_SYS_UI64(db, Schema::Sys_NextSeqno, Self->NextSeqno);
@@ -407,6 +395,14 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         Self->SubDomainPathId.emplace(subDomainOwnerId, subDomainLocalPathId);
     }
     LOAD_SYS_BOOL(db, Schema::Sys_SubDomainOutOfSpace, Self->SubDomainOutOfSpace);
+    if (Self->SubDomainOutOfSpace) {
+        // An intervening generation running older code can change just the boolean.
+        ui32 generation = 0;
+        LOAD_SYS_UI64(db, Schema::Sys_SubDomainSpaceReasonsGeneration, generation);
+        if (generation == Self->Generation() - 1) {
+            LOAD_SYS_UI64(db, Schema::Sys_SubDomainSpaceReasons, Self->SubDomainSpaceReasons);
+        }
+    }
 
     {
         ui64 subDomainTablesMetricsLevel = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;

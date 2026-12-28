@@ -1,0 +1,15 @@
+(
+(let head (AsStruct '('c (Int32 '1))))
+(let tail (AsStruct '('c (Int32 '2))))
+(let data (AsList head tail))
+
+(let rowType (TypeOf (EvaluateExpr head)))
+(let filterSpec '('('begin (Void)) '('end (Int32 '0)) '('sortSpec (Void))))
+(let filter (WinFilter filterSpec rowType (lambda '(row) (== (Member row 'c) (Int32 '2)))))
+(let result (CalcOverWindow data '() (Void) '(filter)))
+
+(let res_sink (DataSink 'result))
+(let world (Write! world res_sink (Key) result '('('type))))
+(let world (Commit! world res_sink))
+(return world)
+)

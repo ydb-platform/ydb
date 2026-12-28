@@ -6,6 +6,7 @@
 
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -39,11 +40,14 @@ struct TSchemaRoundRequest {
     TVector<TKnown> Known;
     TVector<TString> Paths; // from ISchemaObserver::PathsToCheck(); empty = whole scope
     TString SourceDatabase;
+    TString SourceDatabaseIdentity; // stored on the first round that saw it (".sys:" prefix: of <db>/.sys); empty: not checked
+    TMap<TString, TString> SourceRootIdentities; // by source root, those with a plan step
     TDuration RequestTimeout = TDuration::Seconds(30);
     // The version stored after the last walk, and whether the walk must run whatever the version says.
     std::optional<ui64> KnownVersion;
     bool WalkDue = true;
     bool VersionWalkAllowed = true; // false: a changed version alone does not walk yet
+    bool VerifyOnly = false; // only the stored identities are checked: nothing is listed or applied
     ui32 MaxInflight = 32;
     ui32 MaxScanChecks = 64; // a round checks at most this many scans; the rest wait for later rounds
     // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).

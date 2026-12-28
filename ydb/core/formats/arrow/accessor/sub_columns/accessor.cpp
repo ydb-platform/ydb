@@ -147,7 +147,7 @@ std::vector<NSubColumns::TSplittedJsonPath> BuildResolvedPathsByIndex(const NSub
     result.reserve(stats.GetColumnsCount());
     for (ui32 index = 0; index < stats.GetColumnsCount(); ++index) {
         const auto path = stats.GetColumnName(index);
-        auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
+        auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
         YDB_LOG_VERIFY_OR_THROW(parsedResult.IsSuccess(),
             {"error", parsedResult.GetErrorMessage()},
             {"path", path});

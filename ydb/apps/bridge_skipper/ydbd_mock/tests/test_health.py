@@ -61,12 +61,16 @@ class MinimalStyleTest(HealthCase):
 
     async def test_override_beats_the_computed_verdict(self):
         c = await self.make()
-        inst = c.inst("pile1")
-        inst.node_faults[0].self_check = "MAINTENANCE_REQUIRED"
-        inst.node_faults[0].blame_storage = {"pile2"}
-        result = self.build(c)
-        self.assertEqual(result.self_check_result, ydb_monitoring_pb2.SelfCheck.MAINTENANCE_REQUIRED)
-        self.assertEqual(len(result.issue_log), 1)
+        faults = c.inst("pile1").node_faults[0]
+        faults.blame_storage = {"pile2"}
+        computed = self.build(c)
+        self.assertEqual(computed.self_check_result, ydb_monitoring_pb2.SelfCheck.MAINTENANCE_REQUIRED)
+        self.assertEqual(len(computed.issue_log), 1)
+
+        faults.self_check = "GOOD"
+        overridden = self.build(c)
+        self.assertEqual(overridden.self_check_result, ydb_monitoring_pb2.SelfCheck.GOOD)
+        self.assertEqual(overridden.issue_log, computed.issue_log)
 
 
 class AutomaticBlameTest(HealthCase):
@@ -150,7 +154,8 @@ class AutomaticBlameTest(HealthCase):
         result = self.build(c)
         piles = [i for i in result.issue_log if i.type.startswith("PILE_")]
         self.assertEqual(len(piles), 3)
-        self.assertEqual([i.type for i in piles], ["PILE_STATE_STORAGE", "PILE_SCHEME_BOARD", "PILE_BOARD"])
+        expected_types = ["PILE_STATE_STORAGE", "PILE_SCHEME_BOARD", "PILE_BOARD"]
+        self.assertEqual([i.type for i in piles], expected_types)
         for issue in piles:
             self.assertEqual((issue.status, issue.message, issue.location.compute.state_storage.pile.name),
                              (Flag.RED, "There is not enough functional rings", "pile2"))
@@ -166,6 +171,7 @@ class AutomaticBlameTest(HealthCase):
         await inst.heartbeat_once()
         result = self.build(c)
         piles = [i for i in result.issue_log if i.type.startswith("PILE_")]
+        self.assertCountEqual([i.type for i in piles], expected_types)
         self.assertEqual([(i.status, i.message, i.location.compute.state_storage.pile.name) for i in piles],
                          [(Flag.BLUE, "One ring has unavailable replicas", "pile2")] * 3)
         self.assertEqual(result.self_check_result, ydb_monitoring_pb2.SelfCheck.DEGRADED)

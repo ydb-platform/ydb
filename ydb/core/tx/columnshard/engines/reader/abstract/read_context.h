@@ -59,6 +59,8 @@ private:
     YDB_READONLY_DEF(std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>, DataAccessorsManager);
     YDB_READONLY_DEF(std::shared_ptr<NColumnFetching::TColumnDataManager>, ColumnDataManager);
     const NColumnShard::TConcreteScanCounters Counters;
+    // Only the scan actor merges completed work that produced no batch of its own.
+    std::optional<NColumnShard::TScanStats> PendingStats;
     TReadMetadataBase::TConstPtr ReadMetadata;
     NResourceBroker::NSubscribe::TTaskContext ResourcesTaskContext;
     const ui64 ScanId;
@@ -146,6 +148,9 @@ public:
     const NColumnShard::TConcreteScanCounters& GetCounters() const {
         return Counters;
     }
+
+    void AddPendingStats(NColumnShard::TScanStats&& stats);
+    std::optional<NColumnShard::TScanStats> ExtractPendingStats();
 
     const NResourceBroker::NSubscribe::TTaskContext& GetResourcesTaskContext() const {
         return ResourcesTaskContext;

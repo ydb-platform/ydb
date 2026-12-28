@@ -118,7 +118,7 @@ void TMirrorer::Bootstrap(const TActorContext& ctx) {
     Become(&TThis::StateInitConsumer);
 
     StartInit(ctx);
-    ctx.Schedule(UPDATE_COUNTERS_INTERVAL, new TEvPQ::TEvUpdateCounters);
+    ctx.Schedule(UPDATE_COUNTERS_INTERVAL, NActors::NewEvent<TEvPQ::TEvUpdateCounters>());
 
     if (AppData(ctx)->Counters) {
         auto counters = AppData(ctx)->Counters;
@@ -152,7 +152,7 @@ void TMirrorer::StartInit(const TActorContext& ctx) {
     if (auto initializer = std::exchange(CredentialsInitializer, {})) {
         ctx.Send(initializer, new TEvents::TEvPoisonPill());
     }
-    ctx.Send(SelfId(), new TEvPQ::TEvInitCredentials, 0, CredentialsGeneration);
+    ctx.Send(SelfId(), NActors::NewEvent<TEvPQ::TEvInitCredentials>(), 0, CredentialsGeneration);
 }
 
 void TMirrorer::Handle(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx) {
@@ -236,14 +236,14 @@ void TMirrorer::ProcessError(const TActorContext& ctx, const TString& msg, const
     ProcessError(ctx, msg);
 
     if (response.HasPartitionResponse()) {
-        bool isWriteRequest = response.GetPartitionResponse().HasCookie() && response.GetPartitionResponse().GetCookie() == EEventCookie::WRITE_REQUEST_COOKIE;
+        bool isWriteRequest = response.GetPartitionResponse().HasCookie() && response.GetPartitionResponse().GetCookie() == WRITE_REQUEST_COOKIE;
         if (isWriteRequest) {
             ScheduleWithIncreasingTimeout<TEvPQ::TEvRetryWrite>(SelfId(), WriteRetryTimeout, WRITE_RETRY_TIMEOUT_MAX, ctx);
         }
     }
 }
 
-void TMirrorer::AfterSuccesWrite(const TActorContext& ctx) {
+void TMirrorer::AfterSuccesWrite() {
     PQ_ENSURE(WriteInFlight.empty());
     PQ_ENSURE(WriteRequestInFlight);
     LOG_I(
@@ -255,11 +255,9 @@ void TMirrorer::AfterSuccesWrite(const TActorContext& ctx) {
     );
 
     WriteRequestInFlight.reset();
-    Send(SelfId(), new TEvents::TEvWakeup());
+    Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
 
     WriteRetryTimeout = WRITE_RETRY_TIMEOUT_START;
-
-    TryUpdateWriteTimetsamp(ctx);
 }
 
 void TMirrorer::ProcessWriteResponse(
@@ -301,7 +299,7 @@ void TMirrorer::ProcessWriteResponse(
     }
 
     deferredCommit.Commit();
-    AfterSuccesWrite(ctx);
+    AfterSuccesWrite();
 }
 
 void TMirrorer::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext& ctx) {
@@ -314,34 +312,18 @@ void TMirrorer::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext&
         ProcessError(ctx, response.GetErrorReason(), response);
         return;
     }
-    if (response.HasPartitionResponse()) {
-        const auto& partitionResponse = response.GetPartitionResponse();
-        switch(partitionResponse.GetCookie()) {
-            case EEventCookie::WRITE_REQUEST_COOKIE: {
-                ProcessWriteResponse(ctx, partitionResponse);
-                return;
-            }
-            case EEventCookie::UPDATE_WRITE_TIMESTAMP: {
-                LOG_D(
-                    "Got response to update write timestamp",
-                    {"request", partitionResponse}
-                );
-                return;
-            }
-            default: {
-                ProcessError(ctx, TStringBuilder() << "unexpected partition response: " << response);
-                return;
-            }
-        }
+    if (response.HasPartitionResponse() && response.GetPartitionResponse().GetCookie() == WRITE_REQUEST_COOKIE) {
+        ProcessWriteResponse(ctx, response.GetPartitionResponse());
+        return;
     }
     ProcessError(ctx, TStringBuilder() << "unexpected response: " << response);
 }
 
 void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorContext& ctx) {
-    ctx.Schedule(UPDATE_COUNTERS_INTERVAL, new TEvPQ::TEvUpdateCounters);
+    ctx.Schedule(UPDATE_COUNTERS_INTERVAL, NActors::NewEvent<TEvPQ::TEvUpdateCounters>());
     // Observe runtime flag changes even when the source sends no new messages.
     TryToSendReplicationData(ctx);
-    ctx.Send(PartitionActor, new TEvPQ::TEvMirrorerCounters(Counters));
+    ctx.Send(PartitionActor, NActors::NewEvent<TEvPQ::TEvMirrorerCounters>(Counters));
     Counters.Cumulative().ResetCounters();
     Counters.Percentile().ResetCounters();
 
@@ -588,7 +570,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         return;
     }
 
-    auto event = MakeHolder<TEvPQ::TEvReplicationData>();
+    auto event = THolder(NActors::NewEvent<TEvPQ::TEvReplicationData>());
     for (const auto& [consumer, offset] : offsetsByConsumersToSend) {
         (event->OffsetsByConsumers)[consumer] = offset;
 
@@ -664,8 +646,8 @@ void TMirrorer::HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TPtr& ev,
     CredentialsRequestInFlight = false;
     if (ev->Get()->Error) {
         ProcessError(ctx, TStringBuilder() << "cannot initialize credentials provider: " << ev->Get()->Error.value());
-        ctx.Schedule(ConsumerInitInterval, std::make_unique<IEventHandle>(
-            SelfId(), SelfId(), new TEvPQ::TEvInitCredentials(), 0, CredentialsGeneration
+        ctx.Schedule(ConsumerInitInterval, IEventHandle::CreateUnique(
+            SelfId(), SelfId(), NActors::NewEvent<TEvPQ::TEvInitCredentials>(), 0, CredentialsGeneration
         ));
         ConsumerInitInterval = Min(ConsumerInitInterval * 2, CONSUMER_INIT_INTERVAL_MAX);
         return;
@@ -759,7 +741,7 @@ void TMirrorer::CreateConsumer(TEvPQ::TEvCreateConsumer::TPtr& ev, const TActorC
         {"created", ReadSession->GetSessionId()}
     );
 
-    Send(SelfId(), new TEvents::TEvWakeup());
+    Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
     Become(&TThis::StateWork);
 }
 
@@ -779,53 +761,6 @@ static TDuration GetRewindCommitDelay(const TActorContext& ctx) {
         return DEFAULT_REWIND_COMMIT_OFFSET_DELAY;
     }
     return TDuration::Seconds(mirrorConfig.GetRewindCommitDelaySeconds());
-}
-
-enum class EStaleReadStatus {
-    Unknown,
-    ForceDelay,    // postpone decision
-    NonStale,      // the reading session has some data
-    HasUnreadData, // the reading session hasn't reached the end of the topic yet.
-    CommitLag,     // all data has been read, but the commit is missing
-    AllCommitted,  // all data has been read and commited offset points to the end of topic
-};
-
-static EStaleReadStatus ReadSessionStaleStatus(const TActorContext& ctx, bool hasLastReadOffset, TInstant init, const NYdb::NTopic::TReadSessionEvent::TPartitionSessionStatusEvent* streamStatus) {
-    if (hasLastReadOffset) { /* seen some data in this read session */
-        return EStaleReadStatus::NonStale;
-    }
-    if (!streamStatus) {
-        return EStaleReadStatus::Unknown;
-    }
-    if (streamStatus->GetReadOffset() != streamStatus->GetEndOffset()) {
-        return EStaleReadStatus::HasUnreadData;
-    }
-    if (ctx.Now() - init <= GetRewindCommitDelay(ctx)) {
-        return EStaleReadStatus::ForceDelay;
-    }
-    if (streamStatus->GetCommittedOffset() < streamStatus->GetEndOffset()) {
-        return EStaleReadStatus::CommitLag;
-    }
-    return EStaleReadStatus::AllCommitted;
-}
-
-void TMirrorer::TryUpdateWriteTimetsamp(const TActorContext &ctx) {
-    // SyncWriteTime removed; mirrored topics always sync source write-time watermark.
-    if (WriteRequestInFlight || !StreamStatus) {
-        return;
-    }
-    const EStaleReadStatus staleStatus = ReadSessionStaleStatus(ctx, LastReadOffset.Defined(), LastInitStageTimestamp, StreamStatus.Get());
-    if (EndOffset != StreamStatus->GetEndOffset() && staleStatus != EStaleReadStatus::AllCommitted) {
-        return;
-    }
-    LOG_I("update write timestamp from original topic: " << StreamStatus->DebugString());
-    THolder<TEvPersQueue::TEvRequest> request = MakeHolder<TEvPersQueue::TEvRequest>();
-    auto req = request->Record.MutablePartitionRequest();
-    req->SetTopic(TopicConverter->GetClientsideName());
-    req->SetPartition(Partition);
-    req->SetCookie(UPDATE_WRITE_TIMESTAMP);
-    req->MutableCmdUpdateWriteTimestamp()->SetWriteTimeMS(StreamStatus->GetWriteTimeHighWatermark().MilliSeconds());
-    ctx.Send(TabletActorId, request.Release());
 }
 
 void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages) {
@@ -923,7 +858,7 @@ void TMirrorer::StartWaitNextReaderEvent(const TActorContext& ctx) {
             selfId = SelfId(),
             futureId=futureId
         ](const NThreading::TFuture<void>&) {
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, new TEvPQ::TEvReaderEventArrived(futureId)));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvPQ::TEvReaderEventArrived>(futureId)));
         }
     );
 
@@ -1020,8 +955,7 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
         ) {
             StreamStatus = MakeHolder<TPersQueueReadEvent::TPartitionSessionStatusEvent>(*streamStatus);
             TryRewindCommittedOffset(ctx);
-            ctx.Schedule(TDuration::Seconds(1), new TEvPQ::TEvRequestPartitionStatus);
-            TryUpdateWriteTimetsamp(ctx);
+            ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvPQ::TEvRequestPartitionStatus>());
         }
     } else if (auto* commitAck = std::get_if<TPersQueueReadEvent::TCommitOffsetAcknowledgementEvent>(&event.value())) {
         LOG_I(
@@ -1048,7 +982,7 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
         return;
     }
 
-    Send(SelfId(), new TEvents::TEvWakeup());
+    Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
     ConsumerInitInterval = CONSUMER_INIT_INTERVAL_START;
 }
 
@@ -1064,8 +998,10 @@ bool TMirrorer::TryRewindCommittedOffset(const TActorContext& ctx) {
             {"secondsSinceLastRewindCommit", (ctx.Now() - LastRewindCommitTimestamp).Seconds()}
     );
 
-    const EStaleReadStatus staleStatus = ReadSessionStaleStatus(ctx, LastReadOffset.Defined(), LastInitStageTimestamp, StreamStatus.Get());
-    if (staleStatus != EStaleReadStatus::CommitLag) {
+    // Rewind only if this session reached the end without receiving any messages.
+    if (LastReadOffset.Defined() || StreamStatus->GetReadOffset() != StreamStatus->GetEndOffset()
+            || ctx.Now() - LastInitStageTimestamp <= GetRewindCommitDelay(ctx)
+            || StreamStatus->GetCommittedOffset() >= StreamStatus->GetEndOffset()) {
         return false;
     }
     const auto now = ctx.Now();
@@ -1092,7 +1028,7 @@ bool TMirrorer::TryRewindCommittedOffset(const TActorContext& ctx) {
                 TString error = CurrentExceptionMessage();
                 status = NYdb::TStatus{NYdb::EStatus::INTERNAL_ERROR, NYdb::NIssue::TIssues({NYdb::NIssue::TIssue(std::move(error)),})};
             }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, new TEvPQ::TEvRewindCommitResult(std::move(status), newEndOffset)));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvPQ::TEvRewindCommitResult>(std::move(status), newEndOffset)));
         }
     );
 

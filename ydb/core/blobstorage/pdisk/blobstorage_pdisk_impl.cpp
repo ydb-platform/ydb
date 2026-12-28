@@ -273,7 +273,7 @@ TCheckDiskFormatResult TPDisk::ReadChunk0Format(ui8* formatSectors, const NPDisk
                     return TCheckDiskFormatResult(true, true);
                 }
                 continue;
-            } else if (isBadPresent) {
+            } else if (isBadPresent && !Cfg->ReadOnly) {
                 for (ui32 i = 0; i < ReplicationFactor; ++i) {
                     if (isBad[i]) {
                         TBuffer::TPtr buffer(BufferPool->Pop());
@@ -2130,10 +2130,17 @@ void TPDisk::UpdateCompactionArbiter() {
         CompactionAdmissionColorCached = color;
         CompactionArbiter->SetAdmissionColor(static_cast<NKikimrBlobStorage::TPDiskSpaceColor::E>(color), space, out);
     }
-    // Owner registration, removal and quota/reserve changes can alter effective
-    // headroom without changing the number of free physical chunks.
     CompactionArbiterForcedColor = GetForcedPDiskSpaceColorIcb();
-    CompactionArbiter->OnSpaceChanged(space, out);
+    // Only a change may open a round: the bids that answer it start the next cycle of the worker, so opening one on
+    // every cycle never ends while nobody has anything to compact. An owner, quota or reserve change that shows in
+    // neither the colour nor the number of free chunks waits for the next Dirty, which bidders repeat on their own.
+    const ui32 freeChunks = Keeper.GetFreeChunkCount();
+    const auto color = space.GetColor();
+    if (freeChunks != CompactionArbiterFreeChunks || color != CompactionArbiterColor) {
+        CompactionArbiterFreeChunks = freeChunks;
+        CompactionArbiterColor = color;
+        CompactionArbiter->OnSpaceChanged(space, out);
+    }
     SendCompactionArbiterOutbox(out);
 }
 
@@ -2916,13 +2923,16 @@ void TPDisk::ProcessChangeExpectedSlotCount(TChangeExpectedSlotCount& request) {
 void TPDisk::ConfigureCbs(ui32 ownerId, EGate gate, ui64 weight) {
     NSchLab::TCbs *cbs = ForsetiScheduler.GetCbs(ownerId, gate);
     if (cbs) {
-        cbs->Weight = weight;
+        cbs->Weight = Max<ui64>(weight, 1);
     }
 }
 
-void TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId) {
+std::optional<TString> TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId) {
     // TODO(cthulhu): Check OwnerRound here
-    ui64 bytesTotalWeight = cfg.LogWeight + cfg.FreshWeight + cfg.CompWeight;
+    if (auto error = cfg.Validate()) {
+        return error;
+    }
+    const ui64 bytesTotalWeight = cfg.LogWeight + cfg.FreshWeight + cfg.CompWeight;
     ConfigureCbs(ownerId, GateLog, cfg.LogWeight * cfg.BytesSchedulerWeight);
     ConfigureCbs(ownerId, GateFresh, cfg.FreshWeight * cfg.BytesSchedulerWeight);
     ConfigureCbs(ownerId, GateComp, cfg.CompWeight * cfg.BytesSchedulerWeight);
@@ -2933,7 +2943,8 @@ void TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& cfg, ui32 ownerId) 
     ConfigureCbs(ownerId, GateHugeUser, cfg.HugeWeight * bytesTotalWeight);
     ConfigureCbs(ownerId, GateSyncLog, cfg.SyncLogWeight * bytesTotalWeight);
     ConfigureCbs(ownerId, GateLow, cfg.LowReadWeight);
-    ForsetiScheduler.UpdateTotalWeight();
+    ForsetiScheduler.UpdateTotalWeight(ForsetiTimeNs);
+    return {};
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -3539,12 +3550,15 @@ void TPDisk::ProcessFastOperationsQueue() {
                 break;
             case ERequestType::RequestConfigureScheduler: {
                 const auto& cfgReq = static_cast<TConfigureScheduler&>(*req);
-                SchedulerConfigure(cfgReq.SchedulerCfg, cfgReq.OwnerId);
-                Cfg->SchedulerCfg = cfgReq.SchedulerCfg;
+                const auto error = SchedulerConfigure(cfgReq.SchedulerCfg, cfgReq.OwnerId);
+                if (!error) {
+                    Cfg->SchedulerCfg = cfgReq.SchedulerCfg;
+                }
                 if (cfgReq.Sender) {
                     Mon.YardConfigureScheduler.CountResponse();
                     PCtx->ActorSystem->Send(cfgReq.Sender,
-                        NActors::NewEvent<NPDisk::TEvConfigureSchedulerResult>(NKikimrProto::OK, TString()));
+                        NActors::NewEvent<NPDisk::TEvConfigureSchedulerResult>(
+                            error ? NKikimrProto::ERROR : NKikimrProto::OK, error.value_or(TString())));
                 }
                 break;
             }

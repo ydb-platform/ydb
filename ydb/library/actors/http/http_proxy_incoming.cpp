@@ -113,12 +113,12 @@ public:
     }
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parent) override {
-        return new IEventHandle(self, parent, new TEvents::TEvBootstrap());
+        return IEventHandle::Create(self, parent, NActors::NewEvent<TEvents::TEvBootstrap>());
     }
 
     void PassAway() override {
         if (CancelSubscriber) {
-            Send(CancelSubscriber->Sender, new TEvHttpProxy::TEvRequestCancelled(), 0, CancelSubscriber->Cookie);
+            Send(CancelSubscriber->Sender, NActors::NewEvent<TEvHttpProxy::TEvRequestCancelled>(), 0, CancelSubscriber->Cookie);
         }
         if (H2) {
             if (H2->Session && !H2->Error) {
@@ -132,7 +132,7 @@ public:
             }
             H2->StreamStates.clear();
         }
-        Send(Endpoint->Owner, new TEvHttpProxy::TEvHttpIncomingConnectionClosed(SelfId(), std::move(RecycledRequests)));
+        Send(Endpoint->Owner, NActors::NewEvent<TEvHttpProxy::TEvHttpIncomingConnectionClosed>(SelfId(), std::move(RecycledRequests)));
         TSocketImpl::Shutdown();
         TBase::PassAway();
     }
@@ -140,7 +140,7 @@ public:
 protected:
     void Bootstrap() {
         InactivityTimer.Reset();
-        Schedule(Endpoint->InactivityTimeout, InactivityEvent = new TEvPollerReady(nullptr, false, false));
+        Schedule(Endpoint->InactivityTimeout, InactivityEvent = NActors::NewEvent<TEvPollerReady>(nullptr, false, false));
         YDB_LOG_DEBUG("Incoming connection opened",
             {"socket", TSocketImpl::GetRawSocket()},
             {"address", Address});
@@ -187,7 +187,7 @@ protected:
             }
         }
         Become(&TIncomingConnectionActor::StateConnected);
-        Send(SelfId(), new TEvPollerReady(nullptr, true, true));
+        Send(SelfId(), NActors::NewEvent<TEvPollerReady>(nullptr, true, true));
     }
 
     void ExtractClientCertificate() {
@@ -285,7 +285,7 @@ protected:
         CurrentRequest->Advance(DetectionSize);
         Become(&TIncomingConnectionActor::StateConnected);
         if (!CurrentRequest->IsDone() || DispatchHttp1Request()) {
-            Send(SelfId(), new TEvPollerReady(nullptr, true, true));
+            Send(SelfId(), NActors::NewEvent<TEvPollerReady>(nullptr, true, true));
         }
     }
 
@@ -295,7 +295,7 @@ protected:
             {"address", Address});
         InitHttp2Session();
         Become(&TIncomingConnectionActor::StateConnectedHttp2);
-        Send(SelfId(), new TEvPollerReady(nullptr, true, true));
+        Send(SelfId(), NActors::NewEvent<TEvPollerReady>(nullptr, true, true));
     }
 
     // RFC 7540 §3.2: HTTP/1.1 Upgrade to h2c
@@ -309,7 +309,13 @@ protected:
         }
         THeaders headers(request->Headers);
         TStringBuf upgrade = headers.Get("Upgrade");
-        if (upgrade != "h2c") {
+        if (upgrade != "h2c" || headers.Headers.count("HTTP2-Settings") != 1) {
+            return false;
+        }
+
+        InitHttp2Session();
+        if (!H2->Session->ApplyUpgradeSettings(headers.Get("HTTP2-Settings"))) {
+            H2.reset();
             return false;
         }
 
@@ -321,9 +327,6 @@ protected:
         THttpIncomingRequestPtr savedRequest = request;
         Requests.pop_back(); // remove the request we just pushed
         CurrentRequest = nullptr;
-
-        // Initialize HTTP/2 session (generates SETTINGS in H2->OutputBuffer)
-        InitHttp2Session();
 
         // Prepend 101 Switching Protocols before the SETTINGS frame
         static const TString response101 =
@@ -345,7 +348,7 @@ protected:
         DispatchHttp2Request(upgradeStreamId, savedRequest);
 
         Become(&TIncomingConnectionActor::StateConnectedHttp2);
-        Send(SelfId(), new TEvPollerReady(nullptr, true, true));
+        Send(SelfId(), NActors::NewEvent<TEvPollerReady>(nullptr, true, true));
         return true;
     }
 
@@ -395,7 +398,7 @@ protected:
                 {"method", request->Method},
                 {"url", request->URL});
             H2->StreamStates[streamId].Request = request;
-            Send(Endpoint->Proxy, new TEvHttpProxy::TEvHttpIncomingRequest(request));
+            Send(Endpoint->Proxy, NActors::NewEvent<TEvHttpProxy::TEvHttpIncomingRequest>(request));
         } else {
             SendHttp2Response(streamId, request->CreateResponseTooManyRequests());
         }
@@ -502,7 +505,7 @@ protected:
                     {"address", Address});
                 return PassAway();
             } else {
-                Schedule(Endpoint->InactivityTimeout - passed, InactivityEvent = new TEvPollerReady(nullptr, false, false));
+                Schedule(Endpoint->InactivityTimeout - passed, InactivityEvent = NActors::NewEvent<TEvPollerReady>(nullptr, false, false));
             }
             return;
         }
@@ -530,7 +533,7 @@ protected:
                 FlushHttp2Output(); // best-effort
                 return PassAway();
             } else {
-                Schedule(Endpoint->InactivityTimeout - passed, InactivityEvent = new TEvPollerReady(nullptr, false, false));
+                Schedule(Endpoint->InactivityTimeout - passed, InactivityEvent = NActors::NewEvent<TEvPollerReady>(nullptr, false, false));
             }
         }
         if (event->Get()->Write) {
@@ -555,7 +558,7 @@ protected:
     }
 
     void NotifyCancelled(const TEvHttpProxy::TEvSubscribeForCancel::TPtr& subscriber) {
-        Send(subscriber->Sender, new TEvHttpProxy::TEvRequestCancelled(), 0, subscriber->Cookie);
+        Send(subscriber->Sender, NActors::NewEvent<TEvHttpProxy::TEvRequestCancelled>(), 0, subscriber->Cookie);
     }
 
     void CancelHttp2Request(uint32_t streamId) {
@@ -687,7 +690,7 @@ protected:
                     {"socket", TSocketImpl::GetRawSocket()},
                     {"address", Address},
                     {"obfuscatedData", CurrentRequest->GetObfuscatedData()});
-                Send(Endpoint->Proxy, new TEvHttpProxy::TEvHttpIncomingRequest(CurrentRequest));
+                Send(Endpoint->Proxy, NActors::NewEvent<TEvHttpProxy::TEvHttpIncomingRequest>(CurrentRequest));
                 CurrentRequest = nullptr;
             } else {
                 if (!Respond({.Response = CurrentRequest->CreateResponseTooManyRequests()})) {
@@ -772,7 +775,7 @@ protected:
                     {"address", Address});
                 return PassAway(); // timeout
             } else {
-                Schedule(Endpoint->InactivityTimeout - passed, InactivityEvent = new TEvPollerReady(nullptr, false, false));
+                Schedule(Endpoint->InactivityTimeout - passed, InactivityEvent = NActors::NewEvent<TEvPollerReady>(nullptr, false, false));
             }
         }
         if (event->Get()->Write) {
@@ -974,7 +977,7 @@ protected:
                     }
                     if (needToNotify) {
                         Send(CurrentResponse.ProgressNotificationActor,
-                            new TEvHttpProxy::TEvHttpOutgoingResponseProgress(CurrentResponse.ProgressBytes, CurrentResponse.ProgressChunks),
+                            NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingResponseProgress>(CurrentResponse.ProgressBytes, CurrentResponse.ProgressChunks),
                             0, CurrentResponse.ProgressNotificationCookie);
                     }
                 }

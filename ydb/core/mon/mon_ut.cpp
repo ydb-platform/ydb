@@ -1,5 +1,6 @@
 #include <ydb/core/mon/counters_adapter_impl.h>
 #include <ydb/core/mon/mon.h>
+#include <ydb/core/mon/mon_events.h>
 #include <ydb/core/mon/ut_utils/ut_utils.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/client/server/msgbus_http_server.h>
@@ -451,6 +452,20 @@ Y_UNIT_TEST_SUITE(MonPage) {
 }
 
 Y_UNIT_TEST_SUITE(Other) {
+    Y_UNIT_TEST(ForwardedRequestsHaveDistinctLegacyCancellationKeys) {
+        auto address = std::make_shared<TSockAddrInet>("127.0.0.1", 1234);
+        NKikimrMonProto::TSockAddr first, second, cancel;
+        TEvMon::SetForwardedAddress(first, address, TActorId(1, 0, 1, 0));
+        TEvMon::SetForwardedAddress(second, address, TActorId(1, 0, 2, 0));
+        TEvMon::SetForwardedAddress(cancel, address, TActorId(1, 0, 1, 0));
+
+        UNIT_ASSERT_VALUES_EQUAL(first.GetFamily(), AF_INET);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetPort(), 1234);
+        UNIT_ASSERT_VALUES_EQUAL(TString(first.GetAddress().data()), "127.0.0.1");
+        UNIT_ASSERT(first.GetAddress() != second.GetAddress());
+        UNIT_ASSERT_VALUES_EQUAL(first.GetAddress(), cancel.GetAddress());
+    }
+
     Y_UNIT_TEST(UnknownPathNotFound) {
         THttpMonTestEnv env;
 

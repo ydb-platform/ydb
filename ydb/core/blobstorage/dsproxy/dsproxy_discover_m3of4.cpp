@@ -156,7 +156,7 @@ public:
             query->Record.SetTabletId(TabletId);
             query->Record.SetAcquireBlockedGeneration(true);
         }
-        SendToQueue(std::move(query), 0);
+        SendToQueue(std::move(query), TVDiskIdShort(state.VDiskId).GetRaw());
         const EDiskState prev = std::exchange(state.State, EDiskState::READ_PENDING);
         Y_ABORT_UNLESS(prev == EDiskState::IDLE);
     }
@@ -164,19 +164,15 @@ public:
     void Handle(TEvBlobStorage::TEvVGetResult::TPtr ev) {
         ProcessReplyFromQueue(ev->Get());
         auto& record = ev->Get()->Record;
-        if (!record.HasStatus() || !record.HasVDiskID()) {
-            return ReplyAndDie(NKikimrProto::ERROR, "incorrect TEvVGetResult from VDisk");
-        }
         if (record.HasBlockedGeneration() && record.GetBlockedGeneration() > BlockedGeneration) {
             BlockedGeneration = record.GetBlockedGeneration();
         }
-        const TVDiskID& vdiskId = VDiskIDFromVDiskID(record.GetVDiskID());
-        Y_ABORT_UNLESS(Info->GetTopology().IsValidId(vdiskId), "incorrect VDiskId# %s", vdiskId.ToString().data());
-        const ui32 orderNumber = Info->GetOrderNumber(vdiskId);
-        TDiskState& disk = DiskState[orderNumber];
-        Y_DEBUG_ABORT_UNLESS(disk.VDiskId == vdiskId);
-        const EDiskState prev = std::exchange(disk.State, EDiskState::IDLE);
-        Y_ABORT_UNLESS(prev == EDiskState::READ_PENDING);
+        const TVDiskIdShort vdiskId(VDiskIDFromVDiskID(record.GetVDiskID()));
+        TDiskState& disk = DiskState[Info->GetOrderNumber(vdiskId)];
+        if (ev->Cookie != vdiskId.GetRaw() || disk.State != EDiskState::READ_PENDING) {
+            return ReplyAndDie(NKikimrProto::ERROR, "unexpected TEvVGetResult from VDisk");
+        }
+        disk.State = EDiskState::IDLE;
         NumUnrepliedDisks -= !std::exchange(disk.Replied, true);
         switch (record.GetStatus()) {
             case NKikimrProto::OK: {
@@ -188,16 +184,20 @@ public:
                         return ReplyAndDie(NKikimrProto::ERROR, "incorrect blob status in returned index query");
                     }
                     const TLogoBlobID& id = LogoBlobIDFromLogoBlobID(blob.GetBlobID());
-                    if (id.PartId()) {
-                        return ReplyAndDie(NKikimrProto::ERROR, "non-zero part id in returned index query");
+                    if (!id || !id.BlobSize() || id.PartId() || !TErasureType::IsCrcModeValid(id.CrcMode()) ||
+                        id > disk.From || id < TLogoBlobID(TabletId, MinGeneration, 0, 0, 0, 0)) {
+                        return ReplyAndDie(NKikimrProto::ERROR, "invalid blob id in returned index query");
                     } else if (lastId && !(id < *lastId)) {
                         return ReplyAndDie(NKikimrProto::ERROR, "incorrect sorting order in index query");
                     }
+                    const ui32 nodeId = Info->GetTopology().GetIdxInSubgroup(vdiskId, id.Hash());
+                    if (nodeId == Info->Type.BlobSubgroupSize()) {
+                        return ReplyAndDie(NKikimrProto::ERROR, "blob does not match subgroup in index query");
+                    }
                     auto& layout = BlobMetadata[id];
                     for (const ui32 partId : blob.GetParts()) {
-                        const ui32 nodeId = Info->GetIdxInSubgroup(vdiskId, id.Hash());
-                        if (nodeId == Info->Type.BlobSubgroupSize()) {
-                            return ReplyAndDie(NKikimrProto::ERROR, "blob does not match subgroup in index query");
+                        if (!partId || partId > Info->Type.TotalPartCount()) {
+                            return ReplyAndDie(NKikimrProto::ERROR, "invalid part id in returned index query");
                         }
                         layout.AddItem(nodeId, partId - 1, Info->Type);
                     }

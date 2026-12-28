@@ -23,7 +23,7 @@ THive::TTabletMoveInfo::TTabletMoveInfo(TInstant timestamp, const TTabletInfo& t
 TString THive::TTabletMoveInfo::ToHTML() const {
     TStringBuilder str;
     str << "<tr><td>" << Timestamp << "</td><td>" << Tablet
-        << "</td><td>" << From << "&rarr;" << To << "</td><tr>";
+        << "</td><td>" << From << "&rarr;" << To << "</td></tr>";
     return str;
 }
 

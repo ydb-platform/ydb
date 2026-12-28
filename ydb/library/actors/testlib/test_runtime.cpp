@@ -618,6 +618,14 @@ namespace NActors {
     }
 
     void TTestActorRuntimeBase::CleanupNodes() {
+        if (!UseRealThreads) {
+            // SetEventFilter serializes with TExecutorPoolStub::Send. Finish in-flight sends
+            // and drop later ones before they can look up actors in mailboxes being destroyed.
+            // Actor destructors may join sending threads, so keep cleanup outside the mutex.
+            SetEventFilter([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>&) {
+                return true;
+            });
+        }
         Nodes.clear();
     }
 
@@ -1554,7 +1562,7 @@ namespace NActors {
     }
 
     void TTestActorRuntimeBase::Send(const TActorId& recipient, const TActorId& sender, TAutoPtr<IEventBase> ev, ui32 senderNodeIndex, bool viaActorSystem) {
-        Send(new IEventHandle(recipient, sender, ev.Release()), senderNodeIndex, viaActorSystem);
+        Send(IEventHandle::Create(recipient, sender, ev.Release()), senderNodeIndex, viaActorSystem);
     }
 
     void TTestActorRuntimeBase::Send(TAutoPtr<IEventHandle> ev, ui32 senderNodeIndex, bool viaActorSystem) {
@@ -2022,7 +2030,7 @@ namespace NActors {
         if (!SleepEdgeActor) {
             SleepEdgeActor = AllocateEdgeActor();
         }
-        Schedule(new IEventHandle(SleepEdgeActor, SleepEdgeActor, new TEvents::TEvWakeup()), duration);
+        Schedule(IEventHandle::Create(SleepEdgeActor, SleepEdgeActor, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
         GrabEdgeEventRethrow<TEvents::TEvWakeup>(SleepEdgeActor);
     }
 

@@ -28,12 +28,13 @@ message TPartitionMeta {
     optional uint64 StartOffset = 1;
     optional uint64 EndOffset = 2;
     optional uint64 MirroredOffset = 8 [default = 0];
-    optional bool SubDomainDiskQuotaExceeded = 3 [default = false];
+    optional bool SubDomainOutOfSpace = 3 [default = false]; // Combined write block for readers that only know field 3.
     optional TPartitionCounterData CounterData = 4;
     optional uint64 EndWriteTimestamp = 5;
     optional uint64 FirstUncompactedOffset = 6; //deprecated
     optional uint64 NextMessageIdDeduplicatorWAL = 7 [default = 1];
     optional bool SubDomainStorageSpaceExhausted = 10 [default = false];
+    optional bool SubDomainDiskQuotaExceeded = 11 [default = false];
 }
 
 message TPartitionTxMeta {
@@ -275,7 +276,7 @@ message TMirrorPartitionConfig {
     optional TCredentials Credentials = 7;
     optional string Database = 8;
     optional bool UseSecureConnection = 9 [default = false];
-    reserved 10; // was SyncWriteTime; mirrored topics always sync source write time (PQv1 API)
+    reserved 10; // was SyncWriteTime
     optional bool MirrorConsumerOffsets = 11 [default = false];
     optional bool MirrorProducerId = 12 [default = true];
 }

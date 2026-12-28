@@ -8,6 +8,7 @@
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/library/persqueue/counter_time_keeper/counter_time_keeper.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/serialized_enum.h>
 #include <util/stream/format.h>
 
@@ -436,6 +437,7 @@ void TConsumerActor::HandleOnInit(TEvKeyValue::TEvResponse::TPtr& ev) {
     }
 
     Storage->FinishInitialization();
+    StorageRecovered = true;
     CommitIfNeeded();
     UpdateLockedGroupsIdInChildPartitions(true);
 
@@ -890,17 +892,10 @@ void TConsumerActor::ProcessEventQueue() {
         // visibilityDeadline == now (i.e. the message is delivered but unlocked immediately).
         auto visibilityDeadline = now + ev->Get()->GetProcessingTimeout();
 
-        absl::flat_hash_set<ui32> skipMessageGroups; // TODO: remove after SQS migration finished
-        skipMessageGroups.reserve(ev->Get()->Record.GetSkipMessageGroup().size());
-        for (auto& skipMessageGroup : ev->Get()->Record.GetSkipMessageGroup()) {
-            skipMessageGroups.insert(static_cast<ui32>(Hash(skipMessageGroup)) & 0x7FFFFFFF);
-        }
-
         auto read = Storage->Read(
             now,
             visibilityDeadline,
             position,
-            skipMessageGroups,
             ev->Get()->GetMaxNumberOfMessages(),
             ev->Get()->GetReceiveAttemptId()
         );
@@ -1335,6 +1330,18 @@ void TConsumerActor::NotifyPQRB(bool force) {
         ev->Record.SetLockedMessageCount(metrics.LockedMessageCount);
         ev->Record.SetDelayedMessageCount(metrics.DelayedMessageCount);
         ev->Record.SetMessageCount(GetMessageCountInQueue(*Storage, PartitionEndOffset));
+        if (StorageRecovered) {
+            ev->Record.SetReadyMessageCount(Storage->GetReadyMessageCount(PartitionEndOffset));
+            // The requests that have not been processed yet may get messages, so they are not waiting.
+            ev->Record.SetWaitingReadRequestCount(CountIf(ReadRequestsQueue, [](const TReadRequest& request) {
+                return request.WaitForMessagesStartedAt != TInstant::Max();
+            }));
+        } else {
+            // It is not known yet which messages are committed, and all the requests wait for the recovery.
+            // The field is set explicitly: without it PQRB estimates ready messages by MessageCount.
+            ev->Record.SetReadyMessageCount(0);
+            ev->Record.SetWaitingReadRequestCount(ReadRequestsQueue.size());
+        }
 
         Send(PartitionActorId, std::move(ev));
         LastUseForReading = useForReading;

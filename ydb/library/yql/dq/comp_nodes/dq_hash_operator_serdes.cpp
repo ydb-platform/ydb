@@ -1,4 +1,5 @@
 #include "dq_hash_operator_serdes.h"
+#include "dq_hash_set_spilling.h"
 #include "dq_native_aggregation.h"
 #include "dq_native_aggregation_match.h"
 
@@ -119,6 +120,61 @@ private:
     std::unordered_set<TNode*> Visited;
 };
 
+TType* GetSetItemType(TRuntimeNode init, const TResourceType* resource) {
+    // Generic sets and parameterized data types cannot be reconstructed from the tag alone
+    TArgumentUsage usage;
+    usage.Add(init);
+    TType* itemType = nullptr;
+    for (auto* node : usage.GetNodes()) {
+        if (!node->GetType()->IsCallable()) {
+            continue;
+        }
+        const auto* udf = static_cast<TCallable*>(node);
+        if (udf->GetType()->GetName() != "Udf" || udf->GetInputsCount() < 2) {
+            continue;
+        }
+        const auto name = TStringBuf(AS_VALUE(TDataLiteral, udf->GetInput(0))->AsValue().AsStringRef());
+        if (name != "Set.Create" && name != "Set.Deserialize") {
+            continue;
+        }
+        const auto* function = AS_TYPE(TCallableType, udf->GetType()->GetReturnType());
+        if (!function->GetReturnType()->IsSameType(*resource)) {
+            continue;
+        }
+        const auto userTypeNode = udf->GetInput(1);
+        if (!userTypeNode.IsImmediate() || !userTypeNode.GetStaticType()->IsType()) {
+            return nullptr;
+        }
+        auto* userType = static_cast<TType*>(userTypeNode.GetNode());
+        if (!userType->IsTuple() || AS_TYPE(TTupleType, userType)->GetElementsCount() != 3) {
+            return nullptr;
+        }
+        auto* current = AS_TYPE(TTupleType, userType)->GetElementType(2);
+        if (itemType && !itemType->IsSameType(*current)) {
+            return nullptr;
+        }
+        itemType = current;
+    }
+    return itemType;
+}
+
+bool ParseSetSpilling(TCallable& callable, NDqHashOperatorCommon::TCombinerNodes& nodes) {
+    std::vector<NDqHashOperatorCommon::TCombinerNodes::TSetState> sets;
+    const auto* init = AS_VALUE(TTupleLiteral, callable.GetInput(NDqHashOperatorParams::InitState));
+    for (ui32 i = 0; i < init->GetValuesCount(); ++i) {
+        const auto state = init->GetValue(i);
+        if (const auto* resource = GetDqHashSetResource(state.GetStaticType())) {
+            auto* itemType = GetSetItemType(state, resource);
+            if (!itemType) {
+                return false;
+            }
+            sets.push_back({i, itemType});
+        }
+    }
+    nodes.SetStates = std::move(sets);
+    return !nodes.SetStates.empty();
+}
+
 void ParseNativeStringKeys(TCallable& callable, NDqHashOperatorCommon::TCombinerNodes& nodes) {
     const auto keys = GetTupleNodes(callable, NDqHashOperatorParams::GetKey);
     const auto keyArgs = GetTupleNodes(callable, NDqHashOperatorParams::KeyArgs);
@@ -178,7 +234,7 @@ void ParseNativeStringKeys(TCallable& callable, NDqHashOperatorCommon::TCombiner
 }
 
 TTupleLiteral* LiteralTuple(TRuntimeNode node) {
-    MKQL_ENSURE(node.IsImmediate() && node.GetStaticType()->IsTuple(), "Expected native descriptor tuple literal");
+    MKQL_ENSURE(node.IsImmediate() && node.GetStaticType()->IsTuple(), "Expected hash operator tuple literal");
     return AS_VALUE(TTupleLiteral, node);
 }
 
@@ -186,7 +242,7 @@ template <typename T>
 const NUdf::TUnboxedValuePod& Literal(TRuntimeNode node) {
     MKQL_ENSURE(node.IsImmediate() && node.GetStaticType()->IsData() &&
         AS_TYPE(TDataType, node)->GetSchemeType() == NUdf::TDataType<T>::Id,
-        "Invalid native descriptor literal type");
+        "Invalid hash operator literal type");
     return AS_VALUE(TDataLiteral, node)->AsValue();
 }
 
@@ -390,12 +446,11 @@ struct TNativeRuntimeGraph {
     static TNode Absent(TNode node) { return Child(node, 3); }
 };
 
-void ParseNativeAggregations(TCallable& callable, NDqHashOperatorCommon::TCombinerNodes& nodes) {
+void ParseNativeAggregations(TCallable& callable, const TTupleLiteral& params, NDqHashOperatorCommon::TCombinerNodes& nodes) {
     using namespace NDqHashOperatorCommon;
     using namespace NDqHashOperatorParams;
-    auto* params = LiteralTuple(callable.GetInput(OperatorParams));
-    MKQL_ENSURE(params->GetValuesCount() == 1 || params->GetValuesCount() == 2, "Invalid hash operator parameters");
-    const ui32 version = params->GetValuesCount() == 2 ? Literal<ui32>(params->GetValue(NativeDescriptorVersion)).Get<ui32>() : 0;
+    const ui32 version = params.GetValuesCount() > NativeDescriptorVersion ?
+        Literal<ui32>(params.GetValue(NativeDescriptorVersion)).Get<ui32>() : 0;
     if (!version) {
         MKQL_ENSURE(callable.GetInputsCount() == 11, "Version zero must not carry native descriptors");
         return;
@@ -726,7 +781,17 @@ TDqHashOperatorParams ParseCommonDqHashOperatorParams(TCallable& callable, const
 
     NDqHashOperatorCommon::TCombinerNodes& nodes = result.Nodes;
 
-    ParseNativeAggregations(callable, nodes);
+    const auto* params = LiteralTuple(callable.GetInput(NDqHashOperatorParams::OperatorParams));
+    MKQL_ENSURE(params->GetValuesCount() >= 1, "Invalid hash operator parameters");
+    ParseNativeAggregations(callable, *params, nodes);
+    if (callable.GetType()->GetName() == "DqHashAggregate") {
+        using namespace NDqHashOperatorParams;
+        const bool spill = Literal<bool>(params->GetValue(AggregateParamEnableSpilling)).Get<bool>();
+        const bool spillSets = params->GetValuesCount() > AggregateParamEnableSetSpilling &&
+            Literal<bool>(params->GetValue(AggregateParamEnableSetSpilling)).Get<bool>();
+        MKQL_ENSURE(!spill || !spillSets, "Conflicting hash aggregate spilling flags");
+        result.EnableSpilling = spill || (spillSets && ParseSetSpilling(callable, nodes));
+    }
     ParseFastFinalize(callable, nodes);
     ParseNativeStringKeys(callable, nodes);
 

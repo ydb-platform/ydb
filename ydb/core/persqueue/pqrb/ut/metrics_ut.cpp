@@ -271,6 +271,46 @@ Y_UNIT_TEST_TWIN(SqsGaugeKeepsQueueLeaderContribution, cloud) {
     UNIT_ASSERT(done);
 }
 
+Y_UNIT_TEST(SqsQueuesInFolder) {
+    NActors::TTestBasicRuntime runtime(1, false);
+    runtime.Initialize(TAppPrepare().Unwrap());
+    runtime.GetAppData().Counters = new NMonitoring::TDynamicCounters();
+    const auto edge = runtime.AllocateEdgeActor();
+    runtime.Register(new TRunMetricsTest(edge, [&](const TActorContext& ctx) {
+        const auto queuesCount = [&](const TString& folder) {
+            return GetServiceCounters(AppData(ctx)->Counters, "ymq_public")->GetSubgroup("cloud", "account")->GetSubgroup("folder", folder)->GetExpiringNamedCounter("name", "queue.total_count", false);
+        };
+        const auto folder1 = queuesCount("folder1");
+        const auto folder2 = queuesCount("folder2");
+
+        TDatabaseInfo database;
+        database.DatabasePath = "/Root";
+        const auto makeConfig = [](const TString& folder, const TString& queue) {
+            NKikimrPQ::TPQTabletConfig config = MakeSqsTopicConfig();
+            config.SetSqsFolderId(folder);
+            config.SetSqsQueueName(queue);
+            return config;
+        };
+
+        TTopicMetricsHandler handler1;
+        handler1.Initialize(makeConfig("folder1", "queue1"), database, "/Root/topic1", ctx);
+        UNIT_ASSERT_VALUES_EQUAL(folder1->Val(), 1);
+        {
+            TTopicMetricsHandler handler2;
+            handler2.Initialize(makeConfig("folder1", "queue2"), database, "/Root/topic2", ctx);
+            UNIT_ASSERT_VALUES_EQUAL(folder1->Val(), 2);
+
+            // a config update does not count the queue twice
+            handler2.UpdateConfig(makeConfig("folder1", "queue2"), database, "/Root/topic2", ctx);
+            UNIT_ASSERT_VALUES_EQUAL(folder1->Val(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(folder2->Val(), 0);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(folder1->Val(), 1);
+    }));
+    auto done = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(5));
+    UNIT_ASSERT(done);
+}
+
 Y_UNIT_TEST(SqsCumulativeMetricsAddOnlyPartitionGrowth) {
     NActors::TTestBasicRuntime runtime(1, false);
     runtime.Initialize(TAppPrepare().Unwrap());

@@ -2786,13 +2786,6 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, AlterVersion, TestShards, CmdInitialize>;
     };
 
-    struct DatabaseFreezes : Table<141> {
-        struct PathId : Column<1, NScheme::NTypeIds::Uint64> {};
-        struct State : Column<2, NScheme::NTypeIds::String> {};
-        using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, State>;
-    };
-
     struct KMeansFilterBorders : Table<142> {
         struct Id : Column<1, NScheme::NTypeIds::Uint64> { using Type = TIndexBuildId; };
         struct Level : Column<2, NScheme::NTypeIds::Uint32> {};
@@ -2807,7 +2800,6 @@ struct Schema : NIceDb::Schema {
     };
 
     using TTables = SchemaTables<
-        DatabaseFreezes,
         Paths,
         TxInFlight,
         TxDependencies,

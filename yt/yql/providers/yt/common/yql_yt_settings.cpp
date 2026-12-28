@@ -382,6 +382,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, BypassMergeWithInputSettings);
     REGISTER_SETTING(*this, BypassIdentityMapWithSysColumns);
     REGISTER_SETTING(*this, DisableOptimizers);
+    REGISTER_SETTING(*this, EnableHasItemsOverRead);
     REGISTER_SETTING(*this, MaxInputTables).Lower(2).Upper(3000); // 3000 - default max limit on YT clusters
     REGISTER_SETTING(*this, MaxOutputTables).Lower(1).Upper(100); // https://ml.yandex-team.ru/thread/yt/166633186212752141/
     REGISTER_SETTING(*this, MaxInputTablesForSortedMerge).Lower(2).Upper(1000); // https://st.yandex-team.ru/YTADMINREQ-16742
@@ -567,6 +568,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, PassOptLLVMToDqCodecs);
     REGISTER_SETTING(*this, DQRPCReaderInflight).Lower(1);
     REGISTER_SETTING(*this, DQRPCReaderTimeout);
+    REGISTER_SETTING(*this, DQRPCWriterTimeout);
     REGISTER_SETTING(*this, BlockReaderSupportedTypes);
     REGISTER_SETTING(*this, BlockReaderSupportedDataTypes)
         .Parser([](const TString& v) {

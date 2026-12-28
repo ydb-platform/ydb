@@ -1113,7 +1113,7 @@ THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSQLRequest(const TString &sql,
                                                       bool dml,
                                                       TIntrusivePtr<NACLib::TUserContext> userCtx /*= nullptr*/)
 {
-    auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>(userCtx);
+    auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>(userCtx));
     if (dml) {
         request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
         request->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
@@ -1411,8 +1411,7 @@ NTable::TRowVersionRanges GetRemovedRowVersions(
     TActorId sender = runtime.AllocateEdgeActor();
 
     {
-        auto request = MakeHolder<TEvDataShard::TEvGetRemovedRowVersions>(TPathId{});
-        ForwardToTablet(runtime, shardId, sender, request.Release());
+        ForwardToTablet(runtime, shardId, sender, NActors::NewEvent<TEvDataShard::TEvGetRemovedRowVersions>(TPathId{}));
     }
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetRemovedRowVersionsResult>(sender);
@@ -1869,7 +1868,7 @@ ui64 AsyncAlterAddIndex(
     auto &settings = server->GetSettings();
     auto sender = runtime.AllocateEdgeActor();
 
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, new TEvTxUserProxy::TEvAllocateTxId()));
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()));
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(sender);
     const auto txId = ev->Get()->TxId;
 
@@ -1906,7 +1905,7 @@ void CancelAddIndex(Tests::TServer::TPtr server, const TString& dbName, ui64 bui
     auto &settings = server->GetSettings();
     auto sender = runtime.AllocateEdgeActor();
 
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, new TEvTxUserProxy::TEvAllocateTxId()));
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()));
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(sender);
     const auto txId = ev->Get()->TxId;
 
@@ -2189,7 +2188,7 @@ void SimulateSleep(Tests::TServer::TPtr server, TDuration duration) {
 
 void SimulateSleep(TTestActorRuntime& runtime, TDuration duration) {
     auto sender = runtime.AllocateEdgeActor();
-    runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+    runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
     runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
 }
 
@@ -2235,7 +2234,7 @@ void SendSQL(Tests::TServer::TPtr server,
 {
     auto &runtime = *server->GetRuntime();
     auto request = MakeSQLRequest(sql, dml);
-    runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+    runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
 }
 
 void ExecSQL(Tests::TServer::TPtr server,
@@ -2252,7 +2251,7 @@ void ExecSQL(Tests::TServer::TPtr server,
     if (userCtx != nullptr && userCtx->GetUserTraceId()) {
         traceId = userCtx->GetUserTraceId().Clone();
     }
-    runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release(), 0, 0, nullptr, std::move(traceId)));
+    runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release(), 0, 0, nullptr, std::move(traceId)));
 
     auto ev = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
     auto& response = ev->Get()->Record;
@@ -2674,12 +2673,12 @@ namespace {
                     break;
                 }
                 case TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete: {
-                    ctx.Send(Owner, new TEvResult(Result));
+                    ctx.Send(Owner, NActors::NewEvent<TEvResult>(Result));
                     return Die(ctx);
                 }
                 default: {
                     Result << "ERROR: " << status << Endl;
-                    ctx.Send(Owner, new TEvResult(Result));
+                    ctx.Send(Owner, NActors::NewEvent<TEvResult>(Result));
                     return Die(ctx);
                 }
             }
@@ -2695,7 +2694,7 @@ namespace {
 
             switch (State) {
                 case EState::PauseWait:
-                    ctx.Send(Owner, new TEvResult("PAUSED"));
+                    ctx.Send(Owner, NActors::NewEvent<TEvResult>("PAUSED"));
                     State = EState::PauseSent;
                     break;
                 case EState::PauseSent:
@@ -2856,7 +2855,7 @@ void ResumeReadShardedTable(
         TReadShardedTableState& state)
 {
     auto& runtime = *server->GetRuntime();
-    runtime.Send(new IEventHandle(state.Worker, TActorId(), new TReadTableImpl::TEvResume()), 0, true);
+    runtime.Send(IEventHandle::Create(state.Worker, TActorId(), NActors::NewEvent<TReadTableImpl::TEvResume>()), 0, true);
     auto ev = runtime.GrabEdgeEventRethrow<TReadTableImpl::TEvResult>(state.Sender);
     state.Result = ev->Get()->Result;
 }

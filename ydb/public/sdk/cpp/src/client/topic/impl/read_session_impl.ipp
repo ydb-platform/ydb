@@ -2895,6 +2895,8 @@ void TRawPartitionStreamEventQueue<UseMigrationProtocol>::GetDataEventImpl(TIntr
         TDataDecompressionInfoPtr<UseMigrationProtocol> parent = event.GetParent();
 
         auto decompressedData = event.TakeData(partitionStream, maxByteSize);
+        const bool decompressionFailed = decompressedData.Messages.size() == 1 && decompressedData.Messages.front().HasException();
+        accumulator.Add(parent, decompressedData.DataSize, decompressedData.MessagesTaken, decompressionFailed);
         messages.insert(messages.end(),
                         std::make_move_iterator(decompressedData.Messages.begin()),
                         std::make_move_iterator(decompressedData.Messages.end()));
@@ -2902,8 +2904,6 @@ void TRawPartitionStreamEventQueue<UseMigrationProtocol>::GetDataEventImpl(TIntr
                                   std::make_move_iterator(decompressedData.CompressedMessages.begin()),
                                   std::make_move_iterator(decompressedData.CompressedMessages.end()));
         queue.pop_front();
-
-        accumulator.Add(parent, decompressedData.DataSize, decompressedData.MessagesTaken);
     }
 }
 
@@ -3915,8 +3915,9 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                 if (auto session = parent->CbContext->LockShared()) {
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
                     if constexpr (!UseMigrationProtocol) {
-                        if (session->ReaderMetrics) {
-                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), *payload);
+                        if (session->ReaderMetrics && batch.encoded_batch_size()) {
+                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(
+                                parent.get(), batch.encoded_batch(i).messages_count());
                         }
                     }
                 }
@@ -3993,19 +3994,22 @@ template<bool UseMigrationProtocol>
 void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::Add(
         TDataDecompressionInfoPtr<UseMigrationProtocol> info,
         i64 decompressedSize,
-        size_t messagesCount)
+        size_t messagesCount,
+        bool decompressionFailed)
 {
     auto& counter = Counters[info];
 
     counter.DecompressedSize += decompressedSize;
-    counter.MessagesCount += messagesCount;
+    // DropUndecoded leaves a single error in the buffer, but delivery retires the whole batch.
+    counter.MessagesCount += decompressionFailed ? 1 : messagesCount;
+    counter.InFlightMessagesCount += messagesCount;
 }
 
 template<bool UseMigrationProtocol>
 void TUserRetrievedEventsInfoAccumulator<UseMigrationProtocol>::OnUserRetrievedEvent() const
 {
     for (auto& [parent, counter] : Counters) {
-        parent->OnUserRetrievedEvent(counter.DecompressedSize, counter.MessagesCount);
+        parent->OnUserRetrievedEvent(counter.DecompressedSize, counter.InFlightMessagesCount);
     }
 }
 

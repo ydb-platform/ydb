@@ -1410,9 +1410,10 @@ class TDataShard
             Sys_VacuumCompletedGeneration = 47,
 
             Sys_SubDomainTablesMetricsLevel = 48,
-            Sys_DatabaseFreeze = 49,
             Sys_LocksFormatVersion = 50,
             Sys_IndexBuildUploadGeneration = 51,
+            Sys_SubDomainSpaceReasons = 52,
+            Sys_SubDomainSpaceReasonsGeneration = 53,
 
             // reserved
             SysPipeline_Flags = 1000,
@@ -1897,26 +1898,6 @@ public:
     bool IsStateFrozen() const {
         return State == TShardState::Frozen;
     }
-
-    bool IsDatabaseFrozen() const {
-        return DatabaseFreeze.GetStage() != NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
-    }
-
-    bool IsUserTableWriteBlocked() const {
-        return IsStateFrozen() || IsDatabaseFrozen();
-    }
-
-    bool CanReceiveChangeRecords() const {
-        return State == TShardState::Ready
-            && DatabaseFreeze.GetStage() < NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC;
-    }
-
-    bool IsDatabaseWriteBlocked(const TOperation* op) const;
-    bool HasDatabaseFreezeWrites() const;
-    bool HasDatabaseFreezeIndexRecords() const;
-    bool HasDatabaseFreezeCdcScans() const;
-    void Handle(TEvDataShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
-    class TTxDatabaseFreeze;
 
     bool IsReplicated() const {
         for (const auto& [_, info] : TableInfos) {
@@ -2451,6 +2432,10 @@ public:
     {
         return SubDomainOutOfSpace;
     }
+
+    bool IsSubDomainDiskQuotaExceeded() const { return SubDomainSpaceReasons & DiskQuotaExceeded; }
+    bool IsSubDomainStorageSpaceExhausted() const { return SubDomainSpaceReasons & StorageSpaceExhausted; }
+    TString RecordSubDomainSpaceRejection(bool dataEvent = false) const;
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetSubDomainTablesMetricsLevel() const
     {
@@ -3302,7 +3287,11 @@ private:
 
     std::optional<TPathId> SubDomainPathId;
     std::optional<TPathId> WatchingSubDomainPathId;
+    // Older readers require a boolean. A block without known reasons stays generic.
     bool SubDomainOutOfSpace = false;
+    static constexpr ui64 DiskQuotaExceeded = 1;
+    static constexpr ui64 StorageSpaceExhausted = 2;
+    ui64 SubDomainSpaceReasons = 0;
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel SubDomainTablesMetricsLevel =
         NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
 
@@ -3359,12 +3348,6 @@ private:
     TInstant StopKeyAccessSamplingAt;
 
     TUserTable::TTableInfos TableInfos;  // tableId -> local table info
-    NKikimrTxDataShard::TDatabaseFreezeState DatabaseFreeze;
-    THashSet<ui64> DatabaseFreezeAcceptedTxIds;
-    // Local write transactions from construction through Complete(), including
-    // queued requests and requests that finish with an error.
-    ui64 DatabaseFreezeLocalWrites = 0;
-
     // Independent graphs, journals and build state keyed by local table and
     // logical index path id. Multiple indexes may use the same embedding column.
     //
@@ -3686,7 +3669,6 @@ private:
 
     struct TEnqueuedRecordTag {};
     struct TEnqueuedRecord: public TIntrusiveListItem<TEnqueuedRecord, TEnqueuedRecordTag> {
-        TPathId PathId;
         ui64 BodySize;
         TPathId TableId;
         ui64 SchemaVersion;
@@ -3715,14 +3697,12 @@ private:
             : TEnqueuedRecord(record.BodySize, record.TableId, record.SchemaVersion,
                 record.CreatedAt(), record.LockId, record.LockOffset)
         {
-            PathId = record.PathId;
         }
 
         explicit TEnqueuedRecord(const TChangeRecord& record)
             : TEnqueuedRecord(record.GetBodySize(), record.GetTableId(), record.GetSchemaVersion(),
                 record.GetApproximateCreationDateTime(), record.GetLockId(), record.GetLockOffset())
         {
-            PathId = record.GetPathId();
         }
     };
 
@@ -4009,7 +3989,6 @@ protected:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvents::TEvGone, Handle);
             HFuncTraced(TEvDataShard::TEvGetShardState, Handle);
-            HFuncTraced(TEvDataShard::TEvDatabaseFreeze, Handle);
             HFuncTraced(TEvDataShard::TEvSchemaChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvStateChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvProposeTransaction, Handle);
@@ -4340,9 +4319,8 @@ protected:
             ev->Record.MutableTableStats()->SetTxRejectedByOverload(TabletCounters->Cumulative()[COUNTER_PREPARE_OVERLOADED].Get() + TabletCounters->Cumulative()[COUNTER_WRITE_OVERLOADED].Get());
             ev->Record.MutableTableStats()->SetTxRejectedBySpace(
                 TabletCounters->Cumulative()[COUNTER_PREPARE_DISK_GROUP_OUT_OF_SPACE].Get()
-              + TabletCounters->Cumulative()[COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
               + TabletCounters->Cumulative()[COUNTER_WRITE_DISK_GROUP_OUT_OF_SPACE].Get()
-              + TabletCounters->Cumulative()[COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
+              + TabletCounters->Cumulative()[COUNTER_DATABASE_SPACE_REJECTED].Get()
             );
 
             ev->Record.MutableTableStats()->SetTxCompleteLagMsec(TabletCounters->Simple()[COUNTER_TX_COMPLETE_LAG].Get());

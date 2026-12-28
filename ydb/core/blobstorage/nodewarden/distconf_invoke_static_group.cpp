@@ -437,6 +437,9 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvVStatusResult::TPtr ev) {
+        if (DataCenterCheck) {
+            return HandleDataCenterStatus(std::move(ev));
+        }
         const auto& record = ev->Get()->Record;
         const TVDiskID vdiskId = VDiskIDFromVDiskID(record.GetVDiskID());
         YDB_LOG_DEBUG("TEvVStatusResult",

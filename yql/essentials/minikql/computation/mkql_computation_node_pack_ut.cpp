@@ -5,6 +5,7 @@
 #include "mkql_block_trimmer.h"
 
 #include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
+#include <yql/essentials/minikql/computation/test_support/mkql_pack_utf8_uint64_fields.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
@@ -24,20 +25,10 @@
 #include <util/generic/maybe.h>
 #include <util/string/cast.h>
 #include <util/string/builder.h>
-#include <util/system/hp_timer.h>
-#include <util/system/sanitizers.h>
 
 namespace NKikimr::NMiniKQL {
 
 using NYql::TChunkedBuffer;
-
-#ifdef WITH_VALGRIND
-constexpr static size_t PERFORMANCE_COUNT = 0x1000;
-#elif defined(NDEBUG)
-constexpr static size_t PERFORMANCE_COUNT = NSan::PlainOrUnderSanitizer(0x4000000, 0x1000);
-#else
-constexpr static size_t PERFORMANCE_COUNT = NSan::PlainOrUnderSanitizer(0x1000000, 0x1000);
-#endif
 
 template <bool Fast, bool Transport>
 struct TPackerTraits;
@@ -163,53 +154,26 @@ protected:
         UNIT_ASSERT_VALUES_EQUAL(i, 10);
     }
 
+    void ValidateUtf8AndUint64Fields(const NUdf::TUnboxedValue& value) const {
+        const auto text = value.GetElement(0);
+        const auto optionalText = value.GetElement(1);
+        const auto optionalInteger = value.GetElement(5);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(text.AsStringRef()), "01234567890123456789");
+        UNIT_ASSERT(optionalText);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(optionalText.AsStringRef()), "01234567890");
+        UNIT_ASSERT(!value.GetElement(2).HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(value.GetElement(3).Get<ui64>(), 12345);
+        UNIT_ASSERT(!value.GetElement(4).HasValue());
+        UNIT_ASSERT(optionalInteger);
+        UNIT_ASSERT_VALUES_EQUAL(optionalInteger.Get<ui64>(), 12345);
+    }
+
     void TestTupleType() {
-        std::vector<TType*> tupleElemenTypes;
-        tupleElemenTypes.push_back(PgmBuilder_.NewDataType(NUdf::TDataType<NUdf::TUtf8>::Id));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[0]));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[0]));
-        tupleElemenTypes.push_back(PgmBuilder_.NewDataType(NUdf::TDataType<ui64>::Id));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[3]));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[3]));
-        TType* tupleType = PgmBuilder_.NewTupleType(tupleElemenTypes);
-
-        TUnboxedValueVector tupleElemens;
-        tupleElemens.emplace_back(MakeString("01234567890123456789"));
-        tupleElemens.emplace_back(MakeString("01234567890"));
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod());
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod(ui64(12345)));
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod());
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod(ui64(12345)));
-
-        const NUdf::TUnboxedValue value = HolderFactory_.VectorAsArray(tupleElemens);
-        const auto uValue = TestPackUnpack(tupleType, value, "Type:Tuple");
-
-        {
-            auto e = uValue.GetElement(0);
-            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(e.AsStringRef()), "01234567890123456789");
-        }
-        {
-            auto e = uValue.GetElement(1);
-            UNIT_ASSERT(e);
-            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(e.AsStringRef()), "01234567890");
-        }
-        {
-            auto e = uValue.GetElement(2);
-            UNIT_ASSERT(!e);
-        }
-        {
-            auto e = uValue.GetElement(3);
-            UNIT_ASSERT_VALUES_EQUAL(e.template Get<ui64>(), 12345);
-        }
-        {
-            auto e = uValue.GetElement(4);
-            UNIT_ASSERT(!e);
-        }
-        {
-            auto e = uValue.GetElement(5);
-            UNIT_ASSERT(e);
-            UNIT_ASSERT_VALUES_EQUAL(e.template Get<ui64>(), 12345);
-        }
+        const auto types = NTest::MakeUtf8AndUint64FieldTypes(PgmBuilder_);
+        auto* tupleType = PgmBuilder_.NewTupleType(types);
+        auto elements = NTest::MakeUtf8AndUint64FieldValues();
+        const NUdf::TUnboxedValue value = HolderFactory_.VectorAsArray(elements);
+        ValidateUtf8AndUint64Fields(TestPackUnpack(tupleType, value, "Type:Tuple"));
     }
 
     void TestStructType() {
@@ -222,43 +186,9 @@ protected:
             {"f", PgmBuilder_.NewDataType(NUdf::TDataType<ui64>::Id, /*optional=*/true)}};
         TType* structType = PgmBuilder_.NewStructType(structElemenTypes);
 
-        TUnboxedValueVector structElemens;
-        structElemens.emplace_back(MakeString("01234567890123456789"));
-        structElemens.emplace_back(MakeString("01234567890"));
-        structElemens.emplace_back(NUdf::TUnboxedValuePod());
-        structElemens.emplace_back(NUdf::TUnboxedValuePod(ui64(12345)));
-        structElemens.emplace_back(NUdf::TUnboxedValuePod());
-        structElemens.emplace_back(NUdf::TUnboxedValuePod(ui64(12345)));
-
-        const NUdf::TUnboxedValue value = HolderFactory_.VectorAsArray(structElemens);
-        const auto uValue = TestPackUnpack(structType, value, "Type:Struct");
-
-        {
-            auto e = uValue.GetElement(0);
-            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(e.AsStringRef()), "01234567890123456789");
-        }
-        {
-            auto e = uValue.GetElement(1);
-            UNIT_ASSERT(e);
-            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(e.AsStringRef()), "01234567890");
-        }
-        {
-            auto e = uValue.GetElement(2);
-            UNIT_ASSERT(!e);
-        }
-        {
-            auto e = uValue.GetElement(3);
-            UNIT_ASSERT_VALUES_EQUAL(e.template Get<ui64>(), 12345);
-        }
-        {
-            auto e = uValue.GetElement(4);
-            UNIT_ASSERT(!e);
-        }
-        {
-            auto e = uValue.GetElement(5);
-            UNIT_ASSERT(e);
-            UNIT_ASSERT_VALUES_EQUAL(e.template Get<ui64>(), 12345);
-        }
+        auto elements = NTest::MakeUtf8AndUint64FieldValues();
+        const NUdf::TUnboxedValue value = HolderFactory_.VectorAsArray(elements);
+        ValidateUtf8AndUint64Fields(TestPackUnpack(structType, value, "Type:Struct"));
     }
 
     void TestOptionalType() {
@@ -346,16 +276,6 @@ protected:
                 UNIT_ASSERT_VALUES_EQUAL_C(((len & 0x0f) >> 1) + 1, totalSize, info);
             }
         }
-    }
-
-    void TestPackPerformance(TType* type, const NUdf::TUnboxedValuePod& uValue)
-    {
-        auto packer = MakeValuePacker(/*stable=*/false, type, EValuePackerVersion::V0);
-        const THPTimer timer;
-        for (size_t i = 0U; i < PERFORMANCE_COUNT; ++i) {
-            packer.Pack(uValue);
-        }
-        Cerr << timer.Passed() << Endl;
     }
 
     NUdf::TUnboxedValue TestPackUnpack(TValuePackerType& packer, const NUdf::TUnboxedValuePod& uValue,
@@ -505,99 +425,37 @@ protected:
         }
     }
 
-    NUdf::TUnboxedValue MakeTupleValue(TType*& tupleType, bool forPerf = false) {
-        std::vector<TType*> tupleElemenTypes;
-        tupleElemenTypes.push_back(PgmBuilder_.NewDataType(NUdf::TDataType<NUdf::TUtf8>::Id));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[0]));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[0]));
-        tupleElemenTypes.push_back(PgmBuilder_.NewDataType(NUdf::TDataType<ui64>::Id));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[3]));
-        tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(tupleElemenTypes[3]));
-        if (!forPerf) {
-            tupleElemenTypes.push_back(PgmBuilder_.NewDecimalType(16, 8));
-            tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(PgmBuilder_.NewDecimalType(22, 3)));
-            tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(PgmBuilder_.NewDecimalType(35, 2)));
-            tupleElemenTypes.push_back(PgmBuilder_.NewOptionalType(PgmBuilder_.NewDecimalType(29, 0)));
-        }
-        tupleType = PgmBuilder_.NewTupleType(tupleElemenTypes);
-
-        auto inf = NYql::NDecimal::FromString("inf", 16, 8);
-        auto dec1 = NYql::NDecimal::FromString("12345.673", 22, 3);
-        auto dec2 = NYql::NDecimal::FromString("-9781555555.99", 35, 2);
-
-        TUnboxedValueVector tupleElemens;
-        tupleElemens.emplace_back(MakeString("01234567890123456789"));
-        tupleElemens.emplace_back(MakeString("01234567890"));
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod());
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod(ui64(12345)));
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod());
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod(ui64(12345)));
-        if (!forPerf) {
-            tupleElemens.emplace_back(NUdf::TUnboxedValuePod(inf));
-            tupleElemens.emplace_back(NUdf::TUnboxedValuePod(dec1));
-            tupleElemens.emplace_back(NUdf::TUnboxedValuePod(dec2));
-            tupleElemens.emplace_back(NUdf::TUnboxedValuePod());
-        }
-
-        return HolderFactory_.VectorAsArray(tupleElemens);
+    TType* MakeRopeSplitTupleType() {
+        auto types = NTest::MakeUtf8AndUint64FieldTypes(PgmBuilder_);
+        types.push_back(PgmBuilder_.NewDecimalType(16, 8));
+        types.push_back(PgmBuilder_.NewOptionalType(PgmBuilder_.NewDecimalType(22, 3)));
+        types.push_back(PgmBuilder_.NewOptionalType(PgmBuilder_.NewDecimalType(35, 2)));
+        types.push_back(PgmBuilder_.NewOptionalType(PgmBuilder_.NewDecimalType(29, 0)));
+        return PgmBuilder_.NewTupleType(types);
     }
 
-    void ValidateTupleValue(const NUdf::TUnboxedValue& value, bool forPerf = false) {
-        using NYql::NUdf::TStringValue;
+    NUdf::TUnboxedValue MakeRopeSplitTuple() {
+        auto elements = NTest::MakeUtf8AndUint64FieldValues();
+        elements.emplace_back(NUdf::TUnboxedValuePod(NYql::NDecimal::FromString("inf", 16, 8)));
+        elements.emplace_back(NUdf::TUnboxedValuePod(NYql::NDecimal::FromString("12345.673", 22, 3)));
+        elements.emplace_back(NUdf::TUnboxedValuePod(NYql::NDecimal::FromString("-9781555555.99", 35, 2)));
+        elements.emplace_back(NUdf::TUnboxedValuePod());
+        return HolderFactory_.VectorAsArray(elements);
+    }
+
+    void ValidateTupleValue(const NUdf::TUnboxedValue& value) const {
         UNIT_ASSERT(value.IsBoxed());
-
-        auto e0 = value.GetElement(0);
-        auto e1 = value.GetElement(1);
-        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(e0.AsStringRef()), "01234567890123456789");
-        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(e1.AsStringRef()), "01234567890");
-        UNIT_ASSERT(!value.GetElement(2).HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(value.GetElement(3).Get<ui64>(), 12345);
-        UNIT_ASSERT(!value.GetElement(4).HasValue());
-        UNIT_ASSERT_VALUES_EQUAL(value.GetElement(5).Get<ui64>(), 12345);
-        if (!forPerf) {
-            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(NYql::NDecimal::ToString(value.GetElement(6).GetInt128(), 16, 8)), "inf");
-            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(NYql::NDecimal::ToString(value.GetElement(7).GetInt128(), 22, 3)), "12345.673");
-            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(NYql::NDecimal::ToString(value.GetElement(8).GetInt128(), 35, 2)), "-9781555555.99");
-            UNIT_ASSERT(!value.GetElement(9).HasValue());
-        }
-    }
-
-    void TestTuplePackPerformance() {
-        TType* tupleType;
-        const auto value = MakeTupleValue(tupleType, /*forPerf=*/true);
-        TestPackPerformance(tupleType, value);
-    }
-
-    void TestPairPackPerformance() {
-        std::vector<TType*> tupleElemenTypes;
-        tupleElemenTypes.push_back(PgmBuilder_.NewDataType(NUdf::TDataType<ui32>::Id));
-        tupleElemenTypes.push_back(PgmBuilder_.NewDataType(NUdf::TDataType<ui32>::Id));
-        TType* tupleType = PgmBuilder_.NewTupleType(tupleElemenTypes);
-
-        TUnboxedValueVector tupleElemens;
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod(ui32(12345)));
-        tupleElemens.emplace_back(NUdf::TUnboxedValuePod(ui32(67890)));
-
-        const NUdf::TUnboxedValue value = HolderFactory_.VectorAsArray(tupleElemens);
-        TestPackPerformance(tupleType, value);
-    }
-
-    void TestShortStringPackPerformance() {
-        const auto v = NUdf::TUnboxedValuePod::Embedded("01234");
-        TType* type = NTest::ConvertToMinikqlType<NTest::TUtf8>(PgmBuilder_);
-        TestPackPerformance(type, v);
-    }
-
-    void TestIntegerPackPerformance() {
-        const auto& v = NUdf::TUnboxedValuePod(ui64("123456789ULL"));
-        TType* type = NTest::ConvertToMinikqlType<ui64>(PgmBuilder_);
-        TestPackPerformance(type, v);
+        ValidateUtf8AndUint64Fields(value);
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(NYql::NDecimal::ToString(value.GetElement(6).GetInt128(), 16, 8)), "inf");
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(NYql::NDecimal::ToString(value.GetElement(7).GetInt128(), 22, 3)), "12345.673");
+        UNIT_ASSERT_VALUES_EQUAL(TStringBuf(NYql::NDecimal::ToString(value.GetElement(8).GetInt128(), 35, 2)), "-9781555555.99");
+        UNIT_ASSERT(!value.GetElement(9).HasValue());
     }
 
     void TestRopeSplit() {
         if constexpr (Transport) {
-            TType* tupleType;
-            const auto value = MakeTupleValue(tupleType);
+            auto* tupleType = MakeRopeSplitTupleType();
+            const auto value = MakeRopeSplitTuple();
 
             auto packer = MakeValuePacker(/*stable=*/false, tupleType, EValuePackerVersion::V0);
 
@@ -753,7 +611,7 @@ protected:
         bool LegacyStruct = false;
         bool TrimBlock = false;
         TMaybe<ui8> MinFillPercentage;
-        EValuePackerVersion PackerVersion;
+        EValuePackerVersion PackerVersion = EValuePackerVersion::V0;
 
         TString ToString() const {
             auto result = TStringBuilder() << "Offset: " << Offset << ", Len: " << Len << ", LegacyStruct: " << LegacyStruct << ", TrimBlock: " << TrimBlock;
@@ -1494,10 +1352,6 @@ class TMiniKQLComputationNodeGenericPackTest: public TMiniKQLComputationNodePack
     UNIT_TEST(TestVariantTypeOverTuple);
     UNIT_TEST(TestCorruptedData);
     UNIT_TEST(TestCorruptedZeroSizedItemCount);
-    UNIT_TEST(TestIntegerPackPerformance);
-    UNIT_TEST(TestShortStringPackPerformance);
-    UNIT_TEST(TestPairPackPerformance);
-    UNIT_TEST(TestTuplePackPerformance);
     UNIT_TEST_SUITE_END();
 };
 
@@ -1518,10 +1372,6 @@ class TMiniKQLComputationNodeGenericFastPackTest: public TMiniKQLComputationNode
     UNIT_TEST(TestVariantTypeOverTuple);
     UNIT_TEST(TestCorruptedData);
     UNIT_TEST(TestCorruptedZeroSizedItemCount);
-    UNIT_TEST(TestIntegerPackPerformance);
-    UNIT_TEST(TestShortStringPackPerformance);
-    UNIT_TEST(TestPairPackPerformance);
-    UNIT_TEST(TestTuplePackPerformance);
     UNIT_TEST_SUITE_END();
 };
 
@@ -1543,10 +1393,6 @@ class TMiniKQLComputationNodeTransportPackTest: public TMiniKQLComputationNodePa
     UNIT_TEST(TestCorruptedData);
     UNIT_TEST(TestCorruptedZeroSizedItemCount);
     UNIT_TEST(TestCorruptedBatchData);
-    UNIT_TEST(TestIntegerPackPerformance);
-    UNIT_TEST(TestShortStringPackPerformance);
-    UNIT_TEST(TestPairPackPerformance);
-    UNIT_TEST(TestTuplePackPerformance);
     UNIT_TEST(TestRopeSplit);
     UNIT_TEST(TestIncrementalPacking);
     UNIT_TEST(TestBlockPacking);
@@ -1584,10 +1430,6 @@ class TMiniKQLComputationNodeTransportFastPackTest: public TMiniKQLComputationNo
     UNIT_TEST(TestCorruptedData);
     UNIT_TEST(TestCorruptedZeroSizedItemCount);
     UNIT_TEST(TestCorruptedBatchData);
-    UNIT_TEST(TestIntegerPackPerformance);
-    UNIT_TEST(TestShortStringPackPerformance);
-    UNIT_TEST(TestPairPackPerformance);
-    UNIT_TEST(TestTuplePackPerformance);
     UNIT_TEST(TestRopeSplit);
     UNIT_TEST(TestIncrementalPacking);
     UNIT_TEST(TestBlockPacking);

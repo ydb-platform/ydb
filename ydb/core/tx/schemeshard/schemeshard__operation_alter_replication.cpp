@@ -376,6 +376,105 @@ private:
         return true;
     }
 
+    static bool MergeIamCredentials(TProposeResponse& result, const NKikimrReplication::TIamCredentials& patch,
+            NKikimrReplication::TIamCredentials& iam)
+    {
+        if (patch.HasResourceId()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, "RESOURCE_ID cannot be set by ALTER");
+            return false;
+        }
+        if (patch.HasServiceAccountId() && patch.GetServiceAccountId() != iam.GetServiceAccountId()) {
+            iam.SetServiceAccountId(patch.GetServiceAccountId());
+            iam.ClearResourceId();
+        }
+        if (iam.GetServiceAccountId().empty()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, "SERVICE_ACCOUNT_ID is required for IAM authentication");
+            return false;
+        }
+
+        // The gateway emits an empty InitialToken for an account-only ALTER.
+        // Replacing a supplied token also drops the previous value or reference.
+        const auto& token = patch.GetInitialToken();
+        if (token.HasToken() || token.HasTokenSecretName()) {
+            iam.MutableInitialToken()->CopyFrom(token);
+            iam.ClearResourceId();
+        } else if (!iam.GetResourceId().empty()) {
+            // The source and account are unchanged, so discovery is unnecessary.
+            return true;
+        }
+        const auto& initial = iam.GetInitialToken();
+        if (initial.HasToken() == initial.HasTokenSecretName()
+            || (initial.GetToken().empty() && initial.GetTokenSecretName().empty()))
+        {
+            result.SetError(NKikimrScheme::StatusInvalidParameter,
+                "IAM authentication requires exactly one non-empty INITIAL_TOKEN or INITIAL_TOKEN_SECRET_PATH");
+            return false;
+        }
+        return true;
+    }
+
+    static bool MergeSourceConnection(TProposeResponse& result, const NKikimrReplication::TConnectionParams& current,
+            const NKikimrReplication::TConnectionParams& patch, NKikimrReplication::TConnectionParams& params)
+    {
+        params = current;
+        if (patch.HasEndpoint()) {
+            params.SetEndpoint(patch.GetEndpoint());
+        }
+        if (patch.HasDatabase()) {
+            params.SetDatabase(patch.GetDatabase());
+        }
+        if (patch.HasEnableSsl()) {
+            params.SetEnableSsl(patch.GetEnableSsl());
+            if (!params.GetEnableSsl()) {
+                params.ClearCaCert();
+            }
+        }
+        if (patch.HasCaCert()) {
+            if (!params.GetEnableSsl()) {
+                result.SetError(NKikimrScheme::StatusInvalidParameter, "CA_CERT has no effect in non-secure mode");
+                return false;
+            }
+            params.SetCaCert(patch.GetCaCert());
+        }
+        if (patch.HasStaticCredentials()) {
+            if (patch.GetStaticCredentials().HasUser()) {
+                params.MutableStaticCredentials()->SetUser(patch.GetStaticCredentials().GetUser());
+            }
+            if (patch.GetStaticCredentials().HasPassword()) {
+                params.MutableStaticCredentials()->SetPassword(patch.GetStaticCredentials().GetPassword());
+                params.MutableStaticCredentials()->ClearPasswordSecretName();
+            }
+            if (patch.GetStaticCredentials().HasPasswordSecretName()) {
+                params.MutableStaticCredentials()->SetPasswordSecretName(patch.GetStaticCredentials().GetPasswordSecretName());
+                params.MutableStaticCredentials()->ClearPassword();
+            }
+        }
+        if (patch.HasOAuthToken()) {
+            if (patch.GetOAuthToken().HasToken()) {
+                params.MutableOAuthToken()->SetToken(patch.GetOAuthToken().GetToken());
+                params.MutableOAuthToken()->ClearTokenSecretName();
+            }
+            if (patch.GetOAuthToken().HasTokenSecretName()) {
+                params.MutableOAuthToken()->SetTokenSecretName(patch.GetOAuthToken().GetTokenSecretName());
+                params.MutableOAuthToken()->ClearToken();
+            }
+        }
+
+        // A new source needs discovery even if ALTER did not specify credentials.
+        const bool sourceChanged = params.GetEndpoint() != current.GetEndpoint()
+            || params.GetDatabase() != current.GetDatabase()
+            || params.GetEnableSsl() != current.GetEnableSsl()
+            || params.GetCaCert() != current.GetCaCert();
+        if (patch.HasIamCredentials() || (params.HasIamCredentials() && sourceChanged)) {
+            auto& iam = *params.MutableIamCredentials();
+            if (sourceChanged) {
+                iam.ClearResourceId();
+            }
+            return MergeIamCredentials(result, patch.GetIamCredentials(), iam);
+        }
+        return true;
+    }
+
     bool IsSchemaSyncFallback(const NKikimrSchemeOp::TReplicationDescription& op) const {
         auto rest = op.GetConfig();
         rest.ClearSchemaSync();
@@ -487,6 +586,15 @@ public:
             return result;
         }
 
+        // Validate the effective connection before CreateNextVersion installs AlterData.
+        NKikimrReplication::TConnectionParams params;
+        if (op.GetConfig().HasSrcConnectionParams()
+            && !MergeSourceConnection(*result, replication->Description.GetConfig().GetSrcConnectionParams(),
+                op.GetConfig().GetSrcConnectionParams(), params))
+        {
+            return result;
+        }
+
         auto alterData = replication->CreateNextVersion();
 
         if (op.HasState()) {
@@ -499,43 +607,8 @@ public:
             schemaSync.ClearFollowTopics();
         }
 
-        if (op.HasConfig()) {
-            const auto newConf = op.GetConfig();
-            auto& oldConf = *(alterData->Description.MutableConfig());
-
-            if (newConf.HasSrcConnectionParams()) {
-                const auto newParam = newConf.GetSrcConnectionParams();
-                auto& oldParam = *(oldConf.MutableSrcConnectionParams());
-                if (newParam.HasEndpoint()) {
-                    oldParam.SetEndpoint(newParam.GetEndpoint());
-                }
-                if (newParam.HasDatabase()) {
-                    oldParam.SetDatabase(newParam.GetDatabase());
-                }
-                if (newParam.HasStaticCredentials()) {
-                    if (newParam.GetStaticCredentials().HasUser()) {
-                        oldParam.MutableStaticCredentials()->SetUser(newParam.GetStaticCredentials().GetUser());
-                    }
-                    if (newParam.GetStaticCredentials().HasPassword()) {
-                        oldParam.MutableStaticCredentials()->SetPassword(newParam.GetStaticCredentials().GetPassword());
-                        oldParam.MutableStaticCredentials()->ClearPasswordSecretName();
-                    }
-                    if (newParam.GetStaticCredentials().HasPasswordSecretName()) {
-                        oldParam.MutableStaticCredentials()->SetPasswordSecretName(newParam.GetStaticCredentials().GetPasswordSecretName());
-                        oldParam.MutableStaticCredentials()->ClearPassword();
-                    }
-                }
-                if (newParam.HasOAuthToken()) {
-                    if (newParam.GetOAuthToken().HasToken()) {
-                        oldParam.MutableOAuthToken()->SetToken(newParam.GetOAuthToken().GetToken());
-                        oldParam.MutableOAuthToken()->ClearTokenSecretName();
-                    }
-                    if (newParam.GetOAuthToken().HasTokenSecretName()) {
-                        oldParam.MutableOAuthToken()->SetTokenSecretName(newParam.GetOAuthToken().GetTokenSecretName());
-                        oldParam.MutableOAuthToken()->ClearToken();
-                    }
-                }
-            }
+        if (op.GetConfig().HasSrcConnectionParams()) {
+            alterData->Description.MutableConfig()->MutableSrcConnectionParams()->Swap(&params);
         }
 
         auto transferSetter = [&](const TString& name, auto&& action) {

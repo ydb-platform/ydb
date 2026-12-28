@@ -47,7 +47,10 @@ public:
 
         Send(
             NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-            new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({(ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem}),
+            new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({
+                (ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem,
+                (ui32)NKikimrConsole::TConfigItem::TableServiceConfigItem,
+            }),
             NActors::IEventHandle::FlagTrackDelivery
         );
 
@@ -110,16 +113,30 @@ public:
 
         // Only the CPU is toggled at runtime - the memory is scheduled or not since the start, see IsMemoryEnabled().
         // The memory is never scheduled without the CPU, so the scheduler is not disabled till the restart.
-        const bool enable = event.GetConfig().GetFeatureFlags().GetEnableResourcePoolsScheduler();
-        if (!enable && Scheduler->IsMemoryEnabled()) {
-            YDB_LOG_WARN("The scheduler stays enabled till the restart: the memory of the queries is scheduled");
-        } else {
-            Scheduler->ToggleEnabled(enable);
+        if (event.GetConfig().HasFeatureFlags()) {
+            const bool enable = event.GetConfig().GetFeatureFlags().GetEnableResourcePoolsScheduler();
+            if (!enable && Scheduler->IsMemoryEnabled()) {
+                YDB_LOG_WARN("The scheduler stays enabled till the restart: the memory of the queries is scheduled");
+            } else {
+                Scheduler->ToggleEnabled(enable);
+            }
+            if (Scheduler->IsEnabled()) {
+                YDB_LOG_INFO("Become enabled");
+            } else {
+                YDB_LOG_INFO("Become disabled");
+            }
         }
-        if (Scheduler->IsEnabled()) {
-            YDB_LOG_INFO("Become enabled");
-        } else {
-            YDB_LOG_INFO("Become disabled");
+
+        if (Scheduler->IsMemoryEnabled() && event.GetConfig().HasTableServiceConfig()) {
+            const auto& rmConfig = event.GetConfig().GetTableServiceConfig().GetResourceManager();
+            const double spillingPercent = std::isfinite(rmConfig.GetSpillingPercent())
+                ? std::clamp(rmConfig.GetSpillingPercent(), 0.0, 100.0)
+                : 100.0;
+            const double reservePercent = 100.0 - spillingPercent;
+            if (reservePercent != Configuration->MandatoryMemoryReservePercent) {
+                Configuration->MandatoryMemoryReservePercent = reservePercent;
+                PublishConfiguration();
+            }
         }
 
         auto responseEvent = std::make_unique<NKikimr::NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
@@ -176,7 +193,7 @@ public:
             {"attrs", attrs});
 
         ApplyPoolConfig(databaseId, poolId, attrs);
-        Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
+        Send(NWorkloadManager::MakeResourcePoolRegistryId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
     }
 
     void Handle(TEvRemovePool::TPtr&) {
@@ -207,9 +224,9 @@ public:
                 {"attrs", attrs});
         } else if (poolIt != PoolSubscriptions.end()) {
             if (!poolIt->second.IsFirstRemoval) {
-                // The first removal - try to re-subscribe in case it's just the pool removal from cache.
+                // Re-subscribe to check whether the pool was recreated.
                 poolIt->second.IsFirstRemoval = true;
-                Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
+                Send(NWorkloadManager::MakeResourcePoolRegistryId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
             } else {
                 // The second removal - the pool was really removed.
                 PoolSubscriptions.erase(poolIt);
@@ -233,8 +250,8 @@ public:
         // Register both in one actor turn so a pool update cannot remove policy between them.
         EnsurePoolRegistered(databaseId, poolId);
         if (Scheduler->IsEnabled()) {
-            auto query = Scheduler->AddOrUpdateQuery(databaseId, poolId, queryId);
-            response->Query = query;
+            std::tie(response->Query, response->InitialMemory) = Scheduler->AddOrUpdateQuery(
+                databaseId, poolId, queryId, ev->Get()->InitialMemoryDemand);
             YDB_LOG_DEBUG("Add",
                 {"query", databaseId},
                 {"poolId", poolId},

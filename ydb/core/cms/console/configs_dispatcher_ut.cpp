@@ -254,7 +254,7 @@ public:
 
     void SendSubscriptionRequest(const TActorContext &ctx)
     {
-        auto *req = new TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest;
+        auto *req = NActors::NewEvent<TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>();
         req->ConfigItemKinds = Kinds;
         ctx.Send(MakeConfigsDispatcherID(ctx.SelfID.NodeId()), req);
     }
@@ -285,7 +285,7 @@ public:
     {
         auto &rec = ev->Get()->Record;
         if (Sink) {
-            auto *event = new TEvPrivate::TEvGotNotification;
+            auto *event = NActors::NewEvent<TEvPrivate::TEvGotNotification>();
             event->ConfigId.Load(rec.GetConfigId());
             event->Config = rec.GetConfig();
             event->Local = rec.GetLocal();
@@ -308,7 +308,7 @@ public:
         HoldResponse = ev->Get()->Hold;
         if (!HoldResponse)
             ProcessEnqueuedEvents(ctx);
-        ctx.Send(ev->Sender, new TEvPrivate::TEvComplete);
+        ctx.Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvComplete>());
     }
 
     void Handle(TEvPrivate::TEvSetSubscription::TPtr &ev, const TActorContext &ctx)
@@ -356,7 +356,7 @@ public:
     void Bootstrap(const TActorContext &ctx) {
         Become(&TThis::StateWork);
         ctx.Send(MakeConfigsDispatcherID(ctx.SelfID.NodeId()),
-            new TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(
+            NActors::NewEvent<TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(
                 (ui32)NKikimrConsole::TConfigItem::PrivateDatabaseConfigItem, ctx.SelfID));
     }
 
@@ -369,7 +369,7 @@ public:
         {
             NKikimrOpaqueConfigUt::TUtPrivateDatabaseConfig impl;
             impl.CopyFrom(*it->second);                 // descriptor-checked, no RTTI
-            auto *event = new TEvPrivate::TEvParsedPrivateDatabaseConfig;
+            auto *event = NActors::NewEvent<TEvPrivate::TEvParsedPrivateDatabaseConfig>();
             event->SecretPort = impl.GetSecretPort();
             parsedCnt++;
             ctx.Send(Sink, event);
@@ -378,7 +378,7 @@ public:
             // opaque payload — section is absent / was cleared. Forward
             // it as a distinguishable event so tests can assert it.
             resetCnt++;
-            ctx.Send(Sink, new TEvPrivate::TEvResetPrivateDatabaseConfig);
+            ctx.Send(Sink, NActors::NewEvent<TEvPrivate::TEvResetPrivateDatabaseConfig>());
         }
         ctx.Send(ev->Sender, new TEvConsole::TEvConfigNotificationResponse(rec), 0, ev->Cookie);
     }
@@ -403,18 +403,18 @@ TActorId AddSubscriber(TTenantTestRuntime &runtime, TVector<ui32> kinds, bool ho
 void HoldSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
     TAutoPtr<IEventHandle> handle;
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(true)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(true)));
     runtime.GrabEdgeEventRethrow<TEvPrivate::TEvComplete>(handle);
 }
 
 void UnholdSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvHoldResponse(false)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(false)));
 }
 
 void SetSubscriptions(TTenantTestRuntime &runtime, TActorId aid, TVector<ui32> kinds)
 {
-    runtime.Send(new IEventHandle(aid, runtime.Sender, new TEvPrivate::TEvSetSubscription(kinds)));
+    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvSetSubscription>(kinds)));
 }
 
 } // anonymous namespace
@@ -545,8 +545,8 @@ config:
             UNIT_ASSERT(received.GetPileupReplicas());
 
             // Process the subscriber's ACK before adding another subscriber.
-            runtime.Send(new IEventHandle(dispatcher, runtime.Sender,
-                new TEvConfigsDispatcher::TEvGetStateRequest()));
+            runtime.Send(IEventHandle::Create(dispatcher, runtime.Sender,
+                NActors::NewEvent<TEvConfigsDispatcher::TEvGetStateRequest>()));
             runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         }
     }
@@ -1737,7 +1737,7 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
     }
 
     TConfigsDispatcherState QueryState(TTenantTestRuntime& runtime, TActorId dispatcherId) {
-        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new TEvConfigsDispatcher::TEvGetStateRequest()));
+        runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, NActors::NewEvent<TEvConfigsDispatcher::TEvGetStateRequest>()));
         TAutoPtr<IEventHandle> handle;
         auto response = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         return response->State;
@@ -2105,7 +2105,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(new IEventHandle(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
         const TString& answer = response->Answer;
@@ -2151,7 +2151,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(new IEventHandle(dispatcherId, edge, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
@@ -2219,7 +2219,7 @@ config:
         auto subscriptionState = [&]() {
             THttpRequest request(HTTP_METHOD_GET);
             NMonitoring::TMonService2HttpRequest monReq(nullptr, &request, nullptr, nullptr, "", nullptr);
-            runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, new NMon::TEvHttpInfo(monReq)));
+            runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
             TAutoPtr<IEventHandle> responseHandle;
             const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(responseHandle);
             const auto& answer = response->Answer;

@@ -1,10 +1,14 @@
 #pragma once
 
 #include <ydb/core/protos/mon.pb.h>
+#include <ydb/library/actors/http/http.h>
 
 namespace NMonitoring {
 
 struct TEvMon {
+    static void SetForwardedAddress(NKikimrMonProto::TSockAddr& proto,
+        const NHttp::THttpConfig::SocketAddressType& address, NActors::TActorId requester);
+
     enum {
         EvMonitoringRequest = NActors::NMon::HttpInfo + 10,
         EvMonitoringResponse,

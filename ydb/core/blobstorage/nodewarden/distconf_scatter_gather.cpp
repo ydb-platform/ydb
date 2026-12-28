@@ -332,6 +332,9 @@ namespace NKikimr::NStorage {
                 if (it != DirectBoundNodes.end()) {
                     const size_t n = it->second.ScatterTasks.erase(cookie);
                     Y_ABORT_UNLESS(n == 1);
+                    if (record.HasCollectBridgeCapability() && jt->second.Request.HasCollectBridgeCapability()) {
+                        it->second.BridgeCapabilityTaskId = jt->second.Request.GetTaskId();
+                    }
                 }
 
                 TScatterTask& task = jt->second;

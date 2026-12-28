@@ -110,8 +110,6 @@ struct IKqpNodeComputeActorFactory {
     std::atomic<bool> AccountDefaultPoolInScheduler = false;
     std::atomic<ui64> MkqlLightProgramMemoryLimit = 0;
     std::atomic<ui64> MkqlHeavyProgramMemoryLimit = 0;
-    std::atomic<ui64> TaskMemory = 0;
-    std::atomic<double> ElasticMemoryPercent = 100;
 
 public:
     struct TCreateArgs {
@@ -124,6 +122,7 @@ public:
         TIntrusivePtr<NRm::TTxState> TxInfo;
         NYql::NDq::IMemoryQuotaManager::TPtr TaskQuotaManager;
         NYql::NDq::IMemoryQuotaManager::TPtr ChannelQuotaManager;
+        NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
         TMaybe<NYql::NDq::TReportStatsSettings> ReportStatsSettings;
         NWilson::TTraceId TraceId;
         const TString& SerializedGUCSettings;

@@ -58,8 +58,8 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
     TEvKqp::IVectorIndexLevelsCachePtr GetVectorIndexLevelsCache(TTestActorRuntime& runtime) {
         auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId(0)), edge,
-            new TEvKqp::TEvGetVectorIndexLevelsCacheRequest()));
+        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId(0)), edge,
+            NActors::NewEvent<TEvKqp::TEvGetVectorIndexLevelsCacheRequest>()));
         auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvGetVectorIndexLevelsCacheResponse>(edge);
         return response->Get()->CachePtr;
     }
@@ -2011,9 +2011,9 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                 capturedCount++;
                 if (capturedCount == 3) {
                     // Add a duplicate event (checking issue #27095)
-                    auto dup = new NYql::NDq::IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived(
+                    auto dup = NActors::NewEvent<NYql::NDq::IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived>(
                         ev->Get<NYql::NDq::IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived>()->InputIndex);
-                    runtime->Send(new IEventHandle(ev->Recipient, ev->Sender, dup));
+                    runtime->Send(IEventHandle::Create(ev->Recipient, ev->Sender, dup));
                 }
             }
             return false;
@@ -2040,8 +2040,8 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
     TVector<TEvStateStorage::TEvInfo::TFollowerInfo> ResolveFollowers(TTestActorRuntime & runtime, ui64 tabletId, ui32 nodeIndex) {
         auto sender = runtime.AllocateEdgeActor(nodeIndex);
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), sender,
-            new TEvStateStorage::TEvLookup(tabletId, 0)),
+        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), sender,
+            NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0)),
             nodeIndex, true);
         auto ev = runtime.GrabEdgeEventRethrow<TEvStateStorage::TEvInfo>(sender);
         Y_ABORT_UNLESS(ev->Get()->Status == NKikimrProto::OK, "Failed to resolve tablet %" PRIu64, tabletId);
@@ -2146,14 +2146,12 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                 } else {
                     UNIT_ASSERT(shardType != 0);
                     UNIT_ASSERT(read.HasVectorTopK());
-                    auto & topK = read.GetVectorTopK();
+                    const auto& topK = read.GetVectorTopK();
                     ++vectorReads;
-                    if (shardType == postingType) {
-                        UNIT_ASSERT_VALUES_EQUAL(topK.GetHnswIndexId().GetOwnerId(), read.GetTableId().GetOwnerId());
-                        UNIT_ASSERT_GT(topK.GetHnswIndexId().GetLocalId(), 0u);
-                    } else {
-                        UNIT_ASSERT(!topK.HasHnswIndexId());
-                    }
+                    // This fixture uses a KMeans index. The vector search actor
+                    // sets graph settings only on HNSW posting reads.
+                    UNIT_ASSERT(!topK.HasHnswIndexId());
+                    UNIT_ASSERT(!topK.HasHnswEfSearch());
                     // Check that target and limit are pushed down
                     UNIT_ASSERT(topK.GetTargetVector() == "\x67\x71\x02");
                     if (shardType == (Covered ? postingType : mainType)) {
@@ -2182,7 +2180,8 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                     Followers ? TTxSettings::StaleRO() : TTxSettings::SerializableRW()).CommitTx())
                     .ExtractValueSync();
             });
-            UNIT_ASSERT(result.IsSuccess());
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 3u);
         }
         UNIT_ASSERT_GT(vectorReads, 0u);
         if (omitIndexOwner) { UNIT_ASSERT_GT(ownersCleared, 0u); }

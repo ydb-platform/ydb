@@ -306,7 +306,7 @@ namespace NKikimr {
         void SyncGuid(const TActorContext &ctx) {
             Become(&TThis::SyncGuidStateFunc);
             GuidRecoveryId = ctx.Register(CreateVDiskGuidRecoveryActor(SyncerCtx->VCtx, GInfo, CommitterId, SelfId(),
-                LocalSyncerState, SyncerCtx->Config->BaseInfo.ReadOnly));
+                LocalSyncerState, SyncerCtx->Config->BaseInfo.ReadOnly, SyncerData->ConfirmLocalFinalGeneration));
             ActiveActors.Insert(GuidRecoveryId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             Phase = TPhaseVal::PhaseSyncGuid;
         }
@@ -315,6 +315,18 @@ namespace NKikimr {
             ActiveActors.Erase(ev->Sender);
             GuidRecoveryId = TActorId();
             GuidRecovOutcome = std::make_unique<NSyncer::TOutcome>(std::move(ev->Get()->Outcome));
+
+            // Only the first run proves that the database hasn't replaced a lost one. DbBirthLsn can't tell this, as it is zero
+            // until the recovery finishes.
+            ui64 unfencedPeers = 0;
+            if (GuidRecovOutcome->Decision != EDecision::FirstRun) {
+                for (const auto& x : *SyncerData->Neighbors) {
+                    if (!x.Myself && x.Get().PeerSyncState.SyncState == TSyncState()) {
+                        unfencedPeers |= ui64(1) << x.OrderNumber;
+                    }
+                }
+            }
+            SyncerCtx->VCtx->SetUnfencedPeers(unfencedPeers);
 
             switch (GuidRecovOutcome->Decision) {
                 case EDecision::FirstRun:
@@ -743,14 +755,19 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         // BlobStorage Group Reconfiguration
         ////////////////////////////////////////////////////////////////////////
+        void UpdateGroupInfo(const TEvVGenerationChange& change) {
+            Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(change.NewInfo->GetTopology()),
+                SyncerCtx->VCtx->VDiskLogPrefix);
+            GInfo = change.NewInfo;
+            if (!SchedulerId && Phase != TPhaseVal::PhaseInconsistency) {
+                SyncerData->RequireMetadataSnapshot = change.RequireMetadataSnapshot;
+            }
+        }
+
         void ReadyModeHandle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
             Sublog.Log() << "Syncer: GenerationChange (ReadyModeHandle)\n";
-            // check that NewInfo has the same topology as the one VDisk started with
-            Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(msg->NewInfo->GetTopology()),
-                SyncerCtx->VCtx->VDiskLogPrefix);
-
-            GInfo = msg->NewInfo;
+            UpdateGroupInfo(*msg);
             // reconfigure scheduler
             if (SchedulerId) {
                 ctx.Send(SchedulerId, msg->Clone());
@@ -764,35 +781,22 @@ namespace NKikimr {
         void SyncGuidModeHandle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
             Sublog.Log() << "Syncer: GenerationChange (SyncGuidModeHandle)\n";
-            // check that NewInfo has the same topology as the one VDisk started with
-            Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(msg->NewInfo->GetTopology()),
-                SyncerCtx->VCtx->VDiskLogPrefix);
-
-            GInfo = msg->NewInfo;
+            UpdateGroupInfo(*msg);
             // reconfigure guid recovery actor
             Y_VERIFY_S(GuidRecoveryId != TActorId(), SyncerCtx->VCtx->VDiskLogPrefix);
             ctx.Send(GuidRecoveryId, msg->Clone());
         }
 
-        void InconsistencyModeHandle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
+        void InconsistencyModeHandle(TEvVGenerationChange::TPtr &ev, const TActorContext&) {
             auto *msg = ev->Get();
             Sublog.Log() << "Syncer: GenerationChange (InconsistencyModeHandle)\n";
-            // check that NewInfo has the same topology as the one VDisk started with
-            Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(msg->NewInfo->GetTopology()),
-                SyncerCtx->VCtx->VDiskLogPrefix);
-
-            Y_UNUSED(ctx);
-            GInfo = msg->NewInfo;
+            UpdateGroupInfo(*msg);
         }
 
         void RecoverLostDataModeHandle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
             Sublog.Log() << "Syncer: GenerationChange (RecoverLostDataModeHandle)\n";
-            // check that NewInfo has the same topology as the one VDisk started with
-            Y_VERIFY_S(SyncerCtx->VCtx->Top->EqualityCheck(msg->NewInfo->GetTopology()),
-                SyncerCtx->VCtx->VDiskLogPrefix);
-
-            GInfo = msg->NewInfo;
+            UpdateGroupInfo(*msg);
 
             if (SchedulerId) {
                 ctx.Send(SchedulerId, msg->Clone());

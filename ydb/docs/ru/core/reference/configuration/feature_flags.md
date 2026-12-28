@@ -78,9 +78,14 @@ feature_flags:
 | `enable_access_to_index_impl_tables`                     | Возможность [указания числа реплик](../../yql/reference/syntax/alter_table/indexes.md) для вторичного индекса |
 | `enable_backup_service` | [Коллекции резервных копий](../../concepts/datamodel/backup-collection.md): полные и инкрементальные резервные копии строковых таблиц |
 | `enable_changefeeds_export`, `enable_changefeeds_import` | Поддержка потоков изменений (changefeed) в операциях резервного копирования и восстановления |
+| `database_yaml_config_allowed` | [Замена YAML-конфигурации отдельной базы данных](../ydb-cli/commands/configuration/database.md#replace) |
+| `enable_get_node_labels` | [Получение меток узла для вычисления конфигурации](../ydb-cli/commands/configuration/database.md#resolve) |
+| `enable_single_composite_action_group` | [Запрос разрешений на обслуживание нескольких целей одной группой](../ydb-cli/commands/maintenance.md#lock) |
+| `enable_cms_smart_availability_mode` | [Режим проверки доступности `smart` при обслуживании](../ydb-cli/commands/maintenance.md#lock) |
 | `enable_checksum_table` | Вычисление контрольных сумм с помощью [`CHECKSUM TABLE`](../../yql/reference/syntax/checksum-table.md) и [`DigestAggregate`](../../yql/reference/udf/list/digest-aggregate.md). |
 | `enable_column_statistics` | Сбор [статистики столбцов](../../yql/reference/syntax/analyze.md) командой `ANALYZE` и её использование [стоимостным оптимизатором](../../concepts/query_execution/optimizer.md#statistics) при выборе плана запроса |
 | `enable_analyze_sampling` | [Сбор статистики по выборке](../../yql/reference/syntax/analyze.md#sampling) командой `ANALYZE ... SAMPLE` |
+| `enable_backup_table_checksum` | Вычисление контрольных сумм строковых таблиц на исходном кластере при серверном экспорте в S3 или файловую систему и проверка сумм на кластере назначения при импорте. Для операций через файловую систему также требуется `enable_fs_backups`. |
 | `enable_view_export`                                     | Поддержка представлений (`VIEW`) в операциях резервного копирования и восстановления |
 | `enable_export_auto_dropping`                            | Автоудаление временных директорий и таблиц при экспорте в S3 |
 | `enable_followers_stats`                                 | Системные представления с информацией об [истории перегруженных партиций](../../dev/system-views.md#top-overload-partitions) |
@@ -95,6 +100,7 @@ feature_flags:
 | `enable_resource_pools`                                  | Включение [пулов ресурсов](../../dev/resource-consumption-management.md) в Workload Manager |
 | `enable_grpc_audit`                                      | Включение [аудита](../../security/audit-log.md#grpc-connection) изменений состояния gRPC-соединения |
 | `enable_fs_backups`                                      | Включение операций [резервного копирования и восстановления на сетевую файловую систему](../../concepts/backup.md#nfs) |
+| `collect_hour_metric`                                    | Сбор [часовых метрик запросов](../../dev/system-views.md#query-metrics) в представлении `query_metrics_one_hour` |
 | `switch_to_config_v2`                                    | Переход с конфигурации V1 на [конфигурацию V2](../../devops/configuration-management/migration/migration-to-v2.md) |
 | `enable_streaming_queries`                               | Включение [потоковых запросов](../../concepts/streaming-query/streaming-query.md) |
 | `enable_user_attributes_in_topic_query`                  | [Пользовательские атрибуты сообщений](../../concepts/query_execution/topics.md#system-metadata) в запросах к топикам через `__ydb_user_attributes` |

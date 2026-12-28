@@ -212,9 +212,6 @@ struct TSchemeShard::TExport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
         }
 
         const TPath domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
-        if (domainPath.IsResolved() && Self->IsDatabaseFreezeBlocking(domainPath.Base()->PathId)) {
-            return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for exports");
-        }
         {
             TPath::TChecker checks = domainPath.Check();
             checks
@@ -937,7 +934,7 @@ private:
         );
 
         Y_ABORT_UNLESS(exportInfo.WaitTxId == InvalidTxId);
-        Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, exportInfo.Id);
+        Send(Self->TxAllocatorClient, NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(), 0, exportInfo.Id);
     }
 
     void AllocateTxId(TExportInfo& exportInfo, ui32 itemIdx) {
@@ -952,7 +949,7 @@ private:
         );
 
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-        Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, exportInfo.Id);
+        Send(Self->TxAllocatorClient, NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(), 0, exportInfo.Id);
     }
 
     void PrepareAutoDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db) {
@@ -998,7 +995,7 @@ private:
         uploader = ctx.Register(actor.GetResult());
         Self->RunningExportSchemeUploaders.emplace(uploader);
         // Bootstrap waits for this event: no S3 request is issued before commit.
-        Send(uploader, new TEvents::TEvWakeup());
+        Send(uploader, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void CompleteTransfer(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {

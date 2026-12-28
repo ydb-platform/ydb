@@ -83,7 +83,7 @@ namespace NKikimr {
 
         void Handle(TEvMediatorTimecast::TEvRegisterTablet::TPtr& ev) {
             const ui64 tabletId = ev->Get()->TabletId;
-            Send(ev->Sender, new TEvMediatorTimecast::TEvRegisterTabletResult(tabletId, new TMediatorTimecastEntry(Step, Step)));
+            Send(ev->Sender, NActors::NewEvent<TEvMediatorTimecast::TEvRegisterTabletResult>(tabletId, MakeIntrusive<TMediatorTimecastEntry>(Step, Step)));
         }
 
         void Handle(TEvMediatorTimecast::TEvUpdate::TPtr& ev) {
@@ -96,7 +96,7 @@ namespace NKikimr {
             const auto end = Waiters.upper_bound(step);
             for (auto it = Waiters.begin(); it != end; ++it) {
                 const auto& waiter = it->second;
-                Send(waiter.Sender, new TEvMediatorTimecast::TEvNotifyPlanStep(waiter.TabletId, step));
+                Send(waiter.Sender, NActors::NewEvent<TEvMediatorTimecast::TEvNotifyPlanStep>(waiter.TabletId, step));
             }
             Waiters.erase(Waiters.begin(), end);
         }
@@ -104,7 +104,7 @@ namespace NKikimr {
         void Handle(TEvMediatorTimecast::TEvWaitPlanStep::TPtr& ev) {
             const auto& request = *ev->Get();
             if (request.PlanStep <= Step->Get()) {
-                Send(ev->Sender, new TEvMediatorTimecast::TEvNotifyPlanStep(request.TabletId, Step->Get()));
+                Send(ev->Sender, NActors::NewEvent<TEvMediatorTimecast::TEvNotifyPlanStep>(request.TabletId, Step->Get()));
             } else {
                 Waiters.emplace(request.PlanStep, TWaiter{request.TabletId, ev->Sender});
                 if (AutoAdvance) {
@@ -127,7 +127,7 @@ namespace NKikimr {
             }
 
             entry->Update(Step->Get());
-            Send(ev->Sender, new TEvMediatorTimecast::TEvSubscribeReadStepResult(coordinatorId, 0, entry->Get(), entry));
+            Send(ev->Sender, NActors::NewEvent<TEvMediatorTimecast::TEvSubscribeReadStepResult>(coordinatorId, 0, entry->Get(), entry));
         }
 
     private:
@@ -326,7 +326,7 @@ namespace NKikimr {
         pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
 
         //get NodesInfo, nodes hostname and port are interested
-        runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, new TEvInterconnect::TEvListNodes));
+        runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         TAutoPtr<IEventHandle> handleNodesInfo;
         auto nodesInfo = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handleNodesInfo);
         auto bsConfigureRequest = MakeHolder<TEvBlobStorage::TEvControllerConfigRequest>();
@@ -773,7 +773,7 @@ namespace NKikimr {
             }
 
             TFakeHiveTabletInfo& tabletInfo = it->second;
-            ctx.Send(ctx.SelfID, new TEvFakeHive::TEvNotifyTabletDeleted(tabletInfo.TabletId));
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvFakeHive::TEvNotifyTabletDeleted>(tabletInfo.TabletId));
 
             // Destroy all follower actors, if any
             for (const auto& [followerId, launcherActorId] : it->second.FollowerLaunchers) {
@@ -957,8 +957,8 @@ namespace NKikimr {
             YDB_LOG_INFO_CTX(ctx, "TEvRequestDomainInfo",
                 {"tabletId", TabletID()},
                 {"domainKey", ev->Get()->DomainKey});
-            auto response = std::make_unique<TEvFakeHive::TEvRequestDomainInfoReply>(State->Domains[ev->Get()->DomainKey]);
-            ctx.Send(ev->Sender, response.release());
+            ctx.Send(ev->Sender,
+                NActors::NewEvent<TEvFakeHive::TEvRequestDomainInfoReply>(State->Domains[ev->Get()->DomainKey]));
         }
 
         void Handle(TEvFakeHive::TEvSubscribeToTabletDeletion::TPtr &ev, const TActorContext &ctx) {

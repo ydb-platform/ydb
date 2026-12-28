@@ -42,16 +42,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
         {
             auto& runtime = Env.GetRuntime();
             Edge = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvConfigRequest(queueName)));
+            runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(queueName)));
             const auto queue = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            runtime.Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvSubmitTask(
-                "hold", {{queue->GetLimit().GetCpu(), 0}}, taskType, 0, nullptr)));
+            runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+                "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, taskType, 0, nullptr)));
             TaskId = runtime.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
         }
 
         void Release() {
-            Env.GetRuntime().Send(new IEventHandle(MakeResourceBrokerID(), Edge, new TEvResourceBroker::TEvFinishTask(TaskId)));
+            Env.GetRuntime().Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvFinishTask>(TaskId)));
         }
     };
 

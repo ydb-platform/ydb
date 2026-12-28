@@ -1,10 +1,11 @@
+import errno
 import json
 import os
 import re
 import yatest.common
 import zlib
 
-from yql_utils import get_param as yql_get_param
+from yql_utils import get_gateway_cfg_patch, get_param as yql_get_param, merge_gateway_cfg_patch
 from google.protobuf import text_format
 import yql.essentials.providers.common.proto.gateways_config_pb2 as gateways_config_pb2
 
@@ -23,26 +24,24 @@ def _make_hash(x):
     return zlib.crc32(repr(x).encode("utf-8")) & 0xffffffff
 
 
-def get_sql_flags():
-    gateway_config = gateways_config_pb2.TGatewaysConfig()
+def get_sql2yql_gateway_args(config, suite, data_path, out_dir):
+    # Let sql2yql parse extended translation flags with their arguments.
+    path = yatest.common.source_path('yql/essentials/cfg/tests/gateways.conf')
+    patch = get_gateway_cfg_patch(config)
+    if patch:
+        gateways = gateways_config_pb2.TGatewaysConfig()
+        with open(path) as f:
+            text_format.Merge(f.read(), gateways)
+        merge_gateway_cfg_patch(os.path.join(data_path, suite, patch), gateways)
+        path = os.path.join(out_dir, 'gateways.conf')
+        with open(path, 'w') as f:
+            f.write(text_format.MessageToString(gateways))
 
-    with open(yatest.common.source_path('yql/essentials/cfg/tests/gateways.conf')) as f:
-        text_format.Merge(f.read(), gateway_config)
-
-    if yql_get_param('SQL_FLAGS'):
-        flags = yql_get_param('SQL_FLAGS').split(',')
-        gateway_config.SqlCore.TranslationFlags.extend(flags)
-
-    for flag in gateway_config.SqlCore.ExtendedTranslationFlags:
-        gateway_config.SqlCore.TranslationFlags.append(flag.Name)
-
-    return gateway_config.SqlCore.TranslationFlags
-
-
-try:
-    SQL_FLAGS = get_sql_flags()
-except BaseException:
-    SQL_FLAGS = None
+    args = ['--gateways-cfg=' + path]
+    flags = yql_get_param('SQL_FLAGS')
+    if flags:
+        args.append('--flags=' + flags)
+    return args
 
 
 def recursive_glob(root, begin_template=None, end_template=None):
@@ -172,28 +171,38 @@ def validate_cfg(result):
             "os",
             "param",
             "langver",
+            "yql_select_test_mode",
             "gateway_cfg_patch",
             "yt_out_table_attr",
             ), "Unknown command in .cfg: %s" % (r[0])
+        if r[0] == "yql_select_test_mode":
+            assert len(r) == 2 and r[1] in ("default", "reverse", "skip_comparison"), \
+                "Invalid yql_select_test_mode setting: %s" % " ".join(r)
 
 
 def get_config(suite, case, cfg, data_path):
     assert data_path is not None
-    result = []
+
+    def read_config(name):
+        with open(os.path.join(data_path, suite, get_cfg_file(name, case))) as stream:
+            config = [line.split() for line in stream if line.strip()]
+        validate_cfg(config)
+        return config
+
+    config = read_config(cfg)
+    if cfg == 'default.txt':
+        return config
+
     try:
-        default_cfg = get_cfg_file('default.txt', case)
-        inherit = ['canonize_peephole', 'canonize_lineage', 'peephole_use_blocks', 'langver']
-        with open(os.path.join(data_path, suite, default_cfg)) as cfg_file_content:
-            result = [line.strip().split() for line in cfg_file_content.readlines() if line.strip() and line.strip().split()[0]]
-        validate_cfg(result)
-        result = [r for r in result if r[0] in inherit]
-    except IOError:
-        pass
-    cfg_file = get_cfg_file(cfg, case)
-    with open(os.path.join(data_path, suite, cfg_file)) as cfg_file_content:
-        result = [line.strip().split() for line in cfg_file_content.readlines() if line.strip()] + result
-    validate_cfg(result)
-    return result
+        defaults = read_config('default.txt')
+    except IOError as error:
+        if error.errno != errno.ENOENT:
+            raise
+        return config
+
+    inherit = {'canonize_peephole', 'canonize_lineage', 'peephole_use_blocks', 'langver', 'yql_select_test_mode'}
+    inherit.difference_update(entry[0] for entry in config)
+    return config + [entry for entry in defaults if entry[0] in inherit]
 
 
 def load_json_file_strip_comments(path):

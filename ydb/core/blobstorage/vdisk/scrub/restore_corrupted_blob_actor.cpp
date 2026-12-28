@@ -21,6 +21,7 @@ namespace NKikimr {
         bool AllQueriesDone = false;
         ui32 ReadsPending = 0;
         ui32 WritesPending = 0;
+        std::vector<ui32> WritesPendingPerItem;
         std::optional<THullDsSnap> Snap;
 
         enum {
@@ -129,6 +130,7 @@ namespace NKikimr {
             for (auto& item : items) {
                 Items.push_back(std::move(item));
             }
+            WritesPendingPerItem.resize(Items.size());
         }
 
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -300,6 +302,7 @@ namespace NKikimr {
                 ev->RewriteBlob = true;
                 Send(SkeletonId, ev.release());
                 ++WritesPending;
+                ++WritesPendingPerItem[index];
             }
         }
 
@@ -311,6 +314,8 @@ namespace NKikimr {
             Y_VERIFY_S(WritesPending, VCtx->VDiskLogPrefix);
             --WritesPending;
             const auto& record = ev->Get()->Record;
+            Y_VERIFY_S(WritesPendingPerItem[record.GetCookie()], VCtx->VDiskLogPrefix);
+            --WritesPendingPerItem[record.GetCookie()];
             auto& item = Items[record.GetCookie()];
             switch (record.GetStatus()) {
                 case NKikimrProto::RACE:
@@ -367,8 +372,12 @@ namespace NKikimr {
         }
 
         void ReduceStatus(NKikimrProto::EReplyStatus status) {
-            for (auto& item : Items) {
-                item.Status = item.Status != NKikimrProto::UNKNOWN ? item.Status : status;
+            for (size_t i = 0; i < Items.size(); ++i) {
+                auto& item = Items[i];
+                // an item is not restored until all its parts are written, and an overloaded VDisk may postpone the writes
+                if (item.Status == NKikimrProto::UNKNOWN || (item.Status == NKikimrProto::OK && WritesPendingPerItem[i])) {
+                    item.Status = status;
+                }
             }
         }
 

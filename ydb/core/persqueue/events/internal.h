@@ -532,17 +532,6 @@ struct TEvPQ {
     };
 
 
-    struct TEvUpdateWriteTimestamp : public TEventLocal<TEvUpdateWriteTimestamp, EvUpdateWriteTimestamp> {
-        TEvUpdateWriteTimestamp(const ui64 cookie, const ui64 writeTimestamp)
-        : Cookie(cookie)
-        , WriteTimestamp(writeTimestamp)
-        {}
-
-        ui64 Cookie;
-        ui64 WriteTimestamp;
-    };
-
-
     struct TEvPartitionOffsets : public TEventLocal<TEvPartitionOffsets, EvPartitionOffsets> {
         TEvPartitionOffsets(const TActorId& sender, const TString& clientId)
         : Sender(sender)

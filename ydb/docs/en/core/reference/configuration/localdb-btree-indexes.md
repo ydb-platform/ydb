@@ -34,7 +34,7 @@ feature_flags:
 
 [Check the effective configuration](feature_flags.md#check-availability) for the nodes that run the affected tablets.
 
-Changing the flags leaves the on-disk format of existing SSTs unchanged. During compaction, LocalDB merges data from the selected SSTs into new SSTs and builds their indexes according to the current flag settings.
+Changing the flags leaves the on-disk format of existing SSTs unchanged. During [compaction](../../concepts/glossary.md#compaction), LocalDB merges data from the selected SSTs into new SSTs and builds their indexes according to the current flag settings.
 
 When LocalDB loads an SST, it selects an index for reads based on which indexes the SST contains:
 

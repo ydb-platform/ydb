@@ -44,6 +44,7 @@ PEERDIR(
     ydb/core/client/server
     ydb/core/cms/console
     ydb/core/driver_lib/run
+    ydb/core/driver_lib/udf_store/init
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/formats

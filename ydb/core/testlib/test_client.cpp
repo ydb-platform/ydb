@@ -21,6 +21,7 @@
 #include <ydb/core/cms/console/jaeger_tracing_configurator.h>
 #include <ydb/core/driver_lib/run/auto_config_initializer.h>
 #include <ydb/core/driver_lib/run/config_helpers.h>
+#include <ydb/core/driver_lib/udf_store/init/ydb_udf.h>
 #include <ydb/core/engine/mkql_engine_flat.h>
 #include <ydb/core/formats/clickhouse_block.h>
 #include <ydb/core/fq/libs/checkpoint_storage/storage_service.h>
@@ -158,7 +159,6 @@
 #include <ydb/services/ydb/ydb_scheme.h>
 #include <ydb/services/ydb/ydb_scripting.h>
 #include <ydb/services/ydb/ydb_table.h>
-#include <ydb/services/ydb/ydb_udf.h>
 #include <ydb/services/ymq/grpc_service.h>
 
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>

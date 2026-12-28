@@ -6300,7 +6300,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         CheckCreateExpressionDependencies(proposals, {});
     }
 
-    Y_UNIT_TEST(TableRpcValidationUsesOperationTimeout) {
+    Y_UNIT_TEST_TWIN(TableRpcValidationUsesOperationTimeout, ExceedsServerCap) {
         TTableRpcFixture fixture;
         auto& runtime = fixture.Runtime();
         TBlockEvents<TValidationRequest> requests(runtime);
@@ -6308,15 +6308,25 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         auto request = MakeRpcCreateTable("RpcOperationTimeout");
         AddRpcDefaultColumn(request, "v", DefaultExpr);
-        constexpr auto timeout = TDuration::Seconds(10);
+        constexpr auto serverCap = TDuration::Minutes(1);
+        const auto timeout = ExceedsServerCap ? TDuration::Minutes(2) : TDuration::Seconds(10);
         request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(timeout.Seconds());
         const auto started = runtime.GetCurrentTime();
         auto future = StartTableRpc<TCreateTableRpc>(runtime, std::move(request));
         const auto& validationRequest = WaitForRpcEvent(runtime, "validation request with operation timeout", requests, future);
 
         const auto deadline = TInstant::MicroSeconds(validationRequest->Get()->Record.GetDeadlineMicros());
-        UNIT_ASSERT_GE(deadline, started + timeout);
-        UNIT_ASSERT_LE(deadline, runtime.GetCurrentTime() + timeout);
+        const auto expectedTimeout = ExceedsServerCap ? serverCap : timeout;
+        UNIT_ASSERT_GE(deadline, started + expectedTimeout);
+        UNIT_ASSERT_LE(deadline, runtime.GetCurrentTime() + expectedTimeout);
+
+        if (ExceedsServerCap) {
+            runtime.AdvanceCurrentTime(serverCap);
+            const auto response = runtime.WaitFuture(future, TableRpcWait);
+            CheckRpcStatus(response.operation(), StatusIds::TIMEOUT);
+            CheckTableRpcIssue(response.operation(), "Column expression validation timed out");
+            return;
+        }
 
         requests.Stop().Unblock();
         const auto response = runtime.WaitFuture(future, TableRpcWait);

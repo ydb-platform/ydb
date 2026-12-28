@@ -48,7 +48,8 @@ protected:
             return;
         }
 
-        ValidationDeadline = Min(ValidationDeadline, ctx.Now() + TDuration::Minutes(1));
+        // Expression validation has its own server cap. Earlier client deadlines still apply.
+        ValidationDeadline = Min(ValidationDeadline, ctx.Now() + MaxValidationDuration);
         Preparation = ctx.Register(CreateTableExpressionPreparation(this->SelfId(), std::move(proposal),
             std::move(tablePath), this->Request_->GetInternalToken(), ValidationDeadline));
     }
@@ -82,6 +83,8 @@ protected:
     }
 
 private:
+    static constexpr auto MaxValidationDuration = TDuration::Minutes(1);
+
     TActorId Preparation;
     TInstant ValidationDeadline = TInstant::Max();
 };

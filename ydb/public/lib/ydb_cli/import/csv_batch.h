@@ -2,6 +2,7 @@
 
 #include <util/generic/string.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace NYdb::NConsoleClient::NPrivate {
@@ -17,7 +18,11 @@ struct TCsvBatch {
 
     void AppendArrowRecord(const TString& record, const TString* header, size_t reserveBytes) {
         if (ArrowInput.empty()) {
-            ArrowInput.reserve(reserveBytes + (header ? header->size() + 1 : 0));
+            // The final record can cross the byte threshold. Leave room for it
+            // without relying on the first record being a typical size.
+            const size_t slack = std::min<size_t>(4 * 1024, reserveBytes / 16);
+            const size_t dataBytes = std::max(record.size() + 1, reserveBytes + slack);
+            ArrowInput.reserve(dataBytes + (header ? header->size() + 1 : 0));
             if (header) {
                 ArrowInput.append(*header).append('\n');
             }

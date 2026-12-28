@@ -9863,7 +9863,20 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
             UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.front().iam_token(), "Bearer subject");
         }
-        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "timeout"), HTTP_BAD_GATEWAY);
+        TStringStream body;
+        THttpHeaders headers;
+        const auto status = setup.Http.DoPost("/viewer/tenantinfo", Batch, &body, {
+            {"Content-Type", "application/json"},
+            {"Authorization", "Bearer viewer"},
+            {"X-YaCloud-SubjectToken", "timeout"},
+            {"Origin", "https://example.org"},
+        }, &headers);
+        UNIT_ASSERT_VALUES_EQUAL(status, HTTP_BAD_GATEWAY);
+        const auto* origin = headers.FindHeader("Access-Control-Allow-Origin");
+        const auto* credentials = headers.FindHeader("Access-Control-Allow-Credentials");
+        UNIT_ASSERT(origin && credentials);
+        UNIT_ASSERT_VALUES_EQUAL(origin->Value(), "https://example.org");
+        UNIT_ASSERT_VALUES_EQUAL(credentials->Value(), "true");
     }
 
     Y_UNIT_TEST(BatchTimeoutWithoutTicketParserReply) {

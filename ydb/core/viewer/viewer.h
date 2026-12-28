@@ -356,6 +356,7 @@ public:
         return GetHTTPOK(request, "text/plain", response, lastModified);
     }
 
+    virtual TString GetHTTPBADGATEWAY(const TRequestState& request, TString contentType = {}, TString response = {}) = 0;
     virtual TString GetHTTPGATEWAYTIMEOUT(const TRequestState& request, TString contentType = {}, TString response = {}) = 0;
     virtual TString GetHTTPBADREQUEST(const TRequestState& request, TString contentType = {}, TString response = {}) = 0;
     virtual TString GETHTTPACCESSDENIED(const TRequestState& request, TString contentType = {}, TString response = {}) = 0;

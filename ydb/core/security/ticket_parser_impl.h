@@ -1779,9 +1779,12 @@ private:
             }
             std::erase_if(entries, [](const auto& entry) { return entry.Permissions.empty(); });
         }
-        if (denials.size() < request.Request.actions().items_size()
-                && response.subject().user_account().id().empty() && response.subject().service_account().id().empty()) {
-            return replyError("Missing subject in the IAM response", {}, false);
+        if (denials.size() < request.Request.actions().items_size()) {
+            TString subjectId;
+            const bool knownSubjectType = GetSubjectId(response.subject(), subjectId);
+            if (!knownSubjectType || subjectId.empty()) {
+                return replyError("Missing subject in the IAM response", {}, false);
+            }
         }
         Send(originalRequest->Sender, new TEvTicketParser::TEvBulkAuthorizeTicketResult(ticket, std::move(entries)), 0, originalRequest->Cookie);
     }

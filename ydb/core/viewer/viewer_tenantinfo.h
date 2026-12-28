@@ -157,10 +157,7 @@ private:
     }
 
     void ReplyAccessError() {
-        Error = "Bad Gateway";
-        auto response = HttpEvent->Get()->Request->CreateResponse("502", "Bad Gateway", "text/plain", "IAM authorization failed");
-        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(response)));
-        PassAway();
+        ReplyAndPassAway(Viewer->GetHTTPBADGATEWAY(GetRequest(), "text/plain", "IAM authorization failed"), "Bad Gateway");
     }
 
     void HandlePost(const NHttp::THttpIncomingRequest& http) {

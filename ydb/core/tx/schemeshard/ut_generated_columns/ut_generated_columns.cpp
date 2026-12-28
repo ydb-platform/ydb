@@ -856,7 +856,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         scans.Unblock(1);
         runtime.WaitFor("first generated column upload", [&] { return !uploads.empty(); }, TDuration::Seconds(30));
         const auto firstRequest = uploads.front()->Get()->Record;
-        const auto firstColumnId = firstRequest.GetFillIfUnset().GetColumnId();
+        UNIT_ASSERT_VALUES_EQUAL(firstRequest.GetRowScheme().ValueColumnIdsSize(), 1);
+        const auto firstColumnId = firstRequest.GetRowScheme().GetValueColumnIds(0);
         UNIT_ASSERT(firstColumnId);
         UNIT_ASSERT_VALUES_EQUAL(firstRequest.GetFillIfUnset().GetBuildIndexId(), firstBuild);
         auto rows = std::make_shared<NTxProxy::TUploadRows>();
@@ -903,10 +904,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             request->Record = firstRequest;
             request->Record.SetSchemaVersion(schemaVersion);
             request->Record.ClearCancelDeadlineMs();
-            request->Record.MutableRowScheme()->SetValueColumnIds(0, secondColumnId);
-            auto& target = *request->Record.MutableFillIfUnset();
-            target.SetBuildIndexId(buildId);
-            target.SetColumnId(columnId);
+            request->Record.MutableRowScheme()->SetValueColumnIds(0, columnId);
+            request->Record.MutableFillIfUnset()->SetBuildIndexId(buildId);
             runtime.SendToPipe(shard, uploadSender, request.Release(), 0, GetPipeConfigWithRetries());
             const auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(uploadSender);
             UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::SCHEME_CHANGED),

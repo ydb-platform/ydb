@@ -1292,9 +1292,11 @@ message TFencedRowsToLoad {
 
 message TEvUploadRowsRequest {
     message TFillIfUnset {
+        reserved 2;
+        reserved "ColumnId";
+
+        // The build owns the columns listed in RowScheme.ValueColumnIds.
         optional uint64 BuildIndexId = 1;
-        // Legacy target. The ordered targets are in RowScheme.ValueColumnIds.
-        optional uint32 ColumnId = 2;
     }
 
     optional uint64 TableId = 1;

@@ -64,6 +64,14 @@ class TestStreamingInYdb(StreamingTestBase):
             """)
             self.wait_completed_checkpoints(kikimr, query_name=name)
 
+            if not replace:
+                (started,) = query(f"SHOW CREATE STREAMING QUERY `{path}`")[0].rows
+                assert "READ_FROM = EARLIEST" in started.CreateQuery
+                assert f"OUTPUT_FROM = {output_from}" in started.CreateQuery
+                query(f"ALTER STREAMING QUERY `{name}` SET (RUN = FALSE)")
+                query(f"ALTER STREAMING QUERY `{name}` SET (RUN = TRUE)")
+                self.wait_completed_checkpoints(kikimr, query_name=name)
+
             (row,) = query(f"SHOW CREATE STREAMING QUERY `{path}`")[0].rows
             assert row.Path == name
             assert row.PathType == "StreamingQuery"

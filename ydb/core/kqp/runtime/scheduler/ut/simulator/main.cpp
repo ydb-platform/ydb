@@ -2,21 +2,26 @@
 // The clock, the random delays and the wake-ups of the tasks come from the simulation - no actor system.
 //
 // Commands (ids are given by the simulation, bytes and microseconds are integers):
-//   limits <cpu> <bytes>                     the total limits of the node
-//   pool <pool> <bytes | -1>                 a pool of the only database, -1 = no memory limit
-//   query <qid> <pool> <elastic %>           a query and the memory of its tx (SpillingPercent)
+//   limits <cpu> <bytes> [reserve %]                       the total limits and mandatory reserve percent of the node
+//   pool <pool> <bytes | -1> [weight] [cpu_lim | -1] [cpu_guar]  a pool of the only database, -1 = unlimited
+//   query <qid> <pool> [demand]                            a query and the memory of its tx (optional initial demand)
+//   default_mem <qid>                                      a pool-level memory consumer in the default pool without TQuery
 //   query_end <qid>
-//   task <tid> <qid>                         a schedulable task, woken up by the callback
-//   task_end <tid>                           stops the task if it executes or is throttled - like PassAway
-//   at <us>                                  sets the clock, never back
-//   start <tid>                              -> ok | delay <us>
+//   task <tid> <qid>                                       a schedulable task, woken up by the callback
+//   task_end <tid>                                         stops the task if it executes or is throttled - like PassAway
+//   at <us>                                                sets the clock, never back
+//   start <tid>                                            -> ok | delay <us>
 //   stop <tid>
-//   resumed <tid> <0 | 1>                    the throttled task is woken up: 1 = by the scheduler
-//   mem <qid> <bytes> <optional 0 | 1>       -> ok | no
+//   resumed <tid> <0 | 1>                                  the throttled task is woken up: 1 = by the scheduler
+//   mem <qid> <bytes> <optional 0 | 1>                     -> ok | no
+//   force_mem <qid> <bytes>                                unconditional IncreaseUsage (may exceed limits)
+//   demand <qid> <bytes>                                   set absolute memory demand for the next update
 //   free <qid> <bytes>
-//   avail <qid>                              -> bytes, negative on overuse
-//   update                                   UpdateFairShare
-//   state                                    -> ok <pool>:<CpuFairShare>:<MemoryFairShare>:<MemoryUsage> ...
+//   avail <qid>                                            -> bytes, negative on overuse
+//   update                                                 UpdateFairShare
+//   state                                                  -> ok <pool>:<CpuFairShare>:<MemoryFairShare>:<MemoryUsage> ...
+//   state_full                                             -> ok root:<lim>:<use>:<dem>:<defUse> <pool>:<cpu>:<memFS>:<start>:<liveFS>:<use>:<dem> ...
+//   qstate                                                 -> ok <qid>:<pool>:<liveFS>:<parentFS>:<use>:<dem>:<avail> ...
 //   quit
 // Every reply ends with " | <tid> ..." if some tasks were woken up since the previous reply.
 // An error is replied as "error <message>".

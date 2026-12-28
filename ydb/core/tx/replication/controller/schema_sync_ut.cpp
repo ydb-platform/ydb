@@ -141,6 +141,42 @@ ui64 ReadSchemaObjectId(TSchemaSyncEnv& env, ui64 rid) {
     return objects.GetList(0).GetStruct(0).GetOptional().GetUint64();
 }
 
+// Forwards everything to the source tx proxy; holds path describes and listings while closed, so no round completes.
+class TNavigateHold: public TActor<TNavigateHold> {
+public:
+    static constexpr ui64 ReleaseTag = 0x4e41;
+
+    TNavigateHold(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed, std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& event : Held) {
+                TActivationContext::Forward(event, Proxy);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Closed->load()) {
+            Held.push_back(ev);
+            ++*HeldCount;
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TVector<TAutoPtr<IEventHandle>> Held;
+};
+
 void WaitForNotReplicatedIndex(TSchemaSyncEnv& env) {
     env.WaitFor([&] {
         const auto record = env.Describe();
@@ -639,15 +675,27 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         env.CreateTopic(env.Source, "/Root/src/topic");
         const auto hasReason = [&] {
             const auto result = PublicDescribe(env);
-            const auto& notReplicated = result.GetReplicationDescription().GetSchemaSync()->NotReplicatedObjects;
+            const auto& schemaSync = result.GetReplicationDescription().GetSchemaSync();
+            UNIT_ASSERT_C(schemaSync, "no schema_sync in the public describe");
+            const auto& notReplicated = schemaSync->NotReplicatedObjects;
             return notReplicated.size() == 1 && notReplicated[0].SourcePath == "/Root/src/topic"
                 && notReplicated[0].Reason == reason;
         };
         env.WaitFor(hasReason, "topic listed with its reason");
+        auto& source = env.Source.GetRuntime();
+        auto closed = std::make_shared<std::atomic<bool>>(false);
+        auto held = std::make_shared<std::atomic<ui32>>(0);
+        const auto hold = source.Register(new TNavigateHold(source.GetLocalServiceId(MakeTxProxyID()), closed, held));
+        source.RegisterService(MakeTxProxyID(), hold);
         for (bool reboot : {false, true}) {
             if (reboot) {
+                closed->store(true);
                 env.RebootController();
+                // The reason must come from the persisted state: the first round after the boot is held.
+                env.WaitFor([&] { return held->load() > 0; }, "a held round");
                 UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
+                closed->store(false);
+                source.Send(new IEventHandle(hold, env.Source.GetSender(), new TEvents::TEvWakeup(TNavigateHold::ReleaseTag)));
             }
             for (int i = 0; i < 3; ++i) {
                 env.WaitRound();

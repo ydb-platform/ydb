@@ -47,12 +47,16 @@ class PublicWriterSettings:
     # Backpressure is enabled when at least one of the limits above is set.
     # None = wait indefinitely for buffer space; positive value = raise TopicWriterBufferFullError on timeout.
     buffer_wait_timeout_sec: Optional[float] = None
+    writer_name: Optional[str] = None
+    """Optional metric name, unique among active writers when non-empty."""
     # Internal hook used by the multi-partition writer. Called with a connection error
     # before the default retry classification; returning True force-stops the writer
     # (used to catch OVERLOADED on a split partition). Not part of the public writer() API.
     _on_check_retriable_error: Optional[typing.Callable[[BaseException], bool]] = None
 
     def __post_init__(self):
+        if self.writer_name is not None and not isinstance(self.writer_name, str):
+            raise TypeError("Unsupported type for writer_name field: '%s'" % type(self.writer_name))
         if self.producer_id is None:
             self.producer_id = uuid.uuid4().hex
         validate_buffer_limits(self.max_buffer_size_bytes, self.max_buffer_messages, self.buffer_wait_timeout_sec)
@@ -162,6 +166,8 @@ class PublicMessage:
 
 class InternalMessage(StreamWriteMessage.WriteRequest.MessageData, IToProto):
     codec: PublicCodec
+    _accepted_at: Optional[typing.Tuple[Any, int, float]]
+    _first_sent_at: Optional[typing.Tuple[Any, int, float]]
 
     def __init__(self, mess: PublicMessage):
         metadata_items: Dict[str, bytes] = {}
@@ -188,6 +194,8 @@ class InternalMessage(StreamWriteMessage.WriteRequest.MessageData, IToProto):
             partitioning=None,
         )
         self.codec = PublicCodec(PublicCodec.RAW)
+        self._accepted_at = None
+        self._first_sent_at = None
 
     def _get_bytes(self, obj: Optional[PublicMessage.SimpleSourceType]) -> bytes:
         if obj is None:

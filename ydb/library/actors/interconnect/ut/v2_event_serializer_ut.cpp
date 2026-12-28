@@ -1340,6 +1340,92 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         UNIT_ASSERT(processor.Events.empty());
     }
 
+    Y_UNIT_TEST(RejectsCorruptPayload) {
+        TEventSerializer ser(true);
+        ser.Push(MakeIndexedEvent(1, 0, 100, false));
+        std::vector<TRcBuf> bufs;
+        TString main = ConcatSpans(Serialize(ser, bufs));
+        UNIT_ASSERT(ExtractEventHeader(main).Checksum);
+        const auto pos = main.find(MakeSomeData(0, 100));
+        UNIT_ASSERT(pos != TString::npos);
+        main.Detach()[pos] ^= 1;
+
+        for (size_t split : {size_t(0), pos + 1}) {
+            TEventDeserializer deser(TScopeId{});
+            TEventProcessor processor;
+            if (split) {
+                deser.Push(TRcBuf::Copy(TContiguousSpan(main.data(), split)), &processor, {});
+            }
+            auto tail = TRcBuf::Copy(TContiguousSpan(main.data() + split, main.size() - split));
+            UNIT_ASSERT_EXCEPTION(deser.Push(std::move(tail), &processor, {}), TExEventFormatError);
+            UNIT_ASSERT(processor.Events.empty());
+        }
+    }
+
+    Y_UNIT_TEST(RejectsCorruptXdcPayload) {
+        TEventSerializer ser(true, true);
+        ser.Push(MakeIndexedEvent(1, 0, 8192, true));
+        std::vector<TRcBuf> mainBufs, xdcBufs;
+        auto [mainSpans, xdcSpans] = SerializeXdc(ser, mainBufs, xdcBufs);
+        const TString main = ConcatSpans(mainSpans);
+        TString xdc = ConcatSpans(xdcSpans);
+        UNIT_ASSERT(!xdc.empty());
+        xdc.Detach()[0] ^= 1;
+
+        TEventDeserializer deser(TScopeId{});
+        TEventProcessor processor;
+        deser.Push(TRcBuf::Copy(TContiguousSpan(main)), &processor, {});
+        size_t pos = 0;
+        UNIT_ASSERT_EXCEPTION(FeedXdc(deser, xdc, pos, processor), TExEventFormatError);
+        UNIT_ASSERT(processor.Events.empty());
+    }
+
+    Y_UNIT_TEST(RejectsMalformedChunks) {
+        using TChunk = TEventSerializer::TChunkHeader;
+        using TSection = TEventSerializer::TXdcSection;
+        auto chunk = [](ui16 type, ui16 length) {
+            const TChunk header{length, type};
+            TString bytes(header.GetMainChannelLength(), '\0');
+            memcpy(bytes.Detach(), &header, sizeof(header));
+            return TRcBuf::Copy(TContiguousSpan(bytes));
+        };
+        auto reject = [](std::initializer_list<TRcBuf> chunks) {
+            TEventDeserializer deser(TScopeId{});
+            TEventProcessor processor;
+            for (auto it = chunks.begin(); it + 1 != chunks.end(); ++it) {
+                deser.Push(*it, &processor, {});
+            }
+            UNIT_ASSERT_EXCEPTION(deser.Push(*(chunks.end() - 1), &processor, {}), TExEventFormatError);
+            UNIT_ASSERT(processor.Events.empty());
+        };
+        constexpr ui16 headerSize = sizeof(TEventSerializer::TEventHeader);
+        const auto header = chunk(TChunk::kEventHeader | 1, headerSize);
+        const auto partial = chunk(TChunk::kEventHeader | 1, 1);
+        const auto body = chunk(TChunk::kEventChunk | 1, 2);
+        const auto declare = MakeXdcDeclareChunk({TSection{.Size = 1}});
+        reject({chunk(TChunk::kSystem, 1)}); // zero is an invalid protobuf tag
+        reject({chunk(TChunk::kEventHeader | 1, headerSize + 1)});
+        reject({partial, header});
+        reject({partial, body});
+        reject({chunk(TChunk::kXdcDeclare | 1, 1)});
+        reject({body, declare});
+        reject({partial, declare});
+        reject({chunk(TChunk::kXdcPush | TChunk::ChannelMask, 1)});
+        reject({declare, chunk(TChunk::kXdcPush | 1, 2)});
+        reject({declare, header}); // missing PUSH
+        for (ui32 size : {1u, 3u}) {
+            reject({MakeXdcDeclareChunk({TSection{.Size = size, .Alignment = 8, .Flags = TSection::FlagInline}}),
+                body, header});
+        }
+    }
+
+    Y_UNIT_TEST(RejectsUnexpectedXdcBytes) {
+        TEventDeserializer deser(TScopeId{});
+        TEventProcessor processor;
+        UNIT_ASSERT_EXCEPTION(deser.CommitXdcBytes(1, &processor, {}), TExEventFormatError);
+        UNIT_ASSERT(processor.Events.empty());
+    }
+
     Y_UNIT_TEST(XdcDeclareRejectsOutOfRangeGeometry) {
         AssertXdcDeclareRejected({TEventSerializer::TXdcSection{
             .Size = static_cast<ui32>(EventMaxByteSize + 1),

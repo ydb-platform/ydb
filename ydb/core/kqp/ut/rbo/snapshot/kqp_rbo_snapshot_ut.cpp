@@ -478,11 +478,11 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
         const auto& item = request->Get()->StatRequests.front();
         UNIT_ASSERT(item.PathId == TPathId(123, 456));
         UNIT_ASSERT(item.ColumnTags.AsSingle() == 7);
-        auto reply = MakeHolder<NStat::TEvStatistics::TEvGetStatisticsResult>();
+        auto reply = NActors::MakeEventUnique<NStat::TEvStatistics::TEvGetStatisticsResult>();
         auto& stat = reply->StatResponses.emplace_back();
         stat.Req = item;
         stat.SimpleColumn.Data.emplace().SetCountDistinct(23);
-        runtime.Send(new IEventHandle(request->Sender, statistics, reply.Release()));
+        runtime.Send(IEventHandle::Create(request->Sender, statistics, reply.release()));
         runtime.WaitFor("snapshot statistics response", [&] { return future.IsReady(); });
         const auto status = transformer->ApplyAsyncChanges(rewritten, output, ctx);
         UNIT_ASSERT(typeCtx.ColumnStatisticsByTableName.at(statTable)->Data.at("value").HyperLogLog == 23);

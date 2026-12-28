@@ -1,6 +1,7 @@
 #include "kqp_name_resolver.h"
 #include "kqp_new_parser.h"
 #include "kqp_ast_visit.h"
+#include "kqp_string_literal.h"
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/ast/yql_expr.h>
@@ -262,6 +263,9 @@ private:
     // Decode quoted spelling using the selected dialect without case folding.
     // Identifier case remains significant after escaping has been removed.
     TString Decode(const TString& text, const TSourceRange& range) const {
+        if (auto content = TryDecodeMultilineString(text)) {
+            return std::move(*content);
+        }
         if (text.empty() || (text[0] != '`' && text[0] != '\'' && text[0] != '"')) {
             return text;
         }

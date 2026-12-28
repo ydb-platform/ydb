@@ -303,6 +303,7 @@ public:
     NCommon::TConfSetting<bool, Dynamic> PassOptLLVMToDqCodecs;
     NCommon::TConfSetting<size_t, Dynamic> DQRPCReaderInflight;
     NCommon::TConfSetting<TDuration, Dynamic> DQRPCReaderTimeout;
+    NCommon::TConfSetting<TDuration, Dynamic> DQRPCWriterTimeout;
     NCommon::TConfSetting<TSet<TString>, Dynamic> BlockReaderSupportedTypes;
     NCommon::TConfSetting<TSet<NUdf::EDataSlot>, Dynamic> BlockReaderSupportedDataTypes;
     NCommon::TConfSetting<TString, Dynamic> _BinaryCacheFolder;
@@ -334,6 +335,7 @@ public:
     NCommon::TConfSetting<bool, Static> BypassIdentityMapWithSysColumns;
     NCommon::TConfSetting<NSize::TSize, Static> EvaluationTableSizeLimit;
     NCommon::TConfSetting<TSet<TString>, Static> DisableOptimizers;
+    NCommon::TConfSetting<bool, Static> EnableHasItemsOverRead;
     NCommon::TConfSetting<ui32, Static> MaxInputTables;
     NCommon::TConfSetting<ui32, Static> MaxInputTablesForSortedMerge;
     NCommon::TConfSetting<ui32, Static> MaxOutputTables;

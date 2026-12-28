@@ -129,6 +129,10 @@ public:
         if (!!TxAddSharding) {
             TxAddSharding->Complete(ctx);
         }
+        if (SchemaTxBody.HasTruncateTable()) {
+            const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable());
+            owner.TablesManager.TruncateTableOnComplete(schemeShardLocalPathId, { GetStep(), GetTxId() }, owner.GetTabletCounters());
+        }
         for (TActorId subscriber : NotifySubscribers) {
             auto event = MakeHolder<TEvColumnShard::TEvNotifyTxCompletionResult>(owner.TabletID(), GetTxId());
             ctx.Send(subscriber, event.Release(), 0, 0);

@@ -223,6 +223,7 @@ void TKqpCountersBase::Init() {
     TxEvicted = KqpGroup->GetCounter("Transactions/Evicted", true);
     OnlineRORequests = KqpGroup->GetCounter("Isolation/OnlineRO/Requests", true);
     OnlineROWithInconsistentReadsRequests = KqpGroup->GetCounter("Isolation/OnlineROWithInconsistentReads/Requests", true);
+    SnapshotRWRequests = KqpGroup->GetCounter("Isolation/SnapshotRW/Requests", true);
 
     TxActivePerSession = KqpGroup->GetHistogram(
         "Transactions/TxActivePerSession", NMonitoring::ExponentialHistogram(16, 2, 1));
@@ -550,6 +551,10 @@ void TKqpCountersBase::ReportOnlineROWithInconsistentReads() {
     OnlineROWithInconsistentReadsRequests->Inc();
 }
 
+void TKqpCountersBase::ReportSnapshotRW() {
+    SnapshotRWRequests->Inc();
+}
+
 void TKqpCountersBase::ReportQueryCacheHit(bool hit) {
     if (hit) {
         CompileQueryCacheHits->Inc();
@@ -768,6 +773,10 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
             DbWatcherActorId = ActorSystem->Register(NSysView::CreateDbWatcherActor(callback));
         }
     }
+
+    VectorSpecializedStarted = KqpGroup->GetCounter("Vector/SpecializedStarted", true);
+    VectorSpecializedCompleted = KqpGroup->GetCounter("Vector/SpecializedCompleted", true);
+    VectorSpecializedFallback = KqpGroup->GetCounter("Vector/SpecializedFallback", true);
 
     /* Lease updates counters */
     LeaseUpdateLatency = KqpGroup->GetHistogram(
@@ -1343,6 +1352,13 @@ void TKqpCounters::ReportOnlineROWithInconsistentReads(TKqpDbCountersPtr dbCount
     TKqpCountersBase::ReportOnlineROWithInconsistentReads();
     if (dbCounters) {
         dbCounters->ReportOnlineROWithInconsistentReads();
+    }
+}
+
+void TKqpCounters::ReportSnapshotRW(TKqpDbCountersPtr dbCounters) {
+    TKqpCountersBase::ReportSnapshotRW();
+    if (dbCounters) {
+        dbCounters->ReportSnapshotRW();
     }
 }
 

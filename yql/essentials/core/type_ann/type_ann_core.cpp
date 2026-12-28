@@ -8104,7 +8104,7 @@ IGraphTransformer::TStatus IfPresentWrapper(const TExprNode::TPtr& input, TExprN
     return IGraphTransformer::TStatus::Ok;
 }
 
-IGraphTransformer::TStatus StructMergeWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
+IGraphTransformer::TStatus StructMergeWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     auto maxArgc = (input->Content() == "StructDifference" || input->Content() == "StructSymmetricDifference") ? 2 : 3;
     if (!EnsureMinMaxArgsCount(*input, 2, maxArgc, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
@@ -8139,6 +8139,14 @@ IGraphTransformer::TStatus StructMergeWrapper(const TExprNode::TPtr& input, TExp
     }
     auto rightType = right->GetTypeAnn()->Cast<TStructExprType>();
 
+    const bool isUnion = input->Content() == "StructUnion";
+    const bool isIntersection = input->Content() == "StructIntersection";
+    auto mode = EStructMergeMode::Legacy;
+    if (input->ChildrenSize() == 2 && (isUnion || isIntersection)) {
+        mode = ctx.Types.StructMergeMode.GetOrElse(
+            IsAvailable(NFeature::StructMergeFix, ctx.Types) ? EStructMergeMode::New : EStructMergeMode::Legacy);
+    }
+
     TExprNode::TPtr mergeLambda = nullptr;
     if (input->ChildrenSize() == 3) {
         bool isUniversal;
@@ -8151,7 +8159,7 @@ IGraphTransformer::TStatus StructMergeWrapper(const TExprNode::TPtr& input, TExp
             return IGraphTransformer::TStatus::Ok;
         }
         mergeLambda = input->ChildPtr(2);
-    } else {
+    } else if (mode != EStructMergeMode::New) {
         // clang-format off
         mergeLambda = ctx.Expr.Builder(input->Pos())
             .Lambda()
@@ -8182,33 +8190,57 @@ IGraphTransformer::TStatus StructMergeWrapper(const TExprNode::TPtr& input, TExp
         // clang-format on
     };
 
-    auto mergeMembers = [&ctx, &buildJustMember, &input, &left, &right, &mergeLambda](const TStringBuf& name, bool hasLeft, bool hasRight) -> TExprNode::TPtr {
-        auto leftMaybe = hasLeft ? buildJustMember(left, name) : ctx.Expr.NewCallable(input->Pos(), "Nothing", {ExpandType(input->Pos(), *ctx.Expr.MakeType<TOptionalExprType>(right->GetTypeAnn()->Cast<TStructExprType>()->FindItemType(name)), ctx.Expr)});
+    auto mergeMembers = [&](const TStringBuf& name, bool hasLeft, bool hasRight) -> TExprNode::TPtr {
+        if (mode == EStructMergeMode::New) {
+            // clang-format off
+            return ctx.Expr.Builder(input->Pos())
+                .List()
+                    .Atom(0, name)
+                    .Callable(1, "Member")
+                        .Add(0, hasLeft ? left : right)
+                        .Atom(1, name)
+                    .Seal()
+                .Seal()
+            .Build();
+            // clang-format on
+        }
 
-        auto rightMaybe = hasRight ? buildJustMember(right, name) : ctx.Expr.NewCallable(input->Pos(), "Nothing", {ExpandType(input->Pos(), *ctx.Expr.MakeType<TOptionalExprType>(left->GetTypeAnn()->Cast<TStructExprType>()->FindItemType(name)), ctx.Expr)});
+        auto leftMaybe = hasLeft ? buildJustMember(left, name) : ctx.Expr.NewCallable(input->Pos(), "Nothing", {ExpandType(input->Pos(), *ctx.Expr.MakeType<TOptionalExprType>(rightType->FindItemType(name)), ctx.Expr)});
+
+        auto rightMaybe = hasRight ? buildJustMember(right, name) : ctx.Expr.NewCallable(input->Pos(), "Nothing", {ExpandType(input->Pos(), *ctx.Expr.MakeType<TOptionalExprType>(leftType->FindItemType(name)), ctx.Expr)});
 
         // clang-format off
-        return ctx.Expr.Builder(input->Pos())
-            .List()
-                .Atom(0, name)
-                .Apply(1, mergeLambda)
-                    .With(0)
-                        .Callable("String")
-                            .Atom(0, name)
-                        .Seal()
-                    .Done()
-                    .With(1, leftMaybe)
-                    .With(2, rightMaybe)
-                .Seal()
+        auto value = ctx.Expr.Builder(input->Pos())
+            .Apply(mergeLambda)
+                .With(0)
+                    .Callable("String")
+                        .Atom(0, name)
+                    .Seal()
+                .Done()
+                .With(1, leftMaybe)
+                .With(2, rightMaybe)
             .Seal()
         .Build();
         // clang-format on
+
+        if (mode == EStructMergeMode::Fail && hasLeft && hasRight) {
+            const auto message = TStringBuilder() << input->Content() << " field '" << name
+                                                  << "' changes type in language version 2026.03";
+            // clang-format off
+            value = ctx.Expr.Builder(input->Pos())
+                .Callable("EnsureType")
+                    .Add(0, value)
+                    .Add(1, ExpandType(input->Pos(), *leftType->FindItemType(name), ctx.Expr))
+                    .Atom(2, message)
+                .Seal()
+            .Build();
+            // clang-format on
+        }
+        return ctx.Expr.NewList(input->Pos(), {ctx.Expr.NewAtom(input->Pos(), name), value});
     };
 
     TExprNode::TListType children;
 
-    bool isUnion = input->Content() == "StructUnion";
-    bool isIntersection = input->Content() == "StructIntersection";
     bool isDifference = input->Content() == "StructDifference";
     bool isSymmDifference = input->Content() == "StructSymmetricDifference";
 
@@ -14533,51 +14565,26 @@ IGraphTransformer::TStatus FromYsonSimpleType(const TExprNode::TPtr& input, TExp
     return IGraphTransformer::TStatus::Ok;
 }
 
-IGraphTransformer::TStatus CurrentOperationIdWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
+template <TMaybe<TString> TYqlOperationOptions::*Option>
+IGraphTransformer::TStatus CurrentOperationOptionWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
     if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
         return IGraphTransformer::TStatus::Error;
     }
 
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.Id.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
-    return IGraphTransformer::TStatus::Repeat;
-}
-
-IGraphTransformer::TStatus CurrentOperationSharedIdWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
-    if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
+    TString value = (ctx.Types.OperationOptions.*Option).GetOrElse("");
+    const auto& qContext = ctx.Types.QContext;
+    if (qContext) {
+        const TQItemKey key{.Component = "TypeAnnotation", .Label = TString(input->Content())};
+        if (qContext.CanRead()) {
+            const auto loaded = qContext.GetReader()->Get(key).GetValueSync();
+            YQL_ENSURE(loaded, "Missing replay data for " << key.Label);
+            value = loaded->Value;
+        } else {
+            qContext.GetWriter()->Put(key, value).GetValueSync();
+        }
     }
 
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.SharedId.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
-    return IGraphTransformer::TStatus::Repeat;
-}
-
-IGraphTransformer::TStatus CurrentAuthenticatedUserWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx) {
-    if (!EnsureArgsCount(*input, 0, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    // clang-format off
-    output = ctx.Expr.Builder(input->Pos())
-        .Callable("String")
-            .Atom(0, ctx.Types.OperationOptions.AuthenticatedUser.GetOrElse(""))
-        .Seal()
-        .Build();
-    // clang-format on
-
+    output = ctx.Expr.NewCallable(input->Pos(), "String", {ctx.Expr.NewAtom(input->Pos(), value)});
     return IGraphTransformer::TStatus::Repeat;
 }
 
@@ -16624,10 +16631,10 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     Functions["PgToRecord"] = &PgToRecordWrapper;
     Functions["PgIterate"] = &SqlIterateWrapper;
     Functions["PgIterateAll"] = &SqlIterateWrapper;
-    Functions["StructUnion"] = &StructMergeWrapper;
-    Functions["StructIntersection"] = &StructMergeWrapper;
-    Functions["StructDifference"] = &StructMergeWrapper;
-    Functions["StructSymmetricDifference"] = &StructMergeWrapper;
+    ExtFunctions["StructUnion"] = &StructMergeWrapper;
+    ExtFunctions["StructIntersection"] = &StructMergeWrapper;
+    ExtFunctions["StructDifference"] = &StructMergeWrapper;
+    ExtFunctions["StructSymmetricDifference"] = &StructMergeWrapper;
 
     Functions["AutoDemux"] = &AutoDemuxWrapper;
     Functions["AggrCountInit"] = &AggrCountInitWrapper;
@@ -16905,9 +16912,9 @@ TSyncFunctionsMap::TSyncFunctionsMap() {
     ExtFunctions["Udf"] = &UdfWrapper;
     ExtFunctions["ScriptUdf"] = &ScriptUdfWrapper;
     ExtFunctions["ParseType"] = &ParseTypeWrapper;
-    ExtFunctions["CurrentOperationId"] = &CurrentOperationIdWrapper;
-    ExtFunctions["CurrentOperationSharedId"] = &CurrentOperationSharedIdWrapper;
-    ExtFunctions["CurrentAuthenticatedUser"] = &CurrentAuthenticatedUserWrapper;
+    ExtFunctions["CurrentOperationId"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::Id>;
+    ExtFunctions["CurrentOperationSharedId"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::SharedId>;
+    ExtFunctions["CurrentAuthenticatedUser"] = &CurrentOperationOptionWrapper<&TYqlOperationOptions::AuthenticatedUser>;
     ExtFunctions["CurrentLanguageVersion"] = &CurrentLanguageVersionWrapper;
     ExtFunctions["SecureParam"] = &SecureParamWrapper;
     ExtFunctions["UnsafeTimestampCast"] = &UnsafeTimestampCastWrapper;

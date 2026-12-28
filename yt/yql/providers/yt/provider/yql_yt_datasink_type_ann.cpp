@@ -483,7 +483,7 @@ private:
             return TStatus::Error;
         }
 
-        const bool enableDynamicTablesWrite = State_->Configuration->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(false);
+        const bool enableDynamicTablesWrite = State_->Configuration->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(true);
         bool notFlowDynamic = meta->IsDynamic && State_->Types->EngineType != EEngineType::Ytflow;
         if (notFlowDynamic) {
             if (!enableDynamicTablesWrite) {
@@ -2261,6 +2261,12 @@ private:
             if (!tableInfo.Meta->SqlView.empty()) {
                 ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() <<
                 "View "  << tableInfo.Name.Quote() << " is not suitable for altering."));
+                return TStatus::Error;
+            }
+
+            if (tableInfo.Meta->Attrs.contains(YqlReadUdfAttribute)) {
+                ctx.AddError(TIssue(ctx.GetPosition(alter.Table().Pos()), TStringBuilder() << TYtAlterTable::CallableName()
+                    << " cannot be applied to tables with the " << YqlReadUdfAttribute << " attribute"));
                 return TStatus::Error;
             }
 

@@ -11,11 +11,13 @@ SRCS(
     bridge_ut.cpp
     database_ut.cpp
     cluster_ut.cpp
+    maintenance_ut.cpp
     scheme_ut.cpp
     oidc_credentials_ut.cpp
     completion_ut.cpp
     embedded_client_ut.cpp
     tablet_ut.cpp
+    workload_stats_loop_ut.cpp
 )
 
 END()

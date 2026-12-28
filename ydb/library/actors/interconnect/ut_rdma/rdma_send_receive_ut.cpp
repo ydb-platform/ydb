@@ -1,5 +1,7 @@
 #include "rdma_xdc_test_common.h"
 
+#include <ydb/library/actors/interconnect/rdma/events.h>
+
 namespace {
 
 class THistogramSampleCountConsumer : public NMonitoring::ICountableConsumer {
@@ -72,6 +74,37 @@ TEST_P(RdmaSendReceiveTestCqMode, MainChannelTraffic) {
 
     UNIT_ASSERT(receiverPtr->WaitForReceive(numEvents, 20));
     UNIT_ASSERT_VALUES_EQUAL(GetSessionCounter(cluster, 2, 1, "BytesWrittenToSocket"), bytesWrittenToSocketBefore);
+}
+
+TEST_P(RdmaSendReceiveTestCqMode, IgnoresStaleSendErrors) {
+    using NInterconnect::NRdma::TEvRdmaIoDone;
+    TTestICCluster cluster(2, NActors::TChannelsConfig(), nullptr, nullptr, GetRdmaCqModeFlags(GetParam()),
+        TTestICCluster::TCheckerFactory(), TDuration::Seconds(30), TNode::DefaultInflight(), EnableRdmaSendReceive);
+
+    WaitForInterconnectConnection(cluster, 2, 1);
+    TString lastRdmaStatus;
+    UNIT_ASSERT_C(WaitForRdmaChecksumStatus(cluster, 2, 1, "On | SoftwareChecksum | SendReceive", 20, lastRdmaStatus),
+        "last RDMA status: " << FormatLastRdmaStatus(lastRdmaStatus));
+    auto* as = cluster.GetNode(2)->GetActorSystem();
+    const auto session = as->Ask<TEvSessionBufferSizeResponse>(cluster.InterconnectProxy(1, 2),
+        MakeHolder<TEvSessionBufferSizeRequest>(), TDuration::Seconds(5)).GetValueSync()->SessionID;
+    ASSERT_TRUE(session);
+    const TString receiver = ExtractPattern(cluster, 2, 1, "<tr><td>ReceiverId</td><td>", "<");
+    TActorId receiverId;
+    ASSERT_TRUE(receiverId.Parse(receiver.data(), receiver.size()));
+    const ui64 disconnects = GetNodeCounterSum(cluster, 2, "Disconnections");
+
+    ASSERT_TRUE(as->Send(session, TEvRdmaIoDone::WcError(1), 0, receiverId.LocalId() - 1));
+    auto* sink = new TReceiveActor([](TEvTestSerialization::TPtr) {});
+    const auto target = cluster.RegisterActor(sink, 1);
+    cluster.RegisterActor(new TSendActor(target, std::make_unique<TEvTestSerialization>()), 2);
+    ASSERT_TRUE(sink->WaitForReceive(1, 20));
+    EXPECT_EQ(GetNodeCounterSum(cluster, 2, "Disconnections"), disconnects);
+
+    ASSERT_TRUE(as->Send(session, TEvRdmaIoDone::WcError(1), 0, receiverId.LocalId()));
+    ui64 lastDisconnects = 0;
+    EXPECT_TRUE(WaitForNodeCounterSum(cluster, 2, "Disconnections", disconnects + 1,
+        TDuration::Seconds(5), lastDisconnects)) << lastDisconnects;
 }
 
 TEST_P(RdmaSendReceiveTestCqMode, MainChannelAliasedPayload) {

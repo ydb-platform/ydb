@@ -8,6 +8,37 @@
 namespace NKikimr {
 namespace NHive {
 
+bool TReassignOperation::FilterChannels(const TTabletStorageInfo& storage) {
+    if (!SourceGroupId && !SourceStoragePool) {
+        return true;
+    }
+    TVector<ui32> channels;
+    TVector<ui32> groups;
+    for (size_t i = 0; i < TabletChannels.size(); ++i) {
+        const auto channelId = TabletChannels[i];
+        const auto channel = FindIf(storage.Channels, [channelId](const auto& channel) {
+            return channel.Channel == channelId;
+        });
+        if (channel == storage.Channels.end()) {
+            continue;
+        }
+        if (SourceStoragePool && channel->StoragePool != SourceStoragePool) {
+            continue;
+        }
+        const auto* latest = channel->LatestEntry();
+        if (!latest || (SourceGroupId && latest->GroupID != SourceGroupId)) {
+            continue;
+        }
+        channels.push_back(channelId);
+        if (!ForcedGroups.empty()) {
+            groups.push_back(ForcedGroups[i]);
+        }
+    }
+    TabletChannels = std::move(channels);
+    ForcedGroups = std::move(groups);
+    return !TabletChannels.empty();
+}
+
 TString ETabletStateName(ETabletState value) {
     switch (value) {
     case ETabletState::Unknown: return "Unknown";

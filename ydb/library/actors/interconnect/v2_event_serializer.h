@@ -402,7 +402,7 @@ namespace NActors {
         // Accepts compression chunks allowed by `mode`; any other compression chunk is a format error.
         void EnableCompression(TV2CompressionMode mode) { CompressionMode = mode; }
 
-        // Throws TExEventFormatError on malformed compression framing. `codec` must be set when compression is
+        // Throws TExEventFormatError on malformed input. `codec` must be set when compression is
         // enabled (it is the worker's shared codec).
         void Push(TRcBuf buffer, IEventProcessor *eventProcessor, TActorId sessionId, TV2Codec *codec = nullptr);
 
@@ -410,7 +410,7 @@ namespace NActors {
         // is not full yet.
         bool HasXdcReadPending() const;
         size_t PrepareXdcReadv(TIoVec *iov, size_t maxIov, size_t maxBytes);
-        // Throws TExEventFormatError when a completed compressed block fails to expand into its destinations.
+        // Throws TExEventFormatError on malformed XDC data or a completed event with a bad checksum.
         void CommitXdcBytes(size_t n, IEventProcessor *eventProcessor, TActorId sessionId, TV2Codec *codec = nullptr);
 
         ui64 GetWireBytesMain() const { return WireBytesMain; }
@@ -423,8 +423,9 @@ namespace NActors {
             return channel < NumDefaultChannels ? PerChannelQueue[channel] : PerChannelQueueMap[channel];
         }
 
+        TPerChannelQueue& GetExistingQueue(ui16 channel);
         TPendingEvent& CurrentEvent(TPerChannelQueue& queue);
-        void ApplyXdcDeclare(TPendingEvent& ev, const char *data, size_t length);
+        void ApplyXdcDeclare(ui16 channel, TRope& source, size_t length);
         // Returns true when the PUSH completed the coverage of an open compressed XDC block.
         bool ApplyXdcPush(ui16 channel, ui16 nbytes);
         void TryDeliver(TPerChannelQueue& queue, IEventProcessor *eventProcessor, TActorId sessionId);

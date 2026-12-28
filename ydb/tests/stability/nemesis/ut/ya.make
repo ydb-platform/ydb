@@ -7,6 +7,7 @@ TEST_SRCS(
     test_fault_engine.py
     test_local_process.py
     test_orchestrator_api.py
+    test_tablet_targets.py
 )
 
 PEERDIR(

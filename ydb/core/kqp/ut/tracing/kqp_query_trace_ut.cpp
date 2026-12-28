@@ -77,7 +77,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         TTraceSnapshot snapshot;
         do {
             auto promise = NThreading::NewPromise<std::vector<TTraceSnapshot::TOtelSpan>>();
-            runtime.GetActorSystem(0)->Send(MakeWilsonUploaderId(), new TFakeWilsonUploader::TEvGetSnapshot(promise));
+            runtime.GetActorSystem(0)->Send(MakeWilsonUploaderId(), NActors::NewEvent<TFakeWilsonUploader::TEvGetSnapshot>(promise));
             UNIT_ASSERT_C(promise.GetFuture().Wait(deadline - TInstant::Now()), "Uploader did not return a snapshot");
             const auto& spans = promise.GetFuture().GetValueSync();
             const auto query = std::ranges::find_if(spans, [&](const auto& span) {
@@ -562,7 +562,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         TTraceSnapshot snapshot;
         do {
             auto promise = NThreading::NewPromise<std::vector<TTraceSnapshot::TOtelSpan>>();
-            runtime.GetActorSystem(0)->Send(MakeWilsonUploaderId(), new TFakeWilsonUploader::TEvGetSnapshot(promise));
+            runtime.GetActorSystem(0)->Send(MakeWilsonUploaderId(), NActors::NewEvent<TFakeWilsonUploader::TEvGetSnapshot>(promise));
             UNIT_ASSERT_C(promise.GetFuture().Wait(deadline - TInstant::Now()), "Uploader did not return a snapshot");
             snapshot = {};
             TTraceSnapshot::TOtelSpan clientSpan;
@@ -1132,20 +1132,20 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 });
             std::unique_ptr<NKqp::TEvKqpSnapshot::TEvCreateSnapshotRequest> request;
             if constexpr (Mvcc) {
-                request = std::make_unique<NKqp::TEvKqpSnapshot::TEvCreateSnapshotRequest>(TVector<TTableId>{}, 0);
+                request = NActors::MakeEventUnique<NKqp::TEvKqpSnapshot::TEvCreateSnapshotRequest>(TVector<TTableId>{}, 0);
             } else {
                 TVector<NKikimrTxUserProxy::TCreateVolatileSnapshotTx::TTable> tables(1);
                 tables[0].SetTablePath("/Root/table-1");
-                request = std::make_unique<NKqp::TEvKqpSnapshot::TEvCreateSnapshotRequest>(std::move(tables), 0);
+                request = NActors::MakeEventUnique<NKqp::TEvKqpSnapshot::TEvCreateSnapshotRequest>(std::move(tables), 0);
             }
-            runtime.Send(new IEventHandle(manager, sender, request.release(), 0, 0, nullptr, NWilson::TTraceId(traceId)), 0, true);
+            runtime.Send(IEventHandle::Create(manager, sender, request.release(), 0, 0, nullptr, NWilson::TTraceId(traceId)), 0, true);
             const auto result = runtime.GrabEdgeEventRethrow<NKqp::TEvKqpSnapshot::TEvCreateSnapshotResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(result->Get()->Status), static_cast<int>(NKikimrIssues::TStatusIds::SUCCESS));
             UNIT_ASSERT(forwarded);
             if constexpr (!Mvcc) {
                 runtime.SimulateSleep(TDuration::Seconds(11));
                 UNIT_ASSERT(refreshed);
-                runtime.Send(new IEventHandle(manager, sender, new NKqp::TEvKqpSnapshot::TEvDiscardSnapshot()));
+                runtime.Send(IEventHandle::Create(manager, sender, NActors::NewEvent<NKqp::TEvKqpSnapshot::TEvDiscardSnapshot>()));
                 runtime.SimulateSleep(TDuration::Seconds(1));
                 UNIT_ASSERT(discarded);
             }
@@ -1325,9 +1325,9 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         trace->Push(unrelated);
         auto request = runtime.GrabEdgeEventRethrow<NStat::TEvStatistics::TEvGetStatistics>(statistics);
         UNIT_ASSERT(!future.IsReady());
-        auto response = MakeHolder<NStat::TEvStatistics::TEvGetStatisticsResult>();
+        auto response = NActors::MakeEventUnique<NStat::TEvStatistics::TEvGetStatisticsResult>();
         response->Success = false;
-        runtime.Send(new IEventHandle(request->Sender, statistics, response.Release()));
+        runtime.Send(IEventHandle::Create(request->Sender, statistics, response.release()));
         runtime.WaitFor("Metadata result", [&] { return future.IsReady(); });
         UNIT_ASSERT(future.GetValue().Success()); // Optional statistics failure preserves metadata.
         UNIT_ASSERT(future.GetValue().Metadata && !future.GetValue().Metadata->StatsLoaded);
@@ -1937,8 +1937,8 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 if (!interrupted && ev->TraceId && ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
                     const auto* forward = ev->Get<TEvPipeCache::TEvForward>();
                     if (forward->Ev->Type() == TEvDataShard::TEvRead::EventType) {
-                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                            new TEvPipeCache::TEvDeliveryProblem(forward->TabletId, true)), 0, true);
+                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(forward->TabletId, true)), 0, true);
                         interrupted = true;
                         return true;
                     }

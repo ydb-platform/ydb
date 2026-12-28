@@ -122,7 +122,7 @@ def wait_source_shards_on_worker(cluster, path, count=3):
 @pytest.mark.parametrize("storage", ["s3", "fs"])
 @pytest.mark.parametrize(
     "ydb_cluster",
-    [{}, {"extra_feature_flags": [*CLUSTER_CONFIG["extra_feature_flags"], "enable_data_shard_direct_part_import"]}],
+    [{"disabled_feature_flags": ["enable_data_shard_direct_part_import"]}, {}],
     ids=["row_upload", "direct_part"],
     indirect=True,
 )

@@ -5,10 +5,6 @@
 #include <util/generic/va_args.h>
 #include <util/system/compiler.h>
 
-#if (PY_MAJOR_VERSION == 2)
-#include <longintrepr.h>
-#endif
-
 #if (PY_MAJOR_VERSION >= 3) && defined(Py_LIMITED_API)
 #error "limited API for Python3 not supported yet"
 #endif
@@ -26,7 +22,6 @@
 #define IsNegative(obj) GetSize(obj) < 0
 #define IsPositive(obj) GetSize(obj) >= 0
 #else
-#define GetSize(obj) (((PyLongObject*)obj)->long_value.lv_tag >> _PyLong_NON_SIZE_BITS)
 #define IsNegative(obj) ((((PyLongObject*)obj)->long_value.lv_tag & _PyLong_SIGN_MASK) & 2)
 #define IsPositive(obj) !IsNegative(obj)
 #endif
@@ -62,37 +57,15 @@ namespace NCYson {
     }
 
     PyObject* ConstructPyUIntFromPyLong(PyLongObject* obj) {
-        PyObject *result;
-        Py_ssize_t index;
-        Py_ssize_t size;
-
-        assert(PyLong_Check(obj));
-
-        if (IsNegative(obj)) {
-            SetNegativeValueError((PyObject*)obj, &PyUnsignedLong_Type);
+        PyObject* args = PyTuple_Pack(1, (PyObject*)obj);
+        if (Y_UNLIKELY(!args)) {
             return nullptr;
         }
 
-        size = GetSize(obj);
-        result = PyLong_Type.tp_alloc(&PyUnsignedLong_Type, size);
-        if (Y_UNLIKELY(!result)) {
-            return nullptr;
-        }
+        // Let CPython copy the value: the PyLongObject layout is private and changes between versions
+        PyObject* result = PyUnsignedLong_Type.tp_new(&PyUnsignedLong_Type, args, nullptr);
 
-        assert(IsExactPyUInt(result));
-
-        Py_SET_SIZE(result, size);
-
-#if PY_VERSION_HEX >= 0x030c0000
-        ((PyLongObject*)result)->long_value.lv_tag = obj->long_value.lv_tag;
-#endif
-        for (index = 0; index < size; ++index) {
-#if PY_VERSION_HEX < 0x030c0000
-            ((PyLongObject*)result)->ob_digit[index] = obj->ob_digit[index];
-#else
-            ((PyLongObject*)result)->long_value.ob_digit[index] = obj->long_value.ob_digit[index];
-#endif
-        }
+        Py_DECREF(args);
 
         return result;
     }
@@ -101,7 +74,7 @@ namespace NCYson {
         PyObject* result;
         PyObject* tmp;
 
-        tmp = PyLong_FromUnsignedLong(n);
+        tmp = PyLong_FromUnsignedLongLong(n);
         if (Y_UNLIKELY(!tmp)) {
             return nullptr;
         }

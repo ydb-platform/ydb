@@ -1,3 +1,4 @@
+#include "builder.h"
 #include "restore.h"
 
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
@@ -68,6 +69,13 @@ NKikimr::TConclusionStatus TModificationRestoreTask::DoOnFinished() {
     }
 
     auto batchResult = Merger->BuildResultBatch();
+    // a row merged with its stored values can be over the limit even if the incoming part of it is not
+    const TConclusionStatus sizeConclusion = CheckRowsSize(batchResult.GetContainer(), GetMaxRowSizeBytes());
+    if (sizeConclusion.IsFail()) {
+        const TString errorMessage = "cannot write merged batch: " + sizeConclusion.GetErrorMessage();
+        OnError(errorMessage, EErrorClass::Request);
+        return TConclusionStatus::Fail(errorMessage);
+    }
     if (!Context.GetNoTxWrite()) {
         std::shared_ptr<NConveyor::ITask> task =
             std::make_shared<NOlap::TBuildSlicesTask>(std::move(WriteData), batchResult.GetContainer(), Context);

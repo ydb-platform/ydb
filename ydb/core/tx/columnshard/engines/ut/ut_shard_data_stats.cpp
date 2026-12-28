@@ -1,5 +1,8 @@
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/tablet_flat/test/libs/table/test_dbase.h>
 #include <ydb/core/testlib/actor_helpers.h>
+#include <ydb/core/tx/columnshard/columnshard_schema.h>
+#include <ydb/core/tx/columnshard/engines/db_wrapper.h>
 #include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 #include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
@@ -108,6 +111,72 @@ Y_UNIT_TEST_SUITE(TShardDataStatsTests) {
         UNIT_ASSERT_VALUES_EQUAL(tier.GetCompacted().GetRecordsCount(), 4);
         UNIT_ASSERT_VALUES_EQUAL(tier.GetRemoved().GetRecordsCount(), 8);
         UNIT_ASSERT_VALUES_EQUAL(tier.GetSmallBlobs().Count, 0);
+    }
+
+    Y_UNIT_TEST(TruncateMovesOnlyActivePortionsToRemoved) {
+        NColumnShard::TShardDataStats stats(TTestStoragesManager::GetInstance(), 1);
+        stats.AddPortionOnExecute(*NTest::MakeTestWrittenPortion(PathId, 1, 1, Committed));
+        stats.AddPortionOnExecute(*MakeCompacted(2, 2, std::nullopt, Tier, 50));
+        stats.AddPortionOnExecute(*NTest::MakeTestUncommittedPortion(PathId, 3, 4));
+        stats.AddPortionOnExecute(*MakeCompacted(4, 8, Removed));
+
+        stats.TruncateTableOnExecute(PathId);
+
+        const auto& granule = stats.GetGranuleStats(PathId);
+        UNIT_ASSERT(granule.GetWritten().IsEmpty());
+        UNIT_ASSERT(granule.GetCompacted().IsEmpty());
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetUncommitted().GetRecordsCount(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetRemoved(BlobStorage).GetRecordsCount(), 1 + 8);
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetRemoved(Tier).GetRecordsCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetRemoved(Tier).GetIndexBlobBytes(), 50);
+    }
+
+    Y_UNIT_TEST(TruncateChangesShardTotalsOnlyForOneTable) {
+        NColumnShard::TShardDataStats stats(TTestStoragesManager::GetInstance(), 1);
+        const auto other = TInternalPathId::FromRawValue(2);
+        stats.AddPortionOnExecute(*NTest::MakeTestWrittenPortion(PathId, 1, 1, Committed));
+        stats.AddPortionOnExecute(*NTest::MakeTestWrittenPortion(other, 2, 2, Committed));
+        stats.AddPortionOnExecute(*MakeCompacted(3, 4, std::nullopt, Tier, 50));
+
+        stats.TruncateTableOnExecute(PathId);
+
+        const auto& blobs = stats.GetStorageStats(BlobStorage);
+        UNIT_ASSERT_VALUES_EQUAL(blobs.GetWritten().GetRecordsCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(blobs.GetRemoved().GetRecordsCount(), 1);
+        const auto& tier = stats.GetStorageStats(Tier);
+        UNIT_ASSERT(tier.GetCompacted().IsEmpty());
+        UNIT_ASSERT_VALUES_EQUAL(tier.GetRemoved().GetRecordsCount(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(tier.GetRemoved().GetIndexBlobBytes(), 50);
+    }
+
+    Y_UNIT_TEST(TruncatePersistsZeroRowsBeforePortionsLoad) {
+        NTable::NTest::TDbExec tx;
+        auto& database = *tx.operator->();
+        TDbWrapper db(database, nullptr);
+        using TSchema = NColumnShard::Schema;
+        tx.Begin();
+        TSchema::SchemaTables<TSchema::EssentialStats>::Materialize(database);
+        tx.Commit();
+
+        NColumnShard::TShardDataStats stats(TTestStoragesManager::GetInstance(), 1);
+        stats.AddPortionOnExecute(*MakeCompacted(1, 10, std::nullopt, {}, 50));
+        auto expected = GetTableStats(stats);
+        expected.SetRowCount(0);
+        tx.Begin();
+        stats.PersistEssentials(db);
+        tx.Commit();
+
+        NColumnShard::TShardDataStats loading(TTestStoragesManager::GetInstance(), 1);
+        tx.Begin();
+        UNIT_ASSERT(loading.LoadEssentials(db));
+        loading.TruncateTableOnExecute(PathId);
+        loading.PersistEssentials(db);
+        tx.Commit();
+
+        tx.Begin();
+        UNIT_ASSERT(loading.LoadEssentials(db));
+        tx.Commit();
+        UNIT_ASSERT_VALUES_EQUAL(GetTableStats(loading).ShortDebugString(), expected.ShortDebugString());
     }
 
     Y_UNIT_TEST(ReAddedPortionCountsOnce) {

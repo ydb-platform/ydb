@@ -352,9 +352,11 @@ void TPhysicalJoinBuilder::PrepareJoinFilters(TExprNode::TPtr& leftLambda, TExpr
     }
 
     for (const auto& filterExpr : Join.JoinFilters) {
-        if (filterExpr.GetInputIUs().IsSubsetOf(Join.GetLeftInput()->GetOutputIUs())) {
+        // A side filter needs a row argument. If pruning removed all columns
+        // from both sides, only the common filter can evaluate the predicate.
+        if (!leftInputColumns.empty() && filterExpr.GetInputIUs().IsSubsetOf(Join.GetLeftInput()->GetOutputIUs())) {
             leftFilters.push_back(filterExpr);
-        } else if (filterExpr.GetInputIUs().IsSubsetOf(Join.GetRightInput()->GetOutputIUs())) {
+        } else if (!rightInputColumns.empty() && filterExpr.GetInputIUs().IsSubsetOf(Join.GetRightInput()->GetOutputIUs())) {
             rightFilters.push_back(filterExpr);
         } else {
             commonFilters.push_back(filterExpr);

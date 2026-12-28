@@ -3,43 +3,40 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {runInNewContext} from 'node:vm';
 
-// Run the registry panel with a minimal DOM and capture its displayed configuration.
+// Pool pages use the registry's effective geometry, not a local estimate.
 const source=readFileSync(new URL('../../overview.js',import.meta.url),'utf8');
 const panel=source.slice(source.indexOf('const $='),source.indexOf("$('root').closest"))+
  source.slice(source.indexOf('const labels='),source.indexOf('async function refresh()'));
-function lineLimit(memory_bytes,chunk_size_bytes,max_lines,free_chunks,used_chunks=0){
- const config=Object.freeze({memory_bytes,chunk_size_bytes,max_lines,allowed_prefixes:[]});
- const elements=new Map();
+function poolGeometry({memory_bytes,chunk_size_bytes,max_lines,free_chunks,used_chunks}){
+ const pool=Object.freeze({name:'system',prefixes:['inmemory_metrics.'],memory_bytes,chunk_size_bytes,max_lines,free_chunks,used_chunks,
+  total_chunks:free_chunks+used_chunks,open_lines:0,closed_lines:0});
+ // Deliberately different global configuration; the selected pool owns the displayed limits.
+ const config=Object.freeze({memory_bytes:65536,chunk_size_bytes:4096,max_lines:2});
+ const elements=new Map();let allocation;
  const document={
-  createElement:()=>({}),
+  createElement:()=>({}),createDocumentFragment:()=>({}),
   getElementById(id){
-   if(!elements.has(id))elements.set(id,{value:'',children:[],replaceChildren(){this.children=[];},append(...nodes){this.children.push(...nodes);}});
+   if(!elements.has(id))elements.set(id,{value:'',children:[],replaceChildren(...nodes){this.children=nodes;},append(...nodes){this.children.push(...nodes);}});
    return elements.get(id);
   },
  };
- const stats={memory_used_bytes:used_chunks*chunk_size_bytes,used_chunks,free_chunks};
- runInNewContext(panel+'\ndrawRegistry();',{document,data:{config,stats,lines:[]},allocation:{setData(){}}});
+ runInNewContext(panel+'\ndrawPool();',{document,data:{config,pools:[pool],lines:[]},poolPage:false,poolName:'system',selectedLine:null,
+  allocation:{setData(value){allocation=value;}}});
  const cells=elements.get('imo-config').children.map(node=>node.textContent);
- assert.equal(config.max_lines,max_lines);
- return cells[cells.indexOf('Line limit')+1];
+ return {limit:cells[cells.indexOf('Line limit')+1],capacity:allocation.capacity,free:allocation.free};
 }
 
-test('automatic line limit uses half the total number of chunks, not just free chunks',()=>{
- assert.equal(lineLimit(64*1024,4096,0,6,10),'8 (auto)');
- assert.equal(lineLimit(32*1024,4096,0,8),'4 (auto)');
- assert.equal(lineLimit(8*4096-1,4096,0,0,7),'3 (auto)');
- assert.equal(lineLimit(6*8192,8192,0,6),'3 (auto)');
+test('pool allocation and line limit use the effective geometry, not just free chunks',()=>{
+ assert.deepEqual(poolGeometry({memory_bytes:64*1024,chunk_size_bytes:4096,max_lines:8,free_chunks:6,used_chunks:10}),{limit:'8',capacity:16,free:6});
+ assert.deepEqual(poolGeometry({memory_bytes:6*8192,chunk_size_bytes:8192,max_lines:3,free_chunks:6,used_chunks:0}),{limit:'3',capacity:6,free:6});
 });
-test('one chunk and an empty registry both have a zero automatic limit',()=>{
- assert.equal(lineLimit(4096,4096,0,1),'0 (auto)');
- assert.equal(lineLimit(0,4096,0,0),'0 (auto)');
- assert.equal(lineLimit(65536,0,0,0),'0 (auto)');
+test('one chunk and an empty pool display the reported zero line limit',()=>{
+ assert.deepEqual(poolGeometry({memory_bytes:4096,chunk_size_bytes:4096,max_lines:0,free_chunks:1,used_chunks:0}),{limit:'0',capacity:1,free:1});
+ assert.deepEqual(poolGeometry({memory_bytes:0,chunk_size_bytes:4096,max_lines:0,free_chunks:0,used_chunks:0}),{limit:'0',capacity:0,free:0});
 });
-test('automatic limit follows the registry when the configured chunk count exceeds ui32',()=>{
- // 16 TiB divided by 4096 is 2^32, but the backend stores ChunkCount as ui32.
- assert.equal(lineLimit(2**44,4096,0,0),'0 (auto)');
+test('pool geometry does not derive capacity from the configured memory budget',()=>{
+ assert.deepEqual(poolGeometry({memory_bytes:2**44,chunk_size_bytes:4096,max_lines:0,free_chunks:0,used_chunks:0}),{limit:'0',capacity:0,free:0});
 });
 test('explicit line limits are not capped or marked automatic',()=>{
- assert.equal(lineLimit(65536,4096,8,16),'8');
- assert.equal(lineLimit(65536,4096,4096,16),'4096');
+ assert.deepEqual(poolGeometry({memory_bytes:65536,chunk_size_bytes:4096,max_lines:4096,free_chunks:16,used_chunks:0}),{limit:(4096).toLocaleString(),capacity:16,free:16});
 });

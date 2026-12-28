@@ -5,6 +5,7 @@
 
 #include <util/network/pair.h>
 #include <util/network/socket.h>
+#include <util/system/error.h>
 
 using namespace NActors;
 
@@ -129,31 +130,24 @@ public:
 
         char buf;
 
-        // data not ready yet for read
-        UNIT_ASSERT(read(r->GetDescriptor(), &buf, sizeof(buf)) == -1);
-        UNIT_ASSERT(errno == EWOULDBLOCK);
+        UNIT_ASSERT(recv(r->GetDescriptor(), &buf, sizeof(buf), 0) == -1);
+        UNIT_ASSERT_EQUAL(LastSystemError(), EWOULDBLOCK);
 
-        // request read poll
-        token->Request(true, false);
+        for (char byte : {'x', 'y'}) {
+            // Let the synchronous request finish before making the socket readable.
+            token->Request(true, false);
+            UNIT_ASSERT(send(w->GetDescriptor(), &byte, 1, 0) == 1);
 
-        // write data
-        UNIT_ASSERT(write(w->GetDescriptor(), "x", 1) == 1);
-
-        // notification after socket become readable
-        {
             auto ev = ActorSystem_->GrabEdgeEvent<TEvPollerReady>(clientId);
             UNIT_ASSERT_EQUAL(ev->Get()->Socket, r);
             UNIT_ASSERT(ev->Get()->Read);
             UNIT_ASSERT(!ev->Get()->Write);
+
+            UNIT_ASSERT(recv(r->GetDescriptor(), &buf, sizeof(buf), 0) == 1);
+            UNIT_ASSERT_EQUAL(byte, buf);
+            UNIT_ASSERT(recv(r->GetDescriptor(), &buf, sizeof(buf), 0) == -1);
+            UNIT_ASSERT_EQUAL(LastSystemError(), EWOULDBLOCK);
         }
-
-        // read data
-        UNIT_ASSERT(read(r->GetDescriptor(), &buf, sizeof(buf)) == 1);
-        UNIT_ASSERT_EQUAL('x', buf);
-
-        // no more data to read
-        UNIT_ASSERT(read(r->GetDescriptor(), &buf, sizeof(buf)) == -1);
-        UNIT_ASSERT(errno == EWOULDBLOCK);
     }
 
     void WriteNotification() {

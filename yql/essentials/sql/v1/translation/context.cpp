@@ -107,6 +107,8 @@ THashMap<TStringBuf, TPragmaMaybeField> CTX_PRAGMA_MAYBE_FIELDS = {
 const THashSet<TStringBuf> KNOWN_SIMPLE_FLAGS = {
     "AutoYqlSelect",
     "ForceYqlSelect",
+    "YqlSelectEmitCrossJoin",
+    "DisableYqlSelectForTests",
     "AnsiOrderByLimitInUnionAll",
 };
 

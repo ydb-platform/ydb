@@ -60,7 +60,7 @@ private:
                 entry.DomainInfo->Params.SetWasmCompileController(ControllerTabletId);
             }
         }
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate), 0, ev->Cookie);
     }
 
     const ui64 ControllerTabletId;
@@ -139,12 +139,13 @@ public:
     //! can serve. Delivering its result directly is the seam that lets the
     //! orchestration code run without a database behind it.
     void InitializeService() {
-        SendToService(new TEvArtifactTableInitialized(TStringBuilder() << TestDatabase << "/.metadata/udf_store/artifacts/" << TestCpuSpec));
+        SendToService(NActors::NewEvent<TEvArtifactTableInitialized>(
+            TStringBuilder() << TestDatabase << "/.metadata/udf_store/artifacts/" << TestCpuSpec));
         Settle();
     }
 
     void SendToService(NActors::IEventBase* event) {
-        Runtime.Send(new IEventHandle(ServiceId, Sender, event), 0, true);
+        Runtime.Send(IEventHandle::Create(ServiceId, Sender, event), 0, true);
     }
 
     //! Hands the service an assignment the way the controller would, without
@@ -171,14 +172,14 @@ public:
     //! Delivers a snapshot the way the metadata provider would, which is what
     //! makes the service decide whether a module needs compiling at all.
     void SendSnapshot(const TVector<TModuleDesc>& modules) {
-        SendToService(new NMetadata::NProvider::TEvRefreshSubscriberData(MakeSnapshot(modules)));
+        SendToService(NActors::NewEvent<NMetadata::NProvider::TEvRefreshSubscriberData>(MakeSnapshot(modules)));
         Settle();
     }
 
     //! Stands in for the compile actor's local reply. The actor itself cannot
     //! run here: every step of it goes through YQL.
     void ReportCompileResult(const TString& name, bool success, bool deferred = false) {
-        SendToService(new TEvWasmCompileResponse(success, name, success ? TString() : "boom", deferred));
+        SendToService(NActors::NewEvent<TEvWasmCompileResponse>(success, name, success ? TString() : "boom", deferred));
         Settle();
     }
 

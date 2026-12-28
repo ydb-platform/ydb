@@ -238,7 +238,7 @@ namespace NTabletPipe {
 
             InterconnectNodeId = nodeId;
             InterconnectProxyId = proxy;
-            ctx.Send(proxy, new TEvInterconnect::TEvConnectNode(), 0, ++InterconnectCookie);
+            ctx.Send(proxy, NActors::NewEvent<TEvInterconnect::TEvConnectNode>(), 0, ++InterconnectCookie);
             Become(&TThis::StateConnectNode);
         }
 
@@ -375,7 +375,7 @@ namespace NTabletPipe {
                 ServerId = {};
                 if (promoted) {
                     const auto actor = LastKnownLeader ? LastKnownLeader : GetTabletLeader();
-                    ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, actor,
+                    ctx.Send(MakeTabletResolverID(), NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(TabletId, actor,
                         TEvTabletResolver::TEvTabletProblem::EReason::FollowerPromoted));
                     return Retry(ctx);
                 }
@@ -388,7 +388,7 @@ namespace NTabletPipe {
             if (!record.GetVersionInfo().empty()) {
                 versionInfo = std::move(*record.MutableVersionInfo());
             }
-            ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(TabletId, NKikimrProto::OK, ctx.SelfID, ServerId,
+            ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(TabletId, NKikimrProto::OK, ctx.SelfID, ServerId,
                                                                   Leader, false, Generation, std::move(versionInfo)));
 
             YDB_LOG_DEBUG_CTX(ctx, "Send queued",
@@ -431,7 +431,7 @@ namespace NTabletPipe {
                 {"tabletId", TabletId},
                 {"selfId", ctx.SelfID});
             if (!Config.ConnectToUserTablet && ev->Sender == LastKnownLeader && IsTabletActorGone(*ev, ctx.SelfID.NodeId())) {
-                ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, LastKnownLeader,
+                ctx.Send(MakeTabletResolverID(), NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(TabletId, LastKnownLeader,
                     TEvTabletResolver::TEvTabletProblem::EReason::ActorGone));
                 return Retry(ctx);
             }
@@ -494,7 +494,7 @@ namespace NTabletPipe {
                 {"tabletId", TabletId},
                 {"selfId", ctx.SelfID});
             if (Y_LIKELY(Config.ExpectShutdown)) {
-                ctx.Send(Owner, new TEvTabletPipe::TEvClientShuttingDown(
+                ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientShuttingDown>(
                         TabletId, ctx.SelfID, ServerId, ev->Get()->GetMaxForwardedSeqNo()));
             }
         }
@@ -613,7 +613,7 @@ namespace NTabletPipe {
                 }
             }
 
-            ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, definitelyDead, Generation));
+            ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, definitelyDead, Generation));
             return Die(ctx);
         }
 
@@ -635,7 +635,7 @@ namespace NTabletPipe {
                 return;
             auto *msg = ev->Get();
             if (msg->Status != NKikimrProto::OK) {
-                ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
+                ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
                 return Die(ctx);
             }
         }
@@ -643,7 +643,7 @@ namespace NTabletPipe {
         void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx) {
             if (HiveClient != ev->Sender)
                 return;
-            ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
+            ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
             return Die(ctx);
         }
 
@@ -659,12 +659,12 @@ namespace NTabletPipe {
                         {"tabletId", TabletId},
                         {"selfId", ctx.SelfID});
 
-                Become(&TThis::StateCheckDead, RetryState.MakeCheckDelay(), new TEvTabletPipe::TEvClientCheckDelay());
+                Become(&TThis::StateCheckDead, RetryState.MakeCheckDelay(), NActors::NewEvent<TEvTabletPipe::TEvClientCheckDelay>());
             } else {
                 YDB_LOG_DEBUG_CTX(ctx, "Connect failed",
                     {"tabletId", TabletId},
                     {"selfId", ctx.SelfID});
-                ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
+                ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
                 return Die(ctx);
             }
         }
@@ -673,7 +673,7 @@ namespace NTabletPipe {
             YDB_LOG_DEBUG_CTX(ctx, "Notify reset",
                 {"tabletId", TabletId},
                 {"selfId", ctx.SelfID});
-            ctx.Send(Owner, new TEvTabletPipe::TEvClientDestroyed(TabletId, ctx.SelfID, ServerId));
+            ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TabletId, ctx.SelfID, ServerId));
             return Die(ctx);
         }
 
@@ -690,7 +690,7 @@ namespace NTabletPipe {
         }
 
         void NotifyNodeProblem(ui32 nodeId, const TActorContext &ctx) {
-            ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvNodeProblem(nodeId, LastCacheEpoch));
+            ctx.Send(MakeTabletResolverID(), NActors::NewEvent<TEvTabletResolver::TEvNodeProblem>(nodeId, LastCacheEpoch));
         }
 
         void ForgetNetworkSession() {
@@ -702,7 +702,7 @@ namespace NTabletPipe {
 
         void UnsubscribeNetworkSession(const TActorContext& ctx) {
             if (InterconnectNodeId) {
-                ctx.Send(InterconnectSessionId ? InterconnectSessionId : InterconnectProxyId, new TEvents::TEvUnsubscribe());
+                ctx.Send(InterconnectSessionId ? InterconnectSessionId : InterconnectProxyId, NActors::NewEvent<TEvents::TEvUnsubscribe>());
                 ForgetNetworkSession();
             }
         }
@@ -723,7 +723,7 @@ namespace NTabletPipe {
             resolveFlags.SetPreferLocal(Config.PreferLocal);
             resolveFlags.SetForceLocal(Config.ForceLocal);
 
-            ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvForward(TabletId, nullptr, resolveFlags));
+            ctx.Send(MakeTabletResolverID(), NActors::NewEvent<TEvTabletResolver::TEvForward>(TabletId, nullptr, resolveFlags));
             Become(&TThis::StateLookup);
         }
 
@@ -731,7 +731,7 @@ namespace NTabletPipe {
             if (!NotifyTabletProblem(ctx) && LastKnownLeader) {
                 // Connecting to user tablet that is not running yet
                 // Invalidate current resolve cache so we can resolve again
-                ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, LastKnownLeader));
+                ctx.Send(MakeTabletResolverID(), NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(TabletId, LastKnownLeader));
             }
 
             Retry(ctx);
@@ -752,7 +752,7 @@ namespace NTabletPipe {
                     YDB_LOG_DEBUG_CTX(ctx, "Schedule retry",
                         {"tabletId", TabletId},
                         {"selfId", ctx.SelfID});
-                    ctx.Schedule(waitDuration, new TEvTabletPipe::TEvClientRetry(++RetryCookie));
+                    ctx.Schedule(waitDuration, NActors::NewEvent<TEvTabletPipe::TEvClientRetry>(++RetryCookie));
                     Become(&TThis::StateWait);
                 }
             } else {
@@ -762,7 +762,7 @@ namespace NTabletPipe {
 
         bool NotifyTabletProblem(const TActorContext& ctx) {
             if (auto actor = GetTabletLeader()) {
-                ctx.Send(MakeTabletResolverID(), new TEvTabletResolver::TEvTabletProblem(TabletId, actor));
+                ctx.Send(MakeTabletResolverID(), NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(TabletId, actor));
                 return true;
             } else {
                 return false;
@@ -925,7 +925,7 @@ namespace NTabletPipe {
     }
 
     void SendData(TActorId self, TActorId clientId, IEventBase *payload, ui64 cookie, NWilson::TTraceId traceId) {
-        auto ev = new IEventHandle(clientId, self, payload, 0, cookie, nullptr, std::move(traceId));
+        auto ev = IEventHandle::Create(clientId, self, payload, 0, cookie, nullptr, std::move(traceId));
         ev->Rewrite(TEvTabletPipe::EvSend, clientId);
         TActivationContext::Send(ev);
     }
@@ -935,10 +935,9 @@ namespace NTabletPipe {
     }
 
     void SendDataWithSeqNo(TActorId self, TActorId clientId, IEventBase *payload, ui64 seqNo, ui64 cookie, NWilson::TTraceId traceId) {
-        auto event = MakeHolder<TEvTabletPipe::TEvMessage>(self, THolder<IEventBase>(payload));
+        auto event = NActors::MakeEventUnique<TEvTabletPipe::TEvMessage>(self, THolder<IEventBase>(payload));
         event->SetSeqNo(seqNo);
-        auto ev = MakeHolder<IEventHandle>(clientId, self, event.Release(), 0, cookie, nullptr, std::move(traceId));
-        TActivationContext::Send(ev.Release());
+        TActivationContext::Send(IEventHandle::Create(clientId, self, event.release(), 0, cookie, nullptr, std::move(traceId)));
     }
 
     void SendData(TActorId self, TActorId clientId, ui32 eventType, TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie, NWilson::TTraceId traceId) {
@@ -948,7 +947,7 @@ namespace NTabletPipe {
     }
 
     void SendData(const TActorContext& ctx, const TActorId& clientId, IEventBase* payload, ui64 cookie, NWilson::TTraceId traceId) {
-        auto ev = new IEventHandle(clientId, ctx.SelfID, payload, 0, cookie, nullptr, std::move(traceId));
+        auto ev = IEventHandle::Create(clientId, ctx.SelfID, payload, 0, cookie, nullptr, std::move(traceId));
         ev->Rewrite(TEvTabletPipe::EvSend, clientId);
         ctx.Send(ev);
     }
@@ -960,7 +959,7 @@ namespace NTabletPipe {
     }
 
     void ShutdownClient(const TActorContext& ctx, const TActorId& clientId) {
-        ctx.Send(clientId, new TEvTabletPipe::TEvShutdown);
+        ctx.Send(clientId, NActors::NewEvent<TEvTabletPipe::TEvShutdown>());
     }
 
     void CloseClient(const TActorContext& ctx, const TActorId& clientId) {

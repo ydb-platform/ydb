@@ -1,6 +1,8 @@
 #include "load_actor_impl.h"
 #include "scheme.h"
 
+#include <ydb/core/keyvalue/keyvalue_const.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT TEST_SHARD
 
 namespace NKikimr::NTestShard {
@@ -70,7 +72,7 @@ namespace NKikimr::NTestShard {
         void Bootstrap(const TActorId& parentId) {
             ParentId = parentId;
             if (Settings.HasStorageServerHost()) {
-                Send(MakeStateServerInterfaceActorId(), new TEvStateServerConnect(Settings.GetStorageServerHost(),
+                Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerConnect>(Settings.GetStorageServerHost(),
                     Settings.GetStorageServerPort()));
             } else {
                 StateReadComplete = true;
@@ -84,7 +86,7 @@ namespace NKikimr::NTestShard {
 
         void PassAway() override {
             if (Settings.HasStorageServerHost()) {
-                Send(MakeStateServerInterfaceActorId(), new TEvStateServerDisconnect);
+                Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerDisconnect>());
             }
             TActorBootstrapped::PassAway();
         }
@@ -131,6 +133,14 @@ namespace NKikimr::NTestShard {
             Send(TabletActorId, ev.release());
         }
 
+        void EnqueueKey(const TString& key, ui32 valueSize, bool isInline) {
+            const auto [it, inserted] = Keys.try_emplace(key, valueSize);
+            Y_ABORT_UNLESS(inserted);
+            it->second.IsInline = isInline;
+            LastKey = key;
+            KeysPending.push_back(key);
+        }
+
         TString PopQueryByCookie(ui64 cookie) {
             auto node = QueriesInFlight.extract(cookie);
             Y_ABORT_UNLESS(node);
@@ -175,9 +185,7 @@ namespace NKikimr::NTestShard {
                     "TabletId# " << TabletId << " CmdReadRange failed Status# " << NKikimrProto::EReplyStatus_Name(status));
 
                 for (const auto& pair : res.GetPair()) {
-                    const TString& key = pair.GetKey();
-                    LastKey = key;
-                    KeysPending.push_back(key);
+                    EnqueueKey(pair.GetKey(), pair.GetValueSize(), pair.GetStorageChannel() == NKikimrClient::TKeyValueRequest::INLINE);
                 }
                 if (res.GetPair().empty()) {
                     YDB_LOG_INFO("Finished reading from KeyValue tablet",
@@ -245,8 +253,7 @@ namespace NKikimr::NTestShard {
                 Y_VERIFY_S(outcome == EReadOutcome::OK, "Message# " << message << " Key# " << key << " Outcome# "
                     << (int)outcome << " RetryCount# " << RetryCount);
 
-                const bool inserted = Keys.try_emplace(key, value.size()).second;
-                Y_ABORT_UNLESS(inserted);
+                Y_VERIFY_S(Keys.at(key).Len == value.size(), "TabletId# " << TabletId << " Key# " << key << " size differs from range read");
 
                 ui64 len, seed, id;
                 StringSplitter(key).Split(',').CollectInto(&len, &seed, &id);
@@ -282,9 +289,7 @@ namespace NKikimr::NTestShard {
                 << " Status# " << NKikimrKeyValue::Statuses_ReplyStatus_Name(status));
 
             for (const auto& pair : record.pair()) {
-                const TString& key = pair.key();
-                LastKey = key;
-                KeysPending.push_back(key);
+                EnqueueKey(pair.key(), pair.value_size(), pair.storage_channel() == NKeyValue::InlineStorageChannelInPublicApi);
             }
             if (!record.pair_size()) {
                 YDB_LOG_INFO("Finished reading from KeyValue tablet",
@@ -416,7 +421,7 @@ namespace NKikimr::NTestShard {
                         Y_ABORT_UNLESS(info.ConfirmedState == info.PendingState);
                         Y_ABORT_UNLESS(info.ConfirmedState == ::NTestShard::TStateServer::CONFIRMED);
                     }
-                    Send(ParentId, new TEvValidationFinished(std::move(Keys), InitialCheck));
+                    Send(ParentId, NActors::NewEvent<TEvValidationFinished>(std::move(Keys), InitialCheck));
                     PassAway();
                 }
             }
@@ -434,6 +439,11 @@ namespace NKikimr::NTestShard {
 
         void ValidateState() {
             const bool emptyState = State.empty();
+            const auto describeState = [this, stateSize = State.size()]() -> TString {
+                return TStringBuilder() << "TabletId# " << TabletId << " Generation# " << Generation
+                    << " StateServer# " << Settings.GetStorageServerHost() << ':' << Settings.GetStorageServerPort()
+                    << " StateKeys# " << stateSize << " KVKeys# " << Keys.size();
+            };
 
             // the main idea is to iterate over Keys found in the KV tablet and compare them to KeysBefore unless this is
             // initial check, and State; if the State is empty, then we have to populate the state (state server has its
@@ -460,7 +470,7 @@ namespace NKikimr::NTestShard {
                     }
                     State.erase(it);
                 } else {
-                    Y_FAIL_S("extra Key# " << key << " not in State dict TabletId# " << TabletId);
+                    Y_FAIL_S("extra Key# " << key << " not in State dict " << describeState());
                 }
 
                 // if this is not initial check, then validate state against last known state
@@ -474,8 +484,7 @@ namespace NKikimr::NTestShard {
             // traverse State to find keys not enlisted in Keys set
             for (const auto& [key, state] : State) {
                 if (state == ::NTestShard::TStateServer::CONFIRMED) {
-                    Y_FAIL_S("Key# " << key << " is listed in State, but not found in KV tablet -- key is lost TabletId# "
-                        << TabletId);
+                    Y_FAIL_S("Key# " << key << " is listed in State, but not found in KV tablet -- key is lost " << describeState());
                 }
             }
 
@@ -688,14 +697,14 @@ namespace NKikimr::NTestShard {
     };
 
     void TLoadActor::RunValidation(bool initialCheck) {
-        Send(TabletActorId, new TTestShard::TEvSwitchMode(TTestShard::EMode::READ_VALIDATE));
+        Send(TabletActorId, NActors::NewEvent<TTestShard::TEvSwitchMode>(TTestShard::EMode::READ_VALIDATE));
         Y_ABORT_UNLESS(!ValidationActorId);
         ValidationActorId = RegisterWithSameMailbox(new TValidationActor(*this, initialCheck));
         ValidationRunningCount++;
     }
 
     void TLoadActor::Handle(TEvValidationFinished::TPtr ev) {
-        Send(TabletActorId, new TTestShard::TEvSwitchMode(TTestShard::EMode::WRITE));
+        Send(TabletActorId, NActors::NewEvent<TTestShard::TEvSwitchMode>(TTestShard::EMode::WRITE));
         ValidationActorId = {};
         BytesProcessed = 0;
         ClearKeys();

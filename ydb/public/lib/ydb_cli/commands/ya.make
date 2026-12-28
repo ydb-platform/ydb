@@ -27,6 +27,7 @@ SRCS(
     ydb_dynamic_config.cpp
     ydb_embedded.cpp
     ydb_latency.cpp
+    ydb_maintenance.cpp
     ydb_node_config.cpp
     ydb_ping.cpp
     ydb_profile.cpp

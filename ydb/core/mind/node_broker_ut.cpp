@@ -975,8 +975,8 @@ void AsyncResolveNode(TTestActorRuntime &runtime,
     if (responseTime != TDuration::Max()) {
         deadline = runtime.GetCurrentMonotonicTime() + responseTime;
     }
-    TAutoPtr<TEvInterconnect::TEvResolveNode> event = new TEvInterconnect::TEvResolveNode(nodeId, deadline);
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, event.Release()));
+    TAutoPtr<TEvInterconnect::TEvResolveNode> event = NActors::NewEvent<TEvInterconnect::TEvResolveNode>(nodeId, deadline);
+    runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender, event.Release()));
 }
 
 void CheckAsyncResolveNode(TTestActorRuntime &runtime, ui32 nodeId, const TString &addr)
@@ -1027,7 +1027,7 @@ void CheckNoPendingCacheMissesLeft(TTestActorRuntime &runtime, ui32 nodeIndex)
 }
 
 THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntime &runtime, TActorId sender) {
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, new TEvInterconnect::TEvListNodes));
+    runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handle);
@@ -1038,8 +1038,8 @@ THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntim
 
 THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntime &runtime, TActorId sender,
                                                                 bool onlyAliveNodes) {
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender,
-        new TEvInterconnect::TEvListNodes(false, onlyAliveNodes)));
+    runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender,
+        NActors::NewEvent<TEvInterconnect::TEvListNodes>(false, onlyAliveNodes)));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handle);
@@ -1070,8 +1070,8 @@ THashSet<ui32> GetNameserverDynamicNodeIds(TTestActorRuntime &runtime, TActorId 
 void SubscribeToStaticNodeChanges(TTestActorRuntime &runtime, TActorId subscriber,
                                   bool onlyAliveDynamicNodes)
 {
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), subscriber,
-        new TEvInterconnect::TEvListNodes(/* subscribeToStaticNodeChanges */ true,
+    runtime.Send(IEventHandle::Create(GetNameserviceActorId(), subscriber,
+        NActors::NewEvent<TEvInterconnect::TEvListNodes>(/* subscribeToStaticNodeChanges */ true,
                                           onlyAliveDynamicNodes)));
 }
 
@@ -1103,8 +1103,8 @@ void SetNameserverStaticNodes(TTestActorRuntime &runtime, TActorId sender,
         node->SetHost(Sprintf("static%u.local", nodeId));
         node->SetPort(19000 + nodeId);
     }
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender,
-        new TEvNodeWardenStorageConfig(config, /* selfManagementEnabled */ true, nullptr)));
+    runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender,
+        NActors::NewEvent<TEvNodeWardenStorageConfig>(config, /* selfManagementEnabled */ true, nullptr)));
 }
 
 void GetNameserverNodesList(TTestActorRuntime &runtime,
@@ -1185,8 +1185,8 @@ void CheckGetNode(TTestActorRuntime &runtime,
                   ui32 nodeId,
                   bool exists)
 {
-    TAutoPtr<TEvInterconnect::TEvGetNode> event = new TEvInterconnect::TEvGetNode(nodeId);
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, event.Release()));
+    TAutoPtr<TEvInterconnect::TEvGetNode> event = NActors::NewEvent<TEvInterconnect::TEvGetNode>(nodeId);
+    runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender, event.Release()));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodeInfo>(handle);
@@ -1453,7 +1453,7 @@ struct TBridgeNodeBrokerSetup {
         Runtime.SetObserverFunc([this](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvNodeWardenQueryStorageConfig::EventType &&
                     !ev->Get<TEvNodeWardenQueryStorageConfig>()->Subscribe) {
-                Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvNodeWardenStorageConfig(StorageConfig,
+                Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig,
                     false, BridgeInfo)), 0, true);
                 return TTestActorRuntime::EEventAction::DROP;
             }

@@ -1574,7 +1574,9 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             // report fresh groups to the NodeWarden
             groupIdsToRead.insert({groupId, sourceGroupId, targetGroupId});
         }
-        if (!correct) {
+        // BSC of a previous version may have assigned the syncer of the part being dropped with the current group generation;
+        // the node is told to stop it, so it must not take a slot
+        if (!correct || IsSyncTargetDropped(syncerState)) {
             updateNodeWarden = true;
             continue;
         }
@@ -2927,16 +2929,21 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
                         }
                         TSyncerState& syncerState = it->second;
                         const bool dropped = IsSyncTargetDropped(syncerState);
-                        for (const auto& [nodeId, item] : syncerState.NodeIds) {
+                        for (auto nodeIt = syncerState.NodeIds.begin(); nodeIt != syncerState.NodeIds.end(); ) {
+                            const auto& [nodeId, item] = *nodeIt;
                             nodeIds.insert(nodeId);
-                            if (dropped) {
-                                MarkStandbyDirty(syncerState, item.Repairs);
-                                const size_t numErased = NodeToSyncerState.erase({nodeId, &syncerState});
-                                Y_ABORT_UNLESS(numErased == 1);
+                            // a disconnected node can't be told to stop the syncer, which may be still running, so it keeps the
+                            // slot until the node registers or CheckSyncerDisconnectedNodes gives up on it
+                            if (const TNodeInfo *node = FindNode(nodeId); !dropped || !node || !node->ConnectedServerId) {
+                                ++nodeIt;
+                                continue;
                             }
+                            MarkStandbyDirty(syncerState, item.Repairs);
+                            const size_t numErased = NodeToSyncerState.erase({nodeId, &syncerState});
+                            Y_ABORT_UNLESS(numErased == 1);
+                            syncerState.NodeIds.erase(nodeIt++);
                         }
                         if (dropped) { // the part is going away, so its syncer is stopped and gives its slot to others
-                            syncerState.NodeIds.clear();
                             BridgeSyncNodeRatesDirty = true;
                             SysViewChangedGroups.insert(targetGroupId);
                             EnqueueSyncer(syncerState);

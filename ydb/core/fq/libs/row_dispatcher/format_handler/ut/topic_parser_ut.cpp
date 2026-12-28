@@ -1522,6 +1522,21 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
             TStringBuilder() << "Error: Found unexpected null value, expected non optional type Uint64");
     }
 
+    Y_UNIT_TEST_F(StructuredParsingDisabled, TJsonParserFixture) {
+        Config.StructuredParsing = false;
+        for (bool skipErrors : { false, true }) {
+            Config.SkipErrors = skipErrors;
+            for (const auto* type : {
+                     "[StructType; [[id; [DataType; String]]]]",
+                     "[ListType; [DataType; String]]",
+                     "[TupleType; [[DataType; String]]]",
+                     "[DictType; [DataType; String]; [DataType; String]]",
+                 }) {
+                CheckError(MakeParser({ "payload" }, type), EStatusId::UNSUPPORTED, "Structured Json Parsing is disabled");
+            }
+        }
+    }
+
     Y_UNIT_TEST_F(TypeKindsValidation, TJsonParserFixture) {
         CheckError(MakeParser({ { "a1", "[[BAD TYPE]]" } }), EStatusId::INTERNAL_ERROR,
             "Failed to parse column 'a1' type [[BAD TYPE]] subissue: { <main>: Error: Failed to parse type from yson: Failed to parse scheme "

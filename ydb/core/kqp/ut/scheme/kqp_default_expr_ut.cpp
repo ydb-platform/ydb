@@ -5932,6 +5932,59 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
+    Y_UNIT_TEST(CreateRejectsNullableDefaultOnNotNullColumnRpc) {
+        TTableRpcFixture fixture;
+        auto& runtime = fixture.Runtime();
+        const TString name = "RpcRequiredDefault";
+        TTableProposals proposals;
+        auto observer = ObserveTableProposals(runtime, name, proposals);
+
+        auto request = MakeRpcCreateTable(name);
+        auto& column = *request.add_columns();
+        column.set_name("v");
+        column.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        column.mutable_default_from_expression()->set_expression(NullableDefaultExpression);
+
+        const auto validation = RunTableRpcWithValidation<TCreateTableRpc>(runtime, std::move(request), proposals);
+
+        CheckDefaultValidationTarget(validation, EColumnNullability::NotNull);
+        UNIT_ASSERT_VALUES_EQUAL_C(validation.Result.GetStatus(), StatusIds::BAD_REQUEST, validation.Result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(validation.Result.GetIssues()),
+            "Column v is declared NOT NULL, but its DEFAULT expression can evaluate to NULL");
+        CheckRpcStatus(validation.Operation, StatusIds::BAD_REQUEST);
+        UNIT_ASSERT(proposals.empty());
+        DescribeThroughTableRpc(runtime, name, StatusIds::SCHEME_ERROR);
+    }
+
+    Y_UNIT_TEST(AddNotNullVirtualGeneratedColumnRejectsNullableExpressionRpc) {
+        TTableRpcFixture fixture;
+        fixture.Exec("CREATE TABLE RpcRequiredVirtual (k Uint64 NOT NULL, v Uint64, PRIMARY KEY (k));");
+        auto& runtime = fixture.Runtime();
+        TTableProposals proposals;
+        auto observer = ObserveTableProposals(runtime, "RpcRequiredVirtual", proposals);
+
+        auto request = MakeRpcAlterTable("RpcRequiredVirtual");
+        auto& column = *request.add_add_columns();
+        column.set_name("g");
+        column.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        auto& expression = *column.mutable_generated_from_expression();
+        expression.set_expression("v + 1ul");
+        expression.set_mode(Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+
+        const auto validation = RunTableRpcWithValidation<TAlterTableRpc>(runtime, std::move(request), proposals);
+
+        UNIT_ASSERT_VALUES_EQUAL(validation.Input.GeneratedSize(), 1u);
+        const auto& target = validation.Input.GetGenerated(0);
+        UNIT_ASSERT_VALUES_EQUAL(target.GetName(), "g");
+        UNIT_ASSERT_C(target.GetNotNull(), target.DebugString());
+        UNIT_ASSERT(!FindSchemeColumn(validation.Input.GetContextColumns(), "v").GetNotNull());
+        UNIT_ASSERT_VALUES_EQUAL_C(validation.Result.GetStatus(), StatusIds::BAD_REQUEST, validation.Result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(validation.Result.GetIssues()),
+            "Generated column g is declared NOT NULL, but its expression can evaluate to NULL");
+        CheckRpcStatus(validation.Operation, StatusIds::BAD_REQUEST);
+        UNIT_ASSERT(proposals.empty());
+    }
+
     Y_UNIT_TEST(AlterDefaultRejectsNullableExpressionOnNotNullTargetRpc) {
         TTableRpcFixture fixture;
         auto& runtime = fixture.Runtime();

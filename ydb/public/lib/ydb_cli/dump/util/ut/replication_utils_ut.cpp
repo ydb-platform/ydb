@@ -15,6 +15,20 @@ Y_UNIT_TEST_SUITE(ReplicationDump) {
         return BuildCreateReplicationQuery("/Root", "/backup", "replication", NReplication::TReplicationDescription(proto));
     }
 
+    Y_UNIT_TEST(GlobalTopicMirroring) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        proto.mutable_global_consistency()->mutable_commit_interval()->set_seconds(10);
+        auto* topic = proto.add_items();
+        topic->set_source_path("/Root/src/topic");
+        topic->set_destination_path("/Root/topic");
+        UNIT_ASSERT(!Query(proto).Contains("ALLOW_ROW_FOR_TOPICS_IN_GLOBAL"));
+
+        proto.set_allow_row_for_topics_in_global(true);
+        const auto query = Query(proto);
+        UNIT_ASSERT_STRING_CONTAINS(query, "`/Root/src/topic` AS `/Root/topic`");
+        UNIT_ASSERT_STRING_CONTAINS(query, "ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE");
+    }
+
     Y_UNIT_TEST(AvailabilityPeriodUnlimited) {
         Ydb::Replication::DescribeReplicationResult proto;
         proto.mutable_availability_period()->mutable_unlimited();

@@ -10,14 +10,17 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+bool IsHeartbeatTarget(const TReplication::ITarget* target) {
+    return target->GetDstState() != TReplication::EDstState::Removing
+        && !target->IsIndexBuild()
+        && !IsTopicTarget(target->GetKind());
+}
+
 bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
         const THashSet<std::pair<ui64, ui64>>& completeWorkerSets)
 {
     for (const auto* target : replication.GetTargets()) {
-        if (target->GetDstState() == TReplication::EDstState::Removing) {
-            continue;
-        }
-        if (target->IsIndexBuild() || IsTopicTarget(target->GetKind())) {
+        if (!IsHeartbeatTarget(target)) {
             continue;
         }
         if (!completeWorkerSets.contains(std::make_pair(replication.GetId(), target->GetId()))) {
@@ -29,9 +32,7 @@ bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
 }
 
 size_t CountHeartbeatTargets(const TReplication& replication) {
-    return CountIf(replication.GetTargets(), [](const auto* target) {
-        return target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
-    });
+    return CountIf(replication.GetTargets(), IsHeartbeatTarget);
 }
 
 } // anonymous namespace
@@ -50,7 +51,7 @@ THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId
 
 bool TController::IsHeartbeatParticipant(const TWorkerId& id) const {
     const auto* target = FindTarget(id);
-    return target && target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
+    return target && IsHeartbeatTarget(target);
 }
 
 size_t TController::CountHeartbeatParticipants() const {

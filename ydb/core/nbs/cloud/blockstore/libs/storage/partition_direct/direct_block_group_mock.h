@@ -45,6 +45,8 @@ struct TOracleMock: public IOracle
     void OnHostRemoved(THostIndex hostIndex) override;
 
     TDuration GetHostReconnectDelay(THostIndex hostIndex) override;
+    void OnPBufferConnected(THostIndex hostIndex) override;
+    TDuration GetPBufferReconnectDelay(THostIndex hostIndex) override;
 
     [[nodiscard]] THostIndex SelectBestPBufferHost(
         THostMask hosts,
@@ -100,6 +102,7 @@ public:
             THostIndex hostIndex,
             TBlockRange16 range,
             const TGuardedSgList& guardedSglist,
+            const TBlockChecksums& checksums,
             const NWilson::TTraceId& traceId)>;
     using TWriteBlocksToPBufferHandler =
         std::function<NThreading::TFuture<TDBGWriteBlocksResponse>(
@@ -108,6 +111,7 @@ public:
             TPBufferKey pBufferKey,
             TBlockRange16 range,
             const TGuardedSgList& guardedSglist,
+            const TBlockChecksums& checksums,
             const NWilson::TTraceId& traceId)>;
     using TWriteBlocksToManyPBuffersHandler = std::function<void(
         ui32 vChunkIndex,
@@ -117,6 +121,7 @@ public:
         TBlockRange16 range,
         TDuration replyTimeout,
         const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
         const NWilson::TTraceId& traceId,
         TWriteBlocksToManyPBuffersCallback callback)>;
     using TSyncWithPBufferHandler =
@@ -164,6 +169,10 @@ public:
     TWriteBlocksToDDiskHandler WriteBlocksToDDiskHandler;
     TWriteBlocksToPBufferHandler WriteBlocksToPBufferHandler;
     TWriteBlocksToManyPBuffersHandler WriteBlocksToManyPBuffersHandler;
+
+    // Checksums of the last WriteBlocksToDDisk, WriteBlocksToPBuffer or
+    // WriteBlocksToManyPBuffers call.
+    TBlockChecksums LastWriteChecksums;
     TSyncWithPBufferHandler SyncWithPBufferHandler;
     TBatchEraseFromPBufferHandler BatchEraseFromPBufferHandler;
     TDBGRestoreHandler RestoreDBGPBuffersHandler;
@@ -175,6 +184,7 @@ public:
     TOnRemoveHostFailedHandler OnRemoveHostFailedHandler;
     TTakeCopyRangeBudgetHandler TakeCopyRangeBudgetHandler;
     std::function<void(EDDiskBalanceStrategy)> BalanceDDisksHandler;
+    std::function<void(THostIndex)> RequestRemoveHostHandler;
 
     TVector<TVChunkWeakPtr> VChunks;
     THashMap<ui32, THostIndex> PendingDDiskAllocations;
@@ -225,6 +235,7 @@ public:
         THostIndex hostIndex,
         TBlockRange16 range,
         const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
         const NWilson::TTraceId& traceId) override;
 
     NThreading::TFuture<TDBGWriteBlocksResponse> WriteBlocksToPBuffer(
@@ -233,6 +244,7 @@ public:
         TPBufferKey pBufferKey,
         TBlockRange16 range,
         const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
         const NWilson::TTraceId& traceId) override;
 
     void WriteBlocksToManyPBuffers(
@@ -243,6 +255,7 @@ public:
         TBlockRange16 range,
         TDuration replyTimeout,
         const TGuardedSgList& guardedSglist,
+        const TBlockChecksums& checksums,
         const NWilson::TTraceId& traceId,
         TWriteBlocksToManyPBuffersCallback callback) override;
 
@@ -290,6 +303,8 @@ public:
         EDbgMonSnapshotDetail detail) const override;
 
     void BalanceDDisks(EDDiskBalanceStrategy strategy) override;
+
+    void RequestRemoveHost(THostIndex hostIndex) override;
 
     NThreading::TFuture<TVChunkStatsGatherResult> GatherVChunkStats(
         EVChunkStatsDetail detail) const override;

@@ -5,7 +5,7 @@
 #include <ydb/core/nbs/cloud/blockstore/config/config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/protos/dirty_map.pb.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/chaos_injector_control.h>
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/counters.h>
@@ -14,7 +14,9 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/bitmap.h>
+#include <util/generic/hash.h>
 #include <util/generic/set.h>
+#include <util/generic/vector.h>
 
 #include <algorithm>
 #include <thread>
@@ -52,21 +54,55 @@ class TChaosInjectorControlMock final: public NTransport::IChaosInjectorControl
 public:
     void DisableNode(ui32 nodeId) override
     {
-        DisabledNodes.insert(nodeId);
+        Modes[nodeId] = EMode::Disabled;
     }
 
     void EnableNode(ui32 nodeId) override
     {
-        DisabledNodes.erase(nodeId);
+        Modes.erase(nodeId);
     }
 
     [[nodiscard]] bool IsNodeDisabled(ui32 nodeId) const override
     {
-        return DisabledNodes.contains(nodeId);
+        const auto* mode = Modes.FindPtr(nodeId);
+        return mode && *mode == EMode::Disabled;
+    }
+
+    void LoseWriteRepliesFromNode(ui32 nodeId) override
+    {
+        Modes[nodeId] = EMode::WriteRepliesLost;
+    }
+
+    [[nodiscard]] bool AreWriteRepliesLost(ui32 nodeId) const override
+    {
+        const auto* mode = Modes.FindPtr(nodeId);
+        return mode && *mode == EMode::WriteRepliesLost;
+    }
+
+    void ArmFaultRule(NTransport::TFaultRule rule) override
+    {
+        Rules.push_back(std::move(rule));
+    }
+
+    void ClearFaultRules() override
+    {
+        Rules.clear();
+    }
+
+    [[nodiscard]] TVector<NTransport::TFaultRule> GetFaultRules() const override
+    {
+        return Rules;
     }
 
 private:
-    TSet<ui32> DisabledNodes;
+    enum class EMode
+    {
+        Disabled,
+        WriteRepliesLost,
+    };
+
+    THashMap<ui32, EMode> Modes;
+    TVector<NTransport::TFaultRule> Rules;
 };
 
 void AssertChaosMode(
@@ -109,6 +145,7 @@ struct TFixture: public NUnitTest::TBaseFixture
     {
         NProto::TStorageServiceConfig storageServiceConfig;
         storageServiceConfig.SetCopyRangeBandwidthMbs(copyRangeBandwidthMbs);
+        storageServiceConfig.SetDDiskPoolName("default-pool");
 
         TVector<IDirectBlockGroupPtr> directBlockGroups;
         directBlockGroups.reserve(VChunkPerRegionCount);
@@ -134,6 +171,7 @@ struct TFixture: public NUnitTest::TBaseFixture
                 .DiskId = "disk-id",
                 .TabletId = 100,
                 .Generation = 1},
+            "volume-pool",
             0,
             DefaultBlockSize,
             std::move(directBlockGroups),
@@ -177,6 +215,16 @@ struct TFixture: public NUnitTest::TBaseFixture
 
 Y_UNIT_TEST_SUITE(TFastPathServiceTest)
 {
+    Y_UNIT_TEST_F(ShouldGroupCountersByVolumePool, TFixture)
+    {
+        auto service = MakeService(0);
+
+        const auto partitions =
+            NKikimr::GetServiceCounters(Counters, "nbs_partitions");
+        UNIT_ASSERT(partitions->FindSubgroup("ddiskPool", "volume-pool"));
+        UNIT_ASSERT(!partitions->FindSubgroup("ddiskPool", "default-pool"));
+    }
+
     Y_UNIT_TEST_F(ShouldNotThrottleCopyRangeWhenDisabled, TFixture)
     {
         auto service = MakeService(0);
@@ -206,6 +254,19 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         // The maximum accumulated budget remains one second of bandwidth.
         Runtime->AdvanceCurrentTime(TDuration::Seconds(10));
         checkBudget();
+    }
+
+    Y_UNIT_TEST_F(ShouldApplyWriteRepliesLostMode, TFixture)
+    {
+        auto service = MakeService(0);
+
+        service->SetNodeChaosMode(42, 0, EChaosMode::WriteRepliesLost);
+        AssertChaosMode(*service, 42, 0, EChaosMode::WriteRepliesLost);
+        UNIT_ASSERT(ChaosInjectorControls[0]->AreWriteRepliesLost(42));
+        UNIT_ASSERT(!ChaosInjectorControls[0]->IsNodeDisabled(42));
+
+        service->SetNodeChaosMode(42, 0, EChaosMode::Enabled);
+        UNIT_ASSERT(!ChaosInjectorControls[0]->AreWriteRepliesLost(42));
     }
 
     Y_UNIT_TEST_F(ShouldUpdateChaosNodeConfig, TFixture)

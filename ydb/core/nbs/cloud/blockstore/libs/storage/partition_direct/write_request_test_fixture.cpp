@@ -11,16 +11,19 @@ void TWriteClientMock::OnWriteBlocksResponse(
     const TWriteRequestResponse& response)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Include(response.CompletedWrites);
+    AllCompletedWrites = AllCompletedWrites.Union(response.Hosts.WithCopy);
     Response = response;
 }
 
 void TWriteClientMock::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask hosts)
+    TWriteHostsState hosts)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Include(hosts);
+    AllCompletedWrites = AllCompletedWrites.Union(hosts.WithCopy);
+    BelatedConfirmed = BelatedConfirmed.Union(hosts.Confirmed);
+    BelatedUncertain = BelatedUncertain.Union(hosts.Uncertain);
+    BelatedFullyAnswered = BelatedFullyAnswered.Union(hosts.GetFullyAnswered());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -41,9 +44,10 @@ void TWriteRequestTestFixture::Init()
          TPBufferKey pBufferKey,
          TBlockRange16 range,
          const TGuardedSgList& guardedSglist,
+         const TBlockChecksums& checksums,
          const NWilson::TTraceId& traceId)
     {
-        Y_UNUSED(hostIndex, pBufferKey, traceId, guardedSglist);
+        Y_UNUSED(hostIndex, pBufferKey, traceId, guardedSglist, checksums);
 
         UNIT_ASSERT_VALUES_EQUAL(VChunkConfig.GetVChunkIndex(), vChunkIndex);
         UNIT_ASSERT_VALUES_EQUAL(ExpectedRange, range);
@@ -64,6 +68,7 @@ void TWriteRequestTestFixture::Init()
             TBlockRange16 range,
             TDuration replyTimeout,
             const TGuardedSgList& guardedSglist,
+            const TBlockChecksums& checksums,
             const NWilson::TTraceId& traceId,
             IDirectBlockGroup::TWriteBlocksToManyPBuffersCallback callback)
     {
@@ -75,6 +80,7 @@ void TWriteRequestTestFixture::Init()
             range,
             replyTimeout,
             guardedSglist,
+            checksums,
             traceId);
 
         // Store the callback so tests can invoke it later to simulate a
@@ -146,10 +152,16 @@ TWriteRequestTestFixture::GetManyPBuffersHandlerWithImmediateOkResponse()
             TBlockRange16 range,
             TDuration replyTimeout,
             const TGuardedSgList& guardedSglist,
+            const TBlockChecksums& checksums,
             const NWilson::TTraceId& traceId,
             IDirectBlockGroup::TWriteBlocksToManyPBuffersCallback callback)
     {
-        Y_UNUSED(coordinatorHostIndex, replyTimeout, guardedSglist, traceId);
+        Y_UNUSED(
+            coordinatorHostIndex,
+            replyTimeout,
+            guardedSglist,
+            checksums,
+            traceId);
 
         UNIT_ASSERT_VALUES_EQUAL(UserPBufferKey.Print(), pBufferKey.Print());
         UNIT_ASSERT_VALUES_EQUAL(VChunkConfig.GetVChunkIndex(), vChunkIndex);
@@ -175,11 +187,13 @@ TWriteRequestTestFixture::GetManyPBuffersHandlerWithImmediateOkResponse()
 
 TWriteRequestExecutorPtr TWriteRequestTestFixture::CreateRequestExecutor(
     TRequestHeaders headers,
-    EWriteMode writeMode)
+    EWriteMode writeMode,
+    const TBlockChecksums& checksums)
 {
     auto originalRequest =
         std::make_shared<TWriteBlocksLocalRequest>(std::move(headers));
     originalRequest->Sglist = MakeSgList();
+    originalRequest->Checksums = checksums;
 
     auto bundle = std::make_shared<TWriteRequestBundle>(
         Runtime->GetActorSystem(0),

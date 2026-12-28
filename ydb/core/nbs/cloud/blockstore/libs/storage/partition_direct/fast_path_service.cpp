@@ -11,7 +11,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/counters_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/region_geometry.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/chaos_injector_control.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/future_helper.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
@@ -135,6 +135,7 @@ TFastPathService::TFastPathService(
     NActors::TActorSystem* actorSystem,
     NActors::TActorId partitionActorId,
     const TDiskDescription& diskDescription,
+    const TString& ddiskPoolName,
     ui64 blockCount,
     ui32 blockSize,
     TVector<IDirectBlockGroupPtr> directBlockGroups,
@@ -174,13 +175,10 @@ TFastPathService::TFastPathService(
               .TabletId = DiskDescription.TabletId,
               .Generation = DiskDescription.Generation})
     , TraceSamplePeriod(StorageConfig->GetTraceSamplePeriod())
-    , Counters(MakeCountersChain(
-          counters,
-          StorageConfig->GetDDiskPoolName(),
-          DiskDescription))
+    , Counters(MakeCountersChain(counters, ddiskPoolName, DiskDescription))
     , VChunkCounters(MakeCountersChain(
           std::move(counters),
-          StorageConfig->GetDDiskPoolName(),
+          ddiskPoolName,
           DiskDescription,
           "vchunk"))
     , VolumeConfig(std::make_shared<TVolumeConfig>(TVolumeConfig{
@@ -590,6 +588,10 @@ void TFastPathService::SetNodeChaosMode(
             case TChaosConfig::TChaosNodeConfig::EChaosMode::Partial: {
                 break;
             }
+            case TChaosConfig::TChaosNodeConfig::EChaosMode::WriteRepliesLost: {
+                controller->LoseWriteRepliesFromNode(nodeId);
+                break;
+            }
         }
     };
 
@@ -614,7 +616,7 @@ NThreading::TFuture<TVector<TDbgSnapshot>> TFastPathService::GatherMonSnapshots(
     if (dbgIndex) {
         if (*dbgIndex < DirectBlockGroups.size()) {
             futures.push_back(DirectBlockGroups[*dbgIndex]->BuildMonSnapshot(
-                EDbgMonSnapshotDetail::PerVChunk));
+                EDbgMonSnapshotDetail::Full));
         }
     } else {
         for (const auto& dbg: DirectBlockGroups) {

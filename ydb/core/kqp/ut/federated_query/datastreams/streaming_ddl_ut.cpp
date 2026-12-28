@@ -4200,9 +4200,23 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         };
         checkError("", "CONSUMER must not be empty");
         checkError("missing", "Consumer `missing` does not exist in topic");
+    }
 
-        ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
-            "CONSUMER hint is only supported in streaming queries");
+    Y_UNIT_TEST_F(TopicSelectConsumerHint, TConsumerRewindFixture) {
+        InitConsumerRewind(false, /* enableReadFrom */ false, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        WriteTopicMessage(InputTopic, "first");
+        WriteTopicMessage(InputTopic, "second");
+        CommitConsumer(1);
+        WaitConsumerOffset(1);
+        const auto results = ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic));
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        CheckScriptResult(results.front(), 1, 1, [](TResultSetParser& result) {
+            UNIT_ASSERT_VALUES_EQUAL(result.ColumnParser("Data").GetString(), "second");
+        });
     }
 
     Y_UNIT_TEST_F(StreamingQueryConsumerHintDisabled, TConsumerRewindFixture) {
@@ -4216,6 +4230,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 INSERT INTO rewindSource.`{output_topic}`
                 SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
             END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic), EStatus::GENERIC_ERROR, "CONSUMER hint is not supported");
+        ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
+            "CONSUMER hint is not supported");
     }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerRewindDisabled, SharedReading, TConsumerRewindFixture) {

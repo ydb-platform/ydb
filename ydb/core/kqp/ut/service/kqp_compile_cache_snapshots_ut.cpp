@@ -99,7 +99,7 @@ struct TPreCboFixture {
         const TString& text = Query, bool prepare = false, bool keepInCache = true, TInstant deadline = TInstant::Max()) {
         auto interest = std::make_shared<std::atomic<bool>>(true);
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
-            TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
+            QuerySettings, nullptr, TGUCSettings{});
         Runtime.Send(IEventHandle::Create(ServiceActor, Edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token(user), "", Nothing(),
             std::move(query), keepInCache, prepare, deadline, nullptr, std::make_shared<TGUCSettings>(), Nothing(),
             interest, Context(), NLWTrace::TOrbit{}, std::move(tempTables))));
@@ -128,6 +128,13 @@ struct TPreCboFixture {
         request->StaleEntry = std::move(stale);
         request->UsePessimisticLocks = usePessimisticLocks;
         Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.release()));
+    }
+
+    void UpdateConfig(const NKikimrConfig::TTableServiceConfig& config) {
+        auto change = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        *change->Record.MutableConfig()->MutableTableServiceConfig() = config;
+        Runtime.Send(new IEventHandle(ServiceActor, Edge, change.Release()));
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(Edge, TDuration::Seconds(30)));
     }
 
     void SetPgCompatibilityDisabled(bool disabled) {
@@ -197,6 +204,7 @@ struct TPreCboFixture {
     TTestActorRuntime& Runtime;
     TActorId Edge;
     TActorId ServiceActor;
+    TKqpQuerySettings QuerySettings{NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY};
     std::shared_ptr<IRBOPlanObserver> PlanObserver;
     TKqpDbCountersPtr DbCounters;
     TPreCboGraphPtr Output;
@@ -658,6 +666,67 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
     }
 
+    Y_UNIT_TEST_TWIN(QueuedQueryUsesNewBindingLimits, CompileCacheV2) {
+        auto settings = MakeSettings(CompileCacheV2, true, 100, {});
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        TPreCboFixture f(settings, /*mockOptimizer=*/false);
+        f.QuerySettings.Syntax = Ydb::Query::Syntax::SYNTAX_YQL_V1;
+        const TString sql = BindTables({"/Root/foo"}) + "SELECT id FROM " + BoundTable(0);
+        f.Send("root@builtin", nullptr, sql);
+        f.Hold();
+
+        auto config = f.Kikimr.GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
+        config.MutableTableBindingsLimits()->SetMaxBytes(16);
+        f.UpdateConfig(config);
+        f.Send("root@builtin", nullptr, sql);
+        f.Release();
+
+        f.Receive(false);
+        auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge, TDuration::Seconds(30));
+        UNIT_ASSERT(response && response->Get()->CompileResult);
+        const auto& result = *response->Get()->CompileResult;
+        UNIT_ASSERT_UNEQUAL(result.Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "table bindings exceed 16 bytes");
+    }
+
+    Y_UNIT_TEST_TWIN(GenericPlanTtlEnabledAtRuntime, CompileCacheV2) {
+        auto settings = MakeSettings(CompileCacheV2, true, 100, {});
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetCompileQueryCacheTTLSec(0);
+        TPreCboFixture f(settings, /*mockOptimizer=*/false);
+        f.QuerySettings.Syntax = Ydb::Query::Syntax::SYNTAX_YQL_V1;
+        f.Runtime.EnableScheduleForActor(f.ServiceActor);
+        auto config = f.Kikimr.GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
+        config.SetCompileQueryCacheTTLSec(10);
+        f.UpdateConfig(config);
+
+        f.Send();
+        const auto uid = f.Receive(false)->Uid;
+        f.Send("root@builtin", nullptr, BindTables({"/Root/foo"}) + "SELECT id FROM " + BoundTable(0));
+        f.Receive(false);
+        auto entries = GetServiceCounters(f.Runtime.GetAppData().Counters, "kqp")->GetCounter("Compilation/GenericPlanCache/Entries");
+        UNIT_ASSERT_VALUES_EQUAL(entries->Val(), 1);
+        f.Runtime.SimulateSleep(TDuration::Seconds(21));
+        UNIT_ASSERT_VALUES_EQUAL(entries->Val(), 0);
+        f.SendByUid(uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::SUCCESS);
+
+        ui32 sweeps = 0;
+        auto observer = f.Runtime.AddObserver<TEvents::TEvWakeup>([&](TEvents::TEvWakeup::TPtr& ev) {
+            if (ev->Recipient == f.ServiceActor && !ev->Get()->Tag) {
+                ++sweeps;
+            }
+        });
+        config.SetCompileQueryCacheTTLSec(0);
+        f.UpdateConfig(config);
+        f.Runtime.SimulateSleep(TDuration::Seconds(11));
+        UNIT_ASSERT_VALUES_EQUAL(sweeps, 0);
+        config.SetCompileQueryCacheTTLSec(10);
+        f.UpdateConfig(config);
+        f.Runtime.SimulateSleep(TDuration::Seconds(11));
+        UNIT_ASSERT_VALUES_EQUAL(sweeps, 1);
+    }
+
     Y_UNIT_TEST(PhysicalPlanPrepareRetriesAfterConfigChange) {
         TPreCboFixture f(true);
         f.Send();
@@ -665,12 +734,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.SendRecompile(first->Uid, "root@builtin", first, /*prepare=*/true);
         f.Hold();
 
-        auto change = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
-        auto& config = *change->Record.MutableConfig()->MutableTableServiceConfig();
-        config = f.Kikimr.GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
+        auto config = f.Kikimr.GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
         config.SetEnableKqpScanQuerySourceRead(!config.GetEnableKqpScanQuerySourceRead());
-        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, change.Release()));
-        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
+        f.UpdateConfig(config);
         f.Release();
 
         const auto prepared = f.Receive(false);

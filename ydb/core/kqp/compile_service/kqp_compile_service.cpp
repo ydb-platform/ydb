@@ -584,9 +584,7 @@ public:
              IEventHandle::FlagTrackDelivery);
 
         Become(&TKqpCompileService::MainState);
-        if (TableServiceConfig.GetCompileQueryCacheTTLSec()) {
-            StartCheckQueriesTtlTimer();
-        }
+        ScheduleCacheSweep();
         const auto& tenant = AppData()->TenantName;
         ServingComputeDatabase = CanonizePath(tenant.empty() ? AppData()->DomainsInfo->GetDomain()->Name : tenant);
         Send(MakeTenantPoolRootID(), new TEvents::TEvSubscribe());
@@ -941,11 +939,14 @@ private:
             ++ConfigGeneration;
         }
 
-        if (aliasesChanged || diff.has_value() || !newConfig.GetCompileQueryCacheSize()
-            || newConfig.GetCompileQueryCacheTTLSec() != TableServiceConfig.GetCompileQueryCacheTTLSec()) {
+        const bool ttlChanged = newConfig.GetCompileQueryCacheTTLSec() != TableServiceConfig.GetCompileQueryCacheTTLSec();
+        if (aliasesChanged || diff.has_value() || !newConfig.GetCompileQueryCacheSize() || ttlChanged) {
             ResetGenericPlans();
         }
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
+        if (ttlChanged) {
+            ScheduleCacheSweep();
+        }
         ValidationQueue.SetLimits(TableServiceConfig.GetColumnExpressionValidationConfig());
         ConfigurePeepholeCache(aliasesChanged || diff.has_value());
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
@@ -1295,7 +1296,9 @@ private:
                 }
             };
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
-                auto waiting = RequestsQueue.GetJoinable(compileRequest, /*isolateContexts=*/CompileCacheV2);
+                // Leave waiters queued for compilation with the current limits and path aliases.
+                auto waiting = isStale ? TKqpRequestsQueue::TJoinable{}
+                    : RequestsQueue.GetJoinable(compileRequest, /*isolateContexts=*/CompileCacheV2);
                 const auto rule = DecideCachePublication(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
                 if (rule.Write == EWrite::DiscardRejected) {
                     const auto discardRejectedPlan = [&](const TKqpCompileRequest& request) {
@@ -1450,7 +1453,7 @@ private:
             GenericPlans->EraseExpired();
         }
         ReportLegacyEvictions(QueryCache->EraseExpiredQueries());
-        StartCheckQueriesTtlTimer();
+        ScheduleCacheSweep();
     }
 
     void ReportCacheMiss(const TKqpDbCountersPtr& dbCounters) const {
@@ -1735,8 +1738,14 @@ private:
         RequestsQueue.AddActiveRequest(std::move(request));
     }
 
-    void StartCheckQueriesTtlTimer() {
-        Schedule(TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()), new TEvents::TEvWakeup());
+    void ScheduleCacheSweep() {
+        const auto ttl = TableServiceConfig.GetCompileQueryCacheTTLSec();
+        if (!ttl) {
+            CacheSweepCookie.Detach();
+            return;
+        }
+        CacheSweepCookie.Reset(ISchedulerCookie::Make2Way());
+        Schedule(TDuration::Seconds(ttl), new TEvents::TEvWakeup(), CacheSweepCookie.Get());
     }
 
     void Reply(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
@@ -1842,6 +1851,7 @@ private:
     THolder<IQueryReplayBackend> QueryReplayBackend;
 
     TKqpRequestsQueue RequestsQueue;
+    TSchedulerCookieHolder CacheSweepCookie;
     TColumnExpressionValidationQueue ValidationQueue;
     TInstant ScheduledValidationDeadline = TInstant::Max();
     TSchedulerCookieHolder ValidationDeadlineCookie;
@@ -2142,6 +2152,10 @@ TVector<TQueryCacheView::TEntry> TKqpQueryCacheV1::ListEntries() const {
 }
 
 size_t TKqpQueryCacheV1::EraseExpiredQueries() {
+    // The shared sweep can start after bootstrap, but the exact cache keeps its original TTL.
+    if (!Ttl) {
+        return 0;
+    }
     TGuard<TAdaptiveLock> guard(Lock);
 
     auto prevSize = SizeImpl();

@@ -230,6 +230,49 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         UNIT_ASSERT(!subscribers.contains(firstActor));
     }
 
+    Y_UNIT_TEST(CopyTableCompletesViaSchemaChanged) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        THashMap<ui64, THashSet<ui64>> prepared, complete, changed;
+        auto observeResult = runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>(
+            [&](TEvDataShard::TEvProposeTransactionResult::TPtr& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                    return;
+                }
+                if (ev->Get()->IsPrepared()) {
+                    prepared[record.GetTxId()].insert(record.GetOrigin());
+                } else if (record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE) {
+                    complete[record.GetTxId()].insert(record.GetOrigin());
+                }
+            });
+        auto observeChanged = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>(
+            [&](TEvDataShard::TEvSchemaChanged::TPtr& ev) {
+                const auto& record = ev->Get()->Record;
+                changed[record.GetTxId()].insert(record.GetOrigin());
+            });
+
+        CreateShardedTable(server, sender, "/Root", "src", 4);
+        UNIT_ASSERT_VALUES_EQUAL(complete.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(complete.begin()->second.size(), 4u);
+        ExecSQL(server, sender, "UPSERT INTO `/Root/src` (key, value) VALUES (1u, 11u);");
+
+        const auto txId = AsyncCreateCopyTable(server, sender, "/Root", "dst", "/Root/src", false);
+        WaitTxNotification(server, sender, txId);
+        UNIT_ASSERT_VALUES_EQUAL(prepared[txId].size(), 8u);
+        UNIT_ASSERT_VALUES_EQUAL(changed[txId].size(), 8u);
+        UNIT_ASSERT(complete[txId].empty());
+
+        ExecSQL(server, sender, "UPSERT INTO `/Root/src` (key, value) VALUES (1u, 22u);");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/dst"), "key = 1, value = 11\n");
+    }
+
     Y_UNIT_TEST(DefaultFamilyIndexPlacementInStoredSchema) {
         NKikimrSchemeOp::TTableDescription schema;
         schema.SetName("table");

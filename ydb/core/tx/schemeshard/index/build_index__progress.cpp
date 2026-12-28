@@ -3717,7 +3717,7 @@ public:
             {"buildInfo", buildInfo},
         );
 
-        if (buildInfo.IsBroken || buildInfo.CleanupRetryScheduled) {
+        if (buildInfo.IsBroken) {
             return true;
         }
 
@@ -5379,7 +5379,6 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
-    TDuration RetryCleanupAfter;
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
@@ -5675,37 +5674,17 @@ public:
                 break;
             }
 
-            const auto unlocking = state == TIndexBuildInfo::EState::Cancellation_Applying
-                ? TIndexBuildInfo::EState::Cancellation_Unlocking : TIndexBuildInfo::EState::Rejection_Unlocking;
-            if (status == NKikimrScheme::StatusAccepted || !globalSyncRebuild) {
+            if (globalSyncRebuild && status != NKikimrScheme::StatusAccepted) {
+                ResetApplyTx(Self, db, buildInfo);
+            } else {
                 buildInfo.ApplyTxStatus = status;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
-                if (status != NKikimrScheme::StatusAccepted) {
-                    ifErrorMoveTo(unlocking);
-                }
-                break;
             }
-
-            ResetApplyTx(Self, db, buildInfo);
-            if (!HasRebuildCleanupResources(Self, buildInfo)) {
-                ifErrorMoveTo(unlocking);
-                break;
+            if (status != NKikimrScheme::StatusAccepted) {
+                ifErrorMoveTo(state == TIndexBuildInfo::EState::Cancellation_Applying
+                    ? TIndexBuildInfo::EState::Cancellation_Unlocking : TIndexBuildInfo::EState::Rejection_Unlocking);
             }
-
-            constexpr auto minDelay = TDuration::Seconds(1);
-            constexpr auto maxDelay = TDuration::Seconds(30);
-            const bool transient = status == NKikimrScheme::StatusResourceExhausted || status == NKikimrScheme::StatusMultipleModifications;
-            RetryCleanupAfter = transient ? Min(Max(buildInfo.CleanupRetryDelay * 2, minDelay), maxDelay) : maxDelay;
-            buildInfo.CleanupRetryDelay = RetryCleanupAfter;
-            buildInfo.CleanupRetryScheduled = true;
-
-            // Report persistent failures while the build still holds the table lock.
-            constexpr TStringBuf issuePrefix = "Index rebuild cleanup failed";
-            if (RetryCleanupAfter == maxDelay && !buildInfo.GetIssue().Contains(issuePrefix)) {
-                Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
-                    << issuePrefix << " with " << NKikimrScheme::EStatus_Name(status) << ": " << record.GetReason());
-            }
-            return true;
+            break;
         }
         case TIndexBuildInfo::EState::Unlocking:
         {
@@ -5809,12 +5788,6 @@ public:
         Progress(BuildId);
 
         return true;
-    }
-
-    void DoComplete(const TActorContext& ctx) override {
-        if (RetryCleanupAfter) {
-            ctx.Schedule(RetryCleanupAfter, new TEvPrivate::TEvRetryIndexBuildCleanup(BuildId));
-        }
     }
 };
 

@@ -434,10 +434,6 @@ public:
     bool CreateBuildSequenceTxDone = false;
     bool TxIdAllocationRequested = false;
 
-    // Cleanup resumes from its persisted state after a reboot, without its previous backoff.
-    TDuration CleanupRetryDelay;
-    bool CleanupRetryScheduled = false;
-
     bool BillingEventIsScheduled = false;
 
     TTxId AlterMainTableTxId = TTxId();

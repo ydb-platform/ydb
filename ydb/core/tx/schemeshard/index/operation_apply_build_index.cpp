@@ -249,7 +249,6 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
             "Replication index cancellation requires an internal operation on a replica")};
     }
 
-    const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
     TVector<ISubOperation::TPtr> result;
 
     {
@@ -262,6 +261,7 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
 
+        const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
         if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {
             // Drop the delta scan snapshot if the build already took it.
             const auto tablePathId = table.Base()->PathId;
@@ -306,18 +306,6 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         }
     }
 
-    const bool rebuildCleanup = tx.GetInternal() && buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsGlobalSyncRebuild()
-        && (*buildInfoPtr)->TablePathId == table.Base()->PathId && (*buildInfoPtr)->ApplyTxId == nextId.GetTxId()
-        && (indexName.empty() || (*buildInfoPtr)->RebuildIndexName == indexName);
-    if (rebuildCleanup) {
-        // Finalization writes directly during Propose. Check the cleanup parts before finalizing.
-        TString error;
-        for (const auto& part : result) {
-            if (!context.SS->CheckInFlightLimit(part->GetModifyScheme().GetOperationType(), error)) {
-                return {CreateReject(nextId, NKikimrScheme::StatusResourceExhausted, error)};
-            }
-        }
-    }
     return result;
 }
 

@@ -67,7 +67,6 @@ namespace TEvPrivate {
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
-        EvRetryIndexBuildCleanup,
         EvEnd
     };
 
@@ -119,11 +118,6 @@ namespace TEvPrivate {
     struct TEvProgressHnswIndexBuild : TEventLocal<TEvProgressHnswIndexBuild, EvProgressHnswIndexBuild> {
         explicit TEvProgressHnswIndexBuild(ui64 buildId) : BuildId(buildId) {}
         const ui64 BuildId;
-    };
-
-    struct TEvRetryIndexBuildCleanup : TEventLocal<TEvRetryIndexBuildCleanup, EvRetryIndexBuildCleanup> {
-        explicit TEvRetryIndexBuildCleanup(TIndexBuildId buildId) : BuildId(buildId) {}
-        const TIndexBuildId BuildId;
     };
 
     struct TEvIndexBuildingMakeABill: public TEventLocal<TEvIndexBuildingMakeABill, EvIndexBuildBilling> {

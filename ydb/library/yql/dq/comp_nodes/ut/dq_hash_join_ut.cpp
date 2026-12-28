@@ -4121,6 +4121,15 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, true), BlockJoin);
     }
 
+    Y_UNIT_TEST_QUAD(TestTupleKeyWithNullPayloadFilter, BlockJoin, LeftIsBuild) {
+        auto td = CompositeNullTupleKeyTestData(EJoinKind::Inner, false, LeftIsBuild);
+        td.LeftFilter = [setup = td.Setup.get()](TRuntimeNode::TList row) {
+            auto& pb = setup->GetDqProgramBuilder();
+            return pb.Not(pb.Exists(row[0]));
+        };
+        Test(std::move(td), BlockJoin);
+    }
+
     Y_UNIT_TEST_QUAD(TestInnerJoinTupleEqualNulls, BlockJoin, LeftIsBuild) {
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, LeftIsBuild, true), BlockJoin);
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, true, LeftIsBuild, true), BlockJoin);

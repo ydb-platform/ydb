@@ -20,6 +20,9 @@ ui32 GetMirror3of4PartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInS
 bool CheckMirror3dcFailModelForSubgroup(const TSubgroupVDisks& failedDisks);
 bool CheckMirror3dcFailModelForGroupDomains(const TGroupFailDomains& failedDomains);
 bool CheckMirror3dcQuorumForSubgroup(const TSubgroupVDisks& disks);
+// Without incremental source history the ReadWrite quorum must cover inherited metadata too.
+bool CheckMirror3dcSnapshotQuorum(const TBlobStorageGroupInfo& info, const TGroupVDisks& peers,
+        const TGroupVDisks& lostHull);
 bool IsMirror3dcDegraded(const TGroupVDisks& failedDisks);
 EBlobState GetMirror3dcBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks);
 

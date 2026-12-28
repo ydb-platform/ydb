@@ -1,6 +1,7 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy_quorum_tracker.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_quorum.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/builder.h>
@@ -86,6 +87,11 @@ bool CanRecoverIntact(const TConfig& config, const TInfo& current, TMask snapsho
     return CanSync(current, Included(config), snapshots);
 }
 
+bool CanRecoverWithReadWrite(const TInfo& current, TMask peers, TMask lostHull = 0) {
+    const auto disks = TDisks::CreateFromMask(&current.GetTopology(), peers);
+    return NQuorum::CheckMirror3dcSnapshotQuorum(current, disks, TDisks::CreateFromMask(&current.GetTopology(), lostHull));
+}
+
 // Compare with the previous rule: contain E and intersect every E.
 // In a 3x3 group the subgroup spans every domain, so we can test the
 // voters and their complement with the same layout predicate.
@@ -149,11 +155,19 @@ void CheckTransition(const TConfig& before, const TConfig& after) {
         UNIT_ASSERT_C(!current.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&current.GetTopology(), missing)),
             context << " ReadWrite");
         UNIT_ASSERT_C(!CanRecoverIntact(after, current, missing), context << " FullSync Read");
+        UNIT_ASSERT_C(!CanRecoverWithReadWrite(current, missing), context << " FullSync ReadWrite");
     };
     UNIT_ASSERT_C(CanRecoverIntact(after, current, All), trace);
     bool sawAck = false;
     bool sawPromotion = false;
     for (TMask mask = 0; mask <= All; ++mask) {
+        // For 3x3 every domain belongs to the subgroup. Independently check
+        // coverage using E on the available sources and their complement.
+        const auto peers = TDisks::CreateFromMask(&current.GetTopology(), mask);
+        const bool covers = TInfo::CanHideMirror3dcEnsuredLayout(after, peers)
+            || !TInfo::CanHideMirror3dcEnsuredLayout(after, ~peers);
+        UNIT_ASSERT_VALUES_EQUAL_C(CanRecoverWithReadWrite(current, mask),
+            current.CheckQuorumForConfiguredGroup(peers) && covers, trace << " peers=" << mask);
         // Cross both voter rules with incremental and full-snapshot recovery.
         if (HasLayoutVotes(after, current, mask)) {
             checkCarriers(mask & Included(after), "layout votes");
@@ -210,6 +224,7 @@ struct TProgress {
     TMask Snapshots; // Intact local Hull or FullSync from the same peer incarnation and generation.
 
     TMask Invalidated = 0; // Snapshot or tail belongs to an obsolete peer incarnation.
+    TMask LegacySnapshots = 0; // No GenerationStartLsn, eligible only for the ReadWrite fallback here.
 
     TMask Completed() const {
         return Applied & Snapshots & ~Invalidated;
@@ -267,15 +282,18 @@ public:
             return false;
         }
         const auto info = Group(Disk.Config, Disk.Generation);
+        const auto snapshots = progress.Completed() | (progress.LegacySnapshots & ~progress.Invalidated);
         bool synced;
         if (Disk.LostHull) {
             // Keep the separate lost-data recovery prerequisite. No self credit.
             const auto peers = progress.Completed() & ~Disk.LostHull;
-            synced = info.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&info.GetTopology(), peers));
+            synced = info.CheckQuorumForConfiguredGroup(TDisks::CreateFromMask(&info.GetTopology(), peers))
+                && CanRecoverWithReadWrite(info, snapshots | Disk.LostHull, Disk.LostHull);
         } else {
             const auto sources = Disk.PendingSources.value_or(Included(Disk.Config));
             const bool incremental = sources && CanSync(info, sources, progress.Applied & ~progress.Invalidated);
-            synced = incremental || CanRecoverIntact(Disk.Config, info, progress.Completed());
+            synced = incremental || CanRecoverIntact(Disk.Config, info, progress.Completed())
+                || (!sources && CanRecoverWithReadWrite(info, snapshots));
         }
         if (!synced) {
             return false;
@@ -815,6 +833,21 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
                 CheckRepeatedLoss(std::move(disks), carrier, writers, inherited);
             }
         }
+    }
+
+    Y_UNIT_TEST(UnknownSourcesAllowReadWriteWithLegacySnapshots) {
+        const auto target = Configuration(G::DC_FAILURE_INV1);
+        TGenerationModel disk(Seed(G::NORMAL));
+        disk.ReturnAfterGap(target, 12, 1);
+        // No tail boundary for A3 or B. Two modern snapshots cannot satisfy Read.
+        constexpr TMask modern = 0b011;
+        constexpr TMask legacy = 0b100 | 0b011000;
+        UNIT_ASSERT(!CanRecoverIntact(target, Group(target, 12), modern));
+        UNIT_ASSERT(!disk.Sync({12, modern, modern, 0b100, legacy}));
+        UNIT_ASSERT(!disk.Sync({12, modern, modern, 0, legacy & B}));
+        UNIT_ASSERT(!disk.Vote(12, true));
+        UNIT_ASSERT(disk.Sync({12, modern, modern, 0, legacy}));
+        UNIT_ASSERT(disk.Vote(12, true));
     }
 
     Y_UNIT_TEST(WipeAndReassignmentMustExcludeThePreviousHull) {

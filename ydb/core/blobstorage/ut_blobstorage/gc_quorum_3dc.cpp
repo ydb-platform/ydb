@@ -234,15 +234,15 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         ui32 Survivor;
         ui32 Other;
 
-        static TSettings MakeSettings() {
+        static TSettings MakeSettings(bool persist) {
             TFeatureFlags flags;
-            flags.SetEnableVDiskGroupConfigPersistence(true);
+            flags.SetEnableVDiskGroupConfigPersistence(persist);
             return {.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
                 .FeatureFlags = flags, .TrackSharedQuotaInPDiskMock = true};
         }
 
-        explicit TSoloRecoveryEnv(ui32* beforeFirstCheckpoint = nullptr)
-            : TEnvironmentSetup(MakeSettings())
+        explicit TSoloRecoveryEnv(ui32* beforeFirstCheckpoint = nullptr, bool persist = true)
+            : TEnvironmentSetup(MakeSettings(persist))
         {
             if (beforeFirstCheckpoint) {
                 Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
@@ -344,6 +344,122 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             return primary;
         }
     };
+
+    auto ReadDiskStatus(TSoloRecoveryEnv& env, ui32 order) {
+        const auto info = env.CurrentGroup();
+        const auto service = info->GetActorId(order);
+        const auto edge = env.Runtime->AllocateEdgeActor(service.NodeId());
+        env.Runtime->Send(new IEventHandle(service, edge,
+            new TEvBlobStorage::TEvVStatus(info->GetVDiskId(order))), service.NodeId());
+        auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrProto::OK);
+        return reply->Get()->Record;
+    }
+
+    Y_UNIT_TEST_TWIN(PoolRenameKeepsHealthyDiskReadyDuringSync, persist) {
+        TSoloRecoveryEnv env(nullptr, persist);
+        const auto node = env.Initial->GetActorId(0).NodeId();
+        UNIT_ASSERT(ReadDiskStatus(env, 0).GetDurabilityReplicated());
+        bool blocked = false;
+        bool ready = false;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (dst == node && event->GetTypeRewrite() == TEvBlobStorage::EvPeerSyncedForGeneration) {
+                blocked = true;
+                return false;
+            }
+            if (dst == node && event->GetTypeRewrite() == TEvBlobStorage::EvStatusUpdate) {
+                const auto status = event->Get<TEvStatusUpdate>()->Status;
+                UNIT_ASSERT_VALUES_EQUAL(status, NKikimrBlobStorage::READY);
+                ready = true;
+            }
+            return true;
+        };
+        env.RenamePool();
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(ready && blocked);
+        const auto status = ReadDiskStatus(env, 0);
+        UNIT_ASSERT(status.GetReplicated());
+        UNIT_ASSERT(!status.GetDurabilityReplicated());
+    }
+
+    Y_UNIT_TEST(StaleCacheWaitsForStoredGenerationWithoutAnotherRestart) {
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env;
+        const ui32 order = env.Initial->GetActorId(0).NodeId() == env.Settings.ControllerNodeId ? 1 : 0;
+        const auto node = env.Initial->GetActorId(order).NodeId();
+        env.StopNode(node);
+        ui32 recoveries = 0;
+        bool started = false;
+        bool committed = false;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (dst != node) {
+                return true;
+            }
+            switch (event->GetTypeRewrite()) {
+                case TEv::EvLocalRecoveryDone: {
+                    // Model a checkpoint one pool rename ahead of NodeWarden's cache.
+                    ++recoveries;
+                    auto& entry = event->Get<TEv::TEvLocalRecoveryDone>()->MetadataEntryPoint;
+                    UNIT_ASSERT(entry.HasGroupConfig());
+                    entry.MutableGroupConfig()->MutableCurrentGroup()->SetGroupGeneration(env.Initial->GroupGeneration + 1);
+                    break;
+                }
+                case TEv::EvStatusUpdate:
+                    UNIT_ASSERT_UNEQUAL(event->Get<TEvStatusUpdate>()->Status, NKikimrBlobStorage::ERROR);
+                    break;
+                case TEv::EvCommitVDiskMetadata:
+                    committed = true;
+                    break;
+                case TEv::EvSyncGuidRecoveryDone:
+                    UNIT_ASSERT(event->Get<TEvSyncGuidRecoveryDone>()->IntactRestart);
+                    started = true;
+                    break;
+            }
+            return true;
+        };
+        env.StartNode(node);
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(recoveries, 1u);
+        UNIT_ASSERT(!committed && !started);
+        env.RenamePool();
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(recoveries, 1u);
+        UNIT_ASSERT(committed && started);
+        UNIT_ASSERT(ReadDiskStatus(env, order).GetDurabilityReplicated());
+    }
+
+    Y_UNIT_TEST_TWIN(SameGenerationPlacementChangeOnRestart, persist) {
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env(nullptr, persist);
+        const ui32 order = env.Initial->GetActorId(0).NodeId() == env.Settings.ControllerNodeId ? 1 : 0;
+        const auto node = env.Initial->GetActorId(order).NodeId();
+        env.StopNode(node);
+        bool changed = false;
+        bool error = false;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (dst == node && event->GetTypeRewrite() == TEv::EvLocalRecoveryDone) {
+                auto* recovered = event->Get<TEv::TEvLocalRecoveryDone>();
+                // A V1 move without a generation bump can leave a checkpoint from before the flag was disabled.
+                auto stored = MakeVDiskGroupConfig(*env.Initial, recovered->VDiskIncarnationGuid.Guid);
+                stored.MutableCurrentGroup()->MutableRings(0)->MutableFailDomains(0)->MutableVDiskLocations(0)->SetNodeID(99);
+                *recovered->MetadataEntryPoint.MutableGroupConfig() = std::move(stored);
+                changed = true;
+            } else if (dst == node && event->GetTypeRewrite() == TEv::EvStatusUpdate) {
+                error |= event->Get<TEvStatusUpdate>()->Status == NKikimrBlobStorage::ERROR;
+            }
+            return true;
+        };
+        env.StartNode(node);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(changed);
+        UNIT_ASSERT_VALUES_EQUAL(error, persist);
+        if (!persist) {
+            UNIT_ASSERT(ReadDiskStatus(env, order).GetDurabilityReplicated());
+        }
+    }
 
     Y_UNIT_TEST(OfflineAcrossMultipleGroupChanges) {
         using G = NKikimrBlobStorage::TGroupState;

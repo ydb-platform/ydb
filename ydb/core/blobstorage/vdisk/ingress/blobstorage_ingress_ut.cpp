@@ -1,5 +1,6 @@
 #include "blobstorage_ingress.h"
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_quorum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 #include <algorithm>
@@ -539,7 +540,8 @@ namespace NKikimr {
                     }
                     const auto peers = TInfo::TGroupVDisks::CreateFromMask(&after.GetTopology(), mask);
                     UNIT_ASSERT_VALUES_EQUAL(ingress.IsQuorum(after), after.CheckQuorumForConfiguredGroup(peers));
-                    if (after.CheckMetadataQuorumForGroup(peers, sources)) {
+                    if (after.CheckMetadataQuorumForGroup(peers, sources)
+                            || NQuorum::CheckMirror3dcSnapshotQuorum(after, peers, TInfo::TGroupVDisks(&after.GetTopology()))) {
                         synced.push_back(mask);
                     }
                 }

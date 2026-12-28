@@ -13483,6 +13483,40 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestStaleGroupUpdateDuringStorageBlock) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 2);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        const auto sender = runtime.AllocateEdgeActor();
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, owner,
+            MakeHolder<TEvHive::TEvCreateTablet>(owner, 0, TTabletTypes::Dummy, BINDED_CHANNELS), 0, true);
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+        const auto info = GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender, true);
+        const ui32 group = info.GetTabletChannels(0).GetHistory(0).GetGroup();
+
+        // Leave an ordinary assignment waiting for a pool refresh. A forced assignment
+        // consumes the same channel mask before the refresh reply reaches Hive.
+        TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> refresh(runtime);
+        SendReassignTablet(runtime, hiveTablet, tabletId, TVector<ui32>{0});
+        runtime.WaitFor("pending pool refresh", [&] { return !refresh.empty(); });
+
+        const auto hiveActor = GetHiveActor(runtime, hiveTablet);
+        TBlockEvents<TEvTabletBase::TEvBlockBlobStorageResult> blockResult(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == hiveActor && ev->Get()->TabletId == tabletId;
+        });
+        SendReassignTablet(runtime, hiveTablet, tabletId, TVector<ui32>{0}, TVector<ui32>{group});
+        runtime.WaitFor("outstanding storage block", [&] { return !blockResult.empty(); });
+        refresh.Stop().Unblock();
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(GetHiveTabletInfo(runtime, hiveTablet, tabletId, sender).GetState(),
+            static_cast<ui32>(NHive::ETabletState::BlockStorage));
+
+        blockResult.Stop().Unblock();
+        MakeSureTabletIsUp(runtime, tabletId, 0);
+    }
+
     Y_UNIT_TEST(TestReassignTabletAlreadyBlockingStorage) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 2, [](TAppPrepare& app) {
@@ -13861,7 +13895,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             tablets.insert(tabletId);
         }
 
-        // Leave all three tablets in BlockStorage when Hive restarts.
+        // Hold the initial block for all three tablets across the Hive restart.
         THashSet<ui64> started;
         TBlockEvents<TEvBlobStorage::TEvBlock> initialBlocks(runtime, [&](const auto& ev) {
             const ui64 tabletId = ev->Get()->TabletId;
@@ -13875,6 +13909,17 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvReassignTablet(tabletId), 0, GetPipeConfigWithRetries());
         }
         runtime.WaitFor("initial storage blocks", [&] { return started == tablets; }, TDuration::Seconds(10));
+
+        // A stale group update in an older Hive could persist ReadyToWork here.
+        auto query = MakeHolder<TEvTablet::TEvLocalMKQL>();
+        query->Record.MutableProgram()->MutableProgram()->SetText(TStringBuilder()
+            << "((let update (UpdateRow 'Tablet '('('ID (Uint64 '" << *tablets.begin() << ")))"
+            << " '('('State (Uint64 '" << static_cast<ui64>(NHive::ETabletState::ReadyToWork) << ")))))"
+            << "(return (AsList update)))");
+        runtime.SendToPipe(hiveTablet, sender, query.Release(), 0, GetPipeConfigWithRetries());
+        const auto updateResult = runtime.GrabEdgeEventRethrow<TEvTablet::TEvLocalMKQLResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(updateResult->Get()->Record.GetStatus(), NKikimrProto::OK,
+            updateResult->Get()->Record.ShortDebugString());
 
         TActorId recoveryHive;
         auto bootObserver = runtime.AddObserver<NHive::TEvPrivate::TEvBootTablets>([&](auto& ev) {

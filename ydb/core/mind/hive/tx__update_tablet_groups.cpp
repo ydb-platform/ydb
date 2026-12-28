@@ -140,6 +140,11 @@ public:
                 {"tabletId", TabletId});
             return true;
         }
+        // A pool refresh or restart can queue another update before the first one consumes the mask.
+        // Leave the state and restart subscribers to the outstanding block result.
+        if (tablet->IsReadyToBlockStorage()) {
+            return true;
+        }
         auto& channelsToReassign = ForcedReassign ? forcedChannels : tablet->ChannelProfileNewGroup;
         const auto reassignReason = ForcedReassign ? ForcedReassign->Request.GetReassignReason() : tablet->ChannelProfileReassignReason;
         YDB_LOG_DEBUG("THive::TTxUpdateTabletGroups::Execute updating tablet groups",

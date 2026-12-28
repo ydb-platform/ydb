@@ -2552,6 +2552,7 @@ private:
 
         // Writers from before BSC started may be unknown unless the part has been reset since.
         bool StandbyWritersUnknown = true;
+        THashSet<TNodeId> StandbyRetiredNodes; // disconnected static hosts already absent on entry to standby
 
         // When the pile goes NOT_SYNCHRONIZED_2 right from HOT_STANDBY, the part has to have missed nothing written before
         // its fence to be taken for synced: every node reports when its bridge proxies have resolved their background

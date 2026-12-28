@@ -424,6 +424,17 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     auto prevBridgeInfo = std::exchange(BridgeInfo, std::move(ev->Get()->BridgeInfo));
     SelfManagementEnabled = ev->Get()->SelfManagementEnabled;
 
+    // A static id can be reused before its NodeWarden registers. Count it even if the host leaves again.
+    if (BridgeInfo && prevBridgeInfo) {
+        for (const auto& [nodeId, pile] : BridgeInfo->StaticNodeIdToPile) {
+            if (!prevBridgeInfo->GetPileForNode(nodeId)) {
+                for (auto& [target, syncer] : TargetGroupToSyncerState) {
+                    syncer.StandbyRetiredNodes.erase(nodeId);
+                }
+            }
+        }
+    }
+
     auto prevStaticPDisks = std::exchange(StaticPDisks, {});
     auto prevStaticVSlots = std::exchange(StaticVSlots, {});
     auto prevStaticGroups = std::exchange(StaticGroups, {});

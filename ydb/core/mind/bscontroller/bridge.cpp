@@ -14,6 +14,23 @@ class TBlobStorageController::TTxCheckUnsynced : public TTransactionBase<TBlobSt
     std::optional<TConfigState> State;
     THashSet<TBridgePileId> SyncedPiles;
 
+    THashSet<TNodeId> GetRetiredStaticNodes() const {
+        THashSet<TNodeId> result;
+        if (!Self->SelfManagementEnabled || !Self->BridgeInfo || Self->BridgeInfo->StaticNodeIdToPile.empty() ||
+                !Self->StorageConfig || Self->StorageConfig->GetGeneration() != Config.GetGeneration()) {
+            return result;
+        }
+        const auto& dyn = AppData()->DynamicNameserviceConfig;
+        const ui32 maxStatic = dyn ? dyn->MaxStaticNodeId : Max<ui32>();
+        for (const auto& [nodeId, node] : Self->Nodes) {
+            if (nodeId && nodeId <= maxStatic && !node.ConnectedServerId && !node.Registered &&
+                    !Self->BridgeInfo->GetPileForNode(nodeId)) {
+                result.insert(nodeId);
+            }
+        }
+        return result;
+    }
+
 public:
     TTxCheckUnsynced(TBlobStorageController *controller, const NKikimrBlobStorage::TStorageConfig& config)
         : TTransactionBase(controller)
@@ -26,6 +43,9 @@ public:
         State.emplace(*Self, Self->HostRecords, TActivationContext::Now(), TActivationContext::Monotonic());
 
         Y_ABORT_UNLESS(Config.HasClusterStateDetails());
+        // Schema::Node survives removal of the hosts of a pile. Compute the exceptions once per reset,
+        // using the membership at entry, not at promotion: a host removed later may have missed a write.
+        std::optional<THashSet<TNodeId>> retiredNodes;
         const TBridgePileId pendingOperationPileId = Self->GetPendingOperationPileId();
         for (const auto& pss : Config.GetClusterStateDetails().GetPileSyncState()) {
             if (!pss.GetUnsyncedBSC()) {
@@ -87,6 +107,13 @@ public:
                             // A fresh standby needs a full scan. Promotion keeps the misses since the last scan.
                             syncerState.StandbyDirty = EStandbyDirty::Data;
                             syncerState.StandbyWritersUnknown = false;
+                            syncerState.StandbyRetiredNodes.clear();
+                            if (pileState == NKikimrBridge::TClusterState::HOT_STANDBY) {
+                                if (!retiredNodes) {
+                                    retiredNodes = GetRetiredStaticNodes();
+                                }
+                                syncerState.StandbyRetiredNodes = *retiredNodes;
+                            }
                         }
                         syncerState.StandbySealId = 0;
                         syncerState.StandbySealDone = false;
@@ -2378,6 +2405,7 @@ void TBlobStorageController::MarkAllStandbyDirty() {
 
 void TBlobStorageController::OnStandbyWriterLost(TNodeId nodeId) {
     for (auto& [targetGroupId, syncerState] : TargetGroupToSyncerState) {
+        syncerState.StandbyRetiredNodes.erase(nodeId);
         syncerState.StandbySealSentNodes.erase(nodeId); // it is asked again when it registers
         syncerState.StandbySealFlushSentNodes.erase(nodeId);
     }
@@ -2386,6 +2414,7 @@ void TBlobStorageController::OnStandbyWriterLost(TNodeId nodeId) {
 void TBlobStorageController::OnStandbyWriterRegistered(TNodeId nodeId,
         NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *response) {
     for (auto& [targetGroupId, syncerState] : TargetGroupToSyncerState) {
+        syncerState.StandbyRetiredNodes.erase(nodeId);
         syncerState.StandbySealExcludedNodes.erase(nodeId);
     }
     // the node may have written to the part with the configuration it has got before the seal started, and it is not
@@ -2413,7 +2442,8 @@ void TBlobStorageController::StartStandbySeal(TSyncerState& syncerState, const T
     // and write without reporting misses to BSC. Wait for it to register or time out like any lost writer.
     for (const auto& [nodeId, node] : Nodes) {
         // Direct GetGroup requests without a NodeWarden create an entry for node zero, which cannot write.
-        if (nodeId && !syncerState.StandbySealExcludedNodes.contains(nodeId)) {
+        if (nodeId && !syncerState.StandbySealExcludedNodes.contains(nodeId) &&
+                !syncerState.StandbyRetiredNodes.contains(nodeId)) {
             syncerState.StandbySealPendingNodes.insert(nodeId);
             if (node.Registered) {
                 nodesToUpdate.insert(nodeId);

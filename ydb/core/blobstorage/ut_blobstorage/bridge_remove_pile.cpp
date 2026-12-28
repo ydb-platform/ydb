@@ -574,6 +574,21 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
         }
         checker.Write(groupId);
         checker.CheckAll();
+
+        // Historical BSC node rows for the retired hosts must not force another pass on clean promotion.
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::HOT_STANDBY);
+        env.Sim(TDuration::Minutes(2));
+        const auto target = GetPileGroups(env, groupId).at(1);
+        ui32 scans = 0;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            scans += ev->GetTypeRewrite() == TEvBlobStorage::EvAssimilate &&
+                ev->Recipient == MakeBlobStorageProxyID(target);
+            return true;
+        };
+        RejoinPile(env, 1);
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(scans, 0);
+        CheckPileData(env, checker, 1, 9);
     }
 
     // the pile added to the converted cluster is removed and added again; inline piles stay the only parts of their

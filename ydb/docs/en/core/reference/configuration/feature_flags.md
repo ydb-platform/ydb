@@ -78,9 +78,14 @@ feature_flags:
 | `enable_access_to_index_impl_tables` | Ability to [specify the number of replicas](../../yql/reference/syntax/alter_table/indexes.md) for a secondary index |
 | `enable_backup_service` | [Backup collections](../../concepts/datamodel/backup-collection.md): full and incremental backups for row tables |
 | `enable_changefeeds_export`, `enable_changefeeds_import` | Support for change feeds (changefeed) in backup and restore operations |
+| `database_yaml_config_allowed` | [Replace the YAML configuration of an individual database](../ydb-cli/commands/configuration/database.md#replace) |
+| `enable_get_node_labels` | [Fetch node labels to resolve a configuration](../ydb-cli/commands/configuration/database.md#resolve) |
+| `enable_single_composite_action_group` | [Request maintenance permissions for multiple targets as a group](../ydb-cli/commands/maintenance.md#lock) |
+| `enable_cms_smart_availability_mode` | [Use the `smart` availability mode for maintenance](../ydb-cli/commands/maintenance.md#lock) |
 | `enable_checksum_table` | Checksum calculation with [`CHECKSUM TABLE`](../../yql/reference/syntax/checksum-table.md) and [`DigestAggregate`](../../yql/reference/udf/list/digest-aggregate.md). |
 | `enable_column_statistics` | Collecting [column statistics](../../yql/reference/syntax/analyze.md) with `ANALYZE` and using them in the [cost-based optimizer](../../concepts/query_execution/optimizer.md#statistics) to choose query plans |
 | `enable_analyze_sampling` | [Sampled statistics collection](../../yql/reference/syntax/analyze.md#sampling) with `ANALYZE ... SAMPLE` |
+| `enable_backup_table_checksum` | Calculates row table checksums on the source cluster during server-side export to S3 or the filesystem and validates them on the destination cluster during import. Filesystem operations also require `enable_fs_backups`. |
 | `enable_view_export` | Support for views (`VIEW`) in backup and restore operations |
 | `enable_export_auto_dropping` | Automatic deletion of temporary directories and tables when exporting to S3 |
 | `enable_followers_stats` | System views with information about the [history of overloaded partitions](../../dev/system-views.md#top-overload-partitions) |

@@ -21,6 +21,7 @@ PEERDIR(
     ydb/core/kqp/provider
     ydb/core/kqp/ut/common
     yql/essentials/sql/pg_dummy
+    yql/essentials/udfs/common/set
 )
 
 YQL_LAST_ABI_VERSION()

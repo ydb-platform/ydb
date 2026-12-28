@@ -173,6 +173,8 @@ public:
 
     void BalanceDDisks(EDDiskBalanceStrategy strategy) override;
 
+    void RequestRemoveHost(THostIndex hostIndex) override;
+
     NThreading::TFuture<TVChunkStatsGatherResult> GatherVChunkStats(
         EVChunkStatsDetail detail) const override;
 

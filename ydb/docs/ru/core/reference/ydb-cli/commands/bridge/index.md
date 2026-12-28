@@ -4,6 +4,8 @@
 
 Команды управления кластером в режиме [bridge](../../../../concepts/bridge.md) позволяют преобразовывать обычный кластер и возвращать его в обычный режим, просматривать состояние [pile](../../../../concepts/glossary.md#pile), добавлять и удалять pile, переключать режим хранения баз данных, а также выполнять плановые и аварийные операции с pile.
 
+{% include [experimental-commands](../_includes/experimental-commands.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 Общий синтаксис вызова команд управления кластером в режиме bridge:
@@ -36,3 +38,4 @@
 [admin cluster bridge takedown](./takedown.md) | Вывод pile из кластера
 [admin cluster bridge destroy-pile](./destroy-pile.md) | Удаление хранилища и данных отключённого pile
 [admin cluster bridge set-database-mode](./set-database-mode.md) | Переключение базы данных между режимом bridge и обычным хранилищем
+[admin cluster bridge set-s3-keys](./set-s3-keys.md) | Установка или замена ключей доступа к S3 для резервного pile

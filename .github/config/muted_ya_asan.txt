@@ -8,6 +8,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgePoolMode.MakeBridgedInSingle
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgePoolMode.MakeBridgedWithDisconnectedPile
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedAddRemove
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedNewGroupsStayInline
+ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedRemoveOriginalPile
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.Refusals
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConversionCycles
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConvertedClusterBackToOrdinary
@@ -227,6 +228,7 @@ ydb/core/tx/datashard/ut_change_exchange Cdc.BuildingDefaultColumnThenCancel+Reb
 ydb/core/tx/datashard/ut_change_exchange Cdc.BuildingDefaultColumnsCancel+Reboot-DelayedDelivery
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanConcurrentIndexes+BaseFinishesFirst
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanConcurrentIndexes-BaseFinishesFirst
+ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanEnqueuesZeroRecords
 ydb/core/tx/datashard/ut_change_exchange Cdc.SchemaChanges
 ydb/core/tx/datashard/ut_change_exchange Cdc.SchemaChangesColumnFamilies-Zstd
 ydb/core/tx/datashard/ut_change_exchange unittest.[*/*] chunk
@@ -234,6 +236,7 @@ ydb/core/tx/datashard/ut_lock_rows DataShardLockRows.RandomizedDeadlockDetection
 ydb/core/tx/datashard/ut_lock_rows unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.InconsistentWsnBranchesBreakLock
 ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.LegacySnapshotBreaksLock+CurrentFormat
+ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.WriteSeqNumsAncestorContinuationAfterCurrentShardRejected
 ydb/core/tx/datashard/ut_locks_transfer unittest.sole chunk
 ydb/core/tx/datashard/ut_replication DataShardReplication.ShouldRejectReplicationChangesWhenChangesQueueItemsLimitIsLoweredAtRuntime
 ydb/core/tx/datashard/ut_replication DataShardReplication.ShouldSendEachCompositeKeyRecordToOneShardWhenSplitBorderIsPrefix
@@ -304,11 +307,13 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.PauseComple
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.StoppedIndexCreatorIsNotAFailedTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.StreamOnlyCleanupResetsRemovalBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.CatalogWithoutIdentityStoresItFromItsWalk
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ConnectionAlterAcceptsRecreatedRoot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ExternalDdlWalkIsThrottled
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAfterPauseAllowsSourceChange
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAllowsSourceChange
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackFailsHeldWorkerError
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignSourceDatabaseKeepsReplica
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignSourceRootKeepsReplicaWithoutDatabaseIdentity
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignTableDescribeDoesNotJoinItsIndexes
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.IdleRoundSkipsTheWalk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.InitialRoundIsTheDiscovery

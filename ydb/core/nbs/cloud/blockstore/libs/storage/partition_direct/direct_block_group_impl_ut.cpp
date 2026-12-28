@@ -3556,8 +3556,8 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
     }
 
     // RequestRemoveHost() is called from the mon page thread and passes the
-    // same validation on the executor. The detail snapshot reports per slot
-    // why the removal would be rejected.
+    // same validation on the executor. The detail snapshot reports per host
+    // whether the removal is accepted.
     Y_UNIT_TEST_F(ShouldRequestRemoveHostFromMonPage, TDBGFixture)
     {
         constexpr ui32 grownHostCount = DirectBlockGroupHostCount + 1;
@@ -3626,20 +3626,13 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
             Service->RemoveHostRequests[0].DirectBlockGroupId);
         UNIT_ASSERT_VALUES_EQUAL(2u, Service->RemoveHostRequests[0].HostIndex);
 
-        UNIT_ASSERT_VALUES_EQUAL(
-            size_t(grownHostCount),
-            snapshot.RemoveHostBlockers.size());
-        UNIT_ASSERT_VALUES_EQUAL("", snapshot.RemoveHostBlockers[2]);
+        UNIT_ASSERT_VALUES_EQUAL(size_t(grownHostCount), snapshot.Hosts.size());
+        UNIT_ASSERT(snapshot.Hosts[2].CanBeRemoved);
+        UNIT_ASSERT_VALUES_EQUAL("", snapshot.Hosts[2].RemoveRejectReason);
+        UNIT_ASSERT(!snapshot.Hosts[3].CanBeRemoved);
         UNIT_ASSERT_VALUES_EQUAL(
             "host is still enabled in vchunk 100",
-            snapshot.RemoveHostBlockers[3]);
-
-        // The summary snapshot does not evaluate the removal.
-        auto summary = WaitFuture(
-            executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Summary),
-            WaitTimeout);
-        UNIT_ASSERT(summary.RemoveHostBlockers.empty());
+            snapshot.Hosts[3].RemoveRejectReason);
     }
 
     // Removal is irreversible, so it is refused while any vchunk lacks a

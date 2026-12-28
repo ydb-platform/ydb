@@ -415,33 +415,28 @@ void RenderVChunks(
 }
 
 // Renders the POST button that removes the host. The button is disabled when
-// the DBG would reject the removal.
+// the DBG rejects the removal.
 void RenderRemoveHostButton(
     IOutputStream& str,
     const TTabletInfo& tabletInfo,
     const TDbgSnapshot& dbg,
-    THostIndex host)
+    const THostSnapshot& host)
 {
-    if (host >= dbg.RemoveHostBlockers.size()) {
-        return;
-    }
-
-    const TString& blocker = dbg.RemoveHostBlockers[host];
-    if (!blocker.empty()) {
+    if (!host.CanBeRemoved) {
         // A disabled button shows no tooltip in some browsers.
-        str << "<span title='" << EncodeHtmlPcdata(blocker)
+        str << "<span title='" << EncodeHtmlPcdata(host.RemoveRejectReason)
             << "'><button type='button' class='btn btn-default btn-xs' "
                "disabled>Remove</button></span>";
         return;
     }
 
     // POST with the parameters in both places, like the add-host form.
-    const ui32 hostParam = host;
+    const ui32 hostParam = host.Index;
     str << "<form method='post' action='?TabletID=" << tabletInfo.TabletId
         << "&page=dbg&dbg=" << dbg.Index
         << "&action=removehost&host=" << hostParam
         << "' style='display:inline' onsubmit=\"return confirm('Remove "
-        << PrintHostIndex(host) << " from DBG #" << dbg.Index
+        << PrintHostIndex(host.Index) << " from DBG #" << dbg.Index
         << "? The removal is irreversible.');\">"
            "<input type='hidden' name='TabletID' value='"
         << tabletInfo.TabletId
@@ -652,11 +647,7 @@ void RenderDbgDetail(
                             str << host.Errors.ConsecutiveSuccessCount;
                         }
                         TABLED () {
-                            RenderRemoveHostButton(
-                                str,
-                                tabletInfo,
-                                dbg,
-                                host.Index);
+                            RenderRemoveHostButton(str, tabletInfo, dbg, host);
                         }
                     }
                 }

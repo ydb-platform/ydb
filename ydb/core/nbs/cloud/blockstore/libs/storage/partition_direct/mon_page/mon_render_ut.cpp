@@ -743,10 +743,9 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
     Y_UNIT_TEST(DbgDetailShowsRemoveHostButtons)
     {
         TDbgSnapshot dbg = MakeDbg(1);
-        dbg.RemoveHostBlockers = {
-            "",
-            "the removed host's pbuffer is not drained",
-        };
+        dbg.Hosts[0].CanBeRemoved = true;
+        dbg.Hosts[1].RemoveRejectReason =
+            "the removed host's pbuffer is not drained";
         const TMonPageData data{
             .Page = EMonPage::Dbg,
             .TabletInfo = {.TabletId = 42},

@@ -38,6 +38,10 @@ struct THostSnapshot
     THostErrorsInfo Errors;
     TDirtyMapHostStats DirtyMapStats;
     TLatencyByOperation LatencyByOperation;
+    // Whether the DBG accepts the removal of the host and, if not, why.
+    // Evaluated for the DBG detail page only.
+    bool CanBeRemoved = false;
+    TString RemoveRejectReason;
 };
 
 // Configures per-node failure injection independently for each DBG.

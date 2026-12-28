@@ -2597,17 +2597,14 @@ TDbgSnapshot TDirectBlockGroup::DoBuildMonSnapshot(
         connections.push_back(MakeConnectionSnapshot(host));
     }
 
+    auto hostsStat = Oracle.BuildHostStats(TInstant::Now());
     // Only the detail page renders the remove-host buttons.
-    TVector<TString> removeHostBlockers;
     if (detail == EDbgMonSnapshotDetail::PerVChunk) {
-        removeHostBlockers.reserve(Connections.GetSlotCount());
-        for (size_t host = 0; host < Connections.GetSlotCount(); ++host) {
-            removeHostBlockers.push_back(
-                ValidateRemoveHost(static_cast<THostIndex>(host)));
+        for (auto& host: hostsStat) {
+            host.RemoveRejectReason = ValidateRemoveHost(host.Index);
+            host.CanBeRemoved = host.RemoveRejectReason.empty();
         }
     }
-
-    auto hostsStat = Oracle.BuildHostStats(TInstant::Now());
     TDirtyMapStats dirtyMapStats;
     TCountAndSize pBuffersUsage;
     THashMap<ui32, THostMask> freshDDisks;
@@ -2668,7 +2665,6 @@ TDbgSnapshot TDirectBlockGroup::DoBuildMonSnapshot(
         .DirtyMapStats = dirtyMapStats,
         .PBuffersUsage = pBuffersUsage,
         .LatencyHistoryCapacity = Oracle.GetLatencyHistoryCapacity(),
-        .RemoveHostBlockers = std::move(removeHostBlockers),
     };
 }
 

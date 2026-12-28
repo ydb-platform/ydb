@@ -5,6 +5,8 @@
 
 #include <yql/essentials/minikql/mkql_program_builder.h>
 
+#include <optional>
+
 namespace NKikimr {
 namespace NMiniKQL {
 
@@ -63,12 +65,10 @@ class TDqProgramBuilder : public TProgramBuilder {
                         EJoinKind joinKind, const TJoinFilterLambda& leftFilter,
                         const TJoinFilterLambda& rightFilter, const TJoinCommonFilterLambda& commonFilter);
 
-    TCallableBuilder BuildCommonCombinerParams(const TStringBuf operatorName, const TRuntimeNode operatorParams,
-                                               const TRuntimeNode flow,
-                                               const TProgramBuilder::TWideLambda& keyExtractor,
-                                               const TProgramBuilder::TBinaryWideLambda& init,
-                                               const TProgramBuilder::TTernaryWideLambda& update,
-                                               const TProgramBuilder::TBinaryWideLambda& finish);
+    TRuntimeNode BuildHashOperator(TRuntimeNode flow, std::optional<ui64> combineMemLimit, bool spilling,
+                                   const TWideLambda& keyExtractor, const TBinaryWideLambda& init,
+                                   const TTernaryWideLambda& update, const TBinaryWideLambda& finish,
+                                   const TDqNativeAggregationParams& native);
 };
 
 } // namespace NMiniKQL

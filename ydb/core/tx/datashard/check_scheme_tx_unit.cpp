@@ -36,12 +36,7 @@ public:
                   const TActorContext &ctx) override;
 
 private:
-    struct TGeneratedBuildDrops {
-        TPathId TableId;
-        TVector<std::pair<ui32, TString>> Columns;
-
-        bool operator==(const TGeneratedBuildDrops&) const = default;
-    };
+    using TGeneratedBuildDrops = TVector<std::pair<ui32, TString>>;
 
     enum class EBuildRetry { Accept, Reject, Restart };
     EBuildRetry CheckBuildRetry(ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry,
@@ -61,7 +56,8 @@ private:
     bool CheckPrepareIndexValidation(TActiveTransaction *activeTx);
     bool CheckFinalizeBuildIndex(TActiveTransaction *activeTx);
     bool CheckGeneratedBuildIdentity(TActiveTransaction *activeTx);
-    TGeneratedBuildDrops GetGeneratedBuildDrops(const NKikimrTxDataShard::TFlatSchemeTransaction& tx);
+    TPathId GetAlterTablePathId(const NKikimrSchemeOp::TTableDescription& alter) const;
+    TGeneratedBuildDrops GetGeneratedBuildDrops(const NKikimrSchemeOp::TTableDescription& alter);
     bool CheckGeneratedBuildDrops(TActiveTransaction* activeTx, const TGeneratedBuildDrops& drops);
     bool CheckDropIndexNotice(TActiveTransaction *activeTx);
     bool CheckMoveTable(TActiveTransaction *activeTx);
@@ -115,7 +111,10 @@ TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckBuildRetry(
     NKikimrTxDataShard::TFlatSchemeTransaction prepared;
     Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid scheme tx body for tx " << txId);
     if (!IsGeneratedBuildTx(prepared) && !IsGeneratedBuildTx(retry)) {
-        return GetGeneratedBuildDrops(prepared) == retryDrops ? EBuildRetry::Accept : EBuildRetry::Reject;
+        const auto& preparedAlter = prepared.GetAlterTable();
+        const bool sameTargets = GetGeneratedBuildDrops(preparedAlter) == retryDrops
+            && (retryDrops.empty() || GetAlterTablePathId(preparedAlter) == GetAlterTablePathId(retry.GetAlterTable()));
+        return sameTargets ? EBuildRetry::Accept : EBuildRetry::Reject;
     }
 
     auto retryBody = retry;
@@ -209,14 +208,14 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         return EExecutionStatus::Executed;
     }
 
-    const auto drops = GetGeneratedBuildDrops(tx);
+    const auto drops = GetGeneratedBuildDrops(tx.GetAlterTable());
     if (!CheckGeneratedBuildDrops(activeTx, drops)) {
         op->Abort(EExecutionUnitKind::FinishPropose);
         return EExecutionStatus::Executed;
     }
 
     if (schemaOp && (schemaOp->IsInitiateBuildIndex() || schemaOp->IsFinalizeBuildIndex() || IsGeneratedBuildTx(tx)
-        || schemaOp->IsAlter() || !drops.Columns.empty()))
+        || schemaOp->IsAlter() || !drops.empty()))
     {
         // A prepared ALTER may replace its body on retry before planning.
         // A planned transaction can still be in flight. Validate the retry before advancing the sequence number.
@@ -706,15 +705,11 @@ bool TCheckSchemeTxUnit::CheckAlter(TActiveTransaction *activeTx)
         }
     }
 
-    ui64 tableId = alter.GetId_Deprecated();
-    if (alter.HasPathId()) {
-        Y_ENSURE(DataShard.GetPathOwnerId() == alter.GetPathId().GetOwnerId());
-        tableId = alter.GetPathId().GetLocalId();
-    }
-
-    const auto tablePtr = DataShard.GetUserTables().FindPtr(tableId);
-    Y_ENSURE(tablePtr, "tableId: " << tableId);
-    const TUserTable &table = **tablePtr;
+    const auto tableId = GetAlterTablePathId(alter);
+    Y_ENSURE(DataShard.GetPathOwnerId() == tableId.OwnerId);
+    const auto tablePtr = DataShard.FindUserTable(tableId);
+    Y_ENSURE(tablePtr, "tableId: " << tableId.LocalPathId);
+    const TUserTable &table = *tablePtr;
 
     auto curSchemaVersion = table.GetTableSchemaVersion();
 
@@ -746,17 +741,19 @@ bool TCheckSchemeTxUnit::CheckAlter(TActiveTransaction *activeTx)
     return true;
 }
 
+TPathId TCheckSchemeTxUnit::GetAlterTablePathId(const NKikimrSchemeOp::TTableDescription& alter) const {
+    return alter.HasPathId() ? TPathId::FromProto(alter.GetPathId())
+        : TPathId(DataShard.GetPathOwnerId(), alter.GetId_Deprecated());
+}
+
 TCheckSchemeTxUnit::TGeneratedBuildDrops TCheckSchemeTxUnit::GetGeneratedBuildDrops(
-    const NKikimrTxDataShard::TFlatSchemeTransaction& tx)
+    const NKikimrSchemeOp::TTableDescription& alter)
 {
-    const auto& alter = tx.GetAlterTable();
     if (!alter.DropColumnsSize()) {
         return {};
     }
 
-    const auto tableId = alter.HasPathId() ? TPathId::FromProto(alter.GetPathId())
-        : TPathId(DataShard.GetPathOwnerId(), alter.GetId_Deprecated());
-    const auto table = DataShard.FindUserTable(tableId);
+    const auto table = DataShard.FindUserTable(GetAlterTablePathId(alter));
     if (!table) {
         return {};
     }
@@ -765,25 +762,23 @@ TCheckSchemeTxUnit::TGeneratedBuildDrops TCheckSchemeTxUnit::GetGeneratedBuildDr
     for (const auto& drop : alter.GetDropColumns()) {
         const auto* column = table->Columns.FindPtr(drop.GetId());
         if (column && column->IsStoredGenerated && column->MatchesActiveBuild(column->BuildIndexId)) {
-            drops.Columns.emplace_back(drop.GetId(), drop.GetName());
+            drops.emplace_back(drop.GetId(), drop.GetName());
         }
     }
-    if (!drops.Columns.empty()) {
-        drops.TableId = tableId;
-        Sort(drops.Columns);
-    }
+    Sort(drops);
     return drops;
 }
 
 bool TCheckSchemeTxUnit::CheckGeneratedBuildDrops(TActiveTransaction* activeTx, const TGeneratedBuildDrops& drops) {
-    if (drops.Columns.empty()) {
+    if (drops.empty()) {
         return true;
     }
 
-    const auto& columns = DataShard.FindUserTable(drops.TableId)->Columns;
+    const auto tableId = GetAlterTablePathId(activeTx->GetSchemeTx().GetAlterTable());
+    const auto& columns = DataShard.FindUserTable(tableId)->Columns;
     THashSet<ui32> droppedColumns;
     THashSet<ui64> builds;
-    for (const auto& [id, name] : drops.Columns) {
+    for (const auto& [id, name] : drops) {
         droppedColumns.insert(id);
         builds.insert(columns.at(id).BuildIndexId);
     }

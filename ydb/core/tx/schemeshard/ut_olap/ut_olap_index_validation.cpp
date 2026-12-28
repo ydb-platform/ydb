@@ -144,7 +144,11 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
             UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorDescription(), "Index id is out of range");
 
             index.SetId(Max<ui32>() - 1);
-            CheckSchema(MakeSchema("Utf8", NScheme::NTypeIds::Utf8), index);
+            if (className == "CATEGORY_BLOOM_FILTER") {
+                CheckSchema(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true), index);
+            } else {
+                CheckSchema(MakeSchema("Utf8", NScheme::NTypeIds::Utf8), index);
+            }
         }
     }
 
@@ -375,6 +379,52 @@ Y_UNIT_TEST_SUITE(OlapIndexValidation) {
         auto index = MakeIndex("MIN_MAX");
         index.MutableMinMaxIndex()->SetColumnId(100);
         CheckSchema(MakeSchema("Int32", NScheme::NTypeIds::Int32), index, "Unknown index column");
+    }
+
+    Y_UNIT_TEST(CategoryBloomRequiresJsonSubColumns) {
+        const auto check = [](const TOlapSchema& original, const TString& message, bool subColumnExtractor = false) {
+            auto index = MakeIndex("CATEGORY_BLOOM_FILTER");
+            auto request = MakeRequest("CATEGORY_BLOOM_FILTER");
+            if (subColumnExtractor) {
+                SetSubColumn(index.MutableBloomFilter()->MutableDataExtractor());
+                SetSubColumn(request.MutableBloomFilter()->MutableDataExtractor());
+            }
+            CheckSchema(original, index, message);
+
+            for (const bool existingIndex : {false, true}) {
+                auto schema = original;
+                if (existingIndex) {
+                    // Legacy indexes remain loadable, but modifications must satisfy the new checks.
+                    NKikimrSchemeOp::TColumnTableSchema persisted;
+                    original.Serialize(persisted);
+                    *persisted.AddIndexes() = MakeIndex("CATEGORY_BLOOM_FILTER");
+                    schema = TOlapSchema();
+                    schema.ParseFromLocalDB(persisted);
+                }
+
+                NKikimrSchemeOp::TAlterColumnTableSchema proto;
+                *proto.AddUpsertIndexes() = request;
+                TOlapSchemaUpdate update;
+                TSimpleErrorCollector errors;
+                UNIT_ASSERT_C(update.Parse(proto, errors), errors->GetErrorDescription());
+                const bool success = schema.Update(update, errors);
+                UNIT_ASSERT_VALUES_EQUAL_C(success, message.empty(), errors->GetErrorDescription());
+                if (!success) {
+                    UNIT_ASSERT_VALUES_EQUAL(errors->GetStatus(), NKikimrScheme::StatusInvalidParameter);
+                    UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorMessage(), "Invalid index 'test_index'");
+                    UNIT_ASSERT_STRING_CONTAINS(errors->GetErrorMessage(), message);
+                } else {
+                    UNIT_ASSERT(schema.GetIndexes().GetByName("test_index"));
+                }
+            }
+        };
+
+        check(MakeSchema("Int32", NScheme::NTypeIds::Int32), "requires a JsonDocument column");
+        check(MakeSchema("Utf8", NScheme::NTypeIds::Utf8), "requires a JsonDocument column");
+        check(MakeSchema("Json", NScheme::NTypeIds::Json), "requires a JsonDocument column");
+        check(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument), "requires sub_columns accessor");
+        check(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true), "");
+        check(MakeSchema("JsonDocument", NScheme::NTypeIds::JsonDocument, true), "requires DEFAULT data extractor", true);
     }
 
     Y_UNIT_TEST(SubColumnIndexesRequireSubColumnsAccessor) {

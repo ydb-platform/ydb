@@ -60,6 +60,8 @@ protected:
 public:
     TIndexMeta() = default;
 
+    TConclusionStatus ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const override;
+
     TIndexMeta(const ui32 indexId, const TString& indexName, const TString& storageId, const bool inheritPortionStorage, const ui32 columnId,
         const double fpProbability, const TReadDataExtractorContainer& dataExtractor,
         const std::shared_ptr<IBitsStorageConstructor>& bitsStorageConstructor)

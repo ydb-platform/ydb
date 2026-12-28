@@ -1,10 +1,12 @@
 #include "header.h"
 #include "meta.h"
 
+#include <ydb/core/formats/arrow/accessor/common/const.h>
 #include <ydb/core/formats/arrow/hash/calcer.h>
 #include <ydb/core/local_indexes/bloom/probability.h>
 #include <ydb/core/tx/columnshard/engines/protos/index.pb.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/program/program.h>
 #include <ydb/core/tx/schemeshard/olap/schema/schema.h>
 
@@ -207,6 +209,24 @@ std::optional<ui64> TIndexMeta::DoCalcCategory(const NArrow::NAccessor::NSubColu
     const NRequest::TOriginalDataAddress addr(GetColumnId(), subColumnName);
     YDB_LOG_VERIFY(GetDataExtractor()->CheckForIndex(addr, &result));
     return result;
+}
+
+TConclusionStatus TIndexMeta::ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const {
+    if (auto status = TBase::ValidateForSchema(schema); status.IsFail()) {
+        return status;
+    }
+    const auto* column = schema.GetColumns().GetById(GetColumnId());
+    if (column->GetType().GetTypeId() != NScheme::NTypeIds::JsonDocument) {
+        return TConclusionStatus::Fail("Category Bloom index requires a JsonDocument column");
+    }
+    const auto& accessor = column->GetAccessorConstructor();
+    if (!accessor || accessor.GetClassName() != NArrow::NAccessor::TGlobalConst::SubColumnsDataAccessorName) {
+        return TConclusionStatus::Fail("Category Bloom index requires sub_columns accessor");
+    }
+    if (GetDataExtractor().GetClassName() != TDefaultDataExtractor::GetClassNameStatic()) {
+        return TConclusionStatus::Fail("Category Bloom index requires DEFAULT data extractor");
+    }
+    return TConclusionStatus::Success();
 }
 
 TConclusionStatus TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {

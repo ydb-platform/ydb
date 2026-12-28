@@ -109,13 +109,9 @@ namespace NKikimr::NDataStreams::V1 {
             return {};
         }
 
-        bool HasHashKeyRanges(const NKikimrPQ::TPQTabletConfig& config) {
-            return NPQ::SplitMergeEnabled(config) && !config.GetSplitByPartitionKey();
-        }
-
         void SetShardProperties(::Ydb::DataStreams::V1::Shard* shard,
                                 const ::NKikimrSchemeOp::TPersQueueGroupDescription_TPartition& partition,
-                                const bool hasHashKeyRanges,
+                                const bool autoPartitioningEnabled,
                                 const size_t allShardsCount,
                                 const std::map<ui64, std::pair<ui64, ui64>>& offsets) {
             shard->set_shard_id(GetShardName(partition.GetPartitionId()));
@@ -130,7 +126,7 @@ namespace NKikimr::NDataStreams::V1 {
             }
 
             auto* rangeProto = shard->mutable_hash_key_range();
-            if (hasHashKeyRanges) {
+            if (autoPartitioningEnabled) {
                 NYql::NDecimal::TUint128 from = partition.HasKeyRange() && partition.GetKeyRange().HasFromBound()
                         ? NPQ::AsInt<NYql::NDecimal::TUint128>(partition.GetKeyRange().GetFromBound()) + 1: 0;
                 NYql::NDecimal::TUint128 to = partition.HasKeyRange() && partition.GetKeyRange().HasToBound()
@@ -917,7 +913,7 @@ namespace NKikimr::NDataStreams::V1 {
                     break;
                 } else {
                     auto* shard = description.add_shards();
-                    SetShardProperties(shard, partition, HasHashKeyRanges(pqConfig), PQGroup.GetPartitions().size(), StartEndOffsetsPerPartition);
+                    SetShardProperties(shard, partition, NPQ::SplitMergeEnabled(pqConfig), PQGroup.GetPartitions().size(), StartEndOffsetsPerPartition);
                 }
             }
         }
@@ -1744,7 +1740,7 @@ namespace NKikimr::NDataStreams::V1 {
         std::vector<NKikimrSchemeOp::TPersQueueGroupDescription::TPartition> Shards;
         ui32 LeftToRead = 0;
         ui32 AllShardsCount = 0;
-        bool ShardsHaveHashKeyRanges = false;
+        bool AutoPartitioningEnabled = false;
         std::atomic<ui32> GotOffsetResponds;
         std::vector<TActorId> Pipes;
     };
@@ -1888,7 +1884,7 @@ namespace NKikimr::NDataStreams::V1 {
             }}
         };
 
-        ShardsHaveHashKeyRanges = HasHashKeyRanges(description.GetPQTabletConfig());
+        AutoPartitioningEnabled = NPQ::SplitMergeEnabled(description.GetPQTabletConfig());
 
         const auto alreadyRead = NextToken.GetAlreadyRead();
         if (alreadyRead > (ui32)partitions.size()) {
@@ -1965,7 +1961,7 @@ namespace NKikimr::NDataStreams::V1 {
     void TListShardsActor::SendResponse(const TActorContext& ctx) {
         Ydb::DataStreams::V1::ListShardsResult result;
         for (auto& shard : Shards) {
-            SetShardProperties(result.Addshards(), shard, ShardsHaveHashKeyRanges, AllShardsCount, StartEndOffsetsPerPartition);
+            SetShardProperties(result.Addshards(), shard, AutoPartitioningEnabled, AllShardsCount, StartEndOffsetsPerPartition);
         }
         if (LeftToRead > 0) {
             TNextToken token(StreamName, NextToken.GetAlreadyRead() + Shards.size(), MaxResults, TInstant::Now().MilliSeconds());

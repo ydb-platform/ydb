@@ -5186,6 +5186,41 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         TestDescribeResult(DescribeById(runtime, indexPathId), {NLs::PathNotExist});
     }
 
+    // Retries wait on the monotonic clock: a wall clock step back does not stall them
+    Y_UNIT_TEST(RecoverIndexWithoutMetadataUnderDroppedTableWallClockStepsBack) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        SetupLogging(runtime);
+        ui64 txId = 100;
+
+        CreateTableWithIndex(runtime, env, txId, "Dead");
+
+        const TPathId tablePathId = GetPathId(DescribePath(runtime, "/MyRoot/Dead"));
+        const TPathId indexPathId = GetPathId(DescribePath(runtime, "/MyRoot/Dead/ValueIndex"));
+        const auto impl = DescribePrivatePath(runtime, "/MyRoot/Dead/ValueIndex/indexImplTable", true);
+        TVector<ui64> implShards;
+        for (const auto& part : impl.GetPathDescription().GetTablePartitions()) {
+            implShards.push_back(part.GetDatashardId());
+        }
+
+        EraseIndexMetadata(runtime, indexPathId, tablePathId);
+
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> planBlocker(runtime);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("drop accepted", [&]{ return !planBlocker.empty(); });
+
+        planBlocker.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("drop re-proposed", [&]{ return !planBlocker.empty(); });
+        env.SimulateSleep(runtime, TDuration::Seconds(5));
+        UNIT_ASSERT(HasLocalRow(runtime, "Tables", tablePathId.LocalPathId));
+
+        runtime.UpdateCurrentWallTime(runtime.GetCurrentTime() - TDuration::Hours(1));
+        planBlocker.Stop().Unblock();
+        env.TestWaitTabletDeletion(runtime, implShards);
+        WaitDroppedTableCleaned(runtime, tablePathId);
+    }
+
     // A held drop of one table does not delay the cleanup of another
     Y_UNIT_TEST(RecoverIndexesWithoutMetadataUnderDroppedTablesOneHeld) {
         TTestBasicRuntime runtime;

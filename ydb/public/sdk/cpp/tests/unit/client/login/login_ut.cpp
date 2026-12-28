@@ -126,7 +126,8 @@ namespace {
 
 Y_UNIT_TEST_SUITE(Login) {
     Y_UNIT_TEST(InitialTransientOperationRetries) {
-        for (auto status : {Ydb::StatusIds::UNAVAILABLE, Ydb::StatusIds::INTERNAL_ERROR}) {
+        for (auto status : {Ydb::StatusIds::INTERNAL_ERROR, Ydb::StatusIds::ABORTED, Ydb::StatusIds::UNAVAILABLE,
+                            Ydb::StatusIds::OVERLOADED, Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::SESSION_BUSY}) {
             WithProvider(status, [](const auto& service, const auto& future) {
                 UNIT_ASSERT_C(future.Wait(TDuration::Seconds(10)), "Initial login did not finish after a transient operation failure");
                 UNIT_ASSERT_C(!future.HasException(), "Initial Login failed permanently after " << Ydb::StatusIds::StatusCode_Name(service.FirstStatus));

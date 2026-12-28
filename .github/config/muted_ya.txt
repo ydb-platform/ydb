@@ -91,6 +91,7 @@ ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large unittest.sole chunk
 ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperations
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.ShouldRemoveDroppedIndexTargetWhenReplicationResumesBeforeItsDropCompletes
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.Concurrent
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAndRecreateKeepsOnlyNewMessages
 ydb/core/tx/schemeshard/ut_subdomain TSchemeShardSubDomainTest.LS
 ydb/library/query_actor/ut QueryActorTest.StreamQuery

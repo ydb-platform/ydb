@@ -83,7 +83,7 @@ void TKqpStreamLockWorker::AddInputRow(TConstArrayRef<TCell> inputRow) {
 
         InputRows.emplace_back(TOwnedCellVec::Make(cells));
     } else {
-        AFL_ENSURE(inputRow.size() == ColumnTypes.size());
+        YDB_LOG_ENSURE(inputRow.size() == ColumnTypes.size());
         InputRows.emplace_back(TOwnedCellVec::Make(inputRow));
     }
 }
@@ -105,7 +105,7 @@ TVector<TCell> TKqpStreamLockWorker::SerializeKeysToCellVec(const std::vector<TO
 }
 
 NUdf::TUnboxedValue TKqpStreamLockWorker::ConvertRowToUnboxedValue(const TOwnedCellVec& row) const {
-    AFL_ENSURE(row.size() == ColumnTypes.size());
+    YDB_LOG_ENSURE(row.size() == ColumnTypes.size());
     NUdf::TUnboxedValue* rowItems = nullptr;
     auto result = Settings.HolderFactory.CreateDirectArrayHolder(ColumnTypes.size(), rowItems);
 
@@ -146,11 +146,11 @@ THolder<NEvents::TDataEvents::TEvLockRows> TKqpStreamLockWorker::BuildLockReques
     return lockRequest;
 }
 
-void TKqpStreamLockWorker::BuildLockRequests(
+std::vector<ui64> TKqpStreamLockWorker::BuildLockRequests(
     const TPartitionInfo& partitioning, ui64& requestId)
 {
     if (!partitioning || InputRows.empty()) {
-        return;
+        return {};
     }
 
     const size_t keyColumnCount = KeyColumnTypes.size();
@@ -177,13 +177,15 @@ void TKqpStreamLockWorker::BuildLockRequests(
                     range.IsInclusive || range.IsPoint, true, KeyColumnTypes);
             });
 
-        AFL_ENSURE(shardIter != partitioning->end());
+        YDB_LOG_ENSURE(shardIter != partitioning->end());
         ui64 shardId = shardIter->ShardId;
         keysByShard[shardId].push_back({rowIndex, std::move(keyCells)});
     }
 
+    std::vector<ui64> shardIds;
+    shardIds.reserve(keysByShard.size());
     for (auto& [shardId, keys] : keysByShard) {
-        AFL_ENSURE(!keys.empty());
+        YDB_LOG_ENSURE(!keys.empty());
 
         const size_t batchSize = keys.size();
         size_t batchBytes = 0;
@@ -210,9 +212,11 @@ void TKqpStreamLockWorker::BuildLockRequests(
         BatchesByRequestId[currentRequestId] = std::move(batchInfo);
 
         PendingLockRequests.emplace_back(shardId, std::move(lockRequest));
+        shardIds.push_back(shardId);
     }
 
     InputRows.clear();
+    return shardIds;
 }
 
 size_t TKqpStreamLockWorker::EstimateKeyBytes(const TOwnedCellVec& key) {
@@ -318,7 +322,7 @@ void TKqpStreamLockWorker::AddLockResult(ui64 requestId, NEvents::TDataEvents::T
     for (size_t i = 0; i < batchInfo.BatchSize; ++i) {
         const bool locked = lockedSet.contains(i);
         const bool skippedAbsent = skippedAbsentSet.contains(i);
-        AFL_ENSURE(locked || skippedAbsent);
+        YDB_LOG_ENSURE(locked || skippedAbsent);
         batchInfo.LockedFlags[i] = locked;
         batchInfo.ModifiedFlags[i] = modifiedSet.contains(i);
     }
@@ -333,7 +337,7 @@ void TKqpStreamLockWorker::ProcessRowsByLockResult(ui64 requestId, TProcessRowCa
     }
 
     auto& batchInfo = it->second;
-    AFL_ENSURE(batchInfo.LockResultReceived);
+    YDB_LOG_ENSURE(batchInfo.LockResultReceived);
 
     for (size_t i = 0; i < batchInfo.BatchSize; ++i) {
         if (batchInfo.LockedFlags[i]) {
@@ -354,7 +358,7 @@ void TKqpStreamLockWorker::ProcessRowsByLockResult(ui64 requestId, TProcessRowCa
     }
 
     auto& batchInfo = it->second;
-    AFL_ENSURE(batchInfo.LockResultReceived);
+    YDB_LOG_ENSURE(batchInfo.LockResultReceived);
 
     for (size_t i = 0; i < batchInfo.BatchSize; ++i) {
         callback(

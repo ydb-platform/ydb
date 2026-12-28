@@ -5,6 +5,7 @@
 #include <ydb/library/formats/arrow/size_calcer.h>
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tx/datashard/range_ops.h>
 
@@ -24,16 +25,23 @@ using namespace NKikimr::NKqp::NComputeActor;
 constexpr TDuration REGISTRATION_TIMEOUT = TDuration::Seconds(60);
 constexpr TDuration PING_PERIOD = TDuration::Seconds(30);
 
+enum EEvWakeupTag: ui64 {
+    ReportCsScanStats = 1,
+};
+
 }   // anonymous namespace
 
-TKqpScanFetcherActor::TKqpScanFetcherActor(const NKikimrKqp::TKqpSnapshot& snapshot, const TComputeRuntimeSettings& settings,
+TKqpScanFetcherActor::TKqpScanFetcherActor(const TActorId& executerId, ui32 stageId,
+    const NKikimrKqp::TKqpSnapshot& snapshot, const TComputeRuntimeSettings& settings,
     std::vector<NActors::TActorId>&& computeActors, const ui64 txId, const TMaybe<ui64> lockTxId, const ui32 lockNodeId,
     const TMaybe<NKikimrDataEvents::ELockMode> lockMode, const TString& databasePath,
     const std::optional<NScheduler::NHdrf::TFullPoolId>& schedulerPool,
     const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, const TShardsScanningPolicy& shardsScanningPolicy,
     TIntrusivePtr<TKqpCounters> counters, NWilson::TTraceId traceId,
     const TCPULimits& cpuLimits, const bool useBatchPool)
-    : Meta(meta)
+    : ExecuterId(executerId)
+    , StageId(stageId)
+    , Meta(meta)
     , ScanDataMeta(Meta)
     , RuntimeSettings(settings)
     , DatabasePath(databasePath)
@@ -52,8 +60,8 @@ TKqpScanFetcherActor::TKqpScanFetcherActor(const NKikimrKqp::TKqpSnapshot& snaps
     , InFlightShards(ScanId, *this, ScanSpan.GetTraceId())
     , InFlightComputes(ComputeActorIds)
     , TableKind(Meta.GetTable().HasTableKind() ? (NKqp::ETableKind)Meta.GetTable().GetTableKind() : NKqp::ETableKind::Unknown) {
-    AFL_ENSURE(!Meta.GetReads().empty());
-    AFL_ENSURE(TableKind != NKqp::ETableKind::SysView);
+    YDB_LOG_ENSURE(!Meta.GetReads().empty());
+    YDB_LOG_ENSURE(TableKind != NKqp::ETableKind::SysView);
     YDB_LOG_DEBUG("Created scan fetcher actor",
         {"meta", meta.DebugString()});
     KeyColumnTypes.reserve(Meta.GetKeyColumnTypes().size());
@@ -101,12 +109,12 @@ void TKqpScanFetcherActor::Bootstrap() {
         {"selfId", SelfId()});
     StartTableScan();
     Become(&TKqpScanFetcherActor::StateFunc);
-    Schedule(PING_PERIOD, new NActors::TEvents::TEvWakeup());
+    Schedule(PING_PERIOD, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
 }
 
 void TKqpScanFetcherActor::HandleExecute(TEvScanExchange::TEvAckData::TPtr& ev) {
     RegistrationFinished = true;
-    AFL_ENSURE(ev->Get()->GetFreeSpace());
+    YDB_LOG_ENSURE(ev->Get()->GetFreeSpace());
     YDB_LOG_DEBUG("Received AckData from compute actor",
         {"event", "AckDataFromCompute"},
         {"logPrefix", LogPrefix},
@@ -151,7 +159,10 @@ void TKqpScanFetcherActor::HandleExecute(TEvKqpCompute::TEvScanData::TPtr& ev) {
     if (!state || state->Generation != ev->Get()->Generation) {
         return;
     }
-    AFL_ENSURE(state->State == EShardState::Running)("state", state->State)("actor_id", state->ActorId)("ev_sender", ev->Sender);
+    YDB_LOG_ENSURE(state->State == EShardState::Running,
+        {"state", state->State},
+        {"actorId", state->ActorId},
+        {"evSender", ev->Sender});
 
     if (auto scanner = InFlightShards.GetShardScanner(state->TabletId)) {
         scanner->Trace.OnData(
@@ -286,14 +297,14 @@ void TKqpScanFetcherActor::HandleExecute(TEvTxProxySchemeCache::TEvResolveKeySet
     if (!InFlightShards.IsActive()) {
         return;
     }
-    AFL_ENSURE(!PendingResolveShards.empty());
+    YDB_LOG_ENSURE(!PendingResolveShards.empty());
     auto state = std::move(PendingResolveShards.front());
     PendingResolveShards.pop_front();
     ResolveNextShard();
 
-    AFL_ENSURE(!InFlightShards.GetShardScanner(state.TabletId));
+    YDB_LOG_ENSURE(!InFlightShards.GetShardScanner(state.TabletId));
 
-    AFL_ENSURE(state.State == EShardState::Resolving);
+    YDB_LOG_ENSURE(state.State == EShardState::Resolving);
     YDB_LOG_DEBUG("Received TEvResolveKeySetResult for table",
         {"logPrefix", this->LogPrefix},
         {"tablePath", ScanDataMeta.TablePath});
@@ -367,7 +378,7 @@ void TKqpScanFetcherActor::HandleExecute(TEvTxProxySchemeCache::TEvResolveKeySet
                 continue;
             }
             auto newShard = TShardState(partition.ShardId);
-            AFL_ENSURE(!found);
+            YDB_LOG_ENSURE(!found);
             newShard.Generation = state.Generation;
             newShard.LastKey = std::move(state.LastKey);
             newShard.LastCursorProto = std::move(state.LastCursorProto);
@@ -375,7 +386,7 @@ void TKqpScanFetcherActor::HandleExecute(TEvTxProxySchemeCache::TEvResolveKeySet
             PendingShards.emplace_front(std::move(newShard));
             found = true;
         }
-        AFL_ENSURE(found);
+        YDB_LOG_ENSURE(found);
     } else {
         TVector<TShardState> newShards;
         newShards.reserve(keyDesc->GetPartitions().size());
@@ -427,7 +438,7 @@ void TKqpScanFetcherActor::HandleExecute(TEvTxProxySchemeCache::TEvResolveKeySet
             }
         }
 
-        AFL_ENSURE(!newShards.empty());
+        YDB_LOG_ENSURE(!newShards.empty());
 
         for (int i = newShards.ysize() - 1; i >= 0; --i) {
             PendingShards.emplace_front(std::move(newShards[i]));
@@ -445,7 +456,7 @@ void TKqpScanFetcherActor::HandleExecute(TEvTxProxySchemeCache::TEvResolveKeySet
                 PendingShards.front().LastCursorProto = std::move(readShard.LastCursorProto);
             }
 
-            AFL_ENSURE(!PendingShards.empty());
+            YDB_LOG_ENSURE(!PendingShards.empty());
         }
     }
     StartTableScan();
@@ -467,13 +478,15 @@ void TKqpScanFetcherActor::HandleExecute(TEvents::TEvUndelivered::TPtr& ev) {
                     {"state", state->State},
                     {"details", info->ToString()},
                     {"node", SelfId().NodeId()});
-                AFL_ENSURE(state->State == EShardState::Running || state->State == EShardState::Starting)("state", state->State);
+                YDB_LOG_ENSURE(state->State == EShardState::Running || state->State == EShardState::Starting,
+                    {"state", state->State});
                 RetryDeliveryProblem(state);
             }
             return;
         }
     }
-    AFL_ENSURE(false && "Unexpected event type")("source_type", ev->Get()->SourceType);
+    YDB_LOG_ENSURE(false && "Unexpected event type",
+        {"sourceType", ev->Get()->SourceType});
 }
 
 void TKqpScanFetcherActor::HandleExecute(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
@@ -491,7 +504,7 @@ bool TKqpScanFetcherActor::SendGlobalFail(
     const NYql::NDqProto::StatusIds::StatusCode statusCode, const TIssuesIds::EIssueCode issueCode, const TString& message) {
     EndQueryTraceSpan(ScanSpan, NYql::NDq::DqStatusToYdbStatus(statusCode));
     for (auto&& i : ComputeActorIds) {
-        Send(i, new TEvScanExchange::TEvTerminateFromFetcher(statusCode, issueCode, message));
+        Send(i, NActors::NewEvent<TEvScanExchange::TEvTerminateFromFetcher>(statusCode, issueCode, message));
     }
     return true;
 }
@@ -500,15 +513,22 @@ bool TKqpScanFetcherActor::SendGlobalFail(
     const NDqProto::EComputeState state, NYql::NDqProto::StatusIds::StatusCode statusCode, const TIssues& issues) {
     EndQueryTraceSpan(ScanSpan, NYql::NDq::DqStatusToYdbStatus(statusCode));
     for (auto&& i : ComputeActorIds) {
-        Send(i, new TEvScanExchange::TEvTerminateFromFetcher(state, statusCode, issues));
+        Send(i, NActors::NewEvent<TEvScanExchange::TEvTerminateFromFetcher>(state, statusCode, issues));
     }
     return true;
 }
 
+void TKqpScanFetcherActor::SendCsScanStats() {
+    if (PendingCsScanStats) {
+        Send(ExecuterId, PendingCsScanStats.Release());
+    }
+}
+
 bool TKqpScanFetcherActor::SendScanFinished() {
+    SendCsScanStats();
     EndQueryTraceSpan(ScanSpan, Ydb::StatusIds::SUCCESS);
-    for (auto&& i : ComputeActorIds) {
-        Sender<TEvScanExchange::TEvFetcherFinished>().SendTo(i);
+    for (const auto& actorId : ComputeActorIds) {
+        Send(actorId, new TEvScanExchange::TEvFetcherFinished());
     }
     return true;
 }
@@ -544,7 +564,7 @@ std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> TKqpScanFetcherActor::BuildEv
     if (RuntimeSettings.Timeout) {
         ev->Record.SetTimeoutMs(RuntimeSettings.Timeout.Get()->MilliSeconds());
     }
-    ev->Record.SetStatsMode(RuntimeSettings.StatsMode);
+    ev->Record.SetStatsMode(TableKind == ETableKind::Olap ? RuntimeSettings.StatsMode : NDqProto::DQ_STATS_MODE_NONE);
     ev->Record.SetScanId(scanId);
     ev->Record.SetTxId(std::get<ui64>(TxId));
     if (LockTxId) {
@@ -569,6 +589,11 @@ std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> TKqpScanFetcherActor::BuildEv
         ev->Record.SetReverse(Meta.GetReverse());
     }
     ev->Record.SetItemsLimit(Meta.GetItemsLimit());
+    if (Meta.GetRequireSortedRead()) {
+        YQL_ENSURE(Meta.HasOptionalSorting() && Meta.GetOptionalSorting() != (ui32)ERequestSorting::NONE);
+        YQL_ENSURE(Meta.ReadsSize() == 1 && ComputeActorIds.size() == 1);
+        ev->Record.SetCSScanPolicy("PLAIN");
+    }
 
     if (Meta.GroupByColumnNamesSize()) {
         ev->Record.MutableComputeShardingPolicy()->SetShardsCount(ComputeActorIds.size());
@@ -617,10 +642,24 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
         Counters->ScanQueryRateLimitLatency->Collect(latency.MilliSeconds());
     }
 
-    AFL_ENSURE(state->ActorId == ev->Sender)("expected", state->ActorId)("got", ev->Sender);
+    YDB_LOG_ENSURE(state->ActorId == ev->Sender,
+        {"expected", state->ActorId},
+        {"got", ev->Sender});
 
     state->LastKey = std::move(msg.LastKey);
     state->LastCursorProto = std::move(msg.LastCursorProto);
+    if (msg.CsScanStats && TableKind == ETableKind::Olap && RuntimeSettings.CollectProfile() && msg.CsScanStats->MetastepsSize()) {
+        if (PendingCsScanStats) {
+            MergeScanStats(*PendingCsScanStats->Record.MutableStats(), *msg.CsScanStats);
+        } else {
+            PendingCsScanStats = MakeHolder<TEvKqp::TEvSendCsScanStats>();
+            PendingCsScanStats->Record.SetStageId(StageId);
+            *PendingCsScanStats->Record.MutableStats() = std::move(*msg.CsScanStats);
+            if (RuntimeSettings.ReportStatsSettings && RuntimeSettings.ReportStatsSettings->MaxInterval) {
+                Schedule(RuntimeSettings.ReportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::ReportCsScanStats));
+            }
+        }
+    }
     const ui64 rowsCount = msg.GetRowsCount();
     ++BlocksReceived;
     if (msg.ArrowBatch) {
@@ -646,8 +685,9 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
         {"brokenLocksCount", msg.LocksInfo.BrokenLocks.size()});
     auto shardScanner = InFlightShards.GetShardScannerVerified(state->TabletId);
     auto tasksForCompute = shardScanner->OnReceiveData(msg, shardScanner);
-    AFL_ENSURE(tasksForCompute.size() == 1 || tasksForCompute.size() == 0 || tasksForCompute.size() == ComputeActorIds.size())(
-        "size", tasksForCompute.size())("compute_size", ComputeActorIds.size());
+    YDB_LOG_ENSURE(tasksForCompute.size() == 1 || tasksForCompute.size() == 0 || tasksForCompute.size() == ComputeActorIds.size(),
+        {"size", tasksForCompute.size()},
+        {"computeSize", ComputeActorIds.size()});
     for (auto&& i : tasksForCompute) {
         const std::optional<ui32> computeShardId = i->GetComputeShardId();
         InFlightComputes.OnReceiveData(computeShardId, std::move(i));
@@ -671,7 +711,7 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
 }
 
 void TKqpScanFetcherActor::ProcessScanData() {
-    AFL_ENSURE(!PendingScanData.empty());
+    YDB_LOG_ENSURE(!PendingScanData.empty());
 
     auto ev = std::move(PendingScanData.front().first);
     auto enqueuedAt = std::move(PendingScanData.front().second);
@@ -682,7 +722,8 @@ void TKqpScanFetcherActor::ProcessScanData() {
         return;
     }
 
-    AFL_ENSURE(state->State == EShardState::Running || state->State == EShardState::PostRunning)("state", state->State);
+    YDB_LOG_ENSURE(state->State == EShardState::Running || state->State == EShardState::PostRunning,
+        {"state", state->State});
     ProcessPendingScanDataItem(ev, enqueuedAt);
 }
 
@@ -753,7 +794,7 @@ void TKqpScanFetcherActor::RetryDeliveryProblem(TShardState::TPtr state) {
         {"retryDelay", retryDelay});
 
     state->RetryTimer = CreateLongTimer(TlsActivationContext->AsActorContext(), retryDelay,
-        new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryShard(state->TabletId, state->Generation)));
+        IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryShard>(state->TabletId, state->Generation)));
 }
 
 void TKqpScanFetcherActor::ResolveShard(TShardState& state) {
@@ -762,7 +803,7 @@ void TKqpScanFetcherActor::ResolveShard(TShardState& state) {
     state.State = EShardState::Resolving;
     state.ResolveAttempt++;
     state.SubscribedOnTablet = false;
-    AFL_ENSURE(state.Ranges.size());
+    YDB_LOG_ENSURE(state.Ranges.size());
 
     auto range = TTableRange(state.Ranges.front().From.GetCells(), state.Ranges.front().FromInclusive, state.Ranges.back().To.GetCells(),
         state.Ranges.back().ToInclusive);
@@ -788,7 +829,7 @@ void TKqpScanFetcherActor::ResolveShard(TShardState& state) {
     auto request = MakeHolder<NSchemeCache::TSchemeCacheRequest>();
     request->DatabaseName = DatabasePath;
     request->ResultSet.emplace_back(std::move(keyDesc));
-    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, ScanSpan.GetTraceId());
+    Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, ScanSpan.GetTraceId());
 }
 
 void TKqpScanFetcherActor::EnqueueResolveShard(const std::shared_ptr<TShardState>& state) {
@@ -830,7 +871,12 @@ void TKqpScanFetcherActor::CheckFinish() {
     }
 }
 
-void TKqpScanFetcherActor::HandleExecute(NActors::TEvents::TEvWakeup::TPtr&) {
+void TKqpScanFetcherActor::HandleExecute(NActors::TEvents::TEvWakeup::TPtr& ev) {
+    if (ev->Get()->Tag == EEvWakeupTag::ReportCsScanStats) {
+        SendCsScanStats();
+        return;
+    }
+
     if (RegistrationFinished) {
         InFlightShards.PingAllScanners();
     } else if (Now() - RegistrationStartTime > REGISTRATION_TIMEOUT) {
@@ -845,7 +891,7 @@ void TKqpScanFetcherActor::HandleExecute(NActors::TEvents::TEvWakeup::TPtr&) {
         PassAway();
         return;
     }
-    Schedule(PING_PERIOD, new NActors::TEvents::TEvWakeup());
+    Schedule(PING_PERIOD, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
 }
 
 void TKqpScanFetcherActor::OnMonitoringPage(NActors::NMon::TEvHttpInfo::TPtr& ev) {
@@ -941,7 +987,7 @@ void TKqpScanFetcherActor::OnMonitoringPage(NActors::NMon::TEvHttpInfo::TPtr& ev
             }
         }
     }
-    this->Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+    this->Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
 }
 
 }   // namespace NKikimr::NKqp::NScanPrivate

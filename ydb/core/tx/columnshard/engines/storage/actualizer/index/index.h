@@ -2,7 +2,6 @@
 #include <ydb/core/tx/columnshard/common/path_id.h>
 #include <ydb/core/tx/columnshard/engines/column_engine.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/abstract/abstract.h>
-#include <ydb/core/tx/columnshard/engines/storage/actualizer/counters/counters.h>
 
 namespace NKikimr::NOlap {
 class TVersionedIndex;
@@ -15,7 +14,6 @@ class TSchemeActualizer;
 
 class TGranuleActualizationIndex {
 private:
-    TCounters Counters;
     std::vector<std::shared_ptr<IActualizer>> Actualizers;
 
     std::shared_ptr<TTieringActualizer> TieringActualizer;
@@ -40,6 +38,7 @@ public:
 
     void RefreshTiering(const std::optional<TTiering>& info, const TAddExternalContext& context);
     void RefreshScheme(const TAddExternalContext& context);
+    bool IsSchemeActualizationFinished() const;
 
     void AddPortion(const std::shared_ptr<TPortionInfo>& portion, const TAddExternalContext& context);
     void RemovePortion(const std::shared_ptr<TPortionInfo>& portion);

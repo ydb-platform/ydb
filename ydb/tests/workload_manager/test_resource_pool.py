@@ -44,13 +44,15 @@ class WorkloadManagerExplicitResourcePool(WorkloadManagerBase):
 
         # Route the query explicitly to each pool through the SDK pool_id parameter.
         used = self.execute_query_in_pool(query, pool_id=self.pool_a_name)
-        assert used == self.pool_a_name, \
-            f'Query with pool_id={self.pool_a_name} is expected to use pool {self.pool_a_name}, got {used}'
+        assert (
+            used == self.pool_a_name
+        ), f'Query with pool_id={self.pool_a_name} is expected to use pool {self.pool_a_name}, got {used}'
 
         used = self.execute_query_in_pool(query, pool_id=self.pool_b_name)
         allure.attach(str(used), 'used pool (b)', allure.attachment_type.TEXT)
-        assert used == self.pool_b_name, \
-            f'Query with pool_id={self.pool_b_name} is expected to use pool {self.pool_b_name}, got {used}'
+        assert (
+            used == self.pool_b_name
+        ), f'Query with pool_id={self.pool_b_name} is expected to use pool {self.pool_b_name}, got {used}'
 
     def test_explicit_resource_pool_not_found(self):
         """Verify that specifying a non-existent resource pool makes the query fail with NOT_FOUND."""
@@ -58,7 +60,11 @@ class WorkloadManagerExplicitResourcePool(WorkloadManagerBase):
         with pytest.raises(ydb.issues.NotFound) as exc_info:
             self.execute_query_in_pool(query, pool_id='nonexistent_pool')
         assert exc_info.value.status == ydb.issues.StatusCode.NOT_FOUND
-        assert 'Resource pool nonexistent_pool not found' in str(exc_info.value)
+        expected_message = (
+            'Resource pool "nonexistent_pool" does not exist or you do not have permission to describe it.'
+        )
+        assert exc_info.value.issues
+        assert expected_message in [issue.message for issue in exc_info.value.issues]
 
 
 class TestExplicitResourcePool(WorkloadManagerExplicitResourcePool, FunctionalTestBase):

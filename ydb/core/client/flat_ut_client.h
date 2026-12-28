@@ -75,13 +75,13 @@ public:
         TTestActorRuntime* runtime = server.GetRuntime();
         TActorId sender = runtime->AllocateEdgeActor();
 
-        runtime->Send(new IEventHandle(MakeTabletResolverID(), sender, new TEvTabletResolver::TEvTabletProblem(tabletId, TActorId())));
-        runtime->Send(new IEventHandle(MakeTabletResolverID(), sender, new TEvTabletResolver::TEvForward(tabletId, nullptr)));
+        runtime->Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(tabletId, TActorId())));
+        runtime->Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvForward>(tabletId, nullptr)));
 
         auto ev = runtime->GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(sender);
         UNIT_ASSERT(ev && ev->Get()->Tablet);
         runtime->Send(new IEventHandle(ev->Get()->Tablet, sender, new TEvents::TEvPoisonPill()));
-        runtime->Send(new IEventHandle(MakeTabletResolverID(), sender, new TEvTabletResolver::TEvTabletProblem(tabletId, TActorId())));
+        runtime->Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(tabletId, TActorId())));
     }
 
     TVector<ui64> GetTablePartitions(const TString& tablePath) {

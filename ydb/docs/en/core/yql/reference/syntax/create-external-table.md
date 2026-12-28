@@ -13,7 +13,7 @@ CREATE EXTERNAL TABLE table_name (
   LOCATION="path",
   FORMAT="format_name",
   COMPRESSION="compression_name",
-  VALIDATE = FALSE
+  VALIDATE="false"
 );
 ```
 
@@ -25,13 +25,14 @@ Where:
 * `format_name` — one of the [supported storage formats](../../../concepts/query_execution/federated_query/s3/formats.md).
 * `compression_name` — one of the [supported compression algorithms](../../../concepts/query_execution/federated_query/s3/formats.md#compression).
 
-`VALIDATE` controls all additional checks against the external system when creating or replacing an external table. Set it to `TRUE` in `WITH` to run the checks supported by the data source, or to `FALSE` to skip them. The default is `FALSE`, so automation can create tables before external resources or data become available. Required local checks, including the table schema and option syntax, still apply. Subsequent queries perform their usual checks.
+Set `VALIDATE="true"` to check `LOCATION` when creating or replacing an S3 external table. {{ ydb-short-name }} uses the external data source's credentials to list objects in the bucket. If the bucket or path is missing, access is denied, or S3 fails to respond, the operation fails. A failed replacement leaves the existing table unchanged.
 
-For S3, `VALIDATE = TRUE` currently checks that `LOCATION` exists using the external data source's credentials. This requires permission to list the bucket. A missing bucket, a missing file or directory prefix, a pattern without matching files, or an access error prevents table creation or replacement. Errors include the location and bucket address.
+* A file path must match an object key exactly. The object can be empty.
+* A wildcard pattern such as `logs/*.csv` must match at least one file.
+* A directory must contain an object or a subdirectory. A directory marker such as `logs/` is sufficient. With `PARTITIONED_BY`, the path is a directory even without a trailing slash.
+* `LOCATION="/"` accepts an empty bucket.
 
-An empty bucket is valid when `LOCATION="/"`. An empty directory is valid if S3 contains a directory marker object (a key ending in `/`); a prefix with no objects or directory markers does not exist in S3. The check validates `LOCATION`, independently of `FILE_PATTERN`, partition projection, and file contents.
-
-This is a creation-time check; it does not guarantee that the location will remain available.
+The check requires permission to list the bucket. It does not inspect file contents, apply `FILE_PATTERN`, or evaluate partition projections. By default (`VALIDATE="false"`), {{ ydb-short-name }} checks the schema and options locally and skips this S3 request. You can create the table before uploading data.
 
 Only a limited subset of data types is allowed:
 
@@ -45,7 +46,7 @@ Without extra modifiers, a column has an [optional type](../types/optional.md) a
 
 ## Example
 
-The following creates an external table `s3_test_data` with string columns `key` and `value` in CSV format under `test_folder` in the bucket, using external data source `bucket`:
+The following query checks that `folder/` exists in the bucket specified by the external data source `bucket` and creates a table for gzip-compressed CSV files.
 
 ```yql
 CREATE EXTERNAL TABLE s3_test_data (
@@ -55,6 +56,7 @@ CREATE EXTERNAL TABLE s3_test_data (
   DATA_SOURCE="bucket",
   LOCATION="folder/",
   FORMAT="csv_with_names",
-  COMPRESSION="gzip"
+  COMPRESSION="gzip",
+  VALIDATE="true"
 );
 ```

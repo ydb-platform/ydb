@@ -211,6 +211,7 @@ void TKqpProviderContext::SetConstants(const TKikimrConfiguration::TPtr& config)
     CONSTS_MAPJOIN_RIGHT_SIDE_POW = config->OptCBOConstsMapJoinRightSidePow.Get().GetOrElse(CONSTS_MAPJOIN_RIGHT_SIDE_POW);
     CONSTS_MAPJOIN_OUTPUT_MULT = config->OptCBOConstsMapJoinOutputMult.Get().GetOrElse(CONSTS_MAPJOIN_OUTPUT_MULT);
     CONSTS_MAPJOIN_OUTPUT_POW = config->OptCBOConstsMapJoinOutputPow.Get().GetOrElse(CONSTS_MAPJOIN_OUTPUT_POW);
+    CONSTS_MAPJOIN_MAX_RIGHT_BYTES = config->OptCBOConstsMapJoinMaxRightBytes.Get().GetOrElse(CONSTS_MAPJOIN_MAX_RIGHT_BYTES);
 
     CONSTS_GRACEJOIN_LEFT_SIDE_MULT = config->OptCBOConstsGraceJoinLeftSideMult.Get().GetOrElse(CONSTS_GRACEJOIN_LEFT_SIDE_MULT);
     CONSTS_GRACEJOIN_LEFT_SIDE_POW = config->OptCBOConstsGraceJoinLeftSidePow.Get().GetOrElse(CONSTS_GRACEJOIN_LEFT_SIDE_POW);
@@ -244,7 +245,8 @@ bool TKqpProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
             return IsLookupJoinApplicable(right, left, rightJoinKeys, leftJoinKeys, *this);
         }
         case EJoinAlgoType::MapJoin:
-            return joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < 1e6;
+            return joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion
+                && right->Stats.ByteSize < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
         case EJoinAlgoType::GraceJoin:
             return true;
         case EJoinAlgoType::ReverseBlockJoin:
@@ -303,6 +305,17 @@ double TKqpProviderContext::ComputeJoinCost(
         default:
             return leftStats.ByteSize + 2.0 * rightStats.ByteSize + outputByteSize;
     }
+}
+
+double TKqpProviderContext::ComputeTotalJoinCost(
+    const TOptimizerStatistics& leftStats,
+    const TOptimizerStatistics& rightStats,
+    double outputRows,
+    double outputByteSize,
+    EJoinAlgoType joinAlgo
+) const {
+    return ComputeJoinCost(leftStats, rightStats, outputRows, outputByteSize, joinAlgo)
+        + leftStats.Cost + CONSTS_RIGHT_SIDE_COST_MULT * rightStats.Cost;
 }
 
 TOptimizerStatistics TKqpProviderContext::ComputeJoinStatsV1(
@@ -496,12 +509,16 @@ std::pair<TMaybe<double>, TMaybe<double>> GetJoinKeyUniqueVals(
         auto lhsIt = leftData.find(lhs);
         auto rhsIt = rightData.find(rhs);
 
-        if (lhsIt != leftData.end() && lhsIt->second.NumUniqueVals) {
-            lhsUniqueVals = lhsIt->second.NumUniqueVals.value();
+        if (lhsIt != leftData.end()) {
+            if (const auto ndv = lhsIt->second.GetDistinctCount()) {
+                lhsUniqueVals = *ndv;
+            }
         }
 
-        if (rhsIt != rightData.end() && rhsIt->second.NumUniqueVals) {
-            rhsUniqueVals = rhsIt->second.NumUniqueVals.value();
+        if (rhsIt != rightData.end()) {
+            if (const auto ndv = rhsIt->second.GetDistinctCount()) {
+                rhsUniqueVals = *ndv;
+            }
         }
     }
 
@@ -680,6 +697,20 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
             newCard = 0.2 * effectiveLeft * effectiveRight;
         }
 
+        /* Under the containment assumption an inner equi-join cannot emit fewer rows than its smaller */
+        if (newCard < std::min(leftStats.Nrows, rightStats.Nrows)) {
+            const double rawLeft = leftStats.Type == EStatisticsType::ManyManyJoin ? leftStats.Nrows : effectiveLeft;
+            const double rawRight = rightStats.Type == EStatisticsType::ManyManyJoin ? rightStats.Nrows : effectiveRight;
+
+            if (lhsUniqueVals.Defined() && rhsUniqueVals.Defined()) {
+                newCard = rawLeft * rawRight / std::max(std::max(lhsUniqueVals.GetRef(), rhsUniqueVals.GetRef()), 1.0);
+            } else if (lhsUniqueVals.Defined()) {
+                newCard = rawRight * (rawLeft / std::max(lhsUniqueVals.GetRef(), 1.0));
+            } else if (rhsUniqueVals.Defined()) {
+                newCard = rawLeft * (rawRight / std::max(rhsUniqueVals.GetRef(), 1.0));
+            }
+        }
+
         selectivity = std::min(1.0, newCard / std::max((leftStats.Nrows * rightStats.Nrows), 1.0));
 
         newByteSize = ComputeBothSidesByteSize(newCard, leftStats, rightStats, commonJoinKeys);
@@ -692,10 +723,7 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
         newCard = maybeHint->ApplyHint(newCard);
     }
 
-    double currentCost = ComputeJoinCost(leftStats, rightStats, newCard, newByteSize, joinAlgo);
-
-    // cost model is dominated by inputs (i.e. not output size). Also, double counting costs.
-    double cost = currentCost + leftStats.Cost + CONSTS_RIGHT_SIDE_COST_MULT * rightStats.Cost;
+    double cost = ComputeTotalJoinCost(leftStats, rightStats, newCard, newByteSize, joinAlgo);
 
     if (isCrossJoin) {
         /* in case of cross join we broadcast the right part to the left */

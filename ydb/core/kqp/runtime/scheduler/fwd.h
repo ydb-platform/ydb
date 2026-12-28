@@ -1,14 +1,20 @@
 #pragma once
 
+#include <library/cpp/time_provider/monotonic_provider.h>
+
 #include <util/datetime/base.h>
 #include <util/generic/hash.h>
 #include <util/generic/ptr.h>
 #include <util/stream/output.h>
 
+#include <atomic>
 #include <list>
 #include <memory>
+#include <variant>
 
 namespace NKikimr::NKqp::NScheduler {
+
+    using TTimeProviderPtr = TIntrusivePtr<NMonotonic::IMonotonicTimeProvider>;
 
     namespace NHdrf {
         using TQueryId = ui64;
@@ -26,9 +32,25 @@ namespace NKikimr::NKqp::NScheduler {
 
         struct TStaticAttributes;
 
+        namespace NStatic {
+            struct TTreeElement;
+
+            class TPool;
+            class TDatabase;
+            class TRoot;
+
+            using TPoolPtr = std::shared_ptr<const TPool>;
+            using TDatabasePtr = std::shared_ptr<const TDatabase>;
+            using TRootPtr = std::shared_ptr<const TRoot>;
+        } // namespace NStatic
+
         namespace NDynamic {
+            struct TTreeElement;
+            struct TMemoryDemandLeaf;
+
             class TQuery;
             class TPool;
+            class TDefaultPool;
             class TDatabase;
             class TRoot;
 
@@ -62,6 +84,9 @@ namespace NKikimr::NKqp::NScheduler {
     using TSchedulableReadPtr = std::shared_ptr<TSchedulableRead>;
     using TSchedulableReadFactoryPtr = std::unique_ptr<TSchedulableReadFactory>;
 
+    class TSchedulableMemory;
+    using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;
+
     // These params are used when calculating delay for schedulable task, but are taken from the scheduler configuration.
     struct TDelayParams {
         const TDuration MaxDelay;
@@ -73,6 +98,8 @@ namespace NKikimr::NKqp::NScheduler {
     struct TOptions {
         bool Enabled = true;
         TDelayParams DelayParams;
+        bool MemoryEnabled = true; // TODO: remove later when FeatureFlags.EnableComputeSchedulerMemory=true always.
+        TTimeProviderPtr TimeProvider = {};
     };
 
 } // namespace NKikimr::NKqp::NScheduler

@@ -15,6 +15,25 @@ void TSchemeShard::Handle(TEvIndexBuilder::TEvGetRequest::TPtr& ev, const TActor
     Execute(CreateTxGet(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvIndexBuilder::TEvCheckHnswBuildGate::TPtr& ev, const TActorContext& ctx) {
+    const auto& request = ev->Get()->Record;
+    const auto buildId = TIndexBuildId(request.GetIndexBuildId());
+    if (buildId == InvalidIndexBuildId || !request.GetTableLocalId()) {
+        return;
+    }
+    if (const auto* build = IndexBuilds.FindPtr(buildId); build &&
+            (*build)->IndexType == NKikimrSchemeOp::EIndexTypeGlobalHnsw &&
+            (*build)->State == TIndexBuildInfo::EState::Applying) {
+        return;
+    }
+    // A legacy shard may have persisted the gate but been unable to clear it
+    // during release. The DataShard applies this command only to a matching gate.
+    auto release = MakeHolder<TEvDataShard::TEvGetTableStats>(request.GetTableLocalId());
+    release->Record.SetHnswIndexBuildId(ui64(buildId));
+    release->Record.SetHnswReleaseBuild(true);
+    ctx.Send(ev->Sender, release.Release());
+}
+
 void TSchemeShard::Handle(TEvIndexBuilder::TEvCancelRequest::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxCancel(ev), ctx);
 }
@@ -51,6 +70,10 @@ void TSchemeShard::Handle(TEvDataShard::TEvLocalKMeansResponse::TPtr& ev, const 
     Execute(CreateTxReply(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvDataShard::TEvDeltaKMeansResponse::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxReply(ev), ctx);
+}
+
 void TSchemeShard::Handle(TEvDataShard::TEvPrefixKMeansResponse::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxReply(ev), ctx);
 }
@@ -75,8 +98,36 @@ void TSchemeShard::Handle(TEvIndexBuilder::TEvGetIndexStatsResponse::TPtr& ev, c
     Execute(CreateTxReply(ev), ctx);
 }
 
+void TSchemeShard::ClearHnswProbeAlias(TIndexBuildInfo& buildInfo) {
+    if (buildInfo.HnswProbeReplyTo) {
+        HnswProbeAliases.erase(buildInfo.HnswProbeReplyTo);
+        UnregisterAlias(buildInfo.HnswProbeReplyTo);
+        buildInfo.HnswProbeReplyTo = {};
+    }
+}
+
+void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const TActorContext& ctx) {
+    if (const auto* build = IndexBuilds.FindPtr(TIndexBuildId(ev->Get()->BuildId))) {
+        (*build)->HnswProgressScheduled = false;
+        Execute(CreateTxProgress((*build)->Id), ctx);
+    }
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxBilling(ev), ctx);
+}
+
+NKikimrIndexBuilder::TIndexBuildScanSettings TSchemeShard::ResolveIndexBuildScanSettings(
+    const NKikimrIndexBuilder::TIndexBuildScanSettings& requested, bool isColumnBuild) const
+{
+    auto settings = requested;
+    if (!settings.HasMaxBatchRows()) {
+        settings.SetMaxBatchRows(isColumnBuild ? BuildColumnsMaxBatchRows : BuildIndexMaxBatchRows);
+    }
+    if (!settings.HasMaxBatchBytes()) {
+        settings.SetMaxBatchBytes(isColumnBuild ? BuildColumnsMaxBatchBytes : BuildIndexMaxBatchBytes);
+    }
+    return settings;
 }
 
 void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuildInfo& info) {
@@ -140,6 +191,10 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
                 *serializableRepresentation.MutableVectorIndexKmeansTreeDescription() =
                     std::get<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(info.SpecializedIndexDescription);
                 break;
+            case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+                *serializableRepresentation.MutableHnswIndexDescription() =
+                    std::get<NKikimrSchemeOp::THnswIndexDescription>(info.SpecializedIndexDescription);
+                break;
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
@@ -196,6 +251,10 @@ void TSchemeShard::PersistBuildIndexSpecializedDescription(NIceDb::TNiceDb& db, 
         case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
             *serializableRepresentation.MutableVectorIndexKmeansTreeDescription() =
                 std::get<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(info.SpecializedIndexDescription);
+            break;
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+            *serializableRepresentation.MutableHnswIndexDescription() =
+                std::get<NKikimrSchemeOp::THnswIndexDescription>(info.SpecializedIndexDescription);
             break;
         default:
             break;
@@ -541,6 +600,7 @@ bool TSchemeShard::PersistBuildIndexForget(NIceDb::TNiceDb& db, const TIndexBuil
         if (!PersistBuildIndexSampleForgetAll(db, info)) {
             return false;
         }
+        info.KMeans.EraseStoredCompactFilterBorders(db, info.Id);
         PersistBuildIndexClustersForget(db, info);
     }
     return true;

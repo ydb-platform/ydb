@@ -21,6 +21,8 @@
 
 #include <library/cpp/threading/future/async.h>
 
+#include <util/system/mutex.h>
+
 namespace NKikimr {
 namespace NKqp {
 
@@ -166,11 +168,10 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         }
 
         void SetupResultsCapture(i64 skip, i64 capture = std::numeric_limits<i64>::max()) {
-            ReverseSkip.store(skip);
-            ReverseCapture.store(capture);
-            for (auto& [_, pipe] : Pipes) {
-                pipe->SetupCapture(ReverseSkip.load(), ReverseCapture.load());
-            }
+            TGuard<TMutex> guard(PipesLock);
+            ReverseSkip = skip;
+            ReverseCapture = capture;
+            ApplyResultsCaptureLocked();
         }
 
         void AllowResults() {
@@ -193,7 +194,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 auto readtype = TEvDataShard::TEvRead::EventType;
                 auto acktype = TEvDataShard::TEvReadAck::EventType;
                 auto actual = forw->Get()->Get()->Ev->Type();
-                bool isRead = actual == readtype || acktype;
+                const bool isRead = actual == readtype || actual == acktype;
                 if (isRead && ToSkip.fetch_sub(1) <= 0 && ToCapture.fetch_sub(1) > 0) {
                     Cerr << "captured evread -----------------------------------------------------------" << Endl;
                     with_lock(CaptureLock) {
@@ -209,15 +210,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         }
 
         void Forward(TAutoPtr<::NActors::IEventHandle> ev) {
-            TReplyPipeStub* pipe = Pipes[ev->Sender];
-            if (pipe == nullptr) {
-                pipe = Pipes[ev->Sender] = new TReplyPipeStub(SelfId(), ev->Sender);
-                Register(pipe);
-                for (auto& [_, pipe] : Pipes) {
-                    pipe->SetupCapture(ReverseSkip.load(), ReverseCapture.load());
-                }
-            }
-            auto id = pipe->SelfId();
+            const auto id = GetOrCreatePipe(ev->Sender, *this);
             TActor<TReadActorPipeCacheStub>::Forward(ev, id);
         }
 
@@ -227,20 +220,20 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 tosend.swap(Captured);
             }
             for (auto& ev : tosend) {
-                TReplyPipeStub* pipe = Pipes[ev->Sender];
-                if (pipe == nullptr) {
-                    pipe = Pipes[ev->Sender] = new TReplyPipeStub(SelfId(), ev->Sender);
-                    runtime->Register(pipe);
-                    for (auto& [_, pipe] : Pipes) {
-                        pipe->SetupCapture(ReverseSkip.load(), ReverseCapture.load());
-                    }
-                }
-                auto id = pipe->SelfId();
+                const auto id = GetOrCreatePipe(ev->Sender, *runtime);
                 ev->Rewrite(ev->GetTypeRewrite(), id);
                 runtime->Send(ev.Release());
             }
             if (sendResults) {
-                for (auto& [_, pipe] : Pipes) {
+                // Reply pipes live until runtime shutdown. Release the lock before sending events.
+                TVector<TReplyPipeStub*> pipes;
+                with_lock(PipesLock) {
+                    pipes.reserve(Pipes.size());
+                    for (const auto& [_, pipe] : Pipes) {
+                        pipes.push_back(pipe);
+                    }
+                }
+                for (auto* pipe : pipes) {
                     pipe->SendCaptured(runtime);
                 }
             }
@@ -251,12 +244,33 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         std::atomic<i64> ToCapture;
         std::atomic<i64> ToSkip;
 
-        std::atomic<i64> ReverseCapture;
-        std::atomic<i64> ReverseSkip;
-
         TMutex CaptureLock;
         TVector<THolder<IEventHandle>> Captured;
+
+    private:
+        template <class TRegistrar>
+        TActorId GetOrCreatePipe(const TActorId& sender, TRegistrar& registrar) {
+            // Either thread can see a new sender first. Publish the pipe only after registration and setup.
+            TGuard<TMutex> guard(PipesLock);
+            auto& pipe = Pipes[sender];
+            if (!pipe) {
+                pipe = new TReplyPipeStub(SelfId(), sender);
+                registrar.Register(pipe);
+                ApplyResultsCaptureLocked();
+            }
+            return pipe->SelfId();
+        }
+
+        void ApplyResultsCaptureLocked() {
+            for (const auto& [_, pipe] : Pipes) {
+                pipe->SetupCapture(ReverseSkip, ReverseCapture);
+            }
+        }
+
+        TMutex PipesLock;
         THashMap<TActorId, TReplyPipeStub*> Pipes;
+        i64 ReverseSkip;
+        i64 ReverseCapture;
     };
 
     TString ALL = ",101,102,103,201,202,203,301,302,303,401,402,403,501,502,503,601,602,603,701,702,703,801,802,803";
@@ -269,7 +283,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
     }
 
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSQLRequest(const TString &sql, bool dml) {
-        auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
         if (dml) {
             request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             request->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
@@ -291,7 +305,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
     {
         auto &runtime = *server->GetRuntime();
         auto request = MakeSQLRequest(sql, dml);
-        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
     }
 
     void ExecSQL(NActors::TTestActorRuntime& runtime,
@@ -303,13 +317,13 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         TAutoPtr<IEventHandle> handle;
 
         auto request = MakeSQLRequest(sql, dml);
-        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
         auto ev = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetYdbStatus(), code);
     }
 
     void SendDataQuery(TTestActorRuntime* runtime, TActorId kqpProxy, TActorId sender, const TString& queryText) {
-        auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
         ev->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
         ev->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
@@ -317,17 +331,17 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         ev->Record.MutableRequest()->SetQuery(queryText);
         ev->Record.MutableRequest()->SetUsePublicResponseDataFormat(true);
         ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-        runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+        runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
     }
 
     void SendScanQuery(TTestActorRuntime* runtime, TActorId kqpProxy, TActorId sender, const TString& queryText) {
-        auto ev = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
         ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
         ev->Record.MutableRequest()->SetQuery(queryText);
         ev->Record.MutableRequest()->SetKeepSession(false);
         ActorIdToProto(sender, ev->Record.MutableRequestActorId());
-        runtime->Send(new IEventHandle(kqpProxy, sender, ev.release()));
+        runtime->Send(IEventHandle::Create(kqpProxy, sender, ev.release()));
     }
 
     void CollectKeysTo(TVector<ui64>* collectedKeys, TTestActorRuntime* runtime, TActorId sender) {
@@ -340,7 +354,8 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
 
                 auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                 resp->Record.SetEnough(false);
-                runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                // Queue the ACK to avoid re-entering the executer while the event filter holds the runtime mutex.
+                runtime->SendAsync(new IEventHandle(ev->Sender, sender, resp.Release()));
                 return true;
             }
             if (ev->GetTypeRewrite() == NKqp::TEvKqp::TEvQueryResponse::EventType) {
@@ -745,7 +760,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
             ++reads;
         });
 
-        auto ev = std::make_unique<TEvKqp::TEvQueryRequest>();
+        auto ev = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         auto& request = *ev->Record.MutableRequest();
         request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request.SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
@@ -755,7 +770,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         parameter.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::UINT64);
         parameter.mutable_value()->set_uint64_value(1);
         ActorIdToProto(setup.Sender, ev->Record.MutableRequestActorId());
-        setup.Runtime->Send(new IEventHandle(setup.KqpProxy, setup.Sender, ev.release()));
+        setup.Runtime->Send(IEventHandle::Create(setup.KqpProxy, setup.Sender, ev.release()));
 
         auto reply = setup.Runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(setup.Sender);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST);

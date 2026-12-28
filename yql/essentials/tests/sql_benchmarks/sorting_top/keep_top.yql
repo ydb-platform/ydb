@@ -1,0 +1,6 @@
+SELECT
+    ListFold(
+        YQL::Self(AsAtom('0')), ListCreate(Int64),
+        ($row, $state) -> (YQL::KeepTop(2UL, $state, $row.value, TRUE, ($item) -> ($item)))
+    ) AS value
+;

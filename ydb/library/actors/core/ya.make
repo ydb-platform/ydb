@@ -39,6 +39,8 @@ SRCS(
     defs.h
     event.cpp
     event.h
+    event_bundle.cpp
+    event_bundle.h
     event_flat.h
     event_load.cpp
     event_local.h
@@ -117,7 +119,6 @@ PEERDIR(
     ydb/library/actors/struct_log
     ydb/library/actors/util
     ydb/library/services
-    library/cpp/execprofile
     library/cpp/json/writer
     library/cpp/logger
     library/cpp/lwtrace
@@ -125,6 +126,7 @@ PEERDIR(
     library/cpp/string_utils/base64
     library/cpp/svnversion
     library/cpp/time_provider
+    library/cpp/threading/atomic_shared_ptr
     library/cpp/threading/future
     library/cpp/threading/queue
 )

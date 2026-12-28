@@ -19,6 +19,7 @@ PEERDIR(
     library/cpp/string_utils/base64
     library/cpp/time_provider
     library/cpp/yson
+    library/cpp/yson_pull
     yql/essentials/ast/serialize
     yql/essentials/minikql
     yql/essentials/sql
@@ -32,6 +33,11 @@ PEERDIR(
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/schema/expr
     yql/essentials/providers/result/expr_nodes
+)
+
+PEERDIR_FROM_POLICY(
+    ALLOW
+    toloka/analytics/programs/yql_parser
 )
 
 END()

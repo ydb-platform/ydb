@@ -23,6 +23,64 @@ Y_UNIT_TEST_SUITE(BSCReadOnlyPDisk) {
         return env.Invoke(request);
     }
 
+    void CheckVDiskRemainsReadableOnReadOnlyPDisk(bool enableTinyDisks) {
+        TFeatureFlags flags;
+        flags.SetEnableTinyDisks(enableTinyDisks);
+        TEnvironmentSetup env({
+            .NodeCount = 1,
+            .FeatureFlags = flags,
+        });
+        auto& runtime = *env.Runtime;
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+
+        const auto group = env.GetGroupInfo(env.GetGroups().front());
+        const auto vdiskId = group->GetVDiskId(0);
+        const auto vdiskServiceId = group->GetActorId(0);
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(vdiskServiceId);
+        const auto lookupVDisk = [&] {
+            return runtime.GetNode(nodeId)->ActorSystem->LookupLocalService(vdiskServiceId);
+        };
+
+        const TString data = "blob on a read-only PDisk";
+        const TLogoBlobID partId(1, 1, 1, 0, data.size(), 0, 1);
+        env.PutBlob(vdiskId, partId, data);
+
+        const auto oldVDisk = lookupVDisk();
+        // Restarting the only PDisk temporarily leaves the test group without quorum.
+        auto request = CreateReadOnlyRequest(nodeId, pdiskId, true);
+        request.SetIgnoreGroupFailModelChecks(true);
+        request.SetIgnoreDisintegratedGroupsChecks(true);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+
+        const auto restartDeadline = runtime.GetClock() + TDuration::Seconds(30);
+        TActorId restartedVDisk;
+        runtime.Sim([&] {
+            restartedVDisk = lookupVDisk();
+            return (!restartedVDisk || restartedVDisk == oldVDisk) && runtime.GetClock() < restartDeadline;
+        });
+        UNIT_ASSERT(restartedVDisk && restartedVDisk != oldVDisk);
+        UNIT_ASSERT(env.PDiskMockStates.at({nodeId, pdiskId})->IsDiskReadOnly());
+
+        // Allow the Syncer to attempt a periodic log write if the new VDisk is still writable.
+        env.Sim(TDuration::Seconds(30));
+        const auto status = env.SyncQueryFactory<TEvBlobStorage::TEvVStatusResult>(vdiskServiceId, [&] {
+            return std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId);
+        }, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(status->Record.GetStatus(), NKikimrProto::OK, status->Record.ShortDebugString());
+        UNIT_ASSERT(status->Record.GetIsReadOnly());
+        env.CheckBlob(vdiskServiceId, vdiskId, partId, data);
+    }
+
+    Y_UNIT_TEST(VDiskRemainsReadableOnReadOnlyPDisk) {
+        CheckVDiskRemainsReadableOnReadOnlyPDisk(false);
+    }
+
+    Y_UNIT_TEST(VDiskRemainsReadableOnReadOnlyPDiskWithTinyDisks) {
+        CheckVDiskRemainsReadableOnReadOnlyPDisk(true);
+    }
+
     Y_UNIT_TEST(ReadOnlyNotAllowed) {
         TEnvironmentSetup env({
             .NodeCount = 10,
@@ -292,7 +350,7 @@ Y_UNIT_TEST_SUITE(BSCReadOnlyPDisk) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         for (auto& pdisk : env.PDiskActors) {
             env.Runtime->WrapInActorContext(sender, [&] () {
-                env.Runtime->Send(new IEventHandle(EvBecomeError, 0, pdisk, sender, nullptr, 0));
+                env.Runtime->Send(IEventHandle::Create(EvBecomeError, 0, pdisk, sender, nullptr, 0));
             });
         }
 
@@ -339,7 +397,7 @@ Y_UNIT_TEST_SUITE(BSCReadOnlyPDisk) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         for (size_t i = 0; i < env.PDiskActors.size() - 1; i++) {
             env.Runtime->WrapInActorContext(sender, [&] () {
-                env.Runtime->Send(new IEventHandle(EvBecomeError, 0, env.PDiskActors[i], sender, nullptr, 0));
+                env.Runtime->Send(IEventHandle::Create(EvBecomeError, 0, env.PDiskActors[i], sender, nullptr, 0));
             });
         }
 
@@ -382,7 +440,7 @@ Y_UNIT_TEST_SUITE(BSCReadOnlyPDisk) {
             const TString buffer = TStringBuilder() << "blob number " << i;
             TLogoBlobID id(1, 1, 1, 0, buffer.size(), 0);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);

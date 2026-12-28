@@ -1,7 +1,7 @@
 #include "single_thread_ic_mock.h"
 #include "testactorsys.h"
 #include <ydb/library/actors/interconnect/events_local.h>
-#include <ydb/core/util/stlog.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/grpc_services/grpc_helper.h>
 #include <ydb/core/base/feature_flags.h>
@@ -89,6 +89,14 @@ public:
     }
 
     TActorId CreateSession();
+
+    void Reconnect() {
+        Y_ABORT_UNLESS(Peer && Working && Peer->Working);
+        Y_ABORT_UNLESS(!SessionActor && !Peer->SessionActor);
+        ProcessPendingEvents();
+        Peer->ProcessPendingEvents();
+    }
+
     void ForwardToSession(TAutoPtr<IEventHandle> ev);
     void ForwardToSession(TEvForwardSubscribeSession::TPtr ev);
 
@@ -168,8 +176,8 @@ public:
         // notify all subscribers
         for (const auto& [actorId, cookie] : Subscribers) {
             LOG_MOCK("Sending unsubscribe actorId# " << actorId << " cookie# " << cookie);
-            auto ev = std::make_unique<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId);
-            Proxy->Mock->TestActorSystem->Send(new IEventHandle(actorId, SelfId(), ev.release(), 0, cookie),
+            Proxy->Mock->TestActorSystem->Send(IEventHandle::Create(actorId, SelfId(),
+                NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, cookie),
                 Proxy->Node->NodeId);
         }
 
@@ -380,7 +388,7 @@ public:
     void Subscribe(const TActorId& actorId, ui64 cookie) {
         LOG_MOCK("Subscribe actorId# " << actorId << " cookie# " << cookie);
         Subscribers[actorId] = cookie;
-        Send(actorId, new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId), 0, cookie);
+        Send(actorId, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId), 0, cookie);
     }
 
     void Handle(TEvents::TEvUnsubscribe::TPtr ev) {
@@ -449,7 +457,7 @@ void TMock::TProxyActor::DropSessionEvent(std::unique_ptr<IEventHandle> ev) {
     switch (ev->GetTypeRewrite()) {
         case TEvInterconnect::EvForward:
             if (ev->Flags & IEventHandle::FlagSubscribeOnSession) {
-                Send(ev->Sender, new TEvInterconnect::TEvNodeDisconnected(PeerNodeId), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(PeerNodeId), 0, ev->Cookie);
             }
             TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::move(ev), TEvents::TEvUndelivered::Disconnected));
             break;
@@ -457,7 +465,7 @@ void TMock::TProxyActor::DropSessionEvent(std::unique_ptr<IEventHandle> ev) {
         case TEvForwardSubscribeSession::EventType: {
             auto msg = ev->Release<TEvForwardSubscribeSession>();
             if (msg->Event) {
-                Send(msg->Event->Sender, new TEvInterconnect::TEvNodeDisconnected(PeerNodeId), 0, msg->Event->Cookie);
+                Send(msg->Event->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(PeerNodeId), 0, msg->Event->Cookie);
                 TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::unique_ptr<IEventHandle>(msg->Event.Release()),
                     TEvents::TEvUndelivered::Disconnected));
             }
@@ -466,7 +474,7 @@ void TMock::TProxyActor::DropSessionEvent(std::unique_ptr<IEventHandle> ev) {
 
         case TEvInterconnect::EvConnectNode:
         case TEvents::TSystem::Subscribe:
-            Send(ev->Sender, new TEvInterconnect::TEvNodeDisconnected(PeerNodeId), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(PeerNodeId), 0, ev->Cookie);
             break;
 
         case TEvents::TSystem::Unsubscribe:
@@ -515,6 +523,12 @@ TMock::TSingleThreadInterconnectMock(ui64 burstCapacityBytes, ui64 bytesPerSecon
 
 TMock::~TSingleThreadInterconnectMock()
 {}
+
+void TMock::Reconnect(ui32 nodeId, ui32 peerNodeId) {
+    const auto it = Proxies.find({nodeId, peerNodeId});
+    Y_ABORT_UNLESS(it != Proxies.end() && it->second);
+    it->second->Reconnect();
+}
 
 std::unique_ptr<IActor> TMock::CreateProxyActor(ui32 nodeId, ui32 peerNodeId,
         TIntrusivePtr<TInterconnectProxyCommon> common) {

@@ -10,7 +10,7 @@
 
 namespace NYql::NDqs {
 NKikimr::NMiniKQL::IComputationNode* CreateDqYtReadBlockWrapper(
-        const NKikimr::NMiniKQL::TComputationNodeFactoryContext& ctx, const TString& clusterName,
+        const NKikimr::NMiniKQL::TComputationNodeFactoryContext& ctx, const TString& clusterUrl,
         const TString& token, const NYT::TNode& inputSpec, const NYT::TNode& samplingSpec,
         const TVector<ui32>& inputGroups, NKikimr::NMiniKQL::TType* itemType, const TVector<TString>& tableNames,
         TVector<std::pair<NYT::TRichYPath, NYT::TFormat>>&& tables, NKikimr::NMiniKQL::IStatsRegistry* jobStats,

@@ -43,14 +43,15 @@ class TPhysicalAggregationBuilder: public TPhysicalUnaryOpBuilderWithMemLimit {
 
 public:
     TPhysicalAggregationBuilder(TOpAggregate& aggregate, TExprContext& ctx, TPositionHandle pos, const TPhysicalNames& names, bool pruneUnusedOutputs = false,
-                                bool useBlocks = false)
+                                bool useBlocks = false, ui32 nativeVersion = 0)
         : TPhysicalUnaryOpBuilderWithMemLimit(ctx, pos, names)
         , Aggregate(aggregate)
         , PruneUnusedOutputs(pruneUnusedOutputs)
-        , UseBlocks(useBlocks) {
+        , UseBlocks(useBlocks)
+        , NativeVersion(nativeVersion) {
     }
 
-    TExprNode::TPtr BuildPhysicalOp(TExprNode::TPtr input, std::optional<i64> memLimit) override;
+    NPhysicalConvertionUtils::TStageBody BuildPhysicalOp(const NPhysicalConvertionUtils::TStageBody& input, std::optional<i64> memLimit) override;
 
 private:
     // Following functions creates a 4 lambdas for physical aggregation:
@@ -64,6 +65,8 @@ private:
                                              const TVector<TPhysicalAggregationTraits>& aggTraitsList, bool isDistinct);
     // 4) Returns result after aggregation.
     TExprNode::TPtr BuildFinishHandlerLambda(const TVector<TString>& keyFields, const TVector<TPhysicalAggregationTraits>& aggTraitsList, bool isDistinct);
+    TExprNode::TPtr BuildNativeMetadata(const TVector<TString>& keyFields, const TVector<TString>& inputFields,
+        const TVector<TPhysicalAggregationTraits>& traits, const TExprNode& finish);
     // Build a map to fuse output from wide to narrow for aggregation.
     TExprNode::TPtr BuildNarrowMapForPhysicalAggregationOutput(TExprNode::TPtr input, const TVector<TString>& keyFields,
                                                                const TVector<TPhysicalAggregationTraits>& aggTraitsList,
@@ -132,6 +135,7 @@ private:
     TOpAggregate& Aggregate;
     const bool PruneUnusedOutputs;
     const bool UseBlocks;
+    const ui32 NativeVersion;
     // This Map represents a simple physical aggregation functions.
     const THashMap<TString, TString> AggregationFunctionToAggregationCallable{{"sum", "AggrAdd"}, {"min", "AggrMin"}, {"max", "AggrMax"}};
     // The name of the physical aggregation.

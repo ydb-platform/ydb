@@ -14,7 +14,7 @@ bool TSyncPointResult::IsSourcePrepared(const NCommon::IDataSource& source) cons
         return source.IsSyncSection() && source.HasStageResult() &&
                (source.GetStageResult().HasResultChunk() || source.GetStageResult().IsEmpty());
     } else if (source.IsSyncSection()) {
-        AFL_VERIFY(source.HasStageData() || (source.HasStageResult() && source.GetStageResult().IsEmpty()));
+        YDB_LOG_VERIFY(source.HasStageData() || (source.HasStageResult() && source.GetStageResult().IsEmpty()));
         return true;
     } else {
         return false;
@@ -43,6 +43,10 @@ ISyncPoint::ESourceAction TSyncPointResult::OnSourceReady(const NCommon::TDataSo
         auto resultChunk = source.MutableStageResult().ExtractResultChunk();
         const bool isFinished = source.GetStageResult().IsFinished();
         const bool hasData = resultChunk && resultChunk->HasData();
+        if (isFinished) {
+            // The final page has no continuation to finish the wait in Execute().
+            source.FinishStepWait();
+        }
         if (hasData) {
             std::optional<TPartialSourceAddress> partialSourceAddress;
             if (!isFinished) {
@@ -53,11 +57,13 @@ ISyncPoint::ESourceAction TSyncPointResult::OnSourceReady(const NCommon::TDataSo
                 {"sourceIdx", source.GetSourceIdx()},
                 {"table", resultChunk->GetTable()->num_rows()},
                 {"isFinished", isFinished});
-            auto cursor = Collection->BuildCursor(source, resultChunk->GetStartIndex() + resultChunk->GetRecordsCount(),
-                Context->GetCommonContext()->GetReadMetadata()->GetTabletId());
-            reader.OnIntervalResult(
-                std::make_unique<TPartialReadResult>(source.GetResourceGuards(), source.MutableAs<IDataSource>()->GetGroupGuard(),
-                    resultChunk->ExtractTable(), std::move(cursor), Context->GetCommonContext(), partialSourceAddress, source.GetSourceId()));
+            const ui32 readyRecords = isFinished ? source.GetRecordsCount() : resultChunk->GetStartIndex() + resultChunk->GetRecordsCount();
+            auto cursor = Collection->BuildCursor(source, readyRecords, Context->GetCommonContext()->GetReadMetadata()->GetTabletId());
+            reader.OnIntervalResult(std::make_unique<TPartialReadResult>(source.GetResourceGuards(),
+                source.MutableAs<IDataSource>()->GetGroupGuard(), resultChunk->ExtractTable(), std::move(cursor), Context->GetCommonContext(),
+                partialSourceAddress, source.GetSourceId(), source.TakeResultStats()));
+        } else if (isFinished) {
+            source.FlushStepStats();
         }
         if (!isFinished) {
             return hasData ? ESourceAction::Wait : ESourceAction::Continue;

@@ -23,6 +23,8 @@ namespace NLongTxService {
 
 static constexpr size_t MaxAcquireSnapshotInFlight = 4;
 static constexpr TDuration AcquireSnapshotBatchDelay = TDuration::MicroSeconds(100);
+static constexpr ui32 MaxAcquireSnapshotFreshnessRetries = 3;
+static constexpr TDuration AcquireSnapshotRetryDelay = TDuration::MilliSeconds(100);
 static constexpr TDuration RemoteLockTimeout = TDuration::Seconds(15);
 static constexpr bool InterconnectUndeliveryBroken = true;
 
@@ -30,7 +32,7 @@ void TLongTxServiceActor::Bootstrap() {
     LogPrefix = TStringBuilder() << "TLongTxService [Node " << SelfId().NodeId() << "] ";
     RegisterLongTxServiceProbes();
 
-    Send(SelfId(), new TEvPrivate::TEvSnapshotMaintenance());
+    Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvSnapshotMaintenance>());
 
     if (NActors::TMon* mon = AppData()->Mon) {
         NMonitoring::TIndexMonPage* actorsMonPage = mon->RegisterIndexPage("actors", "Actors");
@@ -49,7 +51,7 @@ void TLongTxServiceActor::Bootstrap() {
 }
 
 void TLongTxServiceActor::TSessionSubscribeActor::Subscribe(const TActorId& sessionId) {
-    Send(sessionId, new TEvents::TEvSubscribe(), IEventHandle::FlagTrackDelivery);
+    Send(sessionId, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
 }
 
 void TLongTxServiceActor::TSessionSubscribeActor::Handle(TEvInterconnect::TEvNodeConnected::TPtr&) {
@@ -407,11 +409,16 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr&
     if (databaseName.empty()) {
         NYql::TIssues issues;
         issues.AddIssue("Cannot acquire snapshot for an unspecified database");
-        Send(ev->Sender, new TEvLongTxService::TEvAcquireReadSnapshotResult(Ydb::StatusIds::SCHEME_ERROR, std::move(issues), std::move(msg->Orbit)), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(Ydb::StatusIds::SCHEME_ERROR, std::move(issues), std::move(msg->Orbit)), 0, ev->Cookie);
         return;
     }
 
     // TODO: we need to filter allowed databases
+
+    if (msg->Snapshot) {
+        RegisterRequestedSnapshot(ev, databaseName);
+        return;
+    }
 
     auto& state = DatabaseSnapshots[databaseName];
     {
@@ -419,6 +426,7 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr&
         req.Sender = ev->Sender;
         req.Cookie = ev->Cookie;
         req.TableIds = std::move(msg->TableIds);
+        req.SessionId = std::move(msg->SessionId);
         req.Orbit = std::move(msg->Orbit);
     }
 
@@ -427,6 +435,56 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr&
     }
 
     ScheduleAcquireSnapshot(databaseName, state);
+}
+
+void TLongTxServiceActor::RegisterRequestedSnapshot(
+    TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev, const TString& databaseName) {
+    auto* msg = ev->Get();
+    const auto snapshot = *msg->Snapshot;
+    if (!snapshot.Step || snapshot.Step == Max<ui64>()) {
+        Send(ev->Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(Ydb::StatusIds::BAD_REQUEST,
+                             NYql::TIssues{ NYql::TIssue("Invalid requested snapshot version") },
+                             std::move(msg->Orbit)), 0, ev->Cookie);
+        return;
+    }
+    if (!AppData()->FeatureFlags.GetEnableSnapshotsLocking()) {
+        Send(ev->Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(Ydb::StatusIds::UNSUPPORTED,
+                             NYql::TIssues{ NYql::TIssue("Explicit snapshot retention requires snapshots locking") },
+                             std::move(msg->Orbit)), 0, ev->Cookie);
+        return;
+    }
+    const ui64 oldestAllowedStep = GetOldestAllowedSnapshotStep();
+    // Older versions may already have been absent from a collection that
+    // authorized cleanup. Young versions are protected until publication by
+    // the registry freshness floor and its promotion/clock-skew margin.
+    if (snapshot.Step < oldestAllowedStep) {
+        Send(ev->Sender,
+            NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(Ydb::StatusIds::PRECONDITION_FAILED,
+                NYql::TIssues{ NYql::TIssue(
+                    TStringBuilder() << "Requested snapshot " << snapshot << " is outside the safe registration window"
+                                     << "; minimum step: " << oldestAllowedStep) }, std::move(msg->Orbit)), 0,
+            ev->Cookie);
+        return;
+    }
+
+    NKqp::TSnapshotHandle handle;
+    TLocalSnapshotInfo info(snapshot, ev->Sender, std::move(msg->TableIds), std::move(msg->SessionId));
+    handle = NKqp::TSnapshotHandle(info.AliveFlag);
+    if (!LocalSnapshotsStorage->Insert(std::move(info))) {
+        Send(ev->Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(Ydb::StatusIds::BAD_REQUEST,
+                             NYql::TIssues{ NYql::TIssue("Snapshot already registered by this actor") },
+                             std::move(msg->Orbit)), 0, ev->Cookie);
+        return;
+    }
+    Send(ev->Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(databaseName, snapshot, std::move(handle),
+                         std::move(msg->Orbit)), 0, ev->Cookie);
+    return;
+}
+
+ui64 TLongTxServiceActor::GetOldestAllowedSnapshotStep() const {
+    const auto promotionTime =
+        TDuration::Seconds(AppData()->LongTxServiceConfig.GetLocalSnapshotPromotionTimeSeconds());
+    return PromotionCutoffStep(AppData()->TimeProvider->Now(), promotionTime);
 }
 
 void TLongTxServiceActor::ScheduleAcquireSnapshot(const TString& databaseName, TDatabaseSnapshotState& state) {
@@ -439,7 +497,7 @@ void TLongTxServiceActor::ScheduleAcquireSnapshot(const TString& databaseName, T
     YDB_LOG_DEBUG("Scheduling TEvAcquireSnapshotFlush for database",
         {"logPrefix", LogPrefix},
         {"databaseName", databaseName});
-    Schedule(AcquireSnapshotBatchDelay, new TEvPrivate::TEvAcquireSnapshotFlush(databaseName));
+    Schedule(AcquireSnapshotBatchDelay, NActors::NewEvent<TEvPrivate::TEvAcquireSnapshotFlush>(databaseName));
     state.FlushPending = true;
 }
 
@@ -457,6 +515,13 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFlush::TPtr& ev) 
     StartAcquireSnapshotActor(msg->DatabaseName, state);
 }
 
+void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotRetry::TPtr& ev) {
+    const auto requestId = ev->Get()->RequestId;
+    const auto* req = AcquireSnapshotInFlight.FindPtr(requestId);
+    Y_ABORT_UNLESS(req, "Unexpected retry for request that is not inflight");
+    StartAcquireSnapshotAttempt(requestId, req->DatabaseName);
+}
+
 void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& ev) {
     const auto* msg = ev->Get();
     YDB_LOG_DEBUG("Received TEvAcquireSnapshotFinished,",
@@ -470,23 +535,33 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& e
     auto* state = DatabaseSnapshots.FindPtr(databaseName);
     Y_ABORT_UNLESS(state && state->ActiveRequests.contains(ev->Cookie), "Unexpected database snapshot state");
 
-    if (msg->Status == Ydb::StatusIds::SUCCESS) {
-        for (auto& userReq : req->UserRequests) {
-            auto snapshotHandle = [&]() {
-                if (AppData()->FeatureFlags.GetEnableSnapshotsLocking()) {
-                    TLocalSnapshotInfo snapshotInfo(msg->Snapshot, userReq.Sender, std::move(userReq.TableIds));
-                    NKqp::TSnapshotHandle snapshotHandle(snapshotInfo.AliveFlag);
-                    LocalSnapshotsStorage->Insert(std::move(snapshotInfo));
-
-                    return std::move(snapshotHandle);
-                } else {
-                    return NKqp::TSnapshotHandle{};
-                }
-            }();
-
-            LWTRACK(AcquireReadSnapshotSuccess, userReq.Orbit, msg->Snapshot.Step, msg->Snapshot.TxId);
-            Send(userReq.Sender, new TEvLongTxService::TEvAcquireReadSnapshotResult(databaseName, msg->Snapshot, std::move(snapshotHandle), std::move(userReq.Orbit)), 0, userReq.Cookie);
+    auto status = msg->Status;
+    NYql::TIssues issues = msg->Issues;
+    const bool snapshotsLockingEnabled = AppData()->FeatureFlags.GetEnableSnapshotsLocking();
+    if (status == Ydb::StatusIds::SUCCESS && snapshotsLockingEnabled) {
+        const ui64 oldestAllowedStep = GetOldestAllowedSnapshotStep();
+        // Validate in the parent before replying or registering retention:
+        // even a fresh coordinator result may become unsafe while delayed.
+        if (msg->Snapshot.Step < oldestAllowedStep) {
+            YDB_LOG_DEBUG("Acquired snapshot is outside the safe registration window,",
+                {"logPrefix", LogPrefix},
+                {"snapshot", msg->Snapshot},
+                {"minimumStep", oldestAllowedStep},
+                {"freshnessRetries", req->FreshnessRetries});
+            if (req->FreshnessRetries < MaxAcquireSnapshotFreshnessRetries) {
+                ++req->FreshnessRetries;
+                Schedule(AcquireSnapshotRetryDelay, NActors::NewEvent<TEvPrivate::TEvAcquireSnapshotRetry>(ev->Cookie));
+                return;
+            }
+            status = Ydb::StatusIds::UNAVAILABLE;
+            issues.AddIssue(TStringBuilder() << "Cannot acquire a snapshot within the safe registration window"
+                                            << " after " << req->FreshnessRetries << " freshness retries"
+                                            << " (retry delay: " << AcquireSnapshotRetryDelay.MilliSeconds() << " ms)"
+                                            << "; snapshot: " << msg->Snapshot << "; minimum step: " << oldestAllowedStep);
         }
+    }
+
+    if (status == Ydb::StatusIds::SUCCESS) {
         for (auto& beginReq : req->BeginTxRequests) {
             auto txId = beginReq.TxId;
             txId.Snapshot = msg->Snapshot;
@@ -506,13 +581,30 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvAcquireSnapshotFinished::TPtr& e
             }
             Send(beginReq.Sender, new TEvLongTxService::TEvBeginTxResult(txId), 0, beginReq.Cookie);
         }
+        for (auto& userReq : req->UserRequests) {
+            NKqp::TSnapshotHandle snapshotHandle;
+            if (snapshotsLockingEnabled) {
+                TLocalSnapshotInfo snapshotInfo(msg->Snapshot, userReq.Sender, std::move(userReq.TableIds), std::move(userReq.SessionId));
+                snapshotHandle = NKqp::TSnapshotHandle(snapshotInfo.AliveFlag);
+                if (!LocalSnapshotsStorage->Insert(std::move(snapshotInfo))) {
+                    LWTRACK(AcquireReadSnapshotFailure, userReq.Orbit, int(Ydb::StatusIds::BAD_REQUEST));
+                    Send(userReq.Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(Ydb::StatusIds::BAD_REQUEST,
+                                             NYql::TIssues{ NYql::TIssue("Snapshot already registered by this actor") },
+                                             std::move(userReq.Orbit)), 0, userReq.Cookie);
+                    continue;
+                }
+            }
+
+            LWTRACK(AcquireReadSnapshotSuccess, userReq.Orbit, msg->Snapshot.Step, msg->Snapshot.TxId);
+            Send(userReq.Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(databaseName, msg->Snapshot, std::move(snapshotHandle), std::move(userReq.Orbit)), 0, userReq.Cookie);
+        }
     } else {
         for (auto& userReq : req->UserRequests) {
-            LWTRACK(AcquireReadSnapshotFailure, userReq.Orbit, int(msg->Status));
-            Send(userReq.Sender, new TEvLongTxService::TEvAcquireReadSnapshotResult(msg->Status, msg->Issues, std::move(userReq.Orbit)), 0, userReq.Cookie);
+            LWTRACK(AcquireReadSnapshotFailure, userReq.Orbit, int(status));
+            Send(userReq.Sender, NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshotResult>(status, issues, std::move(userReq.Orbit)), 0, userReq.Cookie);
         }
         for (auto& beginReq : req->BeginTxRequests) {
-            Send(beginReq.Sender, new TEvLongTxService::TEvBeginTxResult(msg->Status, msg->Issues), 0, beginReq.Cookie);
+            Send(beginReq.Sender, new TEvLongTxService::TEvBeginTxResult(status, issues), 0, beginReq.Cookie);
         }
     }
 
@@ -950,7 +1042,7 @@ TLongTxServiceActor::TProxyNodeState& TLongTxServiceActor::ConnectProxyNode(ui32
     if (node.State == EProxyState::Disconnected) {
         // Node will be left in Disconnected state if there's no proxy
         if (auto proxy = TActivationContext::InterconnectProxy(nodeId)) {
-            Send(proxy, new TEvInterconnect::TEvConnectNode(), IEventHandle::FlagTrackDelivery, nodeId);
+            Send(proxy, NActors::NewEvent<TEvInterconnect::TEvConnectNode>(), IEventHandle::FlagTrackDelivery, nodeId);
             node.State = EProxyState::Connecting;
         }
     }
@@ -1134,7 +1226,7 @@ void TLongTxServiceActor::OnNodeDisconnected(ui32 nodeId, const TActorId& sender
     node.Session = {};
 
     // TODO: faster retries with exponential backoff?
-    Schedule(TDuration::MilliSeconds(100), new TEvPrivate::TEvReconnect(nodeId));
+    Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvPrivate::TEvReconnect>(nodeId));
 }
 
 void TLongTxServiceActor::Handle(TEvPrivate::TEvReconnect::TPtr& ev) {
@@ -1621,7 +1713,7 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvUpdateLockWaitEdges::TPtr&
 }
 
 void TLongTxServiceActor::Handle(TEvLongTxService::TEvGetLockWaitGraph::TPtr& ev) {
-    auto response = MakeHolder<TEvLongTxService::TEvGetLockWaitGraphResult>();
+    auto response = THolder(NActors::NewEvent<TEvLongTxService::TEvGetLockWaitGraphResult>());
     response->WaitEdges.reserve(WaitEdges.size());
     for (const auto& [id, edge] : WaitEdges) {
         response->WaitEdges.push_back(TEvLongTxService::TEvGetLockWaitGraphResult::TWaitEdge{
@@ -1639,9 +1731,9 @@ void TLongTxServiceActor::ScheduleDeadlockDetection(TLockIsland& island, TDurati
         return;
     }
     if (delay) {
-        Schedule(delay, new TEvPrivate::TEvRunDeadlockDetection(island.Id));
+        Schedule(delay, NActors::NewEvent<TEvPrivate::TEvRunDeadlockDetection>(island.Id));
     } else {
-        Send(SelfId(), new TEvPrivate::TEvRunDeadlockDetection(island.Id));
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRunDeadlockDetection>(island.Id));
     }
     island.DeadlockDetectionScheduled = true;
 }
@@ -1804,7 +1896,7 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvRunDeadlockDetection::TPtr& ev) 
                 {"awaiter", edge.Awaiter.LockInfo(SelfId())},
                 {"blocker", edge.Blocker.LockInfo(SelfId())});
             edge.Broken = true;
-            Send(edge.Id.OwnerId, new TEvLongTxService::TEvWaitingLockDeadlock(edge.Id.RequestId));
+            Send(edge.Id.OwnerId, NActors::NewEvent<TEvLongTxService::TEvWaitingLockDeadlock>(edge.Id.RequestId));
             if (Settings.Counters) {
                 Settings.Counters->WaitGraphEdgesBroken->Inc();
             }
@@ -1815,7 +1907,7 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvRunDeadlockDetection::TPtr& ev) 
     if (anyBroken) {
         // Reschedule immediately: broken edges are marked but not yet removed,
         // and other cycles may still exist within this island.
-        Send(SelfId(), new TEvPrivate::TEvRunDeadlockDetection(island.Id));
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRunDeadlockDetection>(island.Id));
     } else {
         island.DeadlockDetectionScheduled = false;
     }
@@ -1828,7 +1920,7 @@ void TLongTxServiceActor::Handle(TEvPrivate::TEvSnapshotMaintenance::TPtr&) {
         {"interval", AppData()->LongTxServiceConfig.GetSnapshotsRegistryUpdateIntervalSeconds()});
     Schedule(
         TDuration::Seconds(AppData()->LongTxServiceConfig.GetSnapshotsRegistryUpdateIntervalSeconds()),
-        new TEvPrivate::TEvSnapshotMaintenance());
+        NActors::NewEvent<TEvPrivate::TEvSnapshotMaintenance>());
 }
 
 void TLongTxServiceActor::UpdateImmutableSnapshotsRegistry() {
@@ -1910,7 +2002,7 @@ void TLongTxServiceActor::Handle(NMon::TEvHttpInfo::TPtr& ev) {
     TString path(ev->Get()->Request.GetPath());
     auto pathParts = SplitPath(path);
     if (pathParts.empty()) {
-        Send(ev->Sender, new NMon::TEvHttpInfoRes("Bad path: " + path));
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>("Bad path: " + path));
         return;
     }
     const auto& page = pathParts[pathParts.size() - 1];
@@ -1922,7 +2014,7 @@ void TLongTxServiceActor::Handle(NMon::TEvHttpInfo::TPtr& ev) {
     } else {
         res = "Unknown page: " + page;
     }
-    Send(ev->Sender, new NMon::TEvHttpInfoRes(std::move(res)));
+    Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(std::move(res)));
 }
 
 TString TLongTxServiceActor::RenderLocksMonPage() {

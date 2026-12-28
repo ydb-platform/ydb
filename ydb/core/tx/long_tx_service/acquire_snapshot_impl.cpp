@@ -2,7 +2,8 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
@@ -213,13 +214,18 @@ namespace NLongTxService {
         req.DatabaseName = databaseName;
         req.UserRequests.swap(state.PendingUserRequests);
         req.BeginTxRequests.swap(state.PendingBeginTxRequests);
-        Register(new TAcquireSnapshotActor(SelfId(), reqId, databaseName));
         state.ActiveRequests.insert(reqId);
+        StartAcquireSnapshotAttempt(reqId, databaseName);
 
+        // Count the batch once, including any freshness retries it needs.
         if (Settings.Counters) {
             Settings.Counters->AcquireReadSnapshotOutRequests->Inc();
             Settings.Counters->AcquireReadSnapshotOutInFlight->Inc();
         }
+    }
+
+    void TLongTxServiceActor::StartAcquireSnapshotAttempt(ui64 requestId, const TString& databaseName) {
+        Register(new TAcquireSnapshotActor(SelfId(), requestId, databaseName));
     }
 
 } // namespace NLongTxService

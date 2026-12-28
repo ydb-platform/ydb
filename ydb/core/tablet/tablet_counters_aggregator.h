@@ -35,6 +35,7 @@ struct TEvTabletCounters {
         EvTabletLabeledCountersResponse,
         EvRemoveDatabase,
         EvTabletSetTableInfo,
+        EvTabletLabeledCountersForgetTablet,
         EvEnd
     };
 
@@ -103,6 +104,17 @@ struct TEvTabletCounters {
         {}
     };
 
+    struct TEvTabletLabeledCountersForgetTablet
+        : public TEventLocal<TEvTabletLabeledCountersForgetTablet, EvTabletLabeledCountersForgetTablet> {
+        const ui64 TabletID;
+        const NKikimrTabletBase::TTabletTypes::EType TabletType;
+
+        TEvTabletLabeledCountersForgetTablet(ui64 tabletID, NKikimrTabletBase::TTabletTypes::EType tabletType)
+            : TabletID(tabletID)
+            , TabletType(tabletType)
+        {}
+    };
+
     //
     struct TEvTabletCountersForgetTablet : public TEventLocal<TEvTabletCountersForgetTablet, EvTabletCountersForgetTablet> {
         //
@@ -162,10 +174,12 @@ TStringBuf GetHistogramAggregateSimpleName(TStringBuf name);
 bool IsHistogramAggregateSimpleName(TStringBuf name);
 
 ////////////////////////////////////////////
+// A null externalGroup publishes no ydb metrics; followerGroup adds the follower ones to them
 TIntrusivePtr<NSysView::IDbCounters> CreateTabletDbCounters(
     ::NMonitoring::TDynamicCounterPtr externalGroup,
     ::NMonitoring::TDynamicCounterPtr internalGroup,
-    THolder<TTabletCountersBase> executorCounters);
+    THolder<TTabletCountersBase> executorCounters,
+    ::NMonitoring::TDynamicCounterPtr followerGroup = {});
 
 ////////////////////////////////////////////
 IActor* CreateTabletCountersAggregator(bool follower);

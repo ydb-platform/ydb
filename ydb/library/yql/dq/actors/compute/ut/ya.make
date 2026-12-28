@@ -14,6 +14,7 @@ SRCS(
     dq_compute_actor_channels_ut.cpp
     dq_compute_actor_checkpoints_ut.cpp
     dq_compute_memory_quota_ut.cpp
+    dq_stream_lookup_ut.cpp
     dq_compute_issues_buffer_ut.cpp
     mock_lookup_factory.cpp
 )
@@ -60,7 +61,7 @@ FORK_SUBTESTS()
 YQL_LAST_ABI_VERSION()
 
 SIZE(MEDIUM)
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 
 END()
 

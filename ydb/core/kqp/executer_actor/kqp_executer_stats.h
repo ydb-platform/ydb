@@ -1,11 +1,15 @@
 #pragma once
 
+#include <ydb/core/kqp/common/stats/progress.h>
+
 #include <array>
 #include <optional>
 
 #include "kqp_tasks_graph.h"
-#include <ydb/core/kqp/common/kqp_current_query_stats.h>
+#include <ydb/core/kqp/common/simple/current_query_stats.h>
+#include <ydb/core/kqp/query_plan/query_plan.h>
 
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
@@ -283,6 +287,7 @@ struct TStageExecutionStats {
     std::vector<TStageExecutionStats*> InputStages;
     std::vector<TStageExecutionStats*> OutputStages;
     std::unordered_map<ui32, NYql::NDqProto::TDqComputeActorStats> ComputeActors;
+    std::optional<NColumnShard::TScanStats> CsScanStats;
 
     TStageExecutionStats() {
         MemoryUsage.Scale = 1_MB;
@@ -345,6 +350,9 @@ struct TNodeExecutionStats {
 
     THistoryStats<TGlobalMemoryUsage> GlobalMemoryUsage;
 
+    TNodeExecutionStats() {
+        MemoryUsage.Scale = 1_MB;
+    }
     void Resize(ui32 taskCount);
     void SetHistorySampleCount(ui32 historySampleCount);
     void UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage);
@@ -412,6 +420,8 @@ struct TAggExecStat {
     ui64 TasksCount = 0;
     ui64 InputBytes = 0;
     ui64 OutputBytes = 0;
+    ui64 HopInputEventsCount = 0;
+    ui64 HopLateEventsCount = 0;
 };
 
 struct TQueryExecutionStats {
@@ -434,7 +444,7 @@ private:
     void ExportAggAsyncStats(TAsyncStats& data, NYql::NDqProto::TDqAsyncStatsAggr& stats);
     void ExportAggAsyncBufferStats(TAsyncBufferStats& data, NYql::NDqProto::TDqAsyncBufferStatsAggr& stats);
 public:
-    THashMap<NYql::NDq::TStageId, TStageExecutionStats> StageStats;
+    THashMap<ui64, TStageExecutionStats> StageStats;
     const Ydb::Table::QueryStatsCollection::Mode StatsMode;
     const TKqpTasksGraph* const TasksGraph = nullptr;
     NYql::NDqProto::TDqExecutionStats* const Result;
@@ -522,6 +532,8 @@ public:
     void UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
         NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout);
     void UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state);
+    void AddCsScanStats(ui64 stageId, NColumnShard::TScanStats&& delta);
+    TColumnResolverFactory GetColumnResolverFactory() const;
     void ExportExecStats(NYql::NDqProto::TDqExecutionStats& stats);
     void FillStageDurationUs(NYql::NDqProto::TDqStageStats& stats);
     ui64 EstimateCollectMem();
@@ -530,27 +542,6 @@ public:
     TCurrentQueryResources GetCurrentQueryResources() const;
     TCurrentExecStatsReport TakeCurrentStats(bool finished = false);
 };
-
-struct TTableStat {
-    ui64 Rows = 0;
-    ui64 Bytes = 0;
-
-    TTableStat& operator+=(const TTableStat& rhs);
-    TTableStat& operator-=(const TTableStat& rhs);
-};
-
-struct TProgressStatEntry {
-    TDuration ComputeTime;
-    TTableStat ReadIOStat;
-    bool Defined = false;
-
-    TProgressStatEntry& operator+=(const TProgressStatEntry& rhs);
-
-    void Out(IOutputStream& o) const;
-};
-
-TTableStat CalcSumTableReadStat(const TProgressStatEntry& entry);
-TDuration CalcCumComputeTime(const TProgressStatEntry& entry);
 
 class TProgressStat {
 public:
@@ -607,8 +598,3 @@ public:
 
 } // namespace NKqp
 } // namespace NKikimr
-
-template<>
-inline void Out<NKikimr::NKqp::TProgressStatEntry>(IOutputStream& o, const NKikimr::NKqp::TProgressStatEntry& x) {
-    return x.Out(o);
-}

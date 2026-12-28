@@ -1,4 +1,6 @@
-PROGRAM()
+G_BENCHMARK()
+
+SIZE(MEDIUM)
 
 ALLOCATOR(J)
 
@@ -14,5 +16,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     packer.cpp
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

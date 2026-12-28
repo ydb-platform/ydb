@@ -4,8 +4,10 @@
 IF (OS_EMSCRIPTEN)
     RECURSE(
         bridge_dict
+        echo
         log_parsing
         md5
+        profile
         sdk
         text
         trie
@@ -18,6 +20,7 @@ ELSE()
     # because those modules and their RECURSEs are dropped on host builds.
     RECURSE_FOR_TESTS(
         log_parsing/ut
+        sdk/services/ut
         trie/ut
     )
 ENDIF()

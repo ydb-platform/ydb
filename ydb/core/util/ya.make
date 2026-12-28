@@ -5,6 +5,7 @@ SRCS(
     actor_monotonic_time_provider.h
     activeactors.h
     address_classifier.cpp
+    async_backoff.cpp
     backoff.cpp
     cache.cpp
     cache.h
@@ -53,8 +54,6 @@ SRCS(
     simple_cache.h
     source_location.cpp
     spsc_circular_queue.h
-    stlog.cpp
-    stlog.h
     text.cpp
     text.h
     token_bucket.h
@@ -70,8 +69,8 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/actors/async
     ydb/library/actors/core
-    ydb/library/actors/interconnect/mock
     ydb/library/actors/util
     ydb/library/actors/wilson
     library/cpp/containers/stack_vector
@@ -89,6 +88,10 @@ PEERDIR(
 )
 
 END()
+
+RECURSE(
+    s3_uri
+)
 
 RECURSE_FOR_TESTS(
     btree_benchmark

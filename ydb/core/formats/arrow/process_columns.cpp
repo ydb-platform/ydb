@@ -6,6 +6,7 @@
 #include <ydb/library/formats/arrow/modifier/subset.h>
 
 #include <util/string/join.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::ARROW_HELPER
 
@@ -62,8 +63,8 @@ std::shared_ptr<TDataContainer> ExtractColumnsValidateImpl(
 template <class TDataContainer, class TSchemaImpl>
 TConclusion<std::shared_ptr<TDataContainer>> AdaptColumnsImpl(
     const std::shared_ptr<TDataContainer>& srcBatch, const std::shared_ptr<TSchemaImpl>& dstSchema, TSchemaSubset* subset) {
-    AFL_VERIFY(srcBatch);
-    AFL_VERIFY(dstSchema);
+    YDB_LOG_VERIFY_OR_THROW(srcBatch);
+    YDB_LOG_VERIFY_OR_THROW(dstSchema);
     std::vector<std::shared_ptr<typename NAdapter::TDataBuilderPolicy<TDataContainer>::TColumn>> columns;
     columns.reserve(dstSchema->num_fields());
     std::vector<std::shared_ptr<arrow::Field>> fields;
@@ -107,13 +108,14 @@ TConclusion<std::shared_ptr<TDataContainer>> AdaptColumnsImpl(
 template <class TDataContainer, class TStringContainer>
 std::shared_ptr<TDataContainer> ExtractImpl(const TColumnOperator::EAbsentFieldPolicy& policy,
     const std::shared_ptr<TDataContainer>& incoming, const std::vector<TStringContainer>& columnNames) {
-    AFL_VERIFY(incoming);
-    AFL_VERIFY(columnNames.size());
+    YDB_LOG_VERIFY_OR_THROW(incoming);
+    YDB_LOG_VERIFY_OR_THROW(columnNames.size());
     auto result = ExtractColumnsValidateImpl(incoming, columnNames);
     switch (policy) {
         case TColumnOperator::EAbsentFieldPolicy::Verify:
-            AFL_VERIFY((ui32)result->num_columns() == columnNames.size())("schema", incoming->schema()->ToString())(
-                                                          "required", TColumnNameAccessor<TStringContainer>::DebugString(columnNames));
+            YDB_LOG_VERIFY_OR_THROW((ui32)result->num_columns() == columnNames.size(),
+                {"schema", incoming->schema()->ToString()},
+                {"required", TColumnNameAccessor<TStringContainer>::DebugString(columnNames)});
             break;
         case TColumnOperator::EAbsentFieldPolicy::Error:
             if ((ui32)result->num_columns() != columnNames.size()) {
@@ -129,8 +131,8 @@ std::shared_ptr<TDataContainer> ExtractImpl(const TColumnOperator::EAbsentFieldP
 template <class TDataContainer, class TStringType>
 TConclusion<std::shared_ptr<TDataContainer>> ReorderImpl(
     const std::shared_ptr<TDataContainer>& incoming, const std::vector<TStringType>& columnNames) {
-    AFL_VERIFY(!!incoming);
-    AFL_VERIFY(columnNames.size());
+    YDB_LOG_VERIFY_OR_THROW(!!incoming);
+    YDB_LOG_VERIFY_OR_THROW(columnNames.size());
     if ((ui32)incoming->num_columns() < columnNames.size()) {
         return TConclusionStatus::Fail("not enough columns for exact reordering");
     }
@@ -138,7 +140,7 @@ TConclusion<std::shared_ptr<TDataContainer>> ReorderImpl(
         return TConclusionStatus::Fail("need extraction before reorder call");
     }
     auto result = ExtractColumnsValidateImpl(incoming, columnNames);
-    AFL_VERIFY(result);
+    YDB_LOG_VERIFY_OR_THROW(result);
     if ((ui32)result->num_columns() != columnNames.size()) {
         return TConclusionStatus::Fail("not enough fields for exact reordering");
     }
@@ -150,14 +152,14 @@ TConclusion<std::shared_ptr<TDataContainer>> ReorderImpl(
 TOrderedColumnIndexesImpl::TOrderedColumnIndexesImpl(const std::vector<ui32>& columnIndexes)
     : ColumnIndexes(columnIndexes) {
     for (ui32 i = 0; i + 1 < columnIndexes.size(); ++i) {
-        AFL_VERIFY(ColumnIndexes[i] < ColumnIndexes[i + 1]);
+        YDB_LOG_VERIFY_OR_THROW(ColumnIndexes[i] < ColumnIndexes[i + 1]);
     }
 }
 
 TOrderedColumnIndexesImpl::TOrderedColumnIndexesImpl(std::vector<ui32>&& columnIndexes)
     : ColumnIndexes(std::move(columnIndexes)) {
     for (ui32 i = 0; i + 1 < ColumnIndexes.size(); ++i) {
-        AFL_VERIFY(ColumnIndexes[i] < ColumnIndexes[i + 1]);
+        YDB_LOG_VERIFY_OR_THROW(ColumnIndexes[i] < ColumnIndexes[i + 1]);
     }
 }
 
@@ -237,64 +239,7 @@ NKikimr::TConclusion<std::shared_ptr<arrow::Table>> TColumnOperator::Reorder(
     return ReorderImpl(incoming, columnNames);
 }
 namespace {
-template <class TDataContainer>
-TConclusion<TSchemaSubset> BuildSequentialSubsetImpl(const std::shared_ptr<TDataContainer>& srcBatch, const TSchemaLiteView& dstSchema,
-    const TColumnOperator::ECheckFieldTypesPolicy checkFieldTypesPolicy) {
-    AFL_VERIFY(srcBatch);
-    if (dstSchema.num_fields() < srcBatch->schema()->num_fields()) {
-        YDB_LOG_ERROR("",
-            {"event", "incorrect columns set: destination must been wider than source"},
-            {"source", srcBatch->schema()->ToString()},
-            {"destination", dstSchema});
-        return TConclusionStatus::Fail("incorrect columns set: destination must been wider than source");
-    }
-    std::set<ui32> fieldIdx;
-    auto itSrc = srcBatch->schema()->fields().begin();
-    auto itDst = dstSchema.begin();
-    while (itSrc != srcBatch->schema()->fields().end() && itDst != dstSchema.end()) {
-        if ((*itSrc)->name() != (*itDst)->name()) {
-            ++itDst;
-        } else {
-            fieldIdx.emplace(itDst - dstSchema.begin());
-            if (checkFieldTypesPolicy != TColumnOperator::ECheckFieldTypesPolicy::Ignore && (*itDst)->Equals(*itSrc)) {
-                switch (checkFieldTypesPolicy) {
-                    case TColumnOperator::ECheckFieldTypesPolicy::Error: {
-                        YDB_LOG_ERROR("",
-                            {"event", "cannot_use_incoming_batch"},
-                            {"reason", "invalid_column_type"},
-                            {"columnType", (*itDst)->ToString(true)},
-                            {"incomingType", (*itSrc)->ToString(true)});
-                        return TConclusionStatus::Fail("incompatible column types");
-                    }
-                    case TColumnOperator::ECheckFieldTypesPolicy::Verify: {
-                        AFL_VERIFY(false)("event", "cannot_use_incoming_batch")("reason", "invalid_column_type")(
-                            "column_type", (*itDst)->ToString(true))("incoming_type", (*itSrc)->ToString(true));
-                    }
-                    case TColumnOperator::ECheckFieldTypesPolicy::Ignore:
-                        AFL_VERIFY(false);
-                }
-            }
 
-            ++itDst;
-            ++itSrc;
-        }
-    }
-    if (itDst == dstSchema.end() && itSrc != srcBatch->schema()->fields().end()) {
-        YDB_LOG_ERROR("",
-            {"event", "incorrect columns order in source set"},
-            {"source", srcBatch->schema()->ToString()},
-            {"destination", dstSchema});
-        return TConclusionStatus::Fail("incorrect columns order in source set");
-    }
-    return TSchemaSubset(fieldIdx, dstSchema.num_fields());
-}
-}   // namespace
-
-TConclusion<TSchemaSubset> TColumnOperator::BuildSequentialSubset(
-    const std::shared_ptr<arrow::RecordBatch>& incoming, const NArrow::TSchemaLiteView& dstSchema) {
-    return BuildSequentialSubsetImpl(incoming, dstSchema, DifferentColumnTypesPolicy);
-}
-namespace {
 template <class TDataContainer>
 TConclusion<TContainerWithIndexes<TDataContainer>> AdaptIncomingToDestinationExtImpl(const std::shared_ptr<TDataContainer>& incoming,
     const TSchemaLiteView& dstSchema, const std::function<TConclusionStatus(const ui32, const i32)>& checker,
@@ -307,7 +252,7 @@ TConclusion<TContainerWithIndexes<TDataContainer>> AdaptIncomingToDestinationExt
             return Index < item.Index;
         }
     };
-    AFL_VERIFY(incoming);
+    YDB_LOG_VERIFY_OR_THROW(incoming);
     std::vector<TFieldData> resultColumns;
     resultColumns.reserve(incoming->num_columns());
     ui32 idx = 0;
@@ -317,8 +262,11 @@ TConclusion<TContainerWithIndexes<TDataContainer>> AdaptIncomingToDestinationExt
             const auto& dstField = dstSchema.GetFieldByIndexVerified(dstIndex);
             switch (differentColumnTypesPolicy) {
                 case TColumnOperator::ECheckFieldTypesPolicy::Verify:
-                    AFL_VERIFY(dstField->type()->Equals(srcField->type()))("event", "cannot_use_incoming_batch")("reason", "invalid_column_type")(
-                        "dst_column", dstField->ToString(true))("src_column", srcField->ToString(true));
+                    YDB_LOG_VERIFY_OR_THROW(dstField->type()->Equals(srcField->type()),
+                        {"event", "cannot_use_incoming_batch"},
+                        {"reason", "invalid_column_type"},
+                        {"dstColumn", dstField->ToString(true)},
+                        {"srcColumn", srcField->ToString(true)});
                     break;
                 case TColumnOperator::ECheckFieldTypesPolicy::Error:
                     if (!dstField->type()->Equals(srcField->type())) {
@@ -341,7 +289,10 @@ TConclusion<TContainerWithIndexes<TDataContainer>> AdaptIncomingToDestinationExt
             resultColumns.emplace_back(TFieldData{ .Index = (ui32)dstIndex, .Column = incoming->column(idx) });
         } else if (absentColumnPolicy == TColumnOperator::EAbsentFieldPolicy::Skip) {
         } else if (absentColumnPolicy == TColumnOperator::EAbsentFieldPolicy::Verify) {
-            AFL_VERIFY(false)("event", "cannot_use_incoming_batch")("reason", "absent_field")("dst_column", srcField->ToString(true));
+            YDB_LOG_VERIFY_OR_THROW(false,
+                {"event", "cannot_use_incoming_batch"},
+                {"reason", "absent_field"},
+                {"dstColumn", srcField->ToString(true)});
         } else if (absentColumnPolicy == TColumnOperator::EAbsentFieldPolicy::Error) {
             YDB_LOG_ERROR("",
                 {"event", "cannot_use_incoming_batch"},
@@ -349,7 +300,7 @@ TConclusion<TContainerWithIndexes<TDataContainer>> AdaptIncomingToDestinationExt
                 {"dstColumn", srcField->ToString(true)});
             return TConclusionStatus::Fail("not found column '" + srcField->name() + "'");
         } else {
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY_OR_THROW(false);
         }
         ++idx;
     }

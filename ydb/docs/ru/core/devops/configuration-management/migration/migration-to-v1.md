@@ -29,7 +29,7 @@
 
     {% cut "Подробнее" %}
 
-    Аргумент `--v2-internal-state` указывает, что будет получена полная конфигурация кластера, включая параметры настройки [State Storage](../../../reference/configuration/index.md#domains-state) и [статической группы](../../../reference/configuration/index.md#blob_storage_config).
+    Аргумент `--v2-internal-state` указывает, что будет получена полная конфигурация кластера, включая параметры настройки [State Storage](../../../reference/configuration/domains_config.md#domains-state) и [статической группы](../../../reference/configuration/blob_storage_config.md).
 
     {% endcut %}
 
@@ -80,7 +80,7 @@
 
     - Вручную
 
-        При ручном запуске добавьте опцию `--yaml-config` к команде `ydbd server`, не указывая опцию `--config-dir`:
+        При ручном запуске добавьте опцию `--yaml-config` к команде [`ydbd server`](../../../reference/ydbd/server.md), не указывая опцию `--config-dir`:
 
         ```bash
         ydbd server --yaml-config /opt/ydb/cfg/config.yaml

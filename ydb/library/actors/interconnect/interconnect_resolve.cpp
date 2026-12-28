@@ -47,6 +47,7 @@ namespace NActors {
             TMaybe<TString> errorText;
             if (auto addr = ExtractDefaultAddr(errorText)) {
                 YDB_LOG_TRACE("CACHED",
+                    {"logPrefix", LogPrefix},
                     {"marker", "ICR01"},
                     {"host", Host},
                     {"address", DefaultAddress});
@@ -68,16 +69,17 @@ namespace NActors {
             }
 
             YDB_LOG_DEBUG("RESOLVING address",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICR02"},
                 {"host", Host});
             Send(MakeDnsResolverActorId(),
                 NodeId
-                    ? static_cast<IEventBase*>(new TEvDns::TEvGetHostByName(Host, AF_UNSPEC))
-                    : static_cast<IEventBase*>(new TEvDns::TEvGetAddr(Host, AF_UNSPEC)),
+                    ? static_cast<IEventBase*>(NActors::NewEvent<TEvDns::TEvGetHostByName>(Host, AF_UNSPEC))
+                    : static_cast<IEventBase*>(NActors::NewEvent<TEvDns::TEvGetAddr>(Host, AF_UNSPEC)),
                 IEventHandle::FlagTrackDelivery);
 
             if (Deadline != TMonotonic::Max()) {
-                Schedule(Deadline, new TEvents::TEvWakeup);
+                Schedule(Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             Become(&TThis::StateWork);
@@ -124,34 +126,37 @@ namespace NActors {
 
         void SendAddressInfoAndDie(NAddr::IRemoteAddrPtr addr) {
             YDB_LOG_DEBUG("RESOLVED address",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICR03"},
                 {"host", Host});
-            auto reply = new TEvAddressInfo;
+            auto reply = NActors::NewEvent<TEvAddressInfo>();
             reply->Address = std::move(addr);
-            TActivationContext::Send(new IEventHandle(ReplyTo, ReplyFrom, reply));
+            TActivationContext::Send(IEventHandle::Create(ReplyTo, ReplyFrom, reply));
             PassAway();
         }
 
         void SendLocalNodeInfoAndDie(std::vector<NInterconnect::TAddress> addresses) {
             YDB_LOG_DEBUG("RESOLVED address",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICR04"},
                 {"host", Host});
-            auto reply = std::make_unique<TEvLocalNodeInfo>();
+            auto reply = NActors::MakeEventUnique<TEvLocalNodeInfo>();
             reply->NodeId = *NodeId;
             reply->Addresses = std::move(addresses);
-            TActivationContext::Send(new IEventHandle(ReplyTo, ReplyFrom, reply.release()));
+            TActivationContext::Send(IEventHandle::Create(ReplyTo, ReplyFrom, reply.release()));
             PassAway();
         }
 
         void SendErrorAndDie(const TString& errorText) {
             YDB_LOG_DEBUG("ERROR",
+                {"logPrefix", LogPrefix},
                 {"marker", "ICR05"},
                 {"host", Host},
                 {"resolving", errorText});
-            auto *event = new TEvResolveError;
+            auto *event = NActors::NewEvent<TEvResolveError>();
             event->Explain = errorText;
             event->Host = Host;
-            TActivationContext::Send(new IEventHandle(ReplyTo, ReplyFrom, event));
+            TActivationContext::Send(IEventHandle::Create(ReplyTo, ReplyFrom, event));
             PassAway();
         }
 

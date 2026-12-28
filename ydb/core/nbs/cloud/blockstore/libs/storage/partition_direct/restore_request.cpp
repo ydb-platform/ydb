@@ -2,7 +2,6 @@
 
 #include "direct_block_group.h"
 
-#include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/future_helper.h>
@@ -16,9 +15,11 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 TRestoreRequestExecutor::TRestoreRequestExecutor(
     NActors::TActorSystem* actorSystem,
-    IDirectBlockGroupPtr directBlockGroup)
+    IDirectBlockGroupPtr directBlockGroup,
+    THostMask hostsToList)
     : ActorSystem(actorSystem)
     , DirectBlockGroup(std::move(directBlockGroup))
+    , HostsToList(hostsToList)
     , Response(std::make_unique<TAggregatedListPBufferResponse>())
 {}
 
@@ -36,12 +37,20 @@ TRestoreRequestExecutor::~TRestoreRequestExecutor()
 
 void TRestoreRequestExecutor::Run()
 {
-    for (THostIndex i = 0; i < DirectBlockGroupHostCount; ++i) {
-        DoRun(i);
+    Y_ABORT_UNLESS(!HostsToList.Empty());
+
+    for (const auto host: HostsToList) {
+        DoListPBuffers(host);
     }
 }
 
-void TRestoreRequestExecutor::DoRun(THostIndex hostIndex)
+NThreading::TFuture<TAggregatedListPBufferResponse>
+TRestoreRequestExecutor::GetFuture() const
+{
+    return Promise.GetFuture();
+}
+
+void TRestoreRequestExecutor::DoListPBuffers(THostIndex hostIndex)
 {
     auto future = DirectBlockGroup->ListPBuffers(hostIndex);
     future.Subscribe(
@@ -53,30 +62,33 @@ void TRestoreRequestExecutor::DoRun(THostIndex hostIndex)
         });
 }
 
-NThreading::TFuture<TAggregatedListPBufferResponse>
-TRestoreRequestExecutor::GetFuture() const
-{
-    return Promise.GetFuture();
-}
-
 void TRestoreRequestExecutor::OnResponse(
     THostIndex hostIndex,
     TListPBufferResponse response)
 {
     if (HasError(response.Error)) {
-        Reply(response.Error);
-        return;
+        LOG_WARN(
+            *ActorSystem,
+            NKikimrServices::NBS_PARTITION,
+            "TRestoreRequestExecutor. List of host %u failed: %s",
+            static_cast<ui32>(hostIndex),
+            FormatError(response.Error).Quote().c_str());
+
+        Response->ListFailed.Set(hostIndex);
+    } else {
+        Response->ListOk[hostIndex] = std::move(response.Meta);
     }
 
-    Response->Meta[hostIndex] = std::move(response.Meta);
-    if (Response->Meta.size() == DirectBlockGroupHostCount) {
-        Reply(MakeError(S_OK));
+    // A failed host does not end the list, the other hosts still answer.
+    const size_t answered =
+        Response->ListOk.size() + Response->ListFailed.Count();
+    if (answered == HostsToList.Count()) {
+        Reply();
     }
 }
 
-void TRestoreRequestExecutor::Reply(NProto::TError error)
+void TRestoreRequestExecutor::Reply()
 {
-    Response->Error = std::move(error);
     Promise.TrySetValue(std::move(*Response));
 }
 

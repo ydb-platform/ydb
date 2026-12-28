@@ -8,6 +8,12 @@
 
 #include <util/generic/vector.h>
 
+#include <variant>
+
+namespace NKikimrTxDataShard {
+    class TSplitMergeDescription;
+}
+
 namespace NKikimr::NDataShard {
 
 class TDataShard;
@@ -51,12 +57,22 @@ struct TEvChangeExchange {
         CdcStream,
     };
 
+    struct TAsyncIndexSender {
+    };
+
+    struct TCdcStreamSender {
+        TSerializedTableRange ShardKeyRange;
+    };
+
+    using TSenderParams = std::variant<TAsyncIndexSender, TCdcStreamSender>;
+
     struct TEvAddSender: public TEventLocal<TEvAddSender, EvAddSender> {
         TTableId UserTableId;
         ESenderType Type;
         TPathId PathId;
+        TSenderParams Params;
 
-        explicit TEvAddSender(const TTableId& userTableId, ESenderType type, const TPathId& pathId);
+        explicit TEvAddSender(const TTableId& userTableId, const TPathId& pathId, TSenderParams params);
         TString ToString() const override;
     };
 
@@ -72,7 +88,10 @@ struct TEvChangeExchange {
 
 }; // TEvChangeExchange
 
+TEvChangeExchange::ESenderType GetSenderType(const TEvChangeExchange::TSenderParams& params);
+
 IActor* CreateChangeSender(const TDataShard* self);
-IActor* CreateChangeExchangeSplit(const TDataShard* self, const TVector<ui64>& dstDataShards);
+IActor* CreateChangeExchangeSplit(const TDataShard* self, const TVector<ui64>& dstDataShards,
+    const NKikimrTxDataShard::TSplitMergeDescription& splitDescription);
 
 }

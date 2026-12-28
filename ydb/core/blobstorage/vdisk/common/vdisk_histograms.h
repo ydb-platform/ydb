@@ -13,11 +13,14 @@ namespace NKikimr {
         class THistograms {
         public:
             THistograms(
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+                const NMonGroup::TCounterGroups& counters,
                 NPDisk::EDeviceType type);
             const NVDiskMon::TLtcHistoPtr &GetHistogram(NKikimrBlobStorage::EGetHandleClass handleClass) const;
             const NVDiskMon::TLtcHistoPtr &GetHistogram(NKikimrBlobStorage::EPutHandleClass handleClass) const;
             void UpdateCounters(TInstant now);
+
+            static bool IsAsyncHandleClass(TStringBuf handleClass);
+            static NMonitoring::TBucketBounds GetAsyncLatencyHistBounds();
 
             NVDiskMon::TLtcHistoPtr VGetDiscoverLatencyHistogram;
             NVDiskMon::TLtcHistoPtr VGetFastLatencyHistogram;

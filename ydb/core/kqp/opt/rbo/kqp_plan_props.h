@@ -36,6 +36,9 @@ struct TSubplanEntry {
     std::optional<TInfoUnitId> ResultIU;
     ESubplanType Type;
     TUnorderedIUs DependentIUs; // Caller-scope IDs, not the subplan's local captures.
+    // IN only: the query typed the result as Bool?, for a nullable lookup or for ANSI IN over nullable items.
+    // A projection returns the result, so inlining must keep this type.
+    bool OptionalResult = false;
 };
 
 class TSubplans {
@@ -44,7 +47,7 @@ public:
     // referenced plan preserves that identity; changing it requires rewriting
     // every expression that names it and is intentionally unsupported here.
     void Add(TInfoUnitId binding, TIntrusivePtr<IOperator> plan, ESubplanType type,
-        TOrderedIUs<> tuple = {}, std::optional<TInfoUnitId> resultIU = std::nullopt);
+        TOrderedIUs<> tuple = {}, std::optional<TInfoUnitId> resultIU = std::nullopt, bool optionalResult = false);
 
     // Borrow the owning slot for an in-place rewrite, keeping the graph attached.
     TIntrusivePtr<IOperator>& MutablePlan(TInfoUnitId binding) Y_LIFETIME_BOUND {
@@ -138,7 +141,7 @@ struct TColumnLineageEntry {
     TString SourceAlias;
     TString TableName;
     TString ColumnName;
-    // Distinct for every Read, Aggregate and Replicate port that introduces a
+    // Distinct for every Read, Aggregate and Replicate output that introduces a
     // relation instance; separates the two sides of a self-join.
     ui32 Relation = 0;
 
@@ -192,13 +195,32 @@ private:
  * Global plan properties
  */
 struct TPlanProps {
+    const TStage& GetStage(const IOperator& op) const;
+    TStageEdge* GetStageInputEdge(const IOperator& consumer, ui32 childIndex);
+    const TStageEdge* GetStageInputEdge(const IOperator& consumer, ui32 childIndex) const;
+    void BindStageInput(IOperator& consumer, ui32 childIndex, const TStageEdge& edge);
+
     TInfoUnitRegistry InfoUnitRegistry;
     TStageGraph StageGraph;
+    struct TMaterializedCte {
+        TString PlanName;
+        TString BindingName;
+        TString GatherStageGuid;
+    };
+    THashMap<TStageOutput, TMaterializedCte> MaterializedCtes;
     TSubplans Subplans;
     TColumnLineage ColumnLineage;
     bool PgSyntax = false;
+    // Logical query-block phase and write order, preserved through RBO rules.
+    ui64 PhysicalTxGroup = 0;
+    ui64 EffectPriority = 0;
     bool WithEffects = false;
     bool WithReturning = false;
+    // Public result order is independent of the read/effect transaction order.
+    std::optional<ui32> ResultIndex;
+    TExprNode::TPtr ReturningRowsLimit;
+    // The result has no top-level ORDER BY, so the order of its rows is not defined.
+    bool UnorderedResult = false;
 };
 
 }

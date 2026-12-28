@@ -11,20 +11,15 @@ SRCS(
     create_queue.cpp
     create_topic_tx.cpp
     create_user.cpp
-    deduplicator.cpp
-    deferred_create_topic.cpp
     delete_message.cpp
     delete_queue.cpp
     delete_user.cpp
     error.cpp
     executor.cpp
-    fifo_cleanup.cpp
     garbage_collector.cpp
-    get_message_groups.cpp
     get_queue_attributes.cpp
     get_queue_url.cpp
     index_events_processor.cpp
-    infly.cpp
     log.cpp
     list_dead_letter_source_queues.cpp
     list_permissions.cpp
@@ -32,17 +27,12 @@ SRCS(
     list_queues.cpp
     list_users.cpp
     local_rate_limiter_allocator.cpp
-    message_delay_stats.cpp
     metering.cpp
     modify_permissions.cpp
     monitoring.cpp
-    node_tracker.cpp
-    proxy_actor.cpp
-    purge.cpp
     purge_queue.cpp
-    queue_leader.cpp
+    queue_quoter.cpp
     receive_message.cpp
-    retention.cpp
     schema.cpp
     sha256.cpp
     send_message.cpp
@@ -61,28 +51,31 @@ SRCS(
 PEERDIR(
     contrib/libs/openssl
     contrib/libs/protobuf
-    ydb/library/actors/core
     library/cpp/containers/intrusive_rb_tree
     library/cpp/digest/md5
-    ydb/public/sdk/cpp/src/library/grpc/client
-    ydb/library/ycloud/impl
     library/cpp/logger
     library/cpp/lwtrace/mon
     library/cpp/monlib/dynamic_counters
     library/cpp/monlib/service/pages
     library/cpp/scheme
     ydb/core/base
-    ydb/core/client/minikql_compile
-    ydb/core/engine
     ydb/core/kesus/tablet
+    ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
     ydb/core/mind/address_classification
     ydb/core/mon
     ydb/core/node_whiteboard
+    ydb/core/persqueue/events
+    ydb/core/persqueue/public/describer
+    ydb/core/persqueue/public/mlp
     ydb/core/protos
+    ydb/core/quoter/public
     ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
     ydb/core/tx/tx_proxy
     ydb/core/util
+    ydb/core/ymq/actor/cfg
+    ydb/core/ymq/actor/cloud_events
     ydb/core/ymq/attributes
     ydb/core/ymq/base
     ydb/core/ymq/error
@@ -90,30 +83,24 @@ PEERDIR(
     ydb/core/ymq/queues/common
     ydb/core/ymq/queues/fifo
     ydb/core/ymq/queues/std
-    ydb/core/persqueue/events
-    ydb/core/persqueue/public/describer
     ydb/library/aclib
+    ydb/library/actors/core
     ydb/library/http_proxy/authorization
     ydb/library/http_proxy/error
-    ydb/library/mkql_proto/protos
     ydb/library/security
-    ydb/public/lib/scheme_types
-    ydb/public/lib/value
+    ydb/library/ycloud/impl
+    ydb/public/lib/deprecated/client
+    ydb/public/sdk/cpp/src/client/params
+    ydb/public/sdk/cpp/src/client/proto
+    ydb/public/sdk/cpp/src/client/result
     ydb/public/sdk/cpp/src/client/types/core_facility
     ydb/public/sdk/cpp/src/client/types/credentials
-    yql/essentials/minikql
-    ydb/public/lib/deprecated/client
-    ydb/core/ymq/actor/cloud_events
-    ydb/core/ymq/actor/cfg
+    ydb/public/sdk/cpp/src/library/grpc/client
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(events.h)
 
 GENERATE_ENUM_SERIALIZATION(metering.h)
-
-GENERATE_ENUM_SERIALIZATION(fifo_cleanup.h)
 
 GENERATE_ENUM_SERIALIZATION(queue_schema.h)
 
@@ -125,5 +112,6 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
+    ut
     yc_search_ut
 )

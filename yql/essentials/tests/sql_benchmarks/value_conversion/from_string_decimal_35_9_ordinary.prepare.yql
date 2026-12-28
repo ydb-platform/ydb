@@ -1,0 +1,5 @@
+SELECT
+    '1234567890123456.123456789' AS operand
+FROM
+    Input
+;

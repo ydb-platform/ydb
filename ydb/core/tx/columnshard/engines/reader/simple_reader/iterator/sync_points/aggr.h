@@ -152,28 +152,29 @@ private:
                 i->GetSource().MutableAs<IDataSource>()->ClearMemoryGuards();
             }
         }
-        AFL_VERIFY(!Next);
+        YDB_LOG_VERIFY(!Next);
         const auto sourcesSorting = SourcesSortingToProto(Context->GetReadMetadata()->GetSourcesSorting());
         std::shared_ptr<IScanCursor> cursor;
         if (source.GetType() == IDataSource::EType::SimpleAggregation) {
             const auto& aggrSource = static_cast<const TAggregationDataSource&>(source);
             for (auto&& i : aggrSource.GetSources()) {
+                i->GetSource().FlushStepStats();
                 Collection->OnSourceFinished(i->GetSource());
                 --SourcesCount;
             }
             cursor = std::make_shared<TSourceIndexScanCursor>(sourcesSorting, nullptr, aggrSource.GetLastSourceIdx(),
                 aggrSource.GetLastSourceRecordsCount(), aggrSource.GetLastPortionIdOptional());
         } else {
-            AFL_VERIFY(source.GetType() == IDataSource::EType::SimplePortion);
+            YDB_LOG_VERIFY(source.GetType() == IDataSource::EType::SimplePortion);
             Collection->OnSourceFinished(source);
             cursor = std::make_shared<TSourceIndexScanCursor>(
                 sourcesSorting, nullptr, source.GetSourceIdx(), source.GetRecordsCount(), source.GetPortionIdOptional());
             --SourcesCount;
         }
-        AFL_VERIFY(!source.GetStageResult().IsEmpty());
+        YDB_LOG_VERIFY(!source.GetStageResult().IsEmpty());
         auto resultChunk = source.MutableStageResult().ExtractResultChunk();
-        AFL_VERIFY(source.GetStageResult().IsFinished());
-        AFL_VERIFY(resultChunk && resultChunk->HasData());
+        YDB_LOG_VERIFY(source.GetStageResult().IsFinished());
+        YDB_LOG_VERIFY(resultChunk && resultChunk->HasData());
         if (AggregationActivity) {
             ++AggregationsCount;
             if (resultChunk->GetTable()->num_rows() > AggregatedResultKeysCountMinimalForControl &&
@@ -198,9 +199,10 @@ private:
             {"table", resultChunk->GetTable()->num_rows()},
             {"originalCount", source.GetRecordsCount()},
             {"activity", AggregationActivity});
-        reader.OnIntervalResult(
-            std::make_unique<TPartialReadResult>(source.ExtractResourceGuards(), source.MutableAs<IDataSource>()->ExtractGroupGuard(),
-                resultChunk->ExtractTable(), std::move(cursor), Context->GetCommonContext(), std::nullopt, source.GetSourceId()));
+        source.FinishStepWait();
+        reader.OnIntervalResult(std::make_unique<TPartialReadResult>(source.ExtractResourceGuards(),
+            source.MutableAs<IDataSource>()->ExtractGroupGuard(), resultChunk->ExtractTable(), std::move(cursor), Context->GetCommonContext(),
+            std::nullopt, source.GetSourceId(), source.TakeResultStats()));
         source.MutableAs<IDataSource>()->ClearResult();
         return ESourceAction::Finish;
     }
@@ -214,9 +216,9 @@ public:
         , AggregationScript(aggregationScript)
         , RestoreResultScript(restoreResultScript)
     {
-        AFL_VERIFY(AggregationScript);
-        AFL_VERIFY(RestoreResultScript);
-        AFL_VERIFY(pointIndex);
+        YDB_LOG_VERIFY(AggregationScript);
+        YDB_LOG_VERIFY(RestoreResultScript);
+        YDB_LOG_VERIFY(pointIndex);
     }
 };
 

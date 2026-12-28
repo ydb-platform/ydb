@@ -145,14 +145,15 @@ private:
         });
         ControlId = NActors::ActorIdFromProto(ev->Get()->Record.GetControlId());
         ResultId = NActors::ActorIdFromProto(ev->Get()->Record.GetResultId());
-        if (ev->Get()->Record.GetRequest().GetStatsMode() != NYql::NDqProto::EDqStatsMode::DQ_STATS_MODE_UNSPECIFIED) {
-            StatsMode = ev->Get()->Record.GetRequest().GetStatsMode();
+        const auto& request = ev->Get()->Record.GetRequest();
+        if (request.GetStatsMode() != NYql::NDqProto::EDqStatsMode::DQ_STATS_MODE_UNSPECIFIED) {
+            StatsMode = request.GetStatsMode();
         }
         // These actors will be killed at exit.
         AddChild(ControlId);
         AddChild(ResultId);
 
-        int workerCount = ev->Get()->Record.GetRequest().GetTask().size();
+        int workerCount = request.GetTask().size();
         const bool enableComputeActor = Settings->EnableComputeActor.Get().GetOrElse(false);
         YQL_CLOG(INFO, ProviderDq) << (TStringBuilder() << "Trying to allocate " << workerCount << " workers [EnableComputeActor=" << enableComputeActor << "]");
 
@@ -166,12 +167,12 @@ private:
                 files.emplace(f.GetObjectId(), f);
             }
 
-            if (ev->Get()->Record.GetRequest().GetSecureParams().size() > 0) {
-                *taskMeta.MutableSecureParams() = ev->Get()->Record.GetRequest().GetSecureParams();
+            if (request.GetSecureParams().size() > 0) {
+                *taskMeta.MutableSecureParams() = request.GetSecureParams();
             }
 
-            if (ev->Get()->Record.GetRequest().GetCommonTaskParams().size() > 0) {
-                taskMeta.MutableTaskParams()->insert(ev->Get()->Record.GetRequest().GetCommonTaskParams().begin(), ev->Get()->Record.GetRequest().GetCommonTaskParams().end());
+            if (request.GetCommonTaskParams().size() > 0) {
+                taskMeta.MutableTaskParams()->insert(request.GetCommonTaskParams().begin(), request.GetCommonTaskParams().end());
             }
 
             Settings->Save(taskMeta);
@@ -185,8 +186,8 @@ private:
 
         ExecutionPlanner = THolder<IDqsExecutionPlanner>(new TGraphExecutionPlanner(
             tasks,
-            ev->Get()->Record.GetRequest().GetSourceId(),
-            ev->Get()->Record.GetRequest().GetResultType(),
+            request.GetSourceId(),
+            request.GetResultType(),
             SelfId(), ResultId));
 
 
@@ -202,10 +203,15 @@ private:
             StatsMode));
         auto allocateRequest = MakeHolder<TEvAllocateWorkersRequest>(workerCount, Username);
         allocateRequest->Record.SetTraceId(TraceId);
+        allocateRequest->Record.SetUploadPrefix(request.GetUploadPrefix());
+        allocateRequest->Record.SetUploadClusterAddress(request.GetUploadClusterAddress());
         allocateRequest->Record.SetCreateComputeActor(enableComputeActor);
         allocateRequest->Record.SetComputeActorType(computeActorType);
         allocateRequest->Record.SetStatsMode(StatsMode);
         allocateRequest->Record.SetScheduler(scheduler);
+        if (const auto allocationTimeoutMs = Settings->WorkersAllocationTimeout.Get().GetOrElse(0)) {
+            allocateRequest->Record.SetAllocationTimeoutMs(allocationTimeoutMs);
+        }
         if (enableComputeActor) {
             ActorIdToProto(ControlId, allocateRequest->Record.MutableResultActorId());
         }
@@ -251,7 +257,7 @@ private:
 
         if (Timeout) {
             if (StartTime - RequestStartTime > Timeout) {
-                Send(SelfId(), new TEvents::TEvBootstrap());
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else {
                 Timeout -= StartTime - RequestStartTime;
             }
@@ -371,7 +377,9 @@ private:
                     << ev->Get()->Record.GetError().GetMessage() << ":"
                     << NYql::NDqProto::StatusIds_StatusCode_Name(ev->Get()->Record.GetError().GetStatusCode());
                 Issues.AddIssue(TIssue(ev->Get()->Record.GetError().GetMessage()).SetCode(TIssuesIds::DQ_GATEWAY_NEED_FALLBACK_ERROR, TSeverityIds::S_ERROR));
-                Finish(ev->Get()->Record.GetError().GetStatusCode());
+                const bool allocationTimeout = ev->Get()->Record.GetError().GetAllocationErrorReason()
+                    == NYql::NDqProto::ALLOCATION_TIMEOUT;
+                Finish(ev->Get()->Record.GetError().GetStatusCode(), allocationTimeout);
                 return;
             }
             case TAllocateWorkersResponse::kNodes:
@@ -455,12 +463,12 @@ private:
 
         if (Timeout) {
             ExecutionTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
-            Schedule(Timeout, new TEvents::TEvBootstrap, ExecutionTimeoutCookieHolder.Get());
+            Schedule(Timeout, NActors::NewEvent<TEvents::TEvBootstrap>(), ExecutionTimeoutCookieHolder.Get());
         }
     }
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
-        return new IEventHandle(self, parentId, new TEvents::TEvWakeup(), 0);
+        return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvWakeup>(), 0);
     }
 
     void OnWakeup() {
@@ -470,7 +478,7 @@ private:
             MaybeSetAllocationWarnCounter();
             MaybeFailOnWorkersAllocation();
             CheckStateCookieHolder.Reset(ISchedulerCookie::Make2Way());
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup, CheckStateCookieHolder.Get());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(), CheckStateCookieHolder.Get());
         }
     }
 
@@ -485,7 +493,7 @@ private:
         if (TInstant::Now() - StartTime > WorkersAllocationFailTimeout)
         {
             YQL_CLOG(ERROR, ProviderDq) << "Timeout on workers allocation has reached";
-            Send(SelfId(), new TEvents::TEvBootstrap);
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvBootstrap>());
         }
     }
 

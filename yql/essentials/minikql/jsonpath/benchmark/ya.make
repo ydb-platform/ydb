@@ -1,4 +1,4 @@
-Y_BENCHMARK(jsonpath-benchmark)
+G_BENCHMARK(jsonpath-benchmark)
 
 PEERDIR(
     library/cpp/json
@@ -15,5 +15,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     main.cpp
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

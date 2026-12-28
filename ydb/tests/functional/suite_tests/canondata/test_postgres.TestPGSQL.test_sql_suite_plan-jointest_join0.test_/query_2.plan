@@ -30,25 +30,10 @@
                                 "Plans": [
                                     {
                                         "CTE Name": "precompute",
-                                        "Node Type": "Limit-CrossJoin-InnerJoin (Map)-ConstantExpr-Filter-ConstantExpr",
+                                        "Node Type": "Limit-Filter-InnerJoin (ScalarHash)-Filter-InnerJoin (ScalarHash)-Filter-ConstantExpr",
                                         "Operators": [
                                             {
                                                 "Inputs": [
-                                                    {
-                                                        "InternalOperatorId": 1
-                                                    },
-                                                    {
-                                                        "InternalOperatorId": 1
-                                                    },
-                                                    {
-                                                        "InternalOperatorId": 1
-                                                    },
-                                                    {
-                                                        "InternalOperatorId": 1
-                                                    },
-                                                    {
-                                                        "InternalOperatorId": 1
-                                                    },
                                                     {
                                                         "InternalOperatorId": 1
                                                     },
@@ -69,29 +54,40 @@
                                                 "Inputs": [
                                                     {
                                                         "InternalOperatorId": 2
-                                                    },
-                                                    {
-                                                        "InternalOperatorId": 5
                                                     }
                                                 ],
-                                                "Name": "CrossJoin"
+                                                "Name": "Filter",
+                                                "Predicate": "item.a._yql_join_key0 + item.b.Sum0 + 999 == item.t.tenthous"
+                                            },
+                                            {
+                                                "Condition": "b.Sum0 = a._yql_join_key0",
+                                                "Inputs": [
+                                                    {
+                                                        "InternalOperatorId": 3
+                                                    }
+                                                ],
+                                                "Name": "InnerJoin (ScalarHash)"
+                                            },
+                                            {
+                                                "Inputs": [
+                                                    {
+                                                        "InternalOperatorId": 4
+                                                    }
+                                                ],
+                                                "Name": "Filter",
+                                                "Predicate": "Exist(item.b.Sum0)"
                                             },
                                             {
                                                 "Condition": "t.thousand = b.Sum0",
                                                 "Inputs": [
                                                     {
-                                                        "InternalOperatorId": 4
+                                                        "InternalOperatorId": 5
                                                     },
                                                     {
-                                                        "InternalOperatorId": 3
+                                                        "InternalOperatorId": 6
                                                     }
                                                 ],
-                                                "Name": "InnerJoin (Map)"
-                                            },
-                                            {
-                                                "Inputs": [],
-                                                "Name": "ToFlow",
-                                                "ToFlow": "precompute"
+                                                "Name": "InnerJoin (ScalarHash)"
                                             },
                                             {
                                                 "Inputs": [
@@ -104,8 +100,8 @@
                                             },
                                             {
                                                 "Inputs": [],
-                                                "Name": "ToFlow",
-                                                "ToFlow": "precompute"
+                                                "Member": "precompute",
+                                                "Name": "Member"
                                             }
                                         ],
                                         "PlanNodeId": 8,

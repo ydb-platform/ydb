@@ -32,24 +32,23 @@ IGraphTransformer::TStatus PromoteYqlAggOptions(
 TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
     const TExprNode& groupExprs, const TExprNode& groupSets, TExprContext& ctx);
 
+TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
+    TArrayRef<const TExprNode*> keys, const TExprNode& groupSets, TExprContext& ctx);
+
 IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
     const TExprNode::TPtr& predicate,
     const TInputs& groupInputs,
     const TVector<ui32>& lhsIndexes,
     const TVector<ui32>& rhsIndexes,
-    const TExprNode& setItem,
     TVector<std::pair<TString, TString>>& implicitUsing,
     TExtContext& ctx);
 
-bool ValidateYqlWithoutSetting(TExprNode& setting, TExprContext& ctx);
+IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
+    const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
-bool IsYqlWithoutItem(TStringBuf itemName, const TExprNode& without, bool isJoin);
-
-IGraphTransformer::TStatus ApplyYqlWithoutToStar(
-    const TExprNode& setItem,
-    const TInputs& inputs,
-    TVector<const TItemExprType*>& items,
-    TExtContext& ctx);
+IGraphTransformer::TStatus InferYqlUnionByNameType(
+    const TExprNode& settings, const TExprNode::TListType& children,
+    TColumnOrder& order, const TStructExprType*& type, TExtContext& ctx, bool& isUniversal);
 
 IGraphTransformer::TStatus InferYqlInferUnionType(
     TPositionHandle pos,
@@ -81,8 +80,18 @@ IGraphTransformer::TStatus ValidateYqlWarnShadow(
 IGraphTransformer::TStatus YqlColumnOrTypeWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
 
+TExprNode::TPtr BuildYqlColumnOrAccessRef(
+    const TExprNode::TPtr& node,
+    const THashSet<TString>& possibleAliases,
+    TExprContext& ctx);
+
+IGraphTransformer::TStatus YqlColumnRefOrAccessWrapper(
+    const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
+
 IGraphTransformer::TStatus FinalizeYqlColumnRefs(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
+
+bool IsYqlInSubLink(const TExprNode& input);
 
 IGraphTransformer::TStatus ValidateYqlSubLinkSettings(
     const TExprNode::TPtr& input,
@@ -102,6 +111,11 @@ TExprNode::TPtr RebuildLambdaYqlWin(
     const TExprNode* windows,
     TExprContext& ctx);
 
+bool ValidateYqlAggregationFactoryArity(const TExprNode& input, size_t extractorCount, TExtContext& ctx);
+
+TExprNode::TPtr ExpandYqlAggregationTraits(
+    const TExprNode::TPtr& input, ui32 argumentsOffset, TExtContext& ctx);
+
 IGraphTransformer::TStatus YqlAggFactoryWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
@@ -115,6 +129,9 @@ IGraphTransformer::TStatus YqlAggWinWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
 IGraphTransformer::TStatus YqlWinWrapper(
+    const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
+
+IGraphTransformer::TStatus YqlFlattenWrapper(
     const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx);
 
 } // namespace NYql::NTypeAnnImpl

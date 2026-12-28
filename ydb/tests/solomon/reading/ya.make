@@ -1,5 +1,8 @@
 PY3TEST()
-ENV(YDB_DRIVER_BINARY="ydb/apps/ydbd/ydbd")
+
+STYLE_PYTHON()
+
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 
 FORK_TEST_FILES()
 
@@ -20,11 +23,9 @@ ENDIF()
 
 INCLUDE(${ARCADIA_ROOT}/ydb/library/yql/tools/solomon_emulator/recipe/recipe.inc)
 
-DEPENDS(
-    ydb/apps/ydbd
-)
-
 PEERDIR(
+    contrib/python/grpcio
+    ydb/library/yql/providers/solomon/solomon_accessor/grpc
     ydb/library/yql/tools/solomon_emulator/client
     ydb/tests/library
     ydb/tests/library/test_meta

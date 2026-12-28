@@ -39,6 +39,8 @@
 
 #include <library/cpp/yson/node/node_io.h>
 
+#include <util/system/spinlock.h>
+
 namespace NYT::NDetail {
 
 using namespace NYT::NConcurrency;
@@ -225,9 +227,7 @@ public:
         return Underlying_->IsAborted();
     }
 
-private:
-    const std::unique_ptr<IAbortableInputStream> Underlying_;
-
+protected:
     size_t DoRead(void* buf, size_t len) override
     {
         try {
@@ -235,6 +235,87 @@ private:
         } catch (TErrorException ex) {
             throw ToErrorResponse(std::move(ex));
         }
+    }
+
+private:
+    const std::unique_ptr<IAbortableInputStream> Underlying_;
+};
+
+TTableReaderStatistics::TTiming FromApiTableReaderTiming(const NApi::TTableReaderTimingStatistics& snapshot)
+{
+    auto convertDataReadTiming = [] (const NChunkClient::TTimingStatistics& timing) {
+        return TTableReaderStatistics::TDataReadTiming{
+            .ReadTime = timing.ReadTime,
+            .WaitTime = timing.WaitTime,
+            .IdleTime = timing.IdleTime,
+        };
+    };
+
+    TTableReaderStatistics::TTiming result;
+    auto& client = result.Client.GetOrEmplace();
+    client.TotalTime = snapshot.TotalTime;
+    if (snapshot.DataReadTiming) {
+        client.DataReadTiming = convertDataReadTiming(*snapshot.DataReadTiming);
+    }
+
+    if (const auto& source = snapshot.Remote) {
+        auto& remote = result.Remote.GetOrEmplace();
+        remote.TotalTime = source->TotalTime;
+        if (source->MasterFetchTime) {
+            remote.MasterFetchTime = *source->MasterFetchTime;
+        }
+        if (source->DataReadTiming) {
+            remote.DataReadTiming = convertDataReadTiming(*source->DataReadTiming);
+        }
+        remote.EncodeTime = source->EncodeTime;
+        remote.WriteStallTime = source->WriteStallTime;
+        remote.WindowDrainedTime = source->WindowDrainedTime;
+    }
+
+    return result;
+}
+
+class TSyncRpcTableInputStream
+    : public TSyncRpcInputStream
+    , public ITableReaderStatisticsSource
+{
+public:
+    TSyncRpcTableInputStream(
+        std::unique_ptr<IAbortableInputStream> stream,
+        NApi::IFormattedTableReaderPtr reader,
+        TYPath path)
+        : TSyncRpcInputStream(std::move(stream))
+        , Reader_(std::move(reader))
+        , Path_(std::move(path))
+    { }
+
+    TTableReaderStatistics::TTiming GetTimingStatistics() const override
+    {
+        auto guard = Guard(StatisticsLock_);
+        return FromApiTableReaderTiming(FinalStatistics_ ? *FinalStatistics_ : Reader_->GetTimingStatistics());
+    }
+
+private:
+    const NApi::IFormattedTableReaderPtr Reader_;
+    const TYPath Path_;
+    TAdaptiveLock StatisticsLock_;
+    TMaybe<NApi::TTableReaderTimingStatistics> FinalStatistics_;
+
+    size_t DoRead(void* buf, size_t len) override
+    {
+        auto bytesRead = TSyncRpcInputStream::DoRead(buf, len);
+        if (bytesRead == 0 && len > 0) {
+            auto guard = Guard(StatisticsLock_);
+            if (!FinalStatistics_) {
+                FinalStatistics_ = Reader_->GetTimingStatistics();
+                guard.Release();
+
+                YT_TLOG_DEBUG("RPC table read finished")
+                    .With("Path", Path_)
+                    .With("TimingStatistics", *FinalStatistics_);
+            }
+        }
+        return bytesRead;
     }
 };
 
@@ -488,7 +569,7 @@ TNodeId TRpcRawClient::Link(
     return UtilGuidFromYtGuid(result);
 }
 
-TLockId TRpcRawClient::Lock(
+TRawLockResult TRpcRawClient::Lock(
     TMutationId& mutationId,
     const TTransactionId& transactionId,
     const TYPath& path,
@@ -500,7 +581,10 @@ TLockId TRpcRawClient::Lock(
     auto newPath = AddPathPrefix(path, Config_->Prefix);
     auto future = Clients_.Light->LockNode(newPath, ToApiLockMode(mode), SerializeOptionsForLock(mutationId, transactionId, options));
     auto result = WaitAndProcess(future);
-    return UtilGuidFromYtGuid(result.LockId);
+    return {
+        .LockId = UtilGuidFromYtGuid(result.LockId),
+        .NodeId = UtilGuidFromYtGuid(result.NodeId),
+    };
 }
 
 void TRpcRawClient::Unlock(
@@ -672,7 +756,12 @@ TOperationAttributes ParseOperationAttributes(const NApi::TOperation& operation)
             buildTime = TInstant::ParseIso8601(buildTimeNode->AsString());
         }
         TJobStatistics jobStatistics;
-        if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics")) {
+        // The controller may publish empty v2 after a statistics merge failure.
+        if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics_v2");
+            jobStatisticsNode && !jobStatisticsNode->AsMap().empty())
+        {
+            jobStatistics = TJobStatistics(*jobStatisticsNode);
+        } else if (auto jobStatisticsNode = progressMap.FindPtr("job_statistics")) {
             jobStatistics = TJobStatistics(*jobStatisticsNode);
         }
         TJobCounters jobCounters;
@@ -1382,12 +1471,12 @@ std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadTable(
 
     auto formatStream = WaitAndProcess(future);
 
-    auto asyncStream = CreateCopyingAdapter(std::move(formatStream));
+    auto asyncStream = CreateCopyingAdapter(formatStream);
     if (TConfig::Get()->UseHaltingResponse) {
         asyncStream = NYT::NDetail::CreateHaltingAsyncStream(std::move(asyncStream), TConfig::Get()->HaltingResponseBytesLimit);
     }
     auto stream = CreateAbortableInputStreamAdapter(std::move(asyncStream));
-    return std::make_unique<TSyncRpcInputStream>(std::move(stream));
+    return std::make_unique<TSyncRpcTableInputStream>(std::move(stream), std::move(formatStream), path.Path_);
 }
 
 std::unique_ptr<IAbortableInputStream> TRpcRawClient::ReadTablePartition(
@@ -1672,6 +1761,10 @@ std::unique_ptr<IOutputStreamWithResponse> TRpcRawClient::WriteTableFragment(
     clientBase->InitStreamingRequest(*req);
 
     req->set_signed_cookie(NYson::TYsonString(NodeToYsonString(cookie.Underlying(), NYson::EYsonFormat::Text)).ToString());
+
+    if (!Config_->TableWriter.Empty()) {
+        req->set_config(NodeToYsonString(Config_->TableWriter, NYson::EYsonFormat::Binary));
+    }
 
     if (format) {
         req->set_format(NYson::TYsonString(NodeToYsonString(format->Config, NYson::EYsonFormat::Text)).ToString());
@@ -2008,6 +2101,11 @@ IRawClientPtr TRpcRawClient::Clone()
 IRawClientPtr TRpcRawClient::Clone(const TClientContext& context)
 {
     return ::MakeIntrusive<TRpcRawClient>(CreateApiClients(context), context.Config);
+}
+
+bool TRpcRawClient::SupportsIOStatistics(EIOStatistics statistics) const
+{
+    return statistics == EIOStatistics::TableReader;
 }
 
 NTracing::TCurrentTraceContextGuard TRpcRawClient::CreateTraceContext(const std::string& spanName)

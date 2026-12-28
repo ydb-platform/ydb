@@ -253,6 +253,9 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
         runtime->SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
         runtime->SetLogPriority(NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_DEBUG);
         SetupTabletServices(*runtime);
+        // The S3 recipe answers over real HTTP: keep the real waits so replies arrive before
+        // simulated timers exhaust the scheduled-event limit.
+        runtime->SetFastSimulatedTime(false);
         runtime->GetAppData().FeatureFlags.SetEnableExportInParquet(true);
         runtime->GetAppData().FeatureFlags.SetEnableImportInParquet(true);
 
@@ -264,8 +267,10 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
 
         TAutoPtr<IEventHandle> handle;
         runtime->DispatchEvents({}, TDuration::Seconds(1));
-        runtime->Send(new IEventHandle(exporter, edge, new NColumnShard::TEvPrivate::TEvBackupExportRecordBatch(TestRecordBatch(), false)));
-        runtime->Send(new IEventHandle(exporter, edge, new NColumnShard::TEvPrivate::TEvBackupExportRecordBatch(TestRecordBatch(), true)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), false)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), true)));
         auto event1 = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
         UNIT_ASSERT(!event1->IsFinish);
         auto event2 = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
@@ -298,7 +303,7 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
         auto userTable = MakeIntrusiveConst<NDataShard::TUserTable>(ui32(0), restoreTask.GetTableDescription(), ui32(0));
 
         auto importActor = NKikimr::NColumnShard::NBackup::CreateImportDownloader(
-            edge, 0, restoreTask, NKikimr::NDataShard::TTableInfo{ 0, userTable }, MakeYdbSchema());
+            edge, 1, 0, restoreTask, NKikimr::NDataShard::TTableInfo{ 0, userTable }, MakeYdbSchema());
         auto importActorId = runtime->Register(importActor.release());
         runtime->DispatchEvents({}, TDuration::Seconds(1));
 
@@ -307,7 +312,7 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
         UNIT_ASSERT_VALUES_EQUAL(event3->Data->ToString(),
             "key:   [\n    \"foo\",\n    \"bar\",\n    \"baz\",\n    \"foo\",\n    \"bar\",\n    \"baz\"\n  ]\nvalue:   [\n    \"one\",\n    "
             "\"two\",\n    \"three\",\n    \"one\",\n    \"two\",\n    \"three\"\n  ]\n");
-        runtime->Send(new IEventHandle(importActorId, edge, new TEvPrivate::TEvBackupImportRecordBatchResult()));
+        runtime->Send(IEventHandle::Create(importActorId, edge, NActors::NewEvent<TEvPrivate::TEvBackupImportRecordBatchResult>()));
 
         auto event4 = runtime->GrabEdgeEvent<TEvPrivate::TEvBackupImportRecordBatch>(handle);
         UNIT_ASSERT(event4->IsLast);
@@ -327,6 +332,9 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
         runtime->SetLogPriority(NKikimrServices::DATASHARD_BACKUP, NActors::NLog::PRI_DEBUG);
         runtime->SetLogPriority(NKikimrServices::DATASHARD_RESTORE, NActors::NLog::PRI_DEBUG);
         SetupTabletServices(*runtime);
+        // The S3 recipe answers over real HTTP: keep the real waits so replies arrive before
+        // simulated timers exhaust the scheduled-event limit.
+        runtime->SetFastSimulatedTime(false);
         runtime->GetAppData().FeatureFlags.SetEnableExportInParquet(true);
         runtime->GetAppData().FeatureFlags.SetEnableImportInParquet(true);
 
@@ -340,7 +348,8 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
 
         TAutoPtr<IEventHandle> handle;
         runtime->DispatchEvents({}, TDuration::Seconds(1));
-        runtime->Send(new IEventHandle(exporter, edge, new NColumnShard::TEvPrivate::TEvBackupExportRecordBatch(TestRecordBatch3Cols(), true)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch3Cols(), true)));
         auto exportEvent = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
         UNIT_ASSERT(exportEvent->IsFinish);
 
@@ -360,7 +369,7 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
         auto userTable = MakeIntrusiveConst<NDataShard::TUserTable>(ui32(0), restoreTask.GetTableDescription(), ui32(0));
 
         auto importActor = NKikimr::NColumnShard::NBackup::CreateImportDownloader(
-            edge, 0, restoreTask, NKikimr::NDataShard::TTableInfo{ 0, userTable }, MakeYdbSchema3ColsReversed());
+            edge, 1, 0, restoreTask, NKikimr::NDataShard::TTableInfo{ 0, userTable }, MakeYdbSchema3ColsReversed());
         auto importActorId = runtime->Register(importActor.release());
         runtime->DispatchEvents({}, TDuration::Seconds(1));
 
@@ -379,7 +388,7 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
                                                     "col_a:   [\n    \"a1\",\n    \"a2\"\n  ]\n"
                                                     "col_b:   [\n    \"b1\",\n    \"b2\"\n  ]\n");
 
-        runtime->Send(new IEventHandle(importActorId, edge, new TEvPrivate::TEvBackupImportRecordBatchResult()));
+        runtime->Send(IEventHandle::Create(importActorId, edge, NActors::NewEvent<TEvPrivate::TEvBackupImportRecordBatchResult>()));
 
         auto event4 = runtime->GrabEdgeEvent<TEvPrivate::TEvBackupImportRecordBatch>(handle);
         UNIT_ASSERT(event4->IsLast);
@@ -398,6 +407,9 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
 
         TRuntimePtr runtime(new TTestBasicRuntime());
         SetupTabletServices(*runtime);
+        // The S3 recipe answers over real HTTP: keep the real waits so replies arrive before
+        // simulated timers exhaust the scheduled-event limit.
+        runtime->SetFastSimulatedTime(false);
         runtime->GetAppData().FeatureFlags.SetEnableExportInParquet(true);
         runtime->GetAppData().FeatureFlags.SetEnableImportInParquet(true);
 
@@ -411,7 +423,8 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
 
         TAutoPtr<IEventHandle> handle;
         runtime->DispatchEvents({}, TDuration::Seconds(1));
-        runtime->Send(new IEventHandle(exporter, edge, new NColumnShard::TEvPrivate::TEvBackupExportRecordBatch(TestRecordBatch(), true)));
+        runtime->Send(IEventHandle::Create(
+            exporter, edge, NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(TestRecordBatch(), true)));
         auto exported = runtime->GrabEdgeEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatchResult>(handle);
         UNIT_ASSERT(exported->IsFinish);
         runtime->DispatchEvents({}, TDuration::Seconds(5));
@@ -419,7 +432,7 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
         auto restoreTask = MakeRestoreTask(bucketName);
         auto userTable = MakeIntrusiveConst<NDataShard::TUserTable>(ui32(0), restoreTask.GetTableDescription(), ui32(0));
         auto importActor = NKikimr::NColumnShard::NBackup::CreateImportDownloader(
-            edge, 0, restoreTask, NKikimr::NDataShard::TTableInfo{ 0, userTable }, MakeYdbSchema());
+            edge, 1, 0, restoreTask, NKikimr::NDataShard::TTableInfo{ 0, userTable }, MakeYdbSchema());
         auto importActorId = runtime->Register(importActor.release());
         runtime->DispatchEvents({}, TDuration::Seconds(1));
 
@@ -428,7 +441,7 @@ Y_UNIT_TEST_SUITE(AsyncJobs) {
         info.DownloadState.MutableParquet()->SetCommittedRowGroups(1);
         info.DownloadState.MutableParquet()->SetChecksumOffset(100);
         info.DownloadState.SetEncryptedDeserializerState("the state of a decryption");
-        runtime->Send(new IEventHandle(importActorId, edge, new TEvDataShard::TEvStoreS3DownloadInfo(0, info)));
+        runtime->Send(IEventHandle::Create(importActorId, edge, NActors::NewEvent<TEvDataShard::TEvStoreS3DownloadInfo>(0, info)));
 
         const auto stored = runtime->GrabEdgeEvent<TEvDataShard::TEvS3DownloadInfo>(handle);
         UNIT_ASSERT(stored->Info.DataETag);

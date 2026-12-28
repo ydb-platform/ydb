@@ -20,6 +20,9 @@ private:
         return NKikimrTxColumnShard::ETransactionKind::TX_KIND_SCHEMA;
     }
     virtual TConclusionStatus DoInitializeImpl(const TUpdateInitializationContext& context) = 0;
+    virtual TConclusionStatus DoRestore(const TUpdateRestoreContext& context) override final;
+    virtual TConclusionStatus DoRestoreImpl(
+        const TUpdateRestoreContext& context, const TColumnTableInfo::TPtr& alterData) = 0;
 
     bool IsAlterCompression(const TUpdateInitializationContext& context) const {
         for (const auto& alterColumn : context.GetModification()->GetAlterColumnTable().GetAlterSchema().GetAlterColumns()) {
@@ -53,32 +56,32 @@ protected:
 
     std::shared_ptr<TColumnTableInfo> GetTargetTableInfoVerified() const {
         auto result = GetTargetTableInfo();
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY(!!result);
         return result;
     }
 
     template <class T>
     const T& GetTargetEntityAsVerified() const {
         auto resultPtr = dynamic_pointer_cast<T>(GetTargetEntityVerified());
-        AFL_VERIFY(!!resultPtr);
+        YDB_LOG_VERIFY(!!resultPtr);
         return *resultPtr;
     }
 
     std::shared_ptr<ISSEntity> GetTargetEntityVerified() const {
         auto result = GetTargetSSEntity();
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY(!!result);
         return result;
     }
 
-    bool CheckTargetSchema(const TOlapSchema& targetSchema) {
+    TConclusionStatus CheckTargetSchema(const TOlapSchema& targetSchema) {
         if (!AppData()->FeatureFlags.GetEnableSparsedColumns()) {
             for (auto& [_, column] : targetSchema.GetColumns().GetColumns()) {
-                if (column.GetDefaultValue().GetValue() || (column.GetAccessorConstructor().GetClassName() == NKikimr::NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName)) {
-                    return false;
+                if (column.GetAccessorConstructor().GetClassName() == NKikimr::NArrow::NAccessor::TGlobalConst::SparsedDataAccessorName) {
+                    return TConclusionStatus::Fail("schema update error: sparsed columns are disabled");
                 }
             }
         }
-        return true;
+        return TConclusionStatus::Success();
     }
 
 public:

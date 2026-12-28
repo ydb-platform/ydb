@@ -7,6 +7,7 @@
 #include <yt/yql/providers/yt/gateway/lib/query_cache.h>
 #include <yt/yql/providers/yt/gateway/lib/user_files.h>
 
+#include <yt/yql/providers/yt/common/yql_configuration.h>
 #include <yt/yql/providers/yt/common/yql_yt_settings.h>
 #include <yt/yql/providers/yt/gateway/lib/yt_helpers.h>
 #include <yt/yql/providers/yt/lib/url_mapper/yql_yt_url_mapper.h>
@@ -17,6 +18,7 @@
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 
 #include <yt/cpp/mapreduce/interface/common.h>
+#include <yt/cpp/mapreduce/interface/config.h>
 #include <yt/cpp/mapreduce/common/helpers.h>
 #include <library/cpp/yson/node/node.h>
 #include <library/cpp/retry/retry.h>
@@ -75,14 +77,15 @@ protected:
     void FillRichPathForInput(NYT::TRichYPath& path, const TYtPathInfo& pathInfo, const TString& newPath, bool localChainTest) override;
     bool IsLocalChainTest() const override;
 
-    NThreading::TFuture<void> MakeOperationWaiter(const NYT::IOperationPtr& op, const TMaybe<ui32>& publicId) {
+    NThreading::TFuture<void> MakeOperationWaiter(const NYT::IOperationPtr& op, const TMaybe<ui32>& publicId,
+        bool enableProgressDataStatistics) {
         if (const auto& opTracker = Session_->OpTracker_) {
             return opTracker->MakeOperationWaiter(op, publicId, YtServer_, Cluster_, Session_->ProgressWriter_, Session_->StatWriter_,
                 [self = TIntrusivePtr<TExecContextBase>(this)] (NYT::TOperationId opId) {
                     if (self->QueryCacheItem) {
                         self->QueryCacheItem->SetOperationId(opId);
                     }
-                }, false);
+                }, false, enableProgressDataStatistics);
         }
         return NThreading::MakeErrorFuture<void>(std::make_exception_ptr(yexception() << "Cannot run operations in session without operation tracker"));
     }
@@ -268,11 +271,13 @@ public:
             // opFactory factory may contain locked resources. Explicitly wait preparation before destroying it
             op->GetPreparedFuture().GetValueSync();
 
+            const bool enableProgressDataStatistics =
+                self->Options_.Config()->EnableProgressDataStatistics.Get().GetOrElse(DEFAULT_ENABLE_PROGRESS_DATA_STATISTICS);
             NThreading::TFuture<void> res;
             if constexpr (WithState) {
-                res = self->TExecContextBase::MakeOperationWaiter(op, self->Options_.PublicId());
+                res = self->TExecContextBase::MakeOperationWaiter(op, self->Options_.PublicId(), enableProgressDataStatistics);
             } else {
-                res = self->TExecContextBase::MakeOperationWaiter(op, Nothing());
+                res = self->TExecContextBase::MakeOperationWaiter(op, Nothing(), enableProgressDataStatistics);
             }
             return res.Apply([queue = self->Session_->Queue_, unlock = lock.DeferRelease()](const auto& f) {
                 if (f.HasException()) {
@@ -327,7 +332,8 @@ protected:
         if (!testRun && !Hidden && settings->QueryCacheReportProgress.Get().GetOrElse(false)) {
             if constexpr (NPrivate::THasPublicId<TOptions>::value) {
                 if (auto publicId = Options_.PublicId()) {
-                    QueryCacheItem->SetProgressData(Session_->OpTracker_, publicId, Session_->ProgressWriter_, Session_->StatWriter_);
+                    QueryCacheItem->SetProgressData(Session_->OpTracker_, publicId, Session_->ProgressWriter_, Session_->StatWriter_,
+                        settings->EnableProgressDataStatistics.Get().GetOrElse(DEFAULT_ENABLE_PROGRESS_DATA_STATISTICS));
                 }
             }
         }
@@ -335,8 +341,6 @@ protected:
 
 private:
     void ExecPrepareSecureTmpFolder() {
-        YQL_ENSURE(!Session_->OperationOptions_.ProjectSlug, "Secure tmp for projects is not supported yet");
-
         auto secureTmpPath = NYT::AddPathPrefix(
             GetTablesTmpFolder(*Options_.Config(), Cluster_, Session_->UseSecureTmp_, Session_->OperationOptions_),
             NYT::TConfig::Get()->Prefix
@@ -360,6 +364,7 @@ private:
             /*maxTime=*/ TDuration::Max()
         );
 
+        const auto owner = GetSecureTmpOwner(Session_->OperationOptions_);
         bool accessRequested = false;
         bool hasAccess = DoWithRetryOnRetCode<bool>([&]() {
             auto checkReadWrite = [&](const TString& user) {
@@ -369,27 +374,37 @@ private:
             };
 
             YQL_ENSURE(Session_->OperationOptions_.AuthenticatedUser);
-            bool actualUserHasReadWrite = checkReadWrite(*Session_->OperationOptions_.AuthenticatedUser);
-            bool effectiveUserHasReadWrite = *Session_->OperationOptions_.AuthenticatedUser != entry->EffectiveUser
+            const auto& actualUser = *Session_->OperationOptions_.AuthenticatedUser;
+
+            bool ownerHasReadWrite = checkReadWrite(owner);
+            bool actualUserHasReadWrite = owner != actualUser
+                ? checkReadWrite(actualUser)
+                : true;
+            bool effectiveUserHasReadWrite = (entry->EffectiveUser != owner && entry->EffectiveUser != actualUser)
                 ? checkReadWrite(entry->EffectiveUser)
                 : true;
-            if (actualUserHasReadWrite && effectiveUserHasReadWrite) {
+            if (ownerHasReadWrite && actualUserHasReadWrite && effectiveUserHasReadWrite) {
                 YQL_CLOG(INFO, ProviderYt) << "Using secure tmp folder " << secureTmpPath;
                 return true;
             }
 
-            // Actual or effective user doesn't have permissions on secure tmp
+            // Someone doesn't have permissions on secure tmp
             if (!accessRequested) {
                 if constexpr (NPrivate::THasPublicId<TOptions>::value) {
                     SetNodeExecProgress("Waiting for secure temporary folder");
                 }
 
+                const auto accessPeriod = Options_.Config()->_SecureTmpAccessPeriod.Get().GetOrElse(DEFAULT_SECURE_TMP_ACCESS_PERIOD);
                 TVector<NThreading::TFuture<void>> requests;
+                if (!ownerHasReadWrite) {
+                    // For a project's secure tmp, permanent access is never granted, even to the query owner
+                    const auto ownerAccessPeriod = Session_->OperationOptions_.ProjectSlug ? MakeMaybe(accessPeriod) : Nothing();
+                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, owner, ownerAccessPeriod));
+                }
                 if (!actualUserHasReadWrite) {
-                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, *Session_->OperationOptions_.AuthenticatedUser));
+                    requests.push_back(RequestSecureTmpAccess(secureTmpPath, actualUser, accessPeriod));
                 }
                 if (!effectiveUserHasReadWrite) {
-                    auto accessPeriod = Options_.Config()->_SecureTmpTokenUsersAccessPeriod.Get().GetOrElse(DEFAULT_SECURE_TMP_TOKEN_USERS_ACCESS_PERIOD);
                     requests.push_back(RequestSecureTmpAccess(secureTmpPath, entry->EffectiveUser, accessPeriod));
                 }
 

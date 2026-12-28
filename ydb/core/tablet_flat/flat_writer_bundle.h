@@ -25,25 +25,48 @@ namespace NWriter {
             , BlobsChannels(conf.BlobsChannels)
             , ExtraChannel(conf.ExtraChannel)
             , ChannelsShares(conf.ChannelsShares)
-            , Banks(base, conf.Slots)
+        {
+            OwnedBanks.ConstructInPlace(base, conf.Slots);
+            BanksPtr = OwnedBanks.Get();
+            InitBlocks(conf);
+        }
+
+        // Constructor for shared TBanks (multi-output compaction)
+        TBundle(TBanks* sharedBanks, const TConf &conf)
+            : Groups(conf.Groups)
+            , BlobsChannels(conf.BlobsChannels)
+            , ExtraChannel(conf.ExtraChannel)
+            , ChannelsShares(conf.ChannelsShares)
+            , BanksPtr(sharedBanks)
+        {
+            InitBlocks(conf);
+        }
+
+    private:
+        void InitBlocks(const TConf &conf)
         {
             Y_ENSURE(Groups.size() >= 1, "There must be at least one page collection group");
 
             const auto none = NTable::NPage::ECache::None;
             const auto regular = NTable::NPage::ECacheMode::Regular;
 
-            bool V2OnlyMode = conf.WriteBTreeIndexV2 && !conf.WriteBTreeIndexV1;
+            const bool v2Only = conf.WriteBTreeIndexV2 && !conf.WriteBTreeIndexV1;
             Blocks.resize(Groups.size() + 1);
             for (size_t group : xrange(Groups.size())) {
-                Blocks[group].Reset(new TBlocks(this, Groups[group].Channel, Groups[group].Cache,
-                                                Groups[group].CacheMode, Groups[group].MaxBlobSize,
-                                                conf.StickyFlatIndex, false, V2OnlyMode));
+                const auto channel = Groups[group].Channel;
+                Blocks[group].Reset(new TBlocks(
+                    this, channel, conf.PageTableChannel.value_or(channel), Groups[group].Cache, Groups[group].CacheMode,
+                    Groups[group].MaxBlobSize, conf.StickyFlatIndex, /* isOuter */ false, v2Only));
             }
             // Outer Blob Collection is still page-index addressing in V2
-            Blocks[Groups.size()].Reset(new TBlocks(this, conf.OuterChannel, none, regular, Groups[0].MaxBlobSize, conf.StickyFlatIndex, true));
+            Blocks[Groups.size()].Reset(new TBlocks(
+                this, conf.OuterChannel, conf.PageTableChannel.value_or(conf.OuterChannel), none, regular,
+                Groups[0].MaxBlobSize, conf.StickyFlatIndex, /* isOuter */ true, v2Only));
 
             Growth = new NTable::TScreen::TCook;
         }
+
+    public:
 
         TVector<NPageCollection::TGlob> GetBlobsToSave() noexcept
         {
@@ -61,7 +84,7 @@ namespace NWriter {
 
         NPageCollection::TLargeGlobId WriteExtra(TArrayRef<const char> body)
         {
-            return Put(/* data cookieRange */ 1, ExtraChannel, body, Groups[0].MaxBlobSize);
+            return Put(RawCookieRange, ExtraChannel, body, Groups[0].MaxBlobSize);
         }
 
     private:
@@ -90,7 +113,7 @@ namespace NWriter {
         {
             ui8 bestChannel = ChannelsShares.Select(BlobsChannels);
             
-            auto glob = Banks.Data.Do(bestChannel, blob.size());
+            auto glob = BanksPtr->Data.Do(bestChannel, blob.size());
 
             Blobs.emplace_back(glob, std::move(blob));
             Growth->Pass(ref);
@@ -120,9 +143,9 @@ namespace NWriter {
 
         NPageCollection::TCookieAllocator& CookieRange(ui32 cookieRange) override
         {
-            Y_ENSURE(cookieRange == 0 || cookieRange == 1, "Invalid cookieRange requested");
+            Y_ENSURE(cookieRange == PackCookieRange || cookieRange == RawCookieRange, "Invalid cookieRange requested");
 
-            return cookieRange == 0 ? Banks.Meta : Banks.Data;
+            return cookieRange == PackCookieRange ? BanksPtr->Meta : BanksPtr->Data;
         }
 
         void Put(NPageCollection::TGlob&& glob) override
@@ -159,7 +182,8 @@ namespace NWriter {
         const TVector<ui8> BlobsChannels;
         const ui8 ExtraChannel;
         const NUtil::TChannelsShares& ChannelsShares;
-        TBanks Banks;
+        TMaybe<TBanks> OwnedBanks;  // Owned TBanks for single-output mode
+        TBanks* BanksPtr = nullptr;  // Pointer to TBanks (owned or shared)
         TVector<NPageCollection::TGlob> Blobs;
         TVector<THolder<TBlocks>> Blocks;
         TAutoPtr<NTable::TScreen::TCook> Growth;

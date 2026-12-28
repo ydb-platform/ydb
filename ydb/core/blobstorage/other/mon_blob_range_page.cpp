@@ -33,7 +33,7 @@ namespace {
                     << "\r\n"
                     << msg << "\r\n";
 
-                Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom),
+                Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom),
                     0, ev->Cookie);
             };
 
@@ -69,6 +69,9 @@ namespace {
             } else if (to != to.FullID()) {
                 return generateError("Desired blob must be full one");
             }
+            if (from.TabletID() != tabletId || to.TabletID() != tabletId) {
+                return generateError("from and to must match tabletId");
+            }
             if (params.Has("json")) {
                 if (!TryFromString(params.Get("json"), json)) {
                     return generateError("Failed to parse json parameter -- must be an integer");
@@ -79,9 +82,9 @@ namespace {
             }
 
             const ui64 cookie = ++LastCookie;
-            auto query = std::make_unique<TEvBlobStorage::TEvRange>(tabletId, from, to, mustRestoreFirst,
-                TActivationContext::Now() + TDuration::Seconds(10), true);
-            SendToBSProxy(SelfId(), groupId, query.release(), cookie);
+            SendToBSProxy(SelfId(), groupId,
+                NActors::NewEvent<TEvBlobStorage::TEvRange>(tabletId, from, to, mustRestoreFirst,
+                    TActivationContext::Now() + TDuration::Seconds(10), true), cookie);
             RequestsInFlight[cookie] = {ev->Sender, ev->Cookie, ev->Get()->SubRequestId, json};
         }
 
@@ -177,7 +180,7 @@ namespace {
                 }
             }
 
-            Send(sender, new NMon::TEvHttpInfoRes(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
+            Send(sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
             RequestsInFlight.erase(it);
         }
 

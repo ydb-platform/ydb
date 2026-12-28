@@ -22,6 +22,9 @@ template <> struct is_builtin_deserializable<SIMDJSON_IMPLEMENTATION::ondemand::
 template <> struct is_builtin_deserializable<SIMDJSON_IMPLEMENTATION::ondemand::value> : std::true_type {};
 template <> struct is_builtin_deserializable<SIMDJSON_IMPLEMENTATION::ondemand::raw_json_string> : std::true_type {};
 template <> struct is_builtin_deserializable<std::string_view> : std::true_type {};
+#if SIMDJSON_SUPPORTS_CHAR8_T
+template <> struct is_builtin_deserializable<std::u8string_view> : std::true_type {};
+#endif // SIMDJSON_SUPPORTS_CHAR8_T
 
 template <typename T>
 concept is_builtin_deserializable_v = is_builtin_deserializable<T>::value;
@@ -38,6 +41,10 @@ concept nothrow_custom_deserializable = nothrow_tag_invocable<deserialize_tag, V
 // built-in types are noexcept and if an error happens, the value simply gets ignored and the error is returned.
 template <typename T, typename ValT = SIMDJSON_IMPLEMENTATION::ondemand::value>
 concept nothrow_deserializable = nothrow_custom_deserializable<T, ValT> || is_builtin_deserializable_v<T>;
+
+// True iff get<T>() on ValT cannot throw: no custom tag_invoke, or that tag_invoke is noexcept.
+template <typename T, typename ValT = SIMDJSON_IMPLEMENTATION::ondemand::value>
+concept nothrow_gettable = !custom_deserializable<T, ValT> || nothrow_custom_deserializable<T, ValT>;
 
 /// Deserialize Tag
 inline constexpr struct deserialize_tag {

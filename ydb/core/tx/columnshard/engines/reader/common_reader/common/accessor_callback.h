@@ -24,7 +24,7 @@ public:
     private:
         const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> Manager;
         const std::shared_ptr<TDataAccessorsRequest> Request;
-        const NReader::NCommon::TFetchingScriptCursor Step;
+        NReader::NCommon::TFetchingScriptCursor Step;
 
     public:
         TStartJob(const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& manager, std::shared_ptr<TDataAccessorsRequest>&& request,
@@ -33,14 +33,14 @@ public:
             , Request(std::move(request))
             , Step(step)
         {
-            AFL_VERIFY(Manager);
-            AFL_VERIFY(Request);
+            YDB_LOG_VERIFY(Manager);
+            YDB_LOG_VERIFY(Request);
         }
 
         virtual void Start(std::unique_ptr<TDataSourceLease> sourceLease) override;
     };
 
-    TPortionAccessorFetchingSubscriber(const NReader::NCommon::TFetchingScriptCursor& step, std::unique_ptr<TDataSourceLease> sourceLease);
+    TPortionAccessorFetchingSubscriber(NReader::NCommon::TFetchingScriptCursor&& step, std::unique_ptr<TDataSourceLease> sourceLease);
 };
 
 }   // namespace NKikimr::NOlap::NReader::NCommon

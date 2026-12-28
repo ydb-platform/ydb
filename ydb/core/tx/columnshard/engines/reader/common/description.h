@@ -44,7 +44,8 @@ inline NKikimrKqp::TEvKqpScanCursor::ESourcesSorting SourcesSortingToProto(const
         case ESourcesSorting::LastPkDesc:
             return NKikimrKqp::TEvKqpScanCursor::LAST_PK_DESC;
     }
-    AFL_VERIFY(false)("sources_sorting", (ui64)sorting);
+    YDB_LOG_VERIFY(false,
+        {"sourcesSorting", (ui64)sorting});
     return NKikimrKqp::TEvKqpScanCursor::SOURCE_ID_ASC;
 }
 
@@ -112,7 +113,9 @@ private:
                         break;
                 }
         }
-        AFL_VERIFY(false)("request_sorting", (ui64)RequestSorting)("reader_class", (ui64)ReaderClass);
+        YDB_LOG_VERIFY(false,
+            {"requestSorting", (ui64)RequestSorting},
+            {"readerClass", (ui64)ReaderClass});
         return ESourcesSorting::SourceIdAsc;
     }
 
@@ -120,7 +123,6 @@ public:
     ui64 TxId = 0;
     ui64 ScanId = 0;
     std::optional<ui64> LockId;
-    std::optional<ui32> LockNodeId;
     std::optional<NKikimrDataEvents::ELockMode> LockMode;
     std::shared_ptr<NOlap::TPKRangesFilter> PKRangesFilter;
     NYql::NDqProto::EDqStatsMode StatsMode = NYql::NDqProto::EDqStatsMode::DQ_STATS_MODE_NONE;
@@ -132,7 +134,7 @@ public:
     std::optional<THashSet<TInsertWriteId>> ownPortions;
 
     bool NeedDuplicateFiltering() const {
-        AFL_VERIFY(TableMetadataAccessor);
+        YDB_LOG_VERIFY(TableMetadataAccessor);
         return DeduplicationEnabled && TableMetadataAccessor->NeedDuplicateFiltering();
     }
 
@@ -142,7 +144,7 @@ public:
             return TStringBuilder() << "scan:" << TxId << ":" << ScanId;
         } else {
             // internal scan
-            AFL_VERIFY(!ScanIdentifier.empty());
+            YDB_LOG_VERIFY(!ScanIdentifier.empty());
             return TStringBuilder() << "scan:" << GetScanIdentifier();
         }
     }
@@ -151,19 +153,18 @@ public:
     std::vector<ui32> ColumnIds;
 
     const std::shared_ptr<IScanCursor>& GetScanCursorVerified() const {
-        AFL_VERIFY(ScanCursor);
+        YDB_LOG_VERIFY(ScanCursor);
         return *ScanCursor;
     }
 
     void SetScanCursor(const std::shared_ptr<IScanCursor>& cursor) {
-        AFL_VERIFY(!ScanCursor);
+        YDB_LOG_VERIFY(!ScanCursor);
         ScanCursor = cursor;
     }
 
-    void SetLock(std::optional<ui64> lockId, std::optional<ui32> lockNodeId, std::optional<NKikimrDataEvents::ELockMode> lockMode,
-        const NColumnShard::TLockFeatures* lock, const bool readOnlyConflicts) {
+    void SetLock(std::optional<ui64> lockId, std::optional<NKikimrDataEvents::ELockMode> lockMode, const NColumnShard::TLockFeatures* lock,
+        const bool readOnlyConflicts) {
         LockId = lockId;
-        LockNodeId = lockNodeId;
         LockMode = lockMode;
         auto snapshotIsolation =
             lockId.has_value() && lockMode.value_or(NKikimrDataEvents::OPTIMISTIC) == NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION;
@@ -183,10 +184,10 @@ public:
         }
 
         // we want to read something, don't we?
-        AFL_VERIFY(readNonconflictingPortions || readConflictingPortions);
+        YDB_LOG_VERIFY(readNonconflictingPortions || readConflictingPortions);
         // we do not have cases (at the moment) when we need to read only conflicts for a scan with no transaction
         if (!LockId.has_value()) {
-            AFL_VERIFY(!readOnlyConflicts);
+            YDB_LOG_VERIFY(!readOnlyConflicts);
         }
     }
 
@@ -204,7 +205,7 @@ public:
         , TabletId(tabletId)
         , PKRangesFilter(std::make_shared<TPKRangesFilter>(TPKRangesFilter::BuildEmpty()))
     {
-        AFL_VERIFY(TableMetadataAccessor);
+        YDB_LOG_VERIFY(TableMetadataAccessor);
     }
 
     void SetProgram(TProgramContainer&& value) {

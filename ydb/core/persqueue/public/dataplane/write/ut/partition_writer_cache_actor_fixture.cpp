@@ -65,8 +65,10 @@ TActorId TPartitionWriterCacheActorFixture::CreatePartitionWriterCacheActor(cons
     NPQ::TPartitionWriterOpts options;
     options.WithDeduplication(params.WithDeduplication);
     options.WithDatabase(params.Database);
+    options.WithTopicPath(params.TopicPath);
     options.WithExpectedGeneration(params.Generation);
     options.WithSourceId(params.SourceId);
+    options.WithWriteSessionQuotaWaitTime(params.WriteSessionQuotaWaitTime);
 
     TActorId actorId = Ctx->Runtime->Register(NPQ::CreatePartitionWriterCacheActor(
         Ctx->Edge,
@@ -114,6 +116,9 @@ void TPartitionWriterCacheActorFixture::SetupEventObserver()
             }
         } else if (auto event = ev->CastAsLocal<NKqp::TEvKqp::TEvQueryRequest>(); event) {
             if (event->GetAction() == NKikimrKqp::QUERY_ACTION_TOPIC) {
+                const auto& request = event->Record.GetRequest();
+                KqpTopicPaths[MakeTxId(request.GetSessionId(), request.GetTxControl().tx_id())] =
+                    request.GetTopicOperations().GetTopics(0).path();
                 //
                 // If a request comes from TPartitionWriter, then we emulate the response from KQP.
                 // TPartitionWriter only needs a couple of fields
@@ -137,12 +142,12 @@ void TPartitionWriterCacheActorFixture::SendTxWriteRequest(const TActorId& recip
                                                            const TSendTxWriteRequestParams& params)
 {
     auto write =
-        std::make_unique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(params.SessionId, params.TxId,
+        NActors::MakeEventUnique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(params.SessionId, params.TxId,
                                                                      MakeHolder<NPQ::TEvPartitionWriter::TEvWriteRequest>(params.Cookie));
     auto* w = write->Request->Record.MutablePartitionRequest()->AddCmdWrite();
     Y_UNUSED(w);
 
-    Ctx->Runtime->Send(new IEventHandle(
+    Ctx->Runtime->Send(IEventHandle::Create(
         recipient,
         Ctx->Edge,
         write.release(),

@@ -69,6 +69,9 @@ public:
         AddHandler(0, &TCoFlatMapBase::Match, HNDL(DirectRowInFlatMap));
         AddHandler(0, &TCoUnorderedBase::Match, HNDL(Unordered));
         AddHandler(0, &TCoAggregate::Match, HNDL(CountAggregate));
+        if (State_->Configuration->EnableHasItemsOverRead.Get().GetOrElse(false)) {
+            AddHandler(0, &TCoHasItems::Match, HNDL(HasItemsOverRead));
+        }
         AddHandler(0, &TYtReadTable::Match, HNDL(TrimQlFilters));
         AddHandler(0, &TYtReadTable::Match, HNDL(ZeroSampleToZeroLimit));
         AddHandler(0, &TCoMatchRecognize::Match, HNDL(MatchRecognize));
@@ -479,10 +482,9 @@ protected:
                     mergeOut.RowSpec->SetConstraints(path.Ref().GetConstraintSet());
 
                     TSet<TStringBuf> columnSet(effectiveColumns.begin(), effectiveColumns.end());
-                    if (mergeOut.RowSpec->HasAuxColumns()) {
-                        for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                            columnSet.insert(item.first);
-                        }
+                    const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                    for (const auto& item : auxColumns) {
+                        columnSet.insert(item.first);
                     }
                     TExprBase newColumns = Build<TCoVoid>(ctx, path.Pos()).Done();
                     if (keepColumns) {
@@ -527,10 +529,9 @@ protected:
                     mergeOut.RowSpec->SetConstraints(path.Ref().GetConstraintSet());
 
                     TSet<TStringBuf> columnSet(effectiveColumns.begin(), effectiveColumns.end());
-                    if (mergeOut.RowSpec->HasAuxColumns()) {
-                        for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                            columnSet.insert(item.first);
-                        }
+                    const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                    for (const auto& item : auxColumns) {
+                        columnSet.insert(item.first);
                     }
 
                     hasNewPath = true;
@@ -1071,7 +1072,7 @@ protected:
 
     TMaybeNode<TExprBase> ReplaceEmptyOpWithTouch(TExprBase node, TExprContext& ctx) const {
         auto op = node.Cast<TYtTransientOpBase>();
-        if (op.Ref().StartsExecution() || op.Input().Size() != 1) {
+        if (op.Maybe<TYtPersist>() || op.Ref().StartsExecution() || op.Input().Size() != 1) {
             return node;
         }
 
@@ -2062,6 +2063,37 @@ protected:
         }
 
         return node;
+    }
+
+    TMaybeNode<TExprBase> HasItemsOverRead(TExprBase node, TExprContext& ctx) const {
+        // Resolve bounded presence checks before a shared read becomes a separate YT operation.
+        auto take = node.Cast<TCoHasItems>().List().Maybe<TCoTake>();
+        if (!take || !take.Cast().Count().Maybe<TCoUint64>() || take.Cast().Count().Ref().Head().Content() != "1" || node.Ref().HasSideEffects()) {
+            return node;
+        }
+        auto list = take.Cast().Input();
+        TExprNode::TPtr projection;
+        while (list.Maybe<TCoExtractMembers>() || list.Maybe<TCoUnorderedBase>() ||
+               (list.Maybe<TCoFlatMapBase>() && IsRenameFlatMap(list.Cast<TCoFlatMapBase>(), projection))) {
+            list = TExprBase(list.Ref().HeadPtr());
+        }
+        auto read = list.Maybe<TCoRight>().Input().Maybe<TYtReadTable>();
+        if (!read || read.Cast().Input().Size() != 1) {
+            return node;
+        }
+        auto section = read.Cast().Input().Item(0);
+        if (section.Settings().Size() || section.Paths().Size() != 1) {
+            return node;
+        }
+        auto path = section.Paths().Item(0);
+        if (!path.Table().Maybe<TYtTable>() || !path.Ranges().Maybe<TCoVoid>() || !path.QLFilter().Maybe<TCoVoid>()) {
+            return node;
+        }
+        auto info = TYtTableBaseInfo::Parse(path.Table());
+        if (!info->Stat || !info->Meta || info->Meta->IsDynamic || info->Meta->HasRLS) {
+            return node;
+        }
+        return KeepWorld(MakeBool(node.Pos(), info->Stat->RecordsCount != 0, ctx), node.Ref(), ctx, *State_->Types);
     }
 
     TMaybeNode<TExprBase> TakeOrSkip(TExprBase node, TExprContext& ctx) const {

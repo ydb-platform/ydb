@@ -181,6 +181,11 @@ public:
             return result;
         }
 
+        if (!CheckMaxTiers(settings.GetSchemeLimits(), parentPath.DomainInfo()->GetSchemeLimits(), errStr)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
+
         if (settings.HasTablesMetricsLevel()
             && !CheckTablesMetricsLevel(settings.GetTablesMetricsLevel(), /* isRootDomain */ false, errStr)
         ) {
@@ -199,6 +204,12 @@ public:
         newNode->UserAttrs->AlterData = userAttrs;
         newNode->DirAlterVersion = 1;
 
+        // Undo-safety contract: the first direct DB write follows — from here
+        // on this Propose is undo-unsafe. Single-part suboperation only
+        // (enforced at ignite time in ProcessOperationParts): a failed propose
+        // aborts the whole transaction and the txc rolls everything back.
+        // All validations MUST stay above this line — a SetError/return after
+        // it would leave unreverted memory changes.
         NIceDb::TNiceDb db(context.GetDB());
 
         context.SS->ApplyAndPersistUserAttrs(db, newNode->PathId);

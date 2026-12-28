@@ -79,7 +79,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
     TVector<TReplicaGroup> ReplicaGroups;
 
     TMap<TActorId, TEvStateStorage::TBoardInfoEntry> Info;
-    THashMap<TActorId, THashSet<ui32>> InfoReplicas;
+    THashMap<TActorId, THashSet<ui64>> InfoReplicas;
 
     const TDuration& GetCurrentDelay(TReplica& replica) {
         if (replica.CurrentDelay == TDuration::Zero()) {
@@ -108,6 +108,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
     };
 
     TVector<TStats> Stats;
+    bool CollectingReplies = false;
 
     bool CheckConfigVersion(const TActorId &sender, const auto *msg) {
         ui64 msgGeneration = msg->Record.GetClusterStateGeneration();
@@ -119,7 +120,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 {"clusterStateGuid", ClusterStateGuid},
                 {"msgGuid", msgGuid});
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), msgGeneration, msgGuid));
+                NActors::NewEvent<NStorage::TEvNodeWardenNotifyConfigMismatch>(sender.NodeId(), msgGeneration, msgGuid));
             NotAvailable();
             return false;
         }
@@ -138,7 +139,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                     Send(replica.Replica, new TEvStateStorage::TEvReplicaBoardUnsubscribe(ClusterStateGeneration, ClusterStateGuid));
                 }
                 if (replica.Replica.NodeId() != SelfId().NodeId()) {
-                    Send(TActivationContext::InterconnectProxy(replica.Replica.NodeId()), new TEvents::TEvUnsubscribe());
+                    Send(TActivationContext::InterconnectProxy(replica.Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
                 }
             }
         TActor::PassAway();
@@ -146,11 +147,11 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
 
     void NotAvailable() {
         if (CurrentStateFunc() != &TThis::StateSubscribe) {
-            Send(Owner, new TEvStateStorage::TEvBoardInfo(
+            Send(Owner, NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(
                 TEvStateStorage::TEvBoardInfo::EStatus::NotAvailable, Path), 0, Cookie);
         } else {
             Send(Owner,
-                new TEvStateStorage::TEvBoardInfoUpdate(
+                NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
                     TEvStateStorage::TEvBoardInfo::EStatus::NotAvailable, Path
                 ), 0, Cookie
             );
@@ -190,12 +191,19 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
         return false;
     }
 
-    void CheckCompletion() {
+    void CheckCompletion(bool collectionTimedOut = false) {
         if (CurrentStateFunc() != &TThis::StateSubscribe) {
             if ((!Subscriber && AnyGroupStatsHasInfo()) ||
                     (Subscriber && AllStatsHasAndHasNoInfo())) {
-                auto reply = MakeHolder<TEvStateStorage::TEvBoardInfo>(
-                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+                if (Mode == EBoardLookupMode::SecondWithAllReplies && !AllStatsReplied() && !collectionTimedOut) {
+                    if (!CollectingReplies) {
+                        CollectingReplies = true;
+                        Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
+                    }
+                    return;
+                }
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->InfoEntries = std::move(Info);
                 Send(Owner, std::move(reply), 0, Cookie);
                 if (Subscriber) {
@@ -206,7 +214,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             }
 
             if (!Subscriber) {
-                if (AllStatsReplied()) {
+                if (AllStatsReplied() || collectionTimedOut) {
                     return NotAvailable();
                 }
             } else {
@@ -221,6 +229,10 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
         }
     }
 
+    void FinishCollectingReplies() {
+        CheckCompletion(true);
+    }
+
     void Handle(TEvStateStorage::TEvResolveReplicasList::TPtr &ev) {
         auto *msg = ev->Get();
 
@@ -232,13 +244,14 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
         ClusterStateGuid = msg->ClusterStateGuid;
         ReplicaGroups.clear();
         Stats.clear();
-        Stats.resize(msg->ReplicaGroups.size());
-        ReplicaGroups.resize(msg->ReplicaGroups.size());
-        for (ui32 replicaGroupIdx : xrange(msg->ReplicaGroups.size())) {
-            const auto &msgReplicaGroups = msg->ReplicaGroups[replicaGroupIdx];
+        Stats.reserve(msg->ReplicaGroups.size());
+        ReplicaGroups.reserve(msg->ReplicaGroups.size());
+        for (const auto &msgReplicaGroups : msg->ReplicaGroups) {
             if (msgReplicaGroups.WriteOnly || msgReplicaGroups.State == ERingGroupState::DISCONNECTED)
                 continue;
-            auto &replicaGroups = ReplicaGroups[replicaGroupIdx];
+            const ui32 replicaGroupIdx = ReplicaGroups.size();
+            auto &replicaGroups = ReplicaGroups.emplace_back();
+            Stats.emplace_back();
             replicaGroups.Replicas.resize(msgReplicaGroups.Replicas.size());
             for (auto idx : xrange(msgReplicaGroups.Replicas.size())) {
                 const TActorId &msgReplica = msgReplicaGroups.Replicas[idx];
@@ -255,6 +268,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 replicaGroups.WaitForReplicasToSuccess = 1;
                 break;
             case EBoardLookupMode::Second:
+            case EBoardLookupMode::SecondWithAllReplies:
             case EBoardLookupMode::SecondNonEmptyDoubleTime:
                 replicaGroups.WaitForReplicasToSuccess = Min<ui32>(2, msgReplicaGroups.Replicas.size());
                 break;
@@ -271,6 +285,10 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 {"groupIdx", replicaGroupIdx},
                 {"group", replicaGroups.ToString()},
                 {"path", Path});
+        }
+        if (ReplicaGroups.empty()) {
+            YDB_LOG_ERROR("Lookup without readable statestorage board replicas");
+            return NotAvailable();
         }
         Become(&TThis::StateLookup);
     }
@@ -294,14 +312,14 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
         const TActorId oid = ActorIdFromProto(info.GetOwner());
 
         auto& replicas = InfoReplicas[oid];
+        const ui64 replicaId = EncodeCookie(groupIdx, idx, 0);
         if (info.GetDropped()) {
-            replicas.erase(idx);
+            replicas.erase(replicaId);
             replica.Infos.erase(oid);
         } else {
-            replicas.insert(idx);
+            replicas.insert(replicaId);
             replica.Infos.insert(oid);
         }
-
         if (CurrentStateFunc() == &TThis::StateSubscribe) {
             std::optional<TEvStateStorage::TBoardInfoEntry> update;
             if (info.GetDropped()) {
@@ -312,15 +330,16 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 Info.erase(oid);
                 update = { "", true };
             } else {
-                auto& currentInfo = Info[oid];
-                if (currentInfo.Payload != info.GetPayload()) {
+                const auto [it, inserted] = Info.try_emplace(oid);
+                auto& currentInfo = it->second;
+                if (inserted || currentInfo.Payload != info.GetPayload()) {
                     currentInfo.Payload = info.GetPayload();
                     update = { info.GetPayload(), false };
                 }
             }
             if (update.has_value()) {
-                auto reply = MakeHolder<TEvStateStorage::TEvBoardInfoUpdate>(
-                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->Updates = { { oid, std::move(update.value()) } };
                 Send(Owner, std::move(reply), 0, Cookie);
             }
@@ -380,21 +399,22 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             for (const auto &x : record.GetInfo()) {
                 const TActorId oid = ActorIdFromProto(x.GetOwner());
 
-                auto& currentInfo = Info[oid];
-                if (currentInfo.Payload != x.GetPayload()) {
+                const auto [it, inserted] = Info.try_emplace(oid);
+                auto& currentInfo = it->second;
+                if (inserted || currentInfo.Payload != x.GetPayload()) {
                     currentInfo.Payload = x.GetPayload();
                     if (isStateSubscribe) {
                         updates[oid] = {x.GetPayload(), false};
                     }
                 }
 
-                InfoReplicas[oid].insert(idx);
+                InfoReplicas[oid].insert(EncodeCookie(groupIdx, idx, 0));
                 replica.Infos.insert(oid);
             }
 
             if (isStateSubscribe && !updates.empty()) {
-                auto reply = MakeHolder<TEvStateStorage::TEvBoardInfoUpdate>(
-                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->Updates = std::move(updates);
                 Send(Owner, std::move(reply), 0, Cookie);
             }
@@ -466,6 +486,8 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
 
         ClearInfosByReplica(groupIdx, idx);
         replica.Infos.clear();
+        // the replica may get back without the node disconnecting, so the subscription keeps trying it
+        ReconnectReplica(groupIdx, idx);
         CheckCompletion();
     }
 
@@ -497,6 +519,8 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
         ClearInfosByReplica(groupIdx, idx);
         replica.Infos.clear();
 
+        // the replica actor may be registered later on a node that stays connected, so try it again
+        ReconnectReplica(groupIdx, idx);
         CheckCompletion();
     }
 
@@ -514,7 +538,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
         if (now - replica.LastReconnectAt < GetCurrentDelay(replica)) {
             auto at = replica.LastReconnectAt + GetReconnectDelayForReplica(replica);
             replica.IsScheduled = true;
-            Schedule(at - now, new TEvPrivate::TEvReconnectReplicas(groupIdx, replicaIdx));
+            Schedule(at - now, NActors::NewEvent<TEvPrivate::TEvReconnectReplicas>(groupIdx, replicaIdx));
             return;
         }
         if (!fromReconnect) {
@@ -522,7 +546,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             delay *= AppData()->RandomProvider->Uniform(10, 200);
             delay /= 100;
             replica.IsScheduled = true;
-            Schedule(delay, new TEvPrivate::TEvReconnectReplicas(groupIdx, replicaIdx));
+            Schedule(delay, NActors::NewEvent<TEvPrivate::TEvReconnectReplicas>(groupIdx, replicaIdx));
             return;
         }
 
@@ -565,7 +589,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             if (infoReplicasIt == InfoReplicas.end()) {
                 continue;
             }
-            infoReplicasIt->second.erase(replicaIdx);
+            infoReplicasIt->second.erase(EncodeCookie(groupIdx, replicaIdx, 0));
             if (infoReplicasIt->second.empty()) {
                 if (isStateSubscribe) {
                     auto& update = updates[infoId];
@@ -576,8 +600,8 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             }
         }
         if (isStateSubscribe && !updates.empty()) {
-            auto reply = MakeHolder<TEvStateStorage::TEvBoardInfoUpdate>(
-                TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+            auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
             reply->Updates = std::move(updates);
             Send(Owner, std::move(reply), 0, Cookie);
         }
@@ -601,7 +625,7 @@ public:
 
     void Bootstrap() {
         const TActorId proxyId = MakeStateStorageProxyID();
-        Send(proxyId, new TEvStateStorage::TEvResolveBoard(Path, Subscriber), IEventHandle::FlagTrackDelivery);
+        Send(proxyId, NActors::NewEvent<TEvStateStorage::TEvResolveBoard>(Path, Subscriber), IEventHandle::FlagTrackDelivery);
         Become(&TThis::StateResolve);
     }
 
@@ -615,6 +639,7 @@ public:
 
     STATEFN(StateLookup) {
         switch (ev->GetTypeRewrite()) {
+            cFunc(TEvents::TEvWakeup::EventType, FinishCollectingReplies);
             hFunc(TEvStateStorage::TEvReplicaBoardInfo, Handle);
             hFunc(TEvStateStorage::TEvReplicaBoardInfoUpdate, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);

@@ -59,6 +59,8 @@ private:
     YDB_READONLY_DEF(std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>, DataAccessorsManager);
     YDB_READONLY_DEF(std::shared_ptr<NColumnFetching::TColumnDataManager>, ColumnDataManager);
     const NColumnShard::TConcreteScanCounters Counters;
+    // Only the scan actor merges completed work that produced no batch of its own.
+    std::optional<NColumnShard::TScanStats> PendingStats;
     TReadMetadataBase::TConstPtr ReadMetadata;
     NResourceBroker::NSubscribe::TTaskContext ResourcesTaskContext;
     const ui64 ScanId;
@@ -73,7 +75,7 @@ private:
 
 public:
     const NArrow::NSSA::IColumnResolver* GetResolver() const {
-        AFL_VERIFY(!!Resolver);
+        YDB_LOG_VERIFY(!!Resolver);
         return Resolver.get();
     }
 
@@ -84,7 +86,7 @@ public:
     template <class T>
     std::shared_ptr<const T> GetReadMetadataPtrVerifiedAs() const {
         auto result = dynamic_pointer_cast<const T>(ReadMetadata);
-        AFL_VERIFY(result);
+        YDB_LOG_VERIFY(result);
         return result;
     }
 
@@ -147,6 +149,9 @@ public:
         return Counters;
     }
 
+    void AddPendingStats(NColumnShard::TScanStats&& stats);
+    std::optional<NColumnShard::TScanStats> ExtractPendingStats();
+
     const NResourceBroker::NSubscribe::TTaskContext& GetResourcesTaskContext() const {
         return ResourcesTaskContext;
     }
@@ -180,7 +185,7 @@ public:
     virtual ~IDataReader() = default;
 
     TConclusionStatus Start() {
-        AFL_VERIFY(!Started);
+        YDB_LOG_VERIFY(!Started);
         Started = true;
         return DoStart();
     }

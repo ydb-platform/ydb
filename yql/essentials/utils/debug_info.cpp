@@ -2,8 +2,6 @@
 
 #include <util/system/thread.h>
 #include <util/system/tls.h>
-#include <util/stream/file.h>
-#include <util/generic/string.h>
 
 #include <cstring>
 
@@ -32,17 +30,6 @@ void SetCurrentOperationId(const char* operationId) {
         threadName = operationId;
     }
     TThread::SetCurrentThreadName(threadName);
-}
-
-long GetRunnigThreadsCount() {
-    TString procStat = TFileInput("/proc/self/stat").ReadAll();
-    long num_threads = -2; // Number of threads in this process (since Linux 2.6)
-
-    int n = sscanf(procStat.data(),
-                   "%*d %*s %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld",
-                   &num_threads);
-
-    return n == 1 ? num_threads : -2;
 }
 
 } // namespace NYql

@@ -1,15 +1,19 @@
 #pragma once
 
 #include "yql_kikimr_gateway.h"
-#include <ydb/core/external_sources/external_source_factory.h>
 
 namespace NYql {
 
-using TLoadExternalTableMetadata = std::function<NThreading::TFuture<IKikimrGateway::TTableMetadataResult>(const TString&, bool)>;
+struct TExternalTableValidationResult : IKikimrGateway::TGenericResult {
+    NKikimrSchemeOp::TApplyIf Guard;
+};
 
-NThreading::TFuture<IKikimrGateway::TGenericResult> ValidateExternalTable(
-    const TString& table, const TString& dataSource, const TString& location, bool existingOk,
-    const NKikimr::NExternalSource::IExternalSourceFactory::TPtr& factory,
-    const TLoadExternalTableMetadata& loadMetadata);
+using TLoadExternalTableMetadata = std::function<NThreading::TFuture<IKikimrGateway::TTableMetadataResult>(
+    const TString&, const IKikimrGateway::TLoadTableMetadataSettings&)>;
+
+NThreading::TFuture<TExternalTableValidationResult> ValidateExternalTable(
+    TString ifNotExistsPath, TString dataSource, TString location, TString partitionedBy,
+    NKikimr::NExternalSource::IExternalSourceFactory::TPtr factory, TLoadExternalTableMetadata loadMetadata,
+    NKikimr::NExternalSource::TValidationContext context);
 
 } // namespace NYql

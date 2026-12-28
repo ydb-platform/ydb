@@ -1,5 +1,7 @@
 #include "v2_event_serializer.h"
 
+#include "event_destructor.h"
+
 #include <ydb/library/actors/util/datetime.h>
 #include <ydb/library/actors/util/rope.h>
 #include <ydb/library/actors/protos/interconnect.pb.h>
@@ -36,9 +38,10 @@ namespace NActors {
         return TRcBuf::Uninitialized(size, headroom, tailroom);
     }
 
-    TEventSerializer::TEventSerializer(bool checksumming, bool useExternalDataChannel)
+    TEventSerializer::TEventSerializer(bool checksumming, bool useExternalDataChannel, bool trackXdcSendCredit)
         : Checksumming(checksumming)
         , UseExternalDataChannel(useExternalDataChannel)
+        , TrackXdcSendCredit(trackXdcSendCredit)
     {}
 
     void TEventSerializer::Push(std::unique_ptr<IEventHandle> ev) {
@@ -81,6 +84,11 @@ namespace NActors {
 
     size_t TEventSerializer::ProduceOutputStream(TRcBuf& buffer, std::vector<TContiguousSpan> *out,
             TRcBuf *xdcBuffer, std::vector<TContiguousSpan> *xdcOut, size_t maxMainBytes, size_t maxXdcBytes) {
+        // The system queue is served first. Give its next indivisible chunk enough main credit
+        // to send a ping even when payload fills the window.
+        if (HasOutOfBandTraffic()) {
+            maxMainBytes = Max(maxMainBytes, sizeof(TChunkHeader) + SystemChannelQueue.SystemRequests.front().size());
+        }
         const size_t maxTotalBytes = maxMainBytes > Max<size_t>() - maxXdcBytes
             ? Max<size_t>() : maxMainBytes + maxXdcBytes;
         return ProduceOutputStream(buffer, out, xdcBuffer, xdcOut, maxMainBytes, maxXdcBytes, maxTotalBytes);
@@ -186,15 +194,14 @@ namespace NActors {
         return totalBytesProduced;
     }
 
-    void TEventSerializer::CommitProducedBytes(size_t numMainBytes, size_t numXdcBytes,
-            std::vector<ui64> *eventToWireTime,
-            std::vector<std::unique_ptr<IEventBase>> *events,
-            std::vector<TIntrusivePtr<TEventSerializedData>> *buffers) {
+    size_t TEventSerializer::CommitProducedBytes(size_t numMainBytes, size_t numXdcBytes,
+            std::vector<ui64> *eventToWireTime, IEventDestructor* eventDestructor) {
         CumulativeCommittedMain += numMainBytes;
         CumulativeCommittedXdc += numXdcBytes;
         Y_ABORT_UNLESS(CumulativeCommittedMain <= CumulativeProducedMain);
         Y_ABORT_UNLESS(CumulativeCommittedXdc <= CumulativeProducedXdc);
 
+        size_t bytes = 0;
         const ui64 timestamp = GetCycleCountFast();
         while (!RefcountItems.empty()
                 && RefcountItems.front().MainEndOffset <= CumulativeCommittedMain
@@ -204,14 +211,18 @@ namespace NActors {
                 eventToWireTime->push_back(timestamp - front.EventReceivedTimestamp);
             }
             NumBytesInScratchBuffers -= front.ScratchBytesUsed;
-            if (events && front.Event) {
-                events->push_back(std::move(front.Event));
+            if (front.Event) {
+                bytes += front.Event->CalculateSerializedSizeCached();
             }
-            if (buffers && front.Buffer) {
-                buffers->push_back(std::move(front.Buffer));
+            if (front.Buffer) {
+                bytes += front.Buffer->GetSize();
+            }
+            if (eventDestructor && (front.Event || front.Buffer)) {
+                eventDestructor->DestroyEvent(std::move(front.Event), std::move(front.Buffer));
             }
             RefcountItems.pop_front();
         }
+        return bytes;
     }
 
     void TEventSerializer::IssueMainBytes(ui64 mainEndOffset) {
@@ -644,7 +655,7 @@ namespace NActors {
                 }
             }
 
-            if (header && header->GetType() == TChunkHeader::kXdcPush) {
+            if (TrackXdcSendCredit && header && header->GetType() == TChunkHeader::kXdcPush) {
                 Y_ABORT_UNLESS(CumulativeProducedMain);
                 Y_ABORT_UNLESS(CumulativeProducedXdc);
                 Y_ABORT_UNLESS(MainXdcCheckpoints.empty()
@@ -669,6 +680,17 @@ namespace NActors {
         : PeerScopeId(peerScopeId)
     {}
 
+    TEventDeserializer::TPerChannelQueue& TEventDeserializer::GetExistingQueue(ui16 channel) {
+        if (channel < NumDefaultChannels) {
+            return PerChannelQueue[channel];
+        }
+        const auto it = PerChannelQueueMap.find(channel);
+        if (it == PerChannelQueueMap.end()) {
+            throw TExEventFormatError();
+        }
+        return it->second;
+    }
+
     TEventDeserializer::TPendingEvent& TEventDeserializer::CurrentEvent(TPerChannelQueue& queue) {
         if (queue.Pending.empty() || queue.Pending.back().HeaderComplete) {
             queue.Pending.emplace_back();
@@ -676,21 +698,21 @@ namespace NActors {
         return queue.Pending.back();
     }
 
-    void TEventDeserializer::ApplyXdcDeclare(TPendingEvent& ev, const char *data, size_t length) {
-        Y_ABORT_UNLESS(length % sizeof(TXdcSection) == 0, "XDC declare length %zu is not a multiple of section size",
-            length);
-        Y_ABORT_UNLESS(!ev.HeaderComplete);
-        Y_ABORT_UNLESS(!ev.InternalPayload);
-        Y_ABORT_UNLESS(!ev.EventHeaderOffset);
+    void TEventDeserializer::ApplyXdcDeclare(ui16 channel, TRope& source, size_t length) {
+        if (!length || length % sizeof(TXdcSection)) {
+            throw TExEventFormatError();
+        }
+        auto& ev = CurrentEvent(GetQueue(channel));
+        if (ev.InternalPayload || ev.EventHeaderOffset) {
+            throw TExEventFormatError();
+        }
 
-        const size_t count = length / sizeof(TXdcSection);
         // Copy out of the wire buffer first: records are packed and may be unaligned.
         // Validate the whole chunk before allocating so a later record cannot leave a
         // half-applied event, and tests can cover the limit without allocating EventMaxByteSize.
-        std::vector<TXdcSection> recs(count);
-        if (count) {
-            memcpy(recs.data(), data, length);
-        }
+        std::vector<TXdcSection> recs(length / sizeof(TXdcSection));
+        const bool ok = source.ExtractFrontPlain(recs.data(), length);
+        Y_ABORT_UNLESS(ok);
         size_t declared = ev.DeclaredSize;
         for (const auto& rec : recs) {
             if (!CanAddXdcSection(rec.Size, rec.Headroom, rec.Tailroom, rec.Alignment,
@@ -715,25 +737,42 @@ namespace NActors {
         ev.EvSerInfo.IsExtendedFormat = true;
     }
 
-    void TEventDeserializer::ApplyXdcPush(ui16 channel, TPendingEvent& ev, ui16 nbytes) {
-        Y_ABORT_UNLESS(nbytes);
-        Y_ABORT_UNLESS(ev.Declared);
+    bool TEventDeserializer::ApplyXdcPush(ui16 channel, ui16 nbytes) {
+        auto& pending = GetExistingQueue(channel).Pending;
+        if (!nbytes || pending.empty() || pending.back().EventHeaderOffset || !pending.back().Declared) {
+            throw TExEventFormatError();
+        }
+        auto& buffers = pending.back().XdcBuffers;
+        // While a compressed block is open, its PUSH commands supply the destinations the block expands into
+        // instead of direct readv targets.
+        TCompressedXdcInput *block = IsXdcBlockOpen() ? XdcInputQ.back().Block.get() : nullptr;
+        if (block && nbytes > block->CoverageLeft) {
+            throw TExEventFormatError();
+        }
         size_t remain = nbytes;
         while (remain) {
-            Y_ABORT_UNLESS(!ev.XdcBuffers.empty(), "XDC push exceeds declared external size");
-            auto& front = ev.XdcBuffers.front();
-            const size_t take = Min<size_t>(remain, front.size());
-            Y_ABORT_UNLESS(take);
-            XdcInputQ.push_back(TXdcInputItem{
-                .Channel = channel,
-                .Span = TMutableContiguousSpan(front.data(), take),
-            });
-            front = TMutableContiguousSpan(front.data() + take, front.size() - take);
-            if (!front.size()) {
-                ev.XdcBuffers.pop_front();
+            if (buffers.empty()) {
+                throw TExEventFormatError();
             }
-            remain -= take;
+            auto& front = buffers.front();
+            auto span = front.SubSpan(0, remain);
+            if (block) {
+                block->Destinations.push_back(TXdcDestination{.Channel = channel, .Span = span});
+            } else {
+                XdcInputQ.push_back(TXdcInputItem{.Channel = channel, .Span = span});
+            }
+            if (span.size() == front.size()) {
+                buffers.pop_front();
+            } else {
+                front = front.SubSpan(span.size(), front.size() - span.size());
+            }
+            remain -= span.size();
         }
+        if (block) {
+            block->CoverageLeft -= nbytes;
+            return !block->CoverageLeft;
+        }
+        return false;
     }
 
     TRope TEventDeserializer::Unshuffle(TPendingEvent& ev) {
@@ -763,8 +802,9 @@ namespace NActors {
                     rope->ExtractFront(s.Size, &payload);
                 } else {
                     TRcBuf buffer = AllocateXdcSectionBuffer(s.Size, s.Headroom, s.Tailroom, s.Alignment);
-                    const bool success = rope->ExtractFrontPlain(buffer.GetDataMut(), s.Size);
-                    Y_ABORT_UNLESS(success);
+                    if (!rope->ExtractFrontPlain(buffer.GetDataMut(), s.Size)) {
+                        throw TExEventFormatError();
+                    }
                     payload.Insert(payload.End(), TRope(std::move(buffer)));
                 }
             } else {
@@ -776,8 +816,9 @@ namespace NActors {
             }
         }
         flushAccumulated(prev, accumSize);
-        Y_ABORT_UNLESS(!ev.InternalPayload);
-        Y_ABORT_UNLESS(!ev.ExternalPayload);
+        if (ev.InternalPayload || ev.ExternalPayload) {
+            throw TExEventFormatError();
+        }
         return payload;
     }
 
@@ -801,7 +842,9 @@ namespace NActors {
                     auto iter = payload.begin();
                     for (const auto& s : ev.EvSerInfo.Sections) {
                         for (size_t remain = s.Size; remain; ) {
-                            Y_ABORT_UNLESS(iter.Valid());
+                            if (!iter.Valid()) {
+                                throw TExEventFormatError();
+                            }
                             const size_t n = Min(remain, iter.ContiguousSize());
                             if (s.IsInline) {
                                 XXH3_64bits_update(&state, iter.ContiguousData(), n);
@@ -818,7 +861,9 @@ namespace NActors {
                 const ui64 expected = std::exchange(ev.EventHeader.Checksum, 0);
                 XXH3_64bits_update(&state, &ev.EventHeader, sizeof(ev.EventHeader));
                 const ui64 calculated = XXH3_64bits_digest(&state);
-                Y_ABORT_UNLESS(calculated == expected);
+                if (calculated != expected) {
+                    throw TExEventFormatError();
+                }
             }
 
             ev.EvSerInfo.IsExtendedFormat = ev.EventHeader.Flags & IEventHandle::FlagExtendedFormat;
@@ -838,78 +883,218 @@ namespace NActors {
         }
     }
 
-    void TEventDeserializer::Push(TRcBuf buffer, IEventProcessor *eventProcessor, TActorId sessionId) {
+    void TEventDeserializer::Push(TRcBuf buffer, IEventProcessor *eventProcessor, TActorId sessionId,
+            TV2Codec *codec) {
+        WireBytesMain += buffer.size();
         Accum.Insert(Accum.End(), std::move(buffer));
 
         while (Accum.size() >= sizeof(TChunkHeader)) {
             TChunkHeader header;
             Accum.begin().ExtractPlainDataAndAdvance(&header, sizeof(header));
-
-            if (Accum.size() >= header.GetMainChannelLength()) {
-                Accum.EraseFront(sizeof(header));
-                const size_t length = header.Length;
-
-                switch (TPerChannelQueue& queue = GetQueue(header.GetChannel()); header.GetType()) {
-                    case TChunkHeader::kEventChunk: {
-                        auto& ev = CurrentEvent(queue);
-                        Accum.ExtractFront(length, &ev.InternalPayload);
-                        break;
-                    }
-
-                    case TChunkHeader::kXdcDeclare: {
-                        TString bytes = TString::Uninitialized(length);
-                        if (length) {
-                            const bool ok = Accum.ExtractFrontPlain(bytes.Detach(), length);
-                            Y_ABORT_UNLESS(ok);
-                        }
-                        if (queue.Pending.empty() || queue.Pending.back().HeaderComplete) {
-                            queue.Pending.emplace_back();
-                        } else {
-                            auto& back = queue.Pending.back();
-                            Y_ABORT_UNLESS(!back.InternalPayload && !back.EventHeaderOffset,
-                                "XDC DECLARE after event body");
-                        }
-                        ApplyXdcDeclare(queue.Pending.back(), bytes.data(), length);
-                        break;
-                    }
-
-                    case TChunkHeader::kXdcPush:
-                        Y_ABORT_UNLESS(!queue.Pending.empty() && !queue.Pending.back().HeaderComplete);
-                        ApplyXdcPush(header.GetChannel(), queue.Pending.back(), length);
-                        break;
-
-                    case TChunkHeader::kEventHeader: {
-                        auto& ev = CurrentEvent(queue);
-                        if (ev.EventHeaderOffset + length > sizeof(TEventHeader)) {
-                            Y_ABORT("unsupported header");
-                        }
-
-                        Accum.ExtractFrontPlain(reinterpret_cast<char*>(&ev.EventHeader) + ev.EventHeaderOffset, length);
-                        ev.EventHeaderOffset += length;
-                        if (ev.EventHeaderOffset == sizeof(TEventHeader)) {
-                            ev.HeaderComplete = true;
-                            TryDeliver(queue, eventProcessor, sessionId);
-                        }
-                        break;
-                    }
-
-                    case TChunkHeader::kSystem: {
-                        TRopeStream stream(Accum.begin(), length);
-                        NActorsInterconnect::TSystemPayloadV2 systemRequest;
-                        const bool success = systemRequest.ParseFromZeroCopyStream(&stream);
-                        Y_ABORT_UNLESS(success);
-                        eventProcessor->Process(systemRequest);
-                        Accum.EraseFront(length);
-                        break;
-                    }
-
-                    default:
-                        Y_ABORT("unsupported type");
-                }
+            const size_t chunkSize = header.GetMainChannelLength();
+            if (Accum.size() < chunkSize) {
+                break;
+            }
+            if (header.GetType() == TChunkHeader::kCompressedChunk) {
+                ExpandCompressedChunk(header, eventProcessor, sessionId, codec);
             } else {
+                ProcessChunk(header, Accum, eventProcessor, sessionId, codec);
+            }
+        }
+    }
+
+    void TEventDeserializer::ProcessChunk(const TChunkHeader& header, TRope& source, IEventProcessor *eventProcessor,
+            TActorId sessionId, TV2Codec *codec) {
+        source.EraseFront(sizeof(header));
+        const size_t length = header.Length;
+
+        switch (header.GetType()) {
+            case TChunkHeader::kEventChunk: {
+                if (!length) {
+                    throw TExEventFormatError();
+                }
+                auto& ev = CurrentEvent(GetQueue(header.GetChannel()));
+                if (ev.EventHeaderOffset) {
+                    throw TExEventFormatError();
+                }
+                source.ExtractFront(length, &ev.InternalPayload);
+                break;
+            }
+
+            case TChunkHeader::kXdcDeclare:
+                ApplyXdcDeclare(header.GetChannel(), source, length);
+                break;
+
+            case TChunkHeader::kXdcPush: {
+                if (ApplyXdcPush(header.GetChannel(), length)) {
+                    // The XDC frame may have arrived before the PUSH that closed its block.
+                    const TCompressedXdcInput& block = *XdcInputQ.back().Block;
+                    if (block.Filled == block.Descriptor.EncodedLength) {
+                        ExpandXdcBlock(eventProcessor, sessionId, codec);
+                    }
+                }
+                break;
+            }
+
+            case TChunkHeader::kEventHeader: {
+                if (!length || length > sizeof(TEventHeader)) {
+                    throw TExEventFormatError();
+                }
+                TPerChannelQueue& queue = GetQueue(header.GetChannel());
+                auto& ev = CurrentEvent(queue);
+                if (ev.EventHeaderOffset + length > sizeof(TEventHeader)) {
+                    throw TExEventFormatError();
+                }
+
+                source.ExtractFrontPlain(reinterpret_cast<char*>(&ev.EventHeader) + ev.EventHeaderOffset, length);
+                ev.EventHeaderOffset += length;
+                if (ev.EventHeaderOffset == sizeof(TEventHeader)) {
+                    // The header ends the body. Every external section must have a PUSH by now,
+                    // even if its bytes are still in flight. Its rope already has the declared size.
+                    if (ev.Declared && (!ev.XdcBuffers.empty()
+                            || ev.InternalPayload.size() + ev.ExternalPayload.size() != ev.DeclaredSize)) {
+                        throw TExEventFormatError();
+                    }
+                    ev.HeaderComplete = true;
+                    TryDeliver(queue, eventProcessor, sessionId);
+                }
+                break;
+            }
+
+            case TChunkHeader::kSystem: {
+                TRopeStream stream(source.begin(), length);
+                NActorsInterconnect::TSystemPayloadV2 systemRequest;
+                if (!systemRequest.ParseFromZeroCopyStream(&stream)) {
+                    throw TExEventFormatError();
+                }
+                eventProcessor->Process(systemRequest);
+                source.EraseFront(length);
+                break;
+            }
+
+            case TChunkHeader::kCompressedXdcBlock:
+                OpenXdcBlock(header, source);
+                return; // the descriptor occupies no serializer bytes
+
+            default:
+                throw TExEventFormatError();
+        }
+        LogicalBytesMain += header.GetMainChannelLength();
+    }
+
+    void TEventDeserializer::ExpandCompressedChunk(const TChunkHeader& header, IEventProcessor *eventProcessor,
+            TActorId sessionId, TV2Codec *codec) {
+        if (!CompressionMode.Main || header.TypeChannel != TChunkHeader::kCompressedChunk || !header.Length) {
+            throw TExEventFormatError();
+        }
+        Y_ABORT_UNLESS(codec);
+
+        Accum.EraseFront(sizeof(header));
+        const size_t encoded = header.Length;
+        char *frame = codec->GetScratch(encoded);
+        const bool ok = Accum.ExtractFrontPlain(frame, encoded);
+        Y_ABORT_UNLESS(ok);
+
+        const size_t content = codec->GetFrameContentSize(frame, encoded, TV2Compression::MaxBlockSize);
+        if (!content) {
+            throw TExEventFormatError();
+        }
+        TRcBuf expanded = TRcBuf::Uninitialized(content);
+        if (!codec->Decompress(frame, encoded, expanded.UnsafeGetDataMut(), content)) {
+            throw TExEventFormatError();
+        }
+
+        // The expanded bytes go through the same chunk processing as raw stream bytes; each chunk must be complete
+        // within the block.
+        TRope block(std::move(expanded));
+        while (block.size()) {
+            if (block.size() < sizeof(TChunkHeader)) {
+                throw TExEventFormatError();
+            }
+            TChunkHeader inner;
+            block.begin().ExtractPlainDataAndAdvance(&inner, sizeof(inner));
+            if (inner.GetType() == TChunkHeader::kCompressedChunk || block.size() < inner.GetMainChannelLength()) {
+                throw TExEventFormatError();
+            }
+            ProcessChunk(inner, block, eventProcessor, sessionId, codec);
+        }
+    }
+
+    bool TEventDeserializer::IsXdcBlockOpen() const {
+        return !XdcInputQ.empty() && XdcInputQ.back().Block && XdcInputQ.back().Block->CoverageLeft;
+    }
+
+    void TEventDeserializer::OpenXdcBlock(const TChunkHeader& header, TRope& source) {
+        if (!CompressionMode.Xdc || header.TypeChannel != TChunkHeader::kCompressedXdcBlock
+                || header.Length != sizeof(TCompressedXdcBlock)) {
+            throw TExEventFormatError();
+        }
+        TCompressedXdcBlock descriptor;
+        const bool ok = source.ExtractFrontPlain(&descriptor, sizeof(descriptor));
+        Y_ABORT_UNLESS(ok);
+        const size_t logical = descriptor.LogicalLength;
+        const size_t encoded = descriptor.EncodedLength;
+        if (!logical || logical > TV2Compression::MaxBlockSize || !encoded || encoded >= logical
+                || IsXdcBlockOpen()) {
+            throw TExEventFormatError();
+        }
+        auto block = std::make_unique<TCompressedXdcInput>();
+        block->Descriptor = descriptor;
+        block->Staging = TRcBuf::Uninitialized(encoded);
+        block->CoverageLeft = logical;
+        XdcInputQ.push_back(TXdcInputItem{.Block = std::move(block)});
+    }
+
+    void TEventDeserializer::ExpandXdcBlock(IEventProcessor *eventProcessor, TActorId sessionId, TV2Codec *codec) {
+        Y_ABORT_UNLESS(codec);
+        Y_ABORT_UNLESS(!XdcInputQ.empty() && XdcInputQ.front().Block);
+        std::unique_ptr<TCompressedXdcInput> block = std::move(XdcInputQ.front().Block);
+        XdcInputQ.pop_front();
+        Y_DEBUG_ABORT_UNLESS(!block->CoverageLeft);
+
+        const size_t logical = block->Descriptor.LogicalLength;
+        const size_t encoded = block->Descriptor.EncodedLength;
+        Y_DEBUG_ABORT_UNLESS(block->Filled == encoded && block->Staging.size() == encoded);
+        const char *frame = block->Staging.data();
+        if (codec->GetFrameContentSize(frame, encoded, TV2Compression::MaxBlockSize) != logical) {
+            throw TExEventFormatError();
+        }
+        char *data = codec->GetScratch(logical);
+        if (!codec->Decompress(frame, encoded, data, logical)) {
+            throw TExEventFormatError();
+        }
+        for (TXdcDestination& dest : block->Destinations) {
+            memcpy(dest.Span.data(), data, dest.Span.size());
+            data += dest.Span.size();
+            CreditXdc(dest.Channel, dest.Span.size(), eventProcessor, sessionId);
+        }
+        LogicalBytesXdc += logical;
+    }
+
+    void TEventDeserializer::CreditXdc(ui16 channel, size_t bytes, IEventProcessor *eventProcessor,
+            TActorId sessionId) {
+        TPerChannelQueue& queue = GetExistingQueue(channel);
+        TPendingEvent *ev = nullptr;
+        for (auto& p : queue.Pending) {
+            if (p.XdcSizeLeft) {
+                ev = &p;
                 break;
             }
         }
+        if (!ev || bytes > ev->XdcSizeLeft) {
+            throw TExEventFormatError();
+        }
+        ev->XdcSizeLeft -= bytes;
+        TryDeliver(queue, eventProcessor, sessionId);
+    }
+
+    bool TEventDeserializer::HasXdcReadPending() const {
+        if (XdcInputQ.empty()) {
+            return false;
+        }
+        // A complete block still in the queue is waiting for its closing PUSH, and nothing can follow an open block.
+        const TXdcInputItem& front = XdcInputQ.front();
+        return !front.Block || front.Block->Filled < front.Block->Descriptor.EncodedLength;
     }
 
     size_t TEventDeserializer::PrepareXdcReadv(TIoVec *iov, size_t maxIov, size_t maxBytes) {
@@ -918,6 +1103,20 @@ namespace NActors {
         for (auto& item : XdcInputQ) {
             if (n >= maxIov || bytes >= maxBytes) {
                 break;
+            }
+            if (item.Block) {
+                TCompressedXdcInput& block = *item.Block;
+                const size_t remain = block.Descriptor.EncodedLength - block.Filled;
+                if (remain) {
+                    const size_t take = Min(remain, maxBytes - bytes);
+                    iov[n++] = TIoVec{.Data = block.Staging.UnsafeGetDataMut() + block.Filled, .Size = take};
+                    bytes += take;
+                }
+                if (block.CoverageLeft) {
+                    // Destinations of later XDC bytes are not known until the block is closed.
+                    break;
+                }
+                continue;
             }
             const size_t take = Min(item.Span.size(), maxBytes - bytes);
             if (!take) {
@@ -929,28 +1128,44 @@ namespace NActors {
         return n;
     }
 
-    void TEventDeserializer::CommitXdcBytes(size_t n, IEventProcessor *eventProcessor, TActorId sessionId) {
+    void TEventDeserializer::CommitXdcBytes(size_t n, IEventProcessor *eventProcessor, TActorId sessionId,
+            TV2Codec *codec) {
+        WireBytesXdc += n;
         while (n) {
-            Y_ABORT_UNLESS(!XdcInputQ.empty());
-            auto& front = XdcInputQ.front();
-            const size_t take = Min(n, front.Span.size());
-            TPerChannelQueue& queue = GetQueue(front.Channel);
-            TPendingEvent *ev = nullptr;
-            for (auto& p : queue.Pending) {
-                if (p.XdcSizeLeft) {
-                    ev = &p;
-                    break;
-                }
+            if (XdcInputQ.empty()) {
+                throw TExEventFormatError();
             }
-            Y_ABORT_UNLESS(ev);
-            Y_ABORT_UNLESS(take <= ev->XdcSizeLeft);
-            ev->XdcSizeLeft -= take;
+            auto& front = XdcInputQ.front();
+            if (front.Block) {
+                // The bytes were read straight into the staging buffer.
+                TCompressedXdcInput& block = *front.Block;
+                const size_t take = Min<size_t>(n, block.Descriptor.EncodedLength - block.Filled);
+                if (!take) {
+                    throw TExEventFormatError();
+                }
+                block.Filled += take;
+                n -= take;
+                if (block.Filled == block.Descriptor.EncodedLength) {
+                    if (block.CoverageLeft) {
+                        // Expands when the closing PUSH arrives; nothing was offered past an open block.
+                        if (n) {
+                            throw TExEventFormatError();
+                        }
+                    } else {
+                        ExpandXdcBlock(eventProcessor, sessionId, codec);
+                    }
+                }
+                continue;
+            }
+            const ui16 channel = front.Channel;
+            const size_t take = Min(n, front.Span.size());
             front.Span = TMutableContiguousSpan(front.Span.data() + take, front.Span.size() - take);
             if (!front.Span.size()) {
                 XdcInputQ.pop_front();
             }
             n -= take;
-            TryDeliver(queue, eventProcessor, sessionId);
+            LogicalBytesXdc += take;
+            CreditXdc(channel, take, eventProcessor, sessionId);
         }
     }
 

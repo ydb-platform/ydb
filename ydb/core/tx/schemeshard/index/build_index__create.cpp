@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index_helpers.h>
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
@@ -48,6 +49,10 @@ public:
                 << "Index build with uid '" << uid << "' already exists");
         }
 
+        if (settings.is_rebuild() && !Self->EnableRebuildIndex) {
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX is disabled (EnableRebuildIndex)");
+        }
+
         const auto domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
         {
             const auto checks = domainPath.Check();
@@ -86,9 +91,12 @@ public:
                 .NotDeleted()
                 .NotUnderDeleting()
                 .IsTable()
-                .NotAsyncReplicaTable()
                 .IsCommonSensePath()
                 .IsTheSameDomain(domainPath);
+
+            if (checks && (!request.GetInternal() || !tablePath.IsImportingReplica())) {
+                checks.NotAsyncReplicaTable();
+            }
 
             if (!checks) {
                 return Reply(checks.GetStatus(), checks.GetError());
@@ -132,6 +140,9 @@ public:
                 buildInfo->RebuildIndexName = TStringBuilder() << "__ydb_rebuild_" << ui64(BuildId);
                 if (Self->Indexes.at(indexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
+                }
+                if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild index with cdc streams");
                 }
             } else {
                 const auto checks = indexPath.Check();
@@ -276,6 +287,13 @@ public:
                 }
             }
         } else if (settings.has_column_build_operation()) {
+            // The DataShard receiver can be deployed before SchemeShard sends generated builds.
+            for (const auto& column : settings.column_build_operation().column()) {
+                if (column.has_default_from_expression() || column.HasGeneratedProgram()) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding STORED GENERATED columns is not supported");
+                }
+            }
+
             bool allFromSequence = settings.column_build_operation().column_size() > 0;
             for (int i = 0; i < settings.column_build_operation().column_size(); i++) {
                 if (settings.column_build_operation().column(i).default_from_sequence().empty()) {
@@ -306,9 +324,21 @@ public:
                             notNull,
                             familyName));
                 } else {
+                    const auto& literal = colInfo.default_from_literal();
+                    if (literal.value().has_null_flag_value()) {
+                        if (notNull) {
+                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+                                << "Cannot add not null column '" << colInfo.GetColumnName() << "' with NULL default value");
+                        }
+                        if (!literal.type().has_optional_type() && !literal.type().has_pg_type()) {
+                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder()
+                                << "NULL default value for column '" << colInfo.GetColumnName()
+                                << "' requires an optional or PostgreSQL type");
+                        }
+                    }
                     buildInfo->BuildColumns.push_back(
                         TIndexBuildInfo::TColumnBuildInfo(
-                            colInfo.GetColumnName(), colInfo.default_from_literal(), notNull, familyName));
+                            colInfo.GetColumnName(), literal, notNull, familyName));
                 }
             }
         } else {
@@ -346,7 +376,7 @@ public:
             }
         }
 
-        buildInfo->ScanSettings.CopyFrom(settings.GetScanSettings());
+        buildInfo->ScanSettings = Self->ResolveIndexBuildScanSettings(settings.GetScanSettings(), buildInfo->IsBuildColumns());
         if (settings.max_shards_in_flight() > 0) {
             buildInfo->MaxInProgressShards = settings.max_shards_in_flight();
         } else if (Self->MaxBuildIndexShardsInFlight > DefaultMaxShardsInFlight) {
@@ -414,11 +444,23 @@ private:
             buildInfo.IndexType = NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique;
             break;
         }
-        case Ydb::Table::TableIndex::TypeCase::kGlobalVectorKmeansTreeIndex: {
+        case Ydb::Table::TableIndex::TypeCase::kGlobalVectorKmeansTreeIndex:
+        case Ydb::Table::TableIndex::TypeCase::kGlobalHnswIndex: {
+            const bool isHnsw = index.type_case()
+                == Ydb::Table::TableIndex::TypeCase::kGlobalHnswIndex;
+            if (isHnsw && !Self->EnableHnswIndex) {
+                explain = "HNSW index support is disabled (EnableHnswIndex)";
+                return false;
+            }
+            const auto& requestedSettings = isHnsw
+                ? index.global_hnsw_index().vector_settings()
+                : index.global_vector_kmeans_tree_index().vector_settings();
             buildInfo.BuildKind = index.index_columns().size() == 1
                 ? TIndexBuildInfo::EBuildKind::BuildVectorIndex
                 : TIndexBuildInfo::EBuildKind::BuildPrefixedVectorIndex;
-            buildInfo.IndexType = NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree;
+            buildInfo.IndexType = isHnsw
+                ? NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw
+                : NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree;
             NKikimrSchemeOp::TVectorIndexKmeansTreeDescription vectorIndexKmeansTreeDescription;
 
             if (buildInfo.IsRebuild) {
@@ -426,18 +468,37 @@ private:
                 const auto& indexPath = TPath::Resolve(settings.source_path(), Self).Child(index.name());
                 Y_ENSURE(indexPath.IsResolved());
                 auto existingIndex = Self->Indexes.at(indexPath.Base()->PathId);
-                const auto* existingDesc = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(
-                    &existingIndex->SpecializedIndexDescription);
-                if (!existingDesc) {
-                    explain = "REBUILD INDEX is only supported for vector_kmeans_tree indexes";
+                if (existingIndex->Type != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+                        && existingIndex->Type != NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
+                    explain = "REBUILD INDEX is only supported for vector indexes";
                     return false;
                 }
-                vectorIndexKmeansTreeDescription = *existingDesc;
+                if (existingIndex->Type != buildInfo.IndexType) {
+                    explain = "REBUILD INDEX cannot change index type";
+                    return false;
+                }
+                if (isHnsw) {
+                    const auto* description = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(
+                        &existingIndex->SpecializedIndexDescription);
+                    if (!description) {
+                        explain = "REBUILD INDEX: HNSW index description is missing or does not match index type";
+                        return false;
+                    }
+                    *vectorIndexKmeansTreeDescription.MutableSettings() = description->GetSettings();
+                } else {
+                    const auto* description = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(
+                        &existingIndex->SpecializedIndexDescription);
+                    if (!description) {
+                        explain = "REBUILD INDEX: KMeans index description is missing or does not match index type";
+                        return false;
+                    }
+                    vectorIndexKmeansTreeDescription = *description;
+                }
                 // Merge user-provided settings over existing ones
-                const auto& userSettings = index.global_vector_kmeans_tree_index().vector_settings();
+                const auto& userSettings = requestedSettings;
                 if (userSettings.has_settings()) {
                     const auto& userVectorSettings = userSettings.settings();
-                    const auto& existingVectorSettings = existingDesc->GetSettings().settings();
+                    const auto& existingVectorSettings = vectorIndexKmeansTreeDescription.GetSettings().settings();
                     if (userVectorSettings.has_metric() && userVectorSettings.metric() != existingVectorSettings.metric()) {
                         explain = "REBUILD INDEX cannot change metric (distance/similarity)";
                         return false;
@@ -453,30 +514,49 @@ private:
                 }
                 vectorIndexKmeansTreeDescription.MutableSettings()->MergeFrom(userSettings);
             } else {
-                *vectorIndexKmeansTreeDescription.MutableSettings() = index.global_vector_kmeans_tree_index().vector_settings();
+                *vectorIndexKmeansTreeDescription.MutableSettings() = requestedSettings;
             }
 
-            if (!NKikimr::NKMeans::ValidateSettingsPartial(vectorIndexKmeansTreeDescription.GetSettings(), explain)) {
+            auto& treeSettings = *vectorIndexKmeansTreeDescription.MutableSettings();
+            using TValidate = bool (*)(const Ydb::Table::KMeansTreeSettings&, TString&);
+            const TValidate validatePartial = isHnsw
+                ? NKikimr::NKMeans::ValidateHnswSettingsPartial
+                : static_cast<TValidate>(NKikimr::NKMeans::ValidateSettingsPartial);
+            const TValidate validate = isHnsw
+                ? NKikimr::NKMeans::ValidateHnswSettings
+                : static_cast<TValidate>(NKikimr::NKMeans::ValidateSettings);
+            if (!validatePartial(treeSettings, explain)) {
                 return false;
             }
-
-            if (!NKikimr::NKMeans::ValidateSettings(vectorIndexKmeansTreeDescription.GetSettings(), explain)) {
-                ui64 rowCount = tableInfo->GetStats().Aggregated.RowCount;
-                const bool isPrefixed = index.index_columns().size() > 1;
-                NKikimr::NKMeans::AutoSelectKMeansSettings(*vectorIndexKmeansTreeDescription.MutableSettings(), rowCount, isPrefixed);
-                if (isPrefixed) {
-                    vectorIndexKmeansTreeDescription.MutableSettings()->set_adaptive_clusters(true);
+            if (!validate(treeSettings, explain)) {
+                if (isHnsw) {
+                    if (!NKikimr::NKMeans::AutoSelectHnswSettings(treeSettings,
+                            tableInfo->GetStats().Aggregated.DataSize, explain)) {
+                        return false;
+                    }
+                } else {
+                    const ui64 rowCount = tableInfo->GetStats().Aggregated.RowCount;
+                    const bool isPrefixed = index.index_columns().size() > 1;
+                    NKikimr::NKMeans::AutoSelectKMeansSettings(treeSettings, rowCount, isPrefixed);
+                    if (isPrefixed) {
+                        treeSettings.set_adaptive_clusters(true);
+                    }
                 }
             }
 
-            const auto& kmSettings = vectorIndexKmeansTreeDescription.GetSettings();
+            const auto& kmSettings = treeSettings;
             const auto& vectorSettings = kmSettings.settings();
             const bool needVectorAutodetect = NKikimr::NKMeans::NeedsVectorSettingsAutoSelect(vectorSettings);
-            if (!NKikimr::NKMeans::ValidateSettings(kmSettings, explain) && !needVectorAutodetect) {
+            if (!validate(kmSettings, explain) && !needVectorAutodetect) {
                 return false;
             }
 
-            buildInfo.SpecializedIndexDescription = vectorIndexKmeansTreeDescription;
+            if (isHnsw) {
+                auto& description = buildInfo.SpecializedIndexDescription.emplace<NKikimrSchemeOp::THnswIndexDescription>();
+                *description.MutableSettings() = treeSettings;
+            } else {
+                buildInfo.SpecializedIndexDescription = vectorIndexKmeansTreeDescription;
+            }
             buildInfo.KMeans.K = kmSettings.clusters();
             buildInfo.KMeans.Levels = buildInfo.IsBuildPrefixedVectorIndex() + kmSettings.levels();
             buildInfo.KMeans.IsPrefixed = buildInfo.IsBuildPrefixedVectorIndex();
@@ -490,7 +570,7 @@ private:
                 : NTableIndex::NKMeans::DefaultOverlapRatio;
 
             if (!needVectorAutodetect) {
-                buildInfo.Clusters = NKikimr::NKMeans::CreateClusters(vectorSettings, buildInfo.KMeans.Rounds, explain);
+                buildInfo.Clusters = NKikimr::NKMeans::CreateClusters(buildInfo.GetKMeansVectorSettings(), buildInfo.KMeans.Rounds, explain);
             } else {
                 buildInfo.KMeans.NeedVectorAutodetect = true;
                 buildInfo.Clusters = nullptr;

@@ -2,6 +2,7 @@
 
 #include "events.h"
 #include "table_query.h"
+
 #include "wasm/manifest.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -10,7 +11,7 @@
 
 namespace NKikimr::NUdfStore {
 
-class TWasmCompileActor : public NActors::TActorBootstrapped<TWasmCompileActor> {
+class TWasmCompileActor: public NActors::TActorBootstrapped<TWasmCompileActor> {
 private:
     using TBase = NActors::TActorBootstrapped<TWasmCompileActor>;
 
@@ -32,6 +33,7 @@ private:
 
     NActors::TActorId ReplyTo_;
     TString Name_;
+    TString AssignedUid_;
     TString Manifest_;
     TString CpuSpec_;
     TString ModulesTablePath_;
@@ -71,18 +73,12 @@ private:
     void FailAndPersist(const TString& message);
 
 public:
-    TWasmCompileActor(
-        const NActors::TActorId& replyTo,
-        const TString& name,
-        const TString& manifest,
-        const TString& cpuSpec,
-        const TString& modulesTablePath,
-        const TString& moduleChunksTablePath,
-        const TString& artifactTablePath,
-        const TString& artifactChunksTablePath,
-        THashMap<TString, TString> libraryUids)
+    TWasmCompileActor(const NActors::TActorId& replyTo, const TString& name, const TString& assignedUid, const TString& manifest,
+        const TString& cpuSpec, const TString& modulesTablePath, const TString& moduleChunksTablePath, const TString& artifactTablePath,
+        const TString& artifactChunksTablePath, THashMap<TString, TString> libraryUids)
         : ReplyTo_(replyTo)
         , Name_(name)
+        , AssignedUid_(assignedUid)
         , Manifest_(manifest)
         , CpuSpec_(cpuSpec)
         , ModulesTablePath_(modulesTablePath)
@@ -90,7 +86,8 @@ public:
         , ArtifactTablePath_(artifactTablePath)
         , ArtifactChunksTablePath_(artifactChunksTablePath)
         , LibraryUids_(std::move(libraryUids))
-    {}
+    {
+    }
 
     void Bootstrap();
 
@@ -104,4 +101,4 @@ public:
     }
 };
 
-} // namespace NKikimr::NUdfStore
+}   // namespace NKikimr::NUdfStore

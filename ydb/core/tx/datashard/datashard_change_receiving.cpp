@@ -19,6 +19,7 @@ public:
     TTxType GetTxType() const override {
         return TXTYPE_CHANGE_EXCHANGE_HANDSHAKE;
     }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Precharge(NIceDb::TNiceDb& db) {
         bool ok = true;
@@ -309,6 +310,7 @@ class TDataShard::TTxApplyChangeRecords: public TTransactionBase<TDataShard> {
                 return false;
         }
 
+        KeyedOperation = true;
         if (!UseStepTxId(record) && !MvccVersion) {
             MvccVersion = Self->GetMvccVersion();
             Pipeline.AddCommittingOp(*MvccVersion);
@@ -316,10 +318,12 @@ class TDataShard::TTxApplyChangeRecords: public TTransactionBase<TDataShard> {
 
         if (UseStepTxId(record)) {
             txc.DB.Update(tableInfo.LocalTid, rop, Key, Value, TRowVersion(record.GetStep(), record.GetTxId()));
+            Self->UpdateHnswIndex(tableInfo.LocalTid, rop, KeyCells.GetCells(), Value, txc.DB, TRowVersion(record.GetStep(), record.GetTxId()));
         } else {
             TConstArrayRef<TCell> uniqueKey = GetUniqueIndexKey(KeyCells.GetCells(), tableInfo.UniqueIndexKeySize);
             Self->SysLocksTable().BreakLocks(tableId, uniqueKey); // probably redundant, we expect target table to be locked until complete restore
             txc.DB.Update(tableInfo.LocalTid, rop, Key, Value, *MvccVersion);
+            Self->UpdateHnswIndex(tableInfo.LocalTid, rop, KeyCells.GetCells(), Value, txc.DB, *MvccVersion);
         }
 
         Self->GetConflictsCache().GetTableCache(tableInfo.LocalTid).RemoveUncommittedWrites(KeyCells.GetCells(), txc.DB);
@@ -341,6 +345,8 @@ public:
     TTxType GetTxType() const override {
         return TXTYPE_APPLY_CHANGE_RECORDS;
     }
+
+    bool IsKeyedOperation() const override { return KeyedOperation; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::Ready) {
@@ -427,6 +433,7 @@ private:
     TEvChangeExchange::TEvApplyRecords::TPtr Ev;
     THolder<TEvChangeExchange::TEvStatus> Status;
     std::optional<TRowVersion> MvccVersion;
+    bool KeyedOperation = false;
 
     TSerializedCellVec KeyCells;
     TSerializedCellVec ValueCells;
@@ -476,4 +483,3 @@ void TDataShard::Handle(TEvChangeExchange::TEvApplyRecords::TPtr& ev, const TAct
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

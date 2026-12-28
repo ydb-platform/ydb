@@ -10,8 +10,11 @@
 #include <ydb/core/sys_view/service/sysview_service.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/tablet_flat/flat_executor_counters.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/monlib/dynamic_counters/encode.h>
 #include <library/cpp/monlib/service/monservice.h>
 #include <library/cpp/monlib/service/pages/mon_page.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -72,8 +75,8 @@ void TestHeavy(const ui32 v, ui32 numWorkers) {
         for (auto i = 1; i <= NODES; ++i) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(i, "::", "localhost", "localhost", 1234, TNodeLocation()));
         }
-        THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = MakeHolder<TEvInterconnect::TEvNodesInfo>(nodes);
-        runtime.Send(new NActors::IEventHandle(a, edge, nodesInfo.Release()), 0, true);
+        THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+        runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
     }
 
     for (auto i = 1; i <= NODES; ++i) {
@@ -113,8 +116,9 @@ void TestHeavy(const ui32 v, ui32 numWorkers) {
 Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
 
     struct TTabletWithHist {
-        TTabletWithHist(ui64 tabletId, const TTabletTypes::EType tabletType)
+        TTabletWithHist(ui64 tabletId, const TTabletTypes::EType tabletType, ui32 followerId = 0)
             : TabletId(tabletId)
+            , FollowerId(followerId)
             , TenantPathId(1113, 1001)
             , CounterEventsInFlight(new TEvTabletCounters::TInFlightCookie)
             , TabletType(tabletType)
@@ -147,21 +151,21 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
             auto appCounters = AppCounters->MakeDiffForAggr(*AppCountersBaseline);
             AppCounters->RememberCurrentStateAsBaseline(*AppCountersBaseline);
 
-            runtime.Send(new IEventHandle(aggregatorId, sender, new TEvTabletCounters::TEvTabletAddCounters(
-                CounterEventsInFlight, TabletId, TabletType, TenantPathId, executorCounters, appCounters)));
+            runtime.Send(IEventHandle::Create(aggregatorId, sender, NActors::NewEvent<TEvTabletCounters::TEvTabletAddCounters>(
+                CounterEventsInFlight, TabletId, TabletType, TenantPathId, executorCounters, appCounters, FollowerId)));
 
             // force recalc
-            runtime.Send(new IEventHandle(aggregatorId, sender, new NActors::TEvents::TEvWakeup()));
+            runtime.Send(IEventHandle::Create(aggregatorId, sender, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
         }
 
         void ForgetTablet(TTestBasicRuntime& runtime, const TActorId& aggregatorId, const TActorId& sender) {
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 aggregatorId,
                 sender,
-                new TEvTabletCounters::TEvTabletCountersForgetTablet(TabletId, TabletType, TenantPathId)));
+                NActors::NewEvent<TEvTabletCounters::TEvTabletCountersForgetTablet>(TabletId, TabletType, TenantPathId, FollowerId)));
 
             // force recalc
-            runtime.Send(new IEventHandle(aggregatorId, sender, new NActors::TEvents::TEvWakeup()));
+            runtime.Send(IEventHandle::Create(aggregatorId, sender, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
         }
 
         void SetSimpleCount(const char* name, ui64 count) {
@@ -180,12 +184,14 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
         }
 
     public:
-        static ::NMonitoring::TDynamicCounterPtr GetAppCounters(TTestBasicRuntime& runtime, const TTabletTypes::EType tabletType) {
+        static ::NMonitoring::TDynamicCounterPtr GetAppCounters(TTestBasicRuntime& runtime, const TTabletTypes::EType tabletType,
+            const char* service = "tablets")
+        {
             ::NMonitoring::TDynamicCounterPtr counters = runtime.GetAppData(0).Counters;
             UNIT_ASSERT(counters);
 
             TString tabletTypeStr = TTabletTypes::TypeToStr(tabletType);
-            auto dsCounters = counters->GetSubgroup("counters", "tablets")->GetSubgroup("type", tabletTypeStr);
+            auto dsCounters = counters->GetSubgroup("counters", service)->GetSubgroup("type", tabletTypeStr);
             return dsCounters->GetSubgroup("category", "app");
         }
 
@@ -208,19 +214,22 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
             return StringToIndex(name, PercentileCountersMetaInfo);
         }
 
-        static NMonitoring::THistogramPtr GetHistogram(TTestBasicRuntime& runtime, const char* name, const TTabletTypes::EType tabletType) {
+        static NMonitoring::THistogramPtr GetHistogram(TTestBasicRuntime& runtime, const char* name, const TTabletTypes::EType tabletType,
+            const char* service = "tablets")
+        {
             size_t index = PercentileNameToIndex(name);
-           return GetAppCounters(runtime, tabletType)->FindHistogram(PercentileCountersMetaInfo[index]);
+           return GetAppCounters(runtime, tabletType, service)->FindHistogram(PercentileCountersMetaInfo[index]);
         }
 
         static void CheckHistogram(
             TTestBasicRuntime& runtime,
             const char* name,
             const std::vector<ui64>& goldValues,
-            const TTabletTypes::EType tabletType
+            const TTabletTypes::EType tabletType,
+            const char* service = "tablets"
         )
         {
-            auto histogram = TTabletWithHist::GetHistogram(runtime, name, tabletType);
+            auto histogram = TTabletWithHist::GetHistogram(runtime, name, tabletType, service);
             UNIT_ASSERT(histogram);
             auto snapshot = histogram->Snapshot();
             UNIT_ASSERT(snapshot);
@@ -238,6 +247,7 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
 
     public:
         ui64 TabletId;
+        ui32 FollowerId;
         TPathId TenantPathId;
         TIntrusivePtr<TEvTabletCounters::TInFlightCookie> CounterEventsInFlight;
         const TTabletTypes::EType TabletType;
@@ -598,6 +608,44 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
         );
     }
 
+    Y_UNIT_TEST(FollowersOfOneTabletKeepIndependentCounters) {
+        TTestBasicRuntime runtime(1);
+
+        runtime.Initialize(TAppPrepare().Unwrap());
+        TActorId edge = runtime.AllocateEdgeActor();
+
+        auto aggregatorId = runtime.Register(CreateTabletCountersAggregator(true /* follower */));
+        runtime.EnableScheduleForActor(aggregatorId);
+
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+        runtime.DispatchEvents(options);
+
+        // Two followers of one tablet on one node (#35417)
+        TTabletWithHist follower1(1, TTabletTypes::Dummy, 1);
+        follower1.SetSimpleCount("Count", 1);
+        follower1.UpdatePercentile("MyHist", 1);
+        follower1.SendUpdate(runtime, aggregatorId, edge);
+
+        TTabletWithHist follower2(1, TTabletTypes::Dummy, 2);
+        follower2.SetSimpleCount("Count", 13);
+        follower2.UpdatePercentile("MyHist", 13);
+        follower2.SendUpdate(runtime, aggregatorId, edge);
+
+        auto appCounters = TTabletWithHist::GetAppCounters(runtime, TTabletTypes::Dummy, "followers");
+        UNIT_ASSERT_VALUES_EQUAL(appCounters->GetCounter("SUM(Count)")->Val(), 14);
+        UNIT_ASSERT_VALUES_EQUAL(appCounters->GetCounter("MAX(Count)")->Val(), 13);
+        TTabletWithHist::CheckHistogram(runtime, "MyHist", {0, 1, 1, 0, 0}, TTabletTypes::Dummy, "followers");
+
+        // Forgetting one follower, even twice, keeps the other
+        follower1.ForgetTablet(runtime, aggregatorId, edge);
+        follower1.ForgetTablet(runtime, aggregatorId, edge);
+
+        UNIT_ASSERT_VALUES_EQUAL(appCounters->GetCounter("SUM(Count)")->Val(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(appCounters->GetCounter("MAX(Count)")->Val(), 13);
+        TTabletWithHist::CheckHistogram(runtime, "MyHist", {0, 0, 1, 0, 0}, TTabletTypes::Dummy, "followers");
+    }
+
     Y_UNIT_TEST(IntegralPercentileAggregationRegularNoOverflowCheck) {
         // test regular histogram, i.e. not named "HIST"
         TTestBasicRuntime runtime(1);
@@ -667,6 +715,43 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
             {0, 1, 0, 0, 0},
             tablet1.TabletType
         );
+    }
+
+    Y_UNIT_TEST(TypeAllExportsMemOnly) {
+        TTestBasicRuntime runtime(1);
+
+        runtime.Initialize(TAppPrepare().Unwrap());
+        TActorId edge = runtime.AllocateEdgeActor();
+
+        for (const bool follower : {false, true}) {
+            auto aggregatorId = runtime.Register(CreateTabletCountersAggregator(follower));
+            runtime.EnableScheduleForActor(aggregatorId);
+
+            TDispatchOptions options;
+            options.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+            runtime.DispatchEvents(options, TDuration::Seconds(10));
+
+            // type=all aggregates only the executor counters, and the helper's are empty.
+            TTabletWithHist tablet(1, TTabletTypes::Dummy, follower ? 1 : 0);
+            tablet.ExecutorCounters = std::make_unique<NTabletFlatExecutor::TExecutorCounters>();
+            tablet.ExecutorCounters->RememberCurrentStateAsBaseline(*tablet.ExecutorCountersBaseline);
+            tablet.SendUpdate(runtime, aggregatorId, edge);
+
+            const TString service = follower ? "followers" : "tablets";
+            TStringStream out;
+            GetServiceCounters(runtime.GetAppData(0).Counters, service)->Accept(TString(), TString(),
+                *NMonitoring::CreateEncoder(&out, NMonitoring::EFormat::JSON));
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(out.Str(), &json));
+            bool sawAll = false, sawOther = false;
+            for (const auto& sensor : json["sensors"].GetArray()) {
+                const bool isAll = sensor["labels"]["type"].GetString() == "all";
+                UNIT_ASSERT_VALUES_EQUAL_C(sensor["memOnly"].GetBooleanSafe(false), isAll,
+                    service << ": " << sensor["labels"]["sensor"].GetString());
+                (isAll ? sawAll : sawOther) = true;
+            }
+            UNIT_ASSERT_C(sawAll && sawOther, service);
+        }
     }
 
     Y_UNIT_TEST(SearchCounters) {
@@ -739,7 +824,7 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
         TTestHttpRequest httpReq(HTTP_METHOD_GET, "/actors/tablet_counters_aggregator/search");
         httpReq.CgiParameters.emplace("name", "JustCount1");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, nullptr, "/search", nullptr);
-        runtime.Send(new IEventHandle(aggregatorId, edge, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(aggregatorId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
         TAutoPtr<IEventHandle> handle;
         auto* resp = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
@@ -789,8 +874,8 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(1, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(2, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(3, "::", "localhost", "localhost", 1234, TNodeLocation()));
-            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = MakeHolder<TEvInterconnect::TEvNodesInfo>(nodes);
-            runtime.Send(new NActors::IEventHandle(a, edge, nodesInfo.Release()), 0, true);
+            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+            runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
         }
 
         {
@@ -897,8 +982,8 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(1, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(2, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(3, "::", "localhost", "localhost", 1234, TNodeLocation()));
-            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = MakeHolder<TEvInterconnect::TEvNodesInfo>(nodes);
-            runtime.Send(new NActors::IEventHandle(a, edge, nodesInfo.Release()), 0, true);
+            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+            runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
         }
 
         {
@@ -974,8 +1059,8 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(1, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(2, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(3, "::", "localhost", "localhost", 1234, TNodeLocation()));
-            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = MakeHolder<TEvInterconnect::TEvNodesInfo>(nodes);
-            runtime.Send(new NActors::IEventHandle(a, edge, nodesInfo.Release()), 0, true);
+            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+            runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
         }
 
         NPrivate::TDbLabeledCounters PQCounters;
@@ -1154,7 +1239,7 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
                 entry.Path = SplitPath(DATABASE_PATH);
             }
 
-            Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate));
+            Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate));
         }
 
         void Handle(TEvTxProxySchemeCache::TEvWatchPathId::TPtr& ev) {
@@ -1314,8 +1399,8 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
         void SendTableInfo(TEnv& env) {
             const TActorId aggregatorId = env.GetAggregatorId(FollowerId);
 
-            env.Runtime.Send(new IEventHandle(aggregatorId, env.Edge,
-                new TEvTabletCounters::TEvTabletSetTableInfo(
+            env.Runtime.Send(IEventHandle::Create(aggregatorId, env.Edge,
+                NActors::NewEvent<TEvTabletCounters::TEvTabletSetTableInfo>(
                     TabletId, TENANT_PATH_ID, FollowerId, TableId, TABLE_PATH,
                     SchemaVersion, MetricsLevel)));
         }
@@ -1329,13 +1414,13 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
 
             const TActorId aggregatorId = env.GetAggregatorId(FollowerId);
 
-            env.Runtime.Send(new IEventHandle(aggregatorId, env.Edge,
-                new TEvTabletCounters::TEvTabletAddCounters(
+            env.Runtime.Send(IEventHandle::Create(aggregatorId, env.Edge,
+                NActors::NewEvent<TEvTabletCounters::TEvTabletAddCounters>(
                     CounterEventsInFlight, TabletId, TABLET_TYPE, TENANT_PATH_ID,
                     executorCounters, appCounters, FollowerId)));
 
             // force recalc
-            env.Runtime.Send(new IEventHandle(aggregatorId, env.Edge, new TEvents::TEvWakeup()));
+            env.Runtime.Send(IEventHandle::Create(aggregatorId, env.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         }
 
         /**
@@ -1350,12 +1435,12 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
         void SendForget(TEnv& env) {
             const TActorId aggregatorId = env.GetAggregatorId(FollowerId);
 
-            env.Runtime.Send(new IEventHandle(aggregatorId, env.Edge,
-                new TEvTabletCounters::TEvTabletCountersForgetTablet(
+            env.Runtime.Send(IEventHandle::Create(aggregatorId, env.Edge,
+                NActors::NewEvent<TEvTabletCounters::TEvTabletCountersForgetTablet>(
                     TabletId, TABLET_TYPE, TENANT_PATH_ID, FollowerId)));
 
             // force recalc
-            env.Runtime.Send(new IEventHandle(aggregatorId, env.Edge, new TEvents::TEvWakeup()));
+            env.Runtime.Send(IEventHandle::Create(aggregatorId, env.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
         }
 
         const ui64 TabletId;
@@ -1647,8 +1732,14 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
         UNIT_ASSERT(PackRole(env, true /* follower */).Exists(Leaf(1000, 1)));
         UNIT_ASSERT(PackRole(env, true /* follower */).Exists(Leaf(1000, 2)));
 
+        // Classic aggregates keep both followers apart too (#35417)
+        auto classic = [&] { return FindExecutorCounters(GetServiceCounters(env.GetCountersRoot(), "followers")); };
+        UNIT_ASSERT_VALUES_EQUAL(GetCounterValue(classic(), "SUM", ALLOWED_EXECUTOR_COUNTER), 1u + 2u);
+
         follower1.SendForget(env);
         env.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+
+        UNIT_ASSERT_VALUES_EQUAL(GetCounterValue(classic(), "SUM", ALLOWED_EXECUTOR_COUNTER), 2u);
 
         const auto& followers = PackRole(env, true /* follower */);
         UNIT_ASSERT(!followers.Exists(Leaf(1000, 1)));
@@ -1780,7 +1871,7 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
 
     /**
      * Verify that the follower actor gets its OWN db watcher and registers its own
-     * watch, even though EnableDbCounters (the leader-only db counters feature) is off
+     * watch, even though EnableDbCounters (the per-database db counters feature) is off
      * in TEnv -- detailed metrics alone must be enough to create the watcher.
      */
     Y_UNIT_TEST(FollowerActorWatchesItsDetailedMetricsDatabase) {
@@ -1814,10 +1905,10 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
         UNIT_ASSERT(PackRole(env, false /* follower */).Exists(Leaf(1000, 0)));
         UNIT_ASSERT(PackRole(env, true /* follower */).Exists(Leaf(1000, 1)));
 
-        env.Runtime.Send(new IEventHandle(env.LeaderAggregatorId, env.Edge,
-            new TEvTabletCounters::TEvRemoveDatabase(DATABASE_PATH, TENANT_PATH_ID)));
-        env.Runtime.Send(new IEventHandle(env.FollowerAggregatorId, env.Edge,
-            new TEvTabletCounters::TEvRemoveDatabase(DATABASE_PATH, TENANT_PATH_ID)));
+        env.Runtime.Send(IEventHandle::Create(env.LeaderAggregatorId, env.Edge,
+            NActors::NewEvent<TEvTabletCounters::TEvRemoveDatabase>(DATABASE_PATH, TENANT_PATH_ID)));
+        env.Runtime.Send(IEventHandle::Create(env.FollowerAggregatorId, env.Edge,
+            NActors::NewEvent<TEvTabletCounters::TEvRemoveDatabase>(DATABASE_PATH, TENANT_PATH_ID)));
         env.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
 
         UNIT_ASSERT(!IsRegistered(env, false /* follower */));
@@ -1847,8 +1938,8 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
         follower.SendUpdate(env);
         ReportCounters(env, {&leader, &follower});
 
-        env.Runtime.Send(new IEventHandle(env.LeaderAggregatorId, env.Edge,
-            new TEvTabletCounters::TEvRemoveDatabase(DATABASE_PATH, TENANT_PATH_ID)));
+        env.Runtime.Send(IEventHandle::Create(env.LeaderAggregatorId, env.Edge,
+            NActors::NewEvent<TEvTabletCounters::TEvRemoveDatabase>(DATABASE_PATH, TENANT_PATH_ID)));
         env.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
 
         UNIT_ASSERT(!IsRegistered(env, false /* follower */));
@@ -2081,8 +2172,8 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregatorDetailedMetrics) {
         // The tablet reports a new identity at another path — an ESchemeOpMoveTable
         // rename, seen from here as the very same tablet now reporting a different
         // TablePath — and sends no counters at all afterwards
-        env.Runtime.Send(new IEventHandle(env.GetAggregatorId(tablet.FollowerId), env.Edge,
-            new TEvTabletCounters::TEvTabletSetTableInfo(
+        env.Runtime.Send(IEventHandle::Create(env.GetAggregatorId(tablet.FollowerId), env.Edge,
+            NActors::NewEvent<TEvTabletCounters::TEvTabletSetTableInfo>(
                 tablet.TabletId, TENANT_PATH_ID, tablet.FollowerId, tablet.TableId,
                 RENAMED_TABLE_PATH, tablet.SchemaVersion, tablet.MetricsLevel)));
         env.Runtime.SimulateSleep(TDuration::MilliSeconds(1));

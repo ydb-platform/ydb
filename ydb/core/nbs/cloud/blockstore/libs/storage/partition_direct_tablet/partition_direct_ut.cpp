@@ -11,12 +11,14 @@
 
 #include <ydb/core/nbs/cloud/storage/core/libs/diagnostics/logging.h>
 
+#include <ydb/core/base/counters.h>
 #include <ydb/core/blobstorage/ddisk/ddisk.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/service.h>
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/storage/api/service.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/util/actorsys_test/testactorsys.h>
 
@@ -29,6 +31,7 @@
 #include <util/string/builder.h>
 
 #include <set>
+#include <stdexcept>
 
 using namespace NKikimr;
 
@@ -39,6 +42,8 @@ namespace {
 ////////////////////////////////////////////////////////////////////////////////
 
 constexpr ui64 DefaultVolumeBlockCount = 32768;
+constexpr auto DirectMediaKind =
+    NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP;
 const TString FrontendTestClientId = "frontend-test";
 constexpr ui64 DefaultStripeSize = 512_KB;
 constexpr ui64 DefaultVChunkSize = MaxVChunkSize;
@@ -94,6 +99,45 @@ struct TScopedNbsService: TDisableCopyMove
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void DefineDDiskPool(TEnvironmentSetup& env, const TString& name)
+{
+    NKikimrBlobStorage::TConfigRequest request;
+    auto* cmd = request.AddCommand()->MutableDefineDDiskPool();
+    cmd->SetBoxId(1);
+    cmd->SetName(name);
+    auto* g = cmd->MutableGeometry();
+    g->SetRealmLevelBegin(10);
+    g->SetRealmLevelEnd(20);
+    g->SetDomainLevelBegin(10);
+    g->SetDomainLevelEnd(40);
+    g->SetNumFailRealms(1);
+    g->SetNumFailDomainsPerFailRealm(5);
+    g->SetNumVDisksPerFailDomain(1);
+    cmd->AddPDiskFilter()->AddProperty()->SetType(
+        NKikimrBlobStorage::EPDiskType::ROT);
+    cmd->SetNumDDiskGroups(3);
+
+    auto res = env.Invoke(request);
+    UNIT_ASSERT_C(res.GetSuccess(), res.GetErrorDescription());
+}
+
+void SetupDefaultPools(TEnvironmentSetup& env)
+{
+    env.CreateBoxAndPool();
+    env.Sim(TDuration::Seconds(30));
+    DefineDDiskPool(env, DDiskPoolName);
+}
+
+[[nodiscard]] std::unique_ptr<TScopedNbsService> SetupStorageWithFrontend(
+    TEnvironmentSetup& env)
+{
+    SetupDefaultPools(env);
+
+    auto config = CreateNbsConfig(EWriteMode::DirectWrite);
+    config.MutableNbsFrontendConfig()->SetEnabled(true);
+    return std::make_unique<TScopedNbsService>(config);
+}
+
 [[nodiscard]] std::unique_ptr<TScopedNbsService> SetupStorage(
     TEnvironmentSetup& env,
     EWriteMode writeMode,
@@ -102,28 +146,7 @@ struct TScopedNbsService: TDisableCopyMove
     ui32 syncRequestsBatchSize = 0,
     ui32 maxInflightWritesForDirectWrite = 0)
 {
-    env.CreateBoxAndPool();
-    env.Sim(TDuration::Seconds(30));
-
-    {
-        NKikimrBlobStorage::TConfigRequest request;
-        auto* cmd = request.AddCommand()->MutableDefineDDiskPool();
-        cmd->SetBoxId(1);
-        cmd->SetName(DDiskPoolName);
-        auto* g = cmd->MutableGeometry();
-        g->SetRealmLevelBegin(10);
-        g->SetRealmLevelEnd(20);
-        g->SetDomainLevelBegin(10);
-        g->SetDomainLevelEnd(40);
-        g->SetNumFailRealms(1);
-        g->SetNumFailDomainsPerFailRealm(5);
-        g->SetNumVDisksPerFailDomain(1);
-        cmd->AddPDiskFilter()->AddProperty()->SetType(
-            NKikimrBlobStorage::EPDiskType::ROT);
-        cmd->SetNumDDiskGroups(3);
-        auto res = env.Invoke(request);
-        UNIT_ASSERT_C(res.GetSuccess(), res.GetErrorDescription());
-    }
+    SetupDefaultPools(env);
 
     // Setup NBS service with storage config
     return std::make_unique<TScopedNbsService>(CreateNbsConfig(
@@ -239,6 +262,23 @@ NKikimrBlockStore::TUpdateVolumeConfigResponse SendUpdateVolumeConfig(
         NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse>(edge);
     UNIT_ASSERT(response);
     return response->Get()->Record;
+}
+
+auto MountVolumeViaFrontend(TEnvironmentSetup& env, const TString& diskId)
+{
+    auto request = std::make_shared<
+        NNbs1CompatApi::NBlockStore::NProto::TMountVolumeRequest>();
+    request->SetDiskId(diskId);
+    request->MutableHeaders()->SetClientId(FrontendTestClientId);
+
+    auto future = GetNbsService()->BlockStoreFacade->MountVolume(
+        MakeIntrusive<TCallContext>(),
+        std::move(request));
+    if (!future.HasValue()) {
+        env.Runtime->Sim([&] { return !future.HasValue(); });
+    }
+
+    return future.GetValueSync();
 }
 
 TPersistResultFuture SendVChunkConfigUpdate(
@@ -358,49 +398,6 @@ NProto::TError DeletePartition(
             false);
     UNIT_ASSERT(res);
     return res->Get()->GetError();
-}
-
-using TNbs1StatVolumeResponse =
-    NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeResponse;
-
-struct TStatVolumeReply
-{
-    ui64 Cookie = 0;
-    NProto::TError Error;
-    NNbs1CompatApi::NBlockStore::NProto::TVolume Volume;
-    size_t ClientsCount = 0;
-};
-
-// Sends StatVolume with NoPartition, as nbsd does, over a pipe and waits
-// for the reply.
-TStatVolumeReply SendStatVolume(TEnvironmentSetup& env, ui64 cookie)
-{
-    auto request = std::make_unique<
-        NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest>();
-    request->Record.SetDiskId("test-volume");
-    request->Record.SetNoPartition(true);
-
-    const TActorId edge = env.Runtime->AllocateEdgeActor(
-        env.Settings.ControllerNodeId,
-        __FILE__,
-        __LINE__);
-
-    env.Runtime->SendToPipe(
-        PartitionTabletId,
-        edge,
-        request.release(),
-        cookie,
-        TTestActorSystem::GetPipeConfigWithRetries());
-
-    auto response = env.WaitForEdgeActorEvent<TNbs1StatVolumeResponse>(edge);
-    UNIT_ASSERT(response);
-    return {
-        .Cookie = response->Cookie,
-        .Error = response->Get()->GetError(),
-        .Volume = response->Get()->Record.GetVolume(),
-        .ClientsCount =
-            static_cast<size_t>(response->Get()->Record.ClientsSize()),
-    };
 }
 
 NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult
@@ -1034,6 +1031,72 @@ void ShouldWriteAndReadMultipleBlocks(
 
 Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 {
+    Y_UNIT_TEST(ShouldRestartAfterUnhandledException)
+    {
+        // Inject an exception into dispatch while retaining the concrete
+        // tablet's exception policy and cleanup. Only the first instance
+        // throws.
+        class TThrowingTablet final: public TPartitionActor
+        {
+        public:
+            TThrowingTablet(
+                const TActorId& tablet,
+                TTabletStorageInfo* info,
+                bool& exceptionThrown)
+                : TPartitionActor(tablet, info)
+                , ExceptionThrown(exceptionThrown)
+            {
+                Become(&TThrowingTablet::StateThrow);
+            }
+
+        private:
+            void StateThrow(TAutoPtr<IEventHandle>&)
+            {
+                ExceptionThrown = true;
+                throw std::runtime_error("tablet dispatch exception");
+            }
+
+            bool& ExceptionThrown;
+        };
+
+        TScopedNbsService service(CreateNbsConfig(EWriteMode::DirectWrite));
+        TTestBasicRuntime runtime;
+        SetupTabletServices(runtime);
+        runtime.GetAppData()
+            .FeatureFlags.SetEnableTabletRestartOnUnhandledExceptions(true);
+
+        bool exceptionThrown = false;
+        ui32 instances = 0;
+        const ui64 tabletId = MakeTabletID(0, 0, 1);
+        const TActorId bootstrapper = CreateTestBootstrapper(
+            runtime,
+            CreateTestTabletInfo(tabletId, TTabletTypes::Unknown),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor*
+            {
+                if (++instances == 1) {
+                    return new TThrowingTablet(tablet, info, exceptionThrown);
+                }
+                return new TPartitionActor(tablet, info);
+            });
+
+        runtime.EnableScheduleForActor(bootstrapper);
+
+        TDispatchOptions options;
+        options.CustomFinalCondition = [&]
+        {
+            return instances >= 2;
+        };
+        runtime.DispatchEvents(options);
+
+        UNIT_ASSERT(exceptionThrown);
+        UNIT_ASSERT_VALUES_EQUAL(instances, 2);
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetServiceCounters(runtime.GetAppData().Counters, "tablets")
+                ->GetCounter("alerts_exception", true)
+                ->Val(),
+            1);
+    }
+
     Y_UNIT_TEST(ShouldRevokeFrontendBackendOnActorSystemCleanup)
     {
         auto env =
@@ -1041,14 +1104,12 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                 .NodeCount = 8,
                 .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
             });
-        auto scopedService = SetupStorage(*env, EWriteMode::DirectWrite);
-        scopedService.reset();
-        auto config = CreateNbsConfig(EWriteMode::DirectWrite);
-        config.MutableNbsFrontendConfig()->SetEnabled(true);
-        scopedService = std::make_unique<TScopedNbsService>(config);
+        auto scopedService = SetupStorageWithFrontend(*env);
         auto blockStore = GetNbsService()->BlockStoreFacade;
+
         auto volumeConfig = CreateVolumeConfig(DefaultVolumeBlockCount);
-        volumeConfig.SetStorageMediaKind(NProto::STORAGE_MEDIA_SSD);
+        volumeConfig.SetStorageMediaKind(DirectMediaKind);
+
         auto mount = [&]
         {
             auto request = std::make_shared<
@@ -1087,34 +1148,24 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
         }};
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
-        scopedService.reset();
-        auto config = CreateNbsConfig(EWriteMode::DirectWrite);
-        config.MutableNbsFrontendConfig()->SetEnabled(true);
-        scopedService = std::make_unique<TScopedNbsService>(config);
-        auto blockStore = GetNbsService()->BlockStoreFacade;
+        auto scopedService = SetupStorageWithFrontend(env);
+
         auto volumeConfig = CreateVolumeConfig(DefaultVolumeBlockCount);
-        volumeConfig.SetStorageMediaKind(NProto::STORAGE_MEDIA_SSD);
+        // NBS1 encodes ssd-direct-mirror3of5-group as 10 in TVolumeConfig.
+        volumeConfig.SetStorageMediaKind(10);
+
         auto mount = [&]
         {
-            auto request = std::make_shared<
-                NNbs1CompatApi::NBlockStore::NProto::TMountVolumeRequest>();
-            request->SetDiskId(volumeConfig.GetDiskId());
-            request->MutableHeaders()->SetClientId(FrontendTestClientId);
-            auto future = blockStore->MountVolume(
-                MakeIntrusive<TCallContext>(),
-                std::move(request));
-            if (!future.HasValue()) {
-                env.Runtime->Sim([&] { return !future.HasValue(); });
-            }
-            return future.GetValueSync();
+            return MountVolumeViaFrontend(env, volumeConfig.GetDiskId());
         };
+
         UNIT_ASSERT_VALUES_EQUAL(mount().GetError().GetCode(), E_NOT_FOUND);
 
         WaitForTabletBoot(env);
         const auto update = SendUpdateVolumeConfig(env, volumeConfig, 1);
         UNIT_ASSERT(update.GetStatus() == NKikimrBlockStore::OK);
         env.Sim(TDuration::Seconds(10));
+
         const auto response = mount();
         UNIT_ASSERT(!HasError(response));
         UNIT_ASSERT(!response.GetSessionId().empty());
@@ -1127,6 +1178,9 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         UNIT_ASSERT_VALUES_EQUAL(
             response.GetVolume().GetBlocksCount(),
             volumeConfig.GetPartitions(0).GetBlockCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            static_cast<ui32>(response.GetVolume().GetStorageMediaKind()),
+            volumeConfig.GetStorageMediaKind());
 
         const auto edge = env.Runtime->AllocateEdgeActor(
             env.Settings.ControllerNodeId,
@@ -1134,6 +1188,39 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             __LINE__);
         StopFastPathService(env, PartitionTabletId, edge);
         UNIT_ASSERT_VALUES_EQUAL(mount().GetError().GetCode(), E_NOT_FOUND);
+    }
+
+    Y_UNIT_TEST(ShouldSkipFrontendForUnsupportedMediaKind)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorageWithFrontend(env);
+
+        // Older versions of CreatePartition stored STORAGE_MEDIA_SSD
+        // for Direct disks. Such a disk must not crash the node when
+        // the NBS2 frontend is enabled.
+        auto volumeConfig = CreateVolumeConfig(DefaultVolumeBlockCount);
+        volumeConfig.SetStorageMediaKind(NProto::STORAGE_MEDIA_SSD);
+        WaitForTabletBoot(env);
+
+        const auto update = SendUpdateVolumeConfig(env, volumeConfig, 1);
+        UNIT_ASSERT(update.GetStatus() == NKikimrBlockStore::OK);
+        env.Sim(TDuration::Seconds(10));
+
+        const auto edge = env.Runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+        UNIT_ASSERT(
+            TryGetLoadActorAdapterActorId(env, PartitionTabletId, edge));
+
+        const auto mount =
+            MountVolumeViaFrontend(env, volumeConfig.GetDiskId());
+        UNIT_ASSERT_VALUES_EQUAL(mount.GetError().GetCode(), E_NOT_FOUND);
+
+        StopFastPathService(env, PartitionTabletId, edge);
     }
 
     Y_UNIT_TEST(ShouldPublishDiskIdOnCreateAndRestart)
@@ -1220,6 +1307,108 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 
             auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
         }
+    }
+
+    Y_UNIT_TEST(ShouldUseVolumePoolForAllocationAndCleanupAfterRestart)
+    {
+        using TAllocate = TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup;
+        const TString volumePools[] = {"ddp2", ""};
+
+        for (const auto& pool: volumePools) {
+            TEnvironmentSetup env{{
+                .NodeCount = 8,
+                .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            }};
+            auto service = SetupStorage(env, EWriteMode::DirectWrite);
+            if (!pool.empty()) {
+                DefineDDiskPool(env, pool);
+            }
+
+            auto volumeConfig = CreateVolumeConfig(DefaultVolumeBlockCount);
+            volumeConfig.SetStorageMediaKind(DirectMediaKind);
+            if (pool.empty()) {
+                volumeConfig.ClearStoragePoolName();
+            } else {
+                volumeConfig.SetStoragePoolName(pool);
+            }
+
+            const auto& expectedPool = pool.empty() ? DDiskPoolName : pool;
+            bool allocated = false;
+            bool deallocated = false;
+            env.Runtime->FilterFunction =
+                [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev)
+            {
+                Y_UNUSED(nodeId);
+                if (ev->GetTypeRewrite() != TAllocate::EventType) {
+                    return true;
+                }
+
+                const auto& record = ev->Get<TAllocate>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(
+                    record.GetDDiskPoolName(),
+                    expectedPool);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    record.GetPersistentBufferDDiskPoolName(),
+                    PersistentBufferDDiskPoolName);
+                allocated |= record.QueriesSize() > 0;
+                deallocated |= record.DirectBlockGroupOperationsSize() > 0;
+                return true;
+            };
+
+            WaitForTabletBoot(env);
+            const auto update = SendUpdateVolumeConfig(env, volumeConfig, 1);
+            UNIT_ASSERT(update.GetStatus() == NKikimrBlockStore::OK);
+            env.Sim(TDuration::Seconds(10));
+            UNIT_ASSERT(allocated);
+
+            RestartTabletNode(
+                env,
+                service,
+                CreateNbsConfig(EWriteMode::DirectWrite));
+            const auto edge = env.Runtime->AllocateEdgeActor(
+                env.Settings.ControllerNodeId,
+                __FILE__,
+                __LINE__);
+            const auto error = DeletePartition(env, PartitionTabletId, edge);
+            UNIT_ASSERT_C(!HasError(error), FormatError(error));
+            UNIT_ASSERT(deallocated);
+            env.Runtime->FilterFunction = {};
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRetryAllocationOnConfigRedeliveryAfterPoolCreation)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto service = SetupStorage(env, EWriteMode::DirectWrite);
+        WaitForTabletBoot(env);
+
+        auto volumeConfig = CreateVolumeConfig(DefaultVolumeBlockCount);
+        volumeConfig.SetStorageMediaKind(DirectMediaKind);
+        volumeConfig.SetStoragePoolName("ddp2");
+
+        const auto update = SendUpdateVolumeConfig(env, volumeConfig, 1);
+        UNIT_ASSERT(update.GetStatus() == NKikimrBlockStore::OK);
+        env.Sim(TDuration::Seconds(10));
+
+        const auto edge = env.Runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+        UNIT_ASSERT(
+            !TryGetLoadActorAdapterActorId(env, PartitionTabletId, edge));
+
+        DefineDDiskPool(env, volumeConfig.GetStoragePoolName());
+        const auto retry = SendUpdateVolumeConfig(env, volumeConfig, 2);
+        UNIT_ASSERT(retry.GetStatus() == NKikimrBlockStore::OK);
+        env.Sim(TDuration::Seconds(10));
+
+        UNIT_ASSERT(
+            TryGetLoadActorAdapterActorId(env, PartitionTabletId, edge));
+
+        StopFastPathService(env, PartitionTabletId, edge);
     }
 
     Y_UNIT_TEST(ShouldCorrectlyAllocateDirectBlockGroups)
@@ -4117,10 +4306,11 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                     // the cleanup actor that owns the BSC pipe.
                     runtime->Schedule(
                         TDuration::MilliSeconds(1),
-                        new IEventHandle(
+                        IEventHandle::Create(
                             lastBscPipeOwner,
                             lastBscPipeClient,
-                            new TEvTabletPipe::TEvClientDestroyed(
+                            NActors::NewEvent<
+                                TEvTabletPipe::TEvClientDestroyed>(
                                 MakeBSControllerID(),
                                 lastBscPipeClient,
                                 TActorId())),
@@ -4375,93 +4565,6 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 
         const auto error2 = DeletePartition(env, partition, edge);
         UNIT_ASSERT_VALUES_EQUAL_C(0u, error2.GetCode(), FormatError(error2));
-    }
-
-    Y_UNIT_TEST(ShouldAnswerStatVolume)
-    {
-        TEnvironmentSetup env{{
-            .NodeCount = 8,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-        }};
-
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
-        WaitForTabletBoot(env);
-
-        constexpr ui64 blockCount = 32768;
-        constexpr ui32 configVersion = 3;
-        auto volumeConfig = CreateVolumeConfig(blockCount, DefaultBlockSize);
-        volumeConfig.SetVersion(configVersion);
-        volumeConfig.SetStorageMediaKind(
-            static_cast<ui32>(NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD));
-        volumeConfig.SetProjectId("project");
-        volumeConfig.SetFolderId("folder");
-        volumeConfig.SetCloudId("cloud");
-
-        const auto update = SendUpdateVolumeConfig(env, volumeConfig, 1);
-        UNIT_ASSERT(update.GetStatus() == NKikimrBlockStore::OK);
-        // The store transaction publishes VolumeConfig after the OK reply.
-        env.Sim(TDuration::Seconds(10));
-
-        const auto stat = SendStatVolume(env, 42);
-        UNIT_ASSERT_VALUES_EQUAL(42u, stat.Cookie);
-        UNIT_ASSERT_C(!HasError(stat.Error), FormatError(stat.Error));
-        UNIT_ASSERT_VALUES_EQUAL("test-volume", stat.Volume.GetDiskId());
-        UNIT_ASSERT_VALUES_EQUAL(DefaultBlockSize, stat.Volume.GetBlockSize());
-        UNIT_ASSERT_VALUES_EQUAL(blockCount, stat.Volume.GetBlocksCount());
-        UNIT_ASSERT_VALUES_EQUAL(1u, stat.Volume.GetPartitionsCount());
-        UNIT_ASSERT_VALUES_EQUAL(configVersion, stat.Volume.GetConfigVersion());
-        UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<ui32>(NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD),
-            static_cast<ui32>(stat.Volume.GetStorageMediaKind()));
-        UNIT_ASSERT_VALUES_EQUAL("project", stat.Volume.GetProjectId());
-        UNIT_ASSERT_VALUES_EQUAL("folder", stat.Volume.GetFolderId());
-        UNIT_ASSERT_VALUES_EQUAL("cloud", stat.Volume.GetCloudId());
-        UNIT_ASSERT_VALUES_EQUAL(0u, stat.ClientsCount);
-    }
-
-    Y_UNIT_TEST(ShouldRejectStatVolumeBeforeVolumeConfig)
-    {
-        TEnvironmentSetup env{{
-            .NodeCount = 8,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-        }};
-
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
-        WaitForTabletBoot(env);
-
-        const auto stat = SendStatVolume(env, 42);
-        UNIT_ASSERT_VALUES_EQUAL(42u, stat.Cookie);
-        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, stat.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(
-            "volume config is not loaded",
-            stat.Error.GetMessage());
-    }
-
-    Y_UNIT_TEST(ShouldRejectStatVolumeDuringDelete)
-    {
-        TEnvironmentSetup env{{
-            .NodeCount = 8,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-        }};
-
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
-        const ui64 partition = CreatePartitionTablet(env);
-
-        const TActorId edge = env.Runtime->AllocateEdgeActor(
-            env.Settings.ControllerNodeId,
-            __FILE__,
-            __LINE__);
-        const auto deleted = DeletePartition(env, partition, edge);
-        UNIT_ASSERT_VALUES_EQUAL_C(0u, deleted.GetCode(), FormatError(deleted));
-
-        // FinishDelete leaves the actor in StateDelete, so this hits
-        // HandleStatVolumeDuringDelete.
-        const auto stat = SendStatVolume(env, 42);
-        UNIT_ASSERT_VALUES_EQUAL(42u, stat.Cookie);
-        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, stat.Error.GetCode());
-        UNIT_ASSERT_VALUES_EQUAL(
-            "partition is being deleted",
-            stat.Error.GetMessage());
     }
 }
 

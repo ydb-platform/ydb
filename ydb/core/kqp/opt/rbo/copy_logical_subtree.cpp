@@ -1,17 +1,11 @@
 #include "copy_logical_subtree.h"
 
-#include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
-#include <yql/essentials/core/yql_expr_optimize.h>
-
 namespace NKikimr::NKqp {
+
 namespace {
 
-bool IsRepeatable(const TExprNode::TPtr& expression) {
-    return !expression || !FindNode(expression, [](const TExprNode::TPtr& node) {
-        return NYql::NNodes::TCoNonDeterministicBase::Match(node.Get())
-            || node->IsCallable({"Udf", "ScriptUdf", "SqlCall"});
-    });
-}
+// Without it the operator overload below would hide the expression overload from the calls in this namespace.
+using NKikimr::NKqp::IsRepeatable;
 
 bool CanDuplicateAggregation(const TOpAggregate& aggregate) {
     // Deliberately ignore input types and reduction-order differences.
@@ -26,9 +20,9 @@ bool CanDuplicateAggregation(const TOpAggregate& aggregate) {
     return true;
 }
 
-bool IsRepeatable(const IOperator& op) {
+bool IsRepeatable(const IOperator& op, NYql::TUdfDeterminism& udfs) {
     for (const auto& expression : op.GetExpressions()) {
-        if (!IsRepeatable(expression.get().Node)) {
+        if (!IsRepeatable(expression.get().Node, udfs)) {
             return false;
         }
     }
@@ -43,14 +37,21 @@ bool IsRepeatable(const IOperator& op) {
         case EOperator::Source: {
             const auto& read = CastOperator<TOpRead>(op);
             return !read.Limit && (!read.RangeInfo ||
-                (IsRepeatable(read.RangeInfo->ComputeNode) && IsRepeatable(read.RangeInfo->Points)));
+                (IsRepeatable(read.RangeInfo->ComputeNode, udfs) &&
+                 std::all_of(read.RangeInfo->PointPrefixes.begin(), read.RangeInfo->PointPrefixes.end(),
+                             [&udfs](const TOpRead::TPointPrefix& prefix) {
+                                 return IsRepeatable(prefix.Points, udfs) && IsRepeatable(prefix.Predicate, udfs);
+                             })));
         }
         case EOperator::EmptySource:
-            return IsRepeatable(CastOperator<TOpEmptySource>(op).Input);
+            return IsRepeatable(CastOperator<TOpEmptySource>(op).Input, udfs);
         case EOperator::Aggregate:
             return CanDuplicateAggregation(CastOperator<TOpAggregate>(op));
         case EOperator::Sort:
             return !CastOperator<TOpSort>(op).LimitCond;
+        case EOperator::Sequencer:
+            // Allocating another sequence value changes the observable result.
+            return false;
         // Conservatively reject operators without an explicit repeatability check.
         default:
             return false;
@@ -98,12 +99,13 @@ T CopyDefinitions(const T& definitions, TInfoUnitRegistry& registry, TSubstituti
 
 } // namespace
 
-bool CanDuplicateOperator(const IOperator& op) {
+bool CanDuplicateOperator(const IOperator& op, NYql::TUdfDeterminism& udfs) {
     return (op.Kind != EOperator::Source || CanCopyRead(CastOperator<TOpRead>(op)))
-        && IsRepeatable(op);
+        && IsRepeatable(op, udfs);
 }
 
-bool CanDuplicateSubtree(const IOperator& root, const TSubplans& subplans, size_t maxOperators) {
+bool CanDuplicateSubtree(const IOperator& root, const TSubplans& subplans, NYql::TUdfDeterminism& udfs,
+    size_t maxOperators) {
     THashSet<const IOperator*> visited;
     TVector<const IOperator*> pending{&root};
     while (!pending.empty()) {
@@ -112,7 +114,7 @@ bool CanDuplicateSubtree(const IOperator& root, const TSubplans& subplans, size_
         if (!visited.insert(op).second) {
             continue;
         }
-        if (visited.size() > maxOperators || !CanDuplicateOperator(*op)) {
+        if (visited.size() > maxOperators || !CanDuplicateOperator(*op, udfs)) {
             return false;
         }
         for (const auto* child : op->GetChildren()) {
@@ -189,7 +191,7 @@ private:
             }
         }
         auto copy = original.Kind == EOperator::Replicate
-            ? CopyPort(CastOperator<TOpReplicate>(original)) : original.CopyImpl(Registry, Renames);
+            ? CopyReplicateOutput(CastOperator<TOpReplicate>(original)) : original.CopyImpl(Registry, Renames);
         if (copy) {
             Copies.emplace(&original, copy);
             Order.push_back(&original);
@@ -197,14 +199,14 @@ private:
         return copy;
     }
 
-    TIntrusivePtr<IOperator> CopyPort(const TOpReplicate& original) {
+    TIntrusivePtr<IOperator> CopyReplicateOutput(const TOpReplicate& original) {
         const auto& originalHub = original.GetReplicate();
         auto [it, inserted] = Hubs.try_emplace(&originalHub);
         if (inserted) {
             it->second = TReplicate::Create(Copies.at(original.GetInput().Get()), originalHub.Pos, Registry);
         }
         auto& hub = it->second;
-        // Preserve primary/secondary identity even when a secondary port is
+        // Preserve primary/secondary identity even when a secondary output is
         // visited first, or the primary is not part of the copied graph.
         auto copy = TIntrusivePtr<TOpReplicate>(new TOpReplicate(hub, original.GetIndex()));
         hub->NextOutputIndex_ = std::max(hub->NextOutputIndex_, original.GetIndex() + 1);
@@ -264,8 +266,11 @@ TIntrusivePtr<IOperator> TOpRead::CopyImpl(TInfoUnitRegistry& registry, TSubstit
     if (!CanCopyRead(*this)) {
         return nullptr;
     }
-    return MakeIntrusive<TOpRead>(Alias, CopyColumns(Columns_, registry, renames), StorageType,
-        TableCallable, nullptr, Limit, RangeInfo, std::nullopt, SortDir, TPhysicalOpProps{}, Pos);
+    auto read = MakeIntrusive<TOpRead>(Alias, CopyColumns(Columns_, registry, renames), StorageType,
+        TableCallable, nullptr, Limit, RangeInfo, std::nullopt, SortDir, TPhysicalOpProps{}, Pos, RequireSortedRead);
+    read->ForcePrimary = ForcePrimary;
+    read->ForceIndex = ForceIndex;
+    return read;
 }
 
 TIntrusivePtr<IOperator> TOpMap::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {
@@ -280,7 +285,12 @@ TIntrusivePtr<IOperator> TOpFilter::CopyImpl(TInfoUnitRegistry&, TSubstitutions&
     return MakeIntrusive<TOpFilter>(GetInput(), Pos, TPhysicalOpProps{}, FilterExpr, PartiallyPushedDown);
 }
 
-TIntrusivePtr<IOperator> TOpJoin::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
+TIntrusivePtr<IOperator> TOpJoin::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {
+    if (IsMarkJoin()) {
+        // The mark is the one column a join defines.
+        return MakeIntrusive<TOpJoin>(GetLeftInput(), GetRightInput(), Pos, JoinKeys, MarkKeys,
+            CopyDefinition(*MarkOutput, registry, renames));
+    }
     return MakeIntrusive<TOpJoin>(GetLeftInput(), GetRightInput(), Pos, JoinKind, JoinKeys, JoinFilters);
 }
 
@@ -310,19 +320,26 @@ TIntrusivePtr<IOperator> TOpWindow::CopyImpl(TInfoUnitRegistry& registry, TSubst
 }
 
 TIntrusivePtr<IOperator> TOpSort::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
-    return MakeIntrusive<TOpSort>(GetInput(), Pos, TPhysicalOpProps{}, SortElements, LimitCond, SortPhase);
+    auto copy = MakeIntrusive<TOpSort>(GetInput(), Pos, TPhysicalOpProps{}, SortElements, LimitCond, SortPhase);
+    copy->InputOrdered = InputOrdered;
+    return copy;
 }
 
 TIntrusivePtr<IOperator> TOpLimit::CopyImpl(TInfoUnitRegistry&, TSubstitutions&) const {
-    return MakeIntrusive<TOpLimit>(GetInput(), Pos, TPhysicalOpProps{}, LimitCond, OffsetCond, LimitPhase);
+    auto copy = MakeIntrusive<TOpLimit>(GetInput(), Pos, TPhysicalOpProps{}, LimitCond, OffsetCond, LimitPhase);
+    copy->OrderedInput = OrderedInput;
+    return copy;
 }
 
 TIntrusivePtr<IOperator> TOpTableEffect::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {
-    TOrderedIUs<TString> returning;
-    for (const auto& [id, name] : ReturningColumns_.Items()) {
-        returning.Append(CopyDefinition(id, registry, renames), name);
+    auto options = Options;
+    options.ReturningColumns = {};
+    for (const auto& [id, name] : Options.ReturningColumns.Items()) {
+        options.ReturningColumns.Append(CopyDefinition(id, registry, renames), name);
     }
-    return MakeIntrusive<TOpTableEffect>(GetInput(), Pos, Table, EffectType, Options, Columns_, std::move(returning));
+    // Input/default columns are uses; the normal copy
+    // renaming pass rebinds them. Returning columns above are fresh definitions.
+    return MakeIntrusive<TOpTableEffect>(GetInput(), Pos, Table, EffectType, std::move(options));
 }
 
 } // namespace NKikimr::NKqp

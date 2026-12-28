@@ -1,12 +1,12 @@
 #include "controller_impl.h"
 
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
+
 #include <util/generic/guid.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
-
-extern const TString ReplicationConsumerName;
 
 class TController::TTxAssignStreamName: public TTxBase {
     TEvPrivate::TEvAssignStreamName::TPtr Ev;
@@ -53,20 +53,13 @@ public:
             return true;
         }
 
-        target->SetStreamName(CreateGuidAsString());
+        // For a topic target the source stream is the replication consumer.
+        // Keep both persisted names identical for describe and source cleanup.
+        const auto& config = Replication->GetConfig();
+        target->SetStreamName(target->GetKind() == TReplication::ETargetKind::Topic && config.HasConsumerName()
+            ? TString(NPersQueue::ConvertNewConsumerName(config.GetConsumerName())) : CreateGuidAsString());
 
-        TString consumerName;
-        if (Replication->GetConfig().HasTransferSpecific()) {
-            auto& target = Replication->GetConfig().GetTransferSpecific().GetTarget();
-            if (target.HasConsumerName()) {
-                consumerName = target.GetConsumerName();
-            } else {
-                consumerName = CreateGuidAsString();
-            }
-        } else {
-            consumerName = ReplicationConsumerName;
-        }
-        target->SetStreamConsumerName(consumerName);
+        target->SetStreamConsumerName(target->BuildStreamConsumerName());
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(

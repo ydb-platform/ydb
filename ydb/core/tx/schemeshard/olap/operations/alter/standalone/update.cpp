@@ -2,35 +2,54 @@
 #include <ydb/core/tx/schemeshard/olap/operations/alter/abstract/converter.h>
 #include <ydb/core/tx/schemeshard/olap/common/common.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NSchemeShard::NOlap::NAlter {
+
+TConclusionStatus TStandaloneSchemaUpdate::DoRestoreImpl(
+    const TUpdateRestoreContext& context, const TColumnTableInfo::TPtr& alterData) {
+    UpdateSchema = alterData->AlterBody->HasAlterSchema();
+    UpdateTTL = alterData->AlterBody->HasAlterTtlSettings();
+    TargetStandalone = std::make_shared<TStandaloneTable>(context.GetOriginalEntity().GetPathId(), alterData);
+    return TConclusionStatus::Success();
+}
 
 NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpdateInitializationContext& context) {
     const auto& originalTable = context.GetOriginalEntityAsVerified<TStandaloneTable>();
+
     auto alter = TConverterModifyToAlter().Convert(*context.GetModification());
     if (alter.IsFail()) {
         return alter;
     }
     auto alterCS = alter.DetachResult();
+    UpdateSchema = alterCS.HasAlterSchema();
+    UpdateTTL = alterCS.HasAlterTtlSettings();
+    std::optional<TOlapSchemaUpdate> alterSchema;
+    std::optional<TOlapTTLUpdate> alterTTL;
+    std::optional<TOlapMultiColumnStatisticsUpdate> alterMultiColumnStatistics;
     if (alterCS.HasAlterSchema()) {
         TSimpleErrorCollector collector;
         TOlapSchemaUpdate schemaUpdate;
         if (!schemaUpdate.Parse(alterCS.GetAlterSchema(), collector)) {
             return TConclusionStatus::Fail("update parse error: " + collector->GetErrorMessage() + ". in alter constructor STANDALONE_UPDATE");
         }
-        AlterSchema = std::move(schemaUpdate);
+        alterSchema = std::move(schemaUpdate);
     }
     if (alterCS.HasAlterTtlSettings()) {
-        AlterTTL = alterCS.GetAlterTtlSettings();
+        alterTTL = alterCS.GetAlterTtlSettings();
     }
     if (alterCS.UpsertMultiColumnStatisticsSize() || alterCS.DropMultiColumnStatisticsSize()) {
+        if (!AppData()->FeatureFlags.GetEnableColumnStatistics()) {
+            return TConclusionStatus::Fail("Multi-column statistics support is disabled");
+        }
         TOlapMultiColumnStatisticsUpdate statisticsUpdate;
         TSimpleErrorCollector statisticsCollector;
         if (!statisticsUpdate.Parse(alterCS, statisticsCollector)) {
             return TConclusionStatus::Fail("statistics update error: " + statisticsCollector->GetErrorMessage() + ". in alter constructor STANDALONE_UPDATE");
         }
-        AlterMultiColumnStatistics = std::move(statisticsUpdate);
+        alterMultiColumnStatistics = std::move(statisticsUpdate);
     }
-    if (!AlterSchema && !AlterTTL && !AlterMultiColumnStatistics) {
+    if (!alterSchema && !alterTTL && !alterMultiColumnStatistics) {
         return TConclusionStatus::Fail("no data for update");
     }
 
@@ -39,15 +58,15 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
 
     TSimpleErrorCollector collector;
     TOlapSchema targetSchema = originalSchema;
-    if (AlterSchema) {
-        if (!targetSchema.Update(*AlterSchema, collector)) {
+    if (alterSchema) {
+        if (!targetSchema.Update(*alterSchema, collector)) {
             return TConclusionStatus::Fail("schema update error: " + collector->GetErrorMessage() + ". in alter constructor STANDALONE_UPDATE");
         }
     }
 
     TOlapMultiColumnStatisticsDescription targetMultiColumnStatistics = originalTable.GetTableMultiColumnStatisticsVerified();
-    if (AlterMultiColumnStatistics) {
-        if (!targetMultiColumnStatistics.ApplyUpdate(targetSchema, *AlterMultiColumnStatistics, collector)) {
+    if (alterMultiColumnStatistics) {
+        if (!targetMultiColumnStatistics.ApplyUpdate(targetSchema, *alterMultiColumnStatistics, collector)) {
             return TConclusionStatus::Fail("statistics update error: " + collector->GetErrorMessage() + ". in alter constructor STANDALONE_UPDATE");
         }
     }
@@ -66,15 +85,21 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
         }
     }
 
-    if (!CheckTargetSchema(targetSchema)) {
-        return TConclusionStatus::Fail("schema update error: sparsed columns are disabled");
+    if (auto schemaCheck = CheckTargetSchema(targetSchema); schemaCheck.IsFail()) {
+        return schemaCheck;
     }
     auto description = originalTable.GetTableInfoVerified().Description;
     targetSchema.Serialize(*description.MutableSchema());
     targetMultiColumnStatistics.Serialize(description);
+    if (alterSchema && !alterSchema->GetColumns().GetDropColumns().empty()) {
+        const auto& droppedColumns = alterSchema->GetColumns().GetDropColumns();
+        EraseIf(*description.MutableMultiColumnStatistics(), [&](const auto& stat) {
+            return AnyOf(stat.GetColumnNames(), [&](const auto& name) { return droppedColumns.contains(name); });
+        });
+    }
     auto ttl = originalTable.GetTableTTLOptional() ? *originalTable.GetTableTTLOptional() : TOlapTTL();
-    if (AlterTTL) {
-        auto patch = ttl.Update(*AlterTTL);
+    if (alterTTL) {
+        auto patch = ttl.Update(*alterTTL);
         if (patch.IsFail()) {
             return patch;
         }

@@ -210,6 +210,31 @@ Y_UNIT_TEST_SUITE(TPlan2SvgStageNodes) {
         return viz.PrintSvg();
     }
 
+    Y_UNIT_TEST(ColumnShardScanPanel) {
+        const auto svg = RenderStage(StagePlan(R"(
+            "PhysicalStageId":7,
+            "CsScanStats":{"SourcesCount":4,"ActiveTimeUs":20,"WaitTimeUs":0,
+                "RequestedMemoryBytes":{"Count":1,"Sum":0,"Min":0,"Max":0},
+                "Metasteps":[{"Name":"FETCH_PROJECTION_COLUMNS","Calls":3,"ActiveTimeUs":20,"WaitTimeUs":0,
+                    "Steps":[{"Name":"ASSEMBLER::LAST","Calls":3,"ActiveTimeUs":20,"WaitTimeUs":0,
+                        "Details":{"TotalInputBytes":90,"Columns":[
+                            {"Column":"a<&b","Codec":"ZSTD","Encoding":"PLAIN",
+                             "InputBytes":{"Count":3,"Sum":90,"Min":10,"Max":60}}]}}]}]})"));
+        AssertWellFormed(svg, "ColumnShard scan");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "ColumnShard Stage 7");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "3 / 4");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "FETCH_PROJECTION_COLUMNS");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "ASSEMBLER::LAST");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "a&lt;&amp;b");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "ZSTD");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "PLAIN");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "Requested memory");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "Total 0B  Min 0B  Avg 0B  Max 0B  Count 1");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "<span>90B</span><span>10B</span><span>30B</span><span>60B</span>");
+        UNIT_ASSERT_STRING_CONTAINS(svg, "—");
+        UNIT_ASSERT(!RenderStage(StagePlan(R"("CsScanStats":{})")).Contains("data-cs-panel"));
+    }
+
     size_t CountAreas(const TString& svg) {
         size_t count = 0;
         for (size_t pos = svg.find(AreaEnd()); pos != TString::npos; pos = svg.find(AreaEnd(), pos + 1)) {
@@ -447,6 +472,30 @@ Y_UNIT_TEST_SUITE(TPlan2SvgLoad) {
         UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->NodeType, "ResultSet");
     }
 
+    Y_UNIT_TEST(PeakMemoryBarAndCurrentMemoryTimeline) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","Plans":[{"Node Type":"Stage","PlanNodeId":1,"Stats":{"Tasks":2,
+                "MaxMemoryUsage":{"Count":2,"Sum":12582912,"Min":4194304,"Max":8388608},
+                "MemoryUsageMB":{"Count":2,"Sum":3,"Min":1,"Max":2,"History":[0,8,1,3]}}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 12.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 100%, ∑12.00MB, 4.00MB | 6.00MB | 8.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Max MEM 8.00MB</title>"), svg);
+    }
+
+    Y_UNIT_TEST(LegacyPeakHistoryDoesNotDrawCurrentUsage) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","Plans":[{"Node Type":"Stage","PlanNodeId":1,"Stats":{"Tasks":1,
+                "MaxMemoryUsage":{"Count":1,"Sum":4194304,"History":[0,1048576,1,4194304]}}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 100%, 4.00MB</title>"), svg);
+        UNIT_ASSERT_C(!svg.Contains("<title>Max MEM "), svg);
+    }
+
     Y_UNIT_TEST(SimplifiedSelectsSimplifiedPlan) {
         const TString plans = R"({
             "Plan": {"Node Type": "Query", "Plans": [{"Node Type": "Full"}]},
@@ -464,6 +513,100 @@ Y_UNIT_TEST_SUITE(TPlan2SvgLoad) {
         UNIT_ASSERT_VALUES_EQUAL(simplified.Plans.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(simplified.Plans[0]->NodeType, "Simple");
         UNIT_ASSERT(simplified.Config.Simplified);
+    }
+
+    Y_UNIT_TEST(SimplifiedResultSetPreservesTopOperator) {
+        const TString plans = R"({"SimplifiedPlan":{
+            "Node Type":"ResultSet","PlanNodeType":"ResultSet","Plans":[{
+                "Node Type":"Sort","PlanNodeId":1,
+                "Operators":[{"Name":"Sort","SortBy":[{"Column":"a","Ascending":true,"NullsFirst":true}]}],
+                "Plans":[{
+                    "Node Type":"Merge","PlanNodeType":"Connection","PlanNodeId":2,
+                    "SortColumns":[{"Column":"a","Ascending":true,"NullsFirst":true}],
+                    "Plans":[{
+                        "Node Type":"TableFullScan","PlanNodeId":3,
+                        "Operators":[{"Name":"TableFullScan","Table":"t","ReadColumns":["a"]}]
+                    }]
+                }]
+            }]
+        }})";
+
+        TVisualizer viz;
+        viz.LoadPlans(plans, /*simplified=*/true);
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->NodeType, "ResultSet");
+        UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->Stages[0]->NodeType, "Sort");
+        AssertWellFormed(viz.PrintSvg(), "simplified result set");
+    }
+
+    Y_UNIT_TEST(ReadRangesExpressionIsRendered) {
+        const TString plan = R"({"SimplifiedPlan":{"Plans":[{
+            "Node Type":"ResultSet","PlanNodeId":2,"Plans":[{
+                "Node Type":"TableRangeScan","PlanNodeId":1,"Operators":[{
+                    "Name":"TableRangeScan","Table":"/Root/t","ReadColumns":["a"],
+                    "ReadRangesExpression":"a ∈ (-∞, $hi) ∪ {\"<&\"}"
+                }]
+            }]
+        }]}})";
+        TPlanVisualizer viz;
+        viz.LoadPlans(plan, true);
+        const auto svg = viz.PrintSvg();
+        AssertWellFormed(svg, "range expression");
+        UNIT_ASSERT_C(svg.Contains("Range expression: a ∈ (-∞, $hi) ∪ {\"&lt;&amp;\"}"), svg);
+    }
+
+    Y_UNIT_TEST(NamedRangeOperationsAreRendered) {
+        const TString plan = R"json({"SimplifiedPlan":{"Plans":[{
+            "Node Type":"ResultSet","PlanNodeId":2,"Plans":[{
+                "Node Type":"TableRangeScan","PlanNodeId":1,"Operators":[{
+                    "Name":"TableRangeScan","Table":"/Root/t","ReadColumns":["a", "b"],
+                    "ReadRangesExpression":"range_product(in_ranges(a, $list, limit=10000), b ∈ {7}, limit=10000)"
+                }]
+            }]
+        }]}})json";
+        TPlanVisualizer viz;
+        viz.LoadPlans(plan, true);
+        const auto svg = viz.PrintSvg();
+        AssertWellFormed(svg, "named range operations");
+        UNIT_ASSERT_C(svg.Contains("Range expression: range_product(in_ranges(a, $list, limit=10000), b ∈ {7}, limit=10000)"), svg);
+    }
+
+    Y_UNIT_TEST(EmptyRangesAndOpaqueExpressionsAreVisible) {
+        for (const bool empty : {true, false}) {
+            const TString plan = TStringBuilder() << R"json({"Plan":{"Plans":[{
+                "Node Type":"ResultSet","PlanNodeId":2,"Plans":[{
+                    "Node Type":"TableRangeScan","PlanNodeId":1,"Operators":[{
+                        "Name":"TableRangeScan","Table":"/Root/t","ReadColumns":["a"],
+                        "ReadRangesExpression":"f2($p)"
+                        )json" << (empty ? ", \"ReadRanges\": []" : "") << R"json(
+                    }]
+                }]
+            }]}})json";
+            TPlanVisualizer viz;
+            viz.LoadPlans(plan);
+            const auto svg = viz.PrintSvg();
+            AssertWellFormed(svg, "empty or opaque ranges");
+            UNIT_ASSERT_VALUES_EQUAL(svg.Contains("∅"), empty);
+            UNIT_ASSERT_VALUES_EQUAL(svg.Contains("Range expression: f2($p)"), !empty);
+        }
+    }
+
+    Y_UNIT_TEST(ReadRangesTakePrecedenceOverExpression) {
+        for (const TStringBuf field : {"ReadRanges", "ReadRange"}) {
+            const TString plan = TStringBuilder() << R"({"Plan":{"Plans":[{
+                "Node Type":"ResultSet","PlanNodeId":2,"Plans":[{
+                    "Node Type":"TableRangeScan","PlanNodeId":1,"Operators":[{
+                        "Name":"TableRangeScan","Table":"/Root/t","ReadColumns":["a"],
+                        ")" << field << R"(":["[{a: 7}, {a: 7}]"],"ReadRangesExpression":"unused fallback"
+                    }]
+                }]
+            }]}})";
+            TPlanVisualizer viz;
+            viz.LoadPlans(plan);
+            const auto svg = viz.PrintSvg();
+            UNIT_ASSERT_C(svg.Contains("[{a: 7}, {a: 7}]"), svg);
+            UNIT_ASSERT_C(!svg.Contains("unused fallback"), svg);
+        }
     }
 
     // A plan node the loader does not understand is rejected rather than drawn wrong.
@@ -660,6 +803,57 @@ Y_UNIT_TEST_SUITE(TPlan2SvgFormat) {
 }
 
 Y_UNIT_TEST_SUITE(TPlan2SvgParse) {
+
+    Y_UNIT_TEST(StructuredProperties) {
+        const auto sort = Json(R"([{"Column":"t.a","Ascending":false,"NullsFirst":false}])");
+        for (const auto* name : {"SortBy", "TopSortBy", "OrderBy", "SortColumns"}) {
+            UNIT_ASSERT_VALUES_EQUAL(FormatPlanProperty(name, sort), "t.a desc nulls last");
+        }
+        const auto columns = Json(R"(["b","a, c"])");
+        for (const auto* name : {"Columns", "GroupBy", "PartitionBy", "LookupKeyPrefix"}) {
+            UNIT_ASSERT_VALUES_EQUAL(FormatPlanProperty(name, columns), "b, a, c");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(FormatPlanProperty("Aggregation", Json(R"([
+            {"Output":"n","Function":"count","Arguments":["t.a"],"Distinct":true},
+            {"Output":"s","Function":"sum","Arguments":["t.b"],"Distinct":false}
+        ])")), "{n: count(distinct t.a), s: sum(t.b)}");
+        UNIT_ASSERT_VALUES_EQUAL(FormatPlanProperty("Frame", Json(R"({
+            "Type":"Rows","Begin":{"Kind":"Preceding","Value":0},"End":{"Kind":"UnboundedFollowing"}
+        })")), "Rows[Preceding 0, UnboundedFollowing]");
+        UNIT_ASSERT_VALUES_EQUAL(FormatSortColumn(NJson::TJsonValue("a (Desc)")), "a (Desc)");
+    }
+
+    Y_UNIT_TEST(NumericEstimatesAndBooleanFlags) {
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetEstimation(Json(R"({"E-Cost":123.5,"E-Rows":1000,"E-Size":4096})")),
+            GetEstimation(Json(R"({"E-Cost":"123.5","E-Rows":"1000","E-Size":"4096"})")));
+        for (const auto* flag : {"true", "false", "\"True\"", "\"False\""}) {
+            bool value = true;
+            ReadBoolString(Json(TStringBuilder() << "{\"Parallel\":" << flag << "}"), "Parallel", value);
+            UNIT_ASSERT_VALUES_EQUAL(value, TString(flag) == "true" || TString(flag) == "\"True\"");
+        }
+    }
+
+    Y_UNIT_TEST(StructuredOperatorsRenderLikeLegacy) {
+        auto render = [](TStringBuf operators) {
+            TPlanVisualizer viz;
+            viz.LoadPlans(TStringBuilder() << R"({"Plan":{"Plans":[{"Node Type":"ResultSet","PlanNodeId":2,"Plans":[
+                {"Node Type":"Stage","PlanNodeId":1,"Operators":)" << operators << "}]}]}}");
+            return viz.PrintSvg();
+        };
+        const auto legacy = render(R"([
+            {"Name":"Sort","SortBy":"a desc nulls last","E-Cost":"123","E-Rows":"45","E-Size":"2048"},
+            {"Name":"Aggregate","GroupBy":"b, c","Aggregation":"{n: count(distinct a)}","Pushdown":"True"},
+            {"Name":"TopSort","Limit":"5","TopSortBy":"b asc nulls first"}
+        ])");
+        const auto structured = render(R"([
+            {"Name":"Sort","SortBy":[{"Column":"a","Ascending":false,"NullsFirst":false}],"E-Cost":123,"E-Rows":45,"E-Size":2048},
+            {"Name":"Aggregate","GroupBy":["b","c"],"Aggregation":[{"Output":"n","Function":"count","Arguments":["a"],"Distinct":true}],"Pushdown":true},
+            {"Name":"TopSort","Limit":"5","TopSortBy":[{"Column":"b","Ascending":true,"NullsFirst":true}]}
+        ])");
+        UNIT_ASSERT_C(legacy == structured, Diff(legacy, structured));
+        AssertWellFormed(structured, "structured properties");
+    }
 
     Y_UNIT_TEST(TableOrIndexName) {
         UNIT_ASSERT_VALUES_EQUAL(ParseTableOrIndexName("table"), "table");

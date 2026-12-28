@@ -7,7 +7,8 @@
 namespace NKikimr::NOlap::NReader::NCommon {
 
 void TPortionAccessorFetchingSubscriber::TStartJob::Start(std::unique_ptr<TDataSourceLease> sourceLease) {
-    Request->RegisterSubscriber(std::make_shared<TPortionAccessorFetchingSubscriber>(Step, std::move(sourceLease)));
+    sourceLease->GetSource().StartStepWait(Step.GetCurrentStep());
+    Request->RegisterSubscriber(std::make_shared<TPortionAccessorFetchingSubscriber>(std::move(Step), std::move(sourceLease)));
     Manager->AskData(Request);
 }
 
@@ -25,7 +26,8 @@ void TPortionAccessorFetchingSubscriber::DoOnRequestsFinished(TDataAccessorsResu
         return;
     }
 
-    AFL_VERIFY(result.GetPortions().size() == 1)("count", result.GetPortions().size());
+    YDB_LOG_VERIFY(result.GetPortions().size() == 1,
+        {"count", result.GetPortions().size()});
     source.SetPortionAccessor(std::move(result.ExtractPortions().begin()->second));
     auto context = source.GetContext()->GetCommonContext();
     auto task = std::make_shared<NReader::NCommon::TStepAction>(std::move(SourceLease), std::move(Step), ScanActorId, false);
@@ -33,8 +35,8 @@ void TPortionAccessorFetchingSubscriber::DoOnRequestsFinished(TDataAccessorsResu
 }
 
 TPortionAccessorFetchingSubscriber::TPortionAccessorFetchingSubscriber(
-    const TFetchingScriptCursor& step, std::unique_ptr<TDataSourceLease> sourceLease)
-    : Step(step)
+    TFetchingScriptCursor&& step, std::unique_ptr<TDataSourceLease> sourceLease)
+    : Step(std::move(step))
     , SourceLease(std::move(sourceLease))
     , Guard(SourceLease->GetSource().GetContext()->GetCommonContext()->GetCounters().GetFetcherAcessorsGuard())
     , ScanActorId(SourceLease->GetSource().GetContext()->GetCommonContext()->GetScanActorId())

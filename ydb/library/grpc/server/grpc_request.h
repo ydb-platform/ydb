@@ -218,12 +218,16 @@ public:
     }
 
     void ReplyError(grpc::StatusCode code, const TString& msg, const TString& details) override {
-        FinishGrpcStatus(code, msg, details, false);
+        FinishGrpcStatus(grpc::Status(code, msg, details), false);
+    }
+
+    void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const TGrpcErrorDetails& details) override {
+        FinishGrpcStatus(MakeGrpcStatus(code, msg, details), false);
     }
 
     void ReplyUnauthenticated(const TString& in) override {
         const TString message = in.empty() ? TString("unauthenticated") : TString("unauthenticated, ") + in;
-        FinishGrpcStatus(grpc::StatusCode::UNAUTHENTICATED, message, "", false);
+        FinishGrpcStatus(grpc::Status(grpc::StatusCode::UNAUTHENTICATED, message), false);
     }
 
     void SetNextReplyCallback(TOnNextReply&& cb) override {
@@ -262,6 +266,8 @@ public:
     }
 
 private:
+    friend struct TGRpcRequestTestAccess;
+
     void Clone() {
         if (!Server_->IsShuttingDown()) {
             if (RequestCallback_) {
@@ -367,7 +373,8 @@ private:
         }
     }
 
-    void FinishGrpcStatus(grpc::StatusCode code, const TString& msg, const TString& details, bool urgent) {
+    void FinishGrpcStatus(const grpc::Status& status, bool urgent) {
+        const auto code = status.error_code();
         Y_ABORT_UNLESS(code != grpc::OK);
         if (code == grpc::StatusCode::UNAUTHENTICATED) {
             Counters_->CountNotAuthenticated();
@@ -377,23 +384,23 @@ private:
 
         if (Writer_) {
             GRPC_LOG_DEBUG(Logger_, "[%p] issuing response Name# %s nodata (%s) peer# %s, grpc status# (%d)", this,
-                GetRpcMethodName().c_str(), msg.c_str(), this->Context.peer().c_str(), (int)code);
+                GetRpcMethodName().c_str(), status.error_message().c_str(), this->Context.peer().c_str(), (int)code);
             StateFunc_ = &TThis::SetFinishError;
             TOut resp;
             OnBeforeCall();
             Finished_ = true;
-            Writer_->Finish(TUniversalResponseRef<TOut>(&resp), grpc::Status(code, msg, details), GetGRpcTag());
+            Writer_->Finish(TUniversalResponseRef<TOut>(&resp), status, GetGRpcTag());
         } else {
             GRPC_LOG_DEBUG(Logger_, "[%p] issuing response Name# %s nodata (%s) peer# %s, grpc status# (%d)"
-                                    " (enqueued)", this, GetRpcMethodName().c_str(), msg.c_str(), this->Context.peer().c_str(), (int)code);
-            auto cb = [this, code, msg, details]() {
+                                    " (enqueued)", this, GetRpcMethodName().c_str(), status.error_message().c_str(), this->Context.peer().c_str(), (int)code);
+            auto cb = [this, status]() {
                 GRPC_LOG_DEBUG(Logger_, "[%p] issuing response Name# %s nodata (%s) peer# %s, grpc status# (%d)"
-                                        " (pushed to grpc)", this, GetRpcMethodName().c_str(), msg.c_str(),
-                               this->Context.peer().c_str(), (int)code);
+                                        " (pushed to grpc)", this, GetRpcMethodName().c_str(), status.error_message().c_str(),
+                               this->Context.peer().c_str(), (int)status.error_code());
                 StateFunc_ = &TThis::SetFinishError;
                 OnBeforeCall();
                 Finished_ = true;
-                StreamWriter_->Finish(grpc::Status(code, msg, details), GetGRpcTag());
+                StreamWriter_->Finish(status, GetGRpcTag());
             };
             StreamAdaptor_->Enqueue(std::move(cb), urgent);
         }
@@ -463,7 +470,10 @@ private:
         } else {
             //This request has not been counted
             SkipUpdateCountersOnError = true;
-            FinishGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "no resource", "", true);
+            FinishGrpcStatus(MakeGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "no resource", {
+                .IssueCode = TGrpcErrorDetails::OverloadedIssueCode,
+                .MinimalRetryDelay = TDuration::Seconds(1),
+            }), true);
         }
         return true;
     }
@@ -527,6 +537,12 @@ private:
     }
 
     void OnFinish(EQueueEventStatus evStatus) {
+        // Claim completion before updating ClientLost_: subscribers must observe
+        // the cancellation state of the first notification, even on reentry.
+        if (FinishStarted_.exchange(true)) {
+            return;
+        }
+
         if (this->Context.IsCancelled()) {
             ClientLost_.store(true);
             FinishPromise_.SetValue(EFinishStatus::CANCEL);
@@ -590,6 +606,7 @@ private:
     bool SkipUpdateCountersOnError = false;
     IStreamAdaptor::TPtr StreamAdaptor_;
     std::atomic<bool> ClientLost_ = false;
+    std::atomic<bool> FinishStarted_ = false;
 };
 
 template<typename TIn, typename TOut, typename TService, typename TInProtoPrinter = ::NKikimr::TSecurityTextFormatPrinter<TIn>, typename TOutProtoPrinter = ::NKikimr::TSecurityTextFormatPrinter<TOut>>

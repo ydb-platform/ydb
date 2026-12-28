@@ -8,6 +8,7 @@
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 
 namespace NKikimr::NOlap {
@@ -18,6 +19,19 @@ ui64 TPortionInfo::GetColumnRawBytes() const {
 
 ui64 TPortionInfo::GetColumnBlobBytes() const {
     return GetMeta().GetColumnBlobBytes();
+}
+
+bool TPortionInfo::HasBlobsInBlobStorage(const TIndexInfo& indexInfo) const {
+    using NBlobOperations::TGlobal;
+    if (IsDefaultTier(TGlobal::DefaultStorageId)) {
+        return true;
+    }
+    if (const auto& bsIndexBlobBytes = Meta.GetBsIndexBlobBytes(); bsIndexBlobBytes.has_value()) {
+        return *bsIndexBlobBytes != 0;
+    }
+    return AnyOf(indexInfo.GetEntityIds(), [&](const auto entityId) {
+        return GetEntityStorageId(entityId, indexInfo) == TGlobal::DefaultStorageId;
+    });
 }
 
 ui64 TPortionInfo::GetSmallBlobBytesInBlobStorage(const ui64 smallBlobThresholdBytes) const {
@@ -61,14 +75,14 @@ TString TPortionInfo::DebugString(const bool withDetails) const {
     sb << "column_size:" << GetColumnBlobBytes() << ";"
        << "index_size:" << GetIndexBlobBytes() << ";"
        << "meta:(" << Meta.DebugString() << ");";
-    if (HasRemoveSnapshot()) {
-        sb << "remove_snapshot:(" << RemoveSnapshot.Get().DebugString() << ");";
+    if (const auto* removed = GetRemoveSnapshot()) {
+        sb << "remove_snapshot:(" << removed->DebugString() << ");";
     }
     return sb << ")";
 }
 
 ui64 TPortionInfo::GetMetadataMemorySize() const {
-    return sizeof(TPortionInfo) - sizeof(TPortionMeta) + Meta.GetMetadataMemorySize();
+    return GetFixedSize() - sizeof(TPortionMeta) + Meta.GetMetadataMemorySize();
 }
 
 ui64 TPortionInfo::GetApproxChunksCount(const ui32 schemaColumnsCount) const {
@@ -79,8 +93,8 @@ void TPortionInfo::SerializeToProto(const std::vector<TUnifiedBlobId>& blobIds, 
     PathId.ToProto(proto);
     proto.SetPortionId(PortionId);
     proto.SetSchemaVersion(GetSchemaVersionVerified());
-    if (HasRemoveSnapshot()) {
-        *proto.MutableRemoveSnapshot() = RemoveSnapshot.Get().SerializeToProto();
+    if (const auto* removed = GetRemoveSnapshot()) {
+        *proto.MutableRemoveSnapshot() = removed->SerializeToProto();
     }
 
     *proto.MutableMeta() = Meta.SerializeToProto(blobIds, GetProduced());
@@ -100,17 +114,27 @@ TConclusionStatus TPortionInfo::DeserializeFromProto(const NKikimrColumnShardDat
             return parse;
         }
 
-        RemoveSnapshot.Set(std::move(tmp));
+        SetRemoveSnapshot(tmp);
     }
 
     return TConclusionStatus::Success();
 }
 
 ISnapshotSchema::TPtr TPortionInfo::GetSchema(const TVersionedIndex& index) const {
-    AFL_VERIFY(SchemaVersion);
+    YDB_LOG_VERIFY(SchemaVersion);
     auto schema = index.GetSchemaVerified(SchemaVersion);
-    AFL_VERIFY(!!schema)("details", TStringBuilder() << "cannot find schema for version " << SchemaVersion);
+    YDB_LOG_VERIFY(!!schema,
+        {"details", TStringBuilder() << "cannot find schema for version " << SchemaVersion});
     return schema;
+}
+
+bool TPortionInfo::NeedSchemeActualization(const TVersionedIndex& index) const {
+    const auto& threshold = index.GetSchemeActualizationThreshold();
+    return threshold && GetSchemaVersionVerified() < *threshold;
+}
+
+ISnapshotSchema::TPtr TPortionInfo::GetRewriteSchema(const TVersionedIndex& index) const {
+    return NeedSchemeActualization(index) ? index.GetLastSchema() : GetSchema(index);
 }
 
 bool TPortionInfo::NeedShardingFilter(const TGranuleShardingInfo& shardingInfo) const {

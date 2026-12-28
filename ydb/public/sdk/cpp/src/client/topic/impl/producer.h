@@ -3,6 +3,7 @@
 #include <ydb/public/sdk/cpp/src/client/topic/common/callback_context.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/write_session_impl.h>
 #include <ydb/public/sdk/cpp/src/client/topic/impl/topic_impl.h>
+#include <ydb/public/sdk/cpp/src/client/topic/impl/writer_metrics.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/producer.h>
 
 #include <library/cpp/threading/future/future.h>
@@ -11,6 +12,7 @@
 #include <util/thread/factory.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -18,6 +20,7 @@
 namespace NYdb::inline Dev::NTopic {
 
 struct TProducerMessageInfoTestHelper;
+struct TProducerRetryPolicyTestHelper;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TProducer
@@ -26,6 +29,7 @@ class TProducer : public IProducer,
                   public TContinuationTokenIssuer,
                   public std::enable_shared_from_this<TProducer> {
     friend struct TProducerMessageInfoTestHelper;
+    friend struct TProducerRetryPolicyTestHelper;
 
 private:
     static constexpr size_t MAX_EPOCH = 1'000'000'000;
@@ -68,6 +72,7 @@ private:
         bool HasKey = false;
         std::uint32_t Partition = UNKNOWN_PARTITION_ID;
         bool Sent = false;
+        std::chrono::steady_clock::time_point FirstHandOffAt; // writer metrics: {} until the first hand-off
         std::vector<NThreading::TPromise<TFlushResult>> FlushPromises;
 
         void AssignPartition(const std::string& key, const std::string& choosePartitionKey, std::uint32_t partition);
@@ -131,21 +136,6 @@ private:
         NotInitialized,
         WithoutSeqNo,
         WithSeqNo,
-    };
-
-    ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    // Custom retry policy
-
-    struct TProducerRetryPolicy : public ::IRetryPolicy<EStatus> {
-        using TSelf = TProducerRetryPolicy;
-        using TPtr = std::shared_ptr<TSelf>;
-
-        TProducerRetryPolicy(TProducer* producer);
-        ~TProducerRetryPolicy() = default;
-        typename IRetryState::TPtr CreateRetryState() const override;
-
-    private:
-        TProducer* Producer;
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -489,6 +479,9 @@ private:
     std::map<std::string, std::uint32_t> PartitionsIndex;
 
     TProducerSettings Settings;
+    // The lease refers to the registry in Connections and the name in Settings.
+    TWriterNameLease WriterNameLease;
+    std::shared_ptr<TWriterMetrics> WriterMetrics;
     std::atomic<ESeqNoStrategy> SeqNoStrategy = ESeqNoStrategy::NotInitialized;
     std::atomic<std::uint64_t> ReservedMemory = 0;
     TLockFreeQueue<TClientRequest> ClientRequests;
@@ -514,7 +507,6 @@ private:
     std::unordered_map<std::uint32_t, std::shared_ptr<TSplittedPartitionWorker>> SplittedPartitionWorkers;
     std::unordered_map<std::uint32_t, std::shared_ptr<TSplittedPartitionWorker>> ReadySplittedPartitionWorkers;
     std::shared_ptr<TMessagesWorker> MessagesWorker;
-    std::shared_ptr<TProducerRetryPolicy> RetryPolicy;
 
     // TFuture::Subscribe may invoke callback synchronously when the future is already ready.
     // Also, callbacks may arrive concurrently with the attempt to go idle.

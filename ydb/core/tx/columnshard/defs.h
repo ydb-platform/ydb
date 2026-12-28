@@ -14,6 +14,7 @@
 namespace NKikimr::NColumnShard {
 
 inline constexpr ui32 FirstDataChannel = 2;
+inline constexpr ui64 FirstDistributedTxId = ui64{ 1 } << 48;
 
 struct TLimits {
 private:

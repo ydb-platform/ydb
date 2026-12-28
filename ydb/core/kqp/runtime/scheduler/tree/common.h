@@ -35,6 +35,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
 
         std::optional<ui64> CpuLimit;
         std::optional<ui64> CpuGuarantee;
+        std::optional<ui64> MemoryLimit;
         std::optional<TDuration> ReadLimit; // per second
 
         auto GetCpuLimit() const {
@@ -45,6 +46,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             return CpuGuarantee.value_or(0);
         }
 
+        auto GetMemoryLimit() const {
+            return MemoryLimit.value_or(Infinity());
+        }
+
         auto GetWeight() const {
             return Weight.value_or(1);
         }
@@ -53,35 +58,12 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             return ReadLimit.value_or(TDuration::Seconds(1));
         }
 
-        void Update(const TStaticAttributes& other) {
-            if (other.Weight) {
-                Weight = other.Weight;
-            }
-            if (other.CpuLimit) {
-                CpuLimit = other.CpuLimit;
-            }
-            if (other.CpuGuarantee) {
-                CpuGuarantee = other.CpuGuarantee;
-            }
-            if (other.ReadLimit) {
-                ReadLimit = other.ReadLimit;
-            }
-        }
-
-        // An update may set only a part of the attributes (e.g. the guarantee without the limit),
-        // so the configuration should be validated against the result of the merge - not against
-        // the incoming attributes alone.
-        TStaticAttributes MergedWith(const TStaticAttributes& other) const {
-            TStaticAttributes merged = *this;
-            merged.Update(other);
-            return merged;
-        }
-
         TString ToString() const {
             return TStringBuilder()
                 << "Weight: " << GetWeight()
                 << ", CpuLimit: " << GetCpuLimit()
                 << ", CpuGuarantee: " << GetCpuGuarantee()
+                << ", MemoryLimit: " << GetMemoryLimit()
                 << ", ReadLimit: " << GetReadLimit();
         }
     };
@@ -89,14 +71,21 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
     enum class ETreeType : ui8 {
         DYNAMIC,
         SNAPSHOT,
+        STATIC,
     };
 
-    template <ETreeType>
-    struct TTreeElementBase : public TStaticAttributes {
+    template <ETreeType TreeType>
+    struct TTreeElementBase {
         using TPtr = std::shared_ptr<TTreeElementBase>;
 
-        explicit TTreeElementBase(const TId& id, const TStaticAttributes& attrs = {}) : Id(id) { Update(attrs); }
+        explicit TTreeElementBase(const TId& id) : Id(id) {}
         virtual ~TTreeElementBase() = default;
+
+        // A shallow static copy would expose published children through a mutable builder.
+        TTreeElementBase(const TTreeElementBase&) requires (TreeType != ETreeType::STATIC) = default;
+        TTreeElementBase(const TTreeElementBase&) requires (TreeType == ETreeType::STATIC) = delete;
+        TTreeElementBase& operator=(const TTreeElementBase&) requires (TreeType != ETreeType::STATIC) = default;
+        TTreeElementBase& operator=(const TTreeElementBase&) requires (TreeType == ETreeType::STATIC) = delete;
 
         const TId& GetId() const {
             return Id;
@@ -118,20 +107,21 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             return Children.size();
         }
 
-        // Sum of the guarantees reserved by children. Saturates instead of overflowing, since the
-        // guarantees are configured independently and are not bound by the parent's own limit.
-        ui64 GetChildrenCpuGuarantee() const {
-            ui64 reserved = 0;
-            for (const auto& child : Children) {
-                // TODO: replace with std::add_sat() in C++26
-                const auto guarantee = child->GetCpuGuarantee();
-                reserved = guarantee > Infinity() - reserved ? Infinity() : reserved + guarantee;
-            }
-            return reserved;
+        template <class T, class Fn>
+        void ForEachChild(Fn fn) const {
+            // Preserve the runtime/snapshot contract; published static trees are deeply const.
+            using TChild = std::conditional_t<TreeType == ETreeType::STATIC, const T, T>;
+            ForEachChildImpl<TChild>(fn);
         }
 
         template <class T, class Fn>
-        void ForEachChild(Fn fn) const {
+        void ForEachChild(Fn fn) requires (TreeType == ETreeType::STATIC) {
+            ForEachChildImpl<T>(fn);
+        }
+
+    private:
+        template <class T, class Fn>
+        void ForEachChildImpl(Fn fn) const {
             size_t i = 0;
 
             for (const auto& child : Children) {
@@ -152,6 +142,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             }
         }
 
+    public:
         // True for parentless and real root
         virtual bool IsRoot() const {
             return !Parent;
@@ -168,6 +159,23 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         }
 
     protected:
+        const auto& GetChildren() const requires (TreeType == ETreeType::SNAPSHOT) {
+            return Children;
+        }
+
+        template <class T, class Fn>
+        void EraseChildrenIf(Fn fn) requires (TreeType == ETreeType::DYNAMIC) {
+            for (auto it = Children.begin(); it != Children.end(); ) {
+                auto* ptr = dynamic_cast<T*>(it->get());
+                Y_ASSERT(ptr);
+                if (fn(ptr, it->use_count())) {
+                    it = Children.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
         const TId Id;
         TTreeElementBase* Parent = nullptr; // TODO: init parent in ctor and make it const.
 
@@ -183,7 +191,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
     bool TTreeElementBase<T>::TCompareChildren::operator() (
         const TTreeElementBase<T>::TPtr& left, const TTreeElementBase<T>::TPtr& right
     ) const {
-        return left->GetId() < right->GetId();
+        if (left->GetId() != right->GetId()) {
+            return left->GetId() < right->GetId();
+        }
+        return left.get() < right.get();
     }
 
     template <ETreeType T>
@@ -191,7 +202,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         using TBase = TTreeElementBase<T>;
         using TPtr = std::shared_ptr<TQuery>;
 
-        explicit TQuery(const TQueryId& id, const TStaticAttributes& attrs = {}) : TBase(id, attrs) {}
+        explicit TQuery(const TQueryId& id) : TBase(id) {}
 
         void AddChild(const typename TBase::TPtr& element) = delete;
         void RemoveChild(const typename TBase::TPtr& element) = delete;
@@ -221,6 +232,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         NMonitoring::TDynamicCounters::TCounterPtr Queries;
         NMonitoring::TDynamicCounters::TCounterPtr AdjustedSatisfaction;
         NMonitoring::THistogramPtr                 Delay;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryLimit;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryUsage;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryDemand;
+        NMonitoring::TDynamicCounters::TCounterPtr MemoryFairShare;
     };
 
     template <ETreeType T>
@@ -228,7 +243,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         using TBase = TTreeElementBase<T>;
         using TPtr = std::shared_ptr<TPool>;
 
-        explicit TPool(const TPoolId& id, const TStaticAttributes& attrs = {}) : TBase(id, attrs) {}
+        explicit TPool(const TPoolId& id) : TBase(id) {}
 
         void AddQuery(const TQuery<T>::TPtr& query) {
             Y_ENSURE(Pools.empty());
@@ -237,12 +252,26 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             AddChild(query);
         }
 
-        void RemoveQuery(const TQueryId& queryId) {
+        void AddClosingQuery(const TQuery<T>::TPtr& query) {
+            Y_ENSURE(Pools.empty());
+            AddChild(query);
+        }
+
+        void UnregisterQuery(const TQueryId& queryId) {
             Y_ENSURE(Pools.empty());
             auto queryIt = Queries.find(queryId);
             Y_ENSURE(queryIt != Queries.end());
-            RemoveChild(queryIt->second);
             Queries.erase(queryIt);
+        }
+
+        void DetachQuery(const TQuery<T>::TPtr& query) {
+            Y_ENSURE(Pools.empty());
+            Y_ENSURE(query);
+            const auto queryId = std::get<TQueryId>(query->GetId());
+            if (const auto it = Queries.find(queryId); it != Queries.end()) {
+                Y_ENSURE(it->second != query);
+            }
+            RemoveChild(query);
         }
 
         TQuery<T>::TPtr GetQuery(const TQueryId& queryId) const {
@@ -251,15 +280,19 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
             return it == Queries.end() ? nullptr : it->second;
         }
 
+        size_t QueriesSize() const {
+            return Queries.size();
+        }
+
         void AddPool(const TPool::TPtr& pool) {
-            Y_ENSURE(Queries.empty());
+            Y_ENSURE(Queries.empty() && Pools.size() == this->ChildrenSize());
             Y_ENSURE(!Pools.contains(std::get<TPoolId>(pool->GetId())));
             Pools.emplace(std::get<TPoolId>(pool->GetId()), pool);
             AddChild(pool);
         }
 
         void RemovePool(const TPoolId& poolId) {
-            Y_ENSURE(Queries.empty());
+            Y_ENSURE(Queries.empty() && Pools.size() == this->ChildrenSize());
             auto poolIt = Pools.find(poolId);
             Y_ENSURE(poolIt != Pools.end());
             RemoveChild(poolIt->second);
@@ -267,7 +300,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         }
 
         TPool::TPtr GetPool(const TPoolId& poolId) const {
-            Y_ENSURE(Queries.empty());
+            Y_ENSURE(Queries.empty() && Pools.size() == this->ChildrenSize());
             auto it = Pools.find(poolId);
             return it == Pools.end() ? nullptr : it->second;
         }
@@ -277,7 +310,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf {
         }
 
         bool IsLeaf() const final {
-            return this->ChildrenSize() == 0 || !Queries.empty();
+            return Pools.empty();
         }
 
     protected:

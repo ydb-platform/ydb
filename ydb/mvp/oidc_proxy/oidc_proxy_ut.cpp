@@ -58,7 +58,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         EatWholeString(incomingRequest, "GET /" + ALLOWED_PROXY_HOST + "/counters HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n"
                                 "Authorization: Bearer " + iamToken + "\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -67,7 +67,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         UNIT_ASSERT_STRING_CONTAINS(outgoingRequestEv->Request->Headers, "Authorization: Bearer " + iamToken);
         NHttp::THttpIncomingResponsePtr incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
         EatWholeString(incomingResponse, "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nthis\r\n4\r\n is \r\n5\r\ntest.\r\n0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
@@ -95,7 +95,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, "OPTIONS /" + ALLOWED_PROXY_HOST + "/counters HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -109,7 +109,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                   "Access-Control-Allow-Headers: Content-Type,Authorization,Origin,Accept\r\n"
                                                   "Access-Control-Allow-Methods: OPTIONS, GET, POST, PUT, DELETE\r\n"
                                                   "Access-Control-Allow-Credentials: true\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequest, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequest, incomingResponse)));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "204");
@@ -148,7 +148,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         EatWholeString(incomingRequest, "GET /" + ALLOWED_PROXY_HOST + "/counters HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n"
                                 "Cookie: yc_session=allowed_session_cookie\r\n\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -157,7 +157,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         UNIT_ASSERT_STRING_CONTAINS(outgoingRequestEv->Request->Headers, "Authorization: Bearer protected_page_iam_token");
         NHttp::THttpIncomingResponsePtr incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
         EatWholeString(incomingResponse, "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nthis\r\n4\r\n is \r\n5\r\ntest.\r\n0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
@@ -193,7 +193,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         EatWholeString(incomingRequest, "GET /" + ALLOWED_PROXY_HOST + "/counters HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n"
                                 "Cookie: yc_session=allowed_session_cookie\r\n\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -207,7 +207,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Connection: close\r\n"
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(errorResponseBody.size()) + "\r\n\r\n" + errorResponseBody);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingRequestEv->Request->Host, ALLOWED_PROXY_HOST);
@@ -220,13 +220,13 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Connection: close\r\n"
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(okResponseBody.size()) + "\r\n\r\n" + okResponseBody);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Body, okResponseBody);
 
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingRequestEv->Request->Host, ALLOWED_PROXY_HOST);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingRequestEv->Request->URL, "/counters");
@@ -238,7 +238,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Connection: close\r\n"
                                          "Content-Type: application/json; charset=utf-8\r\n"
                                          "Content-Length: " + ToString(errorJsonResponseBody.size()) + "\r\n\r\n" + errorJsonResponseBody);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "400");
@@ -266,7 +266,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         EatWholeString(incomingRequest, "GET /http://" + ALLOWED_PROXY_HOST + "/counters HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n"
                                 "Cookie: yc_session=allowed_session_cookie\r\n\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -281,14 +281,14 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                         "Connection: close\r\n"
                                         "Location: /node/12345/counters\r\n"
                                         "Content-Length:0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "307");
         UNIT_ASSERT_STRING_CONTAINS(outgoingResponseEv->Response->Headers, "Location: /http://" + ALLOWED_PROXY_HOST + "/node/12345/counters");
 
         // Location start with "//"
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
 
         incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
@@ -296,14 +296,14 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                         "Connection: close\r\n"
                                         "Location: //new.oidc.proxy.host:1234/node/12345/counters\r\n"
                                         "Content-Length:0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "302");
         UNIT_ASSERT_STRING_CONTAINS(outgoingResponseEv->Response->Headers, "Location: /http://new.oidc.proxy.host:1234/node/12345/counters");
 
         // Location start with ".."
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
 
         incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
@@ -311,14 +311,14 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                         "Connection: close\r\n"
                                         "Location: ../node/12345/counters\r\n"
                                         "Content-Length:0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "302");
         UNIT_ASSERT_STRING_CONTAINS(outgoingResponseEv->Response->Headers, "Location: ../node/12345/counters");
 
         // Location is absolute URL
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
 
         incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
@@ -326,14 +326,14 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                         "Connection: close\r\n"
                                         "Location: https://some.new.oidc.host:9876/counters/v1\r\n"
                                         "Content-Length:0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "302");
         UNIT_ASSERT_STRING_CONTAINS(outgoingResponseEv->Response->Headers, "Location: /https://some.new.oidc.host:9876/counters/v1");
 
         // Location is sub-resources URL
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
 
         incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
@@ -341,7 +341,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                         "Connection: close\r\n"
                                         "Location: v1/\r\n"
                                         "Content-Length:0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "302");
@@ -370,7 +370,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                 "Host: oidcproxy.net\r\n"
                                 "Cookie: yc_session=allowed_session_cookie;"
                                 + CreateNameSessionCookie(settings.ClientId) + "=" + Base64Encode("session_cookie") + "\r\n\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -383,7 +383,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Connection: close\r\n"
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(okResponseBody.size()) + "\r\n\r\n" + okResponseBody);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingRequestEv->Request->Host, ALLOWED_PROXY_HOST);
@@ -397,7 +397,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(okResponseBody.size()) + "\r\n\r\n" + okResponseBody);
 
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Body, "this is test");
@@ -424,7 +424,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         EatWholeString(request, "GET /" + ALLOWED_PROXY_HOST + "/counters HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n"
                                 "Cookie: yc_session=allowed_session_cookie\r\n\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         TAutoPtr<IEventHandle> handle;
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "401");
@@ -566,7 +566,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                                                    "Host: " + hostProxy + "\r\n"
                                                                                    "Cookie: yc_session=invalid_cookie\r\n"
                                                                                    "Referer: https://" + hostProxy + protectedPage + "\r\n"));
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
@@ -595,7 +595,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         request << "Host: " + hostProxy + "\r\n";
         request << "Cookie: " << setCookie.NextTok(";") << "\r\n";
         EatWholeString(incomingRequest, redirectStrategy.CreateRequest(request));
-        runtime.Send(new IEventHandle(sessionCreator, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(sessionCreator, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
         const TStringBuf& body = outgoingRequestEv->Request->Body;
@@ -608,7 +608,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                     "Connection: close\r\n"
                                                     "Content-Type: application/json; charset=utf-8\r\n"
                                                     "Content-Length: " + ToString(authorizationServerResponse.length()) + "\r\n\r\n" + authorizationServerResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "302");
@@ -627,7 +627,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         request << "Host: " + hostProxy + "\r\n";
         request << "Cookie: " << sessionCookie.NextTok(';') << "\r\n";
         EatWholeString(incomingRequest, redirectStrategy.CreateRequest(request));
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingRequestEv->Request->Host, ALLOWED_PROXY_HOST);
@@ -635,7 +635,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         UNIT_ASSERT_STRING_CONTAINS(outgoingRequestEv->Request->Headers, "Authorization: Bearer protected_page_iam_token");
         incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
         EatWholeString(incomingResponse, "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nthis\r\n4\r\n is \r\n5\r\ntest.\r\n0\r\n\r\n");
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
@@ -689,7 +689,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, redirectStrategy.CreateRequest(request));
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(sessionCreator, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(sessionCreator, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
@@ -750,7 +750,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         request << "Cookie: " << cookie << "\r\n\r\n";
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
-        runtime.Send(new IEventHandle(sessionCreator, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(sessionCreator, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -764,7 +764,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                     "Connection: close\r\n"
                                                     "Content-Type: application/json; charset=utf-8\r\n"
                                                     "Content-Length: " + ToString(authorizationServerResponse.length()) + "\r\n\r\n" + authorizationServerResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "401");
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Message, "Authorization IAM token are invalid or may have expired");
@@ -799,7 +799,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, redirectStrategy.CreateRequest(request));
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(sessionCreator, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(sessionCreator, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -813,7 +813,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                     "Connection: close\r\n"
                                                     "Content-Type: application/json; charset=utf-8\r\n"
                                                     "Content-Length: " + ToString(authorizationServerResponse.length()) + "\r\n\r\n" + authorizationServerResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "302");
         const NHttp::THeaders headers(outgoingResponseEv->Response->Headers);
@@ -860,7 +860,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         request << "Cookie: " << cookie << "\r\n\r\n";
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
-        runtime.Send(new IEventHandle(sessionCreator, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(sessionCreator, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -875,7 +875,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                     "Connection: close\r\n"
                                                     "Content-Type: application/json; charset=utf-8\r\n"
                                                     "Content-Length: " + ToString(authorizationServerResponse.length()) + "\r\n\r\n" + authorizationServerResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "412");
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Message, "Openid scope is missed for specified access_token");
@@ -927,7 +927,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
             NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
             incomingRequest->Endpoint->Secure = true;
             EatWholeString(incomingRequest, httpRequest);
-            runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+            runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
             TAutoPtr<IEventHandle> handle;
             NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
@@ -961,7 +961,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         EatWholeString(incomingRequest, "GET /" + ALLOWED_PROXY_HOST + "/counters HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n"
                                 "Authorization: Bearer " + iamToken + "\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -970,7 +970,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         UNIT_ASSERT_STRING_CONTAINS(outgoingRequestEv->Request->Headers, "Authorization: Bearer " + iamToken);
 
         const TString expectedError = "Response is NULL for some reason";
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, nullptr, expectedError)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, nullptr, expectedError)));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "400");
@@ -1001,7 +1001,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(sessionCreator, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(sessionCreator, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
@@ -1050,7 +1050,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(sessionCreator, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(sessionCreator, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
@@ -1083,7 +1083,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(impersonateStart, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(impersonateStart, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -1096,7 +1096,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Connection: close\r\n"
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(okResponseBody.size()) + "\r\n\r\n" + okResponseBody);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
@@ -1132,7 +1132,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(impersonateStart, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(impersonateStart, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
@@ -1166,7 +1166,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(impersonateStop, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(impersonateStop, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
@@ -1204,7 +1204,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(impersonateStart, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(impersonateStart, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -1218,7 +1218,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Connection: close\r\n"
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(okResponseBody.size()) + "\r\n\r\n" + okResponseBody);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingRequestEv->Request->Host, ALLOWED_PROXY_HOST);
@@ -1232,7 +1232,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(okResponseBody.size()) + "\r\n\r\n" + okResponseBody);
 
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Body, "this is test");
@@ -1264,7 +1264,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         NHttp::THttpIncomingRequestPtr incomingRequest = new NHttp::THttpIncomingRequest();
         EatWholeString(incomingRequest, request);
         incomingRequest->Endpoint->Secure = true;
-        runtime.Send(new IEventHandle(impersonateStart, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(impersonateStart, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         TAutoPtr<IEventHandle> handle;
         auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
@@ -1278,7 +1278,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Connection: close\r\n"
                                          "Content-Type: text/html\r\n"
                                          "Content-Length: " + ToString(okResponseBody.size()) + "\r\n\r\n" + okResponseBody);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "307");
@@ -1313,7 +1313,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         EatWholeString(incomingRequest, "GET /" + ALLOWED_PROXY_HOST + "/stream-data HTTP/1.1\r\n"
                                 "Host: oidcproxy.net\r\n"
                                 "Authorization: Bearer " + iamToken + "\r\n\r\n");
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
         TAutoPtr<IEventHandle> handle;
 
         // Verify request is forwarded correctly
@@ -1330,31 +1330,31 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                          "Transfer-Encoding: chunked\r\n"
                                          "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n\r\n");
 
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncompleteIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncompleteIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         // First chunk with multipart boundary and headers
-        auto chunk1 = new NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk(incomingResponse);
+        auto chunk1 = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk>(incomingResponse);
         chunk1->Data = "--" + boundary + "\r\n"
                         "Content-Type: application/json\r\n\r\n"
                         "{\"part\": \"1\"}";
-        runtime.Send(new IEventHandle(handle->Sender, edge, chunk1));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, chunk1));
 
         // Second chunk with multipart boundary and headers
-        auto chunk2 = new NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk(incomingResponse);
+        auto chunk2 = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk>(incomingResponse);
         chunk2->Data = "--" + boundary + "\r\n"
                         "Content-Type: application/json\r\n\r\n"
                         "{\"part\": \"2\"}";
-        runtime.Send(new IEventHandle(handle->Sender, edge, chunk2));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, chunk2));
 
         // Third chunk with multipart boundary and headers
-        auto chunk3 = new NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk(incomingResponse);
+        auto chunk3 = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk>(incomingResponse);
         chunk3->Data = "--" + boundary + "--\r\n";
-        runtime.Send(new IEventHandle(handle->Sender, edge, chunk3));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, chunk3));
 
         // End of multipart message and chunked response
-        auto chunk4 = new NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk(incomingResponse);
+        auto chunk4 = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingDataChunk>(incomingResponse);
         chunk4->EndOfData = true;
-        runtime.Send(new IEventHandle(handle->Sender, edge, chunk4));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, chunk4));
 
         auto outgoingResponseEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingResponseEv->Response->Status, "200");
@@ -1467,7 +1467,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                 "Host: oidcproxy.net\r\n"
                                 "Authorization: Bearer " + context.Token + "\r\n");
 
-        runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
 
         // oidc requests viewer whoami
         TAutoPtr<IEventHandle> handle;
@@ -1480,7 +1480,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
         // viewer returns response to oidc
         NHttp::THttpIncomingResponsePtr incomingResponse = new NHttp::THttpIncomingResponse(outgoingRequestEv->Request);
         EatWholeString(incomingResponse, context.WhoamiResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         // oidc final response
         auto* outgoing = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);

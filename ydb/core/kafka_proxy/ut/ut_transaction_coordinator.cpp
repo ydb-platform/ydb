@@ -32,8 +32,8 @@ namespace {
             }
 
             THolder<NKafka::TEvKafka::TEvSaveTxnProducerResponse> SaveTxnProducer(const TString& txnId, i64 producerId, i16 producerEpoch) {
-                auto request = MakeHolder<NKafka::TEvKafka::TEvSaveTxnProducerRequest>(txnId, NKafka::TProducerInstanceId{producerId, producerEpoch}, 5000);
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, request.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+                    NActors::NewEvent<NKafka::TEvKafka::TEvSaveTxnProducerRequest>(txnId, NKafka::TProducerInstanceId{producerId, producerEpoch}, 5000)));
                 auto response = Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvSaveTxnProducerResponse>();
                 UNIT_ASSERT(response != nullptr);
                 return response;
@@ -52,8 +52,8 @@ namespace {
                     }
                     message->Topics.push_back(topic);
                 }
-                auto event = MakeHolder<NKafka::TEvKafka::TEvAddPartitionsToTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TAddPartitionsToTxnRequestData>({}, message), Ctx->Edge, Database, Database);
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                auto event = NActors::MakeEventUnique<NKafka::TEvKafka::TEvAddPartitionsToTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TAddPartitionsToTxnRequestData>({}, message), Ctx->Edge, Database, Database);
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
             }
 
             void SendTxnOffsetCommitRequest(ui64 correlationId, const TString& txnId, i64 producerId, i16 producerEpoch, std::vector<TopicPartitions> topicPartitions) {
@@ -71,8 +71,8 @@ namespace {
                     }
                     message->Topics.push_back(topic);
                 }
-                auto event = MakeHolder<NKafka::TEvKafka::TEvTxnOffsetCommitRequest>(correlationId, NKafka::TMessagePtr<NKafka::TTxnOffsetCommitRequestData>({}, message), Ctx->Edge, Database, Database);
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                auto event = NActors::MakeEventUnique<NKafka::TEvKafka::TEvTxnOffsetCommitRequest>(correlationId, NKafka::TMessagePtr<NKafka::TTxnOffsetCommitRequestData>({}, message), Ctx->Edge, Database, Database);
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
             }
 
             void SendEndTxnRequest(ui64 correlationId, const TString& txnId, i64 producerId, i16 producerEpoch) {
@@ -80,8 +80,8 @@ namespace {
                 message->TransactionalId = txnId;
                 message->ProducerId = producerId;
                 message->ProducerEpoch = producerEpoch;
-                auto event = MakeHolder<NKafka::TEvKafka::TEvEndTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TEndTxnRequestData>({}, message), Ctx->Edge, Database, Database);
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                auto event = NActors::MakeEventUnique<NKafka::TEvKafka::TEvEndTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TEndTxnRequestData>({}, message), Ctx->Edge, Database, Database);
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
             }
     };
 
@@ -294,6 +294,28 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(message.Results[1].Results.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(message.Results[1].Results[0].PartitionIndex, 0);
             UNIT_ASSERT_EQUAL(message.Results[1].Results[0].ErrorCode, NKafka::EKafkaErrors::PRODUCER_FENCED);
+        }
+
+        Y_UNIT_TEST(ClientModificationsTxnOffsetCommit) {
+            Ctx->Runtime->GetAppData().FeatureFlags.SetEnableClientModifications(false);
+
+            auto saved = SaveTxnProducer("my-tx-id", 1, 0);
+            UNIT_ASSERT_EQUAL(saved->Status, NKafka::TEvKafka::TEvSaveTxnProducerResponse::EStatus::OK);
+
+            SendTxnOffsetCommitRequest(123, "my-tx-id", 1, 0, {{"topic1", {0, 1}}, {"topic2", {0}}});
+            auto response = Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
+            UNIT_ASSERT_VALUES_EQUAL(response->CorrelationId, 123);
+
+            const auto& message = static_cast<const NKafka::TTxnOffsetCommitResponseData&>(*response->Response);
+            UNIT_ASSERT_VALUES_EQUAL(message.Topics.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(message.Topics[0].Partitions.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(message.Topics[1].Partitions.size(), 1);
+
+            for (const auto& topic : message.Topics) {
+                for (const auto& partition : topic.Partitions) {
+                    UNIT_ASSERT_EQUAL(partition.ErrorCode, NKafka::EKafkaErrors::POLICY_VIOLATION);
+                }
+            }
         }
 
         Y_UNIT_TEST(OnTxnOffsetCommit_ShouldSendBack_PRODUCER_FENCED_ErrorIfProducerIsNotInitialized) {

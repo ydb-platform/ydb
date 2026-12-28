@@ -35,15 +35,14 @@ struct TMapJoinSettings {
     ui64 LeftSize = 0;
     ui64 RightSize = 0;
     ui64 LeftMemSize = 0;
-    ui64 LeftMemSizeUsingBlocks = 0;
     ui64 RightMemSize = 0;
-    ui64 RightMemSizeUsingBlocks = 0;
     bool LeftUnique = false;
     bool RightUnique = false;
     ui64 LeftCount = 0;
     ui64 RightCount = 0;
 
     TMaybe<ui64> CalculatePartSize(ui64 rows) const;
+    ui64 CalculatePartCount(ui64 rows, ui64 size, ui64 memSize, bool useShards) const;
 };
 
 THashSet<TString> BuildJoinKeys(const TJoinLabel& label, const TExprNode& keys);

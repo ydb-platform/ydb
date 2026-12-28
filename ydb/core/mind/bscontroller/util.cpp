@@ -38,6 +38,15 @@ namespace NKikimr::NBsController {
         if (config.HasDatabaseSpaceUnblockColor()) {
             result.AddDatabaseSpaceUnblockColor(config.GetDatabaseSpaceUnblockColor());
         }
+        if (config.HasBridgeSyncTotalRateBytesPerSecond()) {
+            result.AddBridgeSyncTotalRateBytesPerSecond(config.GetBridgeSyncTotalRateBytesPerSecond());
+        }
+        if (config.HasBridgeSyncMaxSyncers()) {
+            result.AddBridgeSyncMaxSyncers(config.GetBridgeSyncMaxSyncers());
+        }
+        if (config.HasBridgeSyncVerticalSlots()) {
+            result.AddBridgeSyncVerticalSlots(config.GetBridgeSyncVerticalSlots());
+        }
         if (config.HasEnableGroupLayoutSanitizer()) {
             result.AddEnableGroupLayoutSanitizer(config.GetEnableGroupLayoutSanitizer());
         }

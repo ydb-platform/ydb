@@ -76,8 +76,8 @@ TFuture<ILockPtr> TBatchRequest::Lock(
     ELockMode mode,
     const TLockOptions& options)
 {
-    auto convert = [waitable=options.Waitable_, client=Client_] (TFuture<TNodeId> nodeIdFuture) -> ILockPtr {
-        return ::MakeIntrusive<TLock>(nodeIdFuture.GetValue(), client, waitable);
+    auto convert = [waitable=options.Waitable_, client=Client_] (const TFuture<TRawLockResult>& future) -> ILockPtr {
+        return ::MakeIntrusive<TLock>(future.GetValue(), client, waitable);
     };
     return Impl_->Lock(DefaultTransaction_, path, mode, options).Apply(convert);
 }

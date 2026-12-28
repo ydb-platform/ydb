@@ -31,6 +31,20 @@ void TDDiskConnection::ResetSession()
     ConnectPromise = NThreading::NewPromise<NProto::TError>();
     ConnectFuture = ConnectPromise.GetFuture();
     SessionState = EDDiskSessionState::NotLocked;
+    ConnectAttempt = 0;
+}
+
+void TDDiskConnection::AbandonPendingConnect(const NProto::TError& error)
+{
+    if (!ConnectPromise.HasValue()) {
+        ConnectAttempt = 0;
+        ConnectPromise.SetValue(error);
+    }
+}
+
+bool TDDiskConnection::IsConnected() const
+{
+    return ConnectFuture.HasValue() && !HasError(ConnectFuture.GetValue());
 }
 
 const TFuture<NProto::TError>& TDDiskConnection::GetFuture() const
@@ -118,6 +132,21 @@ void TDBGConnections::MarkSlotDead(
     // deleted in BSC and a host added later may get the same id, so the id
     // must not resolve to this slot anymore.
     PBufferIdToHostIndex.erase(PBuffers[host].HostConnection.DDiskId);
+
+    // Nothing connects to a dead slot anymore.
+    const auto error = MakeError(E_REJECTED, "host removed");
+    DDisks[host].AbandonPendingConnect(error);
+    PBuffers[host].AbandonPendingConnect(error);
+}
+
+void TDBGConnections::AbandonPendingConnects(const NProto::TError& error)
+{
+    for (auto& connection: DDisks) {
+        connection.AbandonPendingConnect(error);
+    }
+    for (auto& connection: PBuffers) {
+        connection.AbandonPendingConnect(error);
+    }
 }
 
 ui32 TDBGConnections::GetGeneration() const

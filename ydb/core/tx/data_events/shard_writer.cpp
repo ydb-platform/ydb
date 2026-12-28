@@ -51,13 +51,17 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
         }
     }
 
-    NO_SANITIZE_THREAD
     void TWritersController::OnFail(const Ydb::StatusIds::StatusCode code, const TString& message) {
+        OnFail(code, NYql::TIssue(message));
+    }
+
+    NO_SANITIZE_THREAD
+    void TWritersController::OnFail(const Ydb::StatusIds::StatusCode code, NYql::TIssue issue) {
         Counters->OnCSFailed(code);
         FailsCount.Inc();
         if (AtomicCas(&HasCodeFail, 1, 0)) {
-            AFL_VERIFY(!Code);
-            Issues.AddIssue(message);
+            YDB_LOG_VERIFY(!Code);
+            Issues.AddIssue(std::move(issue));
             Code = code;
         }
         if (!WritesCount.Dec()) {
@@ -72,7 +76,7 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
 
     TShardWriter::TShardWriter(const ui64 shardId, const ui64 tableId, const ui64 schemaVersion, const TString& dedupId, const IShardInfo::TPtr& data,
         const NWilson::TProfileSpan& parentSpan, TWritersController::TPtr externalController, const ui32 writePartIdx,
-        const std::optional<TDuration> timeout, TIntrusivePtr<NACLib::TUserContext> userCtx)
+        const std::optional<TDuration> timeout, TIntrusivePtr<NACLib::TUserContext> userCtx, const TWorkloadManagerContext& workloadManagerContext)
         : ShardId(shardId)
         , WritePartIdx(writePartIdx)
         , TableId(tableId)
@@ -84,7 +88,8 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
         , ActorSpan(parentSpan.BuildChildrenSpan("ShardWriter"))
         , Timeout(timeout)
         , RetryBySubscription(AppData()->FeatureFlags.GetEnableCsOverloadsSubscriptionRetries())
-        , UserCtx(userCtx) {
+        , UserCtx(userCtx)
+        , WorkloadManagerContext(workloadManagerContext) {
     }
 
     void TShardWriter::SendWriteRequest() {
@@ -93,6 +98,7 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
             UserCtx->SerializeToEvent(ev->Record);
         }
 
+        WorkloadManagerContext.ApplyToShardRequest(ev->Record);
         DataForShard->Serialize(*ev, TableId, SchemaVersion);
         if (Timeout) {
             ev->Record.SetTimeoutSeconds(Timeout->Seconds());
@@ -135,7 +141,18 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
 
         auto gPassAway = PassAwayGuard();
         if (ydbStatus != NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED) {
-            auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ydbStatus).DetachResult();
+            const auto statusInfo = NErrorCodes::TOperator::GetStatusInfo(ydbStatus).DetachResult();
+            if (ydbStatus == NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED ||
+                ydbStatus == NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED) {
+                NYql::TIssue issue(TStringBuilder() << "Cannot write data into shard " << ShardId << " in longTx "
+                    << ExternalController->GetLongTxId().ToString() << ". " << statusInfo.GetIssueGeneralText());
+                NYql::SetIssueCode(statusInfo.GetIssueCode(), issue);
+                for (const auto& detail : msg->Record.GetIssues()) {
+                    issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(NYql::IssueFromMessage(detail)));
+                }
+                ExternalController->OnFail(statusInfo.GetYdbStatusCode(), std::move(issue));
+                return;
+            }
             const auto issues = msg->Record.GetIssues();
             const TString issueString = issues.empty() ? "unspecified error" : issues[0].message();
             ExternalController->OnFail(statusInfo.GetYdbStatusCode(),
@@ -150,9 +167,13 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
     void TShardWriter::Handle(TEvColumnShard::TEvOverloadReady::TPtr& ev) {
         const auto& record = ev->Get()->Record;
 
-        AFL_VERIFY(RetryBySubscription);
-        AFL_VERIFY(record.GetSeqNo() <= LastOverloadSeqNo)("event_seq_no", record.GetSeqNo())("last_overload_seq_no", LastOverloadSeqNo);
-        AFL_VERIFY(record.GetTabletID() == ShardId)("ev_tablet_id", record.GetTabletID())("shard_id", ShardId);
+        YDB_LOG_VERIFY(RetryBySubscription);
+        YDB_LOG_VERIFY(record.GetSeqNo() <= LastOverloadSeqNo,
+            {"eventSeqNo", record.GetSeqNo()},
+            {"lastOverloadSeqNo", LastOverloadSeqNo});
+        YDB_LOG_VERIFY(record.GetTabletID() == ShardId,
+            {"evTabletId", record.GetTabletID()},
+            {"shardId", ShardId});
         if (record.GetSeqNo() != LastOverloadSeqNo) {
             return;
         }

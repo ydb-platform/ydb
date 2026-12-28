@@ -1,6 +1,7 @@
 #include "read_metadata.h"
 
-#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
@@ -9,29 +10,30 @@
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/iterator/collections/constructors.h>
 #include <ydb/core/tx/columnshard/engines/reader/trivial_reader/iterator/collections/constructors.h>
 #include <ydb/core/tx/columnshard/transactions/locks/read_finished.h>
-#include <ydb/core/tx/columnshard/transactions/locks/read_start.h>
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
 std::unique_ptr<TDataSourceLease> ISourcesConstructor::TryExtractNext(
     const std::shared_ptr<TSpecialReadContext>& context, const ui32 inFlightCurrentLimit) {
-    AFL_VERIFY(!IsFinished());
-    AFL_VERIFY(InitCursorFlag);
+    YDB_LOG_VERIFY(!IsFinished());
+    YDB_LOG_VERIFY(InitCursorFlag);
     return DoTryExtractNext(context, inFlightCurrentLimit);
 }
 
+void TReadMetadata::InitStats(NYql::NDqProto::EDqStatsMode mode, EReaderClass readerClass, bool enableColumnShardStats) {
+    StatsMode = mode;
+    CollectStepStats = enableColumnShardStats && mode >= NYql::NDqProto::DQ_STATS_MODE_PROFILE &&
+                       (readerClass == EReaderClass::Simple || readerClass == EReaderClass::Trivial);
+}
+
 TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, const TReadDescription& read, const EReaderClass readerClass) {
+    InitStats(read.StatsMode, readerClass, HasAppData() && AppDataVerified().FeatureFlags.GetEnableColumnShardStats());
     SetPKRangesFilter(read.PKRangesFilter);
     InitShardingInfo(read.GetTableMetadataAccessor());
     TxId = read.TxId;
     LockId = read.LockId;
-    auto lockNodeId = read.LockNodeId;
     LockMode = read.LockMode;
     if (LockId) {
-        owner->GetOperationsManager().RegisterLock(*LockId, owner->Generation());
-        if (lockNodeId.has_value()) {
-            owner->SubscribeLockIfNotAlready(LockId.value(), lockNodeId.value());
-        }
         LockSharingInfo = owner->GetOperationsManager().GetLockVerified(*LockId).GetSharingInfo();
     }
     if (!owner->GetIndexOptional()) {
@@ -67,7 +69,6 @@ TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, c
         }
     }
 
-    StatsMode = read.StatsMode;
     GroupedMemoryLimiterOperator = read.GroupedMemoryLimiterOperator;
 
     if (read.readConflictingPortions) {
@@ -77,7 +78,7 @@ TConclusionStatus TReadMetadata::Init(const NColumnShard::TColumnShard* owner, c
             for (const TPortionInfo::TConstPtr& p : conflictingPortions) {
                 // add maybe conflicting writes
                 if (!p->IsCommitted()) {
-                    AFL_VERIFY(p->GetPortionType() == EPortionType::Written);
+                    YDB_LOG_VERIFY(p->GetPortionType() == EPortionType::Written);
                     auto* written = static_cast<const TWrittenPortionInfo*>(p.get());
                     auto writeId = written->GetInsertWriteId();
                     auto op = opManager.GetOperationByInsertWriteIdVerified(writeId);
@@ -110,9 +111,10 @@ std::set<ui32> TReadMetadata::GetEarlyFilterColumnIds() const {
     auto& indexInfo = ResultIndexSchema->GetIndexInfo();
     const auto& ids = GetProgram().GetEarlyFilterColumns();
     std::set<ui32> result(ids.begin(), ids.end());
-    AFL_VERIFY(result.size() == ids.size());
+    YDB_LOG_VERIFY(result.size() == ids.size());
     for (auto&& i : GetProgram().GetEarlyFilterColumns()) {
-        AFL_VERIFY(indexInfo.HasColumnId(i))("column_id", i);
+        YDB_LOG_VERIFY(indexInfo.HasColumnId(i),
+            {"columnId", i});
     }
     return result;
 }
@@ -154,7 +156,7 @@ void TReadMetadata::DoOnReadFinished(NColumnShard::TColumnShard& owner) const {
     if (!conflicts.IsEmpty()) {
         auto writer = std::make_shared<NOlap::NTxInteractions::TEvReadFinishedWriter>(
             TableMetadataAccessor->GetPathIdVerified().InternalPathId, conflicts);
-        owner.GetOperationsManager().AddEventForLock(owner, lock, writer);
+        owner.GetOperationsManager().AddEventForLock(lock, writer);
     }
 }
 
@@ -171,9 +173,9 @@ void TReadMetadata::DoOnBeforeStartReading(NColumnShard::TColumnShard& owner) co
         return;
     }
 
-    auto evWriter = std::make_shared<NOlap::NTxInteractions::TEvReadStartWriter>(TableMetadataAccessor->GetPathIdVerified(),
-        GetResultSchema()->GetIndexInfo().GetPrimaryKey(), GetPKRangesFilterPtr(), GetMaybeConflictingLockIds());
-    owner.GetOperationsManager().AddEventForLock(owner, *LockId, evWriter);
+    for (ui64 writerLockId : GetMaybeConflictingLockIds()) {
+        owner.GetOperationsManager().GetLockVerified(writerLockId).AddNotifyOnCommit({ *LockId });
+    }
 }
 
 void TReadMetadata::DoOnReplyConstruction(const ui64 tabletId, NKqp::NInternalImplementation::TEvScanData& scanData) const {

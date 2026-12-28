@@ -34,6 +34,7 @@ private:
 
 protected:
     virtual TConclusionStatus DoCheckModificationCompatibility(const IIndexMeta& newMeta) const override;
+    virtual TConclusionStatus DoCheckReuseCompatibility(const IIndexMeta& newMeta) const override;
     virtual std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> DoBuildIndexImpl(
         TChunkedBatchReader& reader, const ui32 recordsCount) const override;
 
@@ -52,7 +53,7 @@ public:
         : TBase(indexId, indexName, columnId, storageId, inheritPortionStorage, dataExtractor, bitsStorageConstructor)
         , Request(request)
     {
-        AFL_VERIFY(Initialize());
+        YDB_LOG_VERIFY(Initialize());
     }
 
     virtual TString GetClassName() const override {

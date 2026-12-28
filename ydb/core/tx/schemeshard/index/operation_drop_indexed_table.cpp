@@ -415,6 +415,31 @@ TVector<ISubOperation::TPtr> CreateDropIndexedTable(TOperationId nextId, const T
         }
     }
 
+    // Check before expanding DROP into operations on the table and its indexes.
+    if (tx.HasExpectedReplicationOwnerPathId()) {
+        const auto& config = context.SS->Tables.at(table->PathId)->ReplicationConfig();
+        if (config.HasOwnerPathId()
+            && TPathId::FromProto(config.GetOwnerPathId()) != TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId())) {
+            return {CreateReject(nextId, NKikimrScheme::StatusSuccess,
+                "Table is owned by another replication; cleanup skipped")};
+        }
+    }
+
+    if (!tx.HasExpectedReplicationOwnerPathId() && !table.Parent()->IsTableIndex()) {
+        for (const auto& [_, childId] : table->GetChildren()) {
+            const auto& child = context.SS->PathsById.at(childId);
+            if (!child->IsCdcStream() || child->Dropped() || !child->AsyncReplication.IsDefined()) {
+                continue;
+            }
+            if (context.SS->CdcStreams.at(childId)->ResolvedTimestamps) {
+                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Cannot drop table '" << table.PathString() << "': changefeed '" << child->Name
+                    << "' feeds a GLOBAL replication; drop the replication first, or drop the changefeed"
+                    << " only if its replication no longer exists")};
+            }
+        }
+    }
+
     TVector<ISubOperation::TPtr> result;
     result.push_back(CreateDropTable(NextPartId(nextId, result), tx));
     if (auto reject = CascadeDropTableChildren(result, nextId, table)) {

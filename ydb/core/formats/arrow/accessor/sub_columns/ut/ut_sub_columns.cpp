@@ -11,7 +11,7 @@
 #include <ydb/core/formats/arrow/serializer/abstract.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/ut_common/ut_helpers.h>
 
-#include <ydb/library/arrow_kernels/ut_common.h>
+#include <ydb/library/formats/arrow/helpers/array.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
@@ -83,8 +83,8 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
     Y_UNIT_TEST(EmptyOthers){
         auto arrEmpty = NSubColumns::TOthersData::BuildEmpty();
         auto arrSliceEmpty = arrEmpty.Slice(0, 1000, NSubColumns::TSettings());
-        AFL_VERIFY(arrSliceEmpty.GetRecords()->num_rows() == 0);
-        AFL_VERIFY(arrSliceEmpty.GetRecords()->GetColumnsCount() == (ui32)NSubColumns::TOthersData::GetSchema()->num_fields());
+        YDB_LOG_VERIFY(arrSliceEmpty.GetRecords()->num_rows() == 0);
+        YDB_LOG_VERIFY(arrSliceEmpty.GetRecords()->GetColumnsCount() == (ui32)NSubColumns::TOthersData::GetSchema()->num_fields());
     }
 
     Y_UNIT_TEST(SlicesDef) {
@@ -236,6 +236,38 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(restored->GetChunkedArray()), original);
     }
 
+    // A header read shorter than the proto must ask for the rest instead of parsing bytes past the buffer.
+    Y_UNIT_TEST(FullHeaderSizeNeedsWholeProto) {
+        using namespace NKikimr::NArrow::NAccessor::NSubColumns;
+
+        NSubColumns::TSettings settings(4, 1024, 0, 0, TDataAdapterContainer::GetDefault());
+        TTrivialArray::TPlainBuilder<arrow::BinaryType> arrBuilder;
+        const std::vector<TString> jsons = {R"({"a":"1","b":"x"})", R"({"a":"2","c":"y"})"};
+        ui32 idx = 0;
+        for (auto&& i : jsons) {
+            auto v = NBinaryJson::SerializeToBinaryJson(i);
+            NBinaryJson::TBinaryJson* bJson = std::get_if<NBinaryJson::TBinaryJson>(&v);
+            UNIT_ASSERT(bJson);
+            arrBuilder.AddRecord(idx++, std::string_view(bJson->data(), bJson->size()));
+        }
+        auto bJsonArr = arrBuilder.Finish(jsons.size());
+        auto arrData = TSubColumnsArray::Make(bJsonArr, settings, bJsonArr->GetDataType()).DetachResult();
+        auto serializer = NSerialization::TSerializerContainer::GetDefaultSerializer();
+        TChunkConstructionData cData(arrData->GetRecordsCount(), nullptr, arrow::binary(), serializer);
+        const TString blob = arrData->SerializeToString(cData);
+
+        const ui32 protoEnd = TConstructor::GetHeaderSize(blob).DetachResult();
+        const ui32 fullHeader = TConstructor::GetFullHeaderSize(blob).DetachResult();
+        UNIT_ASSERT(protoEnd > sizeof(ui32));
+        UNIT_ASSERT(fullHeader >= protoEnd);
+        for (ui32 size = sizeof(ui32); size < protoEnd; ++size) {
+            const TString prefix = blob.substr(0, size);
+            UNIT_ASSERT_VALUES_EQUAL(TConstructor::GetHeaderSize(prefix).DetachResult(), protoEnd);
+            UNIT_ASSERT_C(TConstructor::GetFullHeaderSize(prefix).IsFail(), size);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(TConstructor::GetFullHeaderSize(blob.substr(0, protoEnd)).DetachResult(), fullHeader);
+    }
+
     Y_UNIT_TEST(DictionaryInCompositeDoesNotMaterializeOnIteration) {
         using namespace NKikimr::NArrow::NAccessor::NSubColumns;
 
@@ -378,8 +410,8 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             auto bJsonArr = arrBuilder.Finish(jsons.size());
             auto arrData = TSubColumnsArray::Make(bJsonArr, settings, bJsonArr->GetDataType()).DetachResult();
             Cerr << arrData->DebugJson() << Endl;
-            AFL_VERIFY(PrintBinaryJsons(arrData->GetChunkedArray()) == R"([[{"a":1,"b":1,"c":"111"},null,{"a1":2,"b":2,"c":"222"},{"a":3,"b":3,"c":"333"},null,{"a":5,"b1":5}]])")(
-                    "string", PrintBinaryJsons(arrData->GetChunkedArray()));
+            YDB_LOG_VERIFY(PrintBinaryJsons(arrData->GetChunkedArray()) == R"([[{"a":1,"b":1,"c":"111"},null,{"a1":2,"b":2,"c":"222"},{"a":3,"b":3,"c":"333"},null,{"a":5,"b1":5}]])",
+                {"string", PrintBinaryJsons(arrData->GetChunkedArray())});
             {
                 TColumnFilter filter = TColumnFilter::BuildAllowFilter();
                 filter.Add(true, 1);
@@ -389,8 +421,8 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
                 filter.Add(true, 1);
                 filter.Add(false, 1);
                 auto arrSlice = filter.Apply(arrData);
-                AFL_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[{"a":1,"b":1,"c":"111"},{"a1":2,"b":2,"c":"222"},null]])")(
-                        "string", PrintBinaryJsons(arrSlice->GetChunkedArray()));
+                YDB_LOG_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[{"a":1,"b":1,"c":"111"},{"a1":2,"b":2,"c":"222"},null]])",
+                    {"string", PrintBinaryJsons(arrSlice->GetChunkedArray())});
             }
             {
                 TColumnFilter filter = TColumnFilter::BuildAllowFilter();
@@ -401,8 +433,8 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
                 filter.Add(false, 1);
                 filter.Add(true, 1);
                 auto arrSlice = filter.Apply(arrData);
-                AFL_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[null,{"a":3,"b":3,"c":"333"},{"a":5,"b1":5}]])")(
-                    "string", PrintBinaryJsons(arrSlice->GetChunkedArray()));
+                YDB_LOG_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[null,{"a":3,"b":3,"c":"333"},{"a":5,"b1":5}]])",
+                    {"string", PrintBinaryJsons(arrSlice->GetChunkedArray())});
             }
             {
                 TColumnFilter filter = TColumnFilter::BuildAllowFilter();
@@ -410,8 +442,8 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
                 filter.Add(true, 3);
                 filter.Add(false, 2);
                 auto arrSlice = filter.Apply(arrData);
-                AFL_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[null,{"a1":2,"b":2,"c":"222"},{"a":3,"b":3,"c":"333"}]])")(
-                        "string", PrintBinaryJsons(arrSlice->GetChunkedArray()));
+                YDB_LOG_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[null,{"a1":2,"b":2,"c":"222"},{"a":3,"b":3,"c":"333"}]])",
+                    {"string", PrintBinaryJsons(arrSlice->GetChunkedArray())});
             }
             {
                 TColumnFilter filter = TColumnFilter::BuildAllowFilter();
@@ -419,16 +451,16 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
                 filter.Add(true, 1);
                 filter.Add(false, 4);
                 auto arrSlice = filter.Apply(arrData);
-                AFL_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[null]])")(
-                    "string", PrintBinaryJsons(arrSlice->GetChunkedArray()));
+                YDB_LOG_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[null]])",
+                    {"string", PrintBinaryJsons(arrSlice->GetChunkedArray())});
             }
             {
                 TColumnFilter filter = TColumnFilter::BuildAllowFilter();
                 filter.Add(true, 1);
                 filter.Add(false, 5);
                 auto arrSlice = filter.Apply(arrData);
-                AFL_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[{"a":1,"b":1,"c":"111"}]])")(
-                    "string", PrintBinaryJsons(arrSlice->GetChunkedArray()));
+                YDB_LOG_VERIFY(PrintBinaryJsons(arrSlice->GetChunkedArray()) == R"([[{"a":1,"b":1,"c":"111"}]])",
+                    {"string", PrintBinaryJsons(arrSlice->GetChunkedArray())});
             }
         }
     }
@@ -436,7 +468,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
     Y_UNIT_TEST(JsonRestorer) {
         NKikimr::NArrow::NAccessor::TJsonRestorer restorer;
         const auto setValue = [&](const TStringBuf path, const NJson::TJsonValue& value) {
-            auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
+            auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
             UNIT_ASSERT_C(parsedResult.IsSuccess(), parsedResult.GetErrorMessage());
             restorer.SetValueByPath(parsedResult.DetachResult().Items, value);
         };
@@ -462,12 +494,12 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT_VALUES_EQUAL(expected, restorer.GetResult());
     }
 
-    Y_UNIT_TEST(ValidateJsonPath) {
-        UNIT_ASSERT(NSubColumns::IsValidJsonPath(R"($."type")"));
-        UNIT_ASSERT(NSubColumns::IsValidJsonPath(R"($."deployment.environment")"));
-        UNIT_ASSERT(!NSubColumns::IsValidJsonPath(R"("deployment.environment")"));
+    Y_UNIT_TEST(ValidateSubcolumnPath) {
+        UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."type")"));
+        UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."deployment.environment")"));
+        UNIT_ASSERT(!NSubColumns::IsValidSubcolumnPath(R"("deployment.environment")"));
 
-        const auto invalidResult = NSubColumns::ValidateJsonPath(R"("deployment.environment")");
+        const auto invalidResult = NSubColumns::ValidateSubcolumnPath(R"("deployment.environment")");
         UNIT_ASSERT(invalidResult.IsFail());
         UNIT_ASSERT(invalidResult.GetErrorMessage().Contains("Unsupported path"));
 
@@ -475,7 +507,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT(!stats.GetKeyOrPrefixIndexOptional("\""));
     }
 
-    Y_UNIT_TEST(ParseJsonPath) {
+    Y_UNIT_TEST(ParseJsonPathAsSubcolumn) {
         TString path = R"($.a."b".'c'.'d"'."'"."\"".""."."[0,2].b[0].c[3][4].d[2 to 5].e[last])";
         TVector<TString> expectedItems = {"a", "b", "c", "d\"", "'", "\"", "", ".", "[0,2]", "b", "[0]", "c", "[3]", "[4]", "d", "[2 to 5]", "e", "[last]"};
         using enum NYql::NJsonPath::EJsonPathItemType;
@@ -483,7 +515,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             MemberAccess, ArrayAccess, MemberAccess, ArrayAccess, ArrayAccess, MemberAccess, ArrayAccess, MemberAccess, ArrayAccess};
         TVector<NKikimr::NArrow::NAccessor::NSubColumns::TJsonPathBuf::size_type> expectedStartPositions = {1, 3, 7, 11, 16, 20, 25, 28, 32, 37, 39, 42, 44, 47, 50, 52, 60, 62};
 
-        auto result = NKikimr::NArrow::NAccessor::NSubColumns::ParseJsonPath(path);
+        auto result = NKikimr::NArrow::NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(path);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
         const auto [pathItems, pathTypes, startPositions] = result.DetachResult().Items;
 
@@ -558,10 +590,38 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         }
     }
 
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterNonAsciiKey) {
+        auto stats = BuildStats({ { R"("ключ"."a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, R"($."ключ".a[0])"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0]"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterNonAsciiKey) {
+        auto stats = BuildStats({ { R"("ключ")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, R"($."ключ".a)"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.a"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsArrayAfterLineBreak) {
+        auto stats = BuildStats({ { R"("ключ"."a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.\"ключ\"\n.a[0]"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $[0]"}));
+    }
+
+    Y_UNIT_TEST(JsonPathResolutionRetainsMemberAfterCrLf) {
+        auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
+
+        UNIT_ASSERT_VALUES_EQUAL(ResolvePathVerified(stats, "$.a\r\n.b"),
+            (TResolvedPath{0, NSubColumns::EValueType::BinaryJson, "strict $.b"}));
+    }
+
     void CheckMostSpecificStoredPath(const std::initializer_list<std::pair<TStringBuf, TStringBuf>>& columns, const TStringBuf otherName,
         const TStringBuf otherValue, const TStringBuf path, const TStringBuf expected) {
         auto array = BuildArrayWithStoredPaths(columns, otherName, otherValue);
-        auto accessorResult = array->GetPathAccessor(path, 1);
+        auto accessorResult = array->GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn(path).DetachResult(), 1);
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([expected](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT_VALUES_EQUAL(value, expected);
@@ -758,7 +818,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             NJson::TJsonValue expected;
 
             const auto path = NSubColumns::ToSubcolumnName(NSubColumns::QuoteJsonItem(str));
-            auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path));
+            auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path));
             UNIT_ASSERT_C(parsedResult.IsSuccess(), parsedResult.GetErrorMessage());
             restorer.SetValueByPath(parsedResult.DetachResult().Items, 1);
             expected[str] = 1;
@@ -773,7 +833,9 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         TSubColumnsPartialArray partial(std::move(header), 1, arrow::binary(), NSubColumns::TSettings());
         partial.AddColumn(partial.GetHeader().GetColumnStats().GetExactKeyIndexVerified(R"("a")"), CreateTrivialArrayAccessor(R"({"b":{"c":"value"}})"));
 
-        auto accessorResult = partial.GetPathAccessor("$.a.b.c", 1);
+        auto parsedPath = NSubColumns::ParseJsonPathAsSubcolumn("$.a.b.c");
+        UNIT_ASSERT_C(parsedPath.IsSuccess(), parsedPath.GetErrorMessage());
+        auto accessorResult = partial.GetPathAccessor(parsedPath.GetResult(), 1);
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT_VALUES_EQUAL(value, "value");
@@ -792,7 +854,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
 
     Y_UNIT_TEST(JsonPathAccessorReturnsNullForMissingPath) {
         auto array = BuildArrayWithStoredPaths({ { R"("a")", R"("columns")" } }, R"("b")", R"("others")");
-        auto accessorResult = array->GetPathAccessor("$.missing", 1);
+        auto accessorResult = array->GetPathAccessor(NSubColumns::ParseJsonPathAsSubcolumn("$.missing").DetachResult(), 1);
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT(!value);
@@ -802,7 +864,9 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } }), NSubColumns::TDictStats::BuildEmpty(),
             NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0);
         TSubColumnsPartialArray partial(std::move(header), 1, arrow::binary(), NSubColumns::TSettings());
-        accessorResult = partial.GetPathAccessor("$.missing", 1);
+        auto parsedPath = NSubColumns::ParseJsonPathAsSubcolumn("$.missing");
+        UNIT_ASSERT_C(parsedPath.IsSuccess(), parsedPath.GetErrorMessage());
+        accessorResult = partial.GetPathAccessor(parsedPath.GetResult(), 1);
         UNIT_ASSERT_C(accessorResult.IsSuccess(), accessorResult.GetErrorMessage());
         accessorResult.DetachResult()->VisitValues([](const std::optional<TStringBuf>& value) {
             UNIT_ASSERT(!value);

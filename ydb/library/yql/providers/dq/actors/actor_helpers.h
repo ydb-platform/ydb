@@ -20,6 +20,8 @@ enum class EActorFutureCallbackFailureReason {
 enum EExecutorPoolType {
     Main,
     FullResultWriter,
+    // Synchronous task preprocessing must not block control-plane or writer actors.
+    GraphEvents,
 
     TotalCount,
 };
@@ -96,7 +98,7 @@ private:
     }
 
     TAutoPtr<NActors::IEventHandle> AfterRegister(const NActors::TActorId& self, const NActors::TActorId& parentId) override {
-        return new NActors::IEventHandle(self, parentId, new NActors::TEvents::TEvBootstrap, 0);
+        return NActors::IEventHandle::Create(self, parentId, NActors::NewEvent<NActors::TEvents::TEvBootstrap>(), 0);
     }
 
     void OnFailure() {
@@ -114,7 +116,7 @@ private:
         } else {
             TimerStarted = true;
             TimerCookieHolder.Reset(NActors::ISchedulerCookie::Make2Way());
-            this->Schedule(Timeout, new NActors::TEvents::TEvBootstrap, TimerCookieHolder.Get());
+            this->Schedule(Timeout, NActors::NewEvent<NActors::TEvents::TEvBootstrap>(), TimerCookieHolder.Get());
         }
     }
 };

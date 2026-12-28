@@ -10,9 +10,10 @@ namespace NKikimr::NSQS {
         TDuration sendAfter,
         const TActorContext& ctx
     ) {
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto ev = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
         auto* request = ev->Record.MutableRequest();
 
+        request->SetIsInternalCall(true);
         request->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         request->SetKeepSession(false);
@@ -39,7 +40,7 @@ namespace NKikimr::NSQS {
         if (sendAfter == TDuration::Zero()) {
             ctx.Send(kqpActor, ev.Release());
         } else {
-            TActivationContext::Schedule(sendAfter, new IEventHandle(kqpActor, ctx.SelfID, ev.Release()));
+            TActivationContext::Schedule(sendAfter, IEventHandle::Create(kqpActor, ctx.SelfID, ev.Release()));
         }
     }
 

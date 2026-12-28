@@ -97,29 +97,55 @@ void ResolveAndParseYamlConfig(
     NYaml::Parse(json, NYaml::GetJsonToProtoConfig(true, std::move(unknownFieldsCollector)), appConfig, true, /*phase=*/ nullptr, /*relaxed=*/ true);
 }
 
-void ReplaceUnmanagedKinds(const NKikimrConfig::TAppConfig& from, NKikimrConfig::TAppConfig& to) {
-    if (from.HasNameserviceConfig()) {
-        to.MutableNameserviceConfig()->CopyFrom(from.GetNameserviceConfig());
-    }
-
+ENameserviceNodesOverride ReplaceUnmanagedKinds(const NKikimrConfig::TAppConfig& from, NKikimrConfig::TAppConfig& to,
+        const NKikimrConfig::TAppConfig& bootstrapConfig) {
     if (from.HasNetClassifierDistributableConfig()) {
         to.MutableNetClassifierDistributableConfig()->CopyFrom(from.GetNetClassifierDistributableConfig());
     }
-
     if (from.NamedConfigsSize()) {
         to.MutableNamedConfigs()->CopyFrom(from.GetNamedConfigs());
     }
+
+    const bool bridgedYaml = to.GetYamlConfigEnabled() && (to.HasBridgeConfig() || bootstrapConfig.HasBridgeConfig());
+    const bool keepYamlNodes = bridgedYaml && to.GetNameserviceConfig().NodeSize();
+    if (from.HasNameserviceConfig()) {
+        auto nameservice = from.GetNameserviceConfig();
+        if (keepYamlNodes) {
+            // A pre-conversion Console item can list only the original pile and omit its name.
+            nameservice.MutableNode()->Swap(to.MutableNameserviceConfig()->MutableNode());
+        }
+        to.MutableNameserviceConfig()->Swap(&nameservice);
+    }
+    if (keepYamlNodes) {
+        return ENameserviceNodesOverride::Yaml;
+    }
+
+    const auto& registeredNodes = bootstrapConfig.GetNameserviceConfig().GetNode();
+    if (bridgedYaml && !registeredNodes.empty()) {
+        // With no nameservice section, startup takes the whole section from registration.
+        if (to.HasNameserviceConfig()) {
+            to.MutableNameserviceConfig()->MutableNode()->CopyFrom(registeredNodes);
+        }
+        return ENameserviceNodesOverride::NodeRegistration;
+    }
+    return ENameserviceNodesOverride::None;
 }
 
 class TLegacyValidators
     : public IConfigValidator
 {
+    const NConfig::EConfigValidationMode Mode;
+
 public:
+    explicit TLegacyValidators(NConfig::EConfigValidationMode mode)
+        : Mode(mode)
+    {}
+
     EValidationResult ValidateConfig(
         const NKikimrConfig::TAppConfig& config,
         std::vector<TString>& msg) const override
     {
-        auto res = NKikimr::NConfig::ValidateConfig(config, msg);
+        auto res = NKikimr::NConfig::ValidateConfig(config, msg, Mode);
         switch (res) {
             case NKikimr::NConfig::EValidationResult::Ok:
                 return EValidationResult::Ok;
@@ -137,8 +163,13 @@ public:
         return {{"/nbs_config", "/grpc_config", "/client_certificate_authorization", "/feature_flags"}};
     }
 
-    TDefaultConfigSwissKnife() {
-        Validators["LegacyValidators"] = MakeSimpleShared<TLegacyValidators>();
+    explicit TDefaultConfigSwissKnife(NConfig::EConfigValidationMode mode = NConfig::EConfigValidationMode::Proposed) {
+        Validators["LegacyValidators"] = MakeSimpleShared<TLegacyValidators>(mode);
+    }
+
+    EValidationResult ValidateStartupConfig(const NKikimrConfig::TAppConfig& config,
+            std::vector<TString>& msg) const override {
+        return TDefaultConfigSwissKnife(NConfig::EConfigValidationMode::Startup).ValidateConfig(config, msg);
     }
 
     bool VerifyReplaceRequest(const Ydb::Config::ReplaceConfigRequest&, Ydb::StatusIds::StatusCode&, NYql::TIssues&) const override {
@@ -148,10 +179,6 @@ public:
     bool VerifyMainConfig(const TString&) const override {
         return true;
     };
-
-    bool VerifyStorageConfig(const TString&) const override {
-        return true;
-    }
 };
 
 

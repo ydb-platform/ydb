@@ -1,30 +1,16 @@
-#include "kqp_rbo_test_helpers.h"
+#include "kqp_rbo_copy_helpers.h"
 
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_predicate_normalize.h>
 #include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 
 namespace NKikimr::NKqp {
 namespace {
 
 using NTests::TIdTestContext;
-
-void AssertFreshGraph(IOperator& original, IOperator& copy, TPlanProps& props) {
-    THashSet<const IOperator*> originals;
-    TUnorderedIUs originalOutputs;
-    for (const auto& item : IterateSubtree(&original)) {
-        originals.insert(item.Current);
-        originalOutputs.UnionWith(item.Current->GetOutputIUs());
-    }
-    for (const auto& item : IterateSubtree(&copy)) {
-        UNIT_ASSERT(!originals.contains(item.Current));
-        UNIT_ASSERT(!originalOutputs.HasAny(item.Current->GetOutputIUs()));
-        UNIT_ASSERT(!item.Current->Type);
-        UNIT_ASSERT(!item.Current->Props.StageId);
-        UNIT_ASSERT(item.Current->Parents.empty());
-    }
-    NTests::AssertIdInvariants(copy, props);
-}
+using NTests::AssertFreshGraph;
 
 void AssertSortKeys(const TSortIUs& original, const TSortIUs& copy, const TSubstitutions& renames) {
     UNIT_ASSERT_VALUES_EQUAL(original.Items().size(), copy.Items().size());
@@ -41,16 +27,67 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
     Y_UNIT_TEST(DuplicationRejectsVolatileExpressionsAndOpaqueFunctions) {
         for (const TString callable : {"Random", "RandomNumber", "RandomUuid", "Now", "CurrentUtcDate",
                 "CurrentUtcDatetime", "CurrentUtcTimestamp", "CurrentTzDate", "CurrentTzDatetime",
-                "CurrentTzTimestamp", "Udf", "ScriptUdf", "SqlCall"}) {
+                "CurrentTzTimestamp", "CurrentActorId", "HostRuntimeSetting", "UdfRuntimeSetting",
+                "ListShuffle", "NewMTRand", "NextMTRand", "KqlSequencer", "Udf", "ScriptUdf", "SqlCall"}) {
             TIdTestContext f;
             const auto source = f.Id(), result = f.Id();
             TMapIUs definitions;
             definitions.Add(result, MakeUnaryCallable(callable, f.Column(source)));
             auto map = MakeIntrusive<TOpMap>(f.Read({source}), f.Pos, std::move(definitions));
-            UNIT_ASSERT_C(!CanDuplicateOperator(*map), callable);
+            UNIT_ASSERT_C(!CanDuplicateOperator(*map, f.RboCtx.UdfDeterminism), callable);
             auto empty = MakeIntrusive<TOpEmptySource>(f.Pos, map->GetMapElements().At(result).GetExpression().Node);
-            UNIT_ASSERT_C(!CanDuplicateOperator(*empty), callable);
+            UNIT_ASSERT_C(!CanDuplicateOperator(*empty, f.RboCtx.UdfDeterminism), callable);
         }
+    }
+
+    Y_UNIT_TEST(ConstantFoldingRequiresReviewedUdfsEvenWithLiteralArguments) {
+        TIdTestContext f;
+        auto& ctx = f.ExprCtx;
+        const auto* type = ctx.MakeType<TDataExprType>(EDataSlot::Double);
+        auto literal = ctx.NewCallable(f.Pos, "Double", {ctx.NewAtom(f.Pos, "1.5")});
+        literal->SetTypeAnn(type);
+        auto udf = ctx.NewCallable(f.Pos, "Udf", {ctx.NewAtom(f.Pos, "Math.Rint")});
+        auto call = ctx.NewCallable(f.Pos, "Apply", {udf, literal});
+        call->SetTypeAnn(type);
+        auto sum = ctx.NewCallable(f.Pos, "+", {literal, call});
+        sum->SetTypeAnn(type);
+
+        const auto check = MakeRboUdfFoldingCheck(f.RboCtx.UdfDeterminism);
+        UNIT_ASSERT(IsConstantExpr(literal, true, check));
+        UNIT_ASSERT(!IsConstantExpr(call, true, check));
+        UNIT_ASSERT(!IsConstantExpr(sum, true, check));
+
+        TPredicateTreeBuilder estimates(check, nullptr);
+        UNIT_ASSERT(estimates.IsConstant(TExprBase(literal)));
+        UNIT_ASSERT(!estimates.IsConstant(TExprBase(call)));
+        UNIT_ASSERT(!estimates.IsConstantWithParams(TExprBase(sum)));
+    }
+
+    Y_UNIT_TEST(RepeatabilityChecksEachApplicationOfSharedUdf) {
+        TIdTestContext f;
+        auto& ctx = f.ExprCtx;
+        auto registry = f.FuncRegistry->Clone();
+        NMiniKQL::FillStaticModules(*registry);
+        f.TypeCtx.UdfResolver = NCommon::CreateSimpleUdfResolver(registry.Get());
+        TUdfDeterminism udfs(&f.TypeCtx, registry.Get());
+
+        const auto parser = ctx.NewCallable(f.Pos, "Udf", {ctx.NewAtom(f.Pos, "DateTime2.Parse")});
+        const auto parse = [&](TStringBuf format) {
+            auto arg = ctx.NewCallable(f.Pos, "String", {ctx.NewAtom(f.Pos, format)});
+            return ctx.NewCallable(f.Pos, "Apply", {parser, arg});
+        };
+        const auto safe = parse("%Y-%m-%d");
+        const auto stateful = parse("%Y-%m-%d %z");
+        UNIT_ASSERT(IsRepeatable(safe, udfs));
+        UNIT_ASSERT(!IsRepeatable(ctx.NewList(f.Pos, {safe, stateful}), udfs));
+        UNIT_ASSERT(!IsRepeatable(ctx.NewList(f.Pos, {safe, parser}), udfs));
+
+        auto encode = ctx.NewCallable(f.Pos, "Udf", {ctx.NewAtom(f.Pos, "String.HexEncode")});
+        auto actor = ctx.NewCallable(f.Pos, "CurrentActorId", {});
+        UNIT_ASSERT(IsRepeatable(encode, udfs));
+        UNIT_ASSERT(!IsRepeatable(ctx.NewCallable(f.Pos, "Apply", {encode, actor}), udfs));
+        encode->SetSideEffects(ESideEffects::General);
+        UNIT_ASSERT(!IsRepeatable(encode, udfs));
     }
 
     Y_UNIT_TEST(DuplicationChecksAggregateNamesWithoutTypes) {
@@ -65,8 +102,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             functions.Add(result, TOpAggregationTraits{source, function});
             auto aggregate = MakeIntrusive<TOpAggregate>(input, std::move(functions), TOrderedIUs<>{},
                 EOpPhase::Undefined, false, f.Pos);
-            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateOperator(*aggregate), allowed, function);
-            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateSubtree(*aggregate, f.Props.Subplans), allowed, function);
+            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateOperator(*aggregate, f.RboCtx.UdfDeterminism), allowed, function);
+            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateSubtree(*aggregate, f.Props.Subplans, f.RboCtx.UdfDeterminism), allowed, function);
         }
     }
 
@@ -77,12 +114,12 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         definitions.Add(random, MakeUnaryCallable("RandomNumber", f.Column(source)));
         auto map = MakeIntrusive<TOpMap>(f.Read({source}), f.Pos, std::move(definitions));
         auto filter = MakeIntrusive<TOpFilter>(map, f.Pos, MakeBinaryPredicate("==", f.Column(source), f.Constant()));
-        UNIT_ASSERT(CanDuplicateOperator(*filter));
-        UNIT_ASSERT(!CanDuplicateSubtree(*filter, f.Props.Subplans));
+        UNIT_ASSERT(CanDuplicateOperator(*filter, f.RboCtx.UdfDeterminism));
+        UNIT_ASSERT(!CanDuplicateSubtree(*filter, f.Props.Subplans, f.RboCtx.UdfDeterminism));
         auto read = f.Read({source});
-        UNIT_ASSERT(CanDuplicateOperator(*read));
+        UNIT_ASSERT(CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
         read->Limit = f.Constant().Node;
-        UNIT_ASSERT(!CanDuplicateOperator(*read));
+        UNIT_ASSERT(!CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
     }
 
     Y_UNIT_TEST(PushedReadProgramsCannotBeCopied) {
@@ -99,7 +136,7 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
                     f.ExprCtx.NewArguments(f.Pos, {row}), TExprNode::TPtr(row));
             }
 
-            UNIT_ASSERT(!CanDuplicateOperator(*read));
+            UNIT_ASSERT(!CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
             const auto size = f.Props.InfoUnitRegistry.Size();
             TSubstitutions renames;
             UNIT_ASSERT(!read->Copy(f.Props, renames));
@@ -113,11 +150,11 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             TIdTestContext f;
             auto read = f.Read({f.Id()});
             read->RangeInfo.emplace();
-            auto& expression = points ? read->RangeInfo->Points : read->RangeInfo->ComputeNode;
+            auto& expression = points ? read->RangeInfo->PointPrefixes.emplace_back().Points : read->RangeInfo->ComputeNode;
             expression = f.Constant().Node;
-            UNIT_ASSERT(CanDuplicateOperator(*read));
+            UNIT_ASSERT(CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
             expression = f.ExprCtx.NewCallable(f.Pos, "RandomNumber", {});
-            UNIT_ASSERT(!CanDuplicateOperator(*read));
+            UNIT_ASSERT(!CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
         }
     }
 
@@ -133,8 +170,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             f.Props.Subplans.Add(outerCall, outer, ESubplanType::EXPR, {}, nested);
             auto producer = f.Copies(MakeIntrusive<TOpEmptySource>(f.Pos), {{result, outerCall}});
 
-            UNIT_ASSERT_VALUES_EQUAL(CanDuplicateSubtree(*producer, f.Props.Subplans, 6), !random);
-            UNIT_ASSERT(!CanDuplicateSubtree(*producer, f.Props.Subplans, 5));
+            UNIT_ASSERT_VALUES_EQUAL(CanDuplicateSubtree(*producer, f.Props.Subplans, f.RboCtx.UdfDeterminism, 6), !random);
+            UNIT_ASSERT(!CanDuplicateSubtree(*producer, f.Props.Subplans, f.RboCtx.UdfDeterminism, 5));
         }
     }
 
@@ -202,7 +239,7 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         }
     }
 
-    Y_UNIT_TEST(CopiesSecondaryOnlyPortWithoutMergingItsNamespaceWithTheProducer) {
+    Y_UNIT_TEST(CopiesSecondaryReplicateOutputWithoutMergingItsNamespaceWithTheProducer) {
         TIdTestContext f;
         const auto source = f.Id("Key");
         auto hub = TReplicate::Create(f.Read({source}), f.Pos, f.Props.InfoUnitRegistry);
@@ -215,12 +252,12 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         auto copy = retained->Copy(root->PlanProps.InfoUnitRegistry, renames);
         UNIT_ASSERT(copy);
         AssertFreshGraph(*retained, *copy, root->PlanProps);
-        auto& port = CastOperator<TOpReplicate>(*copy);
-        UNIT_ASSERT_VALUES_EQUAL(port.GetIndex(), retained->GetIndex());
-        UNIT_ASSERT(!port.IsPrimary());
-        UNIT_ASSERT(port.GetOutputIUs() == TUnorderedIUs{renames.At(result)});
-        UNIT_ASSERT(port.GetInput()->GetOutputIUs() == TUnorderedIUs{renames.At(source)});
-        UNIT_ASSERT_VALUES_EQUAL(port.GetRebindings().At(renames.At(source)), renames.At(result));
+        auto& replicateOutput = CastOperator<TOpReplicate>(*copy);
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutput.GetIndex(), retained->GetIndex());
+        UNIT_ASSERT(!replicateOutput.IsPrimary());
+        UNIT_ASSERT(replicateOutput.GetOutputIUs() == TUnorderedIUs{renames.At(result)});
+        UNIT_ASSERT(replicateOutput.GetInput()->GetOutputIUs() == TUnorderedIUs{renames.At(source)});
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutput.GetRebindings().At(renames.At(source)), renames.At(result));
         UNIT_ASSERT(renames.At(source) != renames.At(result));
         UNIT_ASSERT_VALUES_EQUAL(root->PlanToString(f.ExprCtx), before);
     }
@@ -387,61 +424,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         NTests::AssertIdInvariants(*copy, f.Props);
     }
 
-    Y_UNIT_TEST(CopiesEffectBindingsWithoutChangingStorageNames) {
-        TIdTestContext f;
-        const auto source = f.Id("input"), result = f.Id("returned");
-        auto read = f.Read({source});
-        TEffectOptions options;
-        options.Columns = TVector<TString>{"Key"};
-        options.ReturningColumns = TVector<TString>{"Key"};
-        options.OnConflict = "revert";
-        options.IsBatch = true;
-        auto effect = MakeIntrusive<TOpTableEffect>(read, f.Pos, read->TableCallable, EEffectType::UpsertRows,
-            options, TOrderedIUs<TString>{{source, "Key"}}, TOrderedIUs<TString>{{result, "Key"}, {result, "KeyAgain"}});
 
-        TSubstitutions renames;
-        auto copy = effect->Copy(f.Props.InfoUnitRegistry, renames);
-        UNIT_ASSERT(copy);
-        AssertFreshGraph(*effect, *copy, f.Props);
-        auto& copiedEffect = CastOperator<TOpTableEffect>(*copy);
-        UNIT_ASSERT(copiedEffect.Table == effect->Table);
-        UNIT_ASSERT(copiedEffect.EffectType == effect->EffectType);
-        UNIT_ASSERT(copiedEffect.Options.Columns == options.Columns);
-        UNIT_ASSERT(copiedEffect.Options.ReturningColumns == options.ReturningColumns);
-        UNIT_ASSERT(copiedEffect.Options.OnConflict == options.OnConflict);
-        UNIT_ASSERT(copiedEffect.Options.IsBatch == options.IsBatch);
-        UNIT_ASSERT_VALUES_EQUAL(copiedEffect.GetColumns().Items()[0].first, renames.At(source));
-        UNIT_ASSERT_VALUES_EQUAL(copiedEffect.GetColumns().Items()[0].second, "Key");
-        UNIT_ASSERT_VALUES_EQUAL(copiedEffect.GetReturningColumns().Items().size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(copiedEffect.GetReturningColumns().Items()[0].first, renames.At(result));
-        UNIT_ASSERT_VALUES_EQUAL(copiedEffect.GetReturningColumns().Items()[1].first, renames.At(result));
-        UNIT_ASSERT_VALUES_EQUAL(copiedEffect.GetReturningColumns().Items()[0].second, "Key");
-        UNIT_ASSERT_VALUES_EQUAL(copiedEffect.GetReturningColumns().Items()[1].second, "KeyAgain");
-        UNIT_ASSERT_VALUES_EQUAL(effect->GetColumns().Items()[0].first, source);
-        UNIT_ASSERT(effect->GetOutputIUs() == TUnorderedIUs{result});
-    }
 
-    Y_UNIT_TEST(ReplicateExpansionDoesNotDuplicateEffects) {
-        TIdTestContext f;
-        f.Config->_KqpEnableSpilling = false;
-        const auto key = f.Id("Key"), result = f.Id("result");
-        auto read = f.Read({key});
-        auto effect = MakeIntrusive<TOpTableEffect>(read, f.Pos, read->TableCallable, EEffectType::InsertRows,
-            TEffectOptions{}, TOrderedIUs<TString>{{key, "Key"}}, TOrderedIUs<TString>{{result, "Key"}});
-        auto hub = TReplicate::Create(effect, f.Pos, f.Props.InfoUnitRegistry);
-        auto left = hub->AddOutput(), right = hub->AddOutput();
-        auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Cross", TJoinIUs{});
-        auto root = f.Root(join, {{result, "result"}});
-        TVector<std::unique_ptr<IRule>> rules;
-        rules.emplace_back(std::make_unique<TExpandReplicateRule>());
-
-        TRuleBasedStage("Expand Replicate", std::move(rules)).RunStage(*root, f.RboCtx);
-
-        UNIT_ASSERT(join->GetLeftInput() == left);
-        UNIT_ASSERT(join->GetRightInput() == right);
-        UNIT_ASSERT(hub->GetInput() == effect);
-        NTests::AssertIdInvariants(*root, root->PlanProps);
-    }
 
     Y_UNIT_TEST(CopiesSubplanCallsWithTheirOwnCapturesAndResultBindings) {
         for (const auto kind : {ESubplanType::EXPR, ESubplanType::IN_SUBPLAN, ESubplanType::EXISTS}) {

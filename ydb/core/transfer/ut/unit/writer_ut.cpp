@@ -14,7 +14,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/services/services.pb.h>
 
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/size_literals.h>
@@ -134,7 +134,7 @@ private:
         if (request && Filler) {
             Filler(*request);
         }
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
     }
 
     TFiller Filler;
@@ -152,6 +152,9 @@ struct TCompileRequest {
     TActorId Sender;
     ui64 Cookie = 0;
     bool Pending = false;
+    bool Aborted = false;
+    TActorId AbortSender;
+    ui64 AbortCookie = 0;
 };
 
 class TFakeCompileActor: public TActorBootstrapped<TFakeCompileActor> {
@@ -175,15 +178,23 @@ public:
 
     STRICT_STFUNC(StateWork,
         hFunc(TEvRowDispatcher::TEvPurecalcCompileRequest, Handle);
-        IgnoreFunc(TEvRowDispatcher::TEvPurecalcCompileAbort);
+        hFunc(TEvRowDispatcher::TEvPurecalcCompileAbort, Handle);
     )
 
 private:
+    void Handle(TEvRowDispatcher::TEvPurecalcCompileAbort::TPtr& ev) {
+        if (Held) {
+            Held->Aborted = true;
+            Held->AbortSender = ev->Sender;
+            Held->AbortCookie = ev->Cookie;
+        }
+    }
+
     void Handle(TEvRowDispatcher::TEvPurecalcCompileRequest::TPtr& ev) {
         if (Mode == ECompileMode::Fail) {
             NYql::TIssues issues;
             issues.AddIssue("compile failed");
-            Send(ev->Sender, new TEvRowDispatcher::TEvPurecalcCompileResponse(
+            Send(ev->Sender, NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(
                 NYql::NDqProto::StatusIds::INTERNAL_ERROR, std::move(issues)), 0, ev->Cookie);
             return;
         }
@@ -205,11 +216,11 @@ private:
         } catch (const NYql::NPureCalc::TCompileError& e) {
             NYql::TIssues issues;
             issues.AddIssue(e.GetIssues());
-            Send(sender, new TEvRowDispatcher::TEvPurecalcCompileResponse(
+            Send(sender, NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(
                 NYql::NDqProto::StatusIds::INTERNAL_ERROR, std::move(issues)), 0, cookie);
             return;
         }
-        Send(sender, new TEvRowDispatcher::TEvPurecalcCompileResponse(std::move(holder)), 0, cookie);
+        Send(sender, NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(std::move(holder)), 0, cookie);
     }
 
     const ECompileMode Mode;
@@ -324,10 +335,10 @@ struct TWriterEnv {
             };
         }
         filler(*DelayedScheme->Request);
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             DelayedScheme->Sender,
             Edge,
-            new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(DelayedScheme->Request))));
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(DelayedScheme->Request))));
         DelayedScheme->Pending = false;
         Pump();
     }
@@ -339,19 +350,19 @@ struct TWriterEnv {
             options.SetLLVMSettings("OFF");
             auto factory = NYql::NPureCalc::MakeProgramFactory(options);
             HeldCompile->Holder->CreateProgram(factory);
-            Runtime.Send(new IEventHandle(
+            Runtime.Send(IEventHandle::Create(
                 HeldCompile->Sender,
                 Edge,
-                new TEvRowDispatcher::TEvPurecalcCompileResponse(std::move(HeldCompile->Holder)),
+                NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(std::move(HeldCompile->Holder)),
                 0,
                 HeldCompile->Cookie));
         } else {
             NYql::TIssues issues;
             issues.AddIssue("held compile failed");
-            Runtime.Send(new IEventHandle(
+            Runtime.Send(IEventHandle::Create(
                 HeldCompile->Sender,
                 Edge,
-                new TEvRowDispatcher::TEvPurecalcCompileResponse(
+                NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(
                     NYql::NDqProto::StatusIds::INTERNAL_ERROR, std::move(issues)),
                 0,
                 HeldCompile->Cookie));
@@ -361,7 +372,7 @@ struct TWriterEnv {
     }
 
     void Kick(const TActorId& writer) {
-        Runtime.Send(new IEventHandle(writer, Edge, new TEvWorker::TEvHandshake()));
+        Runtime.Send(IEventHandle::Create(writer, Edge, NActors::NewEvent<TEvWorker::TEvHandshake>()));
     }
 
     void Handshake(const TActorId& writer) {
@@ -387,7 +398,7 @@ struct TWriterEnv {
     }
 
     void SendData(const TActorId& writer, TVector<TTopicMessage> records, ui32 partitionId = 0) {
-        Runtime.Send(new IEventHandle(writer, Edge, new TEvWorker::TEvData(partitionId, "src", std::move(records))));
+        Runtime.Send(IEventHandle::Create(writer, Edge, NActors::NewEvent<TEvWorker::TEvData>(partitionId, "src", std::move(records))));
         Pump();
     }
 };
@@ -408,7 +419,7 @@ public:
         UNIT_ASSERT(!state->Flush());
         UNIT_ASSERT_VALUES_EQUAL(state->BatchSize(), 0u);
         state->PassAway();
-        Send(Edge, new TEvents::TEvWakeup());
+        Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
         PassAway();
     }
 
@@ -419,6 +430,56 @@ private:
 };
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(TransferWriterFactory) {
+
+Y_UNIT_TEST(MockCompilationServiceStopsOnPoison) {
+    TTestBasicRuntime runtime;
+    runtime.Initialize(TAppPrepare().Unwrap());
+    const auto edge = runtime.AllocateEdgeActor();
+
+    // The test runtime installs MockTransferWriterFactory by default.
+    const auto& factory = runtime.GetAppData().TransferWriterFactory;
+    UNIT_ASSERT(factory);
+    const auto service = runtime.Register(factory->CreateCompilationService());
+    UNIT_ASSERT(runtime.FindActor(service));
+
+    runtime.Send(new IEventHandle(service, edge, new TEvents::TEvPoison()), 0, true);
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&] { return !runtime.FindActor(service); };
+    runtime.DispatchEvents(options, TDuration::Seconds(5));
+    UNIT_ASSERT(!runtime.FindActor(service));
+}
+
+Y_UNIT_TEST(CompilationServiceCompilesProgram) {
+    TTestBasicRuntime runtime;
+    runtime.Initialize(TAppPrepare().Unwrap());
+    const auto edge = runtime.AllocateEdgeActor();
+    TTransferWriterFactory factory;
+    const auto service = runtime.Register(factory.CreateCompilationService());
+
+    TAutoPtr<TNavigate> nav(new TNavigate());
+    FillOkTable(nav->ResultSet.emplace_back());
+    const auto sql = TStringBuilder() << DefaultLambda()
+        << "SELECT * FROM (SELECT $__ydb_transfer_lambda(TableRow()) AS "
+        << SystemColumns::Root << " FROM Input) FLATTEN BY " << SystemColumns::Root << ";";
+    auto holder = CreateProgramHolder(BuildScheme(nav), sql);
+    constexpr ui64 cookie = 42;
+    runtime.Send(IEventHandle::Create(service, edge,
+        NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileRequest>(holder, NFq::TPurecalcCompileSettings{}), 0, cookie));
+
+    const auto response = runtime.GrabEdgeEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(edge, TDuration::Seconds(10));
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Cookie, cookie);
+    UNIT_ASSERT_C(response->Get()->Status == NYql::NDqProto::StatusIds::SUCCESS, response->Get()->Issues.ToString());
+    UNIT_ASSERT(response->Get()->ProgramHolder.Get() == holder.Get());
+    UNIT_ASSERT(holder->GetProgram());
+
+    runtime.Send(new IEventHandle(service, edge, new TEvents::TEvPoison()));
+    UNIT_ASSERT(!runtime.FindActor(service));
+}
+
+} // Y_UNIT_TEST_SUITE(TransferWriterFactory)
 
 Y_UNIT_TEST_SUITE(TransferWriter) {
 
@@ -436,13 +497,13 @@ Y_UNIT_TEST(EmptyNavigatePointerLeaves) {
     TWriterEnv env({}, ECompileMode::Fail, /*delayScheme=*/true);
     auto writer = env.StartWriter();
     UNIT_ASSERT(env.DelayedScheme && env.DelayedScheme->Pending);
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.DelayedScheme->Sender,
         env.Edge,
-        new TEvTxProxySchemeCache::TEvNavigateKeySetResult(TAutoPtr<TNavigate>())));
+        NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr<TNavigate>())));
     env.DelayedScheme->Pending = false;
     env.Pump();
-    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvWorker::TEvHandshake()));
+    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, NActors::NewEvent<TEvWorker::TEvHandshake>()));
     auto gone = env.WaitGone();
     UNIT_ASSERT_VALUES_EQUAL(gone->Status, TEvWorker::TEvGone::SCHEME_ERROR);
 }
@@ -520,7 +581,7 @@ Y_UNIT_TEST(LookupErrorRetriesThenSucceeds) {
         FillOkTable(nav.ResultSet[0]);
     });
     auto writer = env.StartWriter();
-    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvWakeup()));
+    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
     env.Pump();
     env.Handshake(writer);
     env.SendData(writer, {});
@@ -532,7 +593,7 @@ Y_UNIT_TEST(LookupErrorRetriesThenSucceeds) {
 Y_UNIT_TEST(CompilationFailedBeforeHandshake) {
     TWriterEnv env({}, ECompileMode::Fail);
     auto writer = env.StartWriter();
-    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvWorker::TEvHandshake()));
+    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, NActors::NewEvent<TEvWorker::TEvHandshake>()));
     auto gone = env.WaitGone();
     UNIT_ASSERT_VALUES_EQUAL(gone->Status, TEvWorker::TEvGone::SCHEME_ERROR);
     UNIT_ASSERT_STRING_CONTAINS(gone->ErrorDescription, "Compilation failed");
@@ -545,10 +606,10 @@ Y_UNIT_TEST(OutdatedCompileResponseIsIgnored) {
 
     NYql::TIssues issues;
     issues.AddIssue("outdated");
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.HeldCompile->Sender,
         env.Edge,
-        new TEvRowDispatcher::TEvPurecalcCompileResponse(
+        NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(
             NYql::NDqProto::StatusIds::INTERNAL_ERROR, std::move(issues)),
         0,
         env.HeldCompile->Cookie - 1));
@@ -683,10 +744,10 @@ Y_UNIT_TEST(WriteCompletedErrorLeaves) {
     env.SendData(writer, {TTopicMessage(0, "hello")});
     NYql::TIssues issues;
     issues.AddIssue("upload failed");
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::UNAVAILABLE, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::UNAVAILABLE, std::move(issues))));
     auto gone = env.WaitGone();
     UNIT_ASSERT_VALUES_EQUAL(gone->Status, TEvWorker::TEvGone::SCHEME_ERROR);
     UNIT_ASSERT_STRING_CONTAINS(gone->ErrorDescription, "upload failed");
@@ -698,10 +759,10 @@ Y_UNIT_TEST(WriteCompletedSuccessCommits) {
     env.Handshake(writer);
     env.SendData(writer, {TTopicMessage(3, "hello")});
     NYql::TIssues issues;
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::SUCCESS, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::SUCCESS, std::move(issues))));
     auto commit = env.Grab<TEvWorker::TEvCommit>();
     UNIT_ASSERT_VALUES_EQUAL(commit->Offset, 4u);
 }
@@ -711,7 +772,7 @@ Y_UNIT_TEST(LeaveOnBatchSizeExceedWakeup) {
     auto writer = env.StartWriter(DefaultLambda(), {}, "/Root", MakeBatching(1000, 0));
     env.Handshake(writer);
     env.SendData(writer, {TTopicMessage(0, "hello")});
-    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvWakeup(2)));
+    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, NActors::NewEvent<TEvents::TEvWakeup>(2)));
     auto gone = env.WaitGone();
     UNIT_ASSERT_VALUES_EQUAL(gone->Status, TEvWorker::TEvGone::OVERLOAD);
     UNIT_ASSERT_STRING_CONTAINS(gone->ErrorDescription, "max batch size exceeded");
@@ -722,13 +783,13 @@ Y_UNIT_TEST(RetryFlushWakeupDuringWrite) {
     auto writer = env.StartWriter(DefaultLambda(), {}, "/Root", MakeBatching(1000, 0));
     env.Handshake(writer);
     env.SendData(writer, {TTopicMessage(0, "hello")});
-    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvWakeup(1)));
+    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, NActors::NewEvent<TEvents::TEvWakeup>(1)));
     env.Pump();
     NYql::TIssues issues;
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::SUCCESS, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::SUCCESS, std::move(issues))));
     env.Grab<TEvWorker::TEvCommit>();
 }
 
@@ -737,13 +798,13 @@ Y_UNIT_TEST(FlushTimeoutWakeupDuringWrite) {
     auto writer = env.StartWriter(DefaultLambda(), {}, "/Root", MakeBatching(1000, 0));
     env.Handshake(writer);
     env.SendData(writer, {TTopicMessage(0, "hello")});
-    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvWakeup(0)));
+    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, NActors::NewEvent<TEvents::TEvWakeup>(0)));
     env.Pump();
     NYql::TIssues issues;
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::SUCCESS, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::SUCCESS, std::move(issues))));
     env.Grab<TEvWorker::TEvCommit>();
 }
 
@@ -754,10 +815,10 @@ Y_UNIT_TEST(DataHeldDuringWriteIsProcessedAfterSuccess) {
     env.SendData(writer, {TTopicMessage(0, "first")});
     env.SendData(writer, {TTopicMessage(1, "second")});
     NYql::TIssues issues;
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::SUCCESS, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::SUCCESS, std::move(issues))));
     env.Grab<TEvWorker::TEvCommit>();
 }
 
@@ -791,8 +852,27 @@ Y_UNIT_TEST(DataHeldDuringSchemeLookup) {
 Y_UNIT_TEST(PoisonDuringCompile) {
     TWriterEnv env({}, ECompileMode::Hold);
     auto writer = env.StartWriter();
+    UNIT_ASSERT(env.HeldCompile->Pending);
+    UNIT_ASSERT(!env.HeldCompile->Aborted);
+
     env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvPoison()));
     env.Pump();
+
+    UNIT_ASSERT(env.HeldCompile->Aborted);
+    UNIT_ASSERT_VALUES_EQUAL(env.HeldCompile->AbortSender, writer);
+    UNIT_ASSERT_VALUES_EQUAL(env.HeldCompile->AbortCookie, env.HeldCompile->Cookie);
+}
+
+Y_UNIT_TEST(PoisonAfterCompileDoesNotAbort) {
+    TWriterEnv env({}, ECompileMode::Hold);
+    auto writer = env.StartWriter();
+    env.ReplyHeldCompile(true);
+    env.Handshake(writer);
+
+    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvPoison()));
+    env.Pump();
+
+    UNIT_ASSERT(!env.HeldCompile->Aborted);
 }
 
 Y_UNIT_TEST(WriteCompletedEmptyIssuesDoesNotLeave) {
@@ -801,10 +881,10 @@ Y_UNIT_TEST(WriteCompletedEmptyIssuesDoesNotLeave) {
     env.Handshake(writer);
     env.SendData(writer, {TTopicMessage(0, "hello")});
     NYql::TIssues issues;
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::UNAVAILABLE, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::UNAVAILABLE, std::move(issues))));
     env.Grab<TEvWorker::TEvCommit>();
 }
 
@@ -814,10 +894,10 @@ Y_UNIT_TEST(TableOverrideInsideDirectoryFlushes) {
     env.Handshake(writer);
     env.SendData(writer, {TTopicMessage(0, "hello")});
     NYql::TIssues issues;
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::SUCCESS, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::SUCCESS, std::move(issues))));
     env.Grab<TEvWorker::TEvCommit>();
 }
 
@@ -832,20 +912,20 @@ Y_UNIT_TEST(ColumnTableWriteCompleted) {
     env.Handshake(writer);
     env.SendData(writer, {TTopicMessage(0, "hello")});
     NYql::TIssues issues;
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         writer,
         env.Edge,
-        new NTransferPrivate::TEvWriteCompleeted(Ydb::StatusIds::SUCCESS, std::move(issues))));
+        NActors::NewEvent<NTransferPrivate::TEvWriteCompleeted>(Ydb::StatusIds::SUCCESS, std::move(issues))));
     env.Grab<TEvWorker::TEvCommit>();
 }
 
 Y_UNIT_TEST(CompileAbortIsIgnored) {
     TWriterEnv env({}, ECompileMode::Hold);
     auto writer = env.StartWriter();
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.Compile,
         env.Edge,
-        new TEvRowDispatcher::TEvPurecalcCompileAbort()));
+        NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileAbort>()));
     env.Pump();
     env.ReplyHeldCompile(true);
     env.Handshake(writer);

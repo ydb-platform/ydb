@@ -14,12 +14,10 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
-import yatest.common
 
+from library.recipes.docker_compose.lib import get_docker_compose
 
 logger = logging.getLogger(__name__)
-
-_DOCKER_COMPOSE_FILE_PATH = "ydb/tests/fq/yt/yt_integration/yt_in_docker/docker-compose.yml"
 
 
 class YtClient:
@@ -36,9 +34,9 @@ class YtClient:
     """
 
     def __init__(self, max_attempts: int = 90, sleep_interval: float = 2.0) -> None:
-        self._compose_project_name: str = self._get_recipe_project_name()
-        self._container_name: str = self._discover_container_name()
-        self._proxy_url: str = self._resolve_proxy_url()
+        self._compose = get_docker_compose() + ["-f", os.environ["DOCKER_COMPOSE_FILE"]]
+        self._container_id = self._run_compose("ps", "-q", "--filter", "status=running", "yt")
+        self._proxy_url = f"http://localhost:{self._published_port(80)}"
         self._rpc_proxy_address: Optional[str] = None  # resolved lazily on first access
         self._wait_for_healthy(max_attempts, sleep_interval)
         self._configure_cluster()
@@ -61,89 +59,24 @@ class YtClient:
 
     @property
     def rpc_proxy_address(self) -> str:
-        """Return the YT RPC proxy address (host:port) for RPC-based tools like qyt_cli.
-
-        Resolved lazily on first access to avoid paying the ``docker compose port``
-        overhead when only HTTP API methods are used.
-        """
+        """Resolve the YT RPC endpoint only when the caller needs it."""
         if self._rpc_proxy_address is None:
-            self._rpc_proxy_address = self._resolve_rpc_proxy_address()
+            self._rpc_proxy_address = f"localhost:{self._published_port(8443)}"
         return self._rpc_proxy_address
 
-    def _get_compose_file_abs_path(self) -> str:
-        return yatest.common.source_path(_DOCKER_COMPOSE_FILE_PATH)
-
-    @staticmethod
-    def _get_recipe_project_name() -> str:
-        """Derive the compose project name used by the docker_compose recipe.
-
-        The recipe exposes the resolved compose file path via the
-        ``DOCKER_COMPOSE_FILE`` environment variable (set by
-        ``library.python.testing.recipe.set_env``).  Docker Compose derives
-        the project name from the directory that contains the compose file when
-        no ``-p`` flag is given, so we do the same.  Falls back to the
-        expected directory name if the variable is not set.
-        """
-        project_name = os.environ.get("COMPOSE_PROJECT_NAME")
-        if project_name:
-            return project_name
-        compose_file = os.environ.get("DOCKER_COMPOSE_FILE", "")
-        if compose_file:
-            return os.path.basename(os.path.dirname(compose_file))
-        return "yt_in_docker"
-
-    def _discover_container_name(self) -> str:
-        """Discover the running container name for this project."""
-        compose_file = self._get_compose_file_abs_path()
-        cmd = [
-            "docker", "compose",
-            "-f", compose_file,
-            "-p", self._compose_project_name,
-            "ps", "--format", "{{.Name}}", "--filter", "status=running",
-        ]
+    def _run_compose(self, *args: str) -> str:
+        cmd = [*self._compose, *args]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
         if result.returncode != 0:
-            raise RuntimeError(f"Failed to discover container: {result.stderr}")
-        containers = [c.strip() for c in result.stdout.strip().split("\n") if c.strip()]
-        if not containers:
-            raise RuntimeError("No running containers found for YT cluster")
-        return containers[0]
+            raise RuntimeError(f"{cmd} failed: {result.stderr}")
+        lines = result.stdout.strip().splitlines()
+        if len(lines) != 1:
+            raise RuntimeError(f"Expected a single result from {cmd}, got {result.stdout!r}")
+        return lines[0]
 
-    def _resolve_rpc_proxy_address(self) -> str:
-        compose_file = self._get_compose_file_abs_path()
-        cmd = [
-            "docker", "compose",
-            "-f", compose_file,
-            "-p", self._compose_project_name,
-            "port", "yt", "8443",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to get YT RPC proxy port: {result.stderr}")
-        output = result.stdout.strip()
-        if not output:
-            raise RuntimeError("docker compose port (8443) returned empty output")
-        port = int(output.rsplit(":", 1)[1])
-        return f"localhost:{port}"
-
-    def _resolve_proxy_url(self) -> str:
-        compose_file = self._get_compose_file_abs_path()
-        cmd = [
-            "docker", "compose",
-            "-f", compose_file,
-            "-p", self._compose_project_name,
-            "port", "yt", "80",
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to get YT port: {result.stderr}")
-
-        output = result.stdout.strip()
-        if not output:
-            raise RuntimeError("docker compose port returned empty output")
-
-        port = int(output.rsplit(":", 1)[1])
-        return f"http://localhost:{port}"
+    def _published_port(self, port: int) -> int:
+        address = self._run_compose("port", "yt", str(port))
+        return int(address.rsplit(":", 1)[1])
 
     def _configure_cluster(self) -> None:
         """Apply one-time configuration to the cluster after it becomes healthy.
@@ -159,7 +92,8 @@ class YtClient:
         for attempt in range(60):
             result = self._run_yt_cli(
                 ["get", "//sys/tablet_cell_bundles/default/@health"],
-                check=False, timeout=10,
+                check=False,
+                timeout=10,
             )
             if "good" in result.stdout:
                 logger.info("Tablet bundle healthy after %d attempts", attempt + 1)
@@ -172,7 +106,8 @@ class YtClient:
         try:
             self._run_yt_cli(
                 ["set", "//sys/accounts/tmp/@resource_limits/tablet_count", "1000"],
-                check=True, timeout=30,
+                check=True,
+                timeout=30,
             )
         except Exception as e:
             logger.warning("Failed to configure cluster (tablet count limit): %s", e)
@@ -239,7 +174,7 @@ class YtClient:
     ) -> subprocess.CompletedProcess[str]:
         """Run yt CLI command inside the Docker container via docker exec."""
         exec_flags = ["-i"] if input_data is not None else []
-        cmd = ["docker", "exec"] + exec_flags + [self._container_name, "yt", "--proxy", "localhost:80"] + args
+        cmd = ["docker", "exec"] + exec_flags + [self._container_id, "yt", "--proxy", "localhost:80"] + args
 
         last_error: Optional[BaseException] = None
         for attempt in range(max_retries + 1):
@@ -273,12 +208,7 @@ class YtClient:
 
         ``columns`` maps column name to YT type string, e.g. ``{"key": "string", "value": "int64"}``.
         """
-        attributes = {
-            "schema": [
-                {"name": name, "type": col_type}
-                for name, col_type in columns.items()
-            ]
-        }
+        attributes = {"schema": [{"name": name, "type": col_type} for name, col_type in columns.items()]}
         self._api_call(
             "create",
             params={"path": path, "type": "table"},
@@ -304,7 +234,8 @@ class YtClient:
         try:
             self._run_yt_cli(
                 ["unmount-table", "--sync", path],
-                check=True, timeout=60,
+                check=True,
+                timeout=60,
             )
         except Exception:
             pass
@@ -313,41 +244,61 @@ class YtClient:
             params["recursive"] = "true"
         self._api_call("remove", params=params, http_method="POST")
 
-    def create_queue(self, path: str, data_column: str = "data", timeout: int = 60, tablet_count: int = 1) -> None:
+    def create_queue(
+        self,
+        path: str,
+        schema_columns: List[str],
+        timeout: int = 60,
+        tablet_count: int = 1,
+    ) -> None:
         """Create an ordered dynamic table at the given path and mount it as a queue.
 
-        The schema includes the user-defined data column plus the two system
-        columns required by the YT Queue Agent (``$timestamp`` and
+        The schema includes the supplied columns plus the two system columns
+        required by the YT Queue Agent (``$timestamp`` and
         ``$cumulative_data_weight``).  The table is mounted synchronously so
         it is ready for queue operations immediately after this call returns.
         """
-        # Use YSON format for attributes with quoted names for special characters
+        # Use YSON format for attributes with quoted names for special characters.
         attrs = (
-            f'{{dynamic=%true;schema=['
-            f'{{name={data_column};type=string}};'
-            f'{{name="$timestamp";type=uint64}};'
-            f'{{name="$cumulative_data_weight";type=int64}}'
-            f']}}'
+            '{dynamic=%true;schema=['
+            + ';'.join(
+                [
+                    *schema_columns,
+                    '{name="$timestamp";type=uint64}',
+                    '{name="$cumulative_data_weight";type=int64}',
+                ]
+            )
+            + ']}'
         )
         self._run_yt_cli(
             ["create", "table", path, "--attributes", attrs],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
         if tablet_count != 1:
             self._run_yt_cli(["reshard-table", path, "--tablet-count", str(tablet_count)], check=True, timeout=timeout)
         self._run_yt_cli(
             ["mount-table", path, "--sync"],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
 
     def insert_rows(self, path: str, rows: List[Dict[str, Any]], timeout: int = 120) -> None:
         """Insert rows into a mounted dynamic table via JSON newline-delimited format."""
         if not rows:
             return
-        data = "\n".join(json.dumps({("$" + key if key.startswith("$") else key): value for key, value in row.items()}) for row in rows) + "\n"
+        data = (
+            "\n".join(
+                json.dumps({("$" + key if key.startswith("$") else key): value for key, value in row.items()})
+                for row in rows
+            )
+            + "\n"
+        )
         self._run_yt_cli(
             ["insert-rows", "--format=json", path],
-            input_data=data, check=True, timeout=timeout,
+            input_data=data,
+            check=True,
+            timeout=timeout,
         )
 
     def write_table(self, path: str, rows: List[Dict[str, Any]], timeout: int = 120) -> None:
@@ -356,7 +307,9 @@ class YtClient:
         data = "\n".join(json.dumps(row) for row in rows) + "\n"
         self._run_yt_cli(
             ["write-table", "--format=json", path],
-            input_data=data, check=True, timeout=timeout,
+            input_data=data,
+            check=True,
+            timeout=timeout,
         )
 
     def read_table(self, path: str) -> List[Dict[str, Any]]:
@@ -375,7 +328,8 @@ class YtClient:
         """Read a single attribute value using yt CLI (returns raw stdout)."""
         result = self._run_yt_cli(
             ["get", path],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
         return result.stdout.strip()
 
@@ -401,26 +355,30 @@ class YtClient:
         if as_json:
             self._run_yt_cli(
                 ["set", "--format", "json", path, json.dumps(value)],
-                check=True, timeout=timeout,
+                check=True,
+                timeout=timeout,
             )
         else:
             self._run_yt_cli(
                 ["set", path, str(value)],
-                check=True, timeout=timeout,
+                check=True,
+                timeout=timeout,
             )
 
     def create_node(self, path: str, type_: str, timeout: int = 60) -> None:
         """Create a node of the given type at the specified path."""
         self._run_yt_cli(
             ["create", type_, path],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
 
     def download(self, path: str, timeout: int = 60) -> str:
         """Download content from a file node."""
         result = self._run_yt_cli(
             ["download", path],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
         return result.stdout
 
@@ -430,7 +388,8 @@ class YtClient:
         """Create a queue consumer at the given path."""
         self._run_yt_cli(
             ["create", "queue_consumer", path],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
 
     def register_consumer(
@@ -444,7 +403,8 @@ class YtClient:
         vital_flag = "--vital" if vital else "--non-vital"
         self._run_yt_cli(
             ["register-queue-consumer", queue_path, consumer_path, vital_flag],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
 
     def list_queue_consumer_registrations(
@@ -455,16 +415,28 @@ class YtClient:
         """List queue consumer registrations for a queue."""
         return self._run_yt_cli(
             ["list-queue-consumer-registrations", "--queue-path", queue_path],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
+
+    def _get_queue_agent_status(self, path: str, timeout: int) -> str:
+        # Queue and consumer registration can complete before the agent maps the object.
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return self.get_attribute_cli(path, max(1, int(deadline - time.monotonic())))
+            except RuntimeError as error:
+                if "is not mapped to any queue agent" not in str(error) or time.monotonic() + 0.5 >= deadline:
+                    raise
+                time.sleep(0.5)
 
     def get_queue_status(self, queue_path: str, timeout: int = 60) -> str:
         """Get queue status from //queue_agent."""
-        return self.get_attribute_cli(f"{queue_path}/@queue_status", timeout)
+        return self._get_queue_agent_status(f"{queue_path}/@queue_status", timeout)
 
     def get_consumer_status(self, consumer_path: str, timeout: int = 60) -> str:
         """Get consumer status from //queue_agent."""
-        return self.get_attribute_cli(f"{consumer_path}/@queue_consumer_status", timeout)
+        return self._get_queue_agent_status(f"{consumer_path}/@queue_consumer_status", timeout)
 
     def pull_queue_consumer(
         self,
@@ -479,13 +451,23 @@ class YtClient:
 
         Returns a list of parsed row dicts (one JSON object per line in output).
         """
-        result = self._run_yt_cli([
-            "pull-queue-consumer", consumer_path, queue_path,
-            "--partition-index", str(partition_index),
-            "--offset", str(offset),
-            "--max-row-count", str(max_row_count),
-            "--format", "json",
-        ], check=True, timeout=timeout)
+        result = self._run_yt_cli(
+            [
+                "pull-queue-consumer",
+                consumer_path,
+                queue_path,
+                "--partition-index",
+                str(partition_index),
+                "--offset",
+                str(offset),
+                "--max-row-count",
+                str(max_row_count),
+                "--format",
+                "json",
+            ],
+            check=True,
+            timeout=timeout,
+        )
         return self._parse_json_lines(result.stdout)
 
     def advance_queue_consumer(
@@ -503,18 +485,28 @@ class YtClient:
         ``old_offset`` is the current consumer offset (used for optimistic
         concurrency control by the Queue Agent); defaults to 0.
         """
-        self._run_yt_cli([
-            "advance-queue-consumer", consumer_path, queue_path,
-            "--partition-index", str(partition_index),
-            "--old-offset", str(old_offset),
-            "--new-offset", str(new_offset),
-        ], check=True, timeout=timeout)
+        self._run_yt_cli(
+            [
+                "advance-queue-consumer",
+                consumer_path,
+                queue_path,
+                "--partition-index",
+                str(partition_index),
+                "--old-offset",
+                str(old_offset),
+                "--new-offset",
+                str(new_offset),
+            ],
+            check=True,
+            timeout=timeout,
+        )
 
     def create_queue_producer(self, path: str, timeout: int = 60) -> None:
         """Create a queue producer at the given path."""
         self._run_yt_cli(
             ["create", "queue_producer", path],
-            check=True, timeout=timeout,
+            check=True,
+            timeout=timeout,
         )
 
     def create_queue_producer_session(
@@ -525,12 +517,19 @@ class YtClient:
         timeout: int = 60,
     ) -> None:
         """Create a queue producer session."""
-        self._run_yt_cli([
-            "create-queue-producer-session",
-            "--queue-path", queue_path,
-            "--producer-path", producer_path,
-            "--session-id", session_id,
-        ], check=True, timeout=timeout)
+        self._run_yt_cli(
+            [
+                "create-queue-producer-session",
+                "--queue-path",
+                queue_path,
+                "--producer-path",
+                producer_path,
+                "--session-id",
+                session_id,
+            ],
+            check=True,
+            timeout=timeout,
+        )
 
     def push_queue_producer(
         self,
@@ -549,16 +548,29 @@ class YtClient:
         Otherwise *input_data* is used as-is (raw YSON or other format).
         """
         if rows is not None:
-            input_data = "\n".join(
-                json.dumps({("$" + key if key.startswith("$") else key): value for key, value in row.items()})
-                for row in rows
-            ) + "\n"
-        self._run_yt_cli([
-            "push-queue-producer", producer_path, queue_path,
-            "--session-id", session_id,
-            "--epoch", str(epoch),
-            "--input-format", input_format,
-        ], input_data=input_data, check=True, timeout=timeout)
+            input_data = (
+                "\n".join(
+                    json.dumps({("$" + key if key.startswith("$") else key): value for key, value in row.items()})
+                    for row in rows
+                )
+                + "\n"
+            )
+        self._run_yt_cli(
+            [
+                "push-queue-producer",
+                producer_path,
+                queue_path,
+                "--session-id",
+                session_id,
+                "--epoch",
+                str(epoch),
+                "--input-format",
+                input_format,
+            ],
+            input_data=input_data,
+            check=True,
+            timeout=timeout,
+        )
 
     def pull_queue(
         self,
@@ -571,10 +583,18 @@ class YtClient:
 
         Returns a list of parsed row dicts (one JSON object per line in output).
         """
-        result = self._run_yt_cli([
-            "pull-queue", queue_path,
-            "--offset", str(offset),
-            "--partition-index", str(partition_index),
-            "--format", "json",
-        ], check=True, timeout=timeout)
+        result = self._run_yt_cli(
+            [
+                "pull-queue",
+                queue_path,
+                "--offset",
+                str(offset),
+                "--partition-index",
+                str(partition_index),
+                "--format",
+                "json",
+            ],
+            check=True,
+            timeout=timeout,
+        )
         return self._parse_json_lines(result.stdout)

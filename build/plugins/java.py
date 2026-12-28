@@ -3,9 +3,13 @@ import ymake
 import json
 import os
 import base64
+import re
 
 DELIM = '================================'
 CONTRIB_JAVA_PREFIX = 'contrib/java/'
+NULLAWAY_CONTRIB_DIR = 'contrib/java/com/uber/nullaway/nullaway'
+ERROR_PRONE_CONTRIB_DIR = 'contrib/java/com/google/errorprone/error_prone_core'
+ERROR_PRONE_VERSION_PATTERN = re.compile(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?')
 
 
 def split_args(s):  # TODO quotes, escapes
@@ -218,15 +222,13 @@ def _CHECK_JAVA_SRCDIR(unit: ymake.Unit, *args: str):
     for arg in args:
         if '$' not in arg:
             arc_srcdir = os.path.join(unit.get('MODDIR'), arg)
-            abs_srcdir = unit.resolve(os.path.join("$S/", arc_srcdir))
-            if not os.path.exists(abs_srcdir) or not os.path.isdir(abs_srcdir):
-                unit.onsrcdir(os.path.join('${ARCADIA_ROOT}', arc_srcdir))
+            srcdir_arg = os.path.join('${ARCADIA_ROOT}', arc_srcdir).replace(os.sep, '/')
+            unit.oncheck_srcdir(srcdir_arg)
             return
         srcdir = common.resolve_common_const(unit.resolve_arc_path(arg))
         if srcdir and srcdir.startswith('$S'):
-            abs_srcdir = unit.resolve(srcdir)
-            if not os.path.exists(abs_srcdir) or not os.path.isdir(abs_srcdir):
-                unit.onsrcdir(os.path.join('${ARCADIA_ROOT}', srcdir[3:]))
+            srcdir_arg = os.path.join('${ARCADIA_ROOT}', srcdir[3:]).replace(os.sep, '/')
+            unit.oncheck_srcdir(srcdir_arg)
 
 
 @ymake.macro
@@ -348,6 +350,7 @@ def _JDK_VERSION_MACRO_CHECK(unit: ymake.Unit, *args: str):
         '24',
         '25',
         '26',
+        '27',
     )
     if jdk_version not in available_versions:
         ymake.report_configure_error(
@@ -360,6 +363,164 @@ def _JDK_VERSION_MACRO_CHECK(unit: ymake.Unit, *args: str):
             ". For more info see https://clubs.at.yandex-team.ru/arcadia/28543"
         )
         ymake.report_configure_error(msg)
+
+
+def _check_java_tool_version_args(macro, args, pattern, version_format):
+    if len(args) > 1:
+        ymake.report_configure_error(f'{macro}([Version]) accepts at most one version')
+        return False
+    if args and not re.fullmatch(pattern, args[0]):
+        ymake.report_configure_error(f'{macro}: expected a version in {version_format} format, got {args[0]!r}')
+        return False
+    return True
+
+
+def _check_java_tool_imported(unit, macro, contrib_dir, version):
+    if os.path.isdir(unit.resolve(os.path.join('$S', contrib_dir, version))):
+        return True
+    ymake.report_configure_error(f'{macro}: {version} is not in Arcadia, import it into {contrib_dir} first')
+    return False
+
+
+@ymake.macro
+def _CONFIGURE_ERROR_PRONE_VERSION(unit: ymake.Unit, *args: str):
+    if not _check_java_tool_version_args('USE_ERROR_PRONE', args, ERROR_PRONE_VERSION_PATTERN, 'major.minor[.patch]'):
+        return
+    if not args:
+        return
+
+    _check_java_tool_imported(unit, 'USE_ERROR_PRONE', ERROR_PRONE_CONTRIB_DIR, args[0])
+
+
+@ymake.macro
+def _CONFIGURE_ERROR_PRONE(unit: ymake.Unit, *args: str):
+    if not unit.enabled('ERROR_PRONE_VALUE'):
+        return
+
+    version = unit.get_subst('ERROR_PRONE_VERSION') or ''
+    if not ERROR_PRONE_VERSION_PATTERN.fullmatch(version):
+        return
+    major, minor, *_ = map(int, version.split('.'))
+
+    unit.set(['_USE_ERROR_PRONE_SEM', 'use_errorprone ' + version])
+    # Gradle can use a different JDK and resolves one Error Prone version for all source sets.
+    error_prone_needs_type_annotations = (major, minor) >= (2, 46)
+    if error_prone_needs_type_annotations:
+        unit.set(['_ERROR_PRONE_TYPE_ANNOTATIONS_SEM', 'errorprone_requires_type_annotations'])
+    if 'EXPORT_ONLY' in args:
+        return
+
+    flags = []
+    if (major, minor) >= (2, 36):
+        flags.append(unit.get('ERROR_PRONE_SHOULD_STOP_OPTS'))
+    jdk = unit.get('JDK_REAL_VERSION')
+    if not unit.get('USE_SYSTEM_JDK') and jdk and (major, minor) >= (2, 43) and int(jdk) < 21:
+        ymake.report_configure_error(f'USE_ERROR_PRONE: {version} requires JDK 21 or newer, got {jdk}')
+        return
+
+    nullaway_needs_type_annotations = unit.enabled('USE_NULLAWAY_VALUE') and jdk in ('11', '17', '21')
+    if (jdk == '21' and error_prone_needs_type_annotations) or nullaway_needs_type_annotations:
+        # javac 22+ already keeps type annotations on symbols (JDK-8225377).
+        flags.append('-XDaddTypeAnnotationsToSymbol=true')
+    unit.set(['_ERROR_PRONE_JAVAC_FLAGS', ' '.join(flags)])
+
+
+@ymake.macro
+def _CHECK_NULLAWAY_VERSION_ARGS(unit: ymake.Unit, *args: str):
+    _check_java_tool_version_args('USE_NULLAWAY', args, r'[0-9]+\.[0-9]+\.[0-9]+', 'major.minor.patch')
+
+
+@ymake.macro
+def _CHECK_NULLAWAY(unit: ymake.Unit, *args: str):
+    if not unit.enabled('USE_NULLAWAY_VALUE'):
+        return
+
+    if unit.get('ERROR_PRONE_VALUE') != 'yes':
+        ymake.report_configure_error('USE_NULLAWAY() requires USE_ERROR_PRONE()')
+        return
+
+    version = unit.get_subst('NULLAWAY_REAL_VERSION')
+    if not version:
+        ymake.report_configure_error(
+            'USE_NULLAWAY: no NullAway version for JDK {}, see the Error Prone ladder in java.conf'.format(
+                unit.get('JDK_REAL_VERSION') or '<unset>'
+            )
+        )
+        return
+
+    if not _check_java_tool_imported(unit, 'USE_NULLAWAY', NULLAWAY_CONTRIB_DIR, version):
+        return
+
+    nullaway_version = tuple(map(int, version.split('.')))
+    minimum_error_prone = None
+    if nullaway_version >= (0, 13, 0):
+        minimum_error_prone = (2, 36, 0)
+    elif nullaway_version >= (0, 11, 0):
+        minimum_error_prone = (2, 14, 0)
+    elif nullaway_version == (0, 10, 20):
+        minimum_error_prone = (2, 24, 0)
+    elif nullaway_version >= (0, 10, 15):
+        minimum_error_prone = (2, 10, 0)
+
+    error_prone_version = unit.get_subst('ERROR_PRONE_VERSION')
+    if error_prone_version and not ERROR_PRONE_VERSION_PATTERN.fullmatch(error_prone_version):
+        return  # _CONFIGURE_ERROR_PRONE_VERSION reports malformed versions.
+    error_prone = tuple(map(int, error_prone_version.split('.'))) if error_prone_version else ()
+    if len(error_prone) == 2:
+        error_prone += (0,)
+    if error_prone and minimum_error_prone and error_prone < minimum_error_prone:
+        ymake.report_configure_error(
+            'USE_NULLAWAY: {} requires Error Prone {} or newer, got {} for JDK {}'.format(
+                version, '.'.join(map(str, minimum_error_prone)), error_prone_version, unit.get('JDK_REAL_VERSION')
+            )
+        )
+        return
+
+    jdk_version = unit.get('JDK_REAL_VERSION')
+    if jdk_version:
+        if nullaway_version >= (0, 13, 0) and int(jdk_version) < 17:
+            ymake.report_configure_error(f'USE_NULLAWAY: {version} requires JDK 17 or newer, got {jdk_version}')
+            return
+
+    severity = 'ERROR'  # The module's flags come after the default NullAway severity.
+    options = {}
+    for flag in split_args(unit.get_subst('JAVAC_OPTS') or ''):
+        if flag == '-XepDisableAllChecks':
+            # Error Prone clears the overrides, which is different from explicitly setting OFF.
+            severity = None
+        elif flag == '-XepAllErrorsAsWarnings' and severity == 'ERROR':
+            severity = 'WARN'
+        elif flag == '-XepDisableAllWarnings' and severity == 'WARN':
+            severity = 'OFF'
+        elif flag == '-XepAllDisabledChecksAsWarnings' and severity == 'OFF':
+            severity = 'WARN'
+        elif flag == '-Xep:NullAway':
+            severity = 'DEFAULT'
+        elif flag.startswith('-Xep:NullAway:'):
+            severity = flag.removeprefix('-Xep:NullAway:')
+        elif flag.startswith('-XepOpt:NullAway:'):
+            name, separator, value = flag.removeprefix('-XepOpt:NullAway:').partition('=')
+            options[name] = value if separator else 'true'
+    annotated_packages = 'AnnotatedPackages' in options
+    only_null_marked = options.get('OnlyNullMarked')
+    supports_only_null_marked = nullaway_version >= (0, 12, 3)
+    if severity is None or severity == 'OFF':
+        if supports_only_null_marked and not annotated_packages and only_null_marked is None:
+            unit.set(['_NULLAWAY_SCOPE_EXPORT_DEFAULT', '-XepOpt:NullAway:OnlyNullMarked'])
+        return
+
+    if not supports_only_null_marked:
+        if not annotated_packages:
+            ymake.report_configure_error('USE_NULLAWAY: set JAVAC_FLAGS(-XepOpt:NullAway:AnnotatedPackages=ru.yandex)')
+        return
+
+    if only_null_marked is None:
+        if not annotated_packages:
+            unit.set(['_NULLAWAY_SCOPE_DEFAULT', '-XepOpt:NullAway:OnlyNullMarked'])
+    elif only_null_marked.lower() not in ('true', 'false'):
+        ymake.report_configure_error('USE_NULLAWAY: OnlyNullMarked expects true or false')
+    elif annotated_packages == (only_null_marked.lower() == 'true'):
+        ymake.report_configure_error('USE_NULLAWAY: set either AnnotatedPackages or OnlyNullMarked=true')
 
 
 def _maven_coords_for_project(unit, project_dir):

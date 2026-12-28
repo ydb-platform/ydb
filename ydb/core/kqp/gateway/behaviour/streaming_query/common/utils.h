@@ -1,21 +1,20 @@
 #pragma once
 
-#include <yql/essentials/sql/v1/translation/node.h>
-
 #include <util/datetime/base.h>
 #include <util/generic/string.h>
+#include <yql/essentials/sql/v1/translation/ddl_streaming_query.h>
 
 namespace NKikimrSchemeOp {
 
 class TStreamingQueryProperties;
 
-} // namespace NKikimrSchemeOp
+}   // namespace NKikimrSchemeOp
 
 namespace NYql::NPq::NProto {
 
 class StreamingDisposition;
 
-} // namespace NYql::NPq::NProto
+}   // namespace NYql::NPq::NProto
 
 namespace NKikimr::NKqp {
 
@@ -51,6 +50,7 @@ public:
 
         // Internal query info
         static inline constexpr char QueryTextRevision[] = "__query_text_revision";
+        static inline constexpr char StartPending[] = "__start_pending";
         static inline constexpr char CreatedBy[] = "__created_by";
         static inline constexpr char ModifiedBy[] = "__modified_by";
         static inline constexpr char StartedBy[] = "__started_by";
@@ -76,6 +76,7 @@ public:
     bool Run = false;
     TString ResourcePool;
     ui64 QueryTextRevision = 0;
+    bool StartPending = false;
     TString WatermarkLateEventsPolicy;
     std::shared_ptr<NYql::NPq::NProto::StreamingDisposition> StreamingDisposition;
     TString CheckpointIntervalString;
@@ -89,4 +90,4 @@ public:
     TString InflightOperation;
 };
 
-}  // namespace NKikimr::NKqp
+}   // namespace NKikimr::NKqp

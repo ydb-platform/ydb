@@ -348,6 +348,8 @@ public:
         : Self(self)
     {}
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
         Self.GetMultiTxIdManager().RunCleanup(db);
@@ -559,6 +561,7 @@ void TMultiTxIdManager::DeleteMultiTxId(NIceDb::TNiceDb& db, TMultiTxId* entry) 
         auto tid = pr.second->LocalTid;
         if (db.GetDatabase().HasOpenTx(tid, multiTxId)) {
             db.GetDatabase().RemoveTx(tid, multiTxId);
+            Self.AbortHnswIndexChanges(tid, multiTxId, db.GetDatabase());
         }
     }
 }

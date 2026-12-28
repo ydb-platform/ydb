@@ -52,6 +52,7 @@ YTEST_FIELDS_BASE = (
     df.TestIosDeviceType.value,
     df.TestIosRuntimeType.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
 )
 
@@ -85,6 +86,7 @@ PY_EXEC_FIELDS_BASE = (
     df.TestFiles.test_srcs,
     df.TestPartition.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
     df.TestTimeout.from_unit_with_default,
     df.UseArcadiaPython.value,
@@ -96,6 +98,7 @@ CHECK_FIELDS_BASE = (
     df.ScriptRelPath.first_flat,
     df.TestEnv.value,
     df.TestName.first_flat,
+    df.TestRequiredGlobalResources.value,
     df.UseArcadiaPython.value,
 )
 
@@ -111,6 +114,7 @@ LINTER_FIELDS_BASE = (
     df.LintFileProcessingTime.from_macro_args,
     df.CustomDependencies.depends_with_linter,
     df.LintGlobalResources.value,
+    df.TestRequiredGlobalResources.from_linter,
 )
 
 tidy_config_map = None
@@ -325,12 +329,6 @@ def validate_test(unit, kw):
             requirements_list.append(req_name + ":" + req_value)
         valid_kw['REQUIREMENTS'] = serialize_list(sorted(requirements_list))
 
-    # Mark test with ya:external tag if it requests any secret from external storages
-    # It's not stable and nonreproducible by definition
-    for x in secret_requirements:
-        if x in requirements:
-            tags.add(consts.YaTestTags.External)
-
     if valid_kw.get("FUZZ-OPTS"):
         for option in get_list("FUZZ-OPTS"):
             if not option.startswith("-"):
@@ -369,7 +367,6 @@ def validate_test(unit, kw):
                     errors.append("File '{}' specified in the YT_SPEC macro doesn't exist".format(filename))
                     continue
                 if not is_yt_spec_contain_pool_info(filename):
-                    tags.add(consts.YaTestTags.External)
                     tags.add("ya:yt_research_pool")
 
     partition = valid_kw.get('TEST_PARTITION', 'SEQUENTIAL')
@@ -426,9 +423,24 @@ def dump_test(unit, kw):
         ymake.report_configure_error(e)
     if valid_kw is None:
         return None
+    tags = set(deserialize_list(valid_kw.get(df.Tag.KEY, "")))
+    if (
+        unit.get('SANITIZER_TYPE') not in (None, '', 'no')
+        and consts.YaTestTags.PerfTest in tags
+        and consts.YaTestTags.PerfTestWithSanitizers not in tags
+    ):
+        valid_kw[df.SkipTest.KEY] = valid_kw.get(df.SkipTest.KEY) or 'Performance tests are disabled under sanitizers'
+        # Skipped LARGE suites are still discovered by CI.
+        tags.add(consts.YaTestTags.NotAutocheck)
+        valid_kw[df.Tag.KEY] = serialize_list(sorted(tags))
+    valid_kw.setdefault(df.BuildFolderPath.KEY, _common.get_norm_unit_path(unit))
     string_handler = StringIO()
     for k, v in valid_kw.items():
-        print(k + ': ' + (v if isinstance(v, str) else str(v, encoding='utf-8')), file=string_handler)
+        value = v if isinstance(v, str) else str(v, encoding='utf-8')
+        if '\n' in value:
+            ymake.report_configure_error(f'Test metadata field [[alt1]]{k}[[rst]] must be a single line')
+            return None
+        print(k + ': ' + value, file=string_handler)
     print(BLOCK_SEPARATOR, file=string_handler)
     data = string_handler.getvalue()
     string_handler.close()
@@ -494,6 +506,17 @@ ordered_tidy_map = None
 
 
 def get_project_tidy_config(unit):
+    config_type = unit.get('_CLANG_TIDY_CONFIG_TYPE')
+    if config_type:
+        config_dir = unit.get('MODULE_COMMON_CONFIGS_DIR')
+        if not config_dir:
+            ymake.report_configure_error('CLANG_TIDY_CONFIG requires a project linters.make.inc')
+            return
+        if config_type in ('.', '..') or not re.fullmatch(r'[\w.-]+', config_type):
+            ymake.report_configure_error('CLANG_TIDY_CONFIG expects a file name next to linters.make.inc')
+            return
+        return os.path.join(config_dir, config_type)
+
     global ordered_tidy_map
     if ordered_tidy_map is None:
         ordered_tidy_map = prepare_config_map(get_tidy_config_map(unit, PROJECT_TIDY_CONFIG_MAP_PATH))
@@ -937,6 +960,7 @@ def ADD_PYTEST_BIN(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.TestJar.value,
         df.DockerImage.value,
         df.ParallelTestsInSingleNode.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
@@ -977,6 +1001,7 @@ def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.ModuleType.value,
         df.ModuleLang.value,
         df.Classpath.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST_DEPS(fields: typing.Any, unit: ymake.Unit, *args: str):
@@ -1167,6 +1192,7 @@ def _ADD_PY_LINTER_CHECK(fields: typing.Any, unit: ymake.Unit, *args: str):
     _, spec_args = _common.sort_by_keywords(keywords, args)
 
     name = spec_args['NAME'][0]
+
     global_resources = consts.LINTER_TO_GLOBAL_RESOURCES.get(name, ())
     for resource, _ in global_resources:
         unit.onpeerdir(resource)
@@ -1246,6 +1272,8 @@ def clang_tidy(fields, unit, *args):
     else:
         default_config_path = get_default_tidy_config(unit)
         project_config_path = get_project_tidy_config(unit)
+        if not project_config_path:
+            return
 
     unit.set(["DEFAULT_TIDY_CONFIG", default_config_path])
     unit.set(["PROJECT_TIDY_CONFIG", project_config_path])

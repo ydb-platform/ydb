@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/core/util/random.h>
 
 #include <library/cpp/iterator/enumerate.h>
@@ -181,7 +182,8 @@ struct TTestEnv {
         ui64 storagePoolId,
         const TString& poolName,
         NKikimrBlobStorage::EPDiskType pdiskType,
-        ui32 numGroups
+        ui32 numGroups,
+        const NActorsInterconnect::TNodeLocation* location = nullptr
     ) {
         NKikimrBlobStorage::TConfigRequest request;
 
@@ -193,7 +195,11 @@ struct TTestEnv {
         pool->SetErasureSpecies(TBlobStorageGroupType::ErasureSpeciesName(Env.Settings.Erasure.GetErasure()));
         pool->SetVDiskKind("Default");
         pool->SetNumGroups(numGroups);
-        pool->AddPDiskFilter()->AddProperty()->SetType(pdiskType);
+        auto* filter = pool->AddPDiskFilter();
+        filter->AddProperty()->SetType(pdiskType);
+        if (location) {
+            *filter->AddProperty()->MutableLocation() = *location;
+        }
 
         const auto response = Env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
@@ -210,7 +216,7 @@ struct TTestEnv {
         status->SetSuccess(false);
         status->SetFailReason(NKikimrBlobStorage::TConfigResponse::TStatus::kReassignNotViable);
 
-        Env.Runtime->Send(new IEventHandle(request.Sender, request.Recipient, response.release()), request.Sender.NodeId());
+        Env.Runtime->Send(IEventHandle::Create(request.Sender, request.Recipient, response.release()), request.Sender.NodeId());
     }
 
     std::unordered_map<ui32, ui64> BuildGroupStoragePoolMap(const NKikimrBlobStorage::TBaseConfig& config) {
@@ -241,7 +247,7 @@ struct TTestEnv {
             }
             Env.Sim(TDuration::Seconds(1));
         }
-        return false;
+        return condition(); // The last Sim may have satisfied the condition.
     }
 
     TEnvironmentSetup* operator->() {
@@ -253,8 +259,92 @@ struct TTestEnv {
 
 Y_UNIT_TEST_SUITE(ClusterBalancing) {
 
-    Y_UNIT_TEST(ClusterBalancingEvenDistribution) {
-        TTestEnv env(8, TBlobStorageGroupType::Erasure4Plus2Block, 1, 2, 10, TDuration::MilliSeconds(100));
+    Y_UNIT_TEST(UnsupportedFiltersDoNotBroadenBalancingTargets) {
+        TTestEnv env(8, TBlobStorageGroupType::Erasure4Plus2Block, 1, 2);
+        enum class EFilterMode { UnknownProperty, InvalidProperty, KnownAlternative };
+        EFilterMode mode = EFilterMode::UnknownProperty;
+        ui32 rewrittenPools = 0;
+        ui32 reassigns = 0;
+
+        env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::TEvControllerConfigResponse::EventType) {
+                auto* response = ev->Get<TEvBlobStorage::TEvControllerConfigResponse>()->Record.MutableResponse();
+                for (auto& status : *response->MutableStatus()) {
+                    for (auto& pool : *status.MutableStoragePool()) {
+                        UNIT_ASSERT_VALUES_EQUAL(pool.PDiskFilterSize(), 1);
+                        const auto known = pool.GetPDiskFilter(0);
+                        auto* property = pool.MutablePDiskFilter(0)->AddProperty();
+                        if (mode != EFilterMode::InvalidProperty) {
+                            property->GetReflection()->MutableUnknownFields(property)->AddVarint(100, 7);
+                        }
+                        if (mode == EFilterMode::KnownAlternative) {
+                            *pool.AddPDiskFilter() = known;
+                        }
+                        ++rewrittenPools;
+                    }
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::TEvControllerConfigRequest::EventType) {
+                for (const auto& cmd : ev->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest().GetCommand()) {
+                    if (cmd.HasReassignGroupDisk()) {
+                        ++reassigns;
+                        env.SendReassignNotViable(*ev);
+                        return false; // Keep the same imbalance throughout the test.
+                    }
+                }
+            }
+            return true;
+        };
+
+        env->AlterBox(1, 2); // New empty disks would normally be balancing targets.
+        for (const auto unsupported : {EFilterMode::UnknownProperty, EFilterMode::InvalidProperty}) {
+            mode = unsupported;
+            rewrittenPools = 0;
+            UNIT_ASSERT_C(env.WaitFor([&] { return rewrittenPools >= 3; }, 30), rewrittenPools);
+            env->Sim(TDuration::MilliSeconds(100)); // Let the last response reach the balancer.
+            UNIT_ASSERT_VALUES_EQUAL(reassigns, 0);
+        }
+
+        mode = EFilterMode::KnownAlternative;
+        UNIT_ASSERT_C(env.WaitFor([&] { return reassigns > 0; }, 10),
+            "A known OR branch must remain usable alongside an unsupported filter");
+    }
+
+    Y_UNIT_TEST(PDiskLocationFilterExcludesUnreachableBalancingTargets) {
+        TTestEnv env(4, TBlobStorageGroupType::ErasureNone, 1, 2);
+        const auto initial = env->FetchBaseConfig();
+        UNIT_ASSERT(initial.NodeSize());
+        const auto location = initial.GetNode(0).GetLocation();
+        UNIT_ASSERT(location.HasUnit());
+        env.DefineStoragePool(2, "one node", NKikimrBlobStorage::ROT, 4, &location);
+        env.WaitForDynamicVSlotsReady();
+        const auto pools = env.BuildGroupStoragePoolMap(env->FetchBaseConfig());
+        ui32 iterations = 0;
+        ui32 reassigns = 0;
+        env->Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::TEvControllerConfigRequest::EventType) {
+                for (const auto& cmd : ev->Get<TEvBlobStorage::TEvControllerConfigRequest>()->Record.GetRequest().GetCommand()) {
+                    if (cmd.HasQueryBaseConfig()) {
+                        ++iterations;
+                    } else if (cmd.HasReassignGroupDisk()) {
+                        if (pools.at(cmd.GetReassignGroupDisk().GetGroupId()) == 2) {
+                            ++reassigns;
+                        }
+                        env.SendReassignNotViable(*ev);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        // Other nodes have free slots, but cannot improve this pool's placement.
+        env->Sim(TDuration::Seconds(5));
+        UNIT_ASSERT_C(iterations >= 3, iterations);
+        UNIT_ASSERT_VALUES_EQUAL(reassigns, 0);
+    }
+
+    Y_UNIT_TEST_TWIN(ClusterBalancingEvenDistribution, block82) {
+        const auto erasure = block82 ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block;
+        TTestEnv env(TBlobStorageGroupType(erasure).BlobSubgroupSize(), erasure, 1, 2, 10, TDuration::MilliSeconds(100));
 
         UNIT_ASSERT(env.EachPDiskHasNVDisks(2));
 
@@ -281,7 +371,7 @@ Y_UNIT_TEST_SUITE(ClusterBalancing) {
 
         bool success = env.WaitFor([&] {
             return env.EachPDiskHasNVDisks(1);
-        }, 60);
+        }, 10 * TBlobStorageGroupType(erasure).BlobSubgroupSize());
 
         UNIT_ASSERT(seenParameters);
         UNIT_ASSERT(success);
@@ -484,10 +574,11 @@ Y_UNIT_TEST_SUITE(ClusterBalancing) {
             << " blockedTopBucketAttempts# " << blockedTopBucketAttempts);
     }
 
-    Y_UNIT_TEST(ClusterBalancingSkipsNonImprovableStoragePool) {
+    Y_UNIT_TEST_TWIN(ClusterBalancingSkipsNonImprovableStoragePool, block82) {
+        const auto erasure = block82 ? TBlobStorageGroupType::Erasure8Plus2Block : TBlobStorageGroupType::Erasure4Plus2Block;
         constexpr ui64 SsdPoolId = 2;
 
-        TTestEnv env(8, TBlobStorageGroupType::Erasure4Plus2Block, 1, 2, 100);
+        TTestEnv env(TBlobStorageGroupType(erasure).BlobSubgroupSize(), erasure, 1, 2, 100);
 
         env.DefineBoxWithDrives(1, {
             NKikimrBlobStorage::EPDiskType::ROT,

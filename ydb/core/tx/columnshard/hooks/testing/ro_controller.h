@@ -6,6 +6,7 @@
 #include <ydb/core/tx/columnshard/engines/writer/write_controller.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
+#include <util/generic/scope.h>
 #include <util/string/join.h>
 
 namespace NKikimr::NYDBTest::NColumnShard {
@@ -88,6 +89,9 @@ protected:
     }
 
 public:
+    // A timed guess: returns once no compaction has started for `d`. Only for tables in a column store and for planners
+    // other than tiling++, where ALTER TABLE ... COMPACT cannot wait. A test on a standalone tiling++ table asks for the
+    // compaction instead (NKqp::CompactColumnTable).
     bool WaitCompactions(const TDuration d, const ui32 maxCount = 0) const {
         TInstant start = TInstant::Now();
         ui32 compactionsStart = GetCompactionStartedCounter().Val();
@@ -107,6 +111,14 @@ public:
     }
 
     bool WaitCleaning(const TDuration d, NActors::TTestBasicRuntime* testRuntime = nullptr) const {
+        // This helper measures inactivity using wall time. Keep the legacy waits
+        // until it uses the runtime's clock (https://github.com/ydb-platform/ydb/pull/55845).
+        const bool wasFast = testRuntime && testRuntime->SetFastSimulatedTime(false);
+        Y_DEFER {
+            if (testRuntime) {
+                testRuntime->SetFastSimulatedTime(wasFast);
+            }
+        };
         TInstant start = TInstant::Now();
         const ui32 countStart0 = GetCleaningStartedCounter().Val();
         ui32 countStart = countStart0;
@@ -168,7 +180,8 @@ public:
                 Sleep(TDuration::Seconds(1));
             }
         }
-        AFL_VERIFY(false)("reason", "condition not reached");
+        YDB_LOG_VERIFY(false,
+            {"reason", "condition not reached"});
     }
 
     void WaitActualization(const TDuration d, const bool waitWrites = false) const {
@@ -197,9 +210,9 @@ public:
             }
             Sleep(TDuration::Seconds(1));
         }
-        AFL_VERIFY(!NeedActualizationCount.Val());
+        YDB_LOG_VERIFY(!NeedActualizationCount.Val());
         if (waitWrites) {
-            AFL_VERIFY(GetTTLStartedCounter().Val() == GetTTLFinishedCounter().Val());
+            YDB_LOG_VERIFY(GetTTLStartedCounter().Val() == GetTTLFinishedCounter().Val());
         }
     }
 

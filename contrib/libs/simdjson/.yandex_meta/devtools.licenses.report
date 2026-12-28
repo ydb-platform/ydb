@@ -33,16 +33,17 @@
 # FILE_INCLUDE - include all file data into licenses text file
 # =======================
 
-SKIP     BSL-1.0              089f5df1fde5e9be79fa00a24c4269ff
+KEEP     MIT                  059e9145919a86d3efdf0338bc9cecb6
 BELONGS ya.make
-    Note: matched license text is too long. Read it in the source files.
+    License text:
+        //    MIT License
     Scancode info:
-        Original SPDX id: BSL-1.0
-        Score           : 44.00
+        Original SPDX id: MIT
+        Score           : 100.00
         Match type      : REFERENCE
-        Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
+        Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
     Files with this license:
-        README.md [274:274]
+        include/simdjson/internal/fast_float.h [44:44]
 
 KEEP     MIT                  0a00f0d66f4f37595306dd8c6a25c63c
 BELONGS ya.make
@@ -54,7 +55,7 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
     Files with this license:
-        README.md [270:270]
+        README.md [304:304]
 
 SKIP     LicenseRef-scancode-unknown-license-reference 0d48e0b09865a98a90db20ea37b36bb8
 BELONGS ya.make
@@ -66,7 +67,7 @@ BELONGS ya.make
         Match type      : INTRO
         Links           : https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/unknown-license-reference.LICENSE
     Files with this license:
-        README.md [278:278]
+        README.md [312:312]
 
 KEEP     Apache-2.0           13ec3cccf3036f38df47d2051a825972
 BELONGS ya.make
@@ -92,6 +93,30 @@ FILE_INCLUDE CONTRIBUTORS found in files: include/simdjson/internal/instruction_
         include/simdjson/internal/instruction_set.h [18:43]
         src/internal/isadetection.h [18:43]
 
+KEEP     BSL-1.0              1ff17379e1ee9e009983848dc069baf1
+BELONGS ya.make
+    License text:
+        Distributed under the MIT license or, alternatively, the Boost Software
+        License, Version 1.0 (https://www.boost.org/LICENSE_1_0.txt).
+    Scancode info:
+        Original SPDX id: BSL-1.0
+        Score           : 55.00
+        Match type      : NOTICE
+        Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
+    Files with this license:
+        src/to_chars.cpp [32:33]
+
+KEEP     BSL-1.0              23e08e039ea6fc4709c45ba127d166ce
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: BSL-1.0
+        Score           : 100.00
+        Match type      : REFERENCE
+        Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
+    Files with this license:
+        README.md [310:310]
+
 SKIP     Apache-2.0           25f6b0abe41c238db48ab155a5e5bee3
 BELONGS ya.make
     License text:
@@ -102,7 +127,7 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
     Files with this license:
-        README.md [247:247]
+        README.md [287:287]
 
 SKIP     BSL-1.0              2a9212d785cde4078c2f6803e544de21
 BELONGS ya.make
@@ -113,7 +138,30 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
     Files with this license:
-        README.md [274:274]
+        README.md [308:308]
+
+KEEP     BSL-1.0              2af79e1cb5d4004c8ccce92a8c673cbe
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: BSL-1.0
+        Score           : 100.00
+        Match type      : TEXT
+        Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
+    Files with this license:
+        include/simdjson/internal/fast_float.h [88:110]
+
+KEEP     MIT                  35176518a906f6e18e60b8351df30547
+BELONGS ya.make
+    License text:
+        Distributed under the MIT license or, alternatively, the Boost Software
+    Scancode info:
+        Original SPDX id: MIT
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
+    Files with this license:
+        src/to_chars.cpp [32:32]
 
 KEEP     MIT                  3e1ede6948a97e7ee3d75e0204a567f3
 BELONGS ya.make
@@ -125,7 +173,18 @@ BELONGS ya.make
         Match type      : TAG
         Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
     Files with this license:
-        README.md [251:251]
+        README.md [291:291]
+
+KEEP     MIT                  4b4d67074420e7e8bbff29806845689e
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: MIT
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
+    Files with this license:
+        README.md [310:310]
 
 SKIP     Apache-2.0           500a503129337bb5adf5977ce11879cd
 BELONGS ya.make
@@ -137,7 +196,7 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
     Files with this license:
-        README.md [270:270]
+        README.md [304:304]
 
 SKIP     BSL-1.0              77dd56e30840a227692d435b4aecdb95
 BELONGS ya.make
@@ -148,11 +207,11 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
     Files with this license:
-        README.md [274:274]
+        README.md [308:308]
 
 KEEP     MIT                  7f0bdbc0a0545831259b66259ac6b604
 BELONGS ya.make
-FILE_INCLUDE LICENSE-MIT found in files: README.md at line 250
+FILE_INCLUDE LICENSE-MIT found in files: README.md at line 290
     License text:
         [licensemit]: LICENSE-MIT
     Scancode info:
@@ -161,7 +220,7 @@ FILE_INCLUDE LICENSE-MIT found in files: README.md at line 250
         Match type      : TAG
         Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
     Files with this license:
-        README.md [250:250]
+        README.md [290:290]
 
 KEEP     Apache-2.0           82e76bbc1841bd5886297e795c72bfa5
 BELONGS ya.make
@@ -173,7 +232,19 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
     Files with this license:
-        README.md [270:270]
+        README.md [304:304]
+
+KEEP     BSL-1.0              8d1a316e985f5001c2db542ac9f487a3
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: BSL-1.0
+        Score           : 100.00
+        Match type      : REFERENCE
+        Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
+    Files with this license:
+        README.md [308:308]
+        README.md [310:310]
 
 KEEP     MIT                  a6e9f2d79eb73e6e422759b53da6152a
 BELONGS ya.make
@@ -197,18 +268,39 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
     Files with this license:
-        src/fallback.cpp [372:372]
+        src/fallback.cpp [504:504]
 
-SKIP     MIT                  ab9e87f2e8d2cf76674b63680fb52c50
+SKIP     LicenseRef-scancode-unknown-license-reference AND Apache-2.0 aa0cc2ad30f441639095bd2016e7c9bf
 BELONGS ya.make
-    Note: matched license text is too long. Read it in the source files.
+    # The complete fast_float Apache notice and license choice are in devtools.licenses.custom.text.txt.
+    License text:
+        //   Licensed under Apache-2.0 OR MIT OR BSL-1.0, at your option.
     Scancode info:
-        Original SPDX id: MIT
+        Original SPDX id: LicenseRef-scancode-unknown-license-reference
+        Score           : 11.00
+        Match type      : INTRO
+        Links           : https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/unknown-license-reference.LICENSE
+    Files with this license:
+        include/simdjson/internal/fast_float.h [5:5]
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 100.00
+        Match type      : REFERENCE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        include/simdjson/internal/fast_float.h [5:5]
+
+SKIP     Apache-2.0           c08454e3ad88aea809d2ab78b2e6235f
+BELONGS ya.make
+    License text:
+        // Licensed under the Apache License, Version 2.0, or the
+    Scancode info:
+        Original SPDX id: Apache-2.0
         Score           : 100.00
         Match type      : NOTICE
-        Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
     Files with this license:
-        README.md [276:276]
+        include/simdjson/internal/fast_float.h [38:38]
 
 SKIP     Apache-2.0           c23a044f4165feb9568f486ca3b30fc8
 BELONGS ya.make
@@ -219,7 +311,44 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
     Files with this license:
-        README.md [274:274]
+        README.md [308:308]
+
+SKIP     Apache-2.0           c6bfe827238293b08bac4533e03bf90b
+BELONGS ya.make
+    License text:
+        // Apache License (Version 2.0) Notice
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 100.00
+        Match type      : REFERENCE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        include/simdjson/internal/fast_float.h [72:72]
+
+KEEP     MIT                  c6d9a9b778f245b4a9aa508008d8f78f
+BELONGS ya.make
+FILE_INCLUDE AUTHORS found in files: include/simdjson/internal/fast_float.h at line 66
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: MIT
+        Score           : 100.00
+        Match type      : TEXT
+        Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
+    Files with this license:
+        include/simdjson/internal/fast_float.h [48:70]
+
+SKIP     MIT                  d4666cded34b7608bdc4b12d54c24513
+BELONGS ya.make
+    License text:
+        // Licensed under the Apache License, Version 2.0, or the
+        // MIT License or the Boost License. This file may not be copied,
+    Scancode info:
+        Original SPDX id: MIT
+        Score           : 100.00
+        Match type      : REFERENCE
+        Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
+    Files with this license:
+        include/simdjson/internal/fast_float.h [38:39]
 
 SKIP     BSD-3-Clause         d77bd60dc7ee5f9c3b221f6edd94bbac
 BELONGS ya.make
@@ -231,7 +360,30 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://www.opensource.org/licenses/BSD-3-Clause, https://spdx.org/licenses/BSD-3-Clause
     Files with this license:
-        README.md [278:278]
+        README.md [312:312]
+
+KEEP     BSL-1.0              d8ad277d92aeeee4a67284df5dd0ee7d
+BELONGS ya.make
+    License text:
+        // BOOST License Notice
+    Scancode info:
+        Original SPDX id: BSL-1.0
+        Score           : 99.00
+        Match type      : REFERENCE
+        Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
+    Files with this license:
+        include/simdjson/internal/fast_float.h [86:86]
+
+SKIP     Apache-2.0           da21429b884fb88386955473ab13418d
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 68.67
+        Match type      : NOTICE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        include/simdjson/internal/fast_float.h [77:86]
 
 SKIP     MIT                  dd09705e3ec59af63c705c8f5f3eadb2
 BELONGS ya.make
@@ -243,16 +395,39 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
     Files with this license:
-        README.md [272:272]
+        README.md [306:306]
 
-KEEP     MIT                  f0fe4686586f118327c3bc63fe4027de
+SKIP     Apache-2.0           de51adf42c5bcc1b029c3e511088734c
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        include/simdjson/internal/fast_float.h [75:79]
+
+KEEP     MIT                  eb331acfd00721ad5185329c934b3297
 BELONGS ya.make
     License text:
-        The code is distributed under the MIT license, Copyright (c) 2009 Florian
+        // MIT License Notice
     Scancode info:
         Original SPDX id: MIT
         Score           : 100.00
-        Match type      : NOTICE
+        Match type      : REFERENCE
         Links           : http://opensource.org/licenses/mit-license.php, https://spdx.org/licenses/MIT
     Files with this license:
-        src/to_chars.cpp [21:21]
+        include/simdjson/internal/fast_float.h [42:42]
+
+SKIP     BSL-1.0              eee606d4fa60f8a59d65755e13283047
+BELONGS ya.make
+    License text:
+        // MIT License or the Boost License. This file may not be copied,
+    Scancode info:
+        Original SPDX id: BSL-1.0
+        Score           : 99.00
+        Match type      : REFERENCE
+        Links           : http://www.boost.org/LICENSE_1_0.txt, http://www.boost.org/users/license.html, https://spdx.org/licenses/BSL-1.0
+    Files with this license:
+        include/simdjson/internal/fast_float.h [39:39]

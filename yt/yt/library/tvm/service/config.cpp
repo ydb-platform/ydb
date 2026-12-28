@@ -97,6 +97,11 @@ void TTvmServiceConfig::Register(TRegistrar registrar)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TTvmManagerConfig::Register(TRegistrar /*registrar*/)
+{ }
+
+////////////////////////////////////////////////////////////////////////////////
+
 void TUserTicketAuthenticationConfig::Register(TRegistrar registrar)
 {
     registrar.Parameter("check_service_tickets", &TThis::CheckServiceTickets)

@@ -50,6 +50,10 @@ zstd = CMakeNinjaNixProject(
         "lz4frame.h",
         "lzma.h",
         "zlib.h",
+        # ifdef ZSTD_USE_KERNEL_CPU_FEATURES
+        "asm/cpufeature.h",
+        # ifdef ZSTD_ARCH_RISCV_RVV
+        "riscv_vector.h",
     ],
     inclink={
         # list of public headers, obtained from `dpkg -L libzstd-dev`

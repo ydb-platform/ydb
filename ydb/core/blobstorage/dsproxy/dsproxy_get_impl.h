@@ -4,6 +4,7 @@
 #include "dsproxy_blackboard.h"
 #include "dsproxy_mon.h"
 #include "request_history.h"
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <util/generic/set.h>
 
@@ -32,6 +33,8 @@ class TGetImpl {
     const bool ReportDetailedPartMap;
     const bool EnableChecksumCalcAndValidationOnDsProxy;
     std::optional<TEvBlobStorage::TEvGet::TForceBlockTabletData> ForceBlockTabletData;
+    TBlobStorageGroupInfo::TGroupVDisks FailedReadDisks;
+    TBlobStorageGroupInfo::TGroupVDisks ExpiredVDiskSet; // replies of these VDisks are too old to rely on when restoring
 
     ui64 ReplyBytes = 0;
     i64 BytesToReport = 0;
@@ -53,6 +56,9 @@ class TGetImpl {
     const TString RequestPrefix;
 
     const bool PhantomCheck;
+    const ui64 PhantomCheckUnfencedDisks;
+    const std::optional<ui32> ReplicationTarget;
+    const std::shared_ptr<const TReplicationQueues> ReplicationQueues;
     const bool Decommission;
 
     std::optional<TEvBlobStorage::TEvGet::TReaderTabletData> ReaderTabletData;
@@ -84,9 +90,14 @@ public:
         , ReportDetailedPartMap(ev->ReportDetailedPartMap)
         , EnableChecksumCalcAndValidationOnDsProxy(enableChecksumCalcAndValidationOnDsProxy)
         , ForceBlockTabletData(ev->ForceBlockTabletData)
+        , FailedReadDisks(&Info->GetTopology())
+        , ExpiredVDiskSet(&Info->GetTopology())
         , Blackboard(info, groupQueues, NKikimrBlobStorage::AsyncBlob, ev->GetHandleClass)
         , RequestPrefix(requestPrefix)
         , PhantomCheck(ev->PhantomCheck)
+        , PhantomCheckUnfencedDisks(ev->PhantomCheckUnfencedDisks)
+        , ReplicationTarget(ev->ReplicationTarget)
+        , ReplicationQueues(std::move(ev->ReplicationQueues))
         , Decommission(ev->Decommission)
         , ReaderTabletData(ev->ReaderTabletData)
         , AccelerationParams(accelerationParams)
@@ -96,27 +107,28 @@ public:
     }
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) {
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass(), MustRestoreFirst,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass(), MustRestoreFirst,
             false /*isIndexOnly*/, ForceBlockTabletData, IsInternal, IsVerboseNoDataEnabled, CollectDebugInfo,
             ReportDetailedPartMap);
         ev->RestartCounter = counter;
         ev->PhantomCheck = PhantomCheck;
+        ev->PhantomCheckUnfencedDisks = PhantomCheckUnfencedDisks;
+        ev->ReplicationTarget = ReplicationTarget;
+        ev->ReplicationQueues = ReplicationQueues;
         ev->Decommission = Decommission;
         ev->ReaderTabletData = ReaderTabletData;
         return ev;
     }
 
     ui32 CountRequestBytes() const {
-        ui32 res = 0;
-        for (ui32 k = 0; k < QuerySize; ++k) {
-            const auto& query = Queries[k];
-            ui32 size = query.Size;
-            if (!size) {
-                size = Max<i32>(0, query.Id.BlobSize() - query.Shift);
+        if (ReplicationTarget) {
+            ui32 size = 0;
+            for (ui32 i = 0; i < QuerySize; ++i) {
+                size += Info->Type.PartSize(Queries[i].Id);
             }
-            res += size;
+            return size;
         }
-        return res;
+        return TEvBlobStorage::TEvGet::CountRequestBytes({Queries.Get(), QuerySize});
     }
 
     ui64 GetReplyBytes() {
@@ -176,22 +188,23 @@ public:
         return Info->GetOrderNumber(vdiskId);
     }
 
-    void GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets);
+    TAutoPtr<TEvBlobStorage::TEvGetResult> GenerateInitialRequests(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets);
 
     void OnVGetResult(TLogContext &logCtx, TEvBlobStorage::TEvVGetResult &ev,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts,
-            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
-        const NKikimrBlobStorage::TEvVGetResult &record = ev.Record;
-        Y_ABORT_UNLESS(record.HasStatus());
-        const NKikimrProto::EReplyStatus status = record.GetStatus();
-        Y_ABORT_UNLESS(status != NKikimrProto::RACE && status != NKikimrProto::BLOCKED && status != NKikimrProto::DEADLINE);
-        DSP_LOG_DEBUG_SX(logCtx, "BPG57", "handle result# " << ev.ToString());
-
-        Y_ABORT_UNLESS(record.HasVDiskID());
-        TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
-        TVDiskIdShort shortId(vdisk);
-        ui32 orderNumber = GetOrderNumber(shortId);
+            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult, const THistory::TVGetEntry* request = nullptr) {
+        const auto& record = ev.Record;
+        const auto vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (!request) {
+            request = History.TakeRequest<THistory::TVGetEntry>(vdisk, std::nullopt);
+        }
+        if (!request) {
+            return PrepareReply(NKikimrProto::ERROR, "Unexpected TEvVGetResult", logCtx, outGetResult);
+        }
+        const ui32 orderNumber = request->OrderNumber;
+        ValidateVGetResult(logCtx, ev, *request);
+        const auto status = record.GetStatus();
         {
             NActors::NLog::EPriority priority = PriorityForStatusInbound(record.GetStatus());
             DSP_LOG_LOG_SX(logCtx, priority, "BPG12", "Handle TEvVGetResult"
@@ -227,6 +240,13 @@ public:
                 mutableResult->SetStatus(replyStatus);
             }
 
+            if (ReplicationTarget && replyStatus == NKikimrProto::OK
+                    && (resultShift || resultBuffer.size() != Info->Type.PartSize(blobId))) {
+                replyStatus = NKikimrProto::ERROR;
+                errorReason = "incomplete replication part";
+                ev.Record.MutableResult(i)->SetStatus(replyStatus);
+            }
+
             // Currently CRC can be checked only if blob part is fully read
             if (resultShift == 0 && resultBuffer.size() == Info->Type.PartSize(blobId)) {
                 bool isCrcOk = CheckCrcAtTheEnd((TErasureType::ECrcMode)blobId.CrcMode(), resultBuffer);
@@ -252,7 +272,6 @@ public:
             }
 
             if (replyStatus == NKikimrProto::OK) {
-                // TODO(cthulhu): Verify shift and response size, and cookie
                 DSP_LOG_DEBUG_SX(logCtx, "BPG58", "Got# OK orderNumber# " << orderNumber << " vDiskId# " << vdisk.ToString());
                 if (resultBuffer.GetOccupiedMemorySize() > resultBuffer.size() * 2) {
                     resultBuffer.Compact();
@@ -279,6 +298,11 @@ public:
 
         ++ResponseIndex;
 
+        if (status == NKikimrProto::ERROR || status == NKikimrProto::VDISK_ERROR_STATE) {
+            FailedReadDisks |= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
+        } else if (status == NKikimrProto::OK && FailedReadDisks) {
+            FailedReadDisks -= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
+        }
         Step(logCtx, outVGets, outVPuts, outGetResult);
         History.AddVGetResult(std::move(vgetResult));
     }
@@ -286,10 +310,26 @@ public:
     void OnVPutResult(TLogContext &logCtx, TEvBlobStorage::TEvVPutResult &ev,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts,
-            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult);
+            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult, const THistory::TVPutEntry* request = nullptr);
+
+    void ValidateVGetResult(TLogContext& logCtx, TEvBlobStorage::TEvVGetResult& ev, const THistory::TVGetEntry& request);
 
     void PrepareReply(NKikimrProto::EReplyStatus status, TString errorReason, TLogContext &logCtx,
             TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult);
+
+    void SetExpiredVDiskSet(const TBlobStorageGroupInfo::TGroupVDisks& expired) {
+        if (expired != ExpiredVDiskSet) {
+            ExpiredVDiskSet = expired;
+            Blackboard.ChangeAll();
+        }
+    }
+
+    // The parts the VDisk has confirmed before can't be relied on anymore: they are Lost when the VDisk doesn't have them,
+    // and in Error when this is not known. They can't become Unknown here, as it means that the VDisk is still going to
+    // answer the read request.
+    void InvalidatePartStates(ui32 orderNumber, TBlobState::ESituation situation) {
+        Blackboard.InvalidatePartStates(orderNumber, situation);
+    }
 
     void AccelerateGet(TLogContext &logCtx, ui32 slowDisksMask,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
@@ -331,6 +371,11 @@ protected:
     EStrategyOutcome RunMirror3dcStrategy(TLogContext &logCtx);
     EStrategyOutcome RunMirror3of4Strategy(TLogContext &logCtx);
     EStrategyOutcome RunStrategies(TLogContext &logCtx);
+
+    // Only the restoring Get reports the blob as the written one.
+    const TBlobStorageGroupInfo::TGroupVDisks *GetExpiredVDiskSet() const {
+        return MustRestoreFirst ? &ExpiredVDiskSet : nullptr;
+    }
 
     // Returns true if there are additional requests to send
     bool Step(TLogContext &logCtx, TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,

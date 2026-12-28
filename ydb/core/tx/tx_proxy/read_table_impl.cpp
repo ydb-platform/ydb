@@ -23,6 +23,8 @@
 
 #include <util/stream/trace.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
 namespace NKikimr {
@@ -397,8 +399,8 @@ private:
             }
         }
 
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
-        Send(Services.FollowerPipeCache, new TEvPipeCache::TEvUnlink(0));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+        Send(Services.FollowerPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         if (ResolveInProgress) {
             // Actor cannot die until it receives a reply
@@ -425,7 +427,7 @@ private:
     void SendAllocateInitialTxId(const TActorContext& ctx) {
         YDB_LOG_DEBUG("Allocating TxId",
             {"logPrefix", LogPrefix});
-        ctx.Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+        ctx.Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
 
         Become(&TThis::StateInitial);
     }
@@ -481,7 +483,7 @@ private:
         YDB_LOG_DEBUG("Sending TEvNagivateKeySet",
             {"logPrefix", LogPrefix},
             {"tablePath", Settings.TablePath});
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)));
 
         Become(&TThis::StateWaitNavigate);
     }
@@ -610,6 +612,23 @@ private:
             return ReplyAndDie(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError, NKikimrIssues::TStatusIds::SCHEME_ERROR, ctx);
         }
 
+        const bool disablePgCompatibility = AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
+        const auto rejectPg = [&](const TString& message) {
+            if (UserToken && res.SecurityObject && !res.SecurityObject->CheckAccess(NACLib::SelectRow, *UserToken)) {
+                IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::ACCESS_DENIED));
+                return ReplyAndDie(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied,
+                    NKikimrIssues::TStatusIds::ACCESS_DENIED, ctx);
+            }
+            IssueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, message));
+            return ReplyAndDie(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError,
+                NKikimrIssues::TStatusIds::SCHEME_ERROR, ctx);
+        };
+        const auto& keyRange = Settings.KeyRange;
+        const int boundSize = disablePgCompatibility ? std::max({
+            keyRange.greater_or_equal().type().tuple_type().elements_size(),
+            keyRange.greater().type().tuple_type().elements_size(),
+            keyRange.less_or_equal().type().tuple_type().elements_size(),
+            keyRange.less().type().tuple_type().elements_size()}) : 0;
         TVector<NScheme::TTypeInfo> keyTypes(res.Columns.size());
         TVector<TKeyDesc::TColumnOp> columns(res.Columns.size());
         TVector<TConversionTypeInfo> keyConversionTypesInfos(res.Columns.size());
@@ -619,6 +638,9 @@ private:
 
             for (auto &entry : res.Columns) {
                 auto& col = entry.second;
+                if (col.IsBuildInProgress) {
+                    continue;
+                }
                 const bool selected = !projection || colNameToPos.contains(col.Name);
                 const bool isVirtualGenerated = col.IsDefaultFromExpression()
                     && col.DefaultExpression && !col.DefaultExpression->Stored;
@@ -636,6 +658,10 @@ private:
 
                 if (isVirtualGenerated) {
                     continue;
+                }
+
+                if (disablePgCompatibility && (selected || (col.KeyOrder >= 0 && col.KeyOrder < boundSize)) && col.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
+                    return rejectPg(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << col.Name << "'");
                 }
 
                 if (col.KeyOrder != -1) {
@@ -683,6 +709,13 @@ private:
             return ReplyAndDie(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError, NKikimrIssues::TStatusIds::SCHEME_ERROR, ctx);
         }
 
+        if (disablePgCompatibility &&
+            (TupleContainsPgType(keyRange.greater_or_equal().type()) || TupleContainsPgType(keyRange.greater().type()) ||
+             TupleContainsPgType(keyRange.less_or_equal().type()) || TupleContainsPgType(keyRange.less().type())))
+        {
+            return rejectPg("PostgreSQL compatibility is disabled for range key types");
+        }
+
         const auto& maybeRange = BuildTableRange(keyConversionTypesInfos);
         if (!maybeRange) {
             TxProxyMon->ResolveKeySetWrongRequest->Inc();
@@ -728,7 +761,7 @@ private:
         YDB_LOG_DEBUG("Sending TEvResolveKeySet",
             {"logPrefix", LogPrefix},
             {"tablePath", Settings.TablePath});
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ResolveInProgress = true;
 
         WallClockResolveStarted = Now();
@@ -1064,7 +1097,7 @@ private:
                 CancelProposal(shardId);
                 ReportStatus(status, code, true, ctx);
                 // Try to gather some more errors (logging and counters)
-                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
                 return HandlePrepareErrors(ev, ctx);
             }
             case NKikimrTxDataShard::TEvProposeTransactionResult::ABORTED:
@@ -1149,7 +1182,7 @@ private:
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardUnknown, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         }
 
-        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
         return HandlePrepareErrors(ev, ctx);
     }
 
@@ -1459,7 +1492,7 @@ private:
                 state.RefreshTimer = CreateLongTimer(
                     ctx,
                     SNAPSHOT_TIMEOUT / 2,
-                    new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRefreshShard(shardId, ++state.RefreshSeqNo)));
+                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRefreshShard>(shardId, ++state.RefreshSeqNo)));
 
                 if (state.ShardPosition == ShardList.end()) {
                     // We don't want to read from this shard at this time
@@ -1536,7 +1569,7 @@ private:
                 YDB_LOG_DEBUG("Allocating a new ReadTxId",
                     {"logPrefix", LogPrefix},
                     {"shardId", shardId});
-                ctx.Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+                ctx.Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
                 AllocatingReadTxId = true;
             } else {
                 YDB_LOG_DEBUG("Waiting for a new ReadTxId",
@@ -2485,7 +2518,7 @@ private:
         state.RetryTimer = CreateLongTimer(
                 ctx,
                 delay,
-                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRetryShard(shardId, state.RetrySeqNo)));
+                IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRetryShard>(shardId, state.RetrySeqNo)));
         return true;
     }
 
@@ -2542,7 +2575,7 @@ private:
         state.RefreshTimer = CreateLongTimer(
             ctx,
             SNAPSHOT_TIMEOUT / 2,
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRefreshShard(state.ShardId, ++state.RefreshSeqNo)));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRefreshShard>(state.ShardId, ++state.RefreshSeqNo)));
     }
 
     void ScheduleRefreshShardRetry(TShardState& state, const TActorContext& ctx) {
@@ -2550,7 +2583,7 @@ private:
         state.RefreshTimer = CreateLongTimer(
             ctx,
             state.SelectNextRefreshDelay(),
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRefreshShard(state.ShardId, ++state.RefreshSeqNo)));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRefreshShard>(state.ShardId, ++state.RefreshSeqNo)));
     }
 
     void HandleRefreshShard(TEvPrivate::TEvRefreshShard::TPtr& ev, const TActorContext&) {
@@ -2652,7 +2685,7 @@ private:
         // TODO: need a "resolve without changes" counter and exponential backoff
         YDB_LOG_DEBUG("Scheduling TEvResolveShards",
             {"logPrefix", LogPrefix});
-        ctx.Schedule(TDuration::MilliSeconds(64), new TEvPrivate::TEvResolveShards);
+        ctx.Schedule(TDuration::MilliSeconds(64), NActors::NewEvent<TEvPrivate::TEvResolveShards>());
         ResolveShardsScheduled = true;
     }
 
@@ -2673,8 +2706,8 @@ private:
         // Avoid setting DomainOwnerId to reduce possible races with schemeshard migration
         request->DatabaseName = Settings.DatabaseName;
         request->ResultSet.emplace_back(std::move(updatedKeyDesc));
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(TableId, TActorId()));
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(TableId, TActorId()));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ResolveInProgress = true;
     }
 
@@ -3044,7 +3077,7 @@ private:
     void TryToInvalidateTable(TTableId tableId, const TActorContext& ctx) {
         const bool notYetInvalidated = InvalidatedTables.insert(tableId).second;
         if (notYetInvalidated) {
-            ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(tableId, TActorId()));
+            ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(tableId, TActorId()));
         }
     }
 

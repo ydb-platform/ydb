@@ -14,11 +14,15 @@ public:
     TVector<THeaders> RequestHeaders;
     long ResponseCode = 200;
     NYql::TIssues Issues;
+    std::function<void()> OnRequest;
 
     void Download(TString url, THeaders headers, size_t, size_t, TOnResult callback, TString,
                   TRetryPolicy::TPtr, NYql::IHttpRequestContext::TPtr) override {
         Requests.push_back(std::move(url));
         RequestHeaders.push_back(std::move(headers));
+        if (OnRequest) {
+            OnRequest();
+        }
         if (Issues) {
             callback(TResult(CURLE_COULDNT_CONNECT, Issues));
             return;
@@ -45,13 +49,13 @@ public:
     void UpdatePoolCaps(THashMap<NYql::NDq::TWorkScope, size_t>) override {}
 };
 
-TString Listing(const TVector<TString>& keys = {}, bool truncated = false, const TVector<TString>& prefixes = {}) {
+TString Listing(const TVector<TString>& keys = {}, const TString& nextPage = {}, const TVector<TString>& prefixes = {}) {
     TStringBuilder xml;
     xml << "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-        << "<IsTruncated>" << (truncated ? "true" : "false") << "</IsTruncated>"
+        << "<IsTruncated>" << (nextPage ? "true" : "false") << "</IsTruncated>"
         << "<MaxKeys>1000</MaxKeys><KeyCount>" << keys.size() + prefixes.size() << "</KeyCount>";
-    if (truncated) {
-        xml << "<NextContinuationToken>next-page</NextContinuationToken>";
+    if (nextPage) {
+        xml << "<NextContinuationToken>" << nextPage << "</NextContinuationToken>";
     }
     for (const auto& key : keys) {
         xml << "<Contents><Key>" << key << "</Key><Size>0</Size></Contents>";
@@ -65,12 +69,12 @@ TString Listing(const TVector<TString>& keys = {}, bool truncated = false, const
 NThreading::TFuture<void> Validate(const TString& location, const std::shared_ptr<TListingGateway>& gateway,
                                  TAuth auth = NAuth::MakeNone(), const std::vector<TRegExMatch>& hostnamePatterns = {}) {
     auto source = CreateObjectStorageExternalSource(hostnamePatterns, nullptr, 1000,
-        NYql::CreateStructuredTokenCredentialsFactory(), false, false, gateway);
+        NYql::CreateStructuredTokenCredentialsFactory(), false, false);
     TMetadata metadata;
     metadata.DataSourceLocation = "https://storage.example/bucket/";
     metadata.TableLocation = location;
     metadata.Auth = std::move(auth);
-    return source->ValidateExternalTable(metadata);
+    return source->ValidateExternalTable(std::move(metadata), {.HttpGateway = gateway});
 }
 
 } // namespace
@@ -93,7 +97,7 @@ Y_UNIT_TEST_SUITE(ObjectStorageLocationTest) {
 
     Y_UNIT_TEST(WildcardMatchOnLaterPage) {
         auto gateway = std::make_shared<TListingGateway>();
-        gateway->Responses = {Listing({"dir/a.txt"}, true), Listing({"dir/b.csv"}, true)};
+        gateway->Responses = {Listing({"dir/a.txt"}, "next-page"), Listing({"dir/b.csv"}, "third-page")};
         Validate("dir/*.{csv,json}", gateway).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL(gateway->Requests.size(), 2);
         UNIT_ASSERT_STRING_CONTAINS(gateway->Requests[1], "continuation-token=next-page");
@@ -101,14 +105,14 @@ Y_UNIT_TEST_SUITE(ObjectStorageLocationTest) {
 
     Y_UNIT_TEST(WildcardWithoutMatches) {
         auto gateway = std::make_shared<TListingGateway>();
-        gateway->Responses = {Listing({"dir/a.txt"}, true), Listing({"dir/b.txt"})};
+        gateway->Responses = {Listing({"dir/a.txt"}, "next-page"), Listing({"dir/b.txt"})};
         UNIT_ASSERT_EXCEPTION_CONTAINS(Validate("dir/*.csv", gateway).GetValueSync(),
             TExternalSourceException, "no objects match the location pattern");
         UNIT_ASSERT_VALUES_EQUAL(gateway->Requests.size(), 2);
     }
 
     Y_UNIT_TEST(DirectoryWithFilesOrSubdirectoriesOrMarker) {
-        for (const auto& response : {Listing({"dir/file"}), Listing({}, false, {"dir/subdir/"}), Listing({"dir/"})}) {
+        for (const auto& response : {Listing({"dir/file"}), Listing({}, {}, {"dir/subdir/"}), Listing({"dir/"})}) {
             auto gateway = std::make_shared<TListingGateway>();
             gateway->Responses = {response};
             Validate("/dir/", gateway).GetValueSync();
@@ -151,6 +155,50 @@ Y_UNIT_TEST_SUITE(ObjectStorageLocationTest) {
         auto gateway = std::make_shared<TListingGateway>();
         gateway->Issues.AddIssue("Connection failed");
         UNIT_ASSERT_EXCEPTION_CONTAINS(Validate("/", gateway).GetValueSync(), TExternalSourceException, "Connection failed");
+    }
+
+    Y_UNIT_TEST(RemoteFailureIsNotAnEmptyBucket) {
+        auto gateway = std::make_shared<TListingGateway>();
+        gateway->ResponseCode = 503;
+        gateway->Responses = {Listing()};
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Validate("/", gateway).GetValueSync(), TValidationUnavailable, "HTTP 503");
+        gateway->ResponseCode = 403;
+        gateway->Responses.push_back("Forbidden");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Validate("/", gateway).GetValueSync(), TExternalSourceException, "HTTP 403");
+    }
+
+    Y_UNIT_TEST(InvalidContinuationTokenStopsListing) {
+        auto gateway = std::make_shared<TListingGateway>();
+        gateway->Responses = {Listing({"a.txt"}, "next-page"), Listing({"b.txt"}, "next-page")};
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Validate("*.csv", gateway).GetValueSync(), TExternalSourceException, "continuation token");
+        UNIT_ASSERT_VALUES_EQUAL(gateway->Requests.size(), 2);
+    }
+
+    Y_UNIT_TEST(CancelledValidationDoesNotSendRequests) {
+        auto gateway = std::make_shared<TListingGateway>();
+        auto source = CreateObjectStorageExternalSource({}, nullptr, 1000, NYql::CreateStructuredTokenCredentialsFactory(), false, false);
+        std::stop_source cancellation;
+        cancellation.request_stop();
+        TMetadata metadata;
+        metadata.DataSourceLocation = "https://storage.example/bucket/";
+        metadata.TableLocation = "dir/*";
+        UNIT_ASSERT_EXCEPTION(source->ValidateExternalTable(metadata,
+            {.Cancellation = cancellation.get_token(), .HttpGateway = gateway}).GetValueSync(), TValidationTimeout);
+        UNIT_ASSERT(gateway->Requests.empty());
+    }
+
+    Y_UNIT_TEST(CancellationStopsPagination) {
+        auto gateway = std::make_shared<TListingGateway>();
+        gateway->Responses = {Listing({"dir/a.txt"}, "next-page")};
+        auto source = CreateObjectStorageExternalSource({}, nullptr, 1000, NYql::CreateStructuredTokenCredentialsFactory(), false, false);
+        std::stop_source cancellation;
+        gateway->OnRequest = [&] { cancellation.request_stop(); };
+        TMetadata metadata;
+        metadata.DataSourceLocation = "https://storage.example/bucket/";
+        metadata.TableLocation = "dir/*.csv";
+        UNIT_ASSERT_EXCEPTION(source->ValidateExternalTable(metadata,
+            {.Cancellation = cancellation.get_token(), .HttpGateway = gateway}).GetValueSync(), TValidationTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(gateway->Requests.size(), 1);
     }
 
     Y_UNIT_TEST(InvalidLocationDoesNotSendRequests) {

@@ -1,28 +1,25 @@
 #include <ydb/core/base/path.h>
+
 #include <ydb/services/workload_manager/ut/common/query_classifier_ut_common.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
-
 namespace NKikimr::NWorkloadManager {
 
 using namespace NWorkloadManager;
 
-
 namespace {
 
 TString GetPostPoolId(const IQueryClassifier::TPostCompileClassifyResult& result) {
-    UNIT_ASSERT_C(std::holds_alternative<IQueryClassifier::TResolvedPoolId>(result),
-        TStringBuilder() << "Expected TResolvedPoolId, got variant index " << result.index());
-    return std::get<IQueryClassifier::TResolvedPoolId>(result).PoolId;
+    UNIT_ASSERT_C(
+        std::holds_alternative<TResolvedPoolId>(result), TStringBuilder() << "Expected TResolvedPoolId, got variant index " << result.index());
+    return std::get<TResolvedPoolId>(result).PoolId;
 }
 
-}  // anonymous namespace
-
+}   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TQueryClassifierHasPath) {
-
     Y_UNIT_TEST(ShouldTriggerPendingCompilation) {
         TClassifyTestCase tc;
         tc.ClassifierHasPath = "/Root/testdb/my_table";
@@ -61,4 +58,4 @@ Y_UNIT_TEST_SUITE(TQueryClassifierHasPath) {
     }
 }
 
-}  // namespace NKikimr::NWorkloadManager
+}   // namespace NKikimr::NWorkloadManager

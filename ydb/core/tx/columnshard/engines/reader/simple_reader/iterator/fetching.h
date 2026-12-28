@@ -84,7 +84,7 @@ public:
         : TBase("FETCHING_COLUMNS")
         , Columns(columns)
     {
-        AFL_VERIFY(Columns.GetColumnsCount());
+        YDB_LOG_VERIFY(Columns.GetColumnsCount());
     }
 };
 
@@ -106,8 +106,8 @@ public:
         return 0;
     }
 
-    TPrepareResultStep(const bool startResultBuildingInplace)
-        : TBase("PREPARE_RESULT")
+    TPrepareResultStep(const bool startResultBuildingInplace, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("PREPARE_RESULT", kind)
         , StartResultBuildingInplace(startResultBuildingInplace)
     {
     }
@@ -134,8 +134,8 @@ public:
         return 0;
     }
 
-    TBuildResultStep(const ui32 startIndex, const ui32 recordsCount)
-        : TBase("BUILD_RESULT")
+    TBuildResultStep(const ui32 startIndex, const ui32 recordsCount, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("BUILD_RESULT", kind)
         , StartIndex(startIndex)
         , RecordsCount(recordsCount)
     {
@@ -162,7 +162,7 @@ public:
         : TBase("FETCHING_COLUMNS")
         , Columns(columns)
     {
-        AFL_VERIFY(Columns.GetColumnsCount());
+        YDB_LOG_VERIFY(Columns.GetColumnsCount());
     }
 };
 
@@ -200,11 +200,18 @@ public:
         , Limit(limit)
         , Reverse(reverse)
     {
-        AFL_VERIFY(Limit);
+        YDB_LOG_VERIFY(Limit);
     }
 };
 
 class TPredicateFilter: public IFetchingStep {
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        if (context) {
+            const auto& ids = context->GetPredicateColumns()->GetColumnIds();
+            step.MutablePKFilter()->MutableColumnIds()->Add(ids.begin(), ids.end());
+        }
+    }
+
 private:
     using TBase = IFetchingStep;
     void ReportTracing(NCommon::IDataSource& source, const TFetchingScriptCursor& step, const ui32 filteredRows) const;
@@ -212,8 +219,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TPredicateFilter()
-        : TBase("PREDICATE")
+    TPredicateFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("PREDICATE", kind)
     {
     }
 };
@@ -226,8 +233,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TConflictDetector()
-        : TBase("CONFLICT_DETECTOR")
+    TConflictDetector(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("CONFLICT_DETECTOR", kind)
     {
     }
 };
@@ -240,8 +247,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TInitializeSourceStep()
-        : TBase("INITIALIZE_SOURCE")
+    TInitializeSourceStep(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("INITIALIZE_SOURCE", kind)
     {
     }
 };
@@ -256,8 +263,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TDetectInMemFlag(const TColumnsSetIds& columns)
-        : TBase("DETECT_IN_MEM_FLAG")
+    TDetectInMemFlag(const TColumnsSetIds& columns, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("DETECT_IN_MEM_FLAG", kind)
         , Columns(columns)
     {
     }
@@ -271,13 +278,20 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TDeletionFilter()
-        : TBase("DELETION")
+    TDeletionFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("DELETION", kind)
     {
     }
 };
 
 class TShardingFilter: public IFetchingStep {
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        if (context) {
+            const auto& ids = context->GetShardingColumns()->GetColumnIds();
+            step.MutableShardingFilter()->MutableColumnIds()->Add(ids.begin(), ids.end());
+        }
+    }
+
 private:
     using TBase = IFetchingStep;
     void ReportTracing(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const;
@@ -285,8 +299,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TShardingFilter()
-        : TBase("SHARDING")
+    TShardingFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("SHARDING", kind)
     {
     }
 };
@@ -299,6 +313,7 @@ private:
     private:
         std::unique_ptr<NCommon::TDataSourceLease> SourceLease;
         TFetchingScriptCursor Step;
+        const std::optional<ui32> OutputResourceId;
         NColumnShard::TCounterGuard TaskGuard;
 
         void ReportTracing(NCommon::IDataSource& source) const;
@@ -309,26 +324,34 @@ private:
         class TStartJob: public NCommon::IAsyncJob {
         private:
             const NActors::TActorId DuplicatesManager;
-            const TFetchingScriptCursor Step;
+            TFetchingScriptCursor Step;
+            const std::optional<ui32> OutputResourceId;
 
         public:
-            TStartJob(const NActors::TActorId& duplicatesManager, const TFetchingScriptCursor& step)
+            TStartJob(const NActors::TActorId& duplicatesManager, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId)
                 : DuplicatesManager(duplicatesManager)
                 , Step(step)
+                , OutputResourceId(outputResourceId)
             {
             }
 
             virtual void Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) override;
         };
 
-        TFilterSubscriber(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step);
+        TFilterSubscriber(
+            std::unique_ptr<NCommon::TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const std::optional<ui32> outputResourceId);
     };
 
+    static TConclusion<TExecutionResult> Start(
+        NCommon::IDataSource& source, const TFetchingScriptCursor& step, const std::optional<ui32> outputResourceId);
+
 public:
+    static TConclusion<TExecutionResult> StartInProgram(NCommon::IDataSource& source, const ui32 outputResourceId);
+
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TDuplicateFilter()
-        : TBase("DUPLICATE")
+    TDuplicateFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("DUPLICATE", kind)
     {
     }
 };

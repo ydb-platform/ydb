@@ -131,12 +131,12 @@ public:
     }
 };
 
-class TFakeSchemeShard : public TActor<TFakeSchemeShard>, public TTabletExecutedFlat {
+class TFakeSchemeShard : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeSchemeShard>>, public TTabletExecutedFlat {
     void Handle(TEvSchemeShard::TEvDescribeScheme::TPtr &ev, const TActorContext &ctx)
     {
         if (HoldResolve) {
             Queue.push_back(ev.Release());
-            ctx.Send(Sender, new TEvents::TEvWakeup());
+            ctx.Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
             return;
         }
 
@@ -171,7 +171,7 @@ class TFakeSchemeShard : public TActor<TFakeSchemeShard>, public TTabletExecuted
     {
         if (ev->Get()->Hold) {
             HoldResolve = true;
-            ctx.Send(Sender, new TEvents::TEvWakeup());
+            ctx.Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             HoldResolve = false;
             for (auto &e : Queue)
@@ -208,7 +208,7 @@ public:
 
     TFakeSchemeShard(const TActorId &tablet, TTabletStorageInfo *info,
                      TActorId sender, const TVector<std::pair<TString, ui64>> &subDomains)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Sender(sender)
         , HoldResolve(false)
@@ -241,7 +241,7 @@ public:
     bool HoldResolve;
 };
 
-class TFakeBSController : public TActor<TFakeBSController>, public TTabletExecutedFlat {
+class TFakeBSController : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBSController>>, public TTabletExecutedFlat {
     void DefaultSignalTabletActive(const TActorContext &) override
     {
         // must be empty
@@ -265,7 +265,7 @@ class TFakeBSController : public TActor<TFakeBSController>, public TTabletExecut
 
 public:
     TFakeBSController(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
     {
     }
@@ -281,7 +281,7 @@ public:
     }
 };
 
-class TFakeTenantSlotBroker : public TActor<TFakeTenantSlotBroker>, public TTabletExecutedFlat {
+class TFakeTenantSlotBroker : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeTenantSlotBroker>>, public TTabletExecutedFlat {
     void DefaultSignalTabletActive(const TActorContext &) override
     {
         // must be empty
@@ -325,7 +325,7 @@ class TFakeTenantSlotBroker : public TActor<TFakeTenantSlotBroker>, public TTabl
 
 public:
     TFakeTenantSlotBroker(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
     {
     }
@@ -348,7 +348,7 @@ private:
     THashMap<TString, NKikimrTenantSlotBroker::TAlterTenant> State;
 };
 
-class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
+class TFakeHive : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeHive>>, public TTabletExecutedFlat {
     struct TClientInfo {
         TString Name;
         TSubDomainKey Key;
@@ -373,7 +373,7 @@ class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
         TActorId clientId = ctx.Register(NKikimr::NTabletPipe::CreateClient(ctx.SelfID, key.GetSchemeShard()));
         auto *request = new TEvSchemeShard::TEvDescribeScheme(key.GetSchemeShard(), key.GetPathId());
         NTabletPipe::SendData(ctx, clientId, request);
-        ctx.Send(clientId, new NKikimr::TEvTabletPipe::TEvShutdown);
+        ctx.Send(clientId, NActors::NewEvent<NKikimr::TEvTabletPipe::TEvShutdown>());
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext &ctx)
@@ -499,7 +499,7 @@ class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
             localIds.push_back(rec.GetShardLocalIdx(i));
             auto it = State.Tablets.find(std::make_pair<ui64, ui64>(rec.GetShardOwnerId(), rec.GetShardLocalIdx(i)));
             if (it != State.Tablets.end()) {
-                ctx.Send(ctx.SelfID, new TEvFakeHive::TEvNotifyTabletDeleted(it->second.TabletId));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvFakeHive::TEvNotifyTabletDeleted>(it->second.TabletId));
 
                 TActorId bootstrapperActorId = it->second.BootstrapperActorId;
                 ctx.Send(bootstrapperActorId, new TEvBootstrapper::TEvStandBy());
@@ -527,7 +527,7 @@ class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
         for (auto idx: toDelete) {
             auto it = State.Tablets.find(std::pair<ui64, ui64>(rec.GetOwner(), idx));
             if (it != State.Tablets.end()) {
-                ctx.Send(ctx.SelfID, new TEvFakeHive::TEvNotifyTabletDeleted(it->second.TabletId));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvFakeHive::TEvNotifyTabletDeleted>(it->second.TabletId));
 
                 TActorId bootstrapperActorId = it->second.BootstrapperActorId;
                 ctx.Send(bootstrapperActorId, new TEvBootstrapper::TEvStandBy());
@@ -642,7 +642,7 @@ class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
 
         WaitForState = false;
         ExpectedState.clear();
-        ctx.Send(Sender, new TEvTest::TEvHiveStateHit);
+        ctx.Send(Sender, NActors::NewEvent<TEvTest::TEvHiveStateHit>());
     }
 
     void DefaultSignalTabletActive(const TActorContext &) override
@@ -673,7 +673,7 @@ public:
 
     TFakeHive(const TActorId &tablet, TTabletStorageInfo *info, TActorId sender,
               ui64 hiveId, const THashMap<TSubDomainKey, TString> &subDomainKeys)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Sender(sender)
         , WaitForState(false)
@@ -1000,7 +1000,7 @@ void TTenantTestRuntime::Setup(bool createTenantPools)
 
         // Get list of nodes to reveal IC ports.
 
-        Send(new IEventHandle(GetNameserviceActorId(), Sender, new TEvInterconnect::TEvListNodes));
+        Send(IEventHandle::Create(GetNameserviceActorId(), Sender, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         TAutoPtr<IEventHandle> handle;
         auto reply1 = GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handle);
 
@@ -1178,7 +1178,7 @@ TTenantTestRuntime::TTenantTestRuntime(const TTenantTestConfig &config,
 void TTenantTestRuntime::WaitForHiveState(const TVector<TEvTest::TEvWaitHiveState::TClientInfo> &state)
 {
     TAutoPtr<IEventHandle> handle;
-    SendToPipe(Config.HiveId, Sender, new TEvTest::TEvWaitHiveState(state));
+    SendToPipe(Config.HiveId, Sender, NActors::NewEvent<TEvTest::TEvWaitHiveState>(state));
     GrabEdgeEventRethrow<TEvTest::TEvHiveStateHit>(handle);
 }
 

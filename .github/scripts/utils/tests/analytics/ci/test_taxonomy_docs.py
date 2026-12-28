@@ -1,21 +1,18 @@
-#!/usr/bin/env python3
 """taxonomy.py, emitters, and the README tables must list the same names."""
 
 from __future__ import annotations
 
 import re
-import sys
 import unittest
 from pathlib import Path
 
-_SCRIPTS = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(_SCRIPTS / "analytics"))
-
 from github_actions import taxonomy
+
+_SCRIPTS = Path(__file__).resolve().parents[3]
 
 _ANALYTICS = _SCRIPTS / "analytics"
 _GITHUB = _SCRIPTS.parent.parent
-_ACTION_YML = _GITHUB / "actions" / "test_ya" / "action.yml"
+_ACTION_YML = _GITHUB / "actions" / "build_and_test_ya" / "action.yml"
 _GH_README = _ANALYTICS / "github_actions" / "README.md"
 _EVLOG = _ANALYTICS / "github_actions" / "ya_evlog_phases.py"
 _EXPORT = _ANALYTICS / "github_actions" / "export_github_job_metrics.py"
@@ -89,12 +86,12 @@ def _span_names_from_action() -> set:
 
 
 class TaxonomyMatchesCodeTest(unittest.TestCase):
-    def test_every_span_in_test_ya_is_in_the_taxonomy(self):
+    def test_every_span_in_build_and_test_ya_is_in_the_taxonomy(self):
         known = set(taxonomy.YA_PHASE_NAMES)
         emitted = _span_names_from_action()
         self.assertTrue(
             emitted <= known,
-            f"names emitted by test_ya but missing from taxonomy.py: {sorted(emitted - known)}",
+            f"names emitted by build_and_test_ya but missing from taxonomy.py: {sorted(emitted - known)}",
         )
 
     def test_taxonomy_has_no_phase_that_nothing_emits(self):
@@ -142,7 +139,3 @@ class TaxonomyMatchesDocsTest(unittest.TestCase):
             set(),
             f"phases missing from the README table: {sorted(known - documented)}",
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

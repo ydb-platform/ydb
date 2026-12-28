@@ -11,7 +11,6 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/mind/node_broker.h>
-#include <ydb/core/kqp/common/kqp.h>
 
 namespace NKikimr {
 namespace NMsgBusProxy {
@@ -37,7 +36,7 @@ public:
     {
         const auto& clientCertificates = msg.FindClientCert();
         if (!clientCertificates.empty()) {
-            TBase::SetSecurityToken(TString(clientCertificates.front()));
+            TBase::SetClientCertificate(TString(clientCertificates.front()));
         } else {
             TBase::SetSecurityToken(request.GetSecurityToken());
         }

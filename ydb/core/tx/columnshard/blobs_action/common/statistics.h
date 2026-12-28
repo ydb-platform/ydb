@@ -7,7 +7,7 @@
 
 namespace NKikimr::NColumnShard {
 
-void AddTableAccessStatsToTxStats(
+void AddWriteStats(
     NKikimrQueryStats::TTxStats& stats, ui64 pathId, ui64 rows, ui64 bytes, NEvWrite::EModificationType modificationType, ui64 shardId);
 
 }   // namespace NKikimr::NColumnShard

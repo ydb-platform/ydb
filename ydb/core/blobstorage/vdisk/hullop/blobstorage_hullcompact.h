@@ -3,6 +3,7 @@
 #include "defs.h"
 #include "blobstorage_hullcompactworker.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events_quoter.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_sector_sealing.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hullload.h>
 #include <ydb/core/blobstorage/vdisk/huge/blobstorage_hullhuge.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -72,8 +73,9 @@ namespace NKikimr {
         // FreshSegment to compact if any
         TIntrusivePtr<TFreshSegment> FreshSegment;
         std::shared_ptr<TFreshSegmentSnapshot> FreshSegmentSnap;
-        std::optional<TBarriersSnapshot> BarriersSnap;
-        TLevelIndexSnapshot LevelSnap;
+        std::optional<NBarriers::TMemViewSnap> BarriersMemViewSnap;
+        std::optional<TLevelIndexSnapshot> LevelSnap;
+        TMaybe<typename TLevelIndexSnapshot::TForwardIterator> LevelSnapIt;
         TActiveActors ActiveActors;
 
         THandoffMapPtr Hmp;
@@ -117,36 +119,24 @@ namespace NKikimr {
             if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
                 // Blocks compaction does not consult barriers: records are merged, never dropped
                 // (except that a Max generation block later lets us drop barriers of that tablet).
-                Y_VERIFY_S(BarriersSnap, HullCtx->VCtx->VDiskLogPrefix);
-
-                // bool debug output of brs
-                int brsDebugLevel = 0;
-                // debug output of brs
-                {
-                    ::NActors::NLog::TSettings *mSettings = (::NActors::NLog::TSettings*)((ctx).LoggerSettings());
-                    ::NActors::NLog::EPriority mPriority = ::NActors::NLog::PRI_INFO;
-                    ::NActors::NLog::EComponent mComponent = (::NActors::NLog::EComponent)( NKikimrServices::BS_HULLCOMP);
-
-                    bool output = mSettings && mSettings->Satisfies(mPriority, mComponent, 0);
-                    brsDebugLevel = output ? 1 : 0;
-                }
-
-                // build barriers essence
-                brs = BarriersSnap->CreateEssence(HullCtx, 0, Max<ui64>(), brsDebugLevel);
-
-                // free barriers snapshot
-                BarriersSnap->Destroy();
-                BarriersSnap.reset();
+                Y_VERIFY_S(BarriersMemViewSnap, HullCtx->VCtx->VDiskLogPrefix);
+                brs = NGcOpt::TBarriersEssence::Create(HullCtx, std::move(*BarriersMemViewSnap));
+                BarriersMemViewSnap.reset();
             }
 
-            // build handoff map (use LevelSnap by ref)
-            Hmp->BuildMap(LevelSnap, It);
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                Y_VERIFY_S(LevelSnap, HullCtx->VCtx->VDiskLogPrefix);
+                Hmp->BuildMap(*LevelSnap, It);
+                LevelSnapIt.ConstructInPlace(HullCtx, &*LevelSnap);
+                // The lookup pins Fresh, and LevelSnap keeps its appendices and SSTs alive.
+                LevelSnap->FreshSnap.ReleaseIndexRegistrations();
+            }
 
             if (Planner) {
                 Barriers = std::move(brs);
-                Planner->Prepare(Hmp, Barriers, &LevelSnap);
+                Planner->Prepare(Hmp, Barriers, LevelSnapIt.Get());
                 TThis::Become(&TThis::PlanFunc);
-                ctx.Send(ctx.SelfID, new TEvPlanQuantum);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPlanQuantum>());
             } else {
                 StartWork(ctx, std::move(brs));
             }
@@ -155,14 +145,14 @@ namespace NKikimr {
         // enter work state, prepare, and kick worker class
         void StartWork(const TActorContext& ctx, TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> brs) {
             TThis::Become(&TThis::WorkFunc);
-            Worker.Prepare(Hmp, std::move(brs), &LevelSnap);
+            Worker.Prepare(Hmp, std::move(brs), LevelSnapIt.Get());
             MainCycle(ctx);
         }
 
         ///////////////////////// PLAN: BEGIN ///////////////////////////////////////////////
         void Plan(const TActorContext& ctx) {
             if (!Planner->PlanQuantum(PlanQuantumItems)) {
-                ctx.Send(ctx.SelfID, new TEvPlanQuantum); // let the mailbox breathe
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPlanQuantum>()); // let the mailbox breathe
                 return;
             }
             PlannedChunks = Planner->GetPlannedChunks();
@@ -176,7 +166,7 @@ namespace NKikimr {
                 {"plannedChunks", PlannedChunks});
 
             if (PlannedChunks) {
-                ctx.Send(PDiskCtx->PDiskId, new NPDisk::TEvChunkReserve(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
+                ctx.Send(PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkReserve>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
                     PlannedChunks, /*forHousekeeping=*/true));
             } else {
                 StartWork(ctx, std::move(Barriers)); // it writes nothing
@@ -219,7 +209,11 @@ namespace NKikimr {
             // check if there are messages we have for yard
             for (std::unique_ptr<IEventBase>& msg : MsgsForYard) {
                 ui64 bytes = GetMsgSize(msg);
-                TEventsQuoter::QuoteMessage(Throttler, std::make_unique<IEventHandle>(
+                if (msg->Type() == TEvBlobStorage::EvChunkWrite) {
+                    // Seal the sectors here, in the compaction actor, rather than in the PDisk thread.
+                    PrepareChunkWriteSectors(*static_cast<NPDisk::TEvChunkWrite*>(msg.get()), *PDiskCtx);
+                }
+                TEventsQuoter::QuoteMessage(Throttler, IEventHandle::CreateUnique(
                             PDiskCtx->PDiskId, ctx.SelfID, msg.release()), bytes, HullCtx->VCfg->HullCompThrottlerBytesRate);
                 ++PendingResponses;
             }
@@ -227,7 +221,7 @@ namespace NKikimr {
             MsgsForYard.clear();
             // send slots to allocate to huge keeper, if any
             if (slotsToAllocate) {
-                ctx.Send(HugeKeeperId, new TEvHugeAllocateSlots(std::move(*slotsToAllocate)));
+                ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHugeAllocateSlots>(std::move(*slotsToAllocate)));
                 ++PendingResponses;
             }
             if (Worker.IsPlanExceeded() && !IsAborting) {
@@ -272,9 +266,6 @@ namespace NKikimr {
         // the same logic for every yard response: apply response and restart main cycle
         void HandleYardResponse(NPDisk::TEvChunkReadResult::TPtr& ev, const TActorContext &ctx) {
             --PendingResponses;
-            if (HullCtx->VCtx->CostTracker) {
-                HullCtx->VCtx->CostTracker->CountPDiskResponse();
-            }
             if (ev->Get()->Status != NKikimrProto::CORRUPTED) {
                 CHECK_PDISK_RESPONSE(HullCtx->VCtx, ev, ctx);
             }
@@ -307,9 +298,6 @@ namespace NKikimr {
 
         void HandleYardResponse(NPDisk::TEvChunkWriteResult::TPtr& ev, const TActorContext &ctx) {
             --PendingResponses;
-            if (HullCtx->VCtx->CostTracker) {
-                HullCtx->VCtx->CostTracker->CountPDiskResponse();
-            }
             CHECK_PDISK_RESPONSE(HullCtx->VCtx, ev, ctx);
             if (FinalizeIfAborting(ctx)) {
                 return;
@@ -345,7 +333,7 @@ namespace NKikimr {
                 Y_VERIFY_S(ev->Get()->Status == NKikimrProto::OUT_OF_SPACE, HullCtx->VCtx->VDiskLogPrefix);
                 IsAborting = true;
             } else if (IsAborting) {
-                ctx.Send(HugeKeeperId, new TEvHugeDropAllocatedSlots(std::move(ev->Get()->Locations)));
+                ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHugeDropAllocatedSlots>(std::move(ev->Get()->Locations)));
             }
             if (FinalizeIfAborting(ctx)) {
                 return;
@@ -403,7 +391,7 @@ namespace NKikimr {
                 std::vector<TDiskPart> drop = Worker.GetAllocatedHugeBlobs().Vec;
                 drop.insert(drop.end(), Worker.GetAllocatedStripeBlobs().Vec.begin(),
                     Worker.GetAllocatedStripeBlobs().Vec.end());
-                ctx.Send(HugeKeeperId, new TEvHugeDropAllocatedSlots(std::move(drop)));
+                ctx.Send(HugeKeeperId, NActors::NewEvent<TEvHugeDropAllocatedSlots>(std::move(drop)));
             }
 
             // chunks to commit
@@ -435,14 +423,12 @@ namespace NKikimr {
             return NKikimrServices::TActivity::VDISK_COMPACTION;
         }
 
-        THullCompaction(THullCtxPtr hullCtx,
+        THullCompaction(const THullDs& hullDs,
                         const std::shared_ptr<TLevelIndexRunTimeCtx> &rtCtx,
                         THugeBlobCtxPtr hugeBlobCtx,
                         ui32 minHugeBlobInBytes,
                         TIntrusivePtr<TFreshSegment> freshSegment,
                         std::shared_ptr<TFreshSegmentSnapshot> freshSegmentSnap,
-                        std::optional<TBarriersSnapshot> &&barriersSnap,
-                        TLevelIndexSnapshot &&levelSnap,
                         const TIterator &it,
                         ui64 firstLsn,
                         ui64 lastLsn,
@@ -450,15 +436,14 @@ namespace NKikimr {
                         std::optional<TKey> partitionKey,
                         bool allowGarbageCollection,
                         bool useThrottle,
-                        bool planned = false)
+                        bool planned = false,
+                        bool noNewHugeSlots = false)
             : TActorBootstrapped<TThis>()
-            , HullCtx(std::move(hullCtx))
+            , HullCtx(hullDs.HullCtx)
             , PDiskCtx(rtCtx->PDiskCtx)
             , LIActor(rtCtx->LevelIndex->LIActor)
             , FreshSegment(std::move(freshSegment))
             , FreshSegmentSnap(std::move(freshSegmentSnap))
-            , BarriersSnap(std::move(barriersSnap))
-            , LevelSnap(std::move(levelSnap))
             , Hmp(CreateHandoffMap<TKey, TMemRec>(HullCtx, rtCtx->RunHandoff, rtCtx->SkeletonId))
             , It(it)
             , Worker(HullCtx, PDiskCtx, hugeBlobCtx, minHugeBlobInBytes, rtCtx->LevelIndex, it,
@@ -467,6 +452,13 @@ namespace NKikimr {
             , SkeletonId(rtCtx->SkeletonId)
             , HugeKeeperId(rtCtx->HugeKeeperId)
         {
+            // Capture on the level index mailbox before the worker enters the batch pool.
+            if constexpr (!std::is_same_v<TKey, TKeyBlock>) {
+                BarriersMemViewSnap.emplace(hullDs.Barriers->GetMemViewSnapshot());
+            }
+            if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
+                LevelSnap.emplace(rtCtx->LevelIndex->GetIndexSnapshot());
+            }
             if (!(bool)FreshSegment && useThrottle) {
                 Throttler = std::make_shared<TEventsQuoter>();
             }
@@ -475,6 +467,8 @@ namespace NKikimr {
                 Planner.emplace(HullCtx, PDiskCtx, std::move(hugeBlobCtx), minHugeBlobInBytes, rtCtx->LevelIndex, it,
                     false, firstLsn, lastLsn, restoreDeadline, partitionKey, allowGarbageCollection);
                 Planner->SetPlanned();
+            } else if (noNewHugeSlots) {
+                Worker.SetNoNewHugeSlots();
             }
         }
 

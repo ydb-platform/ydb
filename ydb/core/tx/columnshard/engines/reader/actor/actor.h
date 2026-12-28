@@ -1,6 +1,6 @@
 #pragma once
 #include <ydb/core/formats/arrow/converter.h>
-#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
+#include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storages_manager.h>
 #include <ydb/core/tx/columnshard/column_fetching/manager.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
@@ -62,18 +62,28 @@ private:
             {"txId", TxId},
             {"scanGen", ScanGen},
             {"taskIdentifier", ReadMetadataRange->GetScanIdentifier()});
-        switch (ev->GetTypeRewrite()) {
-            hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleScan);
-            hFunc(NKqp::TEvKqpCompute::TEvScanPing, HandleScan);
-            hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleScan);
-            hFunc(NActors::TEvents::TEvPoison, HandleScan);
-            hFunc(TEvents::TEvUndelivered, HandleScan);
-            hFunc(TEvents::TEvWakeup, HandleScan);
-            hFunc(NColumnShard::TEvPrivate::TEvTaskProcessedResult, HandleScan);
-            default:
-                AFL_VERIFY(false)("unexpected_event", ev->GetTypeName());
+        try {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, HandleScan);
+                hFunc(NKqp::TEvKqpCompute::TEvScanPing, HandleScan);
+                hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleScan);
+                hFunc(NActors::TEvents::TEvPoison, HandleScan);
+                hFunc(TEvents::TEvUndelivered, HandleScan);
+                hFunc(TEvents::TEvWakeup, HandleScan);
+                hFunc(NColumnShard::TEvPrivate::TEvTaskProcessedResult, HandleScan);
+                default:
+                    YDB_LOG_VERIFY(false,
+                        {"unexpectedEvent", ev->GetTypeName()});
+            }
+        } catch (...) {
+            // Release builds report the violated invariants of the data processing (ydb/core/formats) as exceptions:
+            // the scan fails, the node stays alive.
+            OnUnexpectedException(CurrentExceptionMessage());
         }
     }
+
+    // Fails the scan with the message of the exception caught on the scan path (noop after Finish()).
+    void OnUnexpectedException(const TString& message);
 
     void HandleScan(NColumnShard::TEvPrivate::TEvTaskProcessedResult::TPtr& ev);
 
@@ -83,6 +93,7 @@ private:
 
     // Returns true if it was able to produce new batch
     bool ProduceResults() noexcept;
+    bool ProduceResultsImpl();
 
     void ContinueProcessing();
 

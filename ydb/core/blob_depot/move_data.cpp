@@ -1,6 +1,7 @@
 #include "blob_depot_tablet.h"
 #include "data.h"
 
+#include <ydb/core/base/tablet_move_data.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BLOB_DEPOT
@@ -161,9 +162,17 @@ namespace NKikimr::NBlobDepot {
             Y_ABORT_UNLESS(state.Phase == TMoveDataState::EPhase::UpdatingIndex);
             Y_ABORT_UNLESS(state.Key);
 
+            // A reused copy may have lost its last reference since the scan.
+            // Retry through scanning; newly copied blobs are still protected.
+            if (!state.ProtectedBlobSeqIds.contains(state.NewBlobSeqId) &&
+                    !Self->Data->IsBlobReferenced(MakeFirstBlobId(Self->TabletID(), state.NewBlobLocator))) {
+                return true;
+            }
+
             const TData::TKey key = TData::TKey::FromBinaryKey(*state.Key, Self->Config);
             Result = Self->Data->ReplaceLocatorForMoveData(key, state.ValueChainIndex, state.ValueVersion,
                 state.BlobLocator, state.NewBlobLocator, txc, this);
+            Self->ReleaseInternalHotWrite(state.NewBlobSeqId);
             return true;
         }
 
@@ -173,21 +182,10 @@ namespace NKikimr::NBlobDepot {
 
             const auto blobSeqId = TBlobSeqId::FromProto(state.NewBlobLocator.GetBlobSeqId());
             if (state.ProtectedBlobSeqIds.erase(blobSeqId)) {
-                Self->ReleaseMoveDataBlobSeqId(blobSeqId);
+                Self->ReleaseInternalBlobSeqId(blobSeqId);
             }
 
-            if (Result == TData::EMoveDataReplaceResult::Replaced) {
-                ++state.ValueChainIndex;
-            } else {
-                state.ValueChainIndex = 0;
-            }
-
-            state.RecordTouched = false;
-            state.BlobId = {};
-            state.BlobLocator.Clear();
-            state.NewBlobLocator.Clear();
-            state.NewBlobSeqId = {};
-            state.Phase = TMoveDataState::EPhase::ScanningIndex;
+            state.ScanFromCurrentKey(Result == TData::EMoveDataReplaceResult::Replaced ? state.ValueChainIndex + 1 : 0);
             ctx.Send(Self->SelfId(), new TEvMoveDataContinue);
         }
     };
@@ -470,20 +468,10 @@ namespace NKikimr::NBlobDepot {
     }
 
     bool TBlobDepot::ValidateMoveDataGroups(const THashSet<ui32>& moveDataGroups, const TActorId& sender) const {
-        ui32 channelId = 0;
-        for (const auto& channel : Info()->Channels) {
-            if (moveDataGroups.contains(channel.LatestEntry()->GroupID)) {
-                TString errorReason = TStringBuilder()
-                    << "Group " << channel.LatestEntry()->GroupID
-                    << " is in latest history entry in channel " << channelId
-                    << " for tablet " << TabletID();
-                Send(sender, new TEvTablet::TEvMoveDataResponse(
-                    TabletID(),
-                    NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch,
-                    errorReason));
-                return false;
-            }
-            ++channelId;
+        if (auto error = NKikimr::ValidateMoveDataGroups(*Info(), moveDataGroups)) {
+            Send(sender, new TEvTablet::TEvMoveDataResponse(
+                TabletID(), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch, *error));
+            return false;
         }
         return true;
     }
@@ -524,7 +512,11 @@ namespace NKikimr::NBlobDepot {
                 break;
 
             case TMoveDataState::EPhase::CopyingBlob:
-                if (!StartMoveDataBlobCopy()) {
+                if (MoveData.RecordTouched) {
+                    // Cooling or GC changed this key while we waited for admission.
+                    MoveData.ScanFromCurrentKey();
+                    Execute(std::make_unique<TTxMoveDataScan>(this));
+                } else if (!StartMoveDataBlobCopy()) {
                     YDB_LOG_CRIT("Move data failed to allocate target channel for blob copy",
                         {"marker", "BDM22"},
                         {"id", GetLogId()});
@@ -577,7 +569,7 @@ namespace NKikimr::NBlobDepot {
         switch (GetTrashStatus()) {
             case TMoveDataState::ETrashStatus::Finished:
                 MoveData.Phase = TMoveDataState::EPhase::Vacuum;
-                Executor()->StartMoveDataVacuumFromOwner();
+                Executor()->StartMoveDataVacuumFromOwner(MoveData.Groups);
                 break;
 
             case TMoveDataState::ETrashStatus::WaitingForGC:
@@ -594,20 +586,21 @@ namespace NKikimr::NBlobDepot {
         }
 
         TChannelInfo& channel = Channels[channels.front()];
-        const ui64 value = channel.NextBlobSeqId++;
-        const TBlobSeqId blobSeqId = TBlobSeqId::FromSequentalNumber(
-            channel.Index, Executor()->Generation(), value);
-        const bool inserted = channel.AssimilatedBlobsInFlight.insert(value).second;
-        Y_ABORT_UNLESS(inserted);
-        const bool protectedInserted = MoveData.ProtectedBlobSeqIds.insert(blobSeqId).second;
+        const ui64 bytes = MoveData.GetCopyBytes();
+        const auto blobSeqId = TryAllocateInternalBlobSeqId(channel, bytes, SelfId());
+        if (!blobSeqId) {
+            WaitForInternalHotWrite(bytes, SelfId(), TEvPrivate::EvMoveDataContinue);
+            return true;
+        }
+        const bool protectedInserted = MoveData.ProtectedBlobSeqIds.insert(*blobSeqId).second;
         Y_ABORT_UNLESS(protectedInserted);
 
         NKikimrBlobDepot::TBlobLocator newLocator;
         newLocator.CopyFrom(MoveData.BlobLocator);
         newLocator.SetGroupId(channel.GroupId);
-        blobSeqId.ToProto(newLocator.MutableBlobSeqId());
+        blobSeqId->ToProto(newLocator.MutableBlobSeqId());
 
-        MoveData.NewBlobSeqId = blobSeqId;
+        MoveData.NewBlobSeqId = *blobSeqId;
         CopyBlobActorId = RegisterWithSameMailbox(new TMoveDataCopyActor(
             SelfId(), GetLogId(), Info(), TabletID(), MoveData.BlobLocator, std::move(newLocator)));
 
@@ -672,16 +665,10 @@ namespace NKikimr::NBlobDepot {
         if (MoveData.RecordTouched) {
             const auto blobSeqId = TBlobSeqId::FromProto(newLocator.GetBlobSeqId());
             if (MoveData.ProtectedBlobSeqIds.erase(blobSeqId)) {
-                ReleaseMoveDataBlobSeqId(blobSeqId);
+                ReleaseInternalBlobSeqId(blobSeqId);
             }
 
-            MoveData.RecordTouched = false;
-            MoveData.ValueChainIndex = 0;
-            MoveData.BlobId = {};
-            MoveData.BlobLocator.Clear();
-            MoveData.NewBlobLocator.Clear();
-            MoveData.NewBlobSeqId = {};
-            MoveData.Phase = TMoveDataState::EPhase::ScanningIndex;
+            MoveData.ScanFromCurrentKey();
             ContinueMoveData();
             return;
         }
@@ -698,29 +685,22 @@ namespace NKikimr::NBlobDepot {
         ContinueMoveData();
     }
 
-    void TBlobDepot::ReleaseMoveDataBlobSeqId(const TBlobSeqId& blobSeqId) {
-        TChannelInfo& channel = Channels[blobSeqId.Channel];
-        const ui32 generation = Executor()->Generation();
-        const TBlobSeqId leastExpectedBlobIdBefore = channel.GetLeastExpectedBlobId(generation);
-        const size_t numErased = channel.AssimilatedBlobsInFlight.erase(blobSeqId.ToSequentialNumber());
-        Y_ABORT_UNLESS(numErased == 1);
-        if (leastExpectedBlobIdBefore != channel.GetLeastExpectedBlobId(generation)) {
-            Data->OnLeastExpectedBlobIdChange(channel.Index);
-        }
+    void TBlobDepot::TMoveDataState::ScanFromCurrentKey(ui32 valueChainIndex) {
+        ValueChainIndex = valueChainIndex;
+        ValueVersion = 0;
+        RecordTouched = false;
+        BlobId = {};
+        BlobLocator.Clear();
+        NewBlobLocator.Clear();
+        NewBlobSeqId = {};
+        Phase = EPhase::ScanningIndex;
     }
 
     void TBlobDepot::RestartMoveDataScan() {
         MoveData.Key.reset();
-        MoveData.ValueChainIndex = 0;
-        MoveData.ValueVersion = 0;
-        MoveData.RecordTouched = false;
         MoveData.NeedsAnotherPass = false;
-        MoveData.BlobId = {};
-        MoveData.BlobLocator.Clear();
-        MoveData.NewBlobLocator.Clear();
-        MoveData.NewBlobSeqId = {};
         MoveData.RecordsScanned = 0;
-        MoveData.Phase = TMoveDataState::EPhase::ScanningIndex;
+        MoveData.ScanFromCurrentKey();
     }
 
     void TBlobDepot::FinishMoveData(const TActorContext& ctx) {
@@ -745,8 +725,9 @@ namespace NKikimr::NBlobDepot {
             {"id", GetLogId()},
             {"operationId", MoveDataOperationId});
 
+        ReleaseInternalHotWriteGrant(SelfId());
         for (const TBlobSeqId& blobSeqId : MoveData.ProtectedBlobSeqIds) {
-            ReleaseMoveDataBlobSeqId(blobSeqId);
+            ReleaseInternalBlobSeqId(blobSeqId);
         }
         MoveData.ProtectedBlobSeqIds.clear();
 

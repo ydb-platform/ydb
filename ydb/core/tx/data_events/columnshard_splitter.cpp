@@ -4,6 +4,8 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 
+#include <util/generic/yexception.h>
+
 namespace NKikimr::NEvWrite {
 
 namespace {
@@ -65,7 +67,7 @@ NKikimr::NEvWrite::IShardsSplitter::TYdbConclusionStatus TColumnShardShardsSplit
     if (shardingConclusion.IsFail()) {
         return TYdbConclusionStatus::Fail(Ydb::StatusIds::SCHEME_ERROR, shardingConclusion.GetErrorMessage());
     }
-    AFL_VERIFY(!!shardingConclusion.GetResult());
+    YDB_LOG_VERIFY(!!shardingConclusion.GetResult());
     return SplitImpl(batch, shardingConclusion.DetachResult());
 }
 
@@ -86,7 +88,7 @@ NKikimr::NEvWrite::IShardsSplitter::TYdbConclusionStatus TColumnShardShardsSplit
         }
     }
 
-    Y_ABORT_UNLESS(result.GetShardsInfo().size());
+    Y_ENSURE(!result.GetShardsInfo().empty(), "No shards produced for Arrow batch");
     FullSplitData = result;
     return TYdbConclusionStatus::Success();
 }

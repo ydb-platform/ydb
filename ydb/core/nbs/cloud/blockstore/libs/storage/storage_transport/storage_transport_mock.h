@@ -11,8 +11,6 @@
 #include <util/generic/map.h>
 #include <util/generic/vector.h>
 
-#include <optional>
-
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -25,9 +23,7 @@ namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 //    later (host stays NotLocked until then).
 //  - ReadFromDDisk/WriteToDDisk/ReadFromPBuffer/WriteToPBuffer: configurable
 //    reply status (OK by default).
-//  - ListPBufferEntries: ListPBufferEntriesResult if set, otherwise an empty
-//    successful result (Run() would hang inside DoEstablishConnections ->
-//    DoListPBuffers without a reply).
+//  - ListPBufferEntries: uses the response for this PBuffer, or the default.
 //  - Everything else aborts until a test actually needs it.
 class TStorageTransportMock: public IStorageTransport
 {
@@ -50,18 +46,25 @@ public:
     TReplyStatusE SyncWithPBufferStatus = TReplyStatus::OK;
     TReplyStatusE DeleteTabletChunksStatus = TReplyStatus::OK;
 
-    // When set, WriteToManyPBuffers replies only for the first (coordinator)
-    // DDisk in the request with the given status, emulating the node
-    // disconnection / undelivery path where the actor answers only for the
-    // coordinator.
-    std::optional<TReplyStatusE> WriteToManyPBufferCoordinatorOnlyStatus;
+    // When set, WriteToManyPBuffers replies as an undelivered request.
+    bool WriteToManyPBuffersUndelivered = false;
 
     // Every barrier erase sent: (pbuffer node id, barrier lsn).
     TVector<std::pair<ui32, ui64>> BarrierErases;
-    // Reply to ListPBufferEntries. When set, ListPBufferEntries returns this
-    // future as the listing response. When not set, it returns an empty
-    // successful listing.
+
+    // Per-PBuffer listing responses override ListPBufferEntriesResult.
+    TMap<TDDiskId, NThreading::TFuture<TEvListPersistentBufferResult>>
+        ListResponsesByPBufferId;
+
+    // Fallback response; an unset future gives an empty successful listing.
     NThreading::TFuture<TEvListPersistentBufferResult> ListPBufferEntriesResult;
+
+    // PBuffer IDs requested for listing, in request order.
+    TVector<TDDiskId> RequestedPBufferIds;
+
+    // The connection token sent with the last listing request to a PBuffer.
+    TMap<TDDiskId, std::optional<NKikimr::NDDisk::TConnectionToken>>
+        LastListRequestTokens;
 
     // Captures the ordered persistentBufferIds of the last WriteToManyPBuffers
     // call (the first element is expected to be the coordinator's DDisk).
@@ -113,7 +116,8 @@ public:
     [[nodiscard]] TVector<NKikimr::NDDisk::TQueryCredentials>
     GetConnectCredentials(EConnectionType type, const TDDiskId& ddiskId) const;
 
-    // Simulates an IC break for the given host.
+    // Simulates an IC break for the given host: resolves the disconnect
+    // futures of all Connect() calls since the previous break.
     void FireDisconnect(
         EConnectionType type,
         const TDDiskId& ddiskId,
@@ -222,8 +226,11 @@ private:
     // observed for the given (type, ddiskId), ordered by call.
     TMap<TKey, TVector<NKikimr::NDDisk::TQueryCredentials>> ConnectCredentials;
 
-    // disconnectCB stored per host during Connect().
-    TMap<TKey, NThreading::TPromise<ui32>> StoredDisconnectFutures;
+    // disconnectCB of every Connect() per host. Like the IC transport, a
+    // disconnect fires those of all attempts since the previous disconnect,
+    // failed and pending attempts included (the IC transport skips only
+    // undelivered connects).
+    TMap<TKey, TVector<NThreading::TPromise<ui32>>> StoredDisconnectFutures;
 
     // In-flight pending DDisk reads/writes.
     TMap<TKey, TReadPromise> PendingReadsFromDDisk;

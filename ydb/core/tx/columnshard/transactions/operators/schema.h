@@ -114,7 +114,7 @@ public:
         TColumnShard& owner, const NOlap::TSnapshot& version, NTabletFlatExecutor::TTransactionContext& txc) override {
         if (!!TxAddSharding) {
             auto* tx = dynamic_cast<TTxAddShardingInfo*>(TxAddSharding.get());
-            AFL_VERIFY(tx);
+            YDB_LOG_VERIFY(tx);
             tx->SetSnapshotVersion(version);
             TxAddSharding->Execute(txc, NActors::TActivationContext::AsActorContext());
         }
@@ -128,6 +128,10 @@ public:
     virtual bool ProgressOnComplete(TColumnShard& owner, const TActorContext& ctx) override {
         if (!!TxAddSharding) {
             TxAddSharding->Complete(ctx);
+        }
+        if (SchemaTxBody.HasTruncateTable()) {
+            const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(SchemaTxBody.GetTruncateTable());
+            owner.TablesManager.TruncateTableOnComplete(schemeShardLocalPathId, { GetStep(), GetTxId() }, owner.GetTabletCounters());
         }
         for (TActorId subscriber : NotifySubscribers) {
             auto event = MakeHolder<TEvColumnShard::TEvNotifyTxCompletionResult>(owner.TabletID(), GetTxId());

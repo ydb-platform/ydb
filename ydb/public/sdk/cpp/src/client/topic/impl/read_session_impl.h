@@ -9,6 +9,7 @@
 #include "offsets_collector.h"
 #include "transaction.h"
 #include "direct_reader.h"
+#include "reader_metrics.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/read_session.h>
 #include <ydb/public/sdk/cpp/src/client/persqueue_public/include/read_session.h>
@@ -27,6 +28,7 @@
 #include <util/digest/numeric.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -139,6 +141,10 @@ public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
 
+    const auto& GetCounters() const {
+        return Counters;
+    }
+
 private:
     struct TCounter {
         i64 DecompressedSize = 0;
@@ -250,6 +256,9 @@ public:
     using TMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TMessage;
     using TCompressedMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage;
 
+    // Set before tasks are planned; zero without metrics.
+    std::chrono::steady_clock::time_point ReceivedAt;
+
     struct TDecompressedData {
         std::vector<TMessage> Messages;
         std::vector<TCompressedMessage> CompressedMessages;
@@ -305,6 +314,10 @@ public:
 
     i64 GetServerBytesSize() const {
         return ServerBytesSize;
+    }
+
+    i64 GetMessagesInflight() const {
+        return MessagesInflight;
     }
 
     size_t GetNotStartedTasksCunt() const {
@@ -371,13 +384,13 @@ private:
         // Decompress and notify about memory consumption changes.
         void operator()();
 
-        void Add(size_t batch, size_t message, size_t sourceDataSize, size_t estimatedDecompressedSize);
+        void Add(size_t batch, size_t message, size_t sourceDataSize, size_t estimatedDecompressedSize, size_t logicalMessagesCount);
 
         size_t AddedDataSize() const {
             return SourceDataSize;
         }
         size_t AddedMessagesCount() const {
-            return Messages.size();
+            return LogicalMessagesCount;
         }
 
         i64 GetEstimatedDecompressedSize() const {
@@ -392,6 +405,7 @@ private:
         i64 SourceDataSize = 0;
         i64 EstimatedDecompressedSize = 0;
         i64 DecompressedSize = 0;
+        size_t LogicalMessagesCount = 0;
         struct TMessageRange {
             size_t Batch;
             std::pair<size_t, size_t> MessageRange;
@@ -405,6 +419,15 @@ private:
                                             size_t batch,
                                             size_t message,
                                             const TDecompressionResult& codecResult);
+    TDecompressedData BuildDecompressedMessageData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                   size_t batch,
+                                                   size_t message,
+                                                   const TDecompressionResult& codecResult);
+    TDecompressedData BuildDecompressedBatchData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                 size_t batch,
+                                                 size_t message,
+                                                 const TDecompressionResult& codecResult) requires (!UseMigrationProtocol);
+    size_t GetSourceDataSize(size_t batch, size_t message) const;
     void PutDecompressedData(size_t batch,
                              size_t message,
                              TDecompressedData&& data);
@@ -857,6 +880,32 @@ public:
         }
     }
 
+    const std::shared_ptr<TReaderMetrics::TTopic>& GetMetricsTopic() const {
+        return MetricsTopic;
+    }
+
+    void SetMetricsTopic(std::shared_ptr<TReaderMetrics::TTopic> topic) {
+        MetricsTopic = std::move(topic);
+    }
+
+    // Only with MetricsTopic set.
+    void OnUserCommitQueued(ui64 startOffset, ui64 endOffset) {
+        try {
+            UserCommits.InsertInterval(startOffset, endOffset);
+        } catch (...) {
+            return; // the commit is already in the business ranges: a failed measurement must not stop it
+        }
+        MetricsTopic->CommitQueued.Add(endOffset - startOffset);
+    }
+
+    void OnCommitAcknowledged(ui64 committedOffset) {
+        if (MetricsTopic) {
+            const ui64 queued = UserCommits.GetNumElements();
+            UserCommits.EraseInterval(0, committedOffset);
+            MetricsTopic->CommitAcknowledged.Add(queued - UserCommits.GetNumElements());
+        }
+    }
+
     bool HasCommitsInflight() const {
         if (ClientCommits.Empty())
             return false;
@@ -946,6 +995,11 @@ private:
 
     TDisjointIntervalTree<ui64> Commits;
     TDisjointIntervalTree<ui64> ClientCommits;
+
+    std::shared_ptr<TReaderMetrics::TTopic> MetricsTopic;
+    // Application commit ranges awaiting acknowledgement. Unlike ClientCommits,
+    // they exclude offset gaps committed by the SDK itself.
+    TDisjointIntervalTree<ui64> UserCommits;
 
     std::mutex Lock;
 };
@@ -1265,6 +1319,7 @@ public:
 
     friend class TPartitionStreamImpl<UseMigrationProtocol>;
     friend class TDirectReadSessionControlCallbacks;
+    friend class NTests::TDirectReadSessionImplTestSetup;
     friend class TDataDecompressionInfo<UseMigrationProtocol>;
 
     TSingleClusterReadSessionImpl(
@@ -1279,7 +1334,8 @@ public:
         ui64 partitionStreamIdStart,
         ui64 partitionStreamIdStep,
         TScheduleCallbackFunc scheduleCallbackFunc = {},
-        IDirectReadProcessorFactoryPtr directReadProcessorFactory = {}
+        IDirectReadProcessorFactoryPtr directReadProcessorFactory = {},
+        std::shared_ptr<TReaderMetrics> readerMetrics = {}
     )
         : Settings(settings)
         , Database(database)
@@ -1296,13 +1352,14 @@ public:
         , ReadSizeServerDelta(0)
         , ScheduleCallbackFunc(scheduleCallbackFunc)
         , DirectReadProcessorFactory(std::move(directReadProcessorFactory))
+        , ReaderMetrics(std::move(readerMetrics))
     {
     }
 
     ~TSingleClusterReadSessionImpl();
 
     void Start();
-    void ConfirmPartitionStreamCreate(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset);
+    void ConfirmPartitionStreamCreate(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::optional<ui64> readOffset, std::optional<ui64> commitOffset, std::optional<ui64> maxOffset);
     void ConfirmPartitionStreamDestroy(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
     void ConfirmPartitionStreamEnd(TPartitionStreamImpl<UseMigrationProtocol>* partitionStream, std::span<const ui32> childIds);
     void RequestPartitionStreamStatus(const TPartitionStreamImpl<UseMigrationProtocol>* partitionStream);
@@ -1417,7 +1474,7 @@ private:
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);
@@ -1614,6 +1671,7 @@ private:
     // to retry sending StartDirectReadPartitionSession requests after temporary errors.
     TScheduleCallbackFunc ScheduleCallbackFunc;
     IDirectReadProcessorFactoryPtr DirectReadProcessorFactory;
+    std::shared_ptr<TReaderMetrics> ReaderMetrics;
 
     TTransactionMap Txs;
 };

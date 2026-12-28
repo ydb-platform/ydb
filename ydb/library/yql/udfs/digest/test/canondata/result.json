@@ -1,0 +1,47 @@
+{
+    "test.test[aggregate]": [
+        {
+            "uri": "file://test.test_aggregate_/results.txt"
+        }
+    ],
+    "test.test[aggregate_grouped]": [
+        {
+            "uri": "file://test.test_aggregate_grouped_/results.txt"
+        }
+    ],
+    "test.test[aggregate_invalid_algorithm]": [
+        {
+            "uri": "file://test.test_aggregate_invalid_algorithm_/extracted"
+        }
+    ],
+    "test.test[aggregate_invalid_hash]": [
+        {
+            "uri": "file://test.test_aggregate_invalid_hash_/extracted"
+        }
+    ],
+    "test.test[aggregate_invalid_type]": [
+        {
+            "uri": "file://test.test_aggregate_invalid_type_/extracted"
+        }
+    ],
+    "test.test[aggregate_mismatched_algorithm]": [
+        {
+            "uri": "file://test.test_aggregate_mismatched_algorithm_/extracted"
+        }
+    ],
+    "test.test[aggregate_state]": [
+        {
+            "uri": "file://test.test_aggregate_state_/results.txt"
+        }
+    ],
+    "test.test[aggregate_types]": [
+        {
+            "uri": "file://test.test_aggregate_types_/results.txt"
+        }
+    ],
+    "test.test[canonical_json]": [
+        {
+            "uri": "file://test.test_canonical_json_/results.txt"
+        }
+    ]
+}

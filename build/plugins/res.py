@@ -1,8 +1,8 @@
 import json
 import os
+import re
 import ymake
 
-YA_CONF_JSON_NAME = "ya.conf.json"
 DEFAULT_FORMULA_PATH_TMPL = "build/external_resources/{}/resources.json"
 
 
@@ -99,20 +99,12 @@ def ALL_RESOURCE_FILES_FROM_DIRS(unit: ymake.Unit, *args: str):
 
 
 @ymake.macro
-def _YA_TOOLS_CONF(unit: ymake.Unit, conf_dir: str):
+def _YA_TOOLS_CONF(unit: ymake.Unit, conf_dir: str, *tools: str):
     conf_dir = conf_dir.rstrip("/")
     conf_abs_path = unit.resolve('$S/' + conf_dir)
     if not os.path.isdir(conf_abs_path):
         ymake.report_configure_error('Directory "{}" not found'.format(conf_abs_path))
         return
-
-    conf_file = conf_dir + "/" + YA_CONF_JSON_NAME
-    conf_abs_file = conf_abs_path + "/" + YA_CONF_JSON_NAME
-    if not os.path.isfile(conf_abs_file):
-        ymake.report_configure_error('File "{}" not found'.format(conf_abs_file))
-        return
-
-    unit.onresource_files(["STRIP", conf_dir + "/", conf_file])
 
     resource_files = []
     formulas = set()
@@ -152,18 +144,15 @@ def _YA_TOOLS_CONF(unit: ymake.Unit, conf_dir: str):
         for name, bottle in config["bottles"].items():
             add_formula(bottle["formula"], 'bottle "{}" in "{}"'.format(name, config_file))
 
-    with open(conf_abs_file) as f:
-        conf = json.load(f)
-
-    if "simple_tools" in conf:
-        for name, info in conf["simple_tools"].items():
-            formula = DEFAULT_FORMULA_PATH_TMPL.format(info.get("resource", name))
-            add_formula(formula, 'simple tool "{}" in "{}"'.format(name, conf_abs_file))
-    add_bottle_formulas(conf, conf_abs_file)
-
     tools_dir = conf_abs_path + "/tools/tools"
 
-    def add_tool_formula(tool_file):
+    seen_tools = set()
+
+    def add_tool(tool_file):
+        if tool_file in seen_tools:
+            return
+        seen_tools.add(tool_file)
+        add_resource_file(tool_file)
         with open(tool_file) as f:
             tool = json.load(f).get("tool", {})
         if tool.get("type") != "simple":
@@ -180,18 +169,55 @@ def _YA_TOOLS_CONF(unit: ymake.Unit, conf_dir: str):
             formula = DEFAULT_FORMULA_PATH_TMPL.format(tool_name)
         add_formula(formula, 'tool config "{}"'.format(tool_file))
 
-    tier_file = conf_abs_path + "/tools/internal/tiers.json"
-    if os.path.isfile(tier_file):
-        add_resource_file(tier_file)
+        if tools and "runner" in definition:
+            runner = definition["runner"]
+            parts = [runner] if isinstance(runner, str) else runner
+            if (
+                not isinstance(parts, list)
+                or not parts
+                or any(
+                    not isinstance(part, str) or not re.fullmatch(r"[A-Za-z0-9_+][A-Za-z0-9_.+-]*", part)
+                    for part in parts
+                )
+            ):
+                ymake.report_configure_error('Invalid runner name in tool config "{}"'.format(tool_file))
+                return
+            for depth in range(1, len(parts) + 1):
+                dependency_file = tools_dir + "/" + "/".join(parts[:depth]) + ".tool.json"
+                if not os.path.isfile(dependency_file):
+                    ymake.report_configure_error(
+                        'Runner config "{}" (referenced from {}) is not found'.format(dependency_file, tool_file)
+                    )
+                    return
+                add_tool(dependency_file)
 
-    if os.path.isdir(tools_dir):
+    special_files = ["tools/internal/tiers.json", "tools/internal/ya-tool-registry.json"]
+    for file in special_files:
+        path = "/".join([conf_abs_path, file])
+        if os.path.isfile(path):
+            add_resource_file(path)
+
+    tool_files = []
+    if tools:
+        for tool_name in sorted(set(tools)):
+            if "/" in tool_name or "\\" in tool_name:
+                ymake.report_configure_error('Tool name "{}" must not contain path separators'.format(tool_name))
+                continue
+
+            tool_file = tools_dir + "/" + tool_name + ".tool.json"
+            if not os.path.isfile(tool_file):
+                ymake.report_configure_error('Tool config "{}" is not found'.format(tool_file))
+                continue
+            tool_files.append(tool_file)
+    elif os.path.isdir(tools_dir):
         for root, dirs, files in os.walk(tools_dir):
             dirs.sort()
             for filename in sorted(files):
                 if filename.endswith(".tool.json"):
-                    tool_file = root + "/" + filename
-                    add_resource_file(tool_file)
-                    add_tool_formula(tool_file)
+                    tool_files.append(root + "/" + filename)
+
+    for tool_file in tool_files:
+        add_tool(tool_file)
 
     toolchains_dir = conf_abs_path + "/tools/toolchains"
     if os.path.isdir(toolchains_dir):

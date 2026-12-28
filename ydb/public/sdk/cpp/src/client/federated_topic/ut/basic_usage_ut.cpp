@@ -564,18 +564,20 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         ui64 count = 300u;
 
         TString messageBase = "message----";
-        TVector<TString> sentMessages;
+        struct TReadState {
+            TVector<TString> SentMessages;
+            size_t TotalReceived = 0;
+            TAtomic Check = 1;
+        };
+        auto state = std::make_shared<TReadState>();
 
         for (auto i = 0u; i < count; i++) {
-            // sentMessages.emplace_back(messageBase * (i+1) + ToString(i));
-            sentMessages.emplace_back(messageBase * (10 * i + 1));
+            state->SentMessages.emplace_back(messageBase * (10 * i + 1));
         }
 
         NThreading::TPromise<void> checkedPromise = NThreading::NewPromise<void>();
-        auto totalReceived = 0u;
 
         auto f = checkedPromise.GetFuture();
-        TAtomic check = 1;
 
         // Create read session.
         NYdb::NFederatedTopic::TFederatedReadSessionSettings readSettings;
@@ -584,16 +586,17 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             .MaxMemoryUsageBytes(1_MB)
             .AppendTopics(setup->GetTestTopic());
 
-        readSettings.FederatedEventHandlers_.SimpleDataHandlers([&](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
+        readSettings.FederatedEventHandlers_.SimpleDataHandlers([state, checkedPromise](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
             Cerr << ">>> event from dataHandler: " << DebugString(ev) << Endl;
-            Y_VERIFY_S(AtomicGet(check) != 0, "check is false");
+            Y_VERIFY_S(AtomicGet(state->Check) != 0, "check is false");
             auto& messages = ev.GetMessages();
             for (size_t i = 0u; i < messages.size(); ++i) {
                 auto& message = messages[i];
-                UNIT_ASSERT_VALUES_EQUAL(message.GetData(), sentMessages[totalReceived]);
-                totalReceived++;
+                UNIT_ASSERT_LT(state->TotalReceived, state->SentMessages.size());
+                UNIT_ASSERT_VALUES_EQUAL(message.GetData(), state->SentMessages[state->TotalReceived]);
+                state->TotalReceived++;
             }
-            if (totalReceived == sentMessages.size())
+            if (state->TotalReceived == state->SentMessages.size())
                 checkedPromise.SetValue();
         });
 
@@ -618,13 +621,13 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
         for (auto i = 0u; i < count; i++) {
-            auto res = session->Write(sentMessages[i]);
+            auto res = session->Write(state->SentMessages[i]);
             UNIT_ASSERT(res);
         }
 
         f.GetValueSync();
         ReadSession->Close();
-        AtomicSet(check, 0);
+        AtomicSet(state->Check, 0);
     }
 
     Y_UNIT_TEST(ReadMirrored) {
@@ -657,21 +660,24 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         ui64 count = 5u;
 
         TString messageBase = "message----";
-        TVector<TString> sentMessages;
-        std::unordered_set<TString> sentSet;
+        struct TReadState {
+            TVector<TString> SentMessages;
+            std::unordered_set<TString> SentSet;
+            size_t TotalReceived = 0;
+            TAtomic Check = 1;
+        };
+        auto state = std::make_shared<TReadState>();
 
         for (auto i = 0u; i < count; i++) {
-            sentMessages.emplace_back(messageBase * (10 * i + 1));
-            sentSet.emplace(sentMessages.back() + "-from-dc1");
-            sentSet.emplace(sentMessages.back() + "-from-dc2");
-            sentSet.emplace(sentMessages.back() + "-from-dc3");
+            state->SentMessages.emplace_back(messageBase * (10 * i + 1));
+            state->SentSet.emplace(state->SentMessages.back() + "-from-dc1");
+            state->SentSet.emplace(state->SentMessages.back() + "-from-dc2");
+            state->SentSet.emplace(state->SentMessages.back() + "-from-dc3");
         }
 
         NThreading::TPromise<void> checkedPromise = NThreading::NewPromise<void>();
-        auto totalReceived = 0u;
 
         auto f = checkedPromise.GetFuture();
-        TAtomic check = 1;
 
         // Create read session.
         NYdb::NFederatedTopic::TFederatedReadSessionSettings readSettings;
@@ -681,23 +687,27 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             .MaxMemoryUsageBytes(16_MB)
             .AppendTopics(setup->GetTestTopic());
 
-        readSettings.FederatedEventHandlers_.SimpleDataHandlers([&](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
+        // SetValue() may wake the test thread before the handler returns.
+        // Keep all callback state alive independently of the test scope.
+        const TString expectedTopicPath = "/" + setup->GetTestTopic();
+        readSettings.FederatedEventHandlers_.SimpleDataHandlers([state, checkedPromise, expectedTopicPath](TReadSessionEvent::TDataReceivedEvent& ev) mutable {
             Cerr << ">>> event from dataHandler: " << DebugString(ev) << Endl;
-            Y_VERIFY_S(AtomicGet(check) != 0, "check is false");
+            Y_VERIFY_S(AtomicGet(state->Check) != 0, "check is false");
             auto& messages = ev.GetMessages();
             Cerr << ">>> get " << messages.size() << " messages in this event" << Endl;
             for (size_t i = 0u; i < messages.size(); ++i) {
                 auto& message = messages[i];
                 UNIT_ASSERT(message.GetFederatedPartitionSession()->GetReadSourceDatabaseName() == "dc1");
-                UNIT_ASSERT(message.GetFederatedPartitionSession()->GetTopicPath() == setup->GetTestTopic());
+                // With /Root, the server returns account/topic; this test topic has an empty account.
+                UNIT_ASSERT_VALUES_EQUAL(message.GetFederatedPartitionSession()->GetTopicPath(), expectedTopicPath);
                 UNIT_ASSERT(message.GetData().ends_with(message.GetFederatedPartitionSession()->GetTopicOriginDatabaseName()));
 
-                UNIT_ASSERT(!sentSet.empty());
-                UNIT_ASSERT_C(sentSet.erase(TString{message.GetData()}), "no such element is sentSet: " + message.GetData());
-                totalReceived++;
+                UNIT_ASSERT(!state->SentSet.empty());
+                UNIT_ASSERT_C(state->SentSet.erase(TString{message.GetData()}), "no such element is sentSet: " + message.GetData());
+                state->TotalReceived++;
             }
-            if (totalReceived == 3 * sentMessages.size()) {
-                UNIT_ASSERT(sentSet.empty());
+            if (state->TotalReceived == 3 * state->SentMessages.size()) {
+                UNIT_ASSERT(state->SentSet.empty());
                 checkedPromise.SetValue();
             }
         });
@@ -724,7 +734,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
             for (auto i = 0u; i < count; i++) {
-                auto res = session->Write(sentMessages[i] + "-from-dc1");
+                auto res = session->Write(state->SentMessages[i] + "-from-dc1");
                 UNIT_ASSERT(res);
             }
 
@@ -744,7 +754,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
             for (auto i = 0u; i < count; i++) {
-                auto res = session->Write(sentMessages[i] + "-from-dc2");
+                auto res = session->Write(state->SentMessages[i] + "-from-dc2");
                 UNIT_ASSERT(res);
             }
 
@@ -764,7 +774,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
             auto session = client.CreateSimpleBlockingWriteSession(writeSettings);
 
             for (auto i = 0u; i < count; i++) {
-                auto res = session->Write(sentMessages[i] + "-from-dc3");
+                auto res = session->Write(state->SentMessages[i] + "-from-dc3");
                 UNIT_ASSERT(res);
             }
 
@@ -775,7 +785,7 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
         f.GetValueSync();
         ReadSession->Close();
-        AtomicSet(check, 0);
+        AtomicSet(state->Check, 0);
     }
 
     Y_UNIT_TEST(BasicWriteSession) {
@@ -1010,10 +1020,16 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         UNIT_ASSERT_VALUES_EQUAL(acks, 0);
     }
 
-    Y_UNIT_TEST(PreferredDatabaseNoFallback) {
-        // The test checks that the session keeps trying to connect to the preferred database
-        // and does not fall back to other databases.
+    NTopic::TContinuationToken GetToken(std::shared_ptr<NTopic::IWriteSession> writer) {
+        auto e = writer->GetEvent(true);
+        UNIT_ASSERT(e.has_value());
+        Cerr << ">>> Got event: " << DebugString(*e) << Endl;
+        auto* readyToAcceptEvent = std::get_if<NYdb::NTopic::TWriteSessionEvent::TReadyToAcceptEvent>(&*e);
+        UNIT_ASSERT(readyToAcceptEvent);
+        return std::move(readyToAcceptEvent->ContinuationToken);
+    }
 
+    Y_UNIT_TEST(WriteWithUnavailablePreferredDatabaseAndFallbackDisabled) {
         auto setup = std::make_shared<NPersQueue::NTests::TPersQueueYdbSdkTestSetup>(
             TEST_CASE_NAME, false, ::NPersQueue::TTestServer::LOGGED_SERVICES, NActors::NLog::PRI_DEBUG, 2);
 
@@ -1031,71 +1047,27 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         NYdb::TDriver driver(cfg);
         NYdb::NFederatedTopic::TFederatedTopicClient topicClient(driver);
 
-        auto retryPolicy = std::make_shared<NPersQueue::NTests::TYdbPqTestRetryPolicy>();
-
         auto writeSettings = TFederatedWriteSessionSettings()
             .AllowFallback(false)
-            .PreferredDatabase("dc2");
-
-        writeSettings
-            .RetryPolicy(retryPolicy)
+            .PreferredDatabase("dc2")
+            .RetryPolicy(NTopic::IRetryPolicy::GetNoRetryPolicy())
             .DirectWriteToPartition(false)
             .Path(setup->GetTestTopic())
             .MessageGroupId("src_id");
 
-        retryPolicy->Initialize();
-        retryPolicy->ExpectBreakDown();
-
         auto writer = topicClient.CreateWriteSession(writeSettings);
-
-        Ydb::FederationDiscovery::ListFederationDatabasesResponse response;
-        auto op = response.mutable_operation();
-        op->set_status(Ydb::StatusIds::SUCCESS);
-        response.mutable_operation()->set_ready(true);
-        response.mutable_operation()->set_id("12345");
-        Ydb::FederationDiscovery::ListFederationDatabasesResult mockResult;
-        mockResult.set_control_plane_endpoint("cp.logbroker-federation:2135");
-        mockResult.set_self_location("fancy_datacenter");
-        auto c1 = mockResult.add_federation_databases();
-        c1->set_name("dc1");
-        c1->set_path("/Root");
-        c1->set_id("account-dc1");
-        c1->set_endpoint("localhost:" + ToString(fdsMock.Port));
-        c1->set_location("dc1");
-        c1->set_status(::Ydb::FederationDiscovery::DatabaseInfo::Status::DatabaseInfo_Status_AVAILABLE);
-        c1->set_weight(1000);
-        auto c2 = mockResult.add_federation_databases();
-        c2->set_name("dc2");
-        c2->set_path("/Root");
-        c2->set_id("account-dc2");
-        c2->set_endpoint("localhost:" + ToString(fdsMock.Port));
-        c2->set_location("dc2");
-        c2->set_status(::Ydb::FederationDiscovery::DatabaseInfo::Status::DatabaseInfo_Status_UNAVAILABLE);
-        c2->set_weight(500);
-        op->mutable_result()->PackFrom(mockResult);
         auto fdsRequest = fdsMock.WaitNextPendingRequest();
-        fdsRequest.Result.SetValue({std::move(response), grpc::Status::OK});
+        fdsRequest.Result.SetValue(fdsMock.ComposeOkResultWithUnavailableDatabase(2));
 
-        Cerr << "=== Session was created, waiting for retries" << Endl;
-        retryPolicy->WaitForRetriesSync(3);
-
-        Cerr << "=== In the next federation discovery response dc2 will be available" << Endl;
-        // fdsMock.PreparedResponse.Clear();
-        // std::optional<TFederationDiscoveryServiceMock::TManualRequest> fdsRequest;
-        fdsRequest = fdsMock.WaitNextPendingRequest();
-        fdsRequest.Result.SetValue(fdsMock.ComposeOkResultAvailableDatabases());
-
-        Cerr << "=== Waiting for repair" << Endl;
-        retryPolicy->WaitForRepairSync();
-
-        Cerr << "=== Closing the session" << Endl;
-        writer->Close(TDuration::MilliSeconds(10));
+        writer->Write(GetToken(writer), NTopic::TWriteMessage("hello"));
+        auto flushed = writer->Flush();
+        UNIT_ASSERT_C(flushed.Wait(TDuration::Seconds(30)), "Write to an available database timed out");
+        UNIT_ASSERT(flushed.GetValue());
+        writer->Close(TDuration::Seconds(5));
     }
 
     Y_UNIT_TEST(WriteSessionNoAvailableDatabase) {
-        // Create a federated write session with NoRetryPolicy, PreferredDatabase set and AllowFallback=false.
-        // Make federation discovery service to respond with an UNAVAILABLE status for the preferred database.
-        // It makes the write session to close itself.
+        // With retries disabled, the session closes when all databases are unavailable.
 
         auto setup = std::make_shared<NPersQueue::NTests::TPersQueueYdbSdkTestSetup>(
             TEST_CASE_NAME, false, ::NPersQueue::TTestServer::LOGGED_SERVICES, NActors::NLog::PRI_DEBUG, 2);
@@ -1141,15 +1113,6 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         }
 
         WriteSession->Close();
-    }
-
-    NTopic::TContinuationToken GetToken(std::shared_ptr<NTopic::IWriteSession> writer) {
-        auto e = writer->GetEvent(true);
-        UNIT_ASSERT(e.has_value());
-        Cerr << ">>> Got event: " << DebugString(*e) << Endl;
-        auto* readyToAcceptEvent = std::get_if<NYdb::NTopic::TWriteSessionEvent::TReadyToAcceptEvent>(&*e);
-        UNIT_ASSERT(readyToAcceptEvent);
-        return std::move(readyToAcceptEvent->ContinuationToken);
     }
 
     Y_UNIT_TEST(WriteSessionSwitchDatabases) {
@@ -1326,14 +1289,6 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
         dbInfos.push_back(db);
     }
 
-    void EnableDatabase(std::vector<std::shared_ptr<TDbInfo>>& dbInfos, int id) {
-        dbInfos[id - 1]->set_status(Ydb::FederationDiscovery::DatabaseInfo_Status_AVAILABLE);
-    }
-
-    void DisableDatabase(std::vector<std::shared_ptr<TDbInfo>>& dbInfos, int id) {
-        dbInfos[id - 1]->set_status(Ydb::FederationDiscovery::DatabaseInfo_Status_UNAVAILABLE);
-    }
-
     Y_UNIT_TEST(SelectDatabaseByHash) {
         std::vector<std::shared_ptr<TDbInfo>> dbInfos;
         using Settings = TFederatedWriteSessionSettings;
@@ -1364,136 +1319,49 @@ Y_UNIT_TEST_SUITE(BasicUsage) {
 
     Y_UNIT_TEST(SelectDatabase) {
         std::vector<std::shared_ptr<TDbInfo>> dbInfos;
-        for (int i = 1; i < 11; ++i) {
-            AddDatabase(dbInfos, i, 1000);
-        }
+        AddDatabase(dbInfos, 1, 0);
+        AddDatabase(dbInfos, 2, 100);
 
         using Settings = TFederatedWriteSessionSettings;
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | not found       | -           | any           | NOT_FOUND   |
-            */
-            for (bool allow : {false, true}) {
-                auto settings = Settings().PreferredDatabase("db0").AllowFallback(allow);
+        for (bool allow : {false, true}) {
+            auto settings = Settings().AllowFallback(allow);
+            {
+                auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "");
+                UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
+                UNIT_ASSERT_EQUAL(db, dbInfos[1]);
+            }
+            {
                 auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-                UNIT_ASSERT(!db);
+                UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
+                UNIT_ASSERT_EQUAL(db, dbInfos[0]);
+            }
+            {
+                auto [db, status] = SelectDatabaseImpl(settings.PreferredDatabase("db0"), dbInfos, "dc1");
                 UNIT_ASSERT_EQUAL(status, EStatus::NOT_FOUND);
+                UNIT_ASSERT(!db);
+            }
+            {
+                auto [db, status] = SelectDatabaseImpl(settings.PreferredDatabase("db1"), dbInfos, "dc2");
+                UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
+                UNIT_ASSERT_EQUAL(db, dbInfos[0]);
             }
         }
 
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | available       | -           | any           | preferred   |
-            */
-            for (bool allow : {false, true}) {
-                auto settings = Settings().PreferredDatabase("db8").AllowFallback(allow);
+        dbInfos[0]->set_status(Ydb::FederationDiscovery::DatabaseInfo_Status_UNAVAILABLE);
+        for (bool allow : {false, true}) {
+            auto settings = Settings().AllowFallback(allow);
+            {
                 auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-                UNIT_ASSERT(db);
-                UNIT_ASSERT_EQUAL(db->id(), "8");
+                UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
+                UNIT_ASSERT_EQUAL(db, dbInfos[1]);
             }
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | unavailable     | -           | false         | UNAVAILABLE |
-            */
-            DisableDatabase(dbInfos, 8);
-            auto settings = Settings().PreferredDatabase("db8").AllowFallback(false);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-            UNIT_ASSERT(!db);
-            UNIT_ASSERT_EQUAL(status, EStatus::UNAVAILABLE);
-            EnableDatabase(dbInfos, 8);
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | set         | unavailable     | -           | true          | by hash     |
-            */
-            DisableDatabase(dbInfos, 8);
-            auto settings = Settings().PreferredDatabase("db8").AllowFallback(true);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-            UNIT_ASSERT(db);
-            UNIT_ASSERT_UNEQUAL(db->id(), "8");
-            UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
-            EnableDatabase(dbInfos, 8);
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | not found   | false         | NOT_FOUND   |
-            */
-            auto settings = Settings().AllowFallback(false);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc0");
-            UNIT_ASSERT(!db);
-            UNIT_ASSERT_EQUAL(status, EStatus::NOT_FOUND);
-        }
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | not found   | true          | by hash     |
-            */
-            auto settings = Settings().AllowFallback(true);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc0");
-            UNIT_ASSERT(db);
-            UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | available   | any           | local       |
-            */
-            for (bool allow : {false, true}) {
-                auto settings = Settings().AllowFallback(allow);
-                auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-                UNIT_ASSERT(db);
-                UNIT_ASSERT_EQUAL(db->id(), "1");
+            {
+                auto [db, status] = SelectDatabaseImpl(settings.PreferredDatabase("db1"), dbInfos, "dc1");
+                UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
+                UNIT_ASSERT_EQUAL(db, dbInfos[1]);
             }
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | unavailable | false         | UNAVAILABLE |
-            */
-            DisableDatabase(dbInfos, 1);
-            auto settings = Settings().AllowFallback(false);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-            UNIT_ASSERT(!db);
-            UNIT_ASSERT_EQUAL(status, EStatus::UNAVAILABLE);
-            EnableDatabase(dbInfos, 1);
-        }
-
-        {
-            /*
-            | PreferredDb | Preferred state | Local state | AllowFallback | Return      |
-            |-------------+-----------------+-------------+---------------+-------------|
-            | unset       | -               | unavailable | true          | by hash     |
-            */
-            DisableDatabase(dbInfos, 1);
-            auto settings = Settings().AllowFallback(true);
-            auto [db, status] = SelectDatabaseImpl(settings, dbInfos, "dc1");
-            UNIT_ASSERT(db);
-            UNIT_ASSERT_UNEQUAL(db->id(), "1");
-            UNIT_ASSERT_EQUAL(status, EStatus::SUCCESS);
-            EnableDatabase(dbInfos, 1);
         }
     }
-
 }
 
 }

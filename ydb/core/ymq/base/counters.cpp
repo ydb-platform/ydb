@@ -25,6 +25,7 @@ static const TString QUEUE_LABEL = "queue";
 extern const TString TOTAL_COUNTER_LABEL = "total";
 static const TString QUERY_TYPE = "query_type";
 static const TString STATUS_CODE = "status_code";
+static constexpr bool ResetDerivativeOnly = true; // gauges hold the contributions of their writers (serving node, topic read balancer)
 
 static const NMonitoring::TBucketBounds FastActionsDurationBucketsMs = {
     5,
@@ -225,15 +226,13 @@ static const auto QueryTypeCountersDescriptor =
 static_assert(AbsDiffLessThanCounter(QueryTypeCountersDescriptor.SizeOfCounters(), sizeof(TQueryTypeCounters)));
 
 static const auto TransactionCountersDescriptor =
-    TMemberCountersDescriptor(&TTransactionCounters::CompileQueryCount,
-                              &TTransactionCounters::TransactionsCount,
+    TMemberCountersDescriptor(&TTransactionCounters::TransactionsCount,
                               &TTransactionCounters::TransactionsInfly,
                               &TTransactionCounters::TransactionRetryTimeouts,
                               &TTransactionCounters::TransactionRetries,
                               &TTransactionCounters::TransactionsFailed);
 
 static_assert(AbsDiffLessThanCounter(TransactionCountersDescriptor.SizeOfCounters() +
-                                     SizeOfMember<decltype(&TTransactionCounters::AllocPoolCounters)> +
                                      SizeOfMember<decltype(&TTransactionCounters::AggregatedParent)> +
                                      SizeOfMember<decltype(&TTransactionCounters::QueryTypeCounters)>,
                                      sizeof(TTransactionCounters)));
@@ -261,27 +260,6 @@ static const auto QueueDetailedCountersDescriptor =
 static_assert(AbsDiffLessThanCounter(QueueDetailedCountersDescriptor.SizeOfCounters() +
                                      SizeOfMember<decltype(&TQueueCounters::TDetailedCounters::TransactionCounters)>,
                                      sizeof(TQueueCounters::TDetailedCounters)));
-
-static const auto QueueCountersDescriptor =
-    TMemberCountersDescriptor(&TQueueCounters::RequestTimeouts,
-                              &TQueueCounters::RequestsThrottled,
-                              &TQueueCounters::QueueMasterStartProblems,
-                              &TQueueCounters::QueueLeaderStartProblems,
-                              &TQueueCounters::MessagesPurged,
-                              &TQueueCounters::MessageReceiveAttempts,
-                              &TQueueCounters::ClientMessageProcessing_Duration,
-                              &TQueueCounters::MessageReside_Duration,
-                              &TQueueCounters::DeleteMessage_Count,
-                              &TQueueCounters::ReceiveMessage_EmptyCount,
-                              &TQueueCounters::ReceiveMessage_Count,
-                              &TQueueCounters::ReceiveMessage_BytesRead,
-                              &TQueueCounters::MessagesMovedToDLQ,
-                              &TQueueCounters::SendMessage_DeduplicationCount,
-                              &TQueueCounters::SendMessage_Count,
-                              &TQueueCounters::SendMessage_BytesWritten,
-                              //&TQueueCounters::OldestMessageAgeSeconds, // not aggregated
-                              &TQueueCounters::MessagesCount,
-                              &TQueueCounters::InflyMessagesCount);
 
 static const auto HttpActionCountersDescriptor =
     TMemberCountersDescriptor(&THttpActionCounters::Requests);
@@ -450,10 +428,7 @@ void TQueryTypeCounters::SetAggregatedParent(TQueryTypeCounters* parent) {
     QueryTypeCountersDescriptor.SetAggregatedParent(this, parent);
 }
 
-void TTransactionCounters::Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& rootCounters,
-        std::shared_ptr<TAlignedPagePoolCounters> poolCounters, bool forQueue) {
-    AllocPoolCounters = std::move(poolCounters);
-
+void TTransactionCounters::Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& rootCounters, bool forQueue) {
     const ELifetime lifetime = forQueue ? ELifetime::Expiring : ELifetime::Persistent;
 
     auto transactionsByType = rootCounters->GetSubgroup(DEFAULT_COUNTER_NAME, "TransactionsByType");
@@ -466,7 +441,6 @@ void TTransactionCounters::Init(const TIntrusivePtr<::NMonitoring::TDynamicCount
         QueryTypeCounters[i].TransactionDuration.Init(transactionsDurationByType, lifetime, DurationBucketsMs, QUERY_TYPE, typeStr, ELaziness::OnDemand);
     }
 
-    INIT_COUNTER(rootCounters, CompileQueryCount, lifetime, EValueType::Derivative, ELaziness::OnDemand);
     INIT_COUNTER(rootCounters, TransactionsCount, lifetime, EValueType::Derivative, ELaziness::OnDemand);
     INIT_COUNTER(rootCounters, TransactionsInfly, lifetime, EValueType::Absolute, ELaziness::OnDemand);
     INIT_COUNTER(rootCounters, TransactionRetryTimeouts, lifetime, EValueType::Derivative, ELaziness::OnDemand);
@@ -516,49 +490,6 @@ void TAPIStatusesCounters::SetAggregatedParent(TAPIStatusesCounters* parent) {
     UnknownCounter.SetAggregatedParent(parent ? &parent->UnknownCounter : nullptr);
 }
 
-TFolderCounters::TFolderCounters(const TUserCounters* userCounters, const TString& folderId, bool insertCounters)
-    : UserCounters(userCounters->UserCounters)
-    , FolderId(folderId)
-{
-    if (insertCounters) {
-        FolderCounters = GetFolderCounters(UserCounters, folderId);
-    } else {
-        FolderCounters = {new ::NMonitoring::TDynamicCounters(), new ::NMonitoring::TDynamicCounters()};
-    }
-    //InitCounters();
-}
-
-void TFolderCounters::InitCounters() {
-    if (Inited) {
-        return;
-    }
-    Inited = true;
-
-    InsertCounters();
-    if (UserCounters.YmqCounters) {
-        total_count.Init(
-            FolderCounters.YmqCounters, ELifetime::Expiring, EValueType::Absolute, DEFAULT_YMQ_COUNTER_NAME,
-            "queue.total_count",
-            ELaziness::OnStart
-        );
-    }
-}
-
-
-void TFolderCounters::InsertCounters() {
-
-    if (UserCounters.Defined()) {
-        if (!UserCounters.SqsCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.SqsCounters->ResetCounters();
-            UserCounters.SqsCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.SqsCounters);
-        }
-        if (UserCounters.YmqCounters && !UserCounters.YmqCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.YmqCounters->ResetCounters();
-            UserCounters.YmqCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.YmqCounters);
-        }
-    }
-}
-
 TQueueCounters::TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
                                const TIntrusivePtrCntrCouple& rootCounters,
                                const TUserCounters* userCounters,
@@ -573,7 +504,6 @@ TQueueCounters::TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
     , QueueName(queueName)
     , AggregatedCounters(aggregated)
     , UserShowDetailedCountersDeadline(userCounters->ShowDetailedCountersDeadline)
-    , AllocPoolCounters(userCounters->DetailedCounters.TransactionCounters->AllocPoolCounters)
 {
     if (insertCounters) {
         QueueCounters = GetQueueCounters(FolderCounters.Defined() ? FolderCounters : UserCounters, queueName);
@@ -583,7 +513,12 @@ TQueueCounters::TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
     InitCounters();
 }
 
-void TQueueCounters::InitCounters(bool forLeaderNode) {
+void TQueueCounters::InitCounters(bool forServingNode) {
+    if (AggregatedCounters) {
+        DetailedCounters.Init(QueueCounters.SqsCounters, forServingNode);
+        return;
+    }
+
     if (!RequestTimeouts) {
         INIT_COUNTERS_COUPLE(
                 QueueCounters,
@@ -594,11 +529,9 @@ void TQueueCounters::InitCounters(bool forLeaderNode) {
     }
 
 
-    if (forLeaderNode) {
+    if (forServingNode) {
         INIT_COUNTER(QueueCounters.SqsCounters, RequestsThrottled, ELifetime::Expiring, EValueType::Derivative, ELaziness::OnStart);
 
-        INIT_COUNTER(QueueCounters.SqsCounters, QueueMasterStartProblems, ELifetime::Persistent, EValueType::Derivative, ELaziness::OnStart);
-        INIT_COUNTER(QueueCounters.SqsCounters, QueueLeaderStartProblems, ELifetime::Persistent, EValueType::Derivative, ELaziness::OnStart);
 
         INIT_COUNTERS_COUPLE(
                 QueueCounters,
@@ -695,32 +628,31 @@ void TQueueCounters::InitCounters(bool forLeaderNode) {
 
     for (EAction action = static_cast<EAction>(EAction::Unknown + 1); action < EAction::ActionsArraySize; action = static_cast<EAction>(action + 1)) {
         if (IsActionForQueue(action)) {
-            if (forLeaderNode && IsProxyAction(action) || !forLeaderNode && !IsProxyAction(action)) {
-                SqsActionCounters[action].Init(*Cfg, QueueCounters.SqsCounters, action, forLeaderNode ? ELifetime::Expiring : ELifetime::Persistent);
+            if (forServingNode && IsActionWithExistingQueue(action) || !forServingNode && !IsActionWithExistingQueue(action)) {
+                SqsActionCounters[action].Init(*Cfg, QueueCounters.SqsCounters, action, forServingNode ? ELifetime::Expiring : ELifetime::Persistent);
             }
         }
         if (IsActionForQueueYMQ(action) && QueueCounters.YmqCounters && !AggregatedCounters) {
-            if (forLeaderNode && IsProxyAction(action) || !forLeaderNode && !IsProxyAction(action)) {
+            if (forServingNode && IsActionWithExistingQueue(action) || !forServingNode && !IsActionWithExistingQueue(action)) {
                 YmqActionCounters[action].Init(
                         *Cfg, QueueCounters.YmqCounters, action, METHOD_LABLE, ACTION_CNTR_PREFIX,
-                        forLeaderNode ? ELifetime::Expiring : ELifetime::Persistent
+                        forServingNode ? ELifetime::Expiring : ELifetime::Persistent
                 );
             }
         }
     }
 
-    DetailedCounters.Init(QueueCounters.SqsCounters, AllocPoolCounters, forLeaderNode);
+    DetailedCounters.Init(QueueCounters.SqsCounters, forServingNode);
 }
 
-void TQueueCounters::TDetailedCounters::Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters,
-        const std::shared_ptr<TAlignedPagePoolCounters>& allocPoolCounters, bool forLeaderNode) {
+void TQueueCounters::TDetailedCounters::Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters, bool forServingNode) {
     if (!GetConfiguration_Duration) {
         INIT_HISTOGRAM_COUNTER(queueCounters, GetConfiguration_Duration, ELifetime::Expiring, DurationBucketsMs, ELaziness::OnDemand);
     }
 
-    if (forLeaderNode) {
+    if (forServingNode) {
         TransactionCounters = new TTransactionCounters();
-        TransactionCounters->Init(queueCounters, allocPoolCounters, true);
+        TransactionCounters->Init(queueCounters, true);
 
         INIT_COUNTER(queueCounters, ReceiveMessage_KeysInvalidated, ELifetime::Expiring, EValueType::Derivative, ELaziness::OnDemand);
 
@@ -738,14 +670,14 @@ void TQueueCounters::TDetailedCounters::SetAggregatedParent(TQueueCounters::TDet
 void TQueueCounters::InsertCounters() {
     auto insert = [&](auto& parent) {
         if (!parent.SqsCounters->FindSubgroup(QUEUE_LABEL, QueueName)) {
-            QueueCounters.SqsCounters->ResetCounters();
+            QueueCounters.SqsCounters->ResetCounters(ResetDerivativeOnly);
             parent.SqsCounters->RegisterSubgroup(QUEUE_LABEL, QueueName, QueueCounters.SqsCounters);
         } else {
             parent.SqsCounters->GetSubgroup(QUEUE_LABEL, QueueName)->GetNamedCounter("sensor", "RequestTimeouts", true);
         }
         if (parent.YmqCounters) {
             if (!parent.YmqCounters->FindSubgroup(QUEUE_LABEL, QueueName)) {
-                QueueCounters.YmqCounters->ResetCounters();
+                QueueCounters.YmqCounters->ResetCounters(ResetDerivativeOnly);
                 parent.YmqCounters->RegisterSubgroup(QUEUE_LABEL, QueueName, QueueCounters.YmqCounters);
             } else if (!AggregatedCounters) {
                 parent.YmqCounters->GetSubgroup(QUEUE_LABEL, QueueName)->GetExpiringNamedCounter(
@@ -761,13 +693,10 @@ void TQueueCounters::InsertCounters() {
     }
 }
 
+// Per-queue counters are aggregated by the metrics collection side, so only detailed counters are linked to the queue=total parent.
 void TQueueCounters::SetAggregatedParent(const TIntrusivePtr<TQueueCounters>& parent) {
     AggregatedParent = parent;
-    QueueCountersDescriptor.SetAggregatedParent(this, parent.Get());
     DetailedCounters.SetAggregatedParent(parent ? &parent->DetailedCounters : nullptr);
-    for (size_t i = 0; i < EAction::ActionsArraySize; ++i) {
-        SqsActionCounters[i].SetAggregatedParent(parent ? &parent->SqsActionCounters[i] : nullptr);
-    }
 }
 
 void TQueueCounters::RemoveCounters() {
@@ -777,9 +706,9 @@ void TQueueCounters::RemoveCounters() {
         couple.YmqCounters->RemoveSubgroup(QUEUE_LABEL, QueueName);
 }
 
-TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForLeaderNode() {
+TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForServingNode() {
     TIntrusivePtr<TQueueCounters> counters = new TQueueCounters(*this);
-    counters->NotLeaderNodeCounters = this;
+    counters->NotServingNodeCounters = this;
     counters->InitCounters(true);
     if (AggregatedParent) {
         counters->SetAggregatedParent(AggregatedParent);
@@ -787,11 +716,11 @@ TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForLeaderNode() {
     return counters;
 }
 
-TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForNotLeaderNode() {
-    return NotLeaderNodeCounters;
+TIntrusivePtr<TQueueCounters> TQueueCounters::GetCountersForNotServingNode() {
+    return NotServingNodeCounters;
 }
 
-void TUserCounters::InitCounters(const TString& userName, const std::shared_ptr<TAlignedPagePoolCounters>& allocPoolCounters) {
+void TUserCounters::InitCounters(const TString& userName) {
     UserCounters = GetUserCounters(SqsCoreCounters, userName);
 
     INIT_COUNTER(UserCounters.SqsCounters, RequestTimeouts, ELifetime::Persistent, EValueType::Derivative, Lazy(*Cfg));
@@ -810,9 +739,9 @@ void TUserCounters::InitCounters(const TString& userName, const std::shared_ptr<
     }
 
     // ToDo. Errors codes here. Will probably need this in Ymq counters further
-    DetailedCounters.Init(UserCounters, allocPoolCounters, *Cfg);
+    DetailedCounters.Init(UserCounters, *Cfg);
 
-    AggregatedQueueCounters = CreateQueueCountersImpl(TOTAL_COUNTER_LABEL, Cfg->GetYandexCloudMode() ? TOTAL_COUNTER_LABEL : TString(), true, true)->GetCountersForLeaderNode();
+    AggregatedQueueCounters = CreateQueueCountersImpl(TOTAL_COUNTER_LABEL, Cfg->GetYandexCloudMode() ? TOTAL_COUNTER_LABEL : TString(), true, true)->GetCountersForServingNode();
 
     if (AggregatedParent) {
         AggregatedQueueCounters->SetAggregatedParent(AggregatedParent->AggregatedQueueCounters);
@@ -824,10 +753,9 @@ void TUserCounters::InitCounters(const TString& userName, const std::shared_ptr<
     }
 }
 
-void TUserCounters::TDetailedCounters::Init(const TIntrusivePtrCntrCouple& userCounters,
-        const std::shared_ptr<TAlignedPagePoolCounters>& allocPoolCounters, const NKikimrConfig::TSqsConfig& cfg) {
+void TUserCounters::TDetailedCounters::Init(const TIntrusivePtrCntrCouple& userCounters, const NKikimrConfig::TSqsConfig& cfg) {
     TransactionCounters = new TTransactionCounters();
-    TransactionCounters->Init(GetAggregatedCountersFromUserCounters(userCounters, cfg), allocPoolCounters, false);
+    TransactionCounters->Init(GetAggregatedCountersFromUserCounters(userCounters, cfg), false);
 
     APIStatuses.Init(userCounters.SqsCounters);
 
@@ -841,10 +769,6 @@ void TUserCounters::TDetailedCounters::Init(const TIntrusivePtrCntrCouple& userC
 void TUserCounters::TDetailedCounters::SetAggregatedParent(TUserCounters::TDetailedCounters* parent) {
     TransactionCounters->SetAggregatedParent(parent ? parent->TransactionCounters : nullptr);
     UserDetailedCountersDescriptor.SetAggregatedParent(this, parent);
-}
-
-TIntrusivePtr<TFolderCounters> TUserCounters::CreateFolderCounters(const TString& folderId, bool insertCounters) {
-    return new TFolderCounters(this, folderId, insertCounters);
 }
 
 TIntrusivePtr<TQueueCounters> TUserCounters::CreateQueueCounters(const TString& queueName, const TString& folderId, bool insertCounters) {
@@ -870,11 +794,11 @@ void TUserCounters::DisableCounters(bool disable) {
             SqsCoreCounters.YmqCounters->RemoveSubgroup(CLOUD_LABEL, UserName);
     } else {
         if (!SqsCoreCounters.SqsCounters->FindSubgroup(USER_LABEL, UserName)) {
-            UserCounters.SqsCounters->ResetCounters();
+            UserCounters.SqsCounters->ResetCounters(ResetDerivativeOnly);
             SqsCoreCounters.SqsCounters->RegisterSubgroup(USER_LABEL, UserName, UserCounters.SqsCounters);
         }
         if (SqsCoreCounters.YmqCounters && !SqsCoreCounters.YmqCounters->FindSubgroup(CLOUD_LABEL, UserName)) {
-            UserCounters.YmqCounters->ResetCounters();
+            UserCounters.YmqCounters->ResetCounters(ResetDerivativeOnly);
             SqsCoreCounters.YmqCounters->RegisterSubgroup(CLOUD_LABEL, UserName, UserCounters.YmqCounters);
         }
     }
@@ -1024,12 +948,7 @@ void TMonitoringCounters::InitCounters() {
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesDone, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesRows, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesErrors, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
-
-
-    INIT_COUNTER(MonitoringCounters, LocalLeaderStartInflight, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
-    INIT_COUNTER(MonitoringCounters, LocalLeaderStartQueue, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
-
-    INIT_HISTOGRAM_COUNTER(MonitoringCounters, LocalLeaderStartAwaitMs, ELifetime::Expiring, DurationBucketsMs, ELaziness::OnDemand);
+    INIT_COUNTER(MonitoringCounters, QueueQuotaLocalLimitSwitches, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
 }
 
 } // namespace NKikimr::NSQS

@@ -2,9 +2,9 @@
 
 LIBRARY()
 
-VERSION(3.13.15)
+VERSION(3.13.18)
 
-ORIGINAL_SOURCE(https://github.com/python/cpython/archive/v3.13.15.tar.gz)
+ORIGINAL_SOURCE(https://github.com/python/cpython/archive/v3.13.18.tar.gz)
 
 LICENSE(Python-2.0)
 
@@ -178,6 +178,7 @@ SRCS(
     Modules/_testlimitedcapi/pyos.c
     Modules/_testlimitedcapi/run.c
     Modules/_testlimitedcapi/set.c
+    Modules/_testlimitedcapi/slice.c
     Modules/_testlimitedcapi/sys.c
     Modules/_testlimitedcapi/tuple.c
     Modules/_testlimitedcapi/unicode.c

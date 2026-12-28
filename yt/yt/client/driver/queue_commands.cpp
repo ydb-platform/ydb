@@ -183,16 +183,17 @@ void TPullQueueCommand::DoExecute(ICommandContextPtr context)
 
     ProduceResponseParameters(context, [&] (IYsonConsumer* consumer) {
         BuildYsonMapFragmentFluently(consumer)
-            .Item("start_offset").Value(result.Rowset->GetStartOffset());
+            .Item("start_offset").Value(result.Rowset->GetStartOffset())
+            .OptionalItem("response_size_limit_reached", result.ResponseSizeLimitReached);
     });
 
     auto format = context->GetOutputFormat();
     auto output = context->Request().OutputStream;
     auto writer = CreateSchemafulWriterForFormat(format, result.Rowset->GetSchema(), output);
 
-    Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-
-    WaitFor(writer->Close())
+    WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+        .ThrowOnError();
+    WaitForFast(writer->Close())
         .ThrowOnError();
 }
 
@@ -264,16 +265,17 @@ void TPullQueueConsumerCommand::DoExecute(ICommandContextPtr context)
 
     ProduceResponseParameters(context, [&] (IYsonConsumer* consumer) {
         BuildYsonMapFragmentFluently(consumer)
-            .Item("start_offset").Value(result.Rowset->GetStartOffset());
+            .Item("start_offset").Value(result.Rowset->GetStartOffset())
+            .OptionalItem("response_size_limit_reached", result.ResponseSizeLimitReached);
     });
 
     auto format = context->GetOutputFormat();
     auto output = context->Request().OutputStream;
     auto writer = CreateSchemafulWriterForFormat(format, result.Rowset->GetSchema(), output);
 
-    Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-
-    WaitFor(writer->Close())
+    WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+        .ThrowOnError();
+    WaitForFast(writer->Close())
         .ThrowOnError();
 }
 

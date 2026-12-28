@@ -39,6 +39,29 @@ TExprBase BuildOptionalIf(const TExprBase& predicate, const TExprBase& value, TE
 
 namespace NKikimr::NKqp::NLookupJoinBuilder {
 
+TLookupProjection BuildLookupProjection(const TOpTableLookup& lookup, const TPhysicalNames& names,
+                                        const TInfoUnitRegistry& registry, TExprContext& ctx) {
+    // A lookup join can still use fetched columns in its filter or residual keys.
+    // For ordinary lookups only the columns consumed above the lookup are needed.
+    const auto& liveOut = GetLiveOut(&lookup);
+    TVector<TExprNode::TPtr> columns;
+    TVector<std::pair<TString, TString>> renames;
+    THashSet<TString> fetched;
+    for (const auto id : lookup.GetColumns()) {
+        if (!lookup.IsJoin() && !liveOut.Contains(id)) {
+            continue;
+        }
+        const auto column = registry.Get(id).GetColumnName();
+        if (fetched.insert(column).second) {
+            columns.push_back(ctx.NewAtom(lookup.Pos, column));
+        }
+        if (!lookup.IsJoin()) {
+            renames.emplace_back(column, names.Get(id));
+        }
+    }
+    return {ctx.NewList(lookup.Pos, std::move(columns)), std::move(renames)};
+}
+
 // Translate an upstream IU row to the storage lookup-key contract. Join mode
 // additionally preserves the left payload and optional-prefix behavior.
 TLookupKeysResult BuildLookupKeys(TOpTableLookup& lookup, TExprNode::TPtr inputStage, TExprContext& ctx, const TPhysicalNames& names) {
@@ -48,8 +71,10 @@ TLookupKeysResult BuildLookupKeys(TOpTableLookup& lookup, TExprNode::TPtr inputS
         TVector<std::pair<TString, TString>> columns;
         TVector<const TItemExprType*> types;
         for (const auto& [id, column] : lookup.LookupKeys.Items()) {
+            const auto* keyType = input.GetIUType(id, ctx);
+            Y_ENSURE(keyType, "Lookup key type is not available");
             columns.emplace_back(names.Get(id), column);
-            types.push_back(ctx.MakeType<TItemExprType>(column, input.GetIUType(id, ctx)));
+            types.push_back(ctx.MakeType<TItemExprType>(column, keyType));
         }
         auto stage = NPhysicalConvertionUtils::TransformStageOutput(inputStage, [&](TExprNode::TPtr body) {
             return NPhysicalConvertionUtils::BuildRenameMap(body, columns, ctx);
@@ -214,7 +239,35 @@ TLookupKeysResult BuildLookupKeys(TOpTableLookup& lookup, TExprNode::TPtr inputS
 
     YQL_CLOG(TRACE, CoreDq) << "[NEW RBO Physical lookup join keys] " << KqpExprToPrettyString(TExprBase(newInputStage), ctx);
 
-    return {newInputStage, NYql::ExpandType(pos, *keysType, ctx)};
+    return {newInputStage, NYql::ExpandType(pos, *keysType, ctx), ctx.MakeType<TStructExprType>(leftItems)};
+}
+
+TExprNode::TPtr BuildKeysFromInputLookupType(const TOpTableLookup& inputLookup, const TStructExprType* leftRowType,
+                                             const TPhysicalNames& names, const TInfoUnitRegistry& registry, TExprContext& ctx) {
+    Y_ENSURE(inputLookup.IsJoin(), "Keys are taken from a table lookup in join mode only");
+    Y_ENSURE(leftRowType, "Type of the left rows of the input lookup is not available");
+    Y_ENSURE(inputLookup.Type, "Type of the input lookup is not available");
+
+    // The logical type of the input lookup names fetched columns by display name, the stream lookup
+    // returns them by storage name.
+    const auto* tupleType = inputLookup.Type->Cast<TListExprType>()->GetItemType()->Cast<TTupleExprType>();
+    const auto* fetchedRowType = tupleType->GetItems()[1]->Cast<TOptionalExprType>()->GetItemType()->Cast<TStructExprType>();
+    TVector<const TItemExprType*> keyItems;
+    for (const auto id : inputLookup.GetColumns()) {
+        // The logical type of a lookup names its fetched columns by information-unit ID.
+        const auto* type = fetchedRowType->FindItemType(ToString(id));
+        Y_ENSURE(type, "Type of the fetched column " << names.Get(id) << " is not available");
+        keyItems.push_back(ctx.MakeType<TItemExprType>(registry.Get(id).GetColumnName(), type));
+    }
+
+    // Tuple: (left row, lookup key, cookie).
+    const TTypeAnnotationNode::TListType tupleItems{
+        leftRowType,
+        ctx.MakeType<TOptionalExprType>(ctx.MakeType<TStructExprType>(keyItems)),
+        ctx.MakeType<TDataExprType>(EDataSlot::Uint64),
+    };
+    const auto* keysType = ctx.MakeType<TListExprType>(ctx.MakeType<TTupleExprType>(tupleItems));
+    return NYql::ExpandType(inputLookup.Pos, *keysType, ctx);
 }
 
 } // namespace NKikimr::NKqp::NLookupJoinBuilder

@@ -1,0 +1,11 @@
+$apply = ($values) -> {
+    $wide = YQL::ExpandMap(YQL::ToFlow($values), ($item) -> ($item));
+    $filtered = YQL::WideSkipWhile($wide, ($item) -> ($item < 0L));
+    RETURN YQL::Collect(YQL::Discard(YQL::NarrowMap($filtered, ($item) -> ($item))));
+};
+
+SELECT
+    $apply(values) AS value
+FROM
+    Input
+;

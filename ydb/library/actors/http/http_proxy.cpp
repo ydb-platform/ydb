@@ -72,7 +72,7 @@ protected:
         if (handler) {
             Send(event->Forward(handler));
         } else {
-            Send(event->Sender, new TEvHttpProxy::TEvHttpOutgoingResponse(event->Get()->Request->CreateResponseNotFound()));
+            Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingResponse>(event->Get()->Request->CreateResponseNotFound()));
         }
     }
 
@@ -89,7 +89,8 @@ protected:
     template<typename TEventType>
     TAutoPtr<NActors::IEventHandle> Forward(const TActorId& dest, TAutoPtr<NActors::TEventHandle<TEventType>>&& event) {
         auto self(SelfId());
-        return new IEventHandle(dest, event->Sender, event->Release().Release(), event->Flags, event->Cookie, &self, std::move(event->TraceId));
+        const auto flags = event->Flags | IEventHandle::FlagForwardOnNondelivery;
+        return new IEventHandle(dest, event->Sender, event->Release().Release(), flags, event->Cookie, &self, std::move(event->TraceId));
     }
 
     void Handle(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {
@@ -186,7 +187,7 @@ protected:
                         ++pAddr;
                     }
                     if (pAddr == addr.End()) {
-                        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse("Invalid address family resolved"));
+                        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>("Invalid address family resolved"));
                         return;
                     }
                     THttpConfig::SocketAddressType address;
@@ -212,11 +213,11 @@ protected:
                 }
                 catch (const TNetworkResolutionError& e) {
                     if (it != Hosts.end()) {
-                        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(it->first, it->second.Address));
+                        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(it->first, it->second.Address));
                         return;
                     } else {
                         Send(event->Sender,
-                            new TEvHttpProxy::TEvResolveHostResponse(
+                            NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(
                                 TStringBuilder()
                                     << "Resolution failed and no stale cached value has been found to fallback.\n"
                                     << "Resolution error: "
@@ -227,12 +228,12 @@ protected:
                     }
                 }
                 catch (const yexception& e) {
-                    Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(e.what()));
+                    Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(e.what()));
                     return;
                 }
             }
         }
-        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(it->first, it->second.Address));
+        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(it->first, it->second.Address));
     }
 
     void Handle(TEvHttpProxy::TEvReportSensors::TPtr event) {
@@ -242,24 +243,8 @@ protected:
 
         std::shared_ptr<NMonitoring::IMetricFactory> registry = Registry.lock();
         if (registry) {
-            registry->Rate(NMonitoring::MakeLabels(
-                {
-                    {"sensor", "count"},
-                    {"direction", sensors.Direction},
-                    {"peer", sensors.Host},
-                    {"url", url},
-                    {"status", sensors.Status}
-                }))->Inc();
-            registry->HistogramRate(NMonitoring::MakeLabels(
-                {
-                    {"sensor", "time_us"},
-                    {"direction", sensors.Direction},
-                    {"peer", sensors.Host},
-                    {"url", url},
-                    {"status", sensors.Status}
-                }),
-                NMonitoring::ExplicitHistogram({1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000}))->Record(sensors.Time.MicroSeconds());
-            registry->HistogramRate(NMonitoring::MakeLabels(
+            // memOnly: monitoring stores only the aggregates over hosts, not the per-host series.
+            registry->HistogramRateWithOpts(NMonitoring::MakeLabels(
                 {
                     {"sensor", "time_ms"},
                     {"direction", sensors.Direction},
@@ -267,7 +252,7 @@ protected:
                     {"url", url},
                     {"status", sensors.Status}
                 }),
-                NMonitoring::ExplicitHistogram({1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000}))->Record(sensors.Time.MilliSeconds());
+                NMonitoring::ExplicitHistogram({1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 30000, 60000}), {.MemOnly = true})->Record(sensors.Time.MillisecondsFloat());
         }
     }
 
@@ -298,7 +283,7 @@ protected:
 };
 
 TEvHttpProxy::TEvReportSensors* BuildOutgoingRequestSensors(const THttpOutgoingRequestPtr& request, const THttpIncomingResponsePtr& response) {
-    return new TEvHttpProxy::TEvReportSensors(
+    return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(
             "out",
             request->Host,
             request->URL.Before('?'),
@@ -310,9 +295,9 @@ TEvHttpProxy::TEvReportSensors* BuildOutgoingRequestSensors(const THttpOutgoingR
 TEvHttpProxy::TEvReportSensors* BuildIncomingRequestSensors(const THttpIncomingRequestPtr& request, const THttpOutgoingResponsePtr& response) {
     const auto& sensors = response->Sensors;
     if (sensors) {
-        return new TEvHttpProxy::TEvReportSensors(*sensors);
+        return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(*sensors);
     }
-    return new TEvHttpProxy::TEvReportSensors(
+    return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(
             "in",
             request->Host,
             request->URL.Before('?'),

@@ -73,7 +73,9 @@ public:
         TTL,
         Cleanup,
         GC,
-        CleanupSchemas
+        CleanupSchemas,
+        PortionLoading,
+        MoveData
     };
     YDB_ACCESSOR(bool, InterruptionOnLockedTransactions, false);
 
@@ -404,6 +406,10 @@ public:
         Y_UNUSED(tabletId);
     }
 
+    virtual void OnPortionsBatchLoaded(const ui64 tabletId) {
+        Y_UNUSED(tabletId);
+    }
+
     virtual void OnCleanupActors(const ui64 tabletId) {
         Y_UNUSED(tabletId);
     }
@@ -487,6 +493,7 @@ public:
 
         TGuard& operator=(TGuard&& other) {
             std::swap(Controller, other.Controller);
+            return *this;
         }
 
         TController* operator->() {

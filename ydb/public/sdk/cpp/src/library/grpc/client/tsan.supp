@@ -1,0 +1,8 @@
+# gRPC may join its process-global executor and timer threads asynchronously at process exit.
+# https://github.com/ydb-platform/ydb/issues/42195
+# https://github.com/ydb-platform/ydb/issues/48907
+thread:grpc_core::Executor::SetThreading
+thread:grpc_core::Executor::Enqueue
+thread:start_timer_thread_and_unlock
+# Stripped binaries may only expose the caller of the static timer helper.
+thread:grpc_timer_manager_init

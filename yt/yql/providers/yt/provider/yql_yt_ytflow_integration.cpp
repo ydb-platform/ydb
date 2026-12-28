@@ -9,6 +9,8 @@
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yql/essentials/utils/log/log.h>
 
+#include <yt/cpp/mapreduce/interface/config.h>
+
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
 #include <yt/yql/providers/yt/lib/row_spec/yql_row_spec.h>
 #include <yt/yql/providers/ytflow/expr_nodes/yql_ytflow_expr_nodes.h>
@@ -156,6 +158,16 @@ public:
         auto primaryKeySetting = NYql::GetSetting(
             writeTable.Settings().Ref(),
             EYtSettingType::PrimaryKey);
+
+        if (auto producerSetting = NYql::GetSetting(writeTable.Settings().Ref(), EYtSettingType::Producer);
+            producerSetting && (isSortedTable || mode == EYtWriteMode::Replace))
+        {
+            AddIssue(ctx, TIssue(ctx.GetPosition(producerSetting->Pos()), TStringBuilder()
+                << "Setting " << ToString(EYtSettingType::Producer).Quote()
+                << " is supported only for writes into queues"));
+
+            return false;
+        }
 
         if (mode == EYtWriteMode::Replace && !primaryKeySetting) {
             AddIssue(ctx, TIssue(ctx.GetPosition(node.Pos()), TStringBuilder()
@@ -388,6 +400,12 @@ public:
         sourceSettings.SetPath(table.Name().StringValue());
         sourceSettings.SetRowType(NCommon::WriteTypeToYson(rowType));
 
+        if (auto consumerSetting = NYql::GetSetting(
+            table.Settings().Ref(), EYtSettingType::Consumer
+        )) {
+            sourceSettings.SetConsumerPath(TString(consumerSetting->Child(1)->Content()));
+        }
+
         settings.PackFrom(sourceSettings);
     }
 
@@ -451,6 +469,12 @@ public:
             queueSettings.SetDoesExist(doesExist);
             queueSettings.SetTruncate(truncate);
             queueSettings.SetRowType(rowTypeYson);
+
+            if (auto producerSetting = NYql::GetSetting(
+                maybeWriteTable.Cast().Settings().Ref(), EYtSettingType::Producer
+            )) {
+                queueSettings.SetProducerPath(TString(producerSetting->Child(1)->Content()));
+            }
 
             settings.PackFrom(queueSettings);
         }

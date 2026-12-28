@@ -3,6 +3,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/virtual_timestamp.h>
 
+#include <optional>
+
 namespace Ydb {
     class VirtualTimestamp;
     namespace Scheme {
@@ -42,6 +44,7 @@ enum class ESchemeEntryType : i32 {
     RtmrVolume = 5,
     BlockStoreVolume = 6,
     CoordinationNode = 7,
+    SolomonVolume = 8,
     ColumnStore = 12,
     ColumnTable = 13,
     Sequence = 15,
@@ -67,6 +70,8 @@ struct TSchemeEntry {
     bool InterruptInheritance = false;
     uint64_t SizeBytes = 0;
     TVirtualTimestamp CreatedAt;
+    // Schema version of the database; set only for a database
+    std::optional<uint64_t> Version;
 
     TSchemeEntry() = default;
     TSchemeEntry(const ::Ydb::Scheme::Entry& proto);

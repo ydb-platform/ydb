@@ -9,6 +9,8 @@ SRCS(
     yql_job_stats_writer.cpp
     yql_job_user.cpp
     yql_job_user_base.cpp
+    yt_codec_job.cpp
+    yt_codec_job.h
 )
 
 PEERDIR(
@@ -17,6 +19,7 @@ PEERDIR(
     library/cpp/time_provider
     library/cpp/yson/node
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yt/cpp/mapreduce/library/user_job_statistics
     yql/essentials/minikql/comp_nodes
     yql/essentials/public/langver
@@ -28,10 +31,10 @@ PEERDIR(
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/codec
     yql/essentials/providers/common/comp_nodes
-    yql/essentials/providers/common/mkql
     yql/essentials/providers/common/schema/mkql
     yql/essentials/providers/common/schema/parser
     yt/yql/providers/yt/codec
+    yt/yql/providers/yt/codec/format
     yt/yql/providers/yt/common
     yt/yql/providers/yt/comp_nodes
     yt/yql/providers/yt/lib/infer_schema

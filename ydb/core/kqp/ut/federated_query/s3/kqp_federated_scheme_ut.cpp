@@ -1,11 +1,12 @@
 #include "s3_recipe_ut_helpers.h"
 
-#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
-#include <yql/essentials/utils/log/log.h>
+#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <fmt/format.h>
+#include <yql/essentials/utils/log/log.h>
 
 namespace NKikimr::NKqp {
 
@@ -21,7 +22,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         NScripting::TScriptingClient client(kikimr->GetDriver());
         const auto result = client.ExplainYqlScript(R"sql(
             CREATE EXTERNAL TABLE validated_table (data String NOT NULL) WITH (
-                DATA_SOURCE="not_created_yet", LOCATION="missing/", FORMAT="raw", VALIDATE=TRUE
+                DATA_SOURCE="not_created_yet", LOCATION="missing/", FORMAT="raw", VALIDATE="true"
             );
         )sql", NScripting::TExplainYqlRequestSettings().Mode(NScripting::ExplainYqlRequestMode::Plan)).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -34,6 +35,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         UploadObject(bucket, "empty/", "");
         UploadObject(bucket, "nested/child/file.json", TEST_CONTENT);
         UploadObject(bucket, "empty-file", "");
+        UploadObject(bucket, "dataset/year=2026/file.json", TEST_CONTENT);
 
         auto kikimr = NTestUtils::MakeKikimrRunner();
         auto queryClient = kikimr->GetQueryClient();
@@ -53,7 +55,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
         size_t id = 0;
-        auto create = [&](const TString& location, const TString& validation, bool success, const TString& error = "") {
+        auto create = [&](const TString& location, const TString& validation, const TString& error = "") {
             const TString name = TStringBuilder() << "table_" << id++;
             auto result = execute(fmt::format(R"sql(
                 CREATE EXTERNAL TABLE {name} (data String NOT NULL) WITH (
@@ -61,6 +63,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                 );
             )sql", "name"_a = name, "location"_a = location,
                 "validation"_a = validation.empty() ? TString{} : TStringBuilder() << ", VALIDATE=\"" << validation << "\""));
+            const bool success = error.empty();
             UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), success, result.GetIssues().ToString());
             if (!success) {
                 UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), error);
@@ -70,23 +73,38 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         };
 
         for (const TString location : {"/data/file.json", "data/*.json", "data/", "nested/", "empty/", "empty-file", "/"}) {
-            create(location, "true", true);
+            create(location, "true");
         }
         for (const TString location : {"/missing/", "data/missing.json", "data/*.csv", "data/file"}) {
-            create(location, "true", false, "Location does not exist");
+            create(location, "true", "Location does not exist");
         }
-        create("new-output/", "", true);
-        create("new-output/", "false", true);
-        create("/", "yes", false, "VALIDATE must be 'true' or 'false'");
-        create("", "true", false, "Cannot read from empty path");
-        create("data/{", "true", false, "Invalid LOCATION");
+        create("new-output/", "");
+        create("new-output/", "false");
+        create("/", "yes", "VALIDATE must be 'true' or 'false'");
+        create("", "true", "Cannot read from empty path");
+        create("data/{", "true", "Invalid LOCATION");
         // Disabling remote checks must still reject invalid local definitions.
-        create("data/{", "false", false, "invalid wildcard");
+        create("data/{", "false", "invalid wildcard");
+
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE partitioned_table (data String NOT NULL, year Int64 NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="dataset", FORMAT="raw", PARTITIONED_BY="[year]", VALIDATE="true"
+            );
+        )sql");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE duplicate_option (data String NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", VALIDATE="false", validate="true"
+            );
+        )sql");
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Duplicate VALIDATE");
 
         if constexpr (UseQueryService) {
             result = execute(R"sql(
                 CREATE EXTERNAL TABLE IF NOT EXISTS table_0 (data String NOT NULL) WITH (
-                    DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", VALIDATE=TRUE
+                    DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", VALIDATE="true"
                 );
             )sql");
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -99,7 +117,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                 SOURCE_TYPE="ObjectStorage", LOCATION="{}", AUTH_METHOD="NONE"
             );
             CREATE EXTERNAL TABLE empty_bucket_table (data String NOT NULL) WITH (
-                DATA_SOURCE="empty_source", LOCATION="/", FORMAT="raw", VALIDATE=TRUE
+                DATA_SOURCE="empty_source", LOCATION="/", FORMAT="raw", VALIDATE="true"
             );
         )sql", GetBucketLocation(emptyBucket)));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -126,7 +144,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
 
         result = execute(R"sql(
             CREATE EXTERNAL TABLE validated_table (data String NOT NULL) WITH (
-                DATA_SOURCE="source", LOCATION="/", FORMAT="raw", VALIDATE=TRUE
+                DATA_SOURCE="source", LOCATION="/", FORMAT="raw", VALIDATE="true"
             );
         )sql");
         UNIT_ASSERT(!result.IsSuccess());
@@ -140,7 +158,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                 DATA_SOURCE="source", LOCATION="/", FORMAT="raw"
             );
             CREATE EXTERNAL TABLE unchecked_table (data String NOT NULL) WITH (
-                DATA_SOURCE="source", LOCATION="/", FORMAT="raw", validate=false
+                DATA_SOURCE="source", LOCATION="/", FORMAT="raw", validate="false"
             );
         )sql");
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -168,7 +186,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                 AWS_SECRET_ACCESS_KEY_SECRET_PATH="secret_key", AWS_REGION="us-east-1"
             );
             CREATE EXTERNAL TABLE validated_table (data String NOT NULL) WITH (
-                DATA_SOURCE="source", LOCATION="data.json", FORMAT="raw", VALIDATE=TRUE
+                DATA_SOURCE="source", LOCATION="data.json", FORMAT="raw", VALIDATE="true"
             );
         )sql", GetBucketLocation(bucket)));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -177,7 +195,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         result = execute(R"sql(
             CREATE EXTERNAL TABLE missing_secret_table (data String NOT NULL) WITH (
-                DATA_SOURCE="source", LOCATION="data.json", FORMAT="raw", VALIDATE=TRUE
+                DATA_SOURCE="source", LOCATION="data.json", FORMAT="raw", VALIDATE="true"
             );
         )sql");
         UNIT_ASSERT(!result.IsSuccess());
@@ -187,7 +205,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         // Opting out skips credential resolution as well as S3 location checks.
         result = execute(R"sql(
             CREATE EXTERNAL TABLE unchecked_table (data String NOT NULL) WITH (
-                DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", validate=false
+                DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", validate="false"
             );
         )sql");
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -196,11 +214,31 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
             // An existing table must not require another remote check or available secrets.
             result = execute(R"sql(
                 CREATE EXTERNAL TABLE IF NOT EXISTS validated_table (data String NOT NULL) WITH (
-                    DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", VALIDATE=TRUE
+                    DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", VALIDATE="true"
                 );
             )sql");
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
+    }
+
+    Y_UNIT_TEST(ValidateExternalTableUnsupportedAuth) {
+        auto kikimr = NTestUtils::MakeKikimrRunner();
+        auto client = kikimr->GetQueryClient();
+        auto result = client.ExecuteQuery(R"sql(
+            CREATE SECRET password_secret WITH (value="test-password");
+            CREATE EXTERNAL DATA SOURCE pg_source WITH (
+                SOURCE_TYPE="PostgreSQL", LOCATION="localhost:5432", AUTH_METHOD="BASIC",
+                LOGIN="reader", PASSWORD_SECRET_PATH="password_secret", DATABASE_NAME="db"
+            );
+        )sql", TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        result = client.ExecuteQuery(R"sql(
+            CREATE EXTERNAL TABLE unsupported (data String NOT NULL) WITH (
+                DATA_SOURCE="pg_source", LOCATION="missing/", FORMAT="raw", VALIDATE="true"
+            );
+        )sql", TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "only supported for ObjectStorage");
     }
 
     Y_UNIT_TEST(ValidateExternalTableReplacement) {
@@ -216,7 +254,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                 SOURCE_TYPE="ObjectStorage", LOCATION="{}", AUTH_METHOD="NONE"
             );
             CREATE EXTERNAL TABLE validated_table (key Utf8 NOT NULL, value Utf8 NOT NULL) WITH (
-                DATA_SOURCE="source", LOCATION="original.json", FORMAT="json_each_row", VALIDATE=TRUE
+                DATA_SOURCE="source", LOCATION="original.json", FORMAT="json_each_row", VALIDATE="true"
             );
         )sql", GetBucketLocation(bucket)), TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -224,7 +262,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         auto replace = [&](const TString& location) {
             return client.ExecuteQuery(fmt::format(R"sql(
                 CREATE OR REPLACE EXTERNAL TABLE validated_table (key Utf8 NOT NULL, value Utf8 NOT NULL) WITH (
-                    DATA_SOURCE="source", LOCATION="{}", FORMAT="json_each_row", VALIDATE=TRUE
+                    DATA_SOURCE="source", LOCATION="{}", FORMAT="json_each_row", VALIDATE="true"
                 );
             )sql", location), TTxControl::NoTx()).GetValueSync();
         };
@@ -257,8 +295,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         auto queryClient = kikimr->GetQueryClient();
 
         auto logSql = [](const TString& sql, bool expectSuccess) {
-            Cerr << "Execute sql in test (expect " << (expectSuccess ? "success" : "fail") << "):\n"
-                 << sql << Endl;
+            Cerr << "Execute sql in test (expect " << (expectSuccess ? "success" : "fail") << "):\n" << sql << Endl;
         };
 
         auto checkCreate = [&](bool expectSuccess, EEx exMode, int nameSuffix) {
@@ -279,15 +316,10 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                     LOCATION="obj",
                     FORMAT="json_each_row"
                 );
-                )sql",
-                "location"_a = GetBucketLocation("CreateExternalDataSourceBucket"),
-                "name_suffix"_a = nameSuffix,
-                "if_not_exists"_a = ifNotExistsStatement
-            );
+                )sql", "location"_a = GetBucketLocation("CreateExternalDataSourceBucket"), "name_suffix"_a = nameSuffix,
+                "if_not_exists"_a = ifNotExistsStatement);
             logSql(sql, expectSuccess);
-            auto result = queryClient.ExecuteQuery(
-                sql,
-                TTxControl::NoTx()).GetValueSync();
+            auto result = queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
 
             if (expectSuccess) {
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -300,13 +332,9 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
             // Check that we can use created external table
             const TString sql = fmt::format(R"sql(
                 SELECT * FROM test_table_{name_suffix};
-                )sql",
-                "name_suffix"_a = nameSuffix
-            );
+                )sql", "name_suffix"_a = nameSuffix);
             logSql(sql, expectSuccess);
-            auto result = queryClient.ExecuteQuery(
-                sql,
-                TTxControl::BeginTx().CommitTx()).GetValueSync();
+            auto result = queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).GetValueSync();
 
             if (expectSuccess) {
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -323,15 +351,9 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
             const TString sql = fmt::format(R"sql(
                 DROP EXTERNAL TABLE {if_exists} test_table_{name_suffix};
                 DROP EXTERNAL DATA SOURCE {if_exists} test_data_source_{name_suffix};
-                )sql",
-                "name_suffix"_a = nameSuffix,
-                "if_exists"_a = ifExistsStatement,
-                "name_suffix"_a = nameSuffix
-            );
+                )sql", "name_suffix"_a = nameSuffix, "if_exists"_a = ifExistsStatement, "name_suffix"_a = nameSuffix);
             logSql(sql, expectSuccess);
-            auto result = queryClient.ExecuteQuery(
-                sql,
-                TTxControl::NoTx()).GetValueSync();
+            auto result = queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
 
             if (expectSuccess) {
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -345,14 +367,14 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         checkTableExists(true, 0);
 
         // create already existing table
-        checkCreate(false, EEx::Empty, 0); // already
+        checkCreate(false, EEx::Empty, 0);   // already
         checkCreate(true, EEx::IfNotExists, 0);
         checkTableExists(true, 0);
 
         // usual drop
         checkDrop(true, EEx::Empty, 0);
         checkTableExists(false, 0);
-        checkDrop(false, EEx::Empty, 0); // no such table
+        checkDrop(false, EEx::Empty, 0);   // no such table
 
         // drop if exists
         checkDrop(true, EEx::IfExists, 0);
@@ -362,12 +384,12 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         checkDrop(false, EEx::Empty, 0);
 
         // create with if not exists
-        checkCreate(true, EEx::IfNotExists, 1); // real creation
+        checkCreate(true, EEx::IfNotExists, 1);   // real creation
         checkTableExists(true, 1);
         checkCreate(true, EEx::IfNotExists, 1);
 
         // drop if exists
-        checkDrop(true, EEx::IfExists, 1); // real drop
+        checkDrop(true, EEx::IfExists, 1);   // real drop
         checkTableExists(false, 1);
         checkDrop(true, EEx::IfExists, 1);
     }
@@ -380,17 +402,20 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
         {
             const TString sql = TStringBuilder() << R"(
                 CREATE SECRET mysasignature WITH (value = "mysasignaturevalue");
-                CREATE EXTERNAL DATA SOURCE `)" << externalDataSourceName << R"(` WITH (
+                CREATE EXTERNAL DATA SOURCE `)" << externalDataSourceName
+                                                 << R"(` WITH (
                     SOURCE_TYPE="ObjectStorage",
                     LOCATION="my-bucket",
                     AUTH_METHOD="SERVICE_ACCOUNT",
                     SERVICE_ACCOUNT_ID="mysa",
                     SERVICE_ACCOUNT_SECRET_PATH="mysasignature"
                 );
-                CREATE EXTERNAL TABLE `)" << externalTableName << R"(` (
+                CREATE EXTERNAL TABLE `)" << externalTableName
+                                                 << R"(` (
                     Key Uint64
                 ) WITH (
-                    DATA_SOURCE=")" << externalDataSourceName << R"(",
+                    DATA_SOURCE=")" << externalDataSourceName
+                                                 << R"(",
                     LOCATION="/",
                     FORMAT="json_each_row"
                 );)";
@@ -466,4 +491,4 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
     }
 }
 
-} // namespace NKikimr::NKqp
+}   // namespace NKikimr::NKqp

@@ -21,10 +21,9 @@ ui64 ProcessCpuUs() {
         + usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
 }
 
-template<template<class, class> class TSelector>
-class TBatch : public TActorBootstrapped<TBatch<TSelector>> {
-    using TThis = TBatch<TSelector>;
+class TBatch : public TActorBootstrapped<TBatch> {
     TInputs& Inputs;
+    const bool UseCoroutine;
     std::promise<void> Done;
     ui32 Remaining;
 
@@ -33,30 +32,29 @@ class TBatch : public TActorBootstrapped<TBatch<TSelector>> {
         Y_ABORT_UNLESS(selected->Action == ActNothing);
         if (!--Remaining) {
             Done.set_value();
-            this->PassAway();
+            PassAway();
         }
     }
 
 public:
-    TBatch(TInputs& inputs, std::promise<void>&& done)
+    TBatch(TInputs& inputs, bool useCoroutine, std::promise<void>&& done)
         : Inputs(inputs)
+        , UseCoroutine(useCoroutine)
         , Done(std::move(done))
         , Remaining(inputs.size())
     {}
 
     void Bootstrap() {
-        this->Become(&TThis::Receive);
+        Become(&TBatch::Receive);
         for (auto& input : Inputs) {
-            this->Register(new TSelector<TKeyLogoBlob, TMemRecLogoBlob>(input->HullCtx, input->Params,
-                input->Index->GetIndexSnapshot(), input->Ds->Barriers->GetIndexSnapshot(), this->SelfId(),
+            Register(CreateSelectorActor(UseCoroutine, *input->Ds, *input->Index, input->Params, SelfId(),
                 std::make_unique<TTask<TKeyLogoBlob, TMemRecLogoBlob>>(), false));
         }
     }
 };
 
-template<template<class, class> class TSelector>
 void Measure(TEnvironment& env, TInputs& inputs, bool records, ui32 size, ui32 threads,
-        const char* actor, ui32 iteration, bool report) {
+        bool useCoroutine, ui32 iteration, bool report) {
     // Input construction and invalidating the ratio cache are outside the timed region.
     if (records) {
         for (auto& input : inputs) {
@@ -69,7 +67,7 @@ void Measure(TEnvironment& env, TInputs& inputs, bool records, ui32 size, ui32 t
     auto result = done.get_future();
     const ui64 cpu = ProcessCpuUs();
     const auto start = TMonotonic::Now();
-    env.System->Register(new TBatch<TSelector>(inputs, std::move(done)));
+    env.System->Register(new TBatch(inputs, useCoroutine, std::move(done)));
     Y_ABORT_UNLESS(result.wait_for(std::chrono::seconds(120)) == std::future_status::ready);
     result.get();
     const ui64 wallUs = (TMonotonic::Now() - start).MicroSeconds();
@@ -81,7 +79,7 @@ void Measure(TEnvironment& env, TInputs& inputs, bool records, ui32 size, ui32 t
         }
     }
     if (report) {
-        Cout << actor << ',' << (records ? "records" : "ssts") << ',' << threads << ',' << inputs.size()
+        Cout << (useCoroutine ? "coro" : "sync") << ',' << (records ? "records" : "ssts") << ',' << threads << ',' << inputs.size()
             << ',' << size << ',' << iteration << ',' << cpuUs << ',' << wallUs << ','
             << double(size) * inputs.size() * 1'000'000 / wallUs << Endl;
     }
@@ -118,24 +116,24 @@ int main(int argc, char** argv) {
         inputs.push_back(std::move(input));
     }
     if (mode != "coro") {
-        Measure<TSelectorActor>(env, inputs, records, size, threads, "sync", 0, false);
+        Measure(env, inputs, records, size, threads, false, 0, false);
     }
     if (mode != "sync") {
-        Measure<TSelectorActorCoro>(env, inputs, records, size, threads, "coro", 0, false);
+        Measure(env, inputs, records, size, threads, true, 0, false);
     }
     Cout << "actor,shape,threads,selectors,size,iteration,cpu_us,wall_us,items_per_second" << Endl;
     for (ui32 i = 0; i < rounds; ++i) {
         // Alternate the order to avoid consistently charging one actor for a colder input.
         if (mode == "sync") {
-            Measure<TSelectorActor>(env, inputs, records, size, threads, "sync", i, true);
+            Measure(env, inputs, records, size, threads, false, i, true);
         } else if (mode == "coro") {
-            Measure<TSelectorActorCoro>(env, inputs, records, size, threads, "coro", i, true);
+            Measure(env, inputs, records, size, threads, true, i, true);
         } else if (i % 2) {
-            Measure<TSelectorActorCoro>(env, inputs, records, size, threads, "coro", i, true);
-            Measure<TSelectorActor>(env, inputs, records, size, threads, "sync", i, true);
+            Measure(env, inputs, records, size, threads, true, i, true);
+            Measure(env, inputs, records, size, threads, false, i, true);
         } else {
-            Measure<TSelectorActor>(env, inputs, records, size, threads, "sync", i, true);
-            Measure<TSelectorActorCoro>(env, inputs, records, size, threads, "coro", i, true);
+            Measure(env, inputs, records, size, threads, false, i, true);
+            Measure(env, inputs, records, size, threads, true, i, true);
         }
     }
 }

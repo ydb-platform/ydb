@@ -106,6 +106,7 @@ public:
 struct IKqpNodeComputeActorFactory {
     virtual ~IKqpNodeComputeActorFactory() = default;
 
+    std::atomic<bool> EnableTaskAwareMemoryAvailability = true;
     std::atomic<bool> AccountDefaultPoolInScheduler = false;
     std::atomic<ui64> MkqlLightProgramMemoryLimit = 0;
     std::atomic<ui64> MkqlHeavyProgramMemoryLimit = 0;
@@ -117,13 +118,13 @@ public:
         const TMaybe<ui64> LockTxId;
         const ui32 LockNodeId;
         const TMaybe<NKikimrDataEvents::ELockMode> LockMode;
-        NYql::NDqProto::TDqTask* Task;
+        NYql::NDq::TDqTaskSettings Task;
         TIntrusivePtr<NRm::TTxState> TxInfo;
         NYql::NDq::IMemoryQuotaManager::TPtr TaskQuotaManager;
         NYql::NDq::IMemoryQuotaManager::TPtr ChannelQuotaManager;
+        NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
         TMaybe<NYql::NDq::TReportStatsSettings> ReportStatsSettings;
         NWilson::TTraceId TraceId;
-        TIntrusivePtr<NActors::TProtoArenaHolder> Arena;
         const TString& SerializedGUCSettings;
         const ui32 NumberOfTasks;
         const ui64 OutputChunkMaxSize;
@@ -137,10 +138,11 @@ public:
 
         TComputeStagesWithScan* ComputesByStages = nullptr;
         std::shared_ptr<TNodeState> State = nullptr;
-        // the execution unit and the initial memory limit (external memory) of the task are returned to it when the
-        // compute actor terminates, see IQueryQuotaManager::FreeTasks
+        // the execution unit, the initial memory limit (external memory) and the elastic memory of the task are returned
+        // to it when the compute actor terminates, see IQueryQuotaManager::FreeTasks
         std::shared_ptr<IQueryQuotaManager> QueryQuotaManager;
         ui64 InitialMemoryLimit = 0;
+        ui64 ElasticMemory = 0;
         TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
         TString Database;
 

@@ -55,8 +55,21 @@ namespace NKikimr {
             }
 
             bool HasQuorum() const {
-                const auto& checker = Top->GetQuorumChecker();
-                return checker.CheckQuorumForGroup(SyncedDisks);
+                return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(SyncedDisks);
+            }
+
+            bool HasQuorum(const TBlobStorageGroupInfo& info) const {
+                if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                        && info.GetTopology().GetTotalFailRealmsNum() == 3) {
+                    return info.CheckQuorumForGroup(SyncedDisks);
+                }
+                // Ordinary groups keep their tracker and collected replies across generation changes.
+                return HasQuorum();
+            }
+
+            void ResetTopology(const TBlobStorageGroupInfo& info) {
+                Top = info.PickTopology();
+                Clear();
             }
 
             void Clear() {
@@ -75,7 +88,7 @@ namespace NKikimr {
             }
 
         private:
-            const std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
+            std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
             const ui32 MyFailDomainOrderNumber;
             const bool IncludeMyFailDomain;
             TQuorumTrackerDebug Debug;

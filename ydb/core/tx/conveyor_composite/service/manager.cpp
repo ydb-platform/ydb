@@ -1,6 +1,6 @@
 #include "manager.h"
 
-#include <ydb/core/kqp/query_data/kqp_predictor.h>
+#include <ydb/core/kqp/predictor/kqp_predictor.h>
 
 #include <algorithm>
 #include <numeric>
@@ -47,7 +47,7 @@ bool TTasksManager::DrainTasks() {
     }
     if (retryAt) {
         TActivationContext::Schedule(
-            *retryAt, new NActors::IEventHandle(DistributorId, {}, new NActors::TEvents::TEvWakeup()));
+            *retryAt, NActors::IEventHandle::Create(DistributorId, {}, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
     }
     return result;
 }

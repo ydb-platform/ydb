@@ -30,6 +30,7 @@ public:
 
     std::string FlushOutput()
     {
+        Consumer_->Flush();
         auto result = std::move(ValueString_);
         ValueString_.clear();
         return result;
@@ -38,7 +39,7 @@ public:
 private:
     std::string ValueString_;
     TStdStringOutput Output_;
-    const std::unique_ptr<IYsonConsumer> Consumer_;
+    const std::unique_ptr<IFlushableYsonConsumer> Consumer_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

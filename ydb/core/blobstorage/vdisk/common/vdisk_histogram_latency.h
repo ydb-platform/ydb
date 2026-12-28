@@ -1,6 +1,7 @@
 #pragma once
 
 #include "defs.h"
+#include "vdisk_counter_groups.h"
 
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/util/max_tracker.h>
@@ -23,10 +24,15 @@ namespace NKikimr {
         /////////////////////////////////////////////////////////////////////////////////////////
         class TLtcHisto {
         public:
-            TLtcHisto(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+            TLtcHisto(const NMonGroup::TCounterGroups& counters,
                     const TString &name,
                     const TString &value,
                     NPDisk::EDeviceType type);
+
+            TLtcHisto(const NMonGroup::TCounterGroups& counters,
+                    const TString &name,
+                    const TString &value,
+                    NMonitoring::TBucketBounds bounds);
 
             // update histogram with with an operation with duration 'd'
             void Collect(TDuration d, ui64 size = 0);

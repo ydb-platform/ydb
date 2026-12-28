@@ -7,7 +7,7 @@ namespace {
 void EliminateCopies(TOpRoot& root, TExprContext& ctx) {
     const TOpTraversal traversal(IterateSubtreeWithSubplans(&root, root.PlanProps).begin());
     TSubstitutions directCopies;
-    // Read the original schemas before changing any port. A subplan result
+    // Read the original schemas before changing any output. A subplan result
     // reference is an evaluation, not a copy of an ordinary input field.
     for (const auto& item : traversal) {
         auto& op = *item.Current;
@@ -30,7 +30,7 @@ void EliminateCopies(TOpRoot& root, TExprContext& ctx) {
     }
 
     TSubstitutions copies;
-    // Dependency-first order flattens each chain once. Replicate ports translate the
+    // Dependency-first order flattens each chain once. Replicate outputs translate the
     // equivalence into their own namespaces; captures never enter this table.
     // Do not refresh output sets while the schemas are being rewritten.
     for (const auto& item : traversal) {
@@ -46,8 +46,8 @@ void EliminateCopies(TOpRoot& root, TExprContext& ctx) {
                 copies.Add(id, origin);
             }
         } else if (op.Kind == EOperator::Replicate) {
-            const auto portCopies = CastOperator<TOpReplicate>(op).RebindInputs(copies);
-            for (const auto& [copy, origin] : portCopies.Items()) {
+            const auto replicateOutputCopies = CastOperator<TOpReplicate>(op).RebindInputs(copies);
+            for (const auto& [copy, origin] : replicateOutputCopies.Items()) {
                 copies.Add(copy, origin);
             }
         }
@@ -83,7 +83,7 @@ TGlobalInliningStage::TGlobalInliningStage(TString stageName)
 }
 
 void TGlobalInliningStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
-    // Collapse singleton ports before collecting copies, including their new
+    // Collapse singleton outputs before collecting copies, including their new
     // binding Maps in this same pass.
     FinishLogicalRewrite(root, ctx.ExprCtx);
     EliminateCopies(root, ctx.ExprCtx);

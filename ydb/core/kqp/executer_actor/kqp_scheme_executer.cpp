@@ -17,6 +17,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/actors/async/timeout.h>
+#include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/services/metadata/abstract/kqp_common.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
@@ -107,7 +109,7 @@ class TKqpSchemeExecuter : public TActorBootstrapped<TKqpSchemeExecuter> {
         };
 
         struct TEvExternalTableValidated : public TEventLocal<TEvExternalTableValidated, EEv::EvExternalTableValidated> {
-            IKqpGateway::TGenericResult Result;
+            NYql::TExternalTableValidationResult Result;
         };
     };
 public:
@@ -141,12 +143,26 @@ public:
         , KqpTempTablesAgentActor(kqpTempTablesAgentActor)
         , TraceId(std::move(traceId))
         , Deadline(deadline)
-        , FederatedQuerySetup(federatedQuerySetup ? std::make_optional(*federatedQuerySetup) : std::nullopt)
-        , QueryServiceConfig(queryServiceConfig)
     {
         YQL_ENSURE(RequestContext);
         YQL_ENSURE(PhyTx);
         YQL_ENSURE(PhyTx->GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME);
+
+        if (federatedQuerySetup && PhyTx->GetSchemeOperation().HasCreateExternalTable()) {
+            const auto& patterns = queryServiceConfig.GetHostnamePatterns();
+            std::set<NYql::EDatabaseType> availableTypes;
+            for (const auto& type : queryServiceConfig.GetAvailableExternalDataSources()) {
+                if (const auto databaseType = NYql::DatabaseTypeFromString(type)) {
+                    availableTypes.insert(*databaseType);
+                }
+            }
+            ExternalSourceFactory = NExternalSource::CreateExternalSourceFactory(
+                std::vector<TString>(patterns.begin(), patterns.end()), TActivationContext::ActorSystem(),
+                federatedQuerySetup->S3GatewayConfig.GetGeneratorPathsLimit(), federatedQuerySetup->CredentialsFactory,
+                false, federatedQuerySetup->S3GatewayConfig.GetAllowLocalFiles(),
+                queryServiceConfig.GetAllExternalDataSourcesAreAvailable(), availableTypes);
+            HttpGateway = federatedQuerySetup->HttpGateway;
+        }
 
         ResponseEv = std::make_unique<TEvKqpExecuter::TEvTxResponse>(
             TxAlloc,
@@ -244,12 +260,12 @@ public:
     void FindWorkingDirForCTAS() {
         const auto& schemeOp = PhyTx->GetSchemeOperation();
 
-        AFL_ENSURE(schemeOp.GetOperationCase() == NKqpProto::TKqpSchemeOperation::kAlterTable);
+        YDB_LOG_ENSURE(schemeOp.GetOperationCase() == NKqpProto::TKqpSchemeOperation::kAlterTable);
         const auto& alterTableModifyScheme = schemeOp.GetAlterTable();
-        AFL_ENSURE(alterTableModifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
+        YDB_LOG_ENSURE(alterTableModifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
 
         const auto dirPath = SplitPath(alterTableModifyScheme.GetMoveTable().GetDstPath());
-        AFL_ENSURE(dirPath.size() >= 2);
+        YDB_LOG_ENSURE(dirPath.size() >= 2);
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = Database;
@@ -285,9 +301,9 @@ public:
         }
 
         const auto& schemeOp = PhyTx->GetSchemeOperation();
-        AFL_ENSURE(schemeOp.GetOperationCase() == NKqpProto::TKqpSchemeOperation::kAlterTable);
+        YDB_LOG_ENSURE(schemeOp.GetOperationCase() == NKqpProto::TKqpSchemeOperation::kAlterTable);
         const auto& alterTableModifyScheme = schemeOp.GetAlterTable();
-        AFL_ENSURE(alterTableModifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
+        YDB_LOG_ENSURE(alterTableModifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
         const auto dirPath = SplitPath(alterTableModifyScheme.GetMoveTable().GetDstPath());
 
         if (!workingDir) {
@@ -304,8 +320,8 @@ public:
             const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::RESOLVE_LOOKUP_ERROR, errText);
             return ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, issue);
         }
-        AFL_ENSURE(!workingDir->empty() && workingDir->size() < dirPath.size());
-        AFL_ENSURE(std::equal(
+        YDB_LOG_ENSURE(!workingDir->empty() && workingDir->size() < dirPath.size());
+        YDB_LOG_ENSURE(std::equal(
             workingDir->begin(),
             workingDir->end(),
             dirPath.begin(),
@@ -321,8 +337,8 @@ public:
     }
 
     void CreateCTASDirectory(const TConstArrayRef<TString> workingDir, const TConstArrayRef<TString> dirPath) {
-        AFL_ENSURE(!dirPath.empty());
-        AFL_ENSURE(!workingDir.empty());
+        YDB_LOG_ENSURE(!dirPath.empty());
+        YDB_LOG_ENSURE(!workingDir.empty());
 
         auto ev = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
         auto& record = ev->Record;
@@ -338,9 +354,9 @@ public:
 
         const auto& schemeOp = PhyTx->GetSchemeOperation();
 
-        AFL_ENSURE(schemeOp.GetOperationCase() == NKqpProto::TKqpSchemeOperation::kAlterTable);
+        YDB_LOG_ENSURE(schemeOp.GetOperationCase() == NKqpProto::TKqpSchemeOperation::kAlterTable);
         const auto& alterTableModifyScheme = schemeOp.GetAlterTable();
-        AFL_ENSURE(alterTableModifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
+        YDB_LOG_ENSURE(alterTableModifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
 
         if (dirPath.size() == 1) {
             auto ev = MakeHolder<TEvPrivate::TEvMakeCTASDirResult>();
@@ -387,7 +403,7 @@ public:
         switch (schemeOp.GetOperationCase()) {
             case NKqpProto::TKqpSchemeOperation::kCreateTable: {
                 auto modifyScheme = schemeOp.GetCreateTable();
-                AFL_ENSURE(!IsCreateTableAs || Temporary);
+                YDB_LOG_ENSURE(!IsCreateTableAs || Temporary);
                 if (Temporary) {
                     auto changePath = [this](NKikimrSchemeOp::TTableDescription* tableDesc) {
                         const auto fullPath = JoinPath({tableDesc->GetPath(), tableDesc->GetName()});
@@ -428,7 +444,7 @@ public:
 
             case NKqpProto::TKqpSchemeOperation::kAlterTable: {
                 const auto& modifyScheme = schemeOp.GetAlterTable();
-                AFL_ENSURE(!IsCreateTableAs || modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
+                YDB_LOG_ENSURE(!IsCreateTableAs || modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable);
                 ev->Record.MutableTransaction()->MutableModifyScheme()->CopyFrom(modifyScheme);
                 break;
             }
@@ -462,30 +478,21 @@ public:
                 break;
             }
             case NKqpProto::TKqpSchemeOperation::kCreateExternalTable: {
-                auto modifyScheme = schemeOp.GetCreateExternalTable();
-                auto* table = modifyScheme.MutableCreateExternalTable();
+                auto& scheme = *ev->Record.MutableTransaction()->MutableModifyScheme();
+                scheme.CopyFrom(schemeOp.GetCreateExternalTable());
+                auto& table = *scheme.MutableCreateExternalTable();
                 NKikimrExternalSources::TGeneral general;
-                if (table->GetSourceType() == "General" && general.ParseFromString(table->GetContent())) {
-                    bool validateExternal = false;
-                    auto& attributes = *general.mutable_attributes();
-                    for (auto it = attributes.begin(); it != attributes.end();) {
-                        if (to_lower(it->first) != "validate") {
-                            ++it;
-                            continue;
+                if (table.GetSourceType() == "General" && general.ParseFromString(table.GetContent())
+                    && general.mutable_attributes()->erase("validate")) {
+                    table.SetContent(general.SerializeAsString());
+                    TString partitionedBy;
+                    for (const auto& [key, value] : general.attributes()) {
+                        if (to_lower(key) == "partitioned_by") {
+                            partitionedBy = value;
                         }
-                        const auto value = to_lower(it->second);
-                        if (value != "true" && value != "false") {
-                            return ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, "VALIDATE must be 'true' or 'false'");
-                        }
-                        validateExternal = value == "true";
-                        it = attributes.erase(it);
                     }
-                    table->SetContent(general.SerializeAsString());
-                    if (validateExternal && !ExternalTableValidated) {
-                        return ValidateExternalTable(modifyScheme);
-                    }
+                    return ValidateExternalTable(std::move(ev), std::move(partitionedBy));
                 }
-                ev->Record.MutableTransaction()->MutableModifyScheme()->CopyFrom(modifyScheme);
                 break;
             }
             case NKqpProto::TKqpSchemeOperation::kAlterExternalTable: {
@@ -768,6 +775,10 @@ public:
                 return;
         }
 
+        SendSchemeOperationRequest(std::move(ev));
+    }
+
+    void SendSchemeOperationRequest(THolder<TEvTxUserProxy::TEvProposeTransaction> ev) {
         auto promise = NewPromise<IKqpGateway::TGenericResult>();
 
         bool successOnNotExist = false;
@@ -812,51 +823,47 @@ public:
         Become(&TKqpSchemeExecuter::ExecuteState);
     }
 
-    void ValidateExternalTable(const NKikimrSchemeOp::TModifyScheme& scheme) try {
-        if (!FederatedQuerySetup) {
-            return ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, "External table validation requires federated query support");
-        }
-        auto* actorSystem = TActivationContext::ActorSystem();
-        const auto& patterns = QueryServiceConfig.GetHostnamePatterns();
-        std::set<NYql::EDatabaseType> availableTypes;
-        for (const auto& type : QueryServiceConfig.GetAvailableExternalDataSources()) {
-            if (const auto databaseType = NYql::DatabaseTypeFromString(type)) {
-                availableTypes.insert(*databaseType);
-            }
-        }
-        auto factory = NExternalSource::CreateExternalSourceFactory(
-            std::vector<TString>(patterns.begin(), patterns.end()), actorSystem,
-            FederatedQuerySetup->S3GatewayConfig.GetGeneratorPathsLimit(), FederatedQuerySetup->CredentialsFactory,
-            false, FederatedQuerySetup->S3GatewayConfig.GetAllowLocalFiles(),
-            QueryServiceConfig.GetAllExternalDataSourcesAreAvailable(), availableTypes);
-        auto loader = std::make_shared<TKqpTableMetadataLoader>(TString{DefaultKikimrPublicClusterName},
-            actorSystem, nullptr, false, nullptr, FederatedQuerySetup, NWilson::TTraceId(TraceId));
-        const auto& table = scheme.GetCreateExternalTable();
-        auto validation = NYql::ValidateExternalTable(
-            JoinPath({scheme.GetWorkingDir(), table.GetName()}), table.GetDataSourcePath(), table.GetLocation(),
-            !scheme.GetFailedOnAlreadyExists() && !scheme.GetReplaceIfExists(), factory,
-            [loader, database = Database, userToken = UserToken](const TString& path, bool auth) {
-                return loader->LoadTableMetadata(TString{DefaultKikimrPublicClusterName}, path,
-                    NYql::IKikimrGateway::TLoadTableMetadataSettings().WithExternalDatasources(true).WithAuthInfo(auth),
-                    database, userToken);
-            });
-        validation.Subscribe([actorSystem, selfId = SelfId()](const TFuture<IKqpGateway::TGenericResult>& future) {
-            auto ev = MakeHolder<TEvPrivate::TEvExternalTableValidated>();
-            ev->Result = future.GetValue();
-            actorSystem->Send(selfId, ev.Release());
-        });
+    void ValidateExternalTable(THolder<TEvTxUserProxy::TEvProposeTransaction> request, TString partitionedBy) {
+        using TReply = TEvPrivate::TEvExternalTableValidated;
         Become(&TKqpSchemeExecuter::ExecuteState);
-    } catch (const std::exception& e) {
-        ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, e.what());
-    }
-
-    void Handle(TEvPrivate::TEvExternalTableValidated::TPtr& ev) {
-        const auto& result = ev->Get()->Result;
-        if (!result.Success()) {
-            return ReplyErrorAndDie(GetYdbStatus(result), result.Issues());
+        std::stop_source cancellation;
+        Y_DEFER { cancellation.request_stop(); };
+        try {
+            auto* actorSystem = TActivationContext::ActorSystem();
+            auto loader = std::make_shared<TKqpTableMetadataLoader>(TString{DefaultKikimrPublicClusterName},
+                actorSystem, nullptr, false, nullptr, std::nullopt, NWilson::TTraceId(TraceId));
+            auto& scheme = *request->Record.MutableTransaction()->MutableModifyScheme();
+            const auto& table = scheme.GetCreateExternalTable();
+            const bool ifNotExists = !scheme.GetFailedOnAlreadyExists() && !scheme.GetReplaceIfExists();
+            auto validation = NYql::ValidateExternalTable(
+                ifNotExists ? JoinPath({scheme.GetWorkingDir(), table.GetName()}) : TString{},
+                table.GetDataSourcePath(), table.GetLocation(), std::move(partitionedBy), ExternalSourceFactory,
+                [loader, database = Database, userToken = UserToken](const TString& path, const IKqpGateway::TLoadTableMetadataSettings& settings) {
+                    return loader->LoadTableMetadata(TString{DefaultKikimrPublicClusterName}, path, settings, database, userToken);
+                }, {.Deadline = Deadline, .Cancellation = cancellation.get_token(), .HttpGateway = HttpGateway});
+            const auto cookie = AllocateWaitCookie();
+            validation.Subscribe([actorSystem, selfId = SelfId(), cookie](const TFuture<NYql::TExternalTableValidationResult>& future) {
+                auto ev = MakeHolder<TReply>();
+                ev->Result = future.GetValue();
+                actorSystem->Send(selfId, ev.Release(), 0, cookie);
+            });
+            auto reply = co_await WithDeadline(Deadline, [cookie]() -> NActors::async<TReply::TPtr> {
+                co_return co_await ActorWaitForEvent<TReply>(cookie);
+            });
+            if (!reply || TAppData::TimeProvider->Now() >= Deadline) {
+                ReplyErrorAndDie(Ydb::StatusIds::TIMEOUT, "External table validation timed out");
+                co_return;
+            }
+            auto& result = (*reply)->Get()->Result;
+            if (!result.Success()) {
+                ReplyErrorAndDie(GetYdbStatus(result), result.Issues());
+                co_return;
+            }
+            *scheme.AddApplyIf() = std::move(result.Guard);
+            SendSchemeOperationRequest(std::move(request));
+        } catch (const std::exception& e) {
+            ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, e.what());
         }
-        ExternalTableValidated = true;
-        MakeSchemeOperationRequest();
     }
 
     void MakeObjectRequest() {
@@ -1016,7 +1023,7 @@ public:
             FindWorkingDirForCTAS();
         } else {
             if (CreateTmpDir) {
-                AFL_ENSURE(Temporary);
+                YDB_LOG_ENSURE(Temporary);
                 CreateTmpDirectory();
             } else {
                 MakeSchemeOperationRequest();
@@ -1032,7 +1039,6 @@ public:
                 hFunc(TEvPrivate::TEvMakeTempDirResult, Handle);
                 hFunc(TEvPrivate::TEvMakeSessionDirResult, Handle);
                 hFunc(TEvPrivate::TEvMakeCTASDirResult, Handle);
-                hFunc(TEvPrivate::TEvExternalTableValidated, Handle);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
                 hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
@@ -1165,7 +1171,7 @@ public:
         NSchemeCache::TSchemeCacheNavigate* resp = ev->Get()->Request.Get();
 
         if (IsCreateTableAs) {
-            AFL_ENSURE(std::all_of(resp->ResultSet.begin(), resp->ResultSet.end(), [](const auto& entry) {
+            YDB_LOG_ENSURE(std::all_of(resp->ResultSet.begin(), resp->ResultSet.end(), [](const auto& entry) {
                 return entry.Operation == NSchemeCache::TSchemeCacheNavigate::OpPath;
             }));
             HandleCTASWorkingDir(ev);
@@ -1192,7 +1198,7 @@ public:
             return ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR, NYql::TIssue(error));
         }
 
-        AFL_ENSURE(resp->ResultSet.size() <= 2);
+        YDB_LOG_ENSURE(resp->ResultSet.size() <= 2);
 
         if (UserToken && !UserToken->GetSerializedToken().empty() && !CheckAlterAccess(*UserToken, resp)) {
             YDB_LOG_ERROR("Access check failed",
@@ -1657,9 +1663,8 @@ private:
     const TActorId KqpTempTablesAgentActor;
     const NWilson::TTraceId TraceId;
     const TInstant Deadline;
-    const std::optional<TKqpFederatedQuerySetup> FederatedQuerySetup;
-    const NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
-    bool ExternalTableValidated = false;
+    NExternalSource::IExternalSourceFactory::TPtr ExternalSourceFactory;
+    NYql::IHTTPGateway::TPtr HttpGateway;
     TString KillSessionId;
     TActorId AnalyzeActorId;
 };

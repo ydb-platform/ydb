@@ -55,7 +55,9 @@ struct Schema: NIceDb::Schema {
         NormalizersTableId,
         NormalizerEventsTableId,
         ColumnsV1TableId,
-        ColumnsV2TableId
+        ColumnsV2TableId,
+        PortionsByLastKeyTableId,
+        EssentialStatsTableId
     };
 
     enum class ETierTables: ui32 {
@@ -91,6 +93,10 @@ struct Schema: NIceDb::Schema {
         LastCleanupSnapshotStep = 23,
         LastCleanupSnapshotTxId = 24,
         SubDomainSmallBlobsQuotaExceeded = 25,
+        LastCommittedNoTxStep = 26,
+        LastCommittedNoTxId = 27,
+        LastInternalCommitStep = 28,
+        LastInternalCommitTxId = 29,
     };
 
     enum class EInsertTableIds: ui8 {
@@ -119,16 +125,17 @@ struct Schema: NIceDb::Schema {
         TxStates = 17,
         TxEvents = 18,
         TableInfoV1 = 19,
-        CutHistoryRequests = 20
+        CutHistoryRequests = 20,
+        TableTruncateMarkers = 21,
     };
 
     struct CutHistoryRequests: Table<(ui32)ECommonTables::CutHistoryRequests> {
         struct Sequence: Column<1, NScheme::NTypeIds::Uint64> {};
 
-        struct RequestProto: Column<2, NScheme::NTypeIds::String> {};
+        struct RequestsProto: Column<2, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<Sequence>;
-        using TColumns = TableColumns<Sequence, RequestProto>;
+        using TColumns = TableColumns<Sequence, RequestsProto>;
     };
 
     // Tablet tables
@@ -254,6 +261,17 @@ struct Schema: NIceDb::Schema {
         using TKey = TableKey<PathId, SchemeShardLocalPathId>;
         using TColumns =
             TableColumns<PathId, SchemeShardLocalPathId, DropStep, DropTxId, CopyStep, CopyTxId, IsReadOnly, LastCompletedBackupTransaction>;
+    };
+
+    struct TableTruncateMarkers: Table<(ui32)ECommonTables::TableTruncateMarkers> {
+        struct InternalPathId: Column<1, NScheme::NTypeIds::Uint64> {};
+
+        struct PlanStep: Column<2, NScheme::NTypeIds::Uint64> {};
+
+        struct TxId: Column<3, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<InternalPathId, PlanStep, TxId>;
+        using TColumns = TableColumns<InternalPathId, PlanStep, TxId>;
     };
 
     struct TableVersionInfo: Table<(ui32)ECommonTables::TableVersionInfo> {
@@ -785,12 +803,23 @@ struct Schema: NIceDb::Schema {
         using TColumns = TableColumns<PathId, PortionId, Metadata, BlobIds>;
     };
 
+    struct EssentialStats: Table<EssentialStatsTableId> {
+        struct PathId: Column<1, NScheme::NTypeIds::Uint64> {};
+
+        struct StorageId: Column<2, NScheme::NTypeIds::String> {};
+
+        struct Stats: Column<3, NScheme::NTypeIds::String> {};   // NKikimrTxColumnShard.TEssentialStats
+
+        using TKey = TableKey<PathId, StorageId>;
+        using TColumns = TableColumns<PathId, StorageId, Stats>;
+    };
+
     using TTables = SchemaTables<Value, TxInfo, SchemaPresetInfo, SchemaPresetVersionInfo, TtlSettingsPresetInfo, TtlSettingsPresetVersionInfo,
         TableInfo, TableVersionInfo, LongTxWrites, BlobsToKeep, BlobsToDelete, BlobsToDeleteWT, InsertTable, IndexGranules, IndexColumns,
         IndexCounters, SmallBlobs, OneToOneEvictedBlobs, Operations, TierBlobsDraft, TierBlobsToDelete, TierBlobsToDeleteWT, IndexIndexes,
         SharedBlobIds, BorrowedBlobIds, SourceSessions, DestinationSessions, OperationTxIds, IndexPortions, BackgroundSessions, ShardingInfo,
         Normalizers, NormalizerEvents, InFlightSnapshots, TxDependencies, TxStates, TxEvents, IndexColumnsV1, IndexColumnsV2, TableInfoV1,
-        CutHistoryRequests>;
+        CutHistoryRequests, EssentialStats, TableTruncateMarkers>;
 
     //
 
@@ -888,6 +917,16 @@ struct Schema: NIceDb::Schema {
 
     static void SaveSpecialValue(NIceDb::TNiceDb& db, EValueIds key, ui64 value) {
         db.Table<Value>().Key((ui32)key).Update(NIceDb::TUpdate<Value::Digit>(value));
+    }
+
+    static void SaveMaxCommittedNoTxSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxId, snapshot.GetTxId());
+    }
+
+    static void SaveMaxInternalCommitSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastInternalCommitStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastInternalCommitTxId, snapshot.GetTxId());
     }
 
     template <class TMessage>
@@ -988,6 +1027,14 @@ struct Schema: NIceDb::Schema {
         db.Table<TableInfoV1>()
             .Key(pathId.GetRawValue(), dstSchemeShardLocalPathId.GetRawValue())
             .Update(NIceDb::TUpdate<TableInfoV1::IsReadOnly>(isReadOnly));
+    }
+
+    static void SaveTableTruncateMarker(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
+        db.Table<TableTruncateMarkers>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Update();
+    }
+
+    static void EraseTableTruncateMarker(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
+        db.Table<TableTruncateMarkers>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Delete();
     }
 
     static void SaveTableVersionInfo(
@@ -1092,12 +1139,13 @@ public:
         PathId = TInternalPathId::FromRawValue(rowset.template GetValue<NColumnShard::Schema::IndexPortions::PathId>());
         PortionId = rowset.template GetValue<NColumnShard::Schema::IndexPortions::PortionId>();
         const TString metadata = rowset.template GetValue<NColumnShard::Schema::IndexPortions::Metadata>();
-        AFL_VERIFY(rowset.template HaveValue<NColumnShard::Schema::IndexPortions::MinSnapshotPlanStep>() == rowset.template HaveValue<NColumnShard::Schema::IndexPortions::MinSnapshotTxId>());
+        YDB_LOG_VERIFY(rowset.template HaveValue<NColumnShard::Schema::IndexPortions::MinSnapshotPlanStep>() == rowset.template HaveValue<NColumnShard::Schema::IndexPortions::MinSnapshotTxId>());
         if (rowset.template HaveValue<NColumnShard::Schema::IndexPortions::MinSnapshotPlanStep>()) {
             DeprecatedMinSnapshot = NOlap::TSnapshot(rowset.template GetValue<NColumnShard::Schema::IndexPortions::MinSnapshotPlanStep>(),
                 rowset.template GetValue<NColumnShard::Schema::IndexPortions::MinSnapshotTxId>());
         }
-        AFL_VERIFY(MetaProto.ParseFromArray(metadata.data(), metadata.size()))("event", "cannot parse metadata as protobuf");
+        YDB_LOG_VERIFY(MetaProto.ParseFromArray(metadata.data(), metadata.size()),
+            {"event", "cannot parse metadata as protobuf"});
     }
 };
 
@@ -1143,7 +1191,9 @@ public:
         , MinSnapshotDeprecated(rowset.template GetValue<NColumnShard::Schema::IndexColumns::PlanStep>(),
               rowset.template GetValue<NColumnShard::Schema::IndexColumns::TxId>())
     {
-        AFL_VERIFY(Address.GetColumnId())("event", "incorrect address")("address", Address.DebugString());
+        YDB_LOG_VERIFY(Address.GetColumnId(),
+            {"event", "incorrect address"},
+            {"address", Address.DebugString()});
         TString strBlobId = rowset.template GetValue<NColumnShard::Schema::IndexColumns::Blob>();
         Y_ABORT_UNLESS(strBlobId.size() == sizeof(TLogoBlobID), "Size %" PRISZT "  doesn't match TLogoBlobID", strBlobId.size());
         TLogoBlobID logoBlobId((const ui64*)strBlobId.data());
@@ -1152,10 +1202,13 @@ public:
         BlobRange.Size = rowset.template GetValue<NColumnShard::Schema::IndexColumns::Size>();
         PathId = TInternalPathId::FromRawValue(rowset.template GetValue<NColumnShard::Schema::IndexColumns::PathId>());
         PortionId = rowset.template GetValue<NColumnShard::Schema::IndexColumns::Portion>();
-        AFL_VERIFY(BlobRange.BlobId.IsValid() && BlobRange.Size)("event", "incorrect blob")("blob", BlobRange.ToString());
+        YDB_LOG_VERIFY(BlobRange.BlobId.IsValid() && BlobRange.Size,
+            {"event", "incorrect blob"},
+            {"blob", BlobRange});
 
         const TString metadata = rowset.template GetValue<NColumnShard::Schema::IndexColumns::Metadata>();
-        AFL_VERIFY(MetaProto.ParseFromArray(metadata.data(), metadata.size()))("event", "cannot parse metadata as protobuf");
+        YDB_LOG_VERIFY(MetaProto.ParseFromArray(metadata.data(), metadata.size()),
+            {"event", "cannot parse metadata as protobuf"});
     }
 };
 
@@ -1207,11 +1260,14 @@ public:
               rowset.template GetValue<NColumnShard::Schema::IndexColumnsV1::Offset>(),
               rowset.template GetValue<NColumnShard::Schema::IndexColumnsV1::Size>())
     {
-        AFL_VERIFY(Address.GetColumnId())("event", "incorrect address")("address", Address.DebugString());
+        YDB_LOG_VERIFY(Address.GetColumnId(),
+            {"event", "incorrect address"},
+            {"address", Address.DebugString()});
         PathId = TInternalPathId::FromRawValue(rowset.template GetValue<NColumnShard::Schema::IndexColumnsV1::PathId>());
         PortionId = rowset.template GetValue<NColumnShard::Schema::IndexColumnsV1::PortionId>();
         const TString metadata = rowset.template GetValue<NColumnShard::Schema::IndexColumnsV1::Metadata>();
-        AFL_VERIFY(MetaProto.ParseFromArray(metadata.data(), metadata.size()))("event", "cannot parse metadata as protobuf");
+        YDB_LOG_VERIFY(MetaProto.ParseFromArray(metadata.data(), metadata.size()),
+            {"event", "cannot parse metadata as protobuf"});
     }
 };
 
@@ -1235,7 +1291,8 @@ public:
         const TString blobIdsProto = rowset.template GetValue<NColumnShard::Schema::IndexColumnsV2::BlobIds>();
 
         NKikimrTxColumnShard::TIndexPortionBlobsInfo blobsProto;
-        AFL_VERIFY(blobsProto.ParseFromArray(blobIdsProto.data(), blobIdsProto.size()))("event", "cannot parse blobs data as protobuf");
+        YDB_LOG_VERIFY(blobsProto.ParseFromArray(blobIdsProto.data(), blobIdsProto.size()),
+            {"event", "cannot parse blobs data as protobuf"});
         for (auto&& i : blobsProto.GetBlobIds()) {
             TLogoBlobID logoBlobId = TLogoBlobID::FromBinary(i.data());
             BlobIds.emplace_back(NOlap::TUnifiedBlobId(dsGroupSelector.GetGroup(logoBlobId), logoBlobId));
@@ -1259,14 +1316,15 @@ public:
             : BlobIds(std::move(blobIds))
             , Records(std::move(records))
         {
-            AFL_VERIFY(BlobIds.size());
+            YDB_LOG_VERIFY(BlobIds.size());
         }
     };
 
     TBuildInfo CreateBuildInfo() {
         std::vector<TColumnChunkLoadContextV1> records;
         NKikimrTxColumnShard::TIndexPortionAccessor metaProto;
-        AFL_VERIFY(metaProto.ParseFromArray(MetadataProto.data(), MetadataProto.size()))("event", "cannot parse metadata as protobuf");
+        YDB_LOG_VERIFY(metaProto.ParseFromArray(MetadataProto.data(), MetadataProto.size()),
+            {"event", "cannot parse metadata as protobuf"});
         for (auto&& i : metaProto.GetChunks()) {
             TColumnChunkLoadContextV1 result(PathId, PortionId, TChunkAddress(i.GetSSColumnId(), i.GetChunkIdx()),
                 TBlobRangeLink16::BuildFromProto(i.GetBlobRangeLink()).DetachResult(), i.GetChunkMetadata());
@@ -1298,7 +1356,7 @@ public:
         } else if (BlobRangeAddress) {
             return BlobRangeAddress->GetSize();
         } else {
-            AFL_VERIFY(!!BlobData);
+            YDB_LOG_VERIFY(!!BlobData);
             return BlobData->size();
         }
     }
@@ -1308,7 +1366,7 @@ public:
     }
 
     TIndexChunk BuildIndexChunk(const TBlobRangeLink16::TLinkId blobLinkId) const {
-        AFL_VERIFY(BlobRangeAddress);
+        YDB_LOG_VERIFY(BlobRangeAddress);
         return TIndexChunk(Address.GetColumnId(), Address.GetChunkIdx(), RecordsCount, RawBytes, BlobRangeAddress->BuildLink(blobLinkId));
     }
 
@@ -1316,7 +1374,7 @@ public:
         if (BlobRangeLink16) {
             return TIndexChunk(Address.GetColumnId(), Address.GetChunkIdx(), RecordsCount, RawBytes, *BlobRangeLink16);
         } else {
-            AFL_VERIFY(BlobData);
+            YDB_LOG_VERIFY(BlobData);
             return TIndexChunk(Address.GetColumnId(), Address.GetChunkIdx(), RecordsCount, RawBytes, *BlobData);
         }
     }
@@ -1327,13 +1385,13 @@ public:
         } else if (BlobRangeLink16) {
             return BuildIndexChunk();
         } else {
-            AFL_VERIFY(BlobRangeAddress);
+            YDB_LOG_VERIFY(BlobRangeAddress);
             for (ui32 i = 0; i < blobIds.size(); ++i) {
                 if (blobIds[i] == BlobRangeAddress->BlobId) {
                     return BuildIndexChunk(i);
                 }
             }
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY(false);
             return BuildIndexChunk();
         }
     }
@@ -1347,27 +1405,33 @@ public:
         , RecordsCount(rowset.template GetValue<NColumnShard::Schema::IndexIndexes::RecordsCount>())
         , RawBytes(rowset.template GetValue<NColumnShard::Schema::IndexIndexes::RawBytes>())
     {
-        AFL_VERIFY(Address.GetColumnId())("event", "incorrect address")("address", Address.DebugString());
+        YDB_LOG_VERIFY(Address.GetColumnId(),
+            {"event", "incorrect address"},
+            {"address", Address.DebugString()});
         if (rowset.template HaveValue<NColumnShard::Schema::IndexIndexes::BlobIdx>()) {
             TBlobRangeLink16& bRange = BlobRangeLink16.emplace();
             bRange.BlobIdx = rowset.template GetValue<NColumnShard::Schema::IndexIndexes::BlobIdx>();
             bRange.Offset = rowset.template GetValue<NColumnShard::Schema::IndexIndexes::Offset>();
             bRange.Size = rowset.template GetValue<NColumnShard::Schema::IndexIndexes::Size>();
-            AFL_VERIFY(bRange.Size)("event", "incorrect blob")("blob", bRange.ToString());
+            YDB_LOG_VERIFY(bRange.Size,
+                {"event", "incorrect blob"},
+                {"blob", bRange});
         } else if (rowset.template HaveValue<NColumnShard::Schema::IndexIndexes::Blob>()) {
             TBlobRange& bRange = BlobRangeAddress.emplace();
             TString strBlobId = rowset.template GetValue<NColumnShard::Schema::IndexIndexes::Blob>();
             Y_ABORT_UNLESS(strBlobId.size() == sizeof(TLogoBlobID), "Size %" PRISZT "  doesn't match TLogoBlobID", strBlobId.size());
             TLogoBlobID logoBlobId((const ui64*)strBlobId.data());
-            AFL_VERIFY(dsGroupSelector);
+            YDB_LOG_VERIFY(dsGroupSelector);
             bRange.BlobId = NOlap::TUnifiedBlobId(dsGroupSelector->GetGroup(logoBlobId), logoBlobId);
             bRange.Offset = rowset.template GetValue<NColumnShard::Schema::IndexIndexes::Offset>();
             bRange.Size = rowset.template GetValue<NColumnShard::Schema::IndexIndexes::Size>();
-            AFL_VERIFY(bRange.BlobId.IsValid() && bRange.Size)("event", "incorrect blob")("blob", bRange.ToString());
+            YDB_LOG_VERIFY(bRange.BlobId.IsValid() && bRange.Size,
+                {"event", "incorrect blob"},
+                {"blob", bRange});
         } else if (rowset.template HaveValue<NColumnShard::Schema::IndexIndexes::BlobData>()) {
             BlobData = rowset.template GetValue<NColumnShard::Schema::IndexIndexes::BlobData>();
         } else {
-            AFL_VERIFY(false);
+            YDB_LOG_VERIFY(false);
         }
     }
 };

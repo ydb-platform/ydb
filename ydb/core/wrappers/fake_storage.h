@@ -8,6 +8,8 @@
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/actors/core/log.h>
 
+#include <util/generic/vector.h>
+
 namespace NKikimr::NWrappers::NExternalStorage {
 class TFakeBucketStorage {
 private:
@@ -38,6 +40,20 @@ public:
     ui32 GetSize() const {
         return Data.size();
     }
+
+    TEvListObjectsResponse::TAwsResult ListObjects(TStringBuf prefix, TStringBuf marker, int maxKeys) const;
+
+    TVector<TString> GetObjectKeys() const {
+        TGuard<TMutex> g(Mutex);
+        TVector<TString> keys;
+        keys.reserve(Data.size());
+        for (const auto& [key, _] : Data) {
+            keys.push_back(key);
+        }
+
+        return keys;
+    }
+
     void PutObject(const TString& objectId, const TString& data) {
         WritesCount.Inc();
         TGuard<TMutex> g(Mutex);
@@ -153,7 +169,7 @@ private:
     template <class TEvent>
     void ExecuteImpl(TEvent& ev) const {
         ev->Get()->MutableRequest().WithBucket(Bucket);
-        Y_ABORT_UNLESS(SecretKey == Singleton<TFakeExternalStorage>()->GetSecretKey(), "%s != %s", SecretKey.data(), Singleton<TFakeExternalStorage>()->GetSecretKey().data());
+        Y_ABORT_UNLESS(SecretKey == Singleton<TFakeExternalStorage>()->GetSecretKey(), "Unexpected S3 credentials");
         if (OwnedStorage) {
             OwnedStorage->Execute(ev, ReplyAdapter);
         } else {

@@ -2,7 +2,7 @@ PY3TEST()
 
 FORK_TEST_FILES()
 SIZE(MEDIUM)
-REQUIREMENTS(cpu:4)
+REQUIREMENTS(cpu:1)
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 ENV(YDB_HARD_MEMORY_LIMIT_BYTES="8000000000")
@@ -26,6 +26,7 @@ DEPENDS(
 PEERDIR(
     contrib/python/requests
     contrib/python/tornado/tornado-4
+    ydb/public/api/grpc/draft
     ydb/tests/library
     ydb/tests/oss/ydb_sdk_import
     ydb/public/sdk/python

@@ -23,4 +23,6 @@ void AddIssue(T& response, const TString& message, NYql::TSeverityIds::ESeverity
 
 NKikimrSchemeOp::EPathType GetPathType(const NKikimrScheme::TEvDescribeSchemeResult& describeResult);
 
+inline constexpr TStringBuf ExportDataCompleteFileName = "data_complete.json";
+
 } // namespace NKikimr::NSchemeShard

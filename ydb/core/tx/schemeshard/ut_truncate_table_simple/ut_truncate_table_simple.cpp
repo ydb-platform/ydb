@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/scheme_board/events_schemeshard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -142,8 +143,14 @@ Y_UNIT_TEST_SUITE(TruncateTable) {
 
         VerifyTableEmpty(runtime, "/MyRoot/TestTable", IsColumnTable, env.GetCoordinatorStep());
 
+        auto readStep = env.GetCoordinatorStep();
+        if constexpr (IsColumnTable) {
+            // The scan read through the end of the truncate step, so the next write needs a new step.
+            SetFakeMediatorAutoAdvance(runtime, true);
+            ++readStep;
+        }
         WriteTableData(runtime, txId, "/MyRoot/TestTable", IsColumnTable);
-        UNIT_ASSERT_VALUES_EQUAL(CountTableRows(runtime, "/MyRoot/TestTable", IsColumnTable, env.GetCoordinatorStep()), 5);
+        UNIT_ASSERT_VALUES_EQUAL(CountTableRows(runtime, "/MyRoot/TestTable", IsColumnTable, readStep), 5);
 
         TestTruncateTable(runtime, ++txId, "/MyRoot", "TestTable");
         env.TestWaitNotification(runtime, txId);

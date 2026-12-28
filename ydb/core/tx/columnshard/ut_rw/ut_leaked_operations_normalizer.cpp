@@ -168,7 +168,7 @@ Y_UNIT_TEST_SUITE(LeakedOperationsNormalizer) {
         UNIT_ASSERT_VALUES_EQUAL(shard.CountBlobsToDelete(), 0);
     }
 
-    Y_UNIT_TEST(ProposedOrphanCompletesAfterCleanup) {
+    Y_UNIT_TEST(ProposedOrphanAbortsAfterCleanup) {
         TOrphanedOperationFixture shard;
         shard.WriteUncommittedPortion();
         const auto planStep = shard.Writer.StartCommit(111);
@@ -179,7 +179,15 @@ Y_UNIT_TEST_SUITE(LeakedOperationsNormalizer) {
         shard.AssertOrphansCleaned();
         UNIT_ASSERT_VALUES_EQUAL(shard.CountOperationTxIds(), 1);
         UNIT_ASSERT_VALUES_EQUAL(shard.CountTxInfo(), 1);
-        PlanCommit(shard.Runtime, shard.Sender, planStep, 111);
+        auto plan = std::make_unique<TEvTxProcessing::TEvPlanStep>(planStep.Val(), 0, TTestTxConfig::TxTablet0);
+        auto* tx = plan->Record.AddTransactions();
+        tx->SetTxId(111);
+        ActorIdToProto(shard.Sender, tx->MutableAckTo());
+        ForwardToTablet(shard.Runtime, TTestTxConfig::TxTablet0, shard.Sender, plan.release());
+        const auto result = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(shard.Writer.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTxId(), 111);
+        // A simple commit must abort after reboot, even when the normalizer removed its operations.
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
         UNIT_ASSERT_VALUES_EQUAL(shard.CountOperationTxIds(), 0);
         UNIT_ASSERT_VALUES_EQUAL(shard.CountTxInfo(), 0);
     }

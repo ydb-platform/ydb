@@ -29,6 +29,7 @@ public:
     }
 
     TTxType GetTxType() const override { return TXTYPE_CDC_STREAM_EMIT_HEARTBEATS; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         if (Self->State != TShardState::Ready) {
@@ -62,7 +63,7 @@ public:
                 .Step = record.GetStep(),
                 .TxId = record.GetTxId(),
                 .PathId = record.GetPathId(),
-                .BodySize = record.GetBody().size(),
+                .BodySize = record.GetBodySize(),
                 .TableId = record.GetTableId(),
                 .SchemaVersion = record.GetSchemaVersion(),
             });
@@ -281,4 +282,3 @@ void TCdcStreamHeartbeatManager::PersistRemove(NIceDb::TNiceDb& db,
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

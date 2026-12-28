@@ -4,9 +4,11 @@
 
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 
+#include <ydb/library/conclusion/verify/verify.h>
 #include <ydb/library/formats/arrow/replace_key.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 
+#include <util/string/builder.h>
 #include <util/string/join.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_rh_hash.h>
 
@@ -52,6 +54,8 @@ struct GroupByOptions: public arrow::compute::ScalarAggregateOptions {
 }   // namespace CH
 #endif
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
+
 namespace NKikimr::NArrow::NSSA::NAggregation {
 
 CH::AggFunctionId TWithKeysAggregationOption::GetHouseFunction(const EAggregate op) {
@@ -86,6 +90,12 @@ TString TWithKeysAggregationOption::DebugString() const {
 
 TConclusion<TExecutionResult> TWithKeysAggregationProcessor::DoExecute(
     const TProcessorContext& context, const TExecutionNodeContext& /*nodeContext*/) const {
+    // Keep key-only aggregation as a pass-through for compatibility.
+    // DISTINCT removes duplicates in the reader's distinct-limit stage.
+    if (Aggregations.empty()) {
+        return TExecutionResult::Done();
+    }
+
     CH::GroupByOptions funcOpts;
     funcOpts.assigns.reserve(AggregationKeys.size() + Aggregations.size());
     funcOpts.has_nullable_key = false;
@@ -94,7 +104,7 @@ TConclusion<TExecutionResult> TWithKeysAggregationProcessor::DoExecute(
     std::vector<std::shared_ptr<arrow::Field>> fields;
     std::set<ui32> fieldsUsage;
     for (auto& key : AggregationKeys) {
-        AFL_VERIFY(fieldsUsage.emplace(key.GetColumnId()).second);
+        YDB_LOG_VERIFY_OR_THROW(fieldsUsage.emplace(key.GetColumnId()).second);
         batch.emplace_back(context.GetResources().GetArrayVerified(key.GetColumnId()));
         fields.emplace_back(context.GetResources().GetFieldVerified(key.GetColumnId()));
         funcOpts.assigns.emplace_back(CH::GroupByOptions::Assign{ .result_column = ::ToString(key.GetColumnId()) });
@@ -154,18 +164,16 @@ TConclusion<TExecutionResult> TWithKeysAggregationProcessor::DoExecute(
 }
 
 TConclusion<std::shared_ptr<TWithKeysAggregationProcessor>> TWithKeysAggregationProcessor::TBuilder::Finish() {
-    AFL_VERIFY(!Finished);
+    YDB_LOG_VERIFY_OR_THROW(!Finished);
     Finished = true;
     if (Keys.empty()) {
         return TConclusionStatus::Fail("no keys for aggregation");
-    }
-    if (Aggregations.empty()) {
-        return TConclusionStatus::Fail("no aggregations");
     }
     std::set<ui32> input;
     std::set<ui32> output;
     for (auto&& i : Keys) {
         input.emplace(i.GetColumnId());
+        output.emplace(i.GetColumnId());
     }
     for (auto&& i : Aggregations) {
         for (auto&& inp : i.GetInputs()) {
@@ -190,7 +198,7 @@ TConclusionStatus TWithKeysAggregationProcessor::TBuilder::AddGroupBy(
     if (input.size() > 1) {
         return TConclusionStatus::Fail("a lot of columns for aggregation: " + JoinSeq(", ", input));
     }
-    AFL_VERIFY(!Finished);
+    YDB_LOG_VERIFY_OR_THROW(!Finished);
     Aggregations.emplace_back(input, output, aggrType);
     return TConclusionStatus::Success();
 }
@@ -218,12 +226,22 @@ private:
         std::vector<const arrow::Scalar*> scalars;
         std::optional<arrow::Type::type> type;
         for (auto&& i : sources) {
-            AFL_VERIFY(i);
-            const auto& scalar = i->GetConstantScalarVerified(ColumnInfo.GetColumnId());
+            YDB_LOG_VERIFY_OR_FAIL(i,
+                {"event", "aggregation_source_is_null"},
+                {"column_id", ColumnInfo.GetColumnId()});
+            const auto& scalar = i->GetConstantScalarOptional(ColumnInfo.GetColumnId());
+            YDB_LOG_VERIFY_OR_FAIL(scalar,
+                {"event", "aggregation_partial_result_not_found"},
+                {"column_id", ColumnInfo.GetColumnId()});
             if (!type) {
                 type = scalar->type->id();
             } else {
-                AFL_VERIFY(*type == scalar->type->id());
+                // Partial results of the same aggregate from different sources have to agree on the type.
+                YDB_LOG_VERIFY_OR_FAIL(*type == scalar->type->id(),
+                    {"event", "aggregation_partial_result_type_mismatch"},
+                    {"column_id", ColumnInfo.GetColumnId()},
+                    {"type", (int)*type},
+                    {"other_type", (int)scalar->type->id()});
             }
             scalars.emplace_back(scalar.get());
         }
@@ -246,7 +264,7 @@ private:
                             case EAggregate::Unspecified:
                             case EAggregate::Count:
                             case EAggregate::NumRows:
-                                AFL_VERIFY(false);
+                                YDB_LOG_VERIFY_OR_THROW(false);
                             case EAggregate::Sum:
                                 if constexpr (TWrap::IsCType) {
                                     *result += value;
@@ -294,7 +312,7 @@ public:
 }   // namespace
 
 std::shared_ptr<IResourcesAggregator> TAggregateFunction::BuildResultsAggregator(const TColumnChainInfo& output) const {
-    AFL_VERIFY(!GetFunctionOptions());
+    YDB_LOG_VERIFY_OR_THROW(!GetFunctionOptions());
     return std::make_shared<TResultsAggregator>(output, TAggregationsHelper::GetSecondaryAggregationId(AggregationType));
 }
 
@@ -330,13 +348,25 @@ private:
         std::optional<arrow::Type::type> type;
         for (ui32 sourceIdx = 0; sourceIdx < sources.size(); ++sourceIdx) {
             auto& source = sources[sourceIdx];
-            const auto& acc = source->GetAccessorVerified(aggr.GetColumnInfo().GetColumnId());
-            AFL_VERIFY(acc->GetRecordsCount() == decoder[sourceIdx].size())("count", acc->GetRecordsCount());
+            const auto& acc = source->GetAccessorOptional(aggr.GetColumnInfo().GetColumnId());
+            YDB_LOG_VERIFY_OR_FAIL(acc,
+                {"event", "aggregation_partial_result_not_found"},
+                {"column_id", aggr.GetColumnInfo().GetColumnId()},
+                {"source_idx", sourceIdx});
+            YDB_LOG_VERIFY_OR_FAIL(acc->GetRecordsCount() == decoder[sourceIdx].size(),
+                {"event", "aggregation_partial_result_count_mismatch"},
+                {"column_id", aggr.GetColumnInfo().GetColumnId()},
+                {"count", acc->GetRecordsCount()},
+                {"keys", decoder[sourceIdx].size()});
             arrays.emplace_back(acc.get());
             if (!type) {
                 type = acc->GetDataType()->id();
             } else {
-                AFL_VERIFY(*type == acc->GetDataType()->id());
+                YDB_LOG_VERIFY_OR_FAIL(*type == acc->GetDataType()->id(),
+                    {"event", "aggregation_partial_result_type_mismatch"},
+                    {"column_id", aggr.GetColumnInfo().GetColumnId()},
+                    {"type", (int)*type},
+                    {"other_type", (int)acc->GetDataType()->id()});
             }
         }
         std::shared_ptr<arrow::Array> arrResult;
@@ -349,7 +379,11 @@ private:
                 for (ui32 sourceIdx = 0; sourceIdx < arrays.size(); ++sourceIdx) {
                     auto& source = arrays[sourceIdx];
                     auto addr = source->GetChunkSlow(0);
-                    AFL_VERIFY((ui32)addr.GetArray()->length() == decoder[sourceIdx].size());
+                    if ((ui32)addr.GetArray()->length() != decoder[sourceIdx].size()) {
+                        errorMessage = TStringBuilder() << "aggregation partial result is chunked: " << addr.GetArray()->length()
+                                                        << " of " << decoder[sourceIdx].size() << " records in the first chunk";
+                        return false;
+                    }
                     const auto& sourceDecoder = decoder[sourceIdx];
                     const auto& arrWithType = *static_cast<const TArrayType*>(addr.GetArray().get());
                     for (ui32 decoderIdx = 0; decoderIdx < sourceDecoder.size(); ++decoderIdx) {
@@ -365,7 +399,7 @@ private:
                                 case EAggregate::Unspecified:
                                 case EAggregate::Count:
                                 case EAggregate::NumRows:
-                                    AFL_VERIFY(false);
+                                    YDB_LOG_VERIFY_OR_THROW(false);
                                 case EAggregate::Sum:
                                     if constexpr (TWrap::IsCType) {
                                         *result[sourceDecoder[decoderIdx]] += value;
@@ -392,7 +426,7 @@ private:
                 auto builder = NArrow::MakeBuilder(arrays.front()->GetDataType());
                 for (auto&& i : result) {
                     if (!i) {
-                        TStatusValidator::Validate(builder->AppendNull());
+                        TStatusValidator::ValidateOrThrow(builder->AppendNull());
                     } else {
                         type.AppendValue(*builder, *i);
                     }
@@ -414,7 +448,9 @@ private:
         ui64 countCapacity = 4096;
         while (countCapacity < 3 * reserveCount) {
             countCapacity *= 2;
-            AFL_VERIFY(countCapacity < (1llu << 30));
+            YDB_LOG_VERIFY_OR_FAIL(countCapacity < (1llu << 30),
+                {"event", "aggregation_keys_capacity_overflow"},
+                {"records", reserveCount});
         }
         std::deque<std::vector<std::shared_ptr<arrow::Array>>> arraysStorage;
         std::vector<std::vector<ui32>> decoder;
@@ -428,28 +464,44 @@ private:
             NMiniKQL::TRobinHoodHashFixedMap<TReplaceKeyHashable, ui32> keyToIndex(countCapacity);
             for (ui32 sourceIdx = 0; sourceIdx < sources.size(); ++sourceIdx) {
                 auto& source = sources[sourceIdx];
-                AFL_VERIFY(source);
+                YDB_LOG_VERIFY_OR_FAIL(source,
+                    {"event", "aggregation_source_is_null"},
+                    {"source_idx", sourceIdx});
                 arraysStorage.emplace_back(std::vector<std::shared_ptr<arrow::Array>>());
                 auto& keyArrays = arraysStorage.back();
                 ui32 cIdx = 0;
                 std::optional<ui32> count;
                 for (auto&& c : KeyColumns) {
+                    YDB_LOG_VERIFY_OR_FAIL(source->GetAccessorOptional(c.GetColumnId()),
+                        {"event", "aggregation_key_not_found"},
+                        {"column_id", c.GetColumnId()},
+                        {"source_idx", sourceIdx});
                     auto arr = source->GetArrayVerified(c.GetColumnId());
                     if (!types[cIdx]) {
                         types[cIdx] = arr->type()->id();
                         keyBuilders[cIdx] = NArrow::MakeBuilder(arr->type());
                     } else {
-                        AFL_VERIFY(types[cIdx] == arr->type()->id());
+                        YDB_LOG_VERIFY_OR_FAIL(types[cIdx] == arr->type()->id(),
+                            {"event", "aggregation_key_type_mismatch"},
+                            {"column_id", c.GetColumnId()},
+                            {"type", (int)types[cIdx]},
+                            {"other_type", (int)arr->type()->id()});
                     }
                     keyArrays.emplace_back(arr);
                     if (!count) {
                         count = arr->length();
                     } else {
-                        AFL_VERIFY(*count == arr->length());
+                        YDB_LOG_VERIFY_OR_FAIL(*count == arr->length(),
+                            {"event", "aggregation_key_count_mismatch"},
+                            {"column_id", c.GetColumnId()},
+                            {"count", *count},
+                            {"other_count", arr->length()});
                     }
                     ++cIdx;
                 }
-                AFL_VERIFY(count);
+                YDB_LOG_VERIFY_OR_FAIL(count,
+                    {"event", "aggregation_without_keys"},
+                    {"source_idx", sourceIdx});
                 decoder[sourceIdx].resize(*count);
                 TReplaceKeyHashable pos(keyArrays, 0, types);
                 while (!pos.IsFinished()) {
@@ -460,7 +512,10 @@ private:
                         ++keysCount;
                         ui32 idx = 0;
                         for (auto&& k : keyArrays) {
-                            AFL_VERIFY(NArrow::Append(*keyBuilders[idx], types[idx], *k, pos.GetPosition()));
+                            YDB_LOG_VERIFY_OR_FAIL(NArrow::Append(*keyBuilders[idx], types[idx], *k, pos.GetPosition()),
+                                {"event", "aggregation_key_append_failed"},
+                                {"column_id", KeyColumns[idx].GetColumnId()},
+                                {"type", (int)types[idx]});
                             ++idx;
                         }
                     }
@@ -496,12 +551,15 @@ public:
     TResultsAggregatorWithKeys(std::vector<TColumnChainInfo>&& keyColumns, std::vector<TColumnAggregationInfo>&& aggregations)
         : KeyColumns(std::move(keyColumns))
         , Aggregations(std::move(aggregations)) {
-        AFL_VERIFY(KeyColumns.size());
+        YDB_LOG_VERIFY_OR_THROW(KeyColumns.size());
     }
 };
 }   // namespace
 
 std::shared_ptr<IResourcesAggregator> TWithKeysAggregationProcessor::BuildResultsAggregator() const {
+    if (Aggregations.empty()) {
+        return nullptr;
+    }
     std::vector<TColumnChainInfo> input = AggregationKeys;
     std::vector<TResultsAggregatorWithKeys::TColumnAggregationInfo> aggrOptions;
     for (auto&& i : Aggregations) {

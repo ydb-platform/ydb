@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import pytest
 
@@ -54,6 +54,11 @@ class VhostIo:
     thread: threading.Thread
     writes: list
     errors: list
+    # Block index -> data of its last acked write. A block whose content is
+    # undefined is left out.
+    acked: dict = field(default_factory=dict)
+    # Read-after-write mismatches. They are in ``errors`` too.
+    mismatches: list = field(default_factory=list)
 
     def stop_and_join(self, timeout=10):
         """Signal the writer and wait for the thread to exit."""
@@ -311,6 +316,11 @@ class NbsCase(NbsTestBase):
         stop = threading.Event()
         writes = [0]
         errors = []
+        acked = {}
+        # Blocks whose content is undefined: a write to the block got no
+        # reply, so it may land at any time, before or after a later write.
+        undefined = set()
+        mismatches = []
 
         def _run():
             # Keep issuing requests across reconnects so TOracle::Think can
@@ -322,6 +332,9 @@ class NbsCase(NbsTestBase):
                         while not stop.is_set():
                             data = self.as_bytes(self.generate_random_data(disk.block_size))
                             try:
+                                # The block is being rewritten: its old data is not
+                                # expected any more.
+                                acked.pop(index, None)
                                 status = client.write(
                                     disk.byte_offset(index), data, timeout=5.0
                                 )
@@ -330,20 +343,26 @@ class NbsCase(NbsTestBase):
                                         (index - start_index + 1) % range_blocks
                                     )
                                     continue
+                                # A write with no reply may still land over this one:
+                                # the block may hold either data and is not checked.
+                                if index not in undefined:
+                                    acked[index] = data
                                 if verify:
                                     read_status, got = client.read(
                                         disk.byte_offset(index), disk.block_size, timeout=5.0
                                     )
                                     if read_status != VIRTIO_BLK_S_OK or got != data:
-                                        errors.append(
-                                            'read-after-write mismatch at block {}'.format(index)
-                                        )
+                                        mismatch = 'read-after-write mismatch at block {}'.format(index)
+                                        mismatches.append(mismatch)
+                                        errors.append(mismatch)
                                         return
                                 writes[0] += 1
                                 index = start_index + (
                                     (index - start_index + 1) % range_blocks
                                 )
                             except Exception as e:
+                                undefined.add(index)
+                                acked.pop(index, None)
                                 errors.append(e)
                                 break
                 except Exception as e:
@@ -353,7 +372,14 @@ class NbsCase(NbsTestBase):
 
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
-        return VhostIo(stop=stop, thread=thread, writes=writes, errors=errors)
+        return VhostIo(
+            stop=stop,
+            thread=thread,
+            writes=writes,
+            errors=errors,
+            acked=acked,
+            mismatches=mismatches,
+        )
 
     @staticmethod
     def vhost_socket_identity(disk):

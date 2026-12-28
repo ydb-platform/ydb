@@ -283,7 +283,9 @@ void TDataShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr &ev, const TActorCo
 
 void TDataShard::Cleanup(const TActorContext& ctx) {
     if (RegistrationSended) {
-        ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnsubscribeReadStep());
+        if (CoordinatorSubscriptionsPending) {
+            ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnsubscribeReadStep());
+        }
         ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvUnregisterTablet(TabletID()));
     }
 
@@ -511,6 +513,12 @@ void TDataShard::SendRegistrationRequestTimeCast(const TActorContext &ctx) {
 
     RegistrationSended = true;
     ctx.Send(MakeMediatorTimecastProxyID(), new TEvMediatorTimecast::TEvRegisterTablet(TabletID(), *ProcessingParams));
+
+    // Only recovery needs the previous generation's read step. Newly created
+    // shards and shards with migrated state already have trusted values.
+    if (InMemoryVarsRestored) {
+        return;
+    }
 
     // Subscribe to all known coordinators
     for (ui64 coordinatorId : ProcessingParams->GetCoordinators()) {

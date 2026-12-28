@@ -77,6 +77,20 @@ namespace {
                 }
             }
 
+            // A phantom collected before a retried Put may have left DoNotKeep on the target.
+            // A successful Put alone does not prove that the copy will survive the soft barrier.
+            if (result && Kept.empty() && reply->GetTypeRewrite() == TEvBlobStorage::EvPutResult) {
+                const auto& id = reply->Get<TEvBlobStorage::TEvPutResult>()->Id;
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TActivationContext::Now() + Timeout,
+                    NKikimrBlobStorage::FastRead, true, true);
+                auto check = co_await Query<TEvBlobStorage::TEvGetResult>(Target, std::move(get));
+                if (!check || check->Status != NKikimrProto::OK || check->ResponseSz != 1 ||
+                        check->Responses[0].Status != NKikimrProto::OK || !check->Responses[0].Keep || check->Responses[0].DoNotKeep) {
+                    result->Status = NKikimrProto::ERROR;
+                    result->ErrorReason = "could not confirm kept blob on sync target";
+                }
+            }
+
             // Syncer flag batches belong to one tablet but can span channels.
             THashMap<ui32, TVector<TLogoBlobID>> byChannel;
             for (const auto& id : Kept) {

@@ -2,6 +2,7 @@
 #include "bridge_pile_ops.h"
 
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/repl/blobstorage_repl.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <util/system/type_name.h>
@@ -945,6 +946,111 @@ Y_UNIT_TEST_SUITE(BridgeKeepFlags) {
             UNIT_ASSERT_VALUES_EQUAL_C(ReadFromPileGroup(env, pileGroups[pile], 1 + 8 * pile, id, data),
                 NKikimrProto::OK, "kept blob lost in pile " << pile);
         }
+    }
+
+    Y_UNIT_TEST(SyncerRetriesKeptBlobAfterPhantom) {
+        TEnvironmentSetup env(MakeTwoPileSettings());
+        const auto group = CreatePoolAndGetGroup(env);
+        const auto piles = GetPileGroups(env, group);
+        const ui32 source = piles[0], target = piles[1];
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        env.Sim(TDuration::Seconds(30));
+
+        const TString data = "kept across a failed syncer write";
+        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID probe(100500, 1, 2, 0, data.size(), 0);
+        PutToPileGroup(env, source, 1, id, data);
+        PutToPileGroup(env, source, 1, probe, data);
+        PutToPileGroup(env, target, 9, probe, data);
+        CollectGarbage(env, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, 0, true, 1, 10,
+            new TVector<TLogoBlobID>{id}, nullptr, TInstant::Max(), false), {}, group);
+        WaitForBarrierInEffect(env, source, 1, probe, data);
+
+        std::unique_ptr<IEventHandle> held;
+        ui32 node = 0;
+        auto holdPut = [&](ui32 n, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->HasEvent() && ev->GetTypeRewrite() == TEvBlobStorage::EvPut) {
+                const auto& put = *ev->Get<TEvBlobStorage::TEvPut>();
+                if (put.Id == id && put.WriteSource == TWriteSource::SyncerMergePut) {
+                    UNIT_ASSERT(put.IssueKeepFlag);
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Recipient, MakeBlobStorageProxyID(target));
+                    UNIT_ASSERT(!held);
+                    held = std::move(ev);
+                    node = n;
+                    return false;
+                }
+            }
+            return true;
+        };
+        env.Runtime->FilterFunction = holdPut;
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        WaitUntil(env, [&] { return bool(held); }, "first SyncerMergePut", TDuration::MilliSeconds(100), 600);
+        auto first = std::move(held);
+        env.Runtime->Send(IEventHandle::Create(first->Sender, first->Recipient,
+            NActors::NewEvent<TEvBlobStorage::TEvPutResult>(NKikimrProto::ERROR, id, TStorageStatusFlags{}, target, 0.f),
+            0, first->Cookie), node);
+        WaitUntil(env, [&] { return bool(held); }, "retried SyncerMergePut", TDuration::Seconds(1), 300);
+
+        // Model the surviving Keep metadata and the replication decision separately from the disk failures.
+        TActorId skeleton;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVCollectGarbage) {
+                auto* actor = env.Runtime->GetActor(ev->GetRecipientRewrite());
+                if (actor && TypeName(*actor).Contains("TSkeleton") && !TypeName(*actor).Contains("TSkeletonFront") &&
+                        ev->Get<TEvBlobStorage::TEvVCollectGarbage>()->Record.GetVDiskID().GetGroupID() == target) {
+                    skeleton = ev->GetRecipientRewrite();
+                }
+            }
+            return true;
+        };
+        CollectGarbage(env, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, 0, true, 1, 10,
+            new TVector<TLogoBlobID>{id}, nullptr, TInstant::Max(), false), target);
+        WaitForBarrierInEffect(env, target, 9, probe, data);
+        UNIT_ASSERT(skeleton);
+        const auto edge = env.Runtime->AllocateEdgeActor(skeleton.NodeId(), __FILE__, __LINE__);
+        bool committed = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvDetectedPhantomBlobCommitted && ev->GetRecipientRewrite() == edge) {
+                committed = true;
+                return false;
+            }
+            return true;
+        };
+        env.Runtime->Send(IEventHandle::Create(skeleton, edge,
+            NActors::NewEvent<TEvDetectedPhantomBlob>(TDeque<TLogoBlobID>{id})), edge.NodeId());
+        WaitUntil(env, [&] { return committed; }, "phantom log commit", TDuration::MilliSeconds(10), 500);
+        const auto sender = held->Sender;
+        const auto cookie = held->Cookie;
+        bool ack = false;
+        bool rejected = false;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvPutResult && ev->GetRecipientRewrite() == sender &&
+                    ev->Cookie == cookie && ev->HasEvent()) {
+                const auto& reply = *ev->Get<TEvBlobStorage::TEvPutResult>();
+                UNIT_ASSERT_VALUES_EQUAL(reply.Id, id);
+                UNIT_ASSERT_VALUES_EQUAL(reply.GroupId, target);
+                UNIT_ASSERT_VALUES_EQUAL_C(reply.Status, NKikimrProto::OK, reply.ToString());
+                ack = true;
+            } else if (ack && ev->GetTypeRewrite() == TEvBlobStorage::EvPutResult && ev->Cookie == cookie &&
+                    ev->HasEvent() && ev->Get<TEvBlobStorage::TEvPutResult>()->Id == id) {
+                auto* actor = env.Runtime->GetActor(ev->GetRecipientRewrite());
+                if (actor && TypeName(*actor).Contains("TSyncerActor")) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvBlobStorage::TEvPutResult>()->Status, NKikimrProto::ERROR);
+                    rejected = true;
+                }
+            }
+            return true;
+        };
+        ResendEvent(env, node, std::move(held));
+        WaitUntil(env, [&] { return rejected; }, "syncer rejected the acknowledged phantom write");
+        env.Runtime->FilterFunction = {};
+        const auto flags = ReadFlags(env, source, id, true);
+        UNIT_ASSERT(flags.Keep && !flags.DoNotKeep);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, source, 1, id, data), NKikimrProto::OK);
+        CompactPile(env, target);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
+        CompactPile(env, target);
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, target, 9, id, data), NKikimrProto::OK);
     }
 
     // the blob missing in the pile being synced gets copied after barriers are; its Keep flag must be the one the source

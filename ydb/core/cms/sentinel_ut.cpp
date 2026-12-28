@@ -6,6 +6,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 #include <util/generic/xrange.h>
@@ -566,6 +567,120 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         CheckSelfHealStatePull(false);
     }
 
+    void CheckSelfHealStateRetry(bool initiallyEnabled, bool dropReply = false) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        const auto relaxTime = TDuration::Seconds(30);
+        NKikimrCms::TCmsConfig config;
+        auto* selfheal = config.MutableSentinelConfig()->MutableStateStorageSelfHealConfig();
+        selfheal->SetEnable(initiallyEnabled);
+        selfheal->SetNodeGoodStateLimit(3);
+        selfheal->SetNodePrettyGoodStateLimit(2);
+        selfheal->SetNodeBadStateLimit(3);
+        selfheal->SetRelaxTime(relaxTime.GetValue());
+        TTestEnv env(8, 4, config);
+        const auto nodeId = env.GetFirstNodeId();
+        const auto warden = MakeBlobStorageNodeWardenID(nodeId);
+        const auto edge = env.AllocateEdgeActor();
+        TVector<NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot> pushes;
+        ui64 cookie = 0;
+        auto prevObserver = env.SetObserverFunc(&TTestActorRuntimeBase::DefaultObserverFunc);
+        env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType
+                    && ev->Sender == env.GetSentinelActor() && ev->Recipient == warden) {
+                cookie = ev->Cookie;
+                pushes.push_back(ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record);
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+            return prevObserver(ev);
+        });
+        auto sample = [&] {
+            env.SetPDiskState({}, NKikimrBlobStorage::TPDiskState::Normal);
+            env.Send(new IEventHandle(env.GetSentinelActor(), edge, new TEvCms::TEvGetSentinelStateRequest));
+            env.GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(edge);
+        };
+        auto reply = [&](bool success, ui64 requestCookie, const char* reason = "No scepter") {
+            auto* result = new NStorage::TEvNodeConfigInvokeOnRootResult;
+            result->Record.SetStatus(success ? TResult::OK : TResult::ERROR);
+            if (!success) {
+                result->Record.SetErrorReason(reason);
+            }
+            env.Send(new IEventHandle(env.GetSentinelActor(), warden, result, 0, requestCookie));
+        };
+
+        for (ui32 i = 0; i < 3; ++i) {
+            sample();
+        }
+        env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
+        sample();
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        reply(true, cookie);
+        pushes.clear();
+
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            MockNodes.at(nodeId).Connected = false;
+        }
+        for (ui32 i = 0; i < 3; ++i) {
+            sample();
+        }
+        env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
+        sample();
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        const auto& update = pushes.front().GetSelfHealNodesStateUpdate();
+        UNIT_ASSERT_VALUES_EQUAL(update.GetEnableSelfHealStateStorage(), initiallyEnabled);
+        UNIT_ASSERT(AnyOf(update.GetNodesState(), [&](const auto& node) {
+            return node.GetNodeId() == nodeId && node.GetState() == ui32(ENodeState::BAD);
+        }));
+        const ui64 firstCookie = cookie;
+        if (!dropReply) {
+            reply(!initiallyEnabled, cookie);
+        }
+        if (!initiallyEnabled) {
+            env.SetStateStorageSelfHealEnabled(true);
+        }
+
+        env.AdvanceCurrentTime(relaxTime - TDuration::Seconds(1));
+        sample();
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        env.AdvanceCurrentTime(TDuration::Seconds(2));
+        sample();
+        if (dropReply) {
+            UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+            env.AdvanceCurrentTime(TDuration::Hours(1));
+            sample();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 2);
+        UNIT_ASSERT_UNEQUAL(cookie, firstCookie);
+        UNIT_ASSERT(pushes.back().GetSelfHealNodesStateUpdate().GetWaitForCompletion());
+        UNIT_ASSERT(pushes.back().GetSelfHealNodesStateUpdate().GetEnableSelfHealStateStorage());
+        reply(true, firstCookie); // A stale success must not acknowledge the current push.
+        reply(false, cookie);
+        env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
+        sample();
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 3);
+        if (dropReply) {
+            reply(false, cookie, "Current configuration is recommended. Nothing to self-heal.");
+        } else {
+            reply(true, cookie);
+        }
+        env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
+        sample();
+        UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 3);
+        env.SetObserverFunc(prevObserver);
+    }
+
+    Y_UNIT_TEST(SelfHealStateRetryAfterError) {
+        CheckSelfHealStateRetry(true);
+    }
+
+    Y_UNIT_TEST(SelfHealStateRetryAfterEnable) {
+        CheckSelfHealStateRetry(false);
+    }
+
+    Y_UNIT_TEST(SelfHealStateRetryAfterLostReply) {
+        CheckSelfHealStateRetry(true, true);
+    }
+
     Y_UNIT_TEST(SelfHealStatePullPreservesPendingPush) {
         const auto relaxTime = TDuration::Seconds(30);
         NKikimrCms::TCmsConfig config;
@@ -579,11 +694,13 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         const auto edge = env.AllocateEdgeActor();
         const auto nodeId = env.GetFirstNodeId();
         TVector<NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot> pushes;
+        ui64 pushCookie = 0;
         auto prevObserver = env.SetObserverFunc(&TTestActorRuntimeBase::DefaultObserverFunc);
         env.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType
                     && ev->Sender == env.GetSentinelActor()
                     && ev->Recipient == MakeBlobStorageNodeWardenID(nodeId)) {
+                pushCookie = ev->Cookie;
                 pushes.push_back(ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record);
                 return TTestActorRuntime::EEventAction::DROP;
             }
@@ -610,6 +727,9 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         sample();
         checkNodeState(ENodeState::GOOD);
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        auto* result = new NStorage::TEvNodeConfigInvokeOnRootResult;
+        result->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
+        env.Send(new IEventHandle(env.GetSentinelActor(), MakeBlobStorageNodeWardenID(nodeId), result, 0, pushCookie));
         pushes.clear();
 
         {
@@ -635,6 +755,7 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         sample();
         checkNodeState(ENodeState::BAD);
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+        pushes.front().MutableSelfHealNodesStateUpdate()->ClearWaitForCompletion();
         UNIT_ASSERT_VALUES_EQUAL(pushes.front().SerializeAsString(), pulled);
         env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
         sample();

@@ -347,6 +347,8 @@ message TEvNodeConfigInvokeOnRoot {
         optional uint32 OverrideReplicasInRingCount = 5;
         optional uint32 OverrideRingsCount = 6;
         optional uint32 ReplicasSpecificVolume = 7;
+        // Send only the final result. Forwarding actors relay a single reply.
+        optional bool WaitForCompletion = 8;
     }
 
     message TAdvanceGeneration {

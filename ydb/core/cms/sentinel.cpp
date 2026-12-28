@@ -1402,24 +1402,67 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         Send(ev->Sender, MakeDistconfRequest(), 0, ev->Cookie);
     }
 
+    void Handle(NStorage::TEvNodeConfigInvokeOnRootResult::TPtr& ev) {
+        if (!SelfHealDeadline || ev->Cookie != SelfHealCookie) {
+            return;
+        }
+        SelfHealDeadline = {};
+        const auto& result = ev->Get()->Record;
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        // Older roots report an already optimal configuration as an error.
+        if (result.GetStatus() != TResult::OK &&
+                result.GetErrorReason() != "Current configuration is recommended. Nothing to self-heal.") {
+            YDB_LOG_WARN("State Storage self-heal failed",
+                {"cookie", ev->Cookie},
+                {"status", result.GetStatus()},
+                {"reason", result.GetErrorReason()});
+            RetrySelfHeal = true;
+        }
+    }
+
     void SendDistconfRequest() {
         const auto& config = Config.StateStorageSelfHealConfig;
+        bool hasBadNodes = false;
         for (auto& [nodeId, node] : SentinelState->Nodes) {
             SentinelState->NeedSelfHealStateStorage |= node.Compute();
+            hasBadNodes |= node.DefinitelyBad();
         }
+
+        if (SelfHealDeadline && Now() >= SelfHealDeadline) {
+            YDB_LOG_WARN("State Storage self-heal timed out", {"cookie", SelfHealCookie});
+            SelfHealDeadline = {};
+            RetrySelfHeal = true;
+        }
+        if (!config.Enable || !hasBadNodes) {
+            RetrySelfHeal = false;
+        } else if (!SelfHealEnabled) {
+            RetrySelfHeal = true;
+        }
+        SelfHealEnabled = config.Enable;
 
         if (SentinelState->LastStateStorageSelfHeal == TInstant::Zero()) {
             SentinelState->LastStateStorageSelfHeal = Now();
         }
 
         const auto elapsedSinceLastSelfHeal = Now() - SentinelState->LastStateStorageSelfHeal;
-        if (SentinelState->NeedSelfHealStateStorage && elapsedSinceLastSelfHeal > config.RelaxTime) {
+        if (!SelfHealDeadline && (SentinelState->NeedSelfHealStateStorage || RetrySelfHeal)
+                && elapsedSinceLastSelfHeal > config.RelaxTime) {
             SentinelState->NeedSelfHealStateStorage = false;
+            RetrySelfHeal = false;
             SentinelState->LastStateStorageSelfHeal = Now();
 
             YDB_LOG_DEBUG("Sending self heal request",
                 {"name", Name()});
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), MakeDistconfRequest());
+            auto request = MakeDistconfRequest();
+            if (config.Enable) {
+                request->Record.MutableSelfHealNodesStateUpdate()->SetWaitForCompletion(true);
+                // Up to five steps, each with a response timeout and a post-commit wait.
+                const auto step = Max(config.WaitForConfigStep, TDuration::Minutes(2));
+                SelfHealDeadline = Now() + step * 10 + config.SelfHealStateRequestTimeout;
+            } else {
+                SelfHealDeadline = Now() + config.SelfHealStateRequestTimeout;
+            }
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), std::move(request), 0, ++SelfHealCookie);
         }
     }
 
@@ -1737,6 +1780,7 @@ public:
 
             hFunc(TEvCms::TEvGetSentinelStateRequest, Handle);
             hFunc(NStorage::TEvNodeConfigGetSelfHealState, Handle);
+            hFunc(NStorage::TEvNodeConfigInvokeOnRootResult, Handle);
             hFunc(TEvBlobStorage::TEvControllerConfigResponse, Handle);
 
             sFunc(TEvents::TEvWakeup, OnRetry);
@@ -1752,6 +1796,10 @@ private:
     TUpdaterInfo ConfigUpdater;
     TUpdaterInfo StateUpdater;
     TSentinelState::TPtr SentinelState;
+    ui64 SelfHealCookie = 0;
+    TInstant SelfHealDeadline;
+    bool SelfHealEnabled = false;
+    bool RetrySelfHeal = false;
 
 }; // TSentinel
 

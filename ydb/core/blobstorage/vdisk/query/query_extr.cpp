@@ -176,6 +176,11 @@ namespace NKikimr {
         friend class TLevelIndexExtremeQueryViaBatcherBase;
         friend class TLevelIndexQueryBase;
 
+        // The requesting BS_QUEUE resets its connection after a minute without replies from the VDisk, so the restoration
+        // has to end well before that, or the whole disk looks failed instead of a single part. Parts not restored in time
+        // are reported to the scrub actor, which keeps trying to restore them.
+        static constexpr TDuration RestoreDeadline = TDuration::Seconds(30);
+
         const TBlobStorageGroupType GType;
         TReadBatcher Batcher;
         TRecordMergerCallback Merger;
@@ -332,7 +337,7 @@ namespace NKikimr {
             for (const auto& [id, needed] : neededParts) {
                 items.emplace_back(id, needed, GType, TDiskPart());
             }
-            ctx.Send(QueryCtx->SkeletonId, NActors::NewEvent<TEvRestoreCorruptedBlob>(ctx.Now() + TDuration::Minutes(2),
+            ctx.Send(QueryCtx->SkeletonId, NActors::NewEvent<TEvRestoreCorruptedBlob>(ctx.Now() + RestoreDeadline,
                 std::move(items), true, true));
         }
 

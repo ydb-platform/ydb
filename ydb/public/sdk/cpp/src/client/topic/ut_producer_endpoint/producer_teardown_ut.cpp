@@ -174,36 +174,35 @@ namespace NYdb::inline Dev::NTopic {
             for (bool async : {false, true}) {
                 TAckServer server;
                 TDriver driver(server.Config());
-                TTopicClient client(driver);
-                auto settings = ProducerSettings("flush-timeout");
-                settings.AsyncExecutionMode(async);
-                auto closed = NThreading::NewPromise();
-                settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).SessionClosedHandler([closed](const auto&) mutable {
-                    closed.TrySetValue();
-                });
-                auto producer = client.CreateProducer(settings);
+                auto producer = TTopicClient(driver).CreateProducer(ProducerSettings("flush-timeout").AsyncExecutionMode(async));
                 UNIT_ASSERT(producer->Write(TWriteMessage("payload")).IsQueued());
                 auto flush = producer->Flush();
                 UNIT_ASSERT(server.Service.WriteReceived.GetFuture().Wait(Timeout));
                 UNIT_ASSERT(!flush.HasValue());
+                if (!async) {
+                    flush.Subscribe([&producer](const auto&) { producer.reset(); });
+                }
                 UNIT_ASSERT(producer->Close(TDuration::MilliSeconds(100)).IsTimeout());
-                UNIT_ASSERT(flush.GetValue(TDuration::Seconds(1)).IsClosed());
-                server.Service.AllowAck.SetValue();
-                UNIT_ASSERT(closed.GetFuture().Wait(TDuration::Seconds(2)));
+                UNIT_ASSERT(flush.HasValue() && flush.GetValue().IsClosed());
             }
         }
 
-        Y_UNIT_TEST(FlushSubscriberCanReleaseProducerOnCloseTimeout) {
+        Y_UNIT_TEST(CloseFailsQueuedFlushWhileWorkerIsBusy) {
             TAckServer server;
             TDriver driver(server.Config());
-            TTopicClient client(driver);
-            auto producer = client.CreateProducer(ProducerSettings("flush-release"));
-            UNIT_ASSERT(producer->Write(TWriteMessage("payload")).IsQueued());
-            auto flush = producer->Flush();
-            UNIT_ASSERT(server.Service.WriteReceived.GetFuture().Wait(Timeout));
-            flush.Subscribe([&producer](const auto&) { producer.reset(); });
-            UNIT_ASSERT(producer->Close(TDuration::MilliSeconds(100)).IsTimeout());
-            UNIT_ASSERT(flush.GetValue(TDuration::Seconds(1)).IsClosed());
+            auto producer = TTopicClient(driver).CreateProducer(ProducerSettings("queued-flush").AsyncExecutionMode(true));
+            UNIT_ASSERT(producer->Write(TWriteMessage("first")).IsQueued());
+            TCallbackBarrier barrier;
+            producer->Flush().Subscribe([barrier](const auto&) mutable { barrier.Block(); });
+            server.Service.AllowAck.SetValue();
+            barrier.Check([&] {
+                auto confirmed = producer->Flush();
+                UNIT_ASSERT(producer->Write(TWriteMessage("pending")).IsQueued());
+                auto flush = producer->Flush();
+                UNIT_ASSERT(producer->Close(TDuration::Zero()).IsTimeout());
+                UNIT_ASSERT(confirmed.HasValue() && confirmed.GetValue().IsSuccess());
+                UNIT_ASSERT(flush.HasValue() && flush.GetValue().IsClosed());
+            });
         }
 
         Y_UNIT_TEST(ReleasesLastProducerOwnerOnAck) {

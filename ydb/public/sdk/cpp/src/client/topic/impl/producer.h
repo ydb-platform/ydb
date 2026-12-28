@@ -389,7 +389,7 @@ private:
     bool TryAcquireMainWorker();
     void WakeMainWorkerThread();
     void RunMainWorkerLoop();
-    void RunMainWorkerAcquired(std::int64_t owner, bool flushOnly = false);
+    void RunMainWorkerAcquired(std::int64_t owner);
 
     void NonBlockingClose();
 
@@ -488,8 +488,6 @@ private:
     THolder<IThreadFactory::IThread> MainWorkerThread;
     NYT::NThreading::TEventCount MainWorkerEvent;
 
-    NThreading::TPromise<void> ClosePromise;
-    NThreading::TFuture<void> CloseFuture;
     NThreading::TPromise<void> ShutdownPromise;
     NThreading::TFuture<void> ShutdownFuture;
 

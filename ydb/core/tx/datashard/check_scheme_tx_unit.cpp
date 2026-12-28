@@ -15,7 +15,7 @@
 namespace NKikimr {
 namespace NDataShard {
 
-static bool IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
+static bool HasGeneratedBuildMarker(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
     const auto& initiate = tx.GetInitiateBuildIndex();
     const auto& finalize = tx.GetFinalizeBuildIndex();
     const auto& outcome = finalize.GetOutcome();
@@ -54,6 +54,7 @@ private:
     bool CheckPrepareIndexValidation(TActiveTransaction *activeTx);
     bool CheckFinalizeBuildIndex(TActiveTransaction *activeTx);
     bool CheckGeneratedBuildIdentity(TActiveTransaction *activeTx);
+    bool HasGeneratedBuildOwner(const NKikimrTxDataShard::TFinalizeBuildIndex& finalize);
     TPathId GetAlterTablePathId(const NKikimrSchemeOp::TTableDescription& alter) const;
     bool DropsGeneratedBuild(const NKikimrSchemeOp::TTableDescription& alter);
     bool CheckDropIndexNotice(TActiveTransaction *activeTx);
@@ -106,7 +107,7 @@ std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckBuildRetry(TActiveTrans
     NKikimrTxDataShard::TFlatSchemeTransaction prepared;
     Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid scheme tx body for tx " << txId);
     const auto& retry = activeTx->GetSchemeTx();
-    if (!IsGeneratedBuildTx(prepared) && !IsGeneratedBuildTx(retry)
+    if (!HasGeneratedBuildMarker(prepared) && !HasGeneratedBuildMarker(retry)
         && !DropsGeneratedBuild(prepared.GetAlterTable()) && !DropsGeneratedBuild(retry.GetAlterTable()))
     {
         return std::nullopt;
@@ -200,9 +201,11 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         {"generation", seqNo.Generation},
         {"round", seqNo.Round});
 
-    const bool generatedBuild = IsGeneratedBuildTx(tx);
+    const auto& finalize = tx.GetFinalizeBuildIndex();
+    const bool generatedBuild = HasGeneratedBuildMarker(tx)
+        || (tx.HasFinalizeBuildIndex() && !finalize.GetOutcome().HasApply() && HasGeneratedBuildOwner(finalize));
     const auto targetCount = tx.HasInitiateBuildIndex() ? tx.GetInitiateBuildIndex().BuildColumnIdsSize()
-        : tx.GetFinalizeBuildIndex().BuildColumnIdsSize();
+        : finalize.BuildColumnIdsSize();
     if (generatedBuild && targetCount != 1) {
         BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
             "Generated column builds require exactly one target column");
@@ -909,6 +912,19 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
         ->AddError(NKikimrTxDataShard::TError::SCHEME_CHANGED, TStringBuilder()
             << "Generated column build identity mismatch for build " << buildId);
     return false;
+}
+
+bool TCheckSchemeTxUnit::HasGeneratedBuildOwner(const NKikimrTxDataShard::TFinalizeBuildIndex& finalize) {
+    const auto buildId = finalize.GetBuildIndexId();
+    const auto pathId = TPathId::FromProto(finalize.GetPathId());
+    if (!buildId || pathId.OwnerId != DataShard.GetPathOwnerId()) {
+        return false;
+    }
+
+    const auto table = DataShard.FindUserTable(pathId);
+    return table && AnyOf(table->Columns, [buildId](const auto& entry) {
+        return entry.second.IsStoredGenerated && entry.second.MatchesActiveBuild(buildId);
+    });
 }
 
 bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {

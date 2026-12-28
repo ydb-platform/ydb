@@ -2,6 +2,7 @@
 
 #include <ydb/public/api/protos/ydb_query.pb.h>
 
+#include <util/generic/vector.h>
 #include <util/generic/yexception.h>
 #include <util/stream/file.h>
 #include <util/stream/output.h>

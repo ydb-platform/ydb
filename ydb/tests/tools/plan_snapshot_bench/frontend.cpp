@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/host/kqp_transform.h>
 #include <ydb/core/kqp/host/new_parser/kqp_new_parser.h>
 #include <ydb/core/kqp/host/new_parser/rbo/kqp_rbo_lowering.h>
+#include <ydb/core/kqp/opt/kqp_opt.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_snapshot.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_transformer.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>

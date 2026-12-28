@@ -54,62 +54,51 @@ TTransportChaosInjector::TTransportChaosInjector(
     Y_ABORT_UNLESS(UnderlyingTransport);
 }
 
-void TTransportChaosInjector::AddNode(
-    THotSwap<TDisabledNodes>& nodes,
-    ui32 nodeId)
+std::optional<TTransportChaosInjector::ENodeMode>
+TTransportChaosInjector::GetNodeMode(ui32 nodeId) const
 {
-    const auto current = nodes.AtomicLoad();
-    if (current->NodeIds.contains(nodeId)) {
-        return;
-    }
-
-    auto next = MakeIntrusive<TDisabledNodes>();
-    next->NodeIds = current->NodeIds;
-    next->NodeIds.insert(nodeId);
-    nodes.AtomicStore(next);
+    const auto current = NodeModes.AtomicLoad();
+    const auto* mode = current->Modes.FindPtr(nodeId);
+    return mode ? std::make_optional(*mode) : std::nullopt;
 }
 
-void TTransportChaosInjector::RemoveNode(
-    THotSwap<TDisabledNodes>& nodes,
-    ui32 nodeId)
+void TTransportChaosInjector::SetNodeMode(
+    ui32 nodeId,
+    std::optional<ENodeMode> mode)
 {
-    const auto current = nodes.AtomicLoad();
-    if (!current->NodeIds.contains(nodeId)) {
-        return;
+    auto next = MakeIntrusive<TNodeModes>();
+    next->Modes = NodeModes.AtomicLoad()->Modes;
+    if (mode) {
+        next->Modes[nodeId] = *mode;
+    } else {
+        next->Modes.erase(nodeId);
     }
-
-    auto next = MakeIntrusive<TDisabledNodes>();
-    next->NodeIds = current->NodeIds;
-    next->NodeIds.erase(nodeId);
-    nodes.AtomicStore(next);
+    NodeModes.AtomicStore(next);
 }
 
 void TTransportChaosInjector::DisableNode(ui32 nodeId)
 {
-    RemoveNode(NodesWithLostWriteReplies, nodeId);
-    AddNode(DisabledNodes, nodeId);
+    SetNodeMode(nodeId, ENodeMode::Disabled);
 }
 
 void TTransportChaosInjector::EnableNode(ui32 nodeId)
 {
-    RemoveNode(DisabledNodes, nodeId);
-    RemoveNode(NodesWithLostWriteReplies, nodeId);
+    SetNodeMode(nodeId, std::nullopt);
 }
 
 bool TTransportChaosInjector::IsNodeDisabled(ui32 nodeId) const
 {
-    return DisabledNodes.AtomicLoad()->NodeIds.contains(nodeId);
+    return GetNodeMode(nodeId) == ENodeMode::Disabled;
 }
 
 void TTransportChaosInjector::LoseWriteRepliesFromNode(ui32 nodeId)
 {
-    RemoveNode(DisabledNodes, nodeId);
-    AddNode(NodesWithLostWriteReplies, nodeId);
+    SetNodeMode(nodeId, ENodeMode::WriteRepliesLost);
 }
 
 bool TTransportChaosInjector::AreWriteRepliesLost(ui32 nodeId) const
 {
-    return NodesWithLostWriteReplies.AtomicLoad()->NodeIds.contains(nodeId);
+    return GetNodeMode(nodeId) == ENodeMode::WriteRepliesLost;
 }
 
 void TTransportChaosInjector::ArmFaultRule(TFaultRule rule)

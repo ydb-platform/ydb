@@ -474,6 +474,10 @@ class NbsCase(NbsTestBase):
         )
         assert response.status_code == 200, 'chaos {} for node {}: HTTP {}'.format(
             action, node_id, response.status_code)
+        # A rejected action still returns 200 with an "Invalid ..." page.
+        assert 'Chaos configuration updated' in response.text, (
+            'chaos {} for node {} was not applied: {}'.format(
+                action, node_id, response.text[:200]))
 
     def tablet_generation(self, tablet_id):
         """Generation from the standard tablet mon page, or None if it is down.

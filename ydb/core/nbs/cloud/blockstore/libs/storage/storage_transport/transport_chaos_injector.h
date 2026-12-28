@@ -4,11 +4,13 @@
 
 #include <library/cpp/threading/hot_swap/hot_swap.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 #include <util/system/mutex.h>
 
 #include <memory>
+#include <optional>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
@@ -129,9 +131,16 @@ public:
         const THostConnection& connection) override;
 
 private:
-    struct TDisabledNodes: public TAtomicRefCount<TDisabledNodes>
+    // A node is in at most one of these modes; the default is enabled.
+    enum class ENodeMode
     {
-        THashSet<ui32> NodeIds;
+        Disabled,           // Requests to the node fail with undelivery.
+        WriteRepliesLost,   // Direct writes land, their replies are lost.
+    };
+
+    struct TNodeModes: public TAtomicRefCount<TNodeModes>
+    {
+        THashMap<ui32, ENodeMode> Modes;
     };
 
     struct TFaultRules: public TAtomicRefCount<TFaultRules>
@@ -139,14 +148,14 @@ private:
         TVector<TFaultRule> Items;
     };
 
+    // Returns the node mode, or nothing when the node is enabled.
+    [[nodiscard]] std::optional<ENodeMode> GetNodeMode(ui32 nodeId) const;
+    // Sets the node mode, or clears it (enabled), in one atomic store.
+    void SetNodeMode(ui32 nodeId, std::optional<ENodeMode> mode);
+
     const TStorageTransportPtr UnderlyingTransport;
 
-    static void AddNode(THotSwap<TDisabledNodes>& nodes, ui32 nodeId);
-    static void RemoveNode(THotSwap<TDisabledNodes>& nodes, ui32 nodeId);
-
-    THotSwap<TDisabledNodes> DisabledNodes{MakeIntrusive<TDisabledNodes>()};
-    THotSwap<TDisabledNodes> NodesWithLostWriteReplies{
-        MakeIntrusive<TDisabledNodes>()};
+    THotSwap<TNodeModes> NodeModes{MakeIntrusive<TNodeModes>()};
 
     // Serializes writers of FaultRules. THotSwap replaces the pointer
     // without compare-and-swap, so concurrent stores lose updates.

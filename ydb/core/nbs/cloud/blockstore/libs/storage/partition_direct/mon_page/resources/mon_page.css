@@ -111,6 +111,9 @@
 .chaos-toggle-off {
     background-color: #d9534f;
 }
+.chaos-toggle-lost {
+    background-color: #f0ad4e;
+}
 .chaos-btn {
     padding: 1px 6px;
     margin-right: 4px;

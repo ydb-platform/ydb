@@ -18,27 +18,14 @@ namespace {
 
 using EChaosMode = TChaosConfig::TChaosNodeConfig::EChaosMode;
 
-bool IsNodeDisabled(const TChaosConfig& config, ui32 nodeId, ui32 dbgIndex)
+EChaosMode NodeMode(const TChaosConfig& config, ui32 nodeId, ui32 dbgIndex)
 {
     const auto* nodeConfig =
         config.NodeConfigs.FindPtr(TChaosConfig::TDbgAndNodeId{
             .NodeId = nodeId,
             .DbgIndex = dbgIndex,
         });
-    return nodeConfig && nodeConfig->Mode == EChaosMode::Disabled;
-}
-
-bool IsNodeWriteRepliesLost(
-    const TChaosConfig& config,
-    ui32 nodeId,
-    ui32 dbgIndex)
-{
-    const auto* nodeConfig =
-        config.NodeConfigs.FindPtr(TChaosConfig::TDbgAndNodeId{
-            .NodeId = nodeId,
-            .DbgIndex = dbgIndex,
-        });
-    return nodeConfig && nodeConfig->Mode == EChaosMode::WriteRepliesLost;
+    return nodeConfig ? nodeConfig->Mode : EChaosMode::Enabled;
 }
 
 void RenderToggle(
@@ -48,17 +35,18 @@ void RenderToggle(
     EChaosMode currentMode,
     IOutputStream& str)
 {
-    const EChaosMode newMode = currentMode == EChaosMode::Disabled
-                                   ? EChaosMode::Enabled
-                                   : EChaosMode::Disabled;
+    // A click disables an active node and enables a disabled one.
     const TStringBuf action =
-        newMode == EChaosMode::Disabled ? "disable" : "enable";
-    const TStringBuf stateClass = currentMode == EChaosMode::Disabled
-                                      ? "chaos-toggle-off"
-                                      : "chaos-toggle-on";
+        currentMode == EChaosMode::Disabled ? "enable" : "disable";
+    TStringBuf stateClass = "chaos-toggle-on";
+    if (currentMode == EChaosMode::Disabled) {
+        stateClass = "chaos-toggle-off";
+    } else if (currentMode == EChaosMode::WriteRepliesLost) {
+        stateClass = "chaos-toggle-lost";
+    }
 
     TStringBuilder label;
-    label << (newMode == EChaosMode::Disabled ? "Disable" : "Enable")
+    label << (currentMode == EChaosMode::Disabled ? "Enable" : "Disable")
           << " node " << nodeId;
     if (dbg == "all") {
         label << " in all DBGs";
@@ -112,20 +100,17 @@ void RenderNodeControls(
 {
     const bool allDisabled = AllOf(
         data.Dbgs,
-        [&](const TDbgSnapshot& dbg) {
-            return IsNodeDisabled(
-                data.Chaos,
-                nodeId,
-                static_cast<ui32>(dbg.Index));
+        [&](const TDbgSnapshot& dbg)
+        {
+            return NodeMode(data.Chaos, nodeId, static_cast<ui32>(dbg.Index)) ==
+                   EChaosMode::Disabled;
         });
     const bool allRepliesLost = AllOf(
         data.Dbgs,
         [&](const TDbgSnapshot& dbg)
         {
-            return IsNodeWriteRepliesLost(
-                data.Chaos,
-                nodeId,
-                static_cast<ui32>(dbg.Index));
+            return NodeMode(data.Chaos, nodeId, static_cast<ui32>(dbg.Index)) ==
+                   EChaosMode::WriteRepliesLost;
         });
 
     if (allDisabled) {
@@ -218,16 +203,14 @@ void RenderChaos(IOutputStream& str, const TMonPageData& data)
                         }
                         for (const auto& dbg: data.Dbgs) {
                             TABLED_CLASS ("chaos-cell") {
-                                const bool disabled = IsNodeDisabled(
-                                    data.Chaos,
-                                    nodeId,
-                                    static_cast<ui32>(dbg.Index));
                                 RenderToggle(
                                     data.TabletInfo,
                                     nodeId,
                                     ToString(dbg.Index),
-                                    disabled ? EChaosMode::Disabled
-                                             : EChaosMode::Enabled,
+                                    NodeMode(
+                                        data.Chaos,
+                                        nodeId,
+                                        static_cast<ui32>(dbg.Index)),
                                     str);
                             }
                         }

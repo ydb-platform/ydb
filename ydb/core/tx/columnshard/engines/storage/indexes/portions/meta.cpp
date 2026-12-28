@@ -71,7 +71,8 @@ TConclusionStatus TIndexByColumns::ValidateForSchema(const NSchemeShard::TOlapSc
         }
         const auto extractorProto = DataExtractor.SerializeToProto();
         const auto& path = extractorProto.GetSubColumn().GetSubColumnName();
-        if (auto status = NArrow::NAccessor::NSubColumns::ValidateJsonPath(NArrow::NAccessor::NSubColumns::ToJsonPath(path)); status.IsFail()) {
+        if (auto status = NArrow::NAccessor::NSubColumns::ValidateSubcolumnPath(NArrow::NAccessor::NSubColumns::ToJsonPath(path));
+            status.IsFail()) {
             YDB_LOG_ERROR("", {"key", path}, {"error", status.GetErrorMessage()});
             return TConclusionStatus::Fail("Invalid sub_column_name: " + status.GetErrorMessage());
         }

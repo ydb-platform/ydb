@@ -26,17 +26,7 @@ enum class EUploadRowsMode {
 struct TColumnBuildTarget {
     ui64 BuildId;
     TVector<ui32> ColumnIds;
-    ui64 SourceTabletId;
-
-    TColumnBuildTarget(ui64 buildId, TVector<ui32> columnIds, ui64 sourceTabletId = 0)
-        : BuildId(buildId)
-        , ColumnIds(std::move(columnIds))
-        , SourceTabletId(sourceTabletId)
-    {}
-
-    TColumnBuildTarget(ui64 buildId, ui32 columnId, ui64 sourceTabletId = 0)
-        : TColumnBuildTarget(buildId, TVector<ui32>{columnId}, sourceTabletId)
-    {}
+    ui64 SourceTabletId = 0;
 };
 
 using TUploadTypes = TVector<std::pair<TString, Ydb::Type>>;

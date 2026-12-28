@@ -17,9 +17,8 @@ namespace NDataShard {
 
 static bool IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
     const auto& initiate = tx.GetInitiateBuildIndex();
-    const auto& finalize = tx.GetFinalizeBuildIndex();
-    return initiate.HasBuildColumnId() || !initiate.GetBuildColumnIds().empty() || initiate.HasBuildIndexId()
-        || finalize.HasBuildColumnId() || !finalize.GetBuildColumnIds().empty();
+    return initiate.HasBuildIndexId() || !initiate.GetBuildColumnIds().empty()
+        || !tx.GetFinalizeBuildIndex().GetBuildColumnIds().empty();
 }
 
 class TCheckSchemeTxUnit : public TExecutionUnit {
@@ -892,20 +891,16 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
 
     const auto pathId = TPathId::FromProto(starting ? initiate.GetPathId() : finalize.GetPathId());
     const auto table = pathId.OwnerId == DataShard.GetPathOwnerId() ? DataShard.FindUserTable(pathId) : nullptr;
-    const auto columnId = starting ? initiate.GetBuildColumnId() : finalize.GetBuildColumnId();
+    const auto& columnIds = starting ? initiate.GetBuildColumnIds() : finalize.GetBuildColumnIds();
     const auto buildId = starting ? initiate.GetBuildIndexId() : finalize.GetBuildIndexId();
     const auto version = starting ? initiate.GetTableSchemaVersion() : finalize.GetTableSchemaVersion();
-    const bool singleton = starting ? initiate.HasBuildColumnId() : finalize.HasBuildColumnId();
-    const auto& group = starting ? initiate.GetBuildColumnIds() : finalize.GetBuildColumnIds();
-    const TConstArrayRef<ui32> columnIds = singleton ? TConstArrayRef<ui32>(&columnId, 1) : TConstArrayRef<ui32>(group);
 
     const bool validShape = starting
         ? !initiate.HasIndexDescription() && !initiate.HasSnapshotName()
         : !finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId()
             && !finalize.HasExtraSnapshotStep() && !finalize.HasExtraSnapshotTxId();
 
-    const bool validEncoding = singleton ? group.empty() : group.size() >= 2;
-    if (validShape && validEncoding && table
+    if (validShape && table
             && (starting ? table->CanInitiateGeneratedColumnBuild(columnIds, buildId)
                          : table->MatchesGeneratedColumnBuild(columnIds, buildId))
             && version && version == table->GetTableSchemaVersion() + 1) {
@@ -931,8 +926,7 @@ bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {
     const auto pathId = GetPathId(finalize);
     const auto snapshotKey = TSnapshotKey(pathId, finalize.GetSnapshotStep(), finalize.GetSnapshotTxId());
 
-    if (!finalize.HasBuildColumnId() && finalize.GetBuildColumnIds().empty()
-            && DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
+    if (finalize.GetBuildColumnIds().empty() && DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TCheckSchemeTxUnit::CheckFinalizeBuildIndex: description has nonexistent snapshot key",
             {"tabletId", DataShard.TabletID()},
             {"activeTxId", activeTx->GetTxId()},

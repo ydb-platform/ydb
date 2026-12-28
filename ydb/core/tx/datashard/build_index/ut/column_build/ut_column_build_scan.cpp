@@ -270,7 +270,7 @@ public:
         constexpr ui64 txId = BuildId + 1;
         const auto sender = Runtime.AllocateEdgeActor();
         auto invalid = tx;
-        invalid.MutableInitiateBuildIndex()->SetBuildColumnId(ValueColumn);
+        invalid.MutableInitiateBuildIndex()->SetBuildColumnIds(1, 0);
         ExpectSchemeChanged(txId, invalid, sender);
         invalid = tx;
         invalid.MutableInitiateBuildIndex()->SetBuildColumnIds(1, SecondColumn);
@@ -873,7 +873,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         auto fillBuild = [&](auto& build) {
             pathId.ToProto(build.MutablePathId());
             build.SetTableSchemaVersion(version);
-            build.SetBuildColumnId(columnId);
+            build.AddBuildColumnIds(columnId);
             build.SetBuildIndexId(buildId);
         };
         if (Finalize) {
@@ -1006,7 +1006,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         auto& initiate = *tx.MutableInitiateBuildIndex();
         pathId.ToProto(initiate.MutablePathId());
         initiate.SetTableSchemaVersion(version + 1);
-        initiate.SetBuildColumnId(columnId);
+        initiate.AddBuildColumnIds(columnId);
         initiate.SetBuildIndexId(TGeneratedColumnScanTest::BuildId);
         test.ExpectSchemeChanged(TGeneratedColumnScanTest::BuildId + 1, tx, runtime.AllocateEdgeActor());
     }
@@ -1077,7 +1077,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
             auto tx = test.FinalizeTx();
             auto subset = tx;
             subset.MutableFinalizeBuildIndex()->ClearBuildColumnIds();
-            subset.MutableFinalizeBuildIndex()->SetBuildColumnId(2);
+            subset.MutableFinalizeBuildIndex()->AddBuildColumnIds(2);
             test.ExpectSchemeChanged(txId, subset, sender);
             test.CompleteSchemeTx(tx, txId);
             test.RestartShard();
@@ -1152,7 +1152,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         pathId.ToProto(finalize.MutablePathId());
         finalize.SetTableSchemaVersion(table.GetTableSchemaVersion() + 1);
         finalize.SetBuildIndexId(buildId);
-        finalize.SetBuildColumnId(columnId);
+        finalize.AddBuildColumnIds(columnId);
         finalize.MutableOutcome()->MutableApply();
 
         test.ExpectSchemeChanged(buildId + 1, tx, test.Runtime.AllocateEdgeActor());
@@ -1174,7 +1174,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         pathId.ToProto(finalize.MutablePathId());
         finalize.SetTableSchemaVersion(table.GetTableSchemaVersion() + 1);
         finalize.SetBuildIndexId(buildId);
-        finalize.SetBuildColumnId(columnId);
+        finalize.AddBuildColumnIds(columnId);
         const auto sender = test.Runtime.AllocateEdgeActor();
         test.ExpectSchemeChanged(buildId + 1, tx, sender); // Generated Finalize requires Apply.
         auto& apply = *finalize.MutableOutcome()->MutableApply();

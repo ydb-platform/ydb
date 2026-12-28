@@ -34,10 +34,7 @@ public:
         const auto pathId = TPathId::FromProto(params.GetPathId());
         Y_ENSURE(pathId.OwnerId == DataShard.GetPathOwnerId());
 
-        const auto columnId = params.GetBuildColumnId();
-        const TConstArrayRef<ui32> columnIds = params.HasBuildColumnId()
-            ? TConstArrayRef<ui32>(&columnId, 1)
-            : TConstArrayRef<ui32>(params.GetBuildColumnIds());
+        const auto& columnIds = params.GetBuildColumnIds();
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 

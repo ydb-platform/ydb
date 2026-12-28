@@ -1636,7 +1636,10 @@ namespace NKikimr::NBsController {
                 .Groups = std::move(pdisk.Groups),
                 .SpaceAvailable = availableSpace,
                 .Operational = disk.Operational,
-                .Decommitted = disk.DecommitStatus != NKikimrBlobStorage::DECOMMIT_UNSET
+                // This flag discounts the disk in layout scoring only. Destination eligibility
+                // above always uses the actual decommission status.
+                .Decommitted = !disk.CountDecommittedDiskInLayout
+                               && disk.DecommitStatus != NKikimrBlobStorage::DECOMMIT_UNSET
                                && IsDecommitted(disk.DecommitStatus),
                 .WhyUnusable = std::move(disk.WhyUnusable),
                 .BridgePileId = disk.BridgePileId,

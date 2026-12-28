@@ -340,7 +340,7 @@ Y_UNIT_TEST_SUITE(GroupReconfiguration) {
             reassign->SetVDiskIdx(0);
 
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
-            ev->SelfHeal = true;
+            ev->RepairOperation = EGroupRepairOperation::SelfHeal;
             ev->Record.MutableRequest()->CopyFrom(reassignRequest);
             NTabletPipe::SendData(SelfId(), ClientId, ev.release(), 0);
         }

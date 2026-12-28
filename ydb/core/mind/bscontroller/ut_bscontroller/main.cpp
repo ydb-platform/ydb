@@ -116,7 +116,9 @@ struct TEnvironmentSetup {
         const TActorId self = Runtime->AllocateEdgeActor();
         auto ev = MakeHolder<TEvBlobStorage::TEvControllerConfigRequest>();
         ev->Record.MutableRequest()->CopyFrom(request);
-        ev->SelfHeal = selfHeal;
+        if (selfHeal) {
+            ev->RepairOperation = EGroupRepairOperation::SelfHeal;
+        }
         if (hostRecords) {
             ev->EnforceHostRecords = hostRecords;
         }

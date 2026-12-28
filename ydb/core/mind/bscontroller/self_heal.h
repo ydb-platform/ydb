@@ -65,6 +65,7 @@ namespace NKikimr::NBsController {
 
         THashMap<TGroupId, std::optional<TGroupContent>> GroupsToUpdate; // groups with faulty groups that are changed or got faulty PDisks for the first time
         std::vector<TVDiskStatusUpdate> VDiskStatusUpdate;
+        std::optional<TVDiskID> TargetLocationCandidate;
         std::optional<bool> GroupLayoutSanitizerEnabled;
         std::optional<bool> AllowMultipleRealmsOccupation;
         std::optional<bool> DonorMode;

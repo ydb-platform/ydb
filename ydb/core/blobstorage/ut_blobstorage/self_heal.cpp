@@ -558,7 +558,9 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
         ev->Record.MutableRequest()->CopyFrom(request);
-        ev->SelfHeal = selfHeal;
+        if (selfHeal) {
+            ev->RepairOperation = EGroupRepairOperation::SelfHeal;
+        }
         env.Runtime->SendToPipe(env.TabletId, sender, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
         auto response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerConfigResponse>(sender);
         return response->Get()->Record.GetResponse();

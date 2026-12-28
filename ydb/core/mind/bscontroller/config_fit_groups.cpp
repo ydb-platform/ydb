@@ -4,10 +4,14 @@
 #include "group_geometry_info.h"
 #include "layout_helpers.h"
 
+#include <span>
+
 namespace NKikimr {
     namespace NBsController {
 
         class TBlobStorageController::TGroupFitter {
+            using ESparePolicy = TTargetLocationPlan::ESparePolicy;
+
             TConfigState& State;
             const ui32 AvailabilityDomainId;
             const bool IgnoreGroupSanityChecks;
@@ -17,7 +21,8 @@ namespace NKikimr {
             const bool IgnoreVSlotQuotaCheck;
             const bool AllowUnusableDisks;
             const bool SettleOnlyOnOperationalDisks;
-            const bool IsSelfHealReasonDecommit;
+            const bool IsMigration;
+            ESparePolicy SparePolicy = ESparePolicy::Regular;
             THashSet<TPDiskId> RequiredPDisks;
             const bool DDisk;
             std::deque<ui64> ExpectedSlotSize;
@@ -48,7 +53,7 @@ namespace NKikimr {
                 , IgnoreVSlotQuotaCheck(cmd.GetIgnoreVSlotQuotaCheck())
                 , AllowUnusableDisks(cmd.GetAllowUnusableDisks())
                 , SettleOnlyOnOperationalDisks(cmd.GetSettleOnlyOnOperationalDisks())
-                , IsSelfHealReasonDecommit(cmd.GetIsSelfHealReasonDecommit())
+                , IsMigration(state.Migration.HasMoves())
                 , DDisk(storagePool.DDisk)
                 , ExpectedSlotSize(expectedSlotSize)
                 , PDiskSpaceMarginPromille(pdiskSpaceMarginPromille)
@@ -59,6 +64,9 @@ namespace NKikimr {
                 , Status(status)
                 , VSlotReadyTimestampQ(vslotReadyTimestampQ)
             {
+                if (cmd.GetIsSelfHealReasonDecommit()) {
+                    SparePolicy = ESparePolicy::Evacuation;
+                }
                 if (AllowUnusableDisks) {
                     for (const TGroupId groupId : groupsToProcess) {
                         if (const TGroupInfo *group = State.Groups.Find(groupId)) {
@@ -421,20 +429,18 @@ namespace NKikimr {
                     throw TExFitGroupError() << "Group has no VDisks to sanitize";
                 }
 
-                auto reassignment = PrepareGroupReassignment(*groupInfo);
-                if (!reassignment.ReplacedSlots.empty()) {
-                    CheckBridgedPartReassignment(*groupInfo, reassignment); // before looking for the place for it
+                const TTargetLocationPlan& plan = State.Migration;
+                TGroupMapperError error;
+                bool placed = TryReassignGroup(*groupInfo, plan.Preferred, layoutRepairRequested, error);
+                if (!placed && !plan.Fallback.Slots.empty()) {
+                    // The fallback goes through the same bridge, donor and destination checks.
+                    placed = TryReassignGroup(*groupInfo, plan.Fallback, layoutRepairRequested, error);
                 }
-                if (layoutRepairRequested) {
-                    if (TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
-                        throw TExFitGroupError() << "Sanitizing requst was blocked, group is one step from DEGRADED or worse";
-                    }
-                }
-
-                if (!reassignment.ReplacedSlots.empty() || layoutRepairRequested) {
-                    TGroupInfo *mutableGroup = State.Groups.FindForUpdate(groupId);
-                    auto placement = AllocateGroupPlacement(*mutableGroup, reassignment, layoutRepairRequested);
-                    ApplyGroupReassignment(mutableGroup, reassignment, placement);
+                if (!placed) {
+                    TExFitGroupError exception;
+                    exception << "failed to allocate group: " << error.ErrorMessage;
+                    exception.GroupMapperError = std::move(error);
+                    throw exception;
                 }
                 State.CheckConsistency();
             }
@@ -456,7 +462,35 @@ namespace NKikimr {
                 bool AccountSpace = false;
             };
 
-            TGroupReassignment PrepareGroupReassignment(const TGroupInfo& groupInfo) const {
+            bool TryReassignGroup(const TGroupInfo& group, const TTargetLocationPlan::TMove& move,
+                    bool layoutRepairRequested, TGroupMapperError& error) {
+                // A mapper fixes the eligible destinations when populated. A failed search
+                // reserves nothing, so we can rebuild it if the retry needs different spares.
+                if (IsMigration && SparePolicy != move.Spares) {
+                    SparePolicy = move.Spares;
+                    Mappers.erase(CurrentPileId);
+                    Mapper = nullptr;
+                }
+                TGroupReassignment reassignment = PrepareGroupReassignment(group, move.Slots);
+                if (reassignment.ReplacedSlots.empty() && !layoutRepairRequested) {
+                    return true;
+                }
+                if (!reassignment.ReplacedSlots.empty()) {
+                    CheckBridgedPartReassignment(group, reassignment);
+                }
+                if (layoutRepairRequested && TBlobStorageGroupInfo::OneStepFromDegradedOrWorse(reassignment.NonOperationalVDisks)) {
+                    throw TExFitGroupError() << "Sanitizing request was blocked, group is one step from DEGRADED or worse";
+                }
+
+                TGroupPlacement placement;
+                if (!TryAllocateGroupPlacement(group, reassignment, layoutRepairRequested, placement, error)) {
+                    return false;
+                }
+                ApplyGroupReassignment(State.Groups.FindForUpdate(group.ID), reassignment, placement);
+                return true;
+            }
+
+            TGroupReassignment PrepareGroupReassignment(const TGroupInfo& groupInfo, std::span<const TVSlotId> moves) const {
                 TGroupReassignment result(groupInfo.Topology.get());
                 for (const TVSlotInfo *vslot : groupInfo.VDisksInGroup) {
                     if (!vslot->IsOperational()) {
@@ -464,8 +498,12 @@ namespace NKikimr {
                     }
 
                     const auto it = State.ExplicitReconfigureMap.find(vslot->VSlotId);
-                    bool replace = it != State.ExplicitReconfigureMap.end();
-                    const TPDiskId targetPDiskId = replace ? it->second : TPDiskId();
+                    const bool explicitMove = it != State.ExplicitReconfigureMap.end();
+                    TPDiskId targetPDiskId;
+                    if (explicitMove) {
+                        targetPDiskId = it->second;
+                    }
+                    bool replace = explicitMove || std::ranges::find(moves, vslot->VSlotId) != moves.end();
                     if (!replace) {
                         switch (vslot->PDisk->Status) {
                             case NKikimrBlobStorage::EDriveStatus::ACTIVE:
@@ -493,8 +531,7 @@ namespace NKikimr {
 
                     if (targetPDiskId == TPDiskId()) {
                         disk.Reassignment = TGroupMapper::TReplaceVDisk{
-                            .RequireSameNode = State.Self.UseSelfHealLocalPolicy
-                                               && it != State.ExplicitReconfigureMap.end(),
+                            .RequireSameNode = explicitMove && State.Self.UseSelfHealLocalPolicy,
                         };
                     } else if (IgnoreGroupSanityChecks) {
                         if (const auto* owner = StoragePool.GetBackupPile(State.BridgeInfo.get());
@@ -534,9 +571,8 @@ namespace NKikimr {
                 return forbidden;
             }
 
-            TGroupPlacement AllocateGroupPlacement(const TGroupInfo& groupInfo, TGroupReassignment& reassignment,
-                                                   bool layoutRepairRequested) {
-                TGroupPlacement placement;
+            bool TryAllocateGroupPlacement(const TGroupInfo& groupInfo, TGroupReassignment& reassignment,
+                    bool layoutRepairRequested, TGroupPlacement& placement, TGroupMapperError& error) {
                 auto& group = placement.Group;
                 Geometry.ResizeGroup(group);
                 NLayoutChecker::TDomainMapper domainMapper;
@@ -564,17 +600,23 @@ namespace NKikimr {
                     hasMissingSlots |= pdiskId == TPDiskId();
                 });
                 if (!hasMissingSlots && IgnoreGroupSanityChecks) {
-                    return placement;
+                    return true;
                 }
 
                 auto forbidden = CollectForbiddenPDisks(groupInfo, group);
                 if (ShouldRepairLayout(reassignment, layoutRepairRequested, layoutIsValid)) {
                     RepairGroupLayout(groupInfo, reassignment, placement, std::move(forbidden));
                 } else {
-                    AllocateReplacementSlots(groupInfo, reassignment, placement, std::move(forbidden));
+                    TGroupMapper::TReassignmentOutcome outcome = AllocateReplacementSlots(groupInfo, reassignment, std::move(forbidden));
+                    if (!outcome.Success) {
+                        error = std::move(outcome.Error);
+                        return false;
+                    }
+                    placement.RequiredSpace = outcome.RequiredSpace;
+                    placement.Group = std::move(outcome.Group);
                 }
                 placement.AccountSpace = !IgnoreVSlotQuotaCheck;
-                return placement;
+                return true;
             }
 
             bool ShouldRepairLayout(const TGroupReassignment& reassignment, bool layoutRepairRequested,
@@ -582,8 +624,8 @@ namespace NKikimr {
                 if (reassignment.ReplacedSlots.empty()) {
                     return layoutRepairRequested;
                 }
-                if (!State.Self.IsGroupLayoutSanitizerEnabled() || LayoutPolicy.AllowsRelaxedPlacement()
-                    || layoutIsValid || reassignment.ReplacedSlots.size() != 1) {
+                if (IsMigration || !State.Self.IsGroupLayoutSanitizerEnabled()
+                    || LayoutPolicy.AllowsRelaxedPlacement() || layoutIsValid || reassignment.ReplacedSlots.size() != 1) {
                     return false;
                 }
 
@@ -611,28 +653,20 @@ namespace NKikimr {
                 }
             }
 
-            void AllocateReplacementSlots(const TGroupInfo& groupInfo, TGroupReassignment& reassignment,
-                                          TGroupPlacement& placement, TGroupMapper::TForbiddenPDisks forbidden) {
+            TGroupMapper::TReassignmentOutcome AllocateReplacementSlots(const TGroupInfo& groupInfo,
+                    TGroupReassignment& reassignment, TGroupMapper::TForbiddenPDisks forbidden) {
                 TGroupMapper::TReassignmentRequest request;
                 request.GroupId = groupInfo.ID.GetRawId();
                 request.GroupGeneration = groupInfo.Generation;
                 request.VDisks = std::move(reassignment.Disks);
                 request.ForbiddenPDisks = std::move(forbidden);
                 request.GroupSizeInUnits = groupInfo.GroupSizeInUnits;
-                request.TryToRelocateLocallyFirst = State.Self.TryToRelocateBrokenDisksLocallyFirst;
+                request.TryToRelocateLocallyFirst = !IsMigration && State.Self.TryToRelocateBrokenDisksLocallyFirst;
                 request.IgnoreGroupLayoutChecks = LayoutPolicy.AllowsRelaxedPlacement();
                 request.PileScope = GetPlacementScope(groupInfo.BridgePileId);
 
                 EnsureGroupMapper();
-                auto outcome = Mapper->AllocateGroupReassignment(std::move(request));
-                if (!outcome.Success) {
-                    TExFitGroupError errorException;
-                    errorException << "failed to allocate group: " << outcome.Error.ErrorMessage;
-                    errorException.GroupMapperError = std::move(outcome.Error);
-                    throw errorException;
-                }
-                placement.RequiredSpace = outcome.RequiredSpace;
-                placement.Group = std::move(outcome.Group);
+                return Mapper->AllocateGroupReassignment(std::move(request));
             }
 
             void CheckBridgedPartReassignment(const TGroupInfo& groupInfo, const TGroupReassignment& reassignment) const {
@@ -792,7 +826,7 @@ namespace NKikimr {
                         .WithAttentionToReplication = State.Fit.WithAttentionToReplication,
                         .IgnoreVSlotQuotaCheck = IgnoreVSlotQuotaCheck,
                         .SettleOnlyOnOperationalDisks = SettleOnlyOnOperationalDisks,
-                        .IsSelfHealReasonDecommit = IsSelfHealReasonDecommit,
+                        .IsSelfHealReasonDecommit = SparePolicy == ESparePolicy::Evacuation,
                         .SpaceColorBorder = State.Self.PDiskSpaceColorBorder,
                         .SpaceMarginPromille = PDiskSpaceMarginPromille,
                     });
@@ -845,12 +879,26 @@ namespace NKikimr {
                 }
 
                 const TStoragePoolInfo::TPlacementFilters filters = StoragePool.GetPlacementFilters();
+                const bool strictMirrorLayout = StoragePool.ErasureSpecies == TBlobStorageGroupType::ErasureMirror3dc
+                    && !State.Self.AllowMultipleRealmsOccupation;
                 State.PDisks.ForEach([&](const TPDiskId& id, const TPDiskInfo& info) {
-                    bool usable = info.BoxId == boxId && !State.PDisksToRemove.contains(id);
-                    if (usable) {
-                        usable = filters.Matches(info.Kind, info.SharedWithOs, info.ReadCentric, State.HostRecords->GetLocation(id.NodeId));
+                    const bool required = RequiredPDisks.contains(id);
+                    const bool inBox = info.BoxId == boxId && !State.PDisksToRemove.contains(id);
+                    if (!inBox && !required) {
+                        return;
                     }
-                    if (!usable && !RequiredPDisks.contains(id)) {
+                    const TNodeLocation* location = State.HostRecords->FindLocation(id.NodeId);
+                    if (!location && IsMigration) {
+                        return;
+                    }
+                    Y_ABORT_UNLESS(location);
+                    bool usable = inBox && (!IsMigration || info.Mood == TPDiskMood::Normal)
+                        && filters.Matches(info.Kind, info.SharedWithOs, info.ReadCentric, *location);
+                    if (SparePolicy == ESparePolicy::ReserveForEvacuation
+                            && info.DecommitStatus == NKikimrBlobStorage::DECOMMIT_NONE) {
+                        usable = false;
+                    }
+                    if (!usable && !required) {
                         return;
                     }
 
@@ -864,7 +912,7 @@ namespace NKikimr {
 
                     TGroupMapper::TPDiskState pdisk;
                     pdisk.PDiskId = id;
-                    pdisk.Location = State.HostRecords->GetLocation(id.NodeId);
+                    pdisk.Location = *location;
                     pdisk.Usable = usable;
                     // static usage comes from the storage config of the state, which may be the one being validated
                     const auto staticIt = State.StaticPDisks.find(id);
@@ -885,6 +933,10 @@ namespace NKikimr {
                     pdisk.DriveStatus = info.Status;
                     pdisk.MaintenanceStatus = info.MaintenanceStatus;
                     pdisk.DecommitStatus = info.DecommitStatus;
+                    // Score eligible migration destinations (including DECOMMIT_REJECTED) as ordinary disks.
+                    // Under strict layout checks, retained disks must also pin their realm during search.
+                    pdisk.CountDecommittedDiskInLayout = IsMigration
+                        && (strictMirrorLayout || !required);
                     if (!usable) {
                         pdisk.WhyUnusable += 'X';
                     }

@@ -1614,6 +1614,7 @@ public:
             static TPlacementFilters Deserialize(const TString& data);
         };
 
+        TPDiskFilters GetTargetLocationFilters() const;
         TPlacementFilters GetPlacementFilters() const;
         using TFilterErrorHandler = std::function<void(const NKikimrBlobStorage::TPDiskFilter&, const yexception&)>;
         static TPlacementFilters GetPlacementFilters(const NKikimrBlobStorage::TDefineStoragePool& pool,
@@ -1989,10 +1990,13 @@ private:
             EvProcessSyncers,
             EvRetrySyncers,
             EvReconcileDataCenterStates,
+            EvCheckTargetLocations,
         };
 
         struct TEvUpdateSystemViews : public TEventLocal<TEvUpdateSystemViews, EvUpdateSystemViews> {};
         struct TEvUpdateSelfHealCounters : TEventLocal<TEvUpdateSelfHealCounters, EvUpdateSelfHealCounters> {};
+
+        struct TEvCheckTargetLocations : TEventLocal<TEvCheckTargetLocations, EvCheckTargetLocations> {};
 
         struct TEvDropDonor : TEventLocal<TEvDropDonor, EvDropDonor> {
             std::vector<TVSlotId> VSlotIds;
@@ -2063,6 +2067,30 @@ private:
     void ProcessVDiskStatus(TNodeId nodeId, const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TVDiskStatus>& s);
 
     void UpdateSelfHealCounters();
+    struct TTargetLocationPlan {
+        enum class ESparePolicy : ui8 {
+            Regular = 0,
+            Evacuation,
+            ReserveForEvacuation,
+        };
+
+        struct TMove {
+            std::vector<TVSlotId> Slots;
+            ESparePolicy Spares = ESparePolicy::Regular;
+
+            void Add(const TVSlotInfo* slot);
+        };
+
+        TMove Preferred;
+        TMove Fallback;
+
+        bool HasMoves() const;
+    };
+
+    std::optional<std::pair<TBoxStoragePoolId, TGroupId>> TargetLocationCursor;
+    void CheckTargetLocations();
+    TTargetLocationPlan PlanTargetLocationMigration(const TGroupInfo& group,
+        const TStoragePoolInfo::TPDiskFilters& targets) const;
 
     void ValidateInternalState();
 
@@ -3023,6 +3051,7 @@ public:
             hFunc(TEvBlobStorage::TEvControllerProposeGroupKey, Handle);
             hFunc(TEvPrivate::TEvUpdateSystemViews, Handle);
             cFunc(TEvPrivate::EvUpdateSelfHealCounters, UpdateSelfHealCounters);
+            cFunc(TEvPrivate::EvCheckTargetLocations, CheckTargetLocations);
             hFunc(TEvPrivate::TEvDropDonor, Handle);
             hFunc(TEvBlobStorage::TEvControllerScrubQueryStartQuantum, Handle);
             hFunc(TEvBlobStorage::TEvControllerScrubQuantumFinished, Handle);
@@ -3058,6 +3087,7 @@ public:
         PushStaticGroupsToSelfHeal();
         UpdateSystemViews();
         UpdateSelfHealCounters();
+        CheckTargetLocations();
         SignalTabletActive(TActivationContext::AsActorContext());
         GroupStateActorId = Register(NGroupSyncer::CreateGroupStateActor(SelfId()));
         for (const auto& [groupId, group] : GroupMap) {

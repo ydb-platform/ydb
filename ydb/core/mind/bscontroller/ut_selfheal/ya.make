@@ -5,6 +5,7 @@ SIZE(MEDIUM)
 SRCS(
     main.cpp
     self_heal_actor_ut.cpp
+    target_locations_ut.cpp
     defs.h
     env.h
     events.h

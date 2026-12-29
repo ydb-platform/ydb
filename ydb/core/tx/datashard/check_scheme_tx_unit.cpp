@@ -33,8 +33,9 @@ public:
                   const TActorContext &ctx) override;
 
 private:
-    bool IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) const;
-    bool HasGeneratedBuildOwner(ui64 buildId) const;
+    bool NeedsGeneratedBuildChecks(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) const;
+    bool AltersGeneratedBuild(const NKikimrSchemeOp::TTableDescription& alter) const;
+    bool ConflictsWithGeneratedBuild(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) const;
     bool CheckGeneratedBuild(TActiveTransaction* activeTx);
     std::optional<EExecutionStatus> CheckPreparedBuild(TActiveTransaction* activeTx, TTransactionContext& txc,
         const TSchemaOperation& schemaOp, bool generated);
@@ -117,7 +118,7 @@ std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckPreparedBuild(TActiveTr
     NKikimrTxDataShard::TFlatSchemeTransaction prepared;
     Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid scheme tx body for tx " << schemaOp.TxId);
     // Ordinary ALTER retries can replace their body. Neither side may add or remove a STORED build.
-    if (!generated && !IsGeneratedBuildTx(prepared)) {
+    if (!generated && !NeedsGeneratedBuildChecks(prepared) && !ConflictsWithGeneratedBuild(prepared)) {
         return std::nullopt;
     }
     if (schemaOp.TxId != activeTx->GetTxId()) {
@@ -222,9 +223,17 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         return EExecutionStatus::Executed;
     }
 
+    // Ordinary retries can replace their prepared body, so check ownership before allowing a retry.
+    if (ConflictsWithGeneratedBuild(tx)) {
+        BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
+            "Build ID is already owned by an active STORED column build");
+        op->Abort(EExecutionUnitKind::FinishPropose);
+        return EExecutionStatus::Executed;
+    }
+
     // A planned transaction still owns the schema slot. Its body may be unloaded after restart.
     const auto* schemaOp = Pipeline.GetSchemaOp();
-    const bool generated = IsGeneratedBuildTx(tx);
+    const bool generated = NeedsGeneratedBuildChecks(tx);
     if (schemaOp && (!generated || schemaOp->TxId == op->GetTxId())
         && (schemaOp->IsAlter() || schemaOp->IsInitiateBuildIndex() || schemaOp->IsFinalizeBuildIndex()))
     {
@@ -881,25 +890,18 @@ static bool AltersStoredColumnBuild(const TUserTable::TUserColumn* current, cons
         && (SetsStoredExpression(delta) || (current && current->IsStoredGenerated));
 }
 
-bool TCheckSchemeTxUnit::HasGeneratedBuildOwner(ui64 buildId) const {
-    return buildId && AnyOf(DataShard.GetUserTables(), [buildId](const auto& table) {
-        return AnyOf(table.second->Columns, [buildId](const auto& column) {
-            return column.second.IsStoredGenerated && column.second.MatchesActiveBuild(buildId);
-        });
-    });
-}
-
-bool TCheckSchemeTxUnit::IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) const {
+bool TCheckSchemeTxUnit::NeedsGeneratedBuildChecks(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) const {
+    // Invalid wire forms must also go through validation instead of falling back to a snapshot build.
     if (tx.HasInitiateBuildIndex()) {
         return GetBuildKind(tx.GetInitiateBuildIndex()) != EBuildKind::Snapshot;
     }
     if (tx.HasFinalizeBuildIndex()) {
-        // Build progress is keyed by build ID across the shard, independent of the requested path.
-        const auto& finalize = tx.GetFinalizeBuildIndex();
-        return GetBuildKind(finalize) != EBuildKind::Snapshot || HasGeneratedBuildOwner(finalize.GetBuildIndexId());
+        return GetBuildKind(tx.GetFinalizeBuildIndex()) != EBuildKind::Snapshot;
     }
+    return tx.HasAlterTable() && AltersGeneratedBuild(tx.GetAlterTable());
+}
 
-    const auto& alter = tx.GetAlterTable();
+bool TCheckSchemeTxUnit::AltersGeneratedBuild(const NKikimrSchemeOp::TTableDescription& alter) const {
     if (!alter.ColumnsSize() && !alter.DropColumnsSize() && !alter.KeyColumnIdsSize()) {
         return false;
     }
@@ -926,11 +928,35 @@ bool TCheckSchemeTxUnit::IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchem
         const auto* column = current(col.GetId());
         // A visible column can receive STORED expression metadata in an ordinary ALTER.
         const bool addsColumn = table && !column;
-        return AltersStoredColumnBuild(column, col) || HasGeneratedBuildOwner(col.GetBuildIndexId())
+        return AltersStoredColumnBuild(column, col)
             || (SetsStoredExpression(col) && (addsColumn || buildingColumns.contains(col.GetId())));
     }) || AnyOf(alter.GetKeyColumnIds(), [&](ui32 id) {
         const auto* column = current(id);
         return column && column->IsBuildingStoredColumn();
+    });
+}
+
+bool TCheckSchemeTxUnit::ConflictsWithGeneratedBuild(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) const {
+    // Snapshot finalization removes scan progress. ALTER can assign an ID to another column.
+    THashSet<ui64> buildIds;
+    if (tx.HasFinalizeBuildIndex()) {
+        const auto& finalize = tx.GetFinalizeBuildIndex();
+        if (GetBuildKind(finalize) == EBuildKind::Snapshot && finalize.GetBuildIndexId()) {
+            buildIds.insert(finalize.GetBuildIndexId());
+        }
+    } else if (tx.HasAlterTable()) {
+        for (const auto& col : tx.GetAlterTable().GetColumns()) {
+            if (col.GetBuildIndexId()) {
+                buildIds.insert(col.GetBuildIndexId());
+            }
+        }
+    }
+
+    // Build progress is keyed by build ID across the shard, independent of the requested path.
+    return !buildIds.empty() && AnyOf(DataShard.GetUserTables(), [&](const auto& table) {
+        return AnyOf(table.second->Columns, [&](const auto& column) {
+            return column.second.IsBuildingStoredColumn() && buildIds.contains(column.second.BuildIndexId);
+        });
     });
 }
 
@@ -979,9 +1005,6 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuild(TActiveTransaction* activeTx) {
                 || (!column && SetsStoredExpression(col) && (!col.GetIsBuildInProgress() || col.HasBuildIndexId())))
             {
                 return reject("ALTER may only add a new hidden, unowned STORED column");
-            }
-            if (HasGeneratedBuildOwner(col.GetBuildIndexId())) {
-                return reject("ALTER cannot assign the owner of an active STORED column build");
             }
         }
         return true;

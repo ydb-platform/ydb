@@ -1184,6 +1184,38 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), terminal.SerializeAsString());
     }
 
+    Y_UNIT_TEST(PreparedSnapshotFinalizeRejectsStoredBuildId) {
+        TGeneratedColumnScanTest test;
+        const auto terminal = test.RunScanAndWaitForTerminalReport();
+        const auto snapshot = test.TakeSnapshot();
+        const NDataShard::TSnapshotKey key(test.GetTableId().PathId, snapshot.Step, snapshot.TxId);
+        const auto txId = test.BuildId + 1;
+        const auto snapshotBuildId = test.BuildId + 2;
+        auto tx = test.MakeBuildTx(/*finalize=*/true);
+        auto& finalize = *tx.MutableFinalizeBuildIndex();
+        finalize.ClearBuildColumnIds();
+        finalize.ClearIsStoredColumnBuild();
+        finalize.ClearOutcome();
+        finalize.SetSnapshotStep(snapshot.Step);
+        finalize.SetSnapshotTxId(snapshot.TxId);
+        finalize.SetBuildIndexId(snapshotBuildId);
+        test.PrepareSchemeTx(txId, tx);
+        test.RestartShard();
+
+        *tx.MutableSeqNo() = test.MakeAlterTx().GetSeqNo();
+        finalize.SetBuildIndexId(test.BuildId);
+        test.ExpectSchemeChanged(txId, tx);
+        finalize.SetIsStoredColumnBuild(false);
+        test.ExpectSchemeChanged(txId, tx);
+        UNIT_ASSERT(test.FirstShard().GetSnapshotManager().FindAvailable(key));
+
+        // An ordinary retry may add the explicit discriminator and consume its own snapshot.
+        finalize.SetBuildIndexId(snapshotBuildId);
+        test.ExecuteSchemeTx(txId, tx);
+        UNIT_ASSERT(!test.FirstShard().GetSnapshotManager().FindAvailable(key));
+        UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), terminal.SerializeAsString());
+    }
+
     Y_UNIT_TEST(GeneratedPublicationRejectsLateRollback) {
         TGeneratedColumnScanTest test(/*seedRow=*/false, /*preassignBuildId=*/false);
         const auto pathId = test.GetTableId().PathId;

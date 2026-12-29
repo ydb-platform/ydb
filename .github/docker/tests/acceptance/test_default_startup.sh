@@ -33,7 +33,8 @@ test_default_startup() {
         scenario "repeated aggregates beyond the MiniKQL compilation threshold"
         local attempt
         for attempt in {1..25}; do
-            assert_sql_contains "$container" 'SELECT SUM(id) AS total FROM acceptance_default;' '1'
+            run_sql "$container" 'SELECT SUM(id) AS total FROM acceptance_default;' --format json-unicode |
+                jq -se '. == [{"total": 1}] or error("Unexpected aggregate result: \(.)")' >/dev/null
         done
     fi
     run_sql "$container" 'DROP TABLE acceptance_default;'

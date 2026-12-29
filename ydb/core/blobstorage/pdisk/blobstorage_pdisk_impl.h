@@ -460,6 +460,9 @@ public:
     std::unique_ptr<TCompactionArbiter> CompactionArbiter; // set when the feature is enabled
     struct TCompactionArbiterSpace;
     std::optional<NKikimrBlobStorage::TPDiskSpaceColor::E> CompactionArbiterForcedColor;
+    // what the arbiter last saw, to tell it only about changes
+    ui32 CompactionArbiterFreeChunks = 0;
+    NKikimrBlobStorage::TPDiskSpaceColor::E CompactionArbiterColor = NKikimrBlobStorage::TPDiskSpaceColor::GREEN;
     i64 CompactionAdmissionColorCached = 0;
     void ProcessCompactionBidder(TCompactionBidder& req);
     void UpdateCompactionArbiter(); // Called by the PDisk worker

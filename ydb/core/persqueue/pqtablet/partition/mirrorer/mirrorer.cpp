@@ -233,14 +233,14 @@ void TMirrorer::ProcessError(const TActorContext& ctx, const TString& msg, const
     ProcessError(ctx, msg);
 
     if (response.HasPartitionResponse()) {
-        bool isWriteRequest = response.GetPartitionResponse().HasCookie() && response.GetPartitionResponse().GetCookie() == EEventCookie::WRITE_REQUEST_COOKIE;
+        bool isWriteRequest = response.GetPartitionResponse().HasCookie() && response.GetPartitionResponse().GetCookie() == WRITE_REQUEST_COOKIE;
         if (isWriteRequest) {
             ScheduleWithIncreasingTimeout<TEvPQ::TEvRetryWrite>(SelfId(), WriteRetryTimeout, WRITE_RETRY_TIMEOUT_MAX, ctx);
         }
     }
 }
 
-void TMirrorer::AfterSuccesWrite(const TActorContext& ctx) {
+void TMirrorer::AfterSuccesWrite() {
     PQ_ENSURE(WriteInFlight.empty());
     PQ_ENSURE(WriteRequestInFlight);
     LOG_I(
@@ -255,8 +255,6 @@ void TMirrorer::AfterSuccesWrite(const TActorContext& ctx) {
     Send(SelfId(), new TEvents::TEvWakeup());
 
     WriteRetryTimeout = WRITE_RETRY_TIMEOUT_START;
-
-    TryUpdateWriteTimetsamp(ctx);
 }
 
 void TMirrorer::ProcessWriteResponse(
@@ -294,7 +292,7 @@ void TMirrorer::ProcessWriteResponse(
     }
 
     deferredCommit.Commit();
-    AfterSuccesWrite(ctx);
+    AfterSuccesWrite();
 }
 
 void TMirrorer::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext& ctx) {
@@ -307,25 +305,9 @@ void TMirrorer::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext&
         ProcessError(ctx, response.GetErrorReason(), response);
         return;
     }
-    if (response.HasPartitionResponse()) {
-        const auto& partitionResponse = response.GetPartitionResponse();
-        switch(partitionResponse.GetCookie()) {
-            case EEventCookie::WRITE_REQUEST_COOKIE: {
-                ProcessWriteResponse(ctx, partitionResponse);
-                return;
-            }
-            case EEventCookie::UPDATE_WRITE_TIMESTAMP: {
-                LOG_D(
-                    "Got response to update write timestamp",
-                    {"request", partitionResponse}
-                );
-                return;
-            }
-            default: {
-                ProcessError(ctx, TStringBuilder() << "unexpected partition response: " << response);
-                return;
-            }
-        }
+    if (response.HasPartitionResponse() && response.GetPartitionResponse().GetCookie() == WRITE_REQUEST_COOKIE) {
+        ProcessWriteResponse(ctx, response.GetPartitionResponse());
+        return;
     }
     ProcessError(ctx, TStringBuilder() << "unexpected response: " << response);
 }
@@ -774,53 +756,6 @@ static TDuration GetRewindCommitDelay(const TActorContext& ctx) {
     return TDuration::Seconds(mirrorConfig.GetRewindCommitDelaySeconds());
 }
 
-enum class EStaleReadStatus {
-    Unknown,
-    ForceDelay,    // postpone decision
-    NonStale,      // the reading session has some data
-    HasUnreadData, // the reading session hasn't reached the end of the topic yet.
-    CommitLag,     // all data has been read, but the commit is missing
-    AllCommitted,  // all data has been read and commited offset points to the end of topic
-};
-
-static EStaleReadStatus ReadSessionStaleStatus(const TActorContext& ctx, bool hasLastReadOffset, TInstant init, const NYdb::NTopic::TReadSessionEvent::TPartitionSessionStatusEvent* streamStatus) {
-    if (hasLastReadOffset) { /* seen some data in this read session */
-        return EStaleReadStatus::NonStale;
-    }
-    if (!streamStatus) {
-        return EStaleReadStatus::Unknown;
-    }
-    if (streamStatus->GetReadOffset() != streamStatus->GetEndOffset()) {
-        return EStaleReadStatus::HasUnreadData;
-    }
-    if (ctx.Now() - init <= GetRewindCommitDelay(ctx)) {
-        return EStaleReadStatus::ForceDelay;
-    }
-    if (streamStatus->GetCommittedOffset() < streamStatus->GetEndOffset()) {
-        return EStaleReadStatus::CommitLag;
-    }
-    return EStaleReadStatus::AllCommitted;
-}
-
-void TMirrorer::TryUpdateWriteTimetsamp(const TActorContext &ctx) {
-    // SyncWriteTime removed; mirrored topics always sync source write-time watermark.
-    if (WriteRequestInFlight || !StreamStatus) {
-        return;
-    }
-    const EStaleReadStatus staleStatus = ReadSessionStaleStatus(ctx, LastReadOffset.Defined(), LastInitStageTimestamp, StreamStatus.Get());
-    if (EndOffset != StreamStatus->GetEndOffset() && staleStatus != EStaleReadStatus::AllCommitted) {
-        return;
-    }
-    LOG_I("update write timestamp from original topic: " << StreamStatus->DebugString());
-    THolder<TEvPersQueue::TEvRequest> request = MakeHolder<TEvPersQueue::TEvRequest>();
-    auto req = request->Record.MutablePartitionRequest();
-    req->SetTopic(TopicConverter->GetClientsideName());
-    req->SetPartition(Partition);
-    req->SetCookie(UPDATE_WRITE_TIMESTAMP);
-    req->MutableCmdUpdateWriteTimestamp()->SetWriteTimeMS(StreamStatus->GetWriteTimeHighWatermark().MilliSeconds());
-    ctx.Send(TabletActorId, request.Release());
-}
-
 void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceivedEvent::TCompressedMessage>&& messages) {
     for (auto& msg : messages) {
         ui64 offset = msg.GetOffset();
@@ -1014,7 +949,6 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
             StreamStatus = MakeHolder<TPersQueueReadEvent::TPartitionSessionStatusEvent>(*streamStatus);
             TryRewindCommittedOffset(ctx);
             ctx.Schedule(TDuration::Seconds(1), new TEvPQ::TEvRequestPartitionStatus);
-            TryUpdateWriteTimetsamp(ctx);
         }
     } else if (auto* commitAck = std::get_if<TPersQueueReadEvent::TCommitOffsetAcknowledgementEvent>(&event.value())) {
         LOG_I(
@@ -1057,8 +991,10 @@ bool TMirrorer::TryRewindCommittedOffset(const TActorContext& ctx) {
             {"secondsSinceLastRewindCommit", (ctx.Now() - LastRewindCommitTimestamp).Seconds()}
     );
 
-    const EStaleReadStatus staleStatus = ReadSessionStaleStatus(ctx, LastReadOffset.Defined(), LastInitStageTimestamp, StreamStatus.Get());
-    if (staleStatus != EStaleReadStatus::CommitLag) {
+    // Rewind only if this session reached the end without receiving any messages.
+    if (LastReadOffset.Defined() || StreamStatus->GetReadOffset() != StreamStatus->GetEndOffset()
+            || ctx.Now() - LastInitStageTimestamp <= GetRewindCommitDelay(ctx)
+            || StreamStatus->GetCommittedOffset() >= StreamStatus->GetEndOffset()) {
         return false;
     }
     const auto now = ctx.Now();

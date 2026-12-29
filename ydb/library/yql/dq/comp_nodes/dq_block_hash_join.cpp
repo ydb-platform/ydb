@@ -30,6 +30,7 @@ struct TDqBlockJoinContext {
     EJoinKind Kind;
     TSides<i32> TempStateIndes;
     TBlockHashJoinSettings Settings;
+    bool NeedsBuildKeyNullCheck = false;
     // Pre-computed during graph construction in WrapDqBlockHashJoin using the
     // program's TTypeEnvironment.  This avoids creating TOptionalType objects
     // at runtime (inside DoCalculate) whose lifetime depends on the
@@ -255,7 +256,7 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                     ctx, "BlockHashJoin",
                     TSides<const NPackedTuple::TTupleLayout*>{.Build = Converters_.Build->GetTupleLayout(),
                                                               .Probe = Converters_.Probe->GetTupleLayout()},
-                    AnyJoinSides(meta->Settings))
+                    AnyJoinSides(meta->Settings), meta->NeedsBuildKeyNullCheck)
             , Ctx_(&ctx)
             , Output_(meta, {.Build = Converters_.Build.get(), .Probe = Converters_.Probe.get()}, userBuildTypes, ctx.ArrowMemoryPool)
             , PairFilter_(std::move(pairFilter))
@@ -411,6 +412,8 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
     for (ESide side : EachSide) {
         EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
     }
+    meta.NeedsBuildKeyNullCheck =
+        NeedsBuildKeyNullCheck(itemTypes.Build, meta.KeyColumns.Build, meta.Settings.EqualNullsKeys);
 
     const auto streams = meta.Settings.LeftIsBuild()
         ? TSides<IComputationNode*>{.Build = leftStream, .Probe = rightStream}

@@ -3514,6 +3514,11 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
 
         checkSkipOnAbsentEqual(R"(
             --!syntax_v1
+            SELECT COUNT(*) FROM `/Root/bloomEqualTypesTable` WHERE ts_col = Timestamp("2024-01-04T00:00:00Z")
+        )", "ts_col");
+
+        checkSkipOnAbsentEqual(R"(
+            --!syntax_v1
             SELECT COUNT(*) FROM `/Root/bloomEqualTypesTable` WHERE message = "missing"
         )", "message");
 
@@ -3568,6 +3573,60 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             --!syntax_v1
             SELECT COUNT(*) FROM `/Root/bloomEqualTypesTable` WHERE str_col IS NULL
         )", "[[11u;]]");
+    }
+
+    Y_UNIT_TEST(BloomFilterEqualWithMismatchedNumericTypes) {
+        const bool UseQueryService = true;
+        auto settings = TKikimrSettings().SetColumnShardAlterObjectEnabled(true).SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetDisabledOnSchemeShard(false);
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        csController->SetOverrideLagForCompactionBeforeTierings(TDuration::Seconds(1));
+
+        ExecQuery(kikimr, UseQueryService, R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/bloomInt32PredicateTable` (
+                id Int32 NOT NULL,
+                v Int64,
+                PRIMARY KEY (id),
+                INDEX idx_v_bf LOCAL USING bloom_filter ON (v) WITH (false_positive_probability = 0.01)
+            ) PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = 1)
+        )");
+
+        ExecQuery(kikimr, UseQueryService, R"(
+            --!syntax_v1
+            UPSERT INTO `/Root/bloomInt32PredicateTable` (id, v) VALUES (1, 5l);
+        )");
+
+        csController->WaitCompactions(TDuration::Seconds(5));
+        ExecQuery(kikimr, UseQueryService, R"(
+            ALTER OBJECT `/Root/bloomInt32PredicateTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, SCHEME_NEED_ACTUALIZATION=`true`);
+        )");
+        csController->WaitActualization(TDuration::Seconds(10));
+
+        const TString query = R"(
+            --!syntax_v1
+            DECLARE $value AS Int32;
+            SELECT COUNT(*) FROM `/Root/bloomInt32PredicateTable` WHERE v = $value
+        )";
+        const auto countWithInt32Predicate = [&](const i32 value) {
+            auto params = kikimr.GetTableClient().GetParamsBuilder().AddParam("$value").Int32(value).Build().Build();
+            auto it = kikimr.GetTableClient().StreamExecuteScanQuery(query, params).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            return StreamResultToYson(it);
+        };
+
+        const intptr_t approvedBefore = csController->GetIndexesApprovedOnSelect().Val();
+        CompareYson("[[1u;]]", countWithInt32Predicate(5));
+        UNIT_ASSERT_C(csController->GetIndexesApprovedOnSelect().Val() > approvedBefore,
+            "Expected bloom index to retain the portion for an existing Int32 parameter");
+
+        const intptr_t skippedBefore = csController->GetIndexesSkippingOnSelect().Val();
+        CompareYson("[[0u;]]", countWithInt32Predicate(6));
+        UNIT_ASSERT_C(csController->GetIndexesSkippingOnSelect().Val() > skippedBefore,
+            "Expected bloom index to skip the absent Int32 parameter");
     }
 
     Y_UNIT_TEST(TestIndicesNotWorkingOnNotSupportedDataTypes) {

@@ -4683,7 +4683,7 @@ Y_UNIT_TEST(TestWriteTimeStampEstimate) {
     TFinalizer finalizer(tc);
     tc.Prepare();
 
-    tc.Runtime->SetScheduledLimit(150);
+    tc.Runtime->SetScheduledLimit(5000);
     tc.Runtime->SetDispatchTimeout(TDuration::Seconds(1));
     tc.Runtime->SetLogPriority(NKikimrServices::PERSQUEUE, NLog::PRI_DEBUG);
 
@@ -4700,7 +4700,7 @@ Y_UNIT_TEST(TestWriteTimeStampEstimate) {
 
     PQTabletRestart(tc);
 
-    CmdGetOffset(0, "user1", 0, tc, -1, 0);
+    CmdGetOffset(0, "user1", 0, tc, -1, 1'000'000);
 
     tc.Runtime->UpdateCurrentTime(TInstant::MilliSeconds(2'000'000));
 
@@ -4709,10 +4709,9 @@ Y_UNIT_TEST(TestWriteTimeStampEstimate) {
 
     CmdGetOffset(0, "user1", 0, tc, -1, 2'000'000);
 
-    CmdUpdateWriteTimestamp(0, 3'000'000, tc);
-
-    CmdGetOffset(0, "user1", 0, tc, -1, 3'000'000);
-
+    const auto beforeWakeup = tc.Runtime->GetCurrentTime();
+    tc.Runtime->SimulateSleep(TDuration::Seconds(10));
+    CmdGetOffset(0, "user1", 0, tc, -1, (beforeWakeup + TDuration::Seconds(1)).MilliSeconds());
 }
 
 Y_UNIT_TEST(TestWriteTimestampAfterRestart) {

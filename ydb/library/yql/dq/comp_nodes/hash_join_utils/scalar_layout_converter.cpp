@@ -2,6 +2,7 @@
 
 #include <yql/essentials/minikql/arrow/arrow_util.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/minikql/mkql_node_printer.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
@@ -18,6 +19,7 @@
 #include <util/generic/vector.h>
 #include <util/stream/str.h>
 #include <util/system/unaligned_mem.h>
+
 #include "better_mkql_ensure.h"
 namespace NKikimr::NMiniKQL {
 
@@ -36,6 +38,9 @@ struct IColumnDataExtractor {
     
     virtual ui32 GetElementSize() = 0;
     virtual NPackedTuple::EColumnSizeType GetElementSizeType() = 0;
+    NPackedTuple::EColumnRole GetColumnRole(NPackedTuple::EColumnRole role) const {
+        return role;
+    }
     virtual bool IsFloatingPoint() {
         return false;
     }
@@ -68,9 +73,7 @@ NYql::NUdf::TUnboxedValue CreateFixedSizeValue(const TLayout& data) {
 template <typename TLayout, bool Nullable>
 class TFixedSizeColumnDataExtractor : public IColumnDataExtractor {
 public:
-    TFixedSizeColumnDataExtractor(TType* type)
-        : Type_(type)
-    {}
+    explicit TFixedSizeColumnDataExtractor(const NUdf::TType*) {}
 
     void ExtractForPack(const NYql::NUdf::TUnboxedValue& value, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
         auto& dataStorage = tempStorage.emplace_back(sizeof(TLayout));
@@ -157,17 +160,12 @@ public:
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
         packers.push_back(this);
     }
-
-protected:
-    TType* Type_;
 };
 
 template <bool Nullable>
 class TResourceColumnDataExtractor : public IColumnDataExtractor {
 public:
-    TResourceColumnDataExtractor(TType* type)
-        : Type_(type)
-    {}
+    explicit TResourceColumnDataExtractor(const NUdf::TType*) {}
 
     void ExtractForPack(const NYql::NUdf::TUnboxedValue& value, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
         auto& dataStorage = tempStorage.emplace_back(sizeof(NYql::NUdf::TUnboxedValue));
@@ -224,30 +222,20 @@ public:
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
         packers.push_back(this);
     }
-
-protected:
-    TType* Type_;
 };
 
 template <bool IsNull>
 class TSingularColumnDataExtractor : public IColumnDataExtractor {
 public:
-    TSingularColumnDataExtractor(TType* type) {
-        Y_UNUSED(type);
-    }
+    explicit TSingularColumnDataExtractor(const TType* type)
+        : EmptyContainer_(type->IsEmptyList() || type->IsEmptyDict())
+    {}
 
     void ExtractForPack(const NYql::NUdf::TUnboxedValue& value, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
-        Y_UNUSED(value);
         columnsData.push_back(nullptr);
-
-        if constexpr (IsNull) {
-            auto& bitmapStorage = tempStorage.emplace_back(1);
-            bitmapStorage[0] = 0; // null
-            columnsNullBitmap.push_back(bitmapStorage.data());
-        } else {
-            Y_UNUSED(tempStorage);
-            columnsNullBitmap.push_back(nullptr);
-        }
+        auto& valid = tempStorage.emplace_back(1);
+        valid[0] = !IsNull && value;
+        columnsNullBitmap.push_back(valid.data());
     }
 
     void ExtractForPackBatch(const NYql::NUdf::TUnboxedValue* values, ui32 count, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
@@ -257,9 +245,8 @@ public:
         }
     }
 
-    NYql::NUdf::TUnboxedValue CreateFromUnpack(ui8** columnsData, ui8** columnsNullBitmap, ui32 tupleIndex, [[maybe_unused]] const THolderFactory& holderFactory) override {
-        Y_UNUSED(columnsData, columnsNullBitmap, tupleIndex, holderFactory);
-        return NYql::NUdf::CreateSingularUnboxedValuePod<IsNull>();
+    NUdf::TUnboxedValue CreateFromUnpack(ui8**, ui8**, ui32, const THolderFactory& holderFactory) override {
+        return EmptyContainer_ ? holderFactory.GetEmptyContainerLazy() : NUdf::CreateSingularUnboxedValuePod<IsNull>();
     }
 
     ui32 GetElementSize() override {
@@ -273,14 +260,15 @@ public:
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
         packers.push_back(this);
     }
+
+private:
+    const bool EmptyContainer_;
 };
 
 template <bool Nullable>
 class TStringColumnDataExtractor : public IColumnDataExtractor {
 public:
-    TStringColumnDataExtractor(TType* type)
-        : Type_(type)
-    {}
+    explicit TStringColumnDataExtractor(const NUdf::TType*) {}
 
     void ExtractForPack(const NYql::NUdf::TUnboxedValue& value, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
         auto& bitmapStorage = tempStorage.emplace_back(1);
@@ -429,33 +417,41 @@ public:
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
         packers.push_back(this);
     }
-
-protected:
-    TType* Type_;
 };
 
-template <bool Nullable>
-class TTupleColumnDataExtractor : public IColumnDataExtractor {
+enum class ECompositeKind { Tuple, ExternalOptional, TzDate };
+
+template <ECompositeKind Kind>
+class TCompositeColumnDataExtractor : public IColumnDataExtractor {
 public:
-    TTupleColumnDataExtractor(std::vector<IColumnDataExtractor::TPtr> children, TType* type)
+    TCompositeColumnDataExtractor(std::vector<TPtr> children, const NUdf::TType*)
         : Children_(std::move(children))
-        , Type_(type)
     {}
 
-    void ExtractForPack(const NYql::NUdf::TUnboxedValue& value, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
-        if constexpr (Nullable) {
-            if (!value) {
-                // For null tuple, we need to extract nulls for all children
-                for (auto& child : Children_) {
-                    child->ExtractForPack(NYql::NUdf::TUnboxedValuePod(), columnsData, columnsNullBitmap, tempStorage);
-                }
-                return;
-            }
-        }
+    TCompositeColumnDataExtractor(TPtr inner, const NUdf::TType*) {
+        Children_.push_back(std::move(inner));
+    }
 
-        for (size_t i = 0; i < Children_.size(); i++) {
-            auto element = value.GetElement(i);
-            Children_[i]->ExtractForPack(element, columnsData, columnsNullBitmap, tempStorage);
+    void ExtractForPack(const NYql::NUdf::TUnboxedValue& value, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
+        columnsData.push_back(nullptr);
+        auto& valid = tempStorage.emplace_back(1);
+        valid[0] = static_cast<bool>(value);
+        columnsNullBitmap.push_back(valid.data());
+
+        for (size_t i = 0; i < Children_.size(); ++i) {
+            NUdf::TUnboxedValue field;
+            if (value) {
+                if constexpr (Kind == ECompositeKind::Tuple) {
+                    field = value.GetElement(i);
+                } else if constexpr (Kind == ECompositeKind::ExternalOptional) {
+                    field = value.GetOptionalValue();
+                } else if (i == 0) {
+                    field = value;
+                } else {
+                    field = NUdf::TUnboxedValuePod(value.GetTimezoneId());
+                }
+            }
+            Children_[i]->ExtractForPack(field, columnsData, columnsNullBitmap, tempStorage);
         }
     }
 
@@ -466,108 +462,59 @@ public:
         }
     }
 
-    NYql::NUdf::TUnboxedValue CreateFromUnpack(ui8** columnsData, ui8** columnsNullBitmap, ui32 tupleIndex, [[maybe_unused]] const THolderFactory& holderFactory) override {
-        NYql::NUdf::TUnboxedValue* items = nullptr;
-        auto result = holderFactory.CreateDirectArrayHolder(Children_.size(), items);
-
-        size_t offset = 0;
-        for (size_t i = 0; i < Children_.size(); i++) {
-            // Calculate how many inner columns this child uses
-            std::vector<IColumnDataExtractor*> innerPackers;
-            Children_[i]->AppendInnerExtractors(innerPackers);
-            size_t innerCount = innerPackers.size();
-
-            items[i] = Children_[i]->CreateFromUnpack(
-                columnsData + offset, 
-                columnsNullBitmap + offset, 
-                tupleIndex, 
-                holderFactory);
-
-            offset += innerCount;
+    NUdf::TUnboxedValue CreateFromUnpack(ui8** data, ui8** bitmaps, ui32 row, const THolderFactory& factory) override {
+        if (!(bitmaps[0][row / 8] & (1u << (row % 8)))) {
+            return {};
         }
-
-        return result;
-    }
-
-    ui32 GetElementSize() override {
-        THROW yexception() << "Do not call GetElementSize on tuples";
-    }
-
-    NPackedTuple::EColumnSizeType GetElementSizeType() override {
-        THROW yexception() << "Do not call GetElementSizeType on tuples";
-    }
-
-    void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
-        for (auto& child: Children_) {
-            child->AppendInnerExtractors(packers);
+        auto field = [&](size_t i) {
+            return Children_[i]->CreateFromUnpack(data + Offsets_[i], bitmaps + Offsets_[i], row, factory);
+        };
+        if constexpr (Kind == ECompositeKind::ExternalOptional) {
+            return field(0).MakeOptional();
+        } else if constexpr (Kind == ECompositeKind::TzDate) {
+            auto value = field(0);
+            value.SetTimezoneId(field(1).template Get<ui16>());
+            return value;
+        } else {
+            NUdf::TUnboxedValue* items = nullptr;
+            auto result = factory.CreateDirectArrayHolder(Children_.size(), items);
+            for (size_t i = 0; i < Children_.size(); ++i) {
+                items[i] = field(i);
+            }
+            return result;
         }
     }
 
-protected:
-    std::vector<IColumnDataExtractor::TPtr> Children_;
-    TType* Type_;
-};
-
-template<typename TDate, bool Nullable>
-class TTzDateColumnDataExtractor : public TTupleColumnDataExtractor<Nullable> {
-    using TBase = TTupleColumnDataExtractor<Nullable>;
-    using TDateLayout = typename NUdf::TDataType<TDate>::TLayout;
-
-private:
-    static std::vector<IColumnDataExtractor::TPtr> MakeChildren(TType* type) {
-        std::vector<IColumnDataExtractor::TPtr> children;
-        children.push_back(std::make_unique<TFixedSizeColumnDataExtractor<TDateLayout, false>>(type));
-        children.push_back(std::make_unique<TFixedSizeColumnDataExtractor<ui16, false>>(type));
-        return children;
-    }
-
-public:
-    TTzDateColumnDataExtractor(TType* type) 
-        : TTupleColumnDataExtractor<Nullable>(MakeChildren(type), type)
-    {}
-};
-
-class TExternalOptionalColumnDataExtractor : public IColumnDataExtractor {
-public:
-    TExternalOptionalColumnDataExtractor(IColumnDataExtractor::TPtr inner, [[maybe_unused]] TType* type)
-        : Inner_(std::move(inner))
-    {}
-
-    void ExtractForPack(const NYql::NUdf::TUnboxedValue& value, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
-        Inner_->ExtractForPack(value, columnsData, columnsNullBitmap, tempStorage);
-    }
-
-    void ExtractForPackBatch(const NYql::NUdf::TUnboxedValue* values, ui32 count, TVector<const ui8*>& columnsData, TVector<const ui8*>& columnsNullBitmap, TVector<TVector<ui8>>& tempStorage) override {
-        Inner_->ExtractForPackBatch(values, count, columnsData, columnsNullBitmap, tempStorage);
-    }
-
-    NYql::NUdf::TUnboxedValue CreateFromUnpack(ui8** columnsData, ui8** columnsNullBitmap, ui32 tupleIndex, [[maybe_unused]] const THolderFactory& holderFactory) override {
-        return Inner_->CreateFromUnpack(columnsData, columnsNullBitmap, tupleIndex, holderFactory);
-    }
-
     ui32 GetElementSize() override {
-        return Inner_->GetElementSize();
+        return 0;
     }
 
     NPackedTuple::EColumnSizeType GetElementSizeType() override {
-        return Inner_->GetElementSizeType();
+        return NPackedTuple::EColumnSizeType::Fixed;
     }
 
-    bool IsFloatingPoint() override {
-        return Inner_->IsFloatingPoint();
-    }
-
-    void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& packers) override {
-        packers.push_back(this);
+    void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& extractors) override {
+        extractors.push_back(this);
+        size_t offset = 1;
+        Offsets_.clear();
+        for (auto& child : Children_) {
+            Offsets_.push_back(offset);
+            const size_t start = extractors.size();
+            child->AppendInnerExtractors(extractors);
+            for (size_t i = start; i < extractors.size(); ++i) {
+                offset += extractors[i]->GetElementSizeType() == NPackedTuple::EColumnSizeType::Variable ? 2 : 1;
+            }
+        }
     }
 
 private:
-    IColumnDataExtractor::TPtr Inner_;
+    std::vector<TPtr> Children_;
+    TVector<size_t> Offsets_;
 };
 
 class TVariantColumnDataExtractor : public IColumnDataExtractor {
 public:
-    TVariantColumnDataExtractor(std::vector<IColumnDataExtractor::TPtr> children, TType* type)
+    TVariantColumnDataExtractor(std::vector<IColumnDataExtractor::TPtr> children, const NUdf::TType* type)
     {
         Y_UNUSED(children, type);
     }
@@ -608,35 +555,34 @@ private:
 
 // ------------------------------------------------------------
 
+template <bool Nested>
 struct TColumnDataExtractorTraits {
     using TResult = IColumnDataExtractor;
     using TVariant = TVariantColumnDataExtractor;
     template <bool Nullable>
-    using TTuple = TTupleColumnDataExtractor<Nullable>;
+    using TTuple = TCompositeColumnDataExtractor<ECompositeKind::Tuple>;
     template <typename T, bool Nullable>
-    using TFixedSize = TFixedSizeColumnDataExtractor<T, Nullable>;
+    using TFixedSize = TFixedSizeColumnDataExtractor<T, Nested || Nullable>;
     template <typename TStringType, bool Nullable, NKikimr::NUdf::EDataSlot Slot>
-    using TStrings = TStringColumnDataExtractor<Nullable>;
-    using TExtOptional = TExternalOptionalColumnDataExtractor;
+    using TStrings = TStringColumnDataExtractor<Nested || Nullable>;
+    using TExtOptional = TCompositeColumnDataExtractor<ECompositeKind::ExternalOptional>;
     template<bool Nullable>
-    using TResource = TResourceColumnDataExtractor<Nullable>;
-    template<typename TTzDate, bool Nullable>
-    using TTzDateReader = TTzDateColumnDataExtractor<TTzDate, Nullable>;
+    using TResource = TResourceColumnDataExtractor<Nested || Nullable>;
     template <bool IsNull>
     using TSingular = TSingularColumnDataExtractor<IsNull>;
 
-    constexpr static bool PassType = false;
+    constexpr static bool PassType = true;
 
-    static TResult::TPtr MakePg(const NUdf::TPgTypeDescription&, const NUdf::IPgBuilder*, TType*) {
+    static TResult::TPtr MakePg(const NUdf::TPgTypeDescription&, const NUdf::IPgBuilder*, const NUdf::TType*) {
         MKQL_ENSURE(false, "PG types are not supported in scalar hash join");
     }
 
     template <bool IsNull>
-    static TResult::TPtr MakeSingular(TType* type) {
-        return std::make_unique<TSingular<IsNull>>(type);
+    static TResult::TPtr MakeSingular(const NUdf::TType* type) {
+        return std::make_unique<TSingular<IsNull>>(static_cast<const TType*>(type));
     }
 
-    static TResult::TPtr MakeResource(bool isOptional, TType* type) {
+    static TResult::TPtr MakeResource(bool isOptional, const NUdf::TType* type) {
         if (isOptional) {
             return std::make_unique<TResource<true>>(type);
         } else {
@@ -644,17 +590,15 @@ struct TColumnDataExtractorTraits {
         }
     }
 
-    template<typename TTzDate>
-    static TResult::TPtr MakeTzDate(bool isOptional, TType* type) {
-        if (isOptional) {
-            return std::make_unique<TTzDateReader<TTzDate, true>>(type);
-        } else {
-            return std::make_unique<TTzDateReader<TTzDate, false>>(type);
-        }
+    template <typename TTzDate>
+    static TResult::TPtr MakeTzDate(bool, const NUdf::TType* type) {
+        using TLayout = typename NUdf::TDataType<TTzDate>::TLayout;
+        std::vector<TResult::TPtr> children;
+        children.push_back(std::make_unique<TFixedSizeColumnDataExtractor<TLayout, true>>(type));
+        children.push_back(std::make_unique<TFixedSizeColumnDataExtractor<ui16, true>>(type));
+        return std::make_unique<TCompositeColumnDataExtractor<ECompositeKind::TzDate>>(std::move(children), type);
     }
 };
-
-// ------------------------------------------------------------
 
 class TScalarLayoutConverter : public IScalarLayoutConverter {
 public:
@@ -667,37 +611,8 @@ public:
         , InnerMapping_(Extractors_.size())
         , HolderFactory_(holderFactory)
     {
-        Y_ENSURE(roles.size() == Extractors_.size());
+        TupleLayout_ = MakePackedTupleLayout(Extractors_, roles, InnerExtractors_, InnerMapping_);
 
-        ui32 colCounter = 0;
-        TVector<NPackedTuple::TColumnDesc> columnDescrs;
-        for (size_t i = 0; i < Extractors_.size(); ++i) {
-            auto& extractor = Extractors_[i];
-            auto& mapping = InnerMapping_[i];
-            auto prevSize = InnerExtractors_.size();
-            extractor->AppendInnerExtractors(InnerExtractors_);
-
-            // Each inner extractor corresponds to one column description
-            // InnerMapping tracks which InnerExtractors belong to this top-level extractor
-            for (size_t j = 0; j < InnerExtractors_.size() - prevSize; ++j) {
-                NPackedTuple::TColumnDesc descr;
-                descr.Role = roles[i];
-                columnDescrs.push_back(descr);
-                mapping.push_back(colCounter);
-                colCounter++;
-            }
-        }
-
-        for (size_t i = 0; i < columnDescrs.size(); ++i) {
-            auto& descr = columnDescrs[i];
-            auto* packer = InnerExtractors_[i];
-            descr.DataSize = packer->GetElementSize();
-            descr.SizeType = packer->GetElementSizeType();
-            descr.FloatingPoint = packer->IsFloatingPoint();
-        }
-
-        TupleLayout_ = NPackedTuple::TTupleLayout::Create(columnDescrs);
-        
         // Calculate exact number of pointers needed based on column types
         MaxPointersNeeded_ = 0;
         for (auto* innerExtractor : InnerExtractors_) {
@@ -861,29 +776,11 @@ private:
             columnsData.data(), columnsNullBitmap.data(),
             packedData, packed.Overflow, 0, count);
 
-        // Now extract each tuple for each extractor
         for (ui32 tupleIndex = 0; tupleIndex < count; ++tupleIndex) {
-            // We need to calculate pointer offsets based on inner extractors
             for (size_t i = 0; i < Extractors_.size(); ++i) {
-                const auto& mapping = InnerMapping_[i];
-
-                // Calculate how many pointers we need to pass
-                // (strings have 2 pointers per column: offset + data)
-                size_t pointerOffset = 0;
-                for (size_t j = 0; j < mapping.front(); ++j) {
-                    auto* innerExtractor = InnerExtractors_[j];
-                    if (innerExtractor->GetElementSizeType() == NPackedTuple::EColumnSizeType::Variable) {
-                        pointerOffset += 2; // offset + data
-                    } else {
-                        pointerOffset += 1;
-                    }
-                }
-
+                const auto offset = TupleLayout_->OrigColumns[InnerMapping_[i].front()].OriginalIndex;
                 values[tupleIndex * Extractors_.size() + i] = Extractors_[i]->CreateFromUnpack(
-                    columnsData.data() + pointerOffset,
-                    columnsNullBitmap.data() + pointerOffset,
-                    tupleIndex,
-                    HolderFactory_);
+                    columnsData.data() + offset, columnsNullBitmap.data() + offset, tupleIndex, HolderFactory_);
             }
         }
     }
@@ -911,8 +808,17 @@ IScalarLayoutConverter::TPtr MakeScalarLayoutConverter(
 {
     TVector<IColumnDataExtractor::TPtr> packers;
 
-    for (auto type: types) {
-        packers.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits>(typeInfoHelper, type, nullptr, type));
+    for (auto* type : types) {
+        switch (GetHashJoinColumnLayout(type)) {
+            case EHashJoinColumnLayout::Direct:
+                packers.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits<false>>(typeInfoHelper, type, nullptr));
+                break;
+            case EHashJoinColumnLayout::Composite:
+                packers.emplace_back(DispatchByArrowTraits<TColumnDataExtractorTraits<true>>(typeInfoHelper, type, nullptr));
+                break;
+            case EHashJoinColumnLayout::Serialized:
+                MKQL_ENSURE(false, "Unsupported scalar hash join column type: " << PrintNode(type, true));
+        }
     }
 
     return std::make_unique<TScalarLayoutConverter>(std::move(packers), roles, holderFactory);

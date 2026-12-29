@@ -355,7 +355,8 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, plan->Sizes, owner).Initialized());
         const auto waiting = cache->FindOrStartGenericPlanBuild(plan->Key, {{6, 150}}, waiter);
         UNIT_ASSERT(waiting.Initialized() && !waiting.HasValue());
-        const TVector<TGenericPlanTableStats> large{{64, 1600}};
+        // Past 5000 rows the table is in another size regime.
+        const TVector<TGenericPlanTableStats> large{{6000, 150000}};
         UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, large, other).Initialized());
         const auto failed = cache->FindOrStartGenericPlanBuild(plan->Key, large, waiter);
         UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);

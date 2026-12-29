@@ -483,21 +483,38 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
     }
 
     Y_UNIT_TEST(GenericPlanTableStatsTolerance) {
-        const TGenericPlanTableStats reference{100, 200};
-        UNIT_ASSERT(reference.Fits({50, 400}));
-        UNIT_ASSERT(reference.Fits({200, 100}));
-        UNIT_ASSERT(!reference.Fits({49, 200}));
-        UNIT_ASSERT(!reference.Fits({100, 401}));
-        // A plan with no stored sizes accepts any current sizes.
-        UNIT_ASSERT(TGenericPlanTableStats::Compatible({{1, 1}}, {}));
-        UNIT_ASSERT(TGenericPlanTableStats::Compatible({{100, 200}}, {reference}));
-        UNIT_ASSERT(!TGenericPlanTableStats::Compatible({{49, 200}}, {reference}));
-        const TGenericPlanTableStats empty{0, 0};
-        UNIT_ASSERT(empty.Fits({0, 0}));
-        UNIT_ASSERT(!empty.Fits({1, 0}));
-        const TGenericPlanTableStats largest{Max<ui64>(), 0};
-        UNIT_ASSERT(largest.Fits({Max<ui64>() / 2 + 1, 0}));
-        UNIT_ASSERT(!largest.Fits({Max<ui64>() / 2, 0}));
+        using TStats = TGenericPlanTableStats;
+        using ERegime = TStats::ERegime;
+        // Regimes follow the optimizer thresholds; zero sizes take the optimizer defaults.
+        UNIT_ASSERT((TStats{5000, 50000}.Regime() == ERegime::Lookup));
+        UNIT_ASSERT((TStats{5001, 50000}.Regime() == ERegime::Map));
+        UNIT_ASSERT((TStats{5001, 1000000}.Regime() == ERegime::Grace));
+        UNIT_ASSERT((TStats{0, 0}.Regime() == ERegime::Lookup));
+        UNIT_ASSERT((TStats{0, 2000000}.Regime() == ERegime::Grace));
+        // A smaller table runs the plan of a larger one within the regime.
+        const TStats small{100, 2000};
+        UNIT_ASSERT((TStats{1, 10}.Fits(small)));
+        UNIT_ASSERT((small.Fits(small)));
+        // A larger table uses it up to GrowthFactor times the captured sizes, then recompiles.
+        UNIT_ASSERT((TStats{400, 8000}.Fits(small)));
+        UNIT_ASSERT((!TStats{401, 8000}.Fits(small)));
+        UNIT_ASSERT((!TStats{400, 8001}.Fits(small)));
+        // Never across a regime boundary, in either direction.
+        const TStats mapSide{6000, 120000};
+        UNIT_ASSERT((!mapSide.Fits(small)));
+        UNIT_ASSERT((!small.Fits(mapSide)));
+        UNIT_ASSERT((!TStats{6000, 1000000}.Fits(mapSide)));
+        // Zero statistics equal the optimizer defaults.
+        UNIT_ASSERT((TStats{0, 0}.Fits({1000, 100000})));
+        UNIT_ASSERT((TStats{1000, 100000}.Fits({0, 0})));
+        UNIT_ASSERT((TStats{1, 0}.Fits({0, 0})));
+        // Growth is checked without overflow.
+        UNIT_ASSERT((TStats{Max<ui64>() - 3, 1}.Fits({Max<ui64>() / 4, 1})));
+        UNIT_ASSERT((!TStats{Max<ui64>(), 1}.Fits({Max<ui64>() / 4, 1})));
+        // A plan with no stored sizes accepts any current sizes, otherwise tables match element-wise.
+        UNIT_ASSERT((TStats::Compatible({{1, 1}}, {})));
+        UNIT_ASSERT((TStats::Compatible({{50, 1000}}, {small})));
+        UNIT_ASSERT((!TStats::Compatible({mapSide}, {small})));
     }
 
     Y_UNIT_TEST_TWIN(GenericPlanExecutionSettings, NewRbo) {
@@ -710,7 +727,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
         for (ui32 table = 1; table <= 4; ++table) {
             const TString path = prefix + ToString(table);
-            const ui32 rows = table <= 2 ? 4 : 64;
+            const ui32 rows = table <= 2 ? 4 : 6000;
             NStat::ExecuteYqlScript(env, "CREATE TABLE `" + path + "` (id Uint64 NOT NULL, PRIMARY KEY (id))");
             TValueBuilder values;
             values.BeginList();
@@ -780,10 +797,11 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
                 join(2, 4, EPlan::Uncached);
             }
             join(2, 4, EPlan::Reused);
-            join(3, 64, EPlan::Captured);
+            // Past 5000 rows the lookup join is no longer an option: a different size regime.
+            join(3, 6000, EPlan::Captured);
             // Same cache key: the new estimate is what forces another compilation.
             UNIT_ASSERT(smallPlan->Key == captured->Key);
-            join(4, 64, EPlan::Reused);
+            join(4, 6000, EPlan::Reused);
         }
         const auto closed = env.RunInThreadPool([&] { return queryClient.DeleteSession(session.GetId()).GetValueSync(); });
         UNIT_ASSERT_C(closed.IsSuccess(), closed.GetIssues().ToString());

@@ -55,6 +55,45 @@ struct TGenericPlanTableStats {
     ui64 Rows;
     ui64 Bytes;
 
+    // The optimizer substitutes these for a table without statistics (kqp_statistics_transformer.cpp).
+    static constexpr ui64 DefaultRows = 1000;
+    static constexpr ui64 DefaultBytes = 100000;
+    // The legacy optimizer allows a lookup join only up to this many probe rows at level 4
+    // and a map join only under this many build-side bytes (CONSTS_MAPJOIN_MAX_RIGHT_BYTES).
+    static constexpr ui64 LookupJoinMaxRows = 5000;
+    static constexpr ui64 MapJoinMaxBytes = 1000000;
+    // Within a regime the plan of a table serves tables up to this many times larger.
+    static constexpr ui64 GrowthFactor = 4;
+
+    // Sizes below each boundary change the join strategy the optimizer would pick.
+    enum class ERegime {
+        Lookup,
+        Map,
+        Grace,
+    };
+
+    // The sizes as the optimizer sees them.
+    TGenericPlanTableStats Normalized() const {
+        TGenericPlanTableStats result = *this;
+        if (result.Rows == 0 && result.Bytes != 0) {
+            // The optimizer derives rows from bytes at ten bytes per column, assume ten columns.
+            result.Rows = result.Bytes / 100;
+        }
+        if (result.Rows == 0 || result.Bytes == 0) {
+            result.Rows = DefaultRows;
+            result.Bytes = DefaultBytes;
+        }
+        return result;
+    }
+
+    ERegime Regime() const {
+        const auto sizes = Normalized();
+        if (sizes.Rows <= LookupJoinMaxRows) {
+            return ERegime::Lookup;
+        }
+        return sizes.Bytes < MapJoinMaxBytes ? ERegime::Map : ERegime::Grace;
+    }
+
     // The first lookup knows only the schema. A candidate with sizes must be validated before use.
     static bool MayMatch(const TVector<TGenericPlanTableStats>& current, const TVector<TGenericPlanTableStats>& stored) {
         return current.empty() || Compatible(current, stored);
@@ -65,12 +104,23 @@ struct TGenericPlanTableStats {
         return stored.empty() || std::ranges::equal(current, stored, &TGenericPlanTableStats::Fits);
     }
 
-    // Row count and byte size must be within a factor of two, inclusive. Zero matches only zero.
-    bool Fits(const TGenericPlanTableStats& other) const {
-        const auto withinFactorTwo = [](ui64 a, ui64 b) {
-            return a < b ? b - a <= a : a - b <= b;
-        };
-        return withinFactorTwo(Rows, other.Rows) && withinFactorTwo(Bytes, other.Bytes);
+    // Whether these sizes can run the plan captured for `stored`. The regime must be the same:
+    // a plan built for a lookup join would probe once per row of a large table, and a plan built
+    // for a hash join would scan the partner instead of a few lookups. Within a regime a smaller
+    // table is always fine, and a larger one may still use the plan until it outgrows the captured
+    // sizes by GrowthFactor; past that a recompilation stores the plan of the larger table.
+    bool Fits(const TGenericPlanTableStats& stored) const {
+        const auto current = Normalized();
+        const auto captured = stored.Normalized();
+        return current.Regime() == captured.Regime()
+            && WithinGrowth(current.Rows, captured.Rows) && WithinGrowth(current.Bytes, captured.Bytes);
+    }
+
+private:
+    // current <= captured * GrowthFactor without overflow.
+    static bool WithinGrowth(ui64 current, ui64 captured) {
+        return current <= captured || current / GrowthFactor < captured
+            || (current / GrowthFactor == captured && current % GrowthFactor == 0);
     }
 };
 

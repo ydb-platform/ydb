@@ -37,7 +37,7 @@ ALTER TOPIC topic_path SET (option = value[, ...]);
 * `retention_period`: Data retention period in the topic. Value type: `Interval`.
 * `retention_storage_mb`: Retention size per partition in MiB. Size-based cleanup can delete the oldest block only if at least this much data will remain. Block sizes and unacknowledged messages for important readers can cause actual usage to exceed this value. Size-based retention is incompatible with autopartitioning and shared readers. Value type: `integer`. If omitted, the current setting is preserved. Use `RESET` or set the value to `0` to remove the size limit.
 * `partition_write_burst_bytes` — the size of the write quota reserve for a partition to handle write bursts. When set to `0`, the actual write_burst value is taken to be equal to the quota value (which allows write bursts of up to 1 second). Value type — `integer`, default value: `0`.
-* `partition_write_speed_bytes_per_second`: Write speed limit per partition in bytes per second. Value type: `integer`. If omitted, the current limit is preserved. Use `RESET` or set the value to `0` to restore the default of `1048576` (1 MiB/s).
+* `partition_write_speed_bytes_per_second`: Write speed limit per partition in bytes per second. Value type: `integer`. If omitted, the current limit is preserved.
 * `auto_partitioning_strategy` — [auto-partitioning mode](../../../concepts/datamodel/topic#autopartitioning_modes).
   Allowed values: `paused`, `scale_up`, default value — `disabled`.
 * `auto_partitioning_up_utilization_percent` — defines the partition load threshold as a percentage of the maximum write speed, upon reaching which an automatic **increase** in the number of partitions will be initiated. Value type — `integer`, default value — `80`.

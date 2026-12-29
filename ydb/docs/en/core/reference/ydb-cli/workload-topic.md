@@ -1,6 +1,6 @@
 # Topic load
 
-The output examples retain the CLI label `MB/s`. The rate is actually calculated in MiB/s: the byte count is divided by 1024² and the elapsed time in seconds.
+The CLI reports rates in MiB/s in columns labeled `MB/s`. It divides the byte count by 1024² to convert it to MiB.
 
 Applies load to your {{ ydb-short-name }} [topics](../../concepts/datamodel/topic.md), using them as message queues. You can use a variety of input parameters to simulate production load: message number, message size, target write rate, and number of consumers and producers.
 

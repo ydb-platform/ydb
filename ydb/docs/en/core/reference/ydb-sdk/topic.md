@@ -1422,10 +1422,10 @@ Currently, only connections with matching [source and message group](../../conce
 
 - JavaScript
 
-  Messages are written to an internal buffer. Call `writer.flush` to send them manually and get the last sequence number written on the server. The writer uses the following settings:
+  Messages are written to an internal buffer. Call `writer.flush` to send them manually and get the last sequence number written on the server. The writer can also send buffered messages automatically:
 
-  - `maxBufferBytes` sets the buffer size limit (256 MiB by default). Messages can be sent before the buffer reaches this limit.
-  - `flushIntervalMs` sets the periodic flush interval (10 ms by default for `createTopicWriter`).
+  - Passing `maxBufferBytes` to `createTopicWriter` sets an additional flush threshold in bytes. Messages can be sent before the buffer reaches this threshold.
+  - By the tick of the periodic send interval `flushIntervalMs` (default value = 10ms).
 
 
   ```javascript

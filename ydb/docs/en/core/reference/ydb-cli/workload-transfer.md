@@ -1,6 +1,6 @@
 # Transfer load
 
-The output examples retain the CLI label `MB/s`. The rate is actually calculated in MiB/s: the byte count is divided by 1024² and the elapsed time in seconds.
+The CLI reports rates in MiB/s in columns labeled `MB/s`. It divides the byte count by 1024² to convert it to MiB.
 
 Starts the load in the form of transactions {{ ydb-short-name }} involving topics and tables simultaneously. The data is read from the topic and written to the table. To simulate a real load, you can set various input parameters: the number of messages, the size of messages, the target write speed, the number of consumers and producers, the number of partitions. During operation, the console displays the results: the number of written messages, the speed of writing messages, etc.
 

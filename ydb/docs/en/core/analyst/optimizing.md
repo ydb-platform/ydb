@@ -7,7 +7,7 @@
 2. **Optimizing the data schema**
    * Use [column-based storage](../concepts/datamodel/table.md#column-oriented-tables) for analytical tables
    * Choose data types carefully to save space
-   * Implement [partitioning](../concepts/datamodel/table.md#olap-tables-partitioning) for large analytical tables (roughly 2 GB or more)
+   * Implement [partitioning](../concepts/datamodel/table.md#olap-tables-partitioning) for large (larger than 2 GB) analytical tables
 
 3. **Query optimization**
    * Retrieve only necessary columns

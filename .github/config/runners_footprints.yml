@@ -44,23 +44,23 @@ footprints:
   build-preset-relwithdebinfo:
     vcpu: 64
     ram_gb: 256
-    nrd_ssd_gb: 3069
+    nrd_ssd_gb: 2417
   build-preset-release:
     vcpu: 64
     ram_gb: 256
-    nrd_ssd_gb: 3069
+    nrd_ssd_gb: 2417
   build-preset-release-asan:
     vcpu: 64
     ram_gb: 256
-    nrd_ssd_gb: 3069
+    nrd_ssd_gb: 2417
   build-preset-release-msan:
     vcpu: 64
     ram_gb: 256
-    nrd_ssd_gb: 3069
+    nrd_ssd_gb: 2417
   build-preset-release-tsan:
     vcpu: 64
     ram_gb: 256
-    nrd_ssd_gb: 3069
+    nrd_ssd_gb: 2417
   build-preset-analytic-node:
     vcpu: 8
     ram_gb: 64
@@ -69,7 +69,7 @@ footprints:
 default_footprint:
   vcpu: 64
   ram_gb: 256
-  nrd_ssd_gb: 3069
+  nrd_ssd_gb: 2417
 
 # Dashboard / CPU recommendation tuning (not runner provisioning).
 dashboard:

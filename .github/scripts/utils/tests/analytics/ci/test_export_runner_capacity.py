@@ -22,6 +22,7 @@ from github_actions.export_runner_capacity import (
     index_runner_jobs,
     attach_instance_disks,
     instance_nrd_gib,
+    observed_nrd,
     display_workflow,
     enrich_run_pull,
     is_ghrun,
@@ -29,7 +30,8 @@ from github_actions.export_runner_capacity import (
     job_footprint,
     collect_open_jobs,
     list_workflow_runs,
-    load_label_footprints,
+    live_pool_shapes,
+    specs_from_live_shapes,
     pull_info,
     queue_jobs,
     quota_headroom,
@@ -65,10 +67,28 @@ def vm(name, cores, ram_gib, created, labels=None, status="RUNNING", zone=""):
     return row
 
 
-class FootprintsYamlTest(unittest.TestCase):
-    def test_sizes_come_from_runners_footprints_yml(self):
-        specs, default = load_label_footprints()
-        self.assertEqual(default, {"vcpu": 64.0, "ram_gb": 256.0, "nrd_ssd_gb": 3069.0})
+def with_nrd(row, gib):
+    row = dict(row)
+    row["bootDisk"] = {
+        "diskId": "d-" + row["name"],
+        "size": str(int(gib * (1024 ** 3))),
+        "typeId": "network-ssd-nonreplicated",
+    }
+    return row
+
+
+def live_pool(old="2026-10-02T14:23:23Z"):
+    return [
+        with_nrd(vm("tiny-worker-1", 4, 8, old), 186),
+        with_nrd(vm("analytic-node-1", 8, 64, old), 186),
+        with_nrd(vm("ghrun-a", 64, 256, old, {"ghrun": "a"}), 2790),
+    ]
+
+
+class LivePoolShapesTest(unittest.TestCase):
+    def test_sizes_come_from_running_vms(self):
+        specs, default = specs_from_live_shapes(live_pool_shapes(live_pool()))
+        self.assertEqual(default, {"vcpu": 64.0, "ram_gb": 256.0, "nrd_ssd_gb": 2790.0})
         self.assertEqual(
             specs["build-preset-analytic-node"],
             {"vcpu": 8.0, "ram_gb": 64.0, "nrd_ssd_gb": 186.0},
@@ -77,11 +97,17 @@ class FootprintsYamlTest(unittest.TestCase):
             specs["tiny-worker"],
             {"vcpu": 4.0, "ram_gb": 8.0, "nrd_ssd_gb": 186.0},
         )
+        self.assertEqual(specs["build-preset-relwithdebinfo"], default)
 
 
 class DiskSizeTest(unittest.TestCase):
-    def test_ghrun_defaults_to_relw_nrd(self):
-        self.assertEqual(instance_nrd_gib(vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})), 3069.0)
+    def test_ghrun_without_disk_has_no_yaml_fallback(self):
+        self.assertIsNone(instance_nrd_gib(vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})))
+
+    def test_same_shape_inherits_live_disk(self):
+        live = with_nrd(vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"}), 2790)
+        bare = vm("ghrun-b", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "b"})
+        self.assertEqual(instance_nrd_gib(bare, observed_nrd([live, bare])), 2790.0)
 
     def test_list_payload_uses_disk_lookup(self):
         row = vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})
@@ -91,12 +117,44 @@ class DiskSizeTest(unittest.TestCase):
         })
         self.assertEqual(instance_nrd_gib(row), 2790.0)
 
-    def test_tiny_ghrun_defaults_to_186(self):
-        self.assertEqual(instance_nrd_gib(vm("ghrun-tiny", 4, 8, "2026-10-02T14:23:23Z", {"ghrun": "tiny"})), 186.0)
+    def test_fit_and_queue_follow_live_runner_disk(self):
+        live = vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})
+        live["bootDisk"] = {
+            "diskId": "d1",
+            "size": str(int(2790 * (1024 ** 3))),
+            "typeId": "network-ssd-nonreplicated",
+        }
+        self.assertEqual(observed_nrd([live]), {(64, 256): 2790.0})
+        rows = build_snapshot_rows(
+            NOW, limits(), [live],
+            [({"id": 1, "name": "PR-check"}, {"id": 11, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"]})],
+            {"relwithdebinfo": {"vcpu": 64, "ram_gb": 256, "nrd_ssd_gb": 2417}},
+            True,
+            label_specs={"build-preset-relwithdebinfo": {"vcpu": 64, "ram_gb": 256, "nrd_ssd_gb": 2417}},
+            label_default={"vcpu": 64, "ram_gb": 256, "nrd_ssd_gb": 2417},
+        )
+        by_key = {(row["kind"], row["name"]): row for row in rows}
+        self.assertEqual(by_key[("fit", "fit.relwithdebinfo")]["nrd_gib"], 2790.0)
+        queued = [row for row in rows if row["kind"] == "queue"]
+        self.assertEqual(queued[0]["nrd_gib"], 2790.0)
 
-    def test_tiny_worker_and_analytic_node_nrd(self):
-        self.assertEqual(instance_nrd_gib(vm("tiny-worker-2026-10-12", 4, 8, "2026-10-12T00:00:00Z")), 186.0)
-        self.assertEqual(instance_nrd_gib(vm("analytic-node-2026-10-2", 8, 64, "2026-10-02T00:00:00Z")), 186.0)
+    def test_snapshot_without_label_specs_uses_live_pool(self):
+        rows = build_snapshot_rows(
+            NOW, limits(), live_pool(),
+            [({"id": 1, "name": "PR-check"}, {"id": 11, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"]})],
+            {},
+            True,
+        )
+        by_key = {(row["kind"], row["name"]): row for row in rows}
+        self.assertEqual(by_key[("fit", "fit.relwithdebinfo")]["nrd_gib"], 2790.0)
+        self.assertEqual(by_key[("fit", "fit.relwithdebinfo")]["ram_gib"], 256.0)
+        queued = [row for row in rows if row["kind"] == "queue"]
+        self.assertEqual(queued[0]["nrd_gib"], 2790.0)
+        self.assertEqual(queued[0]["cores"], 64.0)
+
+    def test_tiny_worker_and_analytic_node_nrd_from_disk(self):
+        self.assertEqual(instance_nrd_gib(with_nrd(vm("tiny-worker-2026-10-12", 4, 8, "2026-10-12T00:00:00Z"), 186)), 186.0)
+        self.assertEqual(instance_nrd_gib(with_nrd(vm("analytic-node-2026-10-2", 8, 64, "2026-10-02T00:00:00Z"), 186)), 186.0)
 
     def test_explicit_nrd_disk_wins(self):
         row = vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})
@@ -177,7 +235,7 @@ class SnapshotRowsTest(unittest.TestCase):
         }, True)
         by_key = {(row["kind"], row["name"]): row for row in rows}
         self.assertEqual(by_key[("runner", "ghrun-busy")]["state"], "busy")
-        self.assertEqual(by_key[("runner", "ghrun-busy")]["nrd_gib"], 3069.0)
+        self.assertIsNone(by_key[("runner", "ghrun-busy")]["nrd_gib"])
         self.assertEqual(by_key[("runner", "ghrun-busy")]["workflow"], "PR-check")
         self.assertEqual(by_key[("runner", "ghrun-idle")]["state"], "idle")
         self.assertEqual(by_key[("runner", "ghrun-new")]["state"], "idle")
@@ -330,7 +388,7 @@ class SnapshotRowsTest(unittest.TestCase):
         self.assertEqual(by_name["q.2.22"]["job_name"], "Build and test relwithdebinfo")
 
     def test_queue_skips_github_hosted_ubuntu(self):
-        specs, default = load_label_footprints()
+        specs, default = specs_from_live_shapes(live_pool_shapes(live_pool()))
         pairs = [
             (
                 {"id": 1, "name": "Postcommits gate"},
@@ -353,7 +411,7 @@ class SnapshotRowsTest(unittest.TestCase):
         self.assertEqual(count_assigned_and_queued(pairs), (0, 1))
 
     def test_analytic_node_is_not_a_tsan_host(self):
-        specs, default = load_label_footprints()
+        specs, default = specs_from_live_shapes(live_pool_shapes(live_pool()))
         job = {
             "id": 1,
             "status": "queued",
@@ -368,7 +426,7 @@ class SnapshotRowsTest(unittest.TestCase):
         self.assertEqual(rows[0]["nrd"], 186)
 
     def test_tiny_worker_queue_uses_tiny_size(self):
-        specs, default = load_label_footprints()
+        specs, default = specs_from_live_shapes(live_pool_shapes(live_pool()))
         job = {
             "id": 2,
             "status": "queued",

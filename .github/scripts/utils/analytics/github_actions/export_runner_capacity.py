@@ -16,8 +16,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import yaml
-
 try:
     import jwt
 except ImportError:
@@ -65,7 +63,16 @@ QUOTA_URL = "https://quota-manager.api.cloud.yandex.net/quota-manager/v1/quotaLi
 FOLDERS_URL = "https://resource-manager.api.cloud.yandex.net/resource-manager/v1/folders"
 INSTANCES_URL = "https://compute.api.cloud.yandex.net/compute/v1/instances"
 DISKS_URL = "https://compute.api.cloud.yandex.net/compute/v1/disks"
-SIZE_KEYS = ("vcpu", "ram_gb", "nrd_ssd_gb")
+LARGE_LABELS = (
+    "build-preset-relwithdebinfo",
+    "build-preset-release",
+    "build-preset-release-asan",
+    "build-preset-release-msan",
+    "build-preset-release-tsan",
+    "relwithdebinfo",
+    "release",
+    "release-asan",
+)
 OPTIONAL = (
     "workflow", "job_name", "branch", "run_url", "pr_number", "pr_title",
     "state", "zone", "cores", "ram_gib", "nrd_gib",
@@ -83,14 +90,6 @@ PRIMARY_KEYS = ("sampled_at", "date", "kind", "name")
 
 class IncompleteGitHubJobs(RuntimeError):
     pass
-
-
-def repo_root() -> Path:
-    return Path(__file__).resolve().parents[5]
-
-
-def footprints_path() -> Path:
-    return repo_root() / ".github" / "config" / "runners_footprints.yml"
 
 
 def resolve_capacity_table_path(ydb_wrapper=None) -> str:
@@ -148,47 +147,64 @@ def _row(sampled_at: datetime, kind: str, name: str, **fields: Any) -> Dict[str,
     return row
 
 
-def _size(raw: Any, fallback: Optional[Dict[str, float]] = None) -> Dict[str, float]:
-    fallback = fallback or {}
-    out: Dict[str, float] = {}
-    for key in SIZE_KEYS:
-        number = as_float((raw or {}).get(key))
-        if number is None:
-            number = as_float(fallback.get(key))
-        if number is not None:
-            out[key] = number
-    return out
+def runner_pool_class(instance: Dict[str, Any]) -> str:
+    name = str(instance.get("name") or "")
+    if name.startswith("tiny-worker-"):
+        return "tiny"
+    if name.startswith("analytic-node-"):
+        return "analytic"
+    cores = instance_cores(instance) or 0
+    ram = instance_ram_gib(instance) or 0
+    if ram <= 16 and cores <= 8:
+        return "tiny"
+    if ram <= 64 and cores <= 8:
+        return "analytic"
+    return "large"
 
 
-def load_label_footprints(path: Optional[Path] = None):
-    path = path or footprints_path()
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {} if path.is_file() else {}
-    except (OSError, yaml.YAMLError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    default = _size(data.get("default_footprint"))
+def instance_shape(instance: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    cores, ram = instance_cores(instance), instance_ram_gib(instance)
+    if cores is None or ram is None:
+        return None
+    spec = {"vcpu": cores, "ram_gb": ram}
+    nrd = disk_nrd_gib(instance)
+    if nrd is not None:
+        spec["nrd_ssd_gb"] = nrd
+    return spec
+
+
+def live_pool_shapes(instances: List[Dict[str, Any]]) -> Dict[str, Dict[str, float]]:
+    newest: Dict[str, tuple] = {}
+    for instance in instances:
+        if not isinstance(instance, dict) or instance.get("status") not in (None, "RUNNING") or not is_ghrun(instance):
+            continue
+        spec = instance_shape(instance)
+        if not spec:
+            continue
+        kind = runner_pool_class(instance)
+        created = parse_datetime(_pick(instance, "created_at", "createdAt"))
+        prev = newest.get(kind)
+        if prev is None or (created is not None and (prev[0] is None or created >= prev[0])):
+            newest[kind] = (created, spec)
+    return {kind: spec for kind, (_created, spec) in newest.items()}
+
+
+def specs_from_live_shapes(shapes: Dict[str, Dict[str, float]]):
+    large = dict(shapes.get("large") or {})
     specs: Dict[str, Dict[str, float]] = {}
-    for label, raw in (data.get("footprints") or {}).items():
-        if isinstance(raw, dict):
-            specs[str(label)] = _size(raw, default)
-    for label, raw in (data.get("static_runners") or {}).items():
-        if isinstance(raw, dict):
-            spec = _size(raw.get("footprint") or raw, default)
-            if spec:
-                specs[str(label)] = spec
-    return specs, default
+    if shapes.get("tiny"):
+        specs["tiny-worker"] = dict(shapes["tiny"])
+    if shapes.get("analytic"):
+        specs["build-preset-analytic-node"] = dict(shapes["analytic"])
+    if large:
+        for label in LARGE_LABELS:
+            specs[label] = dict(large)
+    return specs, large
 
 
-def load_fit_footprints(path: Optional[Path] = None, specs=None, default=None) -> Dict[str, Dict[str, float]]:
-    if specs is None:
-        specs, default = load_label_footprints(path)
-    return {
-        short: dict(specs.get(label) or default)
-        for short, label in FIT_PRESETS.items()
-        if specs.get(label) or default
-    }
+def fit_from_live_shapes(shapes: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, float]]:
+    large = dict(shapes.get("large") or {})
+    return {short: dict(large) for short in FIT_PRESETS if large}
 
 
 def _quota_az(quota_id: str, field: str) -> Optional[str]:
@@ -285,7 +301,7 @@ def attach_instance_disks(instance: Dict[str, Any], disks: Dict[str, Dict[str, A
             fill(item)
 
 
-def instance_nrd_gib(instance: Dict[str, Any], specs=None, default=None) -> Optional[float]:
+def disk_nrd_gib(instance: Dict[str, Any]) -> Optional[float]:
     disks = []
     boot = _pick(instance, "boot_disk", "bootDisk")
     if isinstance(boot, dict):
@@ -301,22 +317,46 @@ def instance_nrd_gib(instance: Dict[str, Any], specs=None, default=None) -> Opti
         if size is not None and ("nonreplicated" in dtype or "nrd" in dtype):
             total += bytes_to_gib(size)
             found = True
-    if found:
-        return total
+    return total if found else None
+
+
+def shape_key(cores: Optional[float], ram: Optional[float]) -> Optional[tuple]:
+    if not cores or not ram:
+        return None
+    return (int(round(cores)), int(round(ram)))
+
+
+def observed_nrd(instances: List[Dict[str, Any]]) -> Dict[tuple, float]:
+    newest: Dict[tuple, tuple] = {}
+    for instance in instances:
+        if not isinstance(instance, dict) or instance.get("status") not in (None, "RUNNING") or not is_ghrun(instance):
+            continue
+        nrd = disk_nrd_gib(instance)
+        key = shape_key(instance_cores(instance), instance_ram_gib(instance))
+        if nrd is None or key is None:
+            continue
+        created = parse_datetime(_pick(instance, "created_at", "createdAt"))
+        prev = newest.get(key)
+        if prev is None or (created is not None and (prev[0] is None or created >= prev[0])):
+            newest[key] = (created, nrd)
+    return {key: nrd for key, (_created, nrd) in newest.items()}
+
+
+def with_live_ssd(spec: Optional[Dict[str, float]], observed: Dict[tuple, float]) -> Dict[str, float]:
+    out = dict(spec or {})
+    live = observed.get(shape_key(out.get("vcpu"), out.get("ram_gb")))
+    if live:
+        out["nrd_ssd_gb"] = live
+    return out
+
+
+def instance_nrd_gib(instance: Dict[str, Any], observed=None) -> Optional[float]:
+    found = disk_nrd_gib(instance)
+    if found is not None:
+        return found
     if not is_ghrun(instance):
         return None
-    if specs is None:
-        specs, default = load_label_footprints()
-    name = instance.get("name") or ""
-    if name.startswith("tiny-worker-"):
-        spec = specs.get("tiny-worker") or {}
-    elif name.startswith("analytic-node-"):
-        spec = specs.get("build-preset-analytic-node") or {}
-    elif (instance_ram_gib(instance) or 0) <= 16 and (instance_cores(instance) or 0) <= 8:
-        spec = specs.get("tiny-worker") or specs.get("build-preset-analytic-node") or {}
-    else:
-        spec = default or specs.get("build-preset-relwithdebinfo") or {}
-    return spec.get("nrd_ssd_gb")
+    return (observed or {}).get(shape_key(instance_cores(instance), instance_ram_gib(instance)))
 
 
 def age_sec(now: datetime, moment: Optional[datetime]) -> Optional[float]:
@@ -407,10 +447,8 @@ def job_footprint(job: Dict[str, Any], specs: Dict[str, Dict[str, float]], defau
 
 
 def queue_jobs(pairs: List[tuple], now: datetime, specs=None, default=None) -> List[Dict[str, Any]]:
-    if specs is None or default is None:
-        loaded_specs, loaded_default = load_label_footprints()
-        specs = loaded_specs if specs is None else specs
-        default = loaded_default if default is None else default
+    specs = specs or {}
+    default = default or {}
     jobs, used = [], set()
     for run, job in pairs:
         if not isinstance(job, dict) or job.get("status") != "queued" or is_github_hosted_job(job):
@@ -542,10 +580,18 @@ def build_snapshot_rows(
     label_default=None,
 ) -> List[Dict[str, Any]]:
     sampled_at = now.replace(microsecond=0)
-    if label_specs is None or label_default is None:
-        loaded_specs, loaded_default = load_label_footprints()
-        label_specs = loaded_specs if label_specs is None else label_specs
-        label_default = loaded_default if label_default is None else label_default
+    shapes = live_pool_shapes(instances)
+    live_specs, live_default = specs_from_live_shapes(shapes)
+    if label_specs is None:
+        label_specs = live_specs
+    if label_default is None:
+        label_default = live_default
+    if not footprints:
+        footprints = fit_from_live_shapes(shapes)
+    observed = observed_nrd(instances)
+    footprints = {name: with_live_ssd(spec, observed) for name, spec in (footprints or {}).items()}
+    label_specs = {name: with_live_ssd(spec, observed) for name, spec in (label_specs or {}).items()}
+    label_default = with_live_ssd(label_default, observed)
     cloud, zonal = _quotas(limits)
     rows = quota_and_fit_rows(sampled_at, cloud, footprints, "")
     for az in sorted(zonal):
@@ -557,7 +603,7 @@ def build_snapshot_rows(
         if not isinstance(instance, dict) or instance.get("status") not in (None, "RUNNING"):
             continue
         name = unique_name(instance, used)
-        cores, ram, nrd = instance_cores(instance), instance_ram_gib(instance), instance_nrd_gib(instance, label_specs, label_default)
+        cores, ram, nrd = instance_cores(instance), instance_ram_gib(instance), instance_nrd_gib(instance, observed)
         created, zone = parse_datetime(_pick(instance, "created_at", "createdAt")), instance_zone(instance) or None
         if is_ghrun(instance):
             state = runner_state(name, jobs, github_ok)
@@ -751,7 +797,7 @@ def fetch_instances(cloud_id: str, token: Optional[str] = None) -> List[Dict[str
             }
             for instance in folder_instances:
                 attach_instance_disks(instance, disks)
-        except Exception as exc:  # noqa: BLE001 — YAML footprint is still a usable fallback
+        except Exception as exc:  # noqa: BLE001 — quota snapshot still works without disk sizes
             print("Warning: disks were not loaded for folder %s (%s)" % (folder.get("id"), exc), file=sys.stderr)
         instances.extend(folder_instances)
     return instances
@@ -883,9 +929,10 @@ def main(argv=None) -> int:
         except Exception as exc:  # noqa: BLE001 — quota snapshot is still worth storing
             github_ok, pairs = False, None
             print("Warning: GitHub jobs were not loaded (%s); runners are state=unknown" % exc)
-        specs, default = load_label_footprints()
+        shapes = live_pool_shapes(instances)
+        specs, default = specs_from_live_shapes(shapes)
         rows = build_snapshot_rows(
-            now, limits, instances, pairs, load_fit_footprints(specs=specs, default=default),
+            now, limits, instances, pairs, fit_from_live_shapes(shapes),
             github_ok, label_specs=specs, label_default=default,
         )
         print(snapshot_summary(rows))

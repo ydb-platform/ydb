@@ -37,7 +37,7 @@ private:
     bool HasGeneratedBuildOwner(ui64 buildId) const;
     bool CheckGeneratedBuild(TActiveTransaction* activeTx);
     std::optional<EExecutionStatus> CheckPreparedBuild(TActiveTransaction* activeTx, TTransactionContext& txc,
-        ui64 preparedId, bool generated);
+        const TSchemaOperation& schemaOp, bool generated);
 
     bool CheckSchemeTx(TActiveTransaction *activeTx);
     bool CheckCreate(TActiveTransaction *activeTx);
@@ -91,11 +91,11 @@ bool TCheckSchemeTxUnit::IsReadyToExecute(TOperation::TPtr) const
 }
 
 std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckPreparedBuild(TActiveTransaction* activeTx, TTransactionContext& txc,
-    ui64 preparedId, bool generated)
+    const TSchemaOperation& schemaOp, bool generated)
 {
     using TTxDetails = TDataShard::Schema::TxDetails;
     NIceDb::TNiceDb db(txc.DB);
-    auto row = db.Table<TTxDetails>().Key(preparedId, DataShard.TabletID()).Select<TTxDetails::Body>();
+    auto row = db.Table<TTxDetails>().Key(schemaOp.TxId, DataShard.TabletID()).Select<TTxDetails::Body>();
     if (!row.IsReady()) {
         return EExecutionStatus::Restart;
     }
@@ -106,21 +106,21 @@ std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckPreparedBuild(TActiveTr
         return EExecutionStatus::Executed;
     };
     if (row.EndOfSet()) {
-        // CompleteTx removes the body before releasing the schema slot. An ordinary ALTER
-        // detects another ALTER as a duplicate, but misses a committing Initiate or Finalize.
-        if (generated || (activeTx->GetSchemeTx().HasAlterTable() && !Pipeline.HasAlter())) {
+        // CompleteTx removes the body before releasing the schema slot. Only ordinary
+        // proposals of the same type can rely on the per-operation duplicate checks.
+        if (generated || activeTx->GetSchemeTxType() != schemaOp.Type) {
             return reject("The previous schema transaction is committing");
         }
         return std::nullopt;
     }
 
     NKikimrTxDataShard::TFlatSchemeTransaction prepared;
-    Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid scheme tx body for tx " << preparedId);
+    Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid scheme tx body for tx " << schemaOp.TxId);
     // Ordinary ALTER retries can replace their body. Neither side may add or remove a STORED build.
     if (!generated && !IsGeneratedBuildTx(prepared)) {
         return std::nullopt;
     }
-    if (preparedId != activeTx->GetTxId()) {
+    if (schemaOp.TxId != activeTx->GetTxId()) {
         return reject("Another schema transaction is in progress");
     }
 
@@ -228,7 +228,7 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
     if (schemaOp && (!generated || schemaOp->TxId == op->GetTxId())
         && (schemaOp->IsAlter() || schemaOp->IsInitiateBuildIndex() || schemaOp->IsFinalizeBuildIndex()))
     {
-        if (const auto status = CheckPreparedBuild(activeTx, txc, schemaOp->TxId, generated)) {
+        if (const auto status = CheckPreparedBuild(activeTx, txc, *schemaOp, generated)) {
             return *status;
         }
     } else if (generated && !CheckGeneratedBuild(activeTx)) {

@@ -26,7 +26,7 @@ struct TTestEnvironment
     struct TRequestInfo
     {
         TPromise<TResponse> Promise = NewPromise<TResponse>();
-        std::shared_ptr<TRequest> Request;
+        std::shared_ptr<const TRequest> Request;
     };
 
     TMap<
@@ -54,7 +54,7 @@ struct TTestEnvironment
 
         Storage->ReadBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
             -> TFuture<TReadBlocksLocalResponse>
         {
             Y_UNUSED(callContext);
@@ -66,7 +66,7 @@ struct TTestEnvironment
 
         Storage->WriteBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
             -> TFuture<TWriteBlocksLocalResponse>
         {
             Y_UNUSED(callContext);
@@ -78,7 +78,7 @@ struct TTestEnvironment
 
         Storage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
             -> TFuture<TZeroBlocksLocalResponse>
         {
             Y_UNUSED(callContext);
@@ -96,7 +96,9 @@ struct TTestEnvironment
     }
 };
 
-void FillSgListWithData(TGuardedSgList& guardedSgList, const TString& data)
+void FillSgListWithData(
+    const TGuardedSgList& guardedSgList,
+    const TString& data)
 {
     TBlockDataRef ref(data.data(), data.size());
 
@@ -106,7 +108,7 @@ void FillSgListWithData(TGuardedSgList& guardedSgList, const TString& data)
     UNIT_ASSERT_VALUES_EQUAL(data.size(), copied);
 }
 
-TString GetDataFromSgList(TGuardedSgList& guardedSgList)
+TString GetDataFromSgList(const TGuardedSgList& guardedSgList)
 {
     auto guard = guardedSgList.Acquire();
     const auto& sgList = guard.Get();

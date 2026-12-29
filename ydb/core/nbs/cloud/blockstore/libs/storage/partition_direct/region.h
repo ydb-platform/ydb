@@ -44,12 +44,12 @@ public:
 
     NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request,
+        std::shared_ptr<const TReadBlocksLocalRequest> request,
         const NWilson::TTraceId& traceId);
 
     NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request,
+        std::shared_ptr<const TWriteBlocksLocalRequest> request,
         const NWilson::TTraceId& traceId);
 
 private:

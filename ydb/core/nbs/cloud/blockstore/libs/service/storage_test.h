@@ -18,17 +18,17 @@ struct TTestStorage: public IStorage
     using TReadBlocksLocalHandler =
         std::function<NThreading::TFuture<TReadBlocksLocalResponse>(
             TCallContextPtr callContext,
-            std::shared_ptr<TReadBlocksLocalRequest>)>;
+            std::shared_ptr<const TReadBlocksLocalRequest>)>;
 
     using TWriteBlocksLocalHandler =
         std::function<NThreading::TFuture<TWriteBlocksLocalResponse>(
             TCallContextPtr callContext,
-            std::shared_ptr<TWriteBlocksLocalRequest>)>;
+            std::shared_ptr<const TWriteBlocksLocalRequest>)>;
 
     using TZeroBlocksLocalHandler =
         std::function<NThreading::TFuture<TZeroBlocksLocalResponse>(
             TCallContextPtr callContext,
-            std::shared_ptr<TZeroBlocksLocalRequest>)>;
+            std::shared_ptr<const TZeroBlocksLocalRequest>)>;
 
     ui32 ErrorCount = 0;
     bool DoAllocations = false;
@@ -39,7 +39,7 @@ struct TTestStorage: public IStorage
 
     NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request) override
+        std::shared_ptr<const TReadBlocksLocalRequest> request) override
     {
         return ReadBlocksLocalHandler(
             std::move(callContext),
@@ -48,7 +48,7 @@ struct TTestStorage: public IStorage
 
     NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request) override
+        std::shared_ptr<const TWriteBlocksLocalRequest> request) override
     {
         return WriteBlocksLocalHandler(
             std::move(callContext),
@@ -57,7 +57,7 @@ struct TTestStorage: public IStorage
 
     NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TZeroBlocksLocalRequest> request) override
+        std::shared_ptr<const TZeroBlocksLocalRequest> request) override
     {
         return ZeroBlocksLocalHandler(
             std::move(callContext),

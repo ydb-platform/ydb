@@ -53,7 +53,7 @@ public:
 
     NThreading::TFuture<TResponse> Execute(
         TCallContextPtr callContext,
-        std::shared_ptr<TRequest> request)
+        std::shared_ptr<const TRequest> request)
     {
         Lock.Acquire();
         const ui64 requestId = ++RequestIdGenerator;
@@ -97,7 +97,7 @@ private:
     struct TInflight
     {
         TCallContextPtr CallContext;
-        std::shared_ptr<TRequest> Request;
+        std::shared_ptr<const TRequest> Request;
         NThreading::TPromise<TResponse> Promise =
             NThreading::NewPromise<TResponse>();
         TBackoffDelayProvider BackoffDelay{InitialDelay, MaxDelay};
@@ -108,7 +108,7 @@ private:
         ui64 requestId,
         ui32 generation,
         TCallContextPtr callContext,
-        std::shared_ptr<TRequest> request)
+        std::shared_ptr<const TRequest> request)
     {
         TStorageAdapter::Execute(
             Storage.get(),
@@ -199,7 +199,7 @@ private:
     void RetryRequest(ui64 requestId)
     {
         TCallContextPtr callContext;
-        std::shared_ptr<TRequest> request;
+        std::shared_ptr<const TRequest> request;
         size_t retryCount = 0;
         ui32 generation = 0;
 
@@ -273,15 +273,15 @@ public:
     // implements IStorage
     NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request) override;
+        std::shared_ptr<const TReadBlocksLocalRequest> request) override;
 
     NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request) override;
+        std::shared_ptr<const TWriteBlocksLocalRequest> request) override;
 
     NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TZeroBlocksLocalRequest> request) override;
+        std::shared_ptr<const TZeroBlocksLocalRequest> request) override;
 
     void ReportIOError() override;
 
@@ -322,7 +322,7 @@ TDurableStorageWrapper::~TDurableStorageWrapper() = default;
 NThreading::TFuture<TReadBlocksLocalResponse>
 TDurableStorageWrapper::ReadBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request)
+    std::shared_ptr<const TReadBlocksLocalRequest> request)
 {
     return static_cast<TDurableRead*>(this)->Execute(
         std::move(callContext),
@@ -332,7 +332,7 @@ TDurableStorageWrapper::ReadBlocksLocal(
 NThreading::TFuture<TWriteBlocksLocalResponse>
 TDurableStorageWrapper::WriteBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request)
+    std::shared_ptr<const TWriteBlocksLocalRequest> request)
 {
     return static_cast<TDurableWrite*>(this)->Execute(
         std::move(callContext),
@@ -342,7 +342,7 @@ TDurableStorageWrapper::WriteBlocksLocal(
 NThreading::TFuture<TZeroBlocksLocalResponse>
 TDurableStorageWrapper::ZeroBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TZeroBlocksLocalRequest> request)
+    std::shared_ptr<const TZeroBlocksLocalRequest> request)
 {
     return static_cast<TDurableZero*>(this)->Execute(
         std::move(callContext),

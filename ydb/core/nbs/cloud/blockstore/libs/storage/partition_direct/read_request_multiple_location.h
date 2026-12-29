@@ -31,7 +31,7 @@ public:
         IDirectBlockGroupPtr directBlockGroup,
         TReadHint readHint,
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request,
+        std::shared_ptr<const TReadBlocksLocalRequest> request,
         NWilson::TTraceId traceId);
 
     ~TReadMultipleLocationRequestExecutor() override;
@@ -52,7 +52,7 @@ private:
     const TVChunkConfig VChunkConfig;
     const IDirectBlockGroupPtr DirectBlockGroup;
     const TCallContextPtr CallContext;
-    const std::shared_ptr<TReadBlocksLocalRequest> Request;
+    const std::shared_ptr<const TReadBlocksLocalRequest> Request;
     const NWilson::TTraceId TraceId;
 
     TGuardedSgList SgList;

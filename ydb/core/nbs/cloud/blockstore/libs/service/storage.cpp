@@ -11,7 +11,7 @@ namespace NYdb::NBS::NBlockStore {
 NThreading::TFuture<TReadBlocksLocalResponse> TStorageAdapter::Execute(
     IStorage* storage,
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request)
+    std::shared_ptr<const TReadBlocksLocalRequest> request)
 {
     return storage->ReadBlocksLocal(std::move(callContext), std::move(request));
 }
@@ -20,7 +20,7 @@ NThreading::TFuture<TReadBlocksLocalResponse> TStorageAdapter::Execute(
 NThreading::TFuture<TWriteBlocksLocalResponse> TStorageAdapter::Execute(
     IStorage* storage,
     TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request)
+    std::shared_ptr<const TWriteBlocksLocalRequest> request)
 {
     return storage->WriteBlocksLocal(
         std::move(callContext),
@@ -31,7 +31,7 @@ NThreading::TFuture<TWriteBlocksLocalResponse> TStorageAdapter::Execute(
 NThreading::TFuture<TZeroBlocksLocalResponse> TStorageAdapter::Execute(
     IStorage* storage,
     TCallContextPtr callContext,
-    std::shared_ptr<TZeroBlocksLocalRequest> request)
+    std::shared_ptr<const TZeroBlocksLocalRequest> request)
 {
     return storage->ZeroBlocksLocal(std::move(callContext), std::move(request));
 }

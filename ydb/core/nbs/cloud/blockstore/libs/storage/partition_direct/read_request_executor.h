@@ -38,7 +38,7 @@ IReadRequestExecutorPtr CreateReadRequestExecutor(
     IDirectBlockGroupPtr directBlockGroup,
     TReadHint readHint,
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request,
+    std::shared_ptr<const TReadBlocksLocalRequest> request,
     NWilson::TTraceId traceId);
 
 ////////////////////////////////////////////////////////////////////////////////

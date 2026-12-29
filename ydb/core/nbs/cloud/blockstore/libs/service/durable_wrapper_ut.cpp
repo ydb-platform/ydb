@@ -58,7 +58,7 @@ struct TTestEnvironment
 
         Storage->ReadBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
             -> TFuture<TReadBlocksLocalResponse>
         {
             Y_UNUSED(callContext);
@@ -71,7 +71,7 @@ struct TTestEnvironment
 
         Storage->WriteBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
             -> TFuture<TWriteBlocksLocalResponse>
         {
             Y_UNUSED(callContext);
@@ -84,7 +84,7 @@ struct TTestEnvironment
 
         Storage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
             -> TFuture<TZeroBlocksLocalResponse>
         {
             Y_UNUSED(callContext);

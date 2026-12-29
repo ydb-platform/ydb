@@ -21,7 +21,7 @@ NProto::TError MakeWriteClientDestroyedError()
 TWriteRequestBundle::TWriteRequestBundle(
     NActors::TActorSystem* const actorSystem,
     IWriteClientWeakPtr writeClient,
-    std::shared_ptr<TWriteBlocksLocalRequest> request,
+    std::shared_ptr<const TWriteBlocksLocalRequest> request,
     const NWilson::TTraceId& traceId,
     TCallContextPtr callContext,
     TBlockRange16 vchunkRange)

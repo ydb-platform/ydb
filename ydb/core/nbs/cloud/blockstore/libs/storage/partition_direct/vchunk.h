@@ -71,12 +71,12 @@ public:
 
     NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request,
+        std::shared_ptr<const TReadBlocksLocalRequest> request,
         const NWilson::TTraceId& traceId);
 
     NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request,
+        std::shared_ptr<const TWriteBlocksLocalRequest> request,
         const NWilson::TTraceId& traceId);
 
     void SetHostState(THostIndex hostIndex, EHostState state);
@@ -164,7 +164,7 @@ private:
         TTracedPromise<TReadBlocksLocalResponse> promise,
         TBlockRange16 vchunkRange,
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request,
+        std::shared_ptr<const TReadBlocksLocalRequest> request,
         std::shared_ptr<NWilson::TSpan> span);
     void OnReadBlocksResponse(const IReadRequestExecutor::TResponse& response);
 

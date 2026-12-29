@@ -150,7 +150,7 @@ NThreading::TFuture<void> TVChunk::Stop()
 
 TFuture<TReadBlocksLocalResponse> TVChunk::ReadBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request,
+    std::shared_ptr<const TReadBlocksLocalRequest> request,
     const NWilson::TTraceId& traceId)
 {
     // VHost thread
@@ -217,7 +217,7 @@ TFuture<TReadBlocksLocalResponse> TVChunk::ReadBlocksLocal(
 
 TFuture<TWriteBlocksLocalResponse> TVChunk::WriteBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request,
+    std::shared_ptr<const TWriteBlocksLocalRequest> request,
     const NWilson::TTraceId& traceId)
 {
     // VHost thread
@@ -652,7 +652,7 @@ void TVChunk::DoReadBlocksLocal(
     TTracedPromise<TReadBlocksLocalResponse> promise,
     TBlockRange16 vchunkRange,
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request,
+    std::shared_ptr<const TReadBlocksLocalRequest> request,
     std::shared_ptr<NWilson::TSpan> span)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());

@@ -33,7 +33,7 @@ public:
     TWriteRequestBundle(
         NActors::TActorSystem* const actorSystem,
         IWriteClientWeakPtr writeClient,
-        std::shared_ptr<TWriteBlocksLocalRequest> request,
+        std::shared_ptr<const TWriteBlocksLocalRequest> request,
         const NWilson::TTraceId& traceId,
         TCallContextPtr callContext,
         TBlockRange16 vchunkRange);
@@ -58,7 +58,7 @@ public:
 
 private:
     IWriteClientWeakPtr WriteClient;
-    std::shared_ptr<TWriteBlocksLocalRequest> Request;
+    std::shared_ptr<const TWriteBlocksLocalRequest> Request;
     TGuardedSgList SgList;
     NWilson::TSpan Span;
     TCallContextPtr CallContext;

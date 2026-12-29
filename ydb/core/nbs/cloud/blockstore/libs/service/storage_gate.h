@@ -21,15 +21,15 @@ public:
 
     NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request) override;
+        std::shared_ptr<const TReadBlocksLocalRequest> request) override;
 
     NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request) override;
+        std::shared_ptr<const TWriteBlocksLocalRequest> request) override;
 
     NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TZeroBlocksLocalRequest> request) override;
+        std::shared_ptr<const TZeroBlocksLocalRequest> request) override;
 
     void ReportIOError() override;
 

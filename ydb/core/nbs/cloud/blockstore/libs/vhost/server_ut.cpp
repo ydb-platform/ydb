@@ -127,7 +127,7 @@ private:
         TestStorage = std::make_shared<TTestStorage>();
         TestStorage->WriteBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
 
@@ -160,7 +160,7 @@ private:
         };
         TestStorage->ReadBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
 
@@ -194,7 +194,7 @@ private:
 
         TestStorage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
 
@@ -636,7 +636,7 @@ Y_UNIT_TEST_SUITE(TServerTest)
         auto testStorage = std::make_shared<TTestStorage>();
         testStorage->WriteBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
             Y_UNUSED(request);
@@ -649,7 +649,7 @@ Y_UNIT_TEST_SUITE(TServerTest)
         };
         testStorage->ReadBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
             Y_UNUSED(request);
@@ -887,7 +887,7 @@ Y_UNIT_TEST_SUITE(TServerTest)
         auto testStorage = std::make_shared<TTestStorage>();
         testStorage->WriteBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
             Y_UNUSED(request);
@@ -895,7 +895,7 @@ Y_UNIT_TEST_SUITE(TServerTest)
         };
         testStorage->ReadBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
             Y_UNUSED(request);
@@ -1021,7 +1021,7 @@ Y_UNIT_TEST_SUITE(TServerTest)
         auto testStorage = std::make_shared<TTestStorage>();
         testStorage->WriteBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
             Y_UNUSED(request);
@@ -1157,7 +1157,7 @@ Y_UNIT_TEST_SUITE(TServerTest)
         auto testStorage = std::make_shared<TTestStorage>();
         testStorage->WriteBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
             Y_UNUSED(request);

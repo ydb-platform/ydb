@@ -1151,6 +1151,14 @@ const TPath::TChecker& TPath::TChecker::NotDeleted(EStatus status) const {
 }
 
 const TPath::TChecker& TPath::TChecker::IsValidACL(const TString& acl, EStatus status) const {
+    return CheckACL(acl, Path.IsResolved() ? &Path.Base()->ACL : nullptr, status);
+}
+
+const TPath::TChecker& TPath::TChecker::IsValidACLForCreate(const TString& acl, EStatus status) const {
+    return CheckACL(acl, nullptr, status);
+}
+
+const TPath::TChecker& TPath::TChecker::CheckACL(const TString& acl, const TString* initialACL, EStatus status) const {
     if (Failed) {
         return *this;
     }
@@ -1160,8 +1168,8 @@ const TPath::TChecker& TPath::TChecker::IsValidACL(const TString& acl, EStatus s
     }
 
     auto secObj = MakeHolder<NACLib::TACL>();
-    if (Path.IsResolved()) {
-        secObj.Reset(new NACLib::TACL(Path.Base()->ACL));
+    if (initialACL) {
+        secObj.Reset(new NACLib::TACL(*initialACL));
     }
 
     NACLib::TDiffACL diffACL(acl);

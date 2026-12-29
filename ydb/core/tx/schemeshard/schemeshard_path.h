@@ -36,6 +36,7 @@ public:
     private:
         TString BasicPathInfo(TPathElement::TPtr element) const;
         const TChecker& Fail(EStatus status, const TString& error) const;
+        const TChecker& CheckACL(const TString& acl, const TString* initialACL, EStatus status) const;
 
     public:
         using TCheckerMethodPtr = const TChecker& (TChecker::*)(EStatus status) const;
@@ -104,6 +105,7 @@ public:
         const TChecker& NotChildren(EStatus status = EStatus::StatusInvalidParameter) const;
         const TChecker& CanBackupTable(EStatus status = EStatus::StatusInvalidParameter) const;
         const TChecker& IsValidACL(const TString& acl, EStatus status = EStatus::StatusInvalidParameter) const;
+        const TChecker& IsValidACLForCreate(const TString& acl, EStatus status = EStatus::StatusInvalidParameter) const;
         const TChecker& PQPartitionsLimit(ui64 delta = 1, EStatus status = EStatus::StatusResourceExhausted) const;
         const TChecker& PQReservedStorageLimit(ui64 delta = 1, EStatus status = EStatus::StatusResourceExhausted) const;
         const TChecker& ExportsLimit(ui64 delta = 1, EStatus status = EStatus::StatusResourceExhausted) const;

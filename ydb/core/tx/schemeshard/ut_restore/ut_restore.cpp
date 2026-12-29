@@ -4867,6 +4867,162 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             TTableReplicationConfig::IMPORTING);
     }
 
+    struct TReplicaImportEnv {
+        TTestBasicRuntime Runtime;
+        TTestEnv Env;
+
+        explicit TReplicaImportEnv(bool withIndex = false)
+            : Env(Runtime, TTestEnvOptions().EnableIndexMaterialization(true))
+        {
+            CreateReplicaPlaceholder(Runtime, Env, 10, "Table", withIndex);
+        }
+
+        void CheckRejected(THashMap<TString, TString>&& backup, TStringBuf issue, const TString& request = ImportTableRequest()) {
+            const auto placeholder = DescribePath(Runtime, "/MyRoot/Table").GetPathId();
+            size_t dropProposals = 0;
+            auto observer = Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+                for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                    if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable) {
+                        ++dropProposals;
+                    }
+                }
+            });
+
+            const auto id = Run(Runtime, Env, std::move(backup), request, Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(ImportIssues(Runtime, id, Ydb::StatusIds::CANCELLED), issue);
+            const auto desc = DescribePath(Runtime, "/MyRoot/Table");
+            UNIT_ASSERT_VALUES_EQUAL_C(dropProposals, 0, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
+            UNIT_ASSERT_VALUES_EQUAL(desc.GetPathId(), placeholder);
+            UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+                TTableReplicationConfig::WAITING_IMPORT);
+        }
+    };
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForInvalidUniformPartitions) {
+        TReplicaImportEnv t;
+        const auto backup = GenerateTestData(Utf8KeyValueScheme() + "uniform_partitions: 2");
+        t.CheckRejected(ConvertTestData(backup), "Unsupported first key column type Utf8");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForInvalidSequence) {
+        TReplicaImportEnv t;
+        const auto backup = GenerateTestData(Utf8KeyValueScheme() + R"(
+            columns {
+                name: "serial"
+                type { optional_type { item { type_id: INT64 } } }
+                from_sequence { name: "serial_sequence" increment: 0 data_type { type_id: INT64 } }
+            }
+        )");
+        t.CheckRejected(ConvertTestData(backup), "CreateSequence requires Increment != 0");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForSequenceShardLimit) {
+        TReplicaImportEnv t;
+        const auto backup = GenerateTestData(Utf8KeyValueScheme() + R"(
+            columns {
+                name: "serial"
+                type { optional_type { item { type_id: INT64 } } }
+                from_sequence { name: "serial_sequence" data_type { type_id: INT64 } }
+            }
+        )");
+        // The replacement table fits, but the SequenceShard needs another slot
+        // until deletion of the placeholder's tablet is confirmed.
+        TSchemeLimits limits;
+        limits.MaxShards = DescribePath(t.Runtime, "/MyRoot").GetPathDescription().GetDomainDescription().GetShardsInside() + 1;
+        SetSchemeshardSchemaLimits(t.Runtime, limits);
+        t.CheckRejected(ConvertTestData(backup), "shards count limit exceeded");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportKeepsPlaceholderForSequenceLimits, LimitChildren) {
+        TReplicaImportEnv t;
+        TStringBuilder scheme;
+        scheme << Utf8KeyValueScheme();
+        for (ui32 i : xrange(3)) {
+            scheme << Sprintf(R"(
+                columns {
+                    name: "serial%u"
+                    type { optional_type { item { type_id: INT64 } } }
+                    from_sequence { name: "seq%u" data_type { type_id: INT64 } }
+                }
+            )", i, i);
+        }
+        TSchemeLimits limits;
+        if constexpr (LimitChildren) {
+            limits.MaxChildrenInDir = 2;
+        } else {
+            limits.MaxPaths = DescribePath(t.Runtime, "/MyRoot").GetPathDescription().GetDomainDescription().GetPathsInside() + 1;
+        }
+        SetSchemeshardSchemaLimits(t.Runtime, limits);
+        t.CheckRejected(ConvertTestData(GenerateTestData(scheme)),
+            LimitChildren ? "children count limit exceeded" : "paths count limit exceeded");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForOversizedACL) {
+        TReplicaImportEnv t;
+        auto backup = GenerateTestData(Utf8KeyValueScheme());
+        backup.Permissions = R"(
+            actions { grant { subject: "alice" permission_names: "ydb.generic.read" } }
+        )";
+        TSchemeLimits limits;
+        limits.MaxAclBytesSize = 1;
+        SetSchemeshardSchemaLimits(t.Runtime, limits);
+        t.CheckRejected(ConvertTestData(backup), "ACL size limit exceeded");
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportChecksMaterializedIndexBeforeDrop, InvalidPartitioning) {
+        TReplicaImportEnv t(/*withIndex=*/true);
+        const auto table = GenerateTestData(Utf8KeyValueScheme() + Sprintf(R"(
+            indexes {
+                name: "by_value"
+                index_columns: "value"
+                global_index { %s }
+            }
+        )", InvalidPartitioning ? "settings { uniform_partitions: 2 }" : ""));
+        auto index = GenerateTestData(R"(
+            columns { name: "value" type { optional_type { item { type_id: UTF8 } } } }
+            columns { name: "key" type { optional_type { item { type_id: UTF8 } } } }
+            primary_key: ["value", "key"]
+        )");
+        index.Data[0] = TTestData("\"value1\",\"a1\"\n", EmptyYsonStr);
+        auto backup = ConvertTestData({{"/table", table}, {"/table/by_value/indexImplTable", index}});
+        const TString request = R"(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                index_population_mode: INDEX_POPULATION_MODE_IMPORT
+                items { source_prefix: "table" destination_path: "/MyRoot/Table" }
+            }
+        )";
+        if constexpr (InvalidPartitioning) {
+            t.CheckRejected(std::move(backup), "wrong key type Utf8 for being key of table with uniform partitioning", request);
+        } else {
+            // The replacement fits only when the old table and its index are credited.
+            TSchemeLimits limits;
+            limits.MaxPaths = DescribePath(t.Runtime, "/MyRoot").GetPathDescription().GetDomainDescription().GetPathsInside() + 1;
+            SetSchemeshardSchemaLimits(t.Runtime, limits);
+            Run(t.Runtime, t.Env, std::move(backup), request);
+            CheckImportedReplica(t.Runtime, "/MyRoot/Table");
+            CheckImportedReplica(t.Runtime, "/MyRoot/Table/by_value/indexImplTable");
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(ReplicaImportChecksRequiredStoragePool, PoolExists) {
+        TReplicaImportEnv t;
+        const auto backup = GenerateTestData(Utf8KeyValueScheme() + Sprintf(R"(
+            storage_settings {
+                tablet_commit_log0 { media: "%s" }
+                tablet_commit_log1 { media: "pool-kind-1" }
+            }
+        )", PoolExists ? "pool-kind-1" : "source-only-pool"));
+        if constexpr (PoolExists) {
+            Run(t.Runtime, t.Env, ConvertTestData(backup), ImportTableRequest());
+            CheckImportedReplica(t.Runtime, "/MyRoot/Table");
+        } else {
+            t.CheckRejected(ConvertTestData(backup), "unable determine pool for syslog storage");
+        }
+    }
+
     Y_UNIT_TEST_FLAG(ShouldSucceedOnParquetTable, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions());

@@ -6823,8 +6823,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_VALUES_EQUAL(column->default_from_expression().expression(), expression);
         }
 
-        static TKikimrSettings Settings(bool useRealThreads) {
+        static TKikimrSettings Settings(bool useRealThreads, bool externalSubdomains = true) {
             auto config = DefaultExprAppConfig();
+            config.MutableFeatureFlags()->SetEnableExternalSubdomains(externalSubdomains);
             config.MutableFeatureFlags()->SetAllowYdbRequestsWithoutDatabase(true);
             return TKikimrSettings(config)
                 .SetFeatureFlags(config.GetFeatureFlags())
@@ -6861,17 +6862,23 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         std::unique_ptr<TTableServiceStub> Stub;
     };
 
-    Y_UNIT_TEST_QUAD(CreateExpressionTableWhenTenantAppearsDuringValidation, WithRootHeader, WithIndex) {
-        TKikimrRunner runner(TTenantTableRpcFixture::Settings(/*useRealThreads=*/false));
+    enum class ETenantCreationPoint {
+        DuringValidation,
+        AfterRouting,
+    };
+
+    void CheckCreateExpressionTableWhenTenantAppears(ETenantCreationPoint point, bool withIndex,
+        const TString& database, bool externalSubdomains)
+    {
+        TKikimrRunner runner(TTenantTableRpcFixture::Settings(/*useRealThreads=*/false, externalSubdomains));
         auto& server = runner.GetTestServer();
         auto& runtime = *server.GetRuntime();
         const TString tenant = "/Root/Tenant";
         auto request = MakeRpcCreateTable("Tenant/T");
         AddRpcDefaultColumn(request, "v", DefaultExpr);
-        if constexpr (WithIndex) {
+        if (withIndex) {
             AddRpcIndexByValue(request);
         }
-        const TString database = WithRootHeader ? "/Root" : "";
         auto create = [&] {
             return NRpcService::DoLocalRpc<TCreateTableRpc>(Ydb::Table::CreateTableRequest(request),
                 database, Nothing(), runtime.GetActorSystem(0));
@@ -6889,9 +6896,30 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(validatedDatabase, "/Root");
 
         Tests::TTenants tenants(&server);
-        CreateTenantInSimulatedRuntime(runtime, tenants, tenant, "hdd");
-        TTenantTableRpcFixture::WaitForTenantCompute(runtime);
-        responses.Stop().Unblock();
+        auto createTenant = [&] {
+            CreateTenantInSimulatedRuntime(runtime, tenants, tenant, "hdd");
+            TTenantTableRpcFixture::WaitForTenantCompute(runtime);
+        };
+        if (point == ETenantCreationPoint::AfterRouting) {
+            // Hold the proposal after TxProxy has chosen the root SchemeShard.
+            TBlockEvents<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction> proposals(runtime, [withIndex](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.TransactionSize() != 1) {
+                    return false;
+                }
+                const auto& tx = record.GetTransaction(0);
+                const auto& table = withIndex ? tx.GetCreateIndexedTable().GetTableDescription() : tx.GetCreateTable();
+                return tx.GetWorkingDir() == "/Root" && table.GetName() == "Tenant/T";
+            });
+            Y_DEFER { proposals.Stop().Unblock(); };
+            responses.Stop().Unblock();
+            WaitForRpcEvent(runtime, "CREATE proposal at SchemeShard", proposals, pending);
+            createTenant();
+        } else {
+            createTenant();
+            responses.Stop().Unblock();
+        }
+
         const auto rejected = runtime.WaitFuture(pending, TableRpcWait).operation();
         CheckRpcStatus(rejected, StatusIds::UNAVAILABLE);
         CheckTableRpcIssue(rejected, "Target database changed after column expression validation");
@@ -6909,6 +6937,16 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT(!table->ErrorCount && table->ResultSet.front().DomainInfo);
         UNIT_ASSERT(!validated->ErrorCount && validated->ResultSet.front().DomainInfo);
         UNIT_ASSERT_VALUES_EQUAL(table->ResultSet.front().DomainInfo->DomainKey, validated->ResultSet.front().DomainInfo->DomainKey);
+    }
+
+    Y_UNIT_TEST_QUAD(CreateExpressionTableWhenTenantAppearsDuringValidation, WithRootHeader, WithIndex) {
+        CheckCreateExpressionTableWhenTenantAppears(ETenantCreationPoint::DuringValidation, WithIndex,
+            WithRootHeader ? "/Root" : "", /*externalSubdomains=*/true);
+    }
+
+    Y_UNIT_TEST_QUAD(CreateExpressionTableWhenTenantAppearsAfterRouting, ExternalSubdomains, WithIndex) {
+        CheckCreateExpressionTableWhenTenantAppears(ETenantCreationPoint::AfterRouting, WithIndex,
+            /*database=*/"", ExternalSubdomains);
     }
 
     Y_UNIT_TEST(TenantCreateTableWithExpressionWithoutDatabaseHeader) {

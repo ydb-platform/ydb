@@ -73,6 +73,40 @@ namespace NKikimr {
             }
         }
 
+        // A returning pile can participate in the data quorum before BSC resets its old SYNCED stage.
+        inline bool IsGroupPileTrusted(const TBridgeInfo::TPile& pile, const NKikimrBridge::TGroupState& group) {
+            return pile.State == NKikimrBridge::TClusterState::SYNCHRONIZED &&
+                pile.BridgePileId.GetPileIndex() < group.PileSize() &&
+                group.GetPile(pile.BridgePileId.GetPileIndex()).GetStage() == NKikimrBridge::TGroupState::SYNCED;
+        }
+
+        inline const NKikimrBridge::TGroupState::TPile* FindSyncSource(const TBridgeInfo& bridge,
+                const NKikimrBridge::TGroupState& group) {
+            if (bridge.PrimaryPile && IsGroupPileTrusted(*bridge.PrimaryPile, group)) {
+                return &group.GetPile(bridge.PrimaryPile->BridgePileId.GetPileIndex());
+            }
+            for (size_t i = 0; i < group.PileSize() && i < bridge.Piles.size(); ++i) {
+                if (IsGroupPileTrusted(*bridge.GetPile(TBridgePileId::FromPileIndex(i)), group)) {
+                    return &group.GetPile(i);
+                }
+            }
+            return nullptr;
+        }
+
+        inline void InitGroupPile(const TBridgeInfo::TPile& pile, const NKikimrBridge::TClusterStateDetails& details,
+                NKikimrBridge::TGroupState::TPile& part) {
+            for (const auto& sync : details.GetPileSyncState()) {
+                if (TBridgePileId::FromProto(&sync, &NKikimrBridge::TClusterStateDetails::TPileSyncState::GetBridgePileId)
+                        == pile.BridgePileId) {
+                    part.SetBecameUnsyncedGeneration(sync.GetBecameUnsyncedGeneration());
+                    break;
+                }
+            }
+            // Only a pile receiving writes from group creation needs no initial catch-up.
+            part.SetStage(PileStateTraits(pile.State).RequiresDataQuorum
+                ? NKikimrBridge::TGroupState::SYNCED : NKikimrBridge::TGroupState::BLOCKS);
+        }
+
         bool IsSameClusterState(const NKikimrBridge::TClusterState& x, const NKikimrBridge::TClusterState& y);
 
     }

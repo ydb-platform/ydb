@@ -133,7 +133,17 @@ namespace NKikimr {
                         NKikimrBridge::TGroupState::TPile *pile = mainGroupState->AddPile();
                         groupId.CopyToProto(pile, &NKikimrBridge::TGroupState::TPile::SetGroupId);
                         pile->SetGroupGeneration(1);
-                        pile->SetStage(NKikimrBridge::TGroupState::SYNCED);
+                        NBridge::InitGroupPile(*bridgeInfo->GetPile(bridgePileId),
+                            State.Self.StorageConfig->GetClusterStateDetails(), *pile);
+                        if (pile->GetStage() != NKikimrBridge::TGroupState::SYNCED) {
+                            State.Callbacks.push_back([&self = State.Self, mainGroupId, groupId] {
+                                const auto [it, inserted] = self.TargetGroupToSyncerState.try_emplace(groupId,
+                                    mainGroupId, groupId);
+                                if (inserted) {
+                                    self.SyncersRequiringAction.PushBack(&it->second);
+                                }
+                            });
+                        }
                     });
                 } else {
                     CreateGroup(TBridgePileId(), std::nullopt); // regular single group

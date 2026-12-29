@@ -575,19 +575,11 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
                 continue; // this group is synced
             }
 
-            // pick the pile to sync from
-            std::optional<TGroupId> sourceGroupId;
-            for (const auto& pile : state.GetPile()) {
-                if (pile.GetStage() == NKikimrBridge::TGroupState::SYNCED) {
-                    sourceGroupId.emplace(TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId));
-                    break;
-                }
+            const auto *source = NBridge::FindSyncSource(*BridgeInfo, state);
+            if (!source) {
+                continue; // leave the syncer queued until a trusted source is available
             }
-            if (!sourceGroupId) {
-                // can't find origin group
-                Y_DEBUG_ABORT();
-                continue;
-            }
+            const auto sourceGroupId = TGroupId::FromProto(source, &NKikimrBridge::TGroupState::TPile::GetGroupId);
 
             // find available nodes
             std::vector<TNodeId> nodes;
@@ -616,7 +608,7 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
                 YDB_LOG_DEBUG("ProcessSyncers: no nodes to start syncer",
                     {"marker", "BSCBR02"},
                     {"targetGroupId", targetGroupId},
-                    {"sourceGroupId", *sourceGroupId});
+                    {"sourceGroupId", sourceGroupId});
                 continue;
             }
 
@@ -627,12 +619,12 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
             YDB_LOG_DEBUG("ProcessSyncers: starting syncer",
                 {"marker", "BSCBR03"},
                 {"targetGroupId", targetGroupId},
-                {"sourceGroupId", *sourceGroupId},
+                {"sourceGroupId", sourceGroupId},
                 {"nodes", nodes},
                 {"nodeId", nodeId},
                 {"groupPile", pile});
 
-            syncerState.NodeIds[nodeId].SourceGroupId = *sourceGroupId;
+            syncerState.NodeIds[nodeId].SourceGroupId = sourceGroupId;
             NodeToSyncerState.emplace(nodeId, &syncerState);
             nodesToUpdate.insert(nodeId);
             syncerState.Unlink();

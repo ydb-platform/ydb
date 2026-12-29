@@ -56,6 +56,9 @@ public:
         Self->Keeper.Clear();
         Self->Domains.clear();
         Self->BlockedOwners.clear();
+        Self->DeletedTabletsAwaitingParentRelease.clear();
+        Self->MigrationFilter.Clear();
+        Self->MigrationTabletsWaitingToRise.clear();
         Self->BridgePiles.clear();
         Self->RecentNodeEvents.Clear();
         Self->RecentTabletEvents.Clear();
@@ -85,6 +88,7 @@ public:
             auto stateRowset = db.Table<Schema::State>().Select();
             auto sequencesRowset = db.Table<Schema::Sequences>().Select();
             auto domainsRowset = db.Table<Schema::SubDomain>().Select();
+            auto deletedAwaitingRelease = db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Select();
             auto blockedOwnersRowset = db.Table<Schema::BlockedOwner>().Select();
             auto tabletOwnersRowset = db.Table<Schema::TabletOwners>().Select();
             auto nodeRowset = db.Table<Schema::Node>().Select();
@@ -104,6 +108,7 @@ public:
                     || !stateRowset.IsReady()
                     || !sequencesRowset.IsReady()
                     || !domainsRowset.IsReady()
+                    || !deletedAwaitingRelease.IsReady()
                     || !blockedOwnersRowset.IsReady()
                     || !tabletOwnersRowset.IsReady()
                     || !nodeRowset.IsReady()
@@ -217,9 +222,14 @@ public:
                     case TSchemeIds::State::LastReassignStatus:
                         Self->LastReassignStatus = stateRowset.GetValue<Schema::State::StringValue>();
                         break;
+                    case TSchemeIds::State::ActiveMigrationFilter:
+                        Y_ABORT_UNLESS(Self->MigrationFilter.ParseFromString(stateRowset.GetValue<Schema::State::StringValue>()));
+                        break;
                     }
                 }
-                stateRowset.Next();
+                if (!stateRowset.Next()) {
+                    return false;
+                }
             }
         }
 
@@ -344,6 +354,19 @@ public:
             YDB_LOG_NOTICE("THive::TTxLoadEverything loaded subdomains",
                 {"logPrefix", GetLogPrefix()},
                 {"numSubDomains", numSubDomains});
+        }
+
+        {
+            auto rowset = db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Select();
+            if (!rowset.IsReady()) {
+                return false;
+            }
+            while (!rowset.EndOfSet()) {
+                Self->DeletedTabletsAwaitingParentRelease.insert(rowset.GetKey());
+                if (!rowset.Next()) {
+                    return false;
+                }
+            }
         }
 
         {
@@ -568,8 +591,17 @@ public:
                     }
                 }
 
+                if (tabletRowset.GetValueOrDefault<Schema::Tablet::MigrationWaitForRise>()) {
+                    if (Self->MigrationFilter.HasFilterDomain() && Self->MigrationFilter.GetWaitForTabletsToRise()
+                            && tablet.CanBootAfterMigration()) {
+                        Self->MigrationTabletsWaitingToRise.insert(tabletId);
+                    } else {
+                        db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::MigrationWaitForRise>(false);
+                    }
+                }
                 tablet.SeizedByChild = tabletRowset.GetValueOrDefault<Schema::Tablet::SeizedByChild>();
-                tablet.NeedToReleaseFromParent = tabletRowset.GetValueOrDefault<Schema::Tablet::NeedToReleaseFromParent>();
+                tablet.ParentReleaseState = tabletRowset.GetValueOrDefault<Schema::Tablet::NeedToReleaseFromParent>()
+                    ? EParentReleaseState::AwaitingReply : EParentReleaseState::Released;
                 tablet.ChannelProfileReassignReason = tabletRowset.GetValueOrDefault<Schema::Tablet::ReassignReason>();
                 tablet.Statistics = tabletRowset.GetValueOrDefault<Schema::Tablet::Statistics>();
                 tablet.StoppedByTenant = tabletRowset.GetValueOrDefault<Schema::Tablet::StoppedByTenant>();
@@ -1034,9 +1066,13 @@ public:
         YDB_LOG_NOTICE("THive::TTxLoadEverything::Complete",
             {"logPrefix", GetLogPrefix()},
             {"databaseConfig", Self->DatabaseConfig.ShortDebugString()});
+        Self->PendingParentReleaseRequests = Self->DeletedTabletsAwaitingParentRelease;
         ui64 tabletsTotal = 0;
         for (auto it = Self->Tablets.begin(); it != Self->Tablets.end(); ++it) {
             ++tabletsTotal;
+            if (it->second.ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                Self->PendingParentReleaseRequests.insert(it->first);
+            }
             if (it->second.ChannelProfileNewGroup.any()) {
                 it->second.IsMarkedForReassign = true;
                 Self->UpdateCounterTabletsReassigning(+1);
@@ -1058,7 +1094,7 @@ public:
         Self->ExpectedNodes = Self->Nodes.size();
         Self->TabletCounters->Simple()[NHive::COUNTER_NODES_TOTAL].Set(Self->ExpectedNodes);
         Self->UpdateCounterTabletChannelHistorySize();
-        Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
+        Self->MigrationState = Self->MigrationFilter.HasFilterDomain() ? NKikimrHive::MIGRATION_ACTIVE : NKikimrHive::MIGRATION_READY;
         SideEffects.Complete(ctx, Self->Requests);
         ctx.Send(Self->SelfId(), NActors::NewEvent<TEvPrivate::TEvBootTablets>());
 

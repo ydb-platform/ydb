@@ -210,8 +210,11 @@ public:
                         }
                     }
                     foundTablet(tablet, "running");
-                    if (confirmsBoot && tablet->IsLeader() && tablet->IsRunning() && tablet->AsLeader().ChannelProfileNewGroup.none()) {
-                        tablet->AsLeader().NotifyTabletCreated(txc, SideEffects);
+                    if (tablet->IsLeader() && tablet->IsRunning()) {
+                        Self->FinishMigrationWaitForRise(tabletId.first, db, SideEffects);
+                        if (confirmsBoot && tablet->AsLeader().ChannelProfileNewGroup.none()) {
+                            tablet->AsLeader().NotifyTabletCreated(txc, SideEffects);
+                        }
                     }
                     continue;
                 }

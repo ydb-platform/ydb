@@ -6,60 +6,10 @@
 namespace NKikimr {
 namespace NHive {
 
-class TReleaseTabletsWaitActor : public TActorBootstrapped<TReleaseTabletsWaitActor>, public ISubActor {
-public:
-    ui32 TabletsTotal = 0;
-    ui32 TabletsDone = 0;
-    THive* Hive;
-
-    TReleaseTabletsWaitActor(THive* hive)
-        : Hive(hive)
-    {}
-
-    void PassAway() override {
-        Hive->RemoveSubActor(this);
-        return IActor::PassAway();
-    }
-
-    void Cleanup() override {
-        PassAway();
-    }
-
-    TSubActorId GetId() const override {
-        return SelfId().LocalId();
-    }
-
-    void Handle(TEvPrivate::TEvRestartComplete::TPtr&) {
-        ++TabletsDone;
-        if (TabletsDone >= TabletsTotal) {
-            YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete continuing migration",
-                {"logPrefix", GetLogPrefix()});
-            Hive->SendToRootHivePipe(new TEvHive::TEvSeizeTablets(Hive->MigrationFilter), true);
-            PassAway();
-        }
-    }
-
-    void Bootstrap(const TActorContext&) {
-        Become(&TThis::StateWork);
-        if (TabletsTotal == 0) {
-            YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete continuing migration",
-                {"logPrefix", GetLogPrefix()});
-            Hive->SendToRootHivePipe(new TEvHive::TEvSeizeTablets(Hive->MigrationFilter), true);
-            PassAway();
-        }
-    }
-
-    STATEFN(StateWork) {
-        switch (ev->GetTypeRewrite()) {
-            cFunc(TEvents::TSystem::PoisonPill, PassAway);
-            hFunc(TEvPrivate::TEvRestartComplete, Handle);
-        }
-    }
-};
-
-
 class TTxReleaseTabletsReply : public TTransactionBase<THive> {
     THolder<TEvHive::TEvReleaseTabletsReply::THandle> Request;
+    TVector<TTabletId> ReleasedTablets;
+    TVector<TTabletId> ReleasedDeletedTablets;
 
 public:
     TTxReleaseTabletsReply(THolder<TEvHive::TEvReleaseTabletsReply::THandle> event, THive *hive)
@@ -76,28 +26,49 @@ public:
             {"request", request});
         NIceDb::TNiceDb db(txc.DB);
         for (const TTabletId tabletId : request.GetTabletIDs()) {
-            db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::NeedToReleaseFromParent>(false);
+            auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+            if (tablet && tablet->ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                // Reject replayed snapshots now. Boot and channel operations wait for Complete.
+                tablet->ParentReleaseState = EParentReleaseState::Committing;
+                ReleasedTablets.push_back(tabletId);
+                auto row = db.Table<Schema::Tablet>().Key(tabletId);
+                row.Update<Schema::Tablet::NeedToReleaseFromParent>(false);
+                if (Self->MigrationState == NKikimrHive::MIGRATION_ACTIVE && Self->MigrationFilter.GetWaitForTabletsToRise()
+                        && tablet->CanBootAfterMigration()) {
+                    row.Update<Schema::Tablet::MigrationWaitForRise>(true);
+                    Self->MigrationTabletsWaitingToRise.insert(tabletId);
+                }
+            } else if (Self->DeletedTabletsAwaitingParentRelease.erase(tabletId)) {
+                db.Table<Schema::DeletedTabletsAwaitingParentRelease>().Key(tabletId).Delete();
+                ReleasedDeletedTablets.push_back(tabletId);
+            }
         }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        const NKikimrHive::TEvReleaseTabletsReply& request(Request->Get()->Record);
         YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete",
             {"logPrefix", GetLogPrefix()});
 
-        TActorId waitActorId;
-        TReleaseTabletsWaitActor* waitActor = nullptr;
-        if (Self->MigrationFilter.GetWaitForTabletsToRise()) {
-            waitActor = new TReleaseTabletsWaitActor(Self);
-            waitActorId = ctx.RegisterWithSameMailbox(waitActor);
-            Self->SubActors.emplace_back(waitActor);
+        const auto releasedCount = ReleasedTablets.size() + ReleasedDeletedTablets.size();
+        if (releasedCount == 0) {
+            return;
         }
 
-        for (TTabletId tabletId : request.GetTabletIDs()) {
-            TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
-            if (tablet != nullptr) {
-                tablet->NeedToReleaseFromParent = false;
+        for (TTabletId tabletId : ReleasedDeletedTablets) {
+            Self->PendingParentReleaseRequests.erase(tabletId);
+        }
+
+        TCompleteNotifications pendingCreates;
+        for (TTabletId tabletId : ReleasedTablets) {
+            Self->PendingParentReleaseRequests.erase(tabletId);
+            auto* tablet = Self->FindTabletEvenInDeleting(tabletId);
+            if (!tablet) {
+                continue;
+            }
+            tablet->ParentReleaseState = EParentReleaseState::Released;
+            Self->RetryPendingCreates(tablet->Owner, pendingCreates);
+            if (!tablet->IsDeleting()) {
                 if (tablet->IsReadyToAssignGroups()) {
                     tablet->InitiateAssignTabletGroups();
                 } else if (tablet->IsBootingSuppressed()) {
@@ -108,22 +79,12 @@ public:
                     tablet->ActorsToNotify.clear();
                 } else {
                     tablet->TryToBoot();
-                    if (waitActor) {
-                        waitActor->TabletsTotal++;
-                        tablet->ActorsToNotifyOnRestart.emplace_back(waitActorId);
-                    }
                 }
             }
         }
-        Self->MigrationProgress += request.TabletIDsSize();
-        // continue migration
-        if (waitActor) {
-            YDB_LOG_DEBUG("THive::TTxReleaseTabletsReply::Complete waiting for tablets to start",
-                {"logPrefix", GetLogPrefix()});
-            return; // waiting for tablets
-        } else {
-            Self->SendToRootHivePipe(new TEvHive::TEvSeizeTablets(Self->MigrationFilter), true);
-        }
+        pendingCreates.Send(ctx);
+        Self->MigrationProgress += releasedCount;
+        Self->RequestNextMigrationBatch();
     }
 };
 

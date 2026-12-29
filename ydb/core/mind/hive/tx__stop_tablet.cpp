@@ -90,6 +90,7 @@ public:
                 db.Table<Schema::Tablet>().Key(TabletId).Update<Schema::Tablet::StoppedByTenant>(ByTenant);
                 Self->RecordTabletEvent(*tablet, EHiveEventType::StopRequested, EHiveEventReason::OwnerRequest,
                     TStringBuilder() << "from=" << ETabletStateName(state) << " to=" << ETabletStateName(newState) << " byTenant=" << ByTenant);
+                Self->FinishMigrationWaitForRise(TabletId, db, SideEffects);
                 tablet->State = newState;
                 tablet->StoppedByTenant = ByTenant;
             }

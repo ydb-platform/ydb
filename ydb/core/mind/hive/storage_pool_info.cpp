@@ -184,7 +184,7 @@ THolder<TEvControllerSelectGroups::TGroupParameters> TStoragePoolInfo::BuildRefr
 
 bool TStoragePoolInfo::AddTabletToWait(TTabletId tabletId) {
     bool result = TabletsWaiting.empty() && !(ShrinkRequest);
-    TabletsWaiting.emplace_back(tabletId);
+    TabletsWaiting.insert(tabletId);
     return result;
 }
 
@@ -194,8 +194,8 @@ bool TStoragePoolInfo::SetShrinkRequest(TEvHive::TEvShrinkStoragePool::TPtr ev) 
     return result;
 }
 
-TVector<TTabletId> TStoragePoolInfo::PullWaitingTablets() {
-    return std::move(TabletsWaiting);
+std::unordered_set<TTabletId> TStoragePoolInfo::PullWaitingTablets() {
+    return std::exchange(TabletsWaiting, {});
 }
 
 TStoragePoolInfo::TStats TStoragePoolInfo::GetStats() const {

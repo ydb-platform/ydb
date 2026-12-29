@@ -10,7 +10,6 @@ class TTxReleaseTablets : public TTransactionBase<THive> {
     THolder<TEvHive::TEvReleaseTablets::THandle> Request;
     THolder<TEvHive::TEvReleaseTabletsReply> Response = MakeHolder<TEvHive::TEvReleaseTabletsReply>();
     TVector<std::pair<TTabletId, TActorId>> UnlockedFromActor;
-    bool NeedToProcessPendingOperations = false;
     TSideEffects SideEffects;
 
 public:
@@ -44,12 +43,7 @@ public:
                 }
 
                 db.Table<Schema::Metrics>().Key(tablet->Id, 0).Delete();
-                for (const TTabletChannelInfo& channelInfo : tablet->TabletStorageInfo->Channels) {
-                    for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
-                        db.Table<Schema::TabletChannelGen>().Key(tablet->Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
-                    }
-                    db.Table<Schema::TabletChannel>().Key(tablet->Id, channelInfo.Channel).Delete();
-                }
+                Self->RemoveTabletChannelHistory(*tablet, db);
                 for (TFollowerTabletInfo& follower : tablet->Followers) {
                     auto fullTabletId = follower.GetFullTabletId();
                     db.Table<Schema::TabletFollowerTablet>().Key(fullTabletId).Delete();
@@ -63,9 +57,7 @@ public:
                 if (unlockedFromActor) {
                     UnlockedFromActor.emplace_back(tabletId, unlockedFromActor);
                 }
-                if (Self->PendingCreateTablets.count({tablet->Owner.first, tablet->Owner.second}) > 0) {
-                    NeedToProcessPendingOperations = true;
-                }
+                Self->RetryPendingCreates(tablet->Owner, SideEffects);
                 Self->CancelForcedReassigns(*tablet, SideEffects);
                 Self->DeleteTablet(tablet->Id);
 
@@ -93,11 +85,6 @@ public:
             ctx.Send(unlockedFromActor.second, new TEvHive::TEvLockTabletExecutionLost(unlockedFromActor.first, NKikimrHive::LOCK_LOST_REASON_TABLET_RELEASED));
         }
         ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
-        if (NeedToProcessPendingOperations) {
-            YDB_LOG_DEBUG("THive::TTxReleaseTablets::Complete retrying pending operations",
-                {"logPrefix", GetLogPrefix()});
-            Self->ProcessPendingOperations();
-        }
     }
 };
 

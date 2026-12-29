@@ -60,6 +60,11 @@ void THive::Handle(TEvHive::TEvCreateTablet::TPtr& ev) {
     }
 }
 
+void THive::Handle(TEvPrivate::TEvRetryCreateTablet::TPtr& ev) {
+    auto* retry = ev->Get();
+    Execute(CreateCreateTablet(std::move(retry->Record), ev->Sender, ev->Cookie, retry->ExpectedTabletId));
+}
+
 void THive::Handle(TEvHive::TEvAdoptTablet::TPtr& ev) {
     YDB_LOG_DEBUG("Handle TEvHive::TEvAdoptTablet:",
         {"logPrefix", GetLogPrefix()});
@@ -548,7 +553,7 @@ static bool IsBackupPile(const TBridgeInfo::TPile& pile) {
     return !pile.IsFreeSlot && pile.Type == NKikimrBridge::BACKUP;
 }
 
-TVector<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
+std::unordered_set<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
         const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision) {
     pool.RefreshRevision = replyRevision;
@@ -704,25 +709,21 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
         node->Ping();
     }
     ProcessNodePingQueue();
-    TVector<TTabletId> tabletsToReleaseFromParent;
     TSideEffects sideEffects;
     sideEffects.Reset(SelfId());
     std::vector<TReassignOperation> reassigns;
     for (auto& tab : Tablets) {
         TLeaderTabletInfo& tablet = tab.second;
-        if (tablet.NeedToReleaseFromParent) {
-            YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
-                {"logPrefix", GetLogPrefix()},
-                {"tabletId", tablet.Id});
-            tabletsToReleaseFromParent.push_back(tablet.Id);
+        if (tablet.IsDeleting()) {
+            BlockStorageForDelete(tablet.Id, sideEffects);
+        } else if (tablet.IsWaitingForParentRelease()) {
+            // Boot and channel operations resume when the release commits.
         } else if (tablet.IsReadyToBoot()) {
             tablet.InitiateBoot();
         } else if (tablet.IsReadyToAssignGroups()) {
             reassigns.emplace_back(tablet.Id);
         } else if (tablet.IsReadyToBlockStorage()) {
             reassigns.emplace_back(tablet.Id);
-        } else if (tablet.IsDeleting()) {
-            BlockStorageForDelete(tablet.Id, sideEffects);
         } else if (tablet.IsLockedToActor()) {
             // we are wating for a lock
         } else if (tablet.IsExternalBoot()) {
@@ -781,13 +782,10 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
             // this code should be removed later
         }
     }
-    if (!tabletsToReleaseFromParent.empty()) {
-        THolder<TEvHive::TEvReleaseTablets> request(new TEvHive::TEvReleaseTablets());
-        request->Record.SetNewOwnerID(TabletID());
-        for (TTabletId tabletId : tabletsToReleaseFromParent) {
-            request->Record.AddTabletIDs(tabletId);
-        }
-        SendToRootHivePipe(request.Release(), true);
+    if (!PendingParentReleaseRequests.empty()) {
+        SendPendingParentReleases();
+    } else {
+        RequestNextMigrationBatch();
     }
     UpdateCounterNodesConnected(+1); // self node
     Schedule(GetScaleRecommendationRefreshFrequency(), NActors::NewEvent<TEvPrivate::TEvRefreshScaleRecommendation>());
@@ -803,35 +801,7 @@ void THive::Handle(TEvHive::TEvInitMigration::TPtr& ev) {
         Send(ev->Sender, new TEvHive::TEvInitMigrationReply(NKikimrProto::ERROR));
         return;
     }
-    if (MigrationState == NKikimrHive::EMigrationState::MIGRATION_READY || MigrationState == NKikimrHive::EMigrationState::MIGRATION_COMPLETE) {
-        if (ev->Get()->Record.GetMigrationFilter().GetFilterDomain().GetSchemeShard() == 0 && GetMySubDomainKey().GetSchemeShard() == 0) {
-            YDB_LOG_ERROR("Handle TEvHive::TEvInitMigration: migration ignored, unknown domain",
-                {"logPrefix", GetLogPrefix()});
-            Send(ev->Sender, new TEvHive::TEvInitMigrationReply(NKikimrProto::ERROR));
-            return;
-        }
-        MigrationFilter = ev->Get()->Record.GetMigrationFilter();
-        if (!MigrationFilter.HasFilterDomain()) {
-            MigrationFilter.MutableFilterDomain()->CopyFrom(GetMySubDomainKey());
-        }
-        MigrationState = NKikimrHive::EMigrationState::MIGRATION_ACTIVE;
-        // MigrationProgress = 0;
-        // ^ we want cumulative statistics
-        if (MigrationFilter.GetMaxTabletsToSeize() == 0) {
-            MigrationFilter.SetMaxTabletsToSeize(1);
-        }
-        MigrationFilter.SetNewOwnerID(TabletID());
-        YDB_LOG_DEBUG("Handle TEvHive::TEvInitMigration: requesting migration",
-            {"logPrefix", GetLogPrefix()},
-            {"migrationFilter", MigrationFilter.ShortDebugString()});
-        SendToRootHivePipe(new TEvHive::TEvSeizeTablets(MigrationFilter), true);
-        Send(ev->Sender, new TEvHive::TEvInitMigrationReply(NKikimrProto::OK));
-    } else {
-        YDB_LOG_DEBUG("Handle TEvHive::TEvInitMigration: migration already in progress",
-            {"logPrefix", GetLogPrefix()},
-            {"migrationProgress", MigrationProgress});
-        Send(ev->Sender, new TEvHive::TEvInitMigrationReply(NKikimrProto::ALREADY));
-    }
+    Execute(CreateInitMigration(ev));
 }
 
 void THive::Handle(TEvHive::TEvQueryMigration::TPtr& ev) {
@@ -1314,8 +1284,13 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
             return;
         }
         const auto& record(ev->Get()->Record);
-        if (record.ForcedGroupIDsSize() && RequiresForcedReassignValidation(*tablet)) {
-            return StartForcedReassign(*tablet, ev);
+        if (record.ForcedGroupIDsSize()) {
+            if (RequiresForcedReassignValidation(*tablet)) {
+                return StartForcedReassign(*tablet, ev);
+            }
+            if (tablet->SeizedByChild || tablet->IsWaitingForParentRelease()) {
+                return;
+            }
         }
         tablet->ChannelProfileReassignReason = ev->Get()->Record.GetReassignReason();
         std::bitset<MAX_TABLET_CHANNELS> channelProfileNewGroup;
@@ -1462,7 +1437,7 @@ void THive::SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* re
     NTabletPipe::SendData(SelfId(), BSControllerPipeClient, request, cookie);
 }
 
-void THive::SendToRootHivePipe(IEventBase* payload, bool track) {
+ui32 THive::SendToRootHivePipe(IEventBase* payload, bool track) {
     if (!RootHivePipeClient) {
         NTabletPipe::TClientConfig pipeConfig;
         pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
@@ -1473,6 +1448,38 @@ void THive::SendToRootHivePipe(IEventBase* payload, bool track) {
         cookie = Requests.AddRequest(payload, RootHivePipeClient);
     }
     NTabletPipe::SendData(SelfId(), RootHivePipeClient, payload, cookie);
+    return cookie;
+}
+
+bool THive::IsMigrationBatchPending() const {
+    return !PendingParentReleaseRequests.empty() || !MigrationTabletsWaitingToRise.empty();
+}
+
+void THive::FinishMigrationWaitForRise(TTabletId tabletId, NIceDb::TNiceDb& db, TSideEffects& sideEffects) {
+    if (MigrationTabletsWaitingToRise.contains(tabletId)) {
+        db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::MigrationWaitForRise>(false);
+        // Keep the batch blocked until the transaction recording this outcome commits.
+        sideEffects.Callback([this, tabletId] {
+            if (MigrationTabletsWaitingToRise.erase(tabletId)) {
+                RequestNextMigrationBatch();
+            }
+        });
+    }
+}
+
+void THive::RequestNextMigrationBatch() {
+    if (MigrationState == NKikimrHive::MIGRATION_ACTIVE && !IsMigrationBatchPending() && !PendingSeizeCookie) {
+        PendingSeizeCookie = SendToRootHivePipe(new TEvHive::TEvSeizeTablets(MigrationFilter), true);
+    }
+}
+
+void THive::SendPendingParentReleases() {
+    auto request = MakeHolder<TEvHive::TEvReleaseTablets>();
+    request->Record.SetNewOwnerID(TabletID());
+    for (TTabletId tabletId : PendingParentReleaseRequests) {
+        request->Record.AddTabletIDs(tabletId);
+    }
+    SendToRootHivePipe(request.Release(), true);
 }
 
 void THive::SendToConsolePipe(IEventBase* payload, bool track) {
@@ -1517,9 +1524,11 @@ void THive::RestartRootHivePipe() {
     if (RequestingSequenceNow) {
         RequestFreeSequence();
     }
-    // trying to restart migration
-    if (MigrationState == NKikimrHive::EMigrationState::MIGRATION_ACTIVE) {
-        SendToRootHivePipe(new TEvHive::TEvSeizeTablets(MigrationFilter), true);
+    if (!PendingParentReleaseRequests.empty()) {
+        SendPendingParentReleases();
+    } else if (PendingSeizeCookie) {
+        PendingSeizeCookie.reset();
+        RequestNextMigrationBatch();
     }
 }
 
@@ -4459,6 +4468,7 @@ void THive::ProcessEvent(std::unique_ptr<IEventHandle> event) {
         hFunc(TEvPrivate::TEvProcessPileDrains, Handle);
         hFunc(TEvPrivate::TEvPostponeProcessBootQueue, Handle);
         hFunc(TEvPrivate::TEvProcessPendingOperations, Handle);
+        hFunc(TEvPrivate::TEvRetryCreateTablet, Handle);
         hFunc(TEvPrivate::TEvProcessDisconnectNode, Handle);
         hFunc(TEvLocal::TEvSyncTablets, Handle);
         hFunc(TEvPrivate::TEvKickTablet, Handle);
@@ -4597,6 +4607,7 @@ STFUNC(THive::StateWork) {
         fFunc(TEvPrivate::TEvProcessPileDrains::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvPostponeProcessBootQueue::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvProcessPendingOperations::EventType, EnqueueIncomingEvent);
+        fFunc(TEvPrivate::TEvRetryCreateTablet::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvProcessDisconnectNode::EventType, EnqueueIncomingEvent);
         fFunc(TEvLocal::TEvSyncTablets::EventType, EnqueueIncomingEvent);
         fFunc(TEvPrivate::TEvKickTablet::EventType, EnqueueIncomingEvent);
@@ -4895,7 +4906,11 @@ void THive::Handle(TEvHive::TEvSeizeTabletsReply::TPtr& ev) {
         {"logPrefix", GetLogPrefix()},
         {"record", ev->Get()->Record.ShortDebugString()});
     Requests.FinishRequest(ev->Cookie);
-    Execute(CreateSeizeTabletsReply(ev));
+    const bool fromRootPipe = PendingSeizeCookie == ev->Cookie;
+    if (fromRootPipe) {
+        PendingSeizeCookie.reset();
+    }
+    Execute(CreateSeizeTabletsReply(ev, fromRootPipe));
 }
 
 void THive::Handle(TEvHive::TEvReleaseTablets::TPtr& ev) {
@@ -5474,6 +5489,19 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool) {
         const std::vector<TStorageGroupId> groups(groupsToMove.begin(), groupsToMove.end());
         StartMoveDataActor(std::move(tabletsToMoveData), groups, SelfId(), 1, TStringBuilder() << "shrink pool " << pool.Name, std::make_unique<TShrinkPoolMoveDataCallback>(pool.Name), true);
         return true;
+    }
+}
+
+void THive::RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db) {
+    auto& histogram = TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
+    for (const TTabletChannelInfo& channelInfo : tablet.TabletStorageInfo->Channels) {
+        if (!channelInfo.History.empty()) {
+            histogram.DecrementFor(channelInfo.History.size());
+        }
+        for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
+            db.Table<Schema::TabletChannelGen>().Key(tablet.Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
+        }
+        db.Table<Schema::TabletChannel>().Key(tablet.Id, channelInfo.Channel).Delete();
     }
 }
 

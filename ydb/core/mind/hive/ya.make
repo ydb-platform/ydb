@@ -85,6 +85,7 @@ JOIN_SRCS(
 
 JOIN_SRCS(
     all_seize.cpp
+    tx__init_migration.cpp
     tx__seize_tablets.cpp
     tx__seize_tablets_reply.cpp
 )

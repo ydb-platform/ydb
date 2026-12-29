@@ -291,7 +291,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         }
     }
 
-    const auto tryAlignScan = [&](TStageIdx scan, TStageIdx anchor) {
+    const auto tryAlignScan = [&](TStageIdx scan, TStageIdx anchor, bool apply = true) {
         if (!scans[scan] || !scans[anchor]) {
             return false;
         }
@@ -337,6 +337,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             if (count < currentSlots[node] || count > shardCounts[node]) {
                 return false;
             }
+        }
+        if (!apply) {
+            return true;
         }
 
         for (const auto& [node, count] : requiredSlots) {
@@ -497,11 +500,22 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         });
     };
 
+    const auto hasRepartitionKeys = [](const TConnection& edge) {
+        const auto& map = edge.GetMap();
+        return map.RepartitionKeyColumnsSize() > 0 &&
+            map.RepartitionKeyColumnsSize() == map.RepartitionKeyColumnTypesSize();
+    };
+    const auto isEmpty = [&](TStageIdx source) {
+        return targets[source] ? !targets[source]->Count : Drafts[source].Tasks.empty() && !canResize(source, 1);
+    };
+    const auto canRepartition = [&](TStageIdx source, const TConnection& edge) {
+        return edge.HasMap() && (isEmpty(source) ||
+            (hasRepartitionKeys(edge) && outputUses[source].at(edge.GetOutputIndex()) == 1));
+    };
     const auto setShuffle = [&](TStageIdx stage, const TConnection& edge, const TTarget& target) {
         const auto source = producer(stage, edge);
         const auto& from = Drafts[source];
-        const bool empty = targets[source] ? !targets[source]->Count
-            : from.Tasks.empty() && !canResize(source, 1);
+        const bool empty = isEmpty(source);
         Y_ENSURE(empty || outputUses[source].at(edge.GetOutputIndex()) == 1,
             "Cannot repartition shared output " << edge.GetOutputIndex() << " of stage " << from.Info->Id.StageId
             << " into stage " << Drafts[stage].Info->Id.StageId);
@@ -509,8 +523,7 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         auto& shuffle = *copy.MutableHashShuffle();
         if (edge.HasMap()) {
             const auto& map = edge.GetMap();
-            Y_ENSURE(empty || (map.RepartitionKeyColumnsSize() > 0 &&
-                    map.RepartitionKeyColumnsSize() == map.RepartitionKeyColumnTypesSize()),
+            Y_ENSURE(empty || hasRepartitionKeys(edge),
                 "Cannot repartition map input " << edge.GetInputIndex() << " from stage " << from.Info->Id.StageId
                 << " into stage " << Drafts[stage].Info->Id.StageId << ": no verified repartition keys");
             *shuffle.MutableKeyColumns() = map.GetRepartitionKeyColumns();
@@ -653,6 +666,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
                 (count == Drafts[*target.Anchor].Tasks.size() && current < *target.Anchor))) {
                 target.Anchor = current;
             }
+            if (const auto source = transformSources[current]; source && !targets[*source]) {
+                pending.push_back(*source);
+            }
             for (const auto& edge : physicalStage(current).GetInputs()) {
                 if (mapInput(current, edge) || isLookupMap(edge)) {
                     pending.push_back(producer(current, edge));
@@ -686,6 +702,51 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
         Y_ENSURE(canResize(stage, target.Count), "Cannot align map inputs of fixed stage " << Drafts[stage].Info->Id.StageId);
         Y_ENSURE(!placementConflicts(stage, target), "Cannot align pinned map consumer stage " << Drafts[stage].Info->Id.StageId);
 
+        const auto incompatible = [&](TStageIdx source, bool apply) {
+            const auto& members = transformGroups[transformRoots[source]];
+            for (const auto member : members) {
+                if (targets[member]) {
+                    if (!compatibleTargets(*targets[member], target)) {
+                        return true;
+                    }
+                } else if (target.Count && columnReads[member]) {
+                    if (!target.Anchor || !tryAlignScan(member, *target.Anchor, apply)) {
+                        return true;
+                    }
+                    // A scan can grow only in a singleton group. Its new count and
+                    // pins will match the anchor even during a read-only check.
+                    if (!apply && Drafts[member].Tasks.size() != target.Count) {
+                        return false;
+                    }
+                }
+            }
+            return !canResize(source, target.Count) || placementConflicts(source, target);
+        };
+
+        // A broadcast probe or an aggregate can have an unkeyed Map. Propagate
+        // constraints in producer order before committing any placement, stopping
+        // at the first Map that can repartition the branch on verified keys.
+        std::vector<bool> blocked(stageCount);
+        for (TStageIdx current = 0; current < stage; ++current) {
+            if (!visited[current] || targets[current]) {
+                continue;
+            }
+            if (const auto source = transformSources[current]; source && blocked[*source]) {
+                blocked[current] = true;
+                continue;
+            }
+            for (const auto& edge : physicalStage(current).GetInputs()) {
+                if (!mapInput(current, edge) && !isLookupMap(edge)) {
+                    continue;
+                }
+                const auto source = producer(current, edge);
+                if (!canRepartition(source, edge) && (blocked[source] || incompatible(source, /*apply=*/false))) {
+                    blocked[current] = true;
+                    break;
+                }
+            }
+        }
+
         std::fill(visited.begin(), visited.end(), false);
         pending.push_back(stage);
         while (!pending.empty()) {
@@ -707,17 +768,9 @@ void TMaxTasksGraph::ResolveMapInputs(TKqpTasksGraph& graph) {
             for (const auto& edge : physicalStage(current).GetInputs()) {
                 const auto source = producer(current, edge);
                 if (mapInput(current, edge) || isLookupMap(edge)) {
-                    const auto& members = transformGroups[transformRoots[source]];
-                    const bool differentScan = target.Count && std::ranges::any_of(members, [&](TStageIdx member) {
-                        return columnReads[member] && (!target.Anchor ||
-                            (targets[member] ? !compatibleTargets(*targets[member], target) : !tryAlignScan(member, *target.Anchor)));
-                    });
-                    const bool sharedConflict = std::ranges::any_of(members, [&](TStageIdx member) {
-                        return targets[member] && !compatibleTargets(*targets[member], target);
-                    });
-                    const bool incompatible = differentScan || sharedConflict ||
-                        !canResize(source, target.Count) || placementConflicts(source, target);
-                    if (incompatible) {
+                    if (blocked[source] && canRepartition(source, edge)) {
+                        setShuffle(current, edge, target);
+                    } else if (incompatible(source, /*apply=*/true)) {
                         Y_ENSURE(edge.HasMap(), "Cannot repartition stream lookup input of stage " << Drafts[current].Info->Id.StageId);
                         if (!target.Anchor || targets[source] || !tryAlignScanAcrossNodes(current, source, *target.Anchor, edge)) {
                             setShuffle(current, edge, target);

@@ -3331,6 +3331,82 @@ PRAGMA ydb.OptimizerHints = '
         UNIT_ASSERT_VALUES_EQUAL(run(enabled), expected);
     }
 
+    Y_UNIT_TEST_TWIN(MultipleMapInputsAfterBroadcastJoin, UseTasksGraphV2) {
+        const TVector<TString> tables = {"a", "b", "c", "d"};
+        auto settings = MakeHashCompatibilitySettings(tables, /*blockChannelsAuto=*/true);
+        auto& config = *settings.AppConfig.MutableTableServiceConfig();
+        config.SetUseKqpTasksGraphV2(UseTasksGraphV2);
+        config.MutableAggregationConfig()->SetCSScanThreadsPerNode(8);
+        auto& flag = settings.KqpSettings.emplace_back();
+        flag.SetName("_KqpShuffleEliminationBothSides");
+        flag.SetValue("true");
+        TKikimrRunner kikimr(settings);
+        auto tableClient = kikimr.GetTableClient();
+        auto tableSession = tableClient.CreateSession().GetValueSync().GetSession();
+        for (const auto& table : tables) {
+            const auto schema = tableSession.ExecuteSchemeQuery(Sprintf(R"(
+                CREATE TABLE `/Root/%s` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id, k))
+                    PARTITION BY HASH(id) WITH (STORE = COLUMN, PARTITION_COUNT = %d);
+            )", table.c_str(), table == "a" ? 2 : 4)).GetValueSync();
+            UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 id = 0; id < 64; ++id) {
+                rows.AddListItem().BeginStruct().AddMember("id").Int64(id).AddMember("k").Int64(63 - id).EndStruct();
+            }
+            rows.EndList();
+            const auto upsert = tableClient.BulkUpsert("/Root/" + table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+        }
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto check = [&](const TString& query, const TString& expectedShuffle = "ColumnShardHashV1(a.id)") {
+            const auto baseline = session.ExecuteQuery("PRAGMA ydb.OptShuffleElimination = 'false';\n" + query,
+                NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(baseline.IsSuccess(), baseline.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(baseline.GetResultSet(0).RowsCount(), 64u);
+            const auto result = session.ExecuteQuery("PRAGMA ydb.OptShuffleElimination = 'true';\n" + query,
+                NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), FormatResultSetYson(baseline.GetResultSet(0)));
+            const TString plan{*result.GetStats()->GetPlan()};
+            UNIT_ASSERT_C(CollectHashShuffleDescriptions(plan) == TVector<TString>{expectedShuffle}, plan);
+        };
+
+        // A shared read preserves the unkeyed probe Map. The final join must repartition
+        // the broadcast join's output on a.id to match c's four shards.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Broadcast) JoinType(a b c Shuffle) JoinOrder((a b) c)';
+            SELECT a.id, b.k, c.k FROM `/Root/a` AS a
+            JOIN `/Root/a` AS b ON a.k = b.k
+            JOIN `/Root/c` AS c ON a.id = c.id ORDER BY a.id;
+        )");
+        // A separate build table lets the optimizer fuse the probe scan.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Broadcast) JoinType(a b c Shuffle) JoinOrder((a b) c)';
+            SELECT a.id, b.k, c.k FROM `/Root/a` AS a
+            JOIN `/Root/b` AS b ON a.k = b.k
+            JOIN `/Root/c` AS c ON a.id = c.id ORDER BY a.id;
+        )");
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(a b Broadcast) JoinType(a b d Broadcast) JoinType(a b d c Shuffle) JoinOrder(((a b) d) c)';
+            SELECT a.id, b.k, d.k, c.k FROM `/Root/a` AS a
+            JOIN `/Root/b` AS b ON a.k = b.k
+            JOIN `/Root/d` AS d ON a.k = d.k
+            JOIN `/Root/c` AS c ON a.id = c.id ORDER BY a.id;
+        )");
+        // Splitting the aggregation introduces another Map without repartition keys.
+        check(R"(
+            PRAGMA ydb.OptimizerHints = 'JoinType(x b Broadcast) JoinOrder(x b) JoinType(a c Shuffle) JoinOrder(a c)';
+            $grouped = SELECT x.id AS id, SUM(b.k) AS total FROM `/Root/a` AS x
+                JOIN `/Root/b` AS b ON x.k = b.k GROUP BY x.id;
+            SELECT a.id, a.total, c.k FROM $grouped AS a
+            JOIN `/Root/c` AS c ON a.id = c.id ORDER BY a.id;
+        )", "ColumnShardHashV1(x.id)");
+    }
+
     Y_UNIT_TEST(LegacyRboKeepsOneShuffleWithBothSidesEnabled) {
         const TVector<TString> tables = {"a", "b"};
         auto settings = MakeHashCompatibilitySettings(tables);

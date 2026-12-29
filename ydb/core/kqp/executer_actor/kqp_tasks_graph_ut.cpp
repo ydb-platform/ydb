@@ -1240,6 +1240,48 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         }
     }
 
+    Y_UNIT_TEST_F(MultipleMapInputsRepartitionAfterUnkeyedChain, TKqpTasksGraphBuildFixture<4>) {
+        for (const ui32 count : {1u, 3u}) {
+            auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();
+            auto& tx = *prepared->MutablePhysicalQuery()->AddTransactions();
+            tx.SetType(NKqpProto::TKqpPhyTx::TYPE_DATA);
+            for (ui32 i = 0; i < 6; ++i) {
+                tx.AddStages()->SetOutputsCount(1);
+            }
+            tx.MutableStages(0)->SetOutputsCount(3);
+            const auto connect = [&](ui32 source, ui32 target, ui32 output = 0) -> NKqpProto::TKqpPhyConnection& {
+                auto& stage = *tx.MutableStages(target);
+                auto& edge = *stage.AddInputs();
+                edge.SetStageIndex(source);
+                edge.SetOutputIndex(output);
+                edge.SetInputIndex(stage.InputsSize() - 1);
+                return edge;
+            };
+            // Stages 1 and 2 must follow the single task at stage 0. Of the two
+            // keyed Maps downstream, only 2 -> 3 should change when counts differ.
+            connect(0, 1).MutableMap();
+            connect(0, 1, 1).MutableBroadcast();
+            connect(1, 2).MutableMap();
+            tx.MutableStages(4)->SetTaskCount(count);
+            connect(0, 4, 2).MutableHashShuffle()->MutableHashV2();
+            for (const auto& [source, target] : {std::pair{2, 3}, std::pair{3, 5}, std::pair{4, 5}}) {
+                auto& map = *connect(source, target).MutableMap();
+                map.AddRepartitionKeyColumns("Key");
+                map.AddRepartitionKeyColumnTypes(NScheme::NTypeIds::Uint64);
+            }
+
+            TBuildConfig cfg;
+            cfg.ExtraNodeCount = 1;
+            const auto result = BuildTasks(std::make_shared<TPreparedQueryHolder>(prepared.Release(), nullptr), cfg);
+            for (ui32 stage = 0; stage < 6; ++stage) {
+                UNIT_ASSERT_VALUES_EQUAL(result.Count(0, stage), stage < 3 ? 1u : count);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(result.OutputHashKinds.contains(result.Key(0, 2)), count != 1);
+            UNIT_ASSERT(!result.OutputHashKinds.contains(result.Key(0, 3)));
+            AssertNoCrossNodeCopyChannels(result);
+        }
+    }
+
     Y_UNIT_TEST_F(MultipleMapInputsPreserveGatherAndOverrideThenPropagateHash, TKqpTasksGraphBuildFixture<4>) {
         for (const bool merge : {false, true}) {
             auto prepared = MakeHolder<NKikimrKqp::TPreparedQuery>();

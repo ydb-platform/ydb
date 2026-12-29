@@ -37,30 +37,33 @@ bool operator!=(const TColumn& col1, const TColumn& col2) {
 class TResultSet::TImpl {
 public:
     TImpl(const Ydb::ResultSet& proto)
-        : ProtoResultSet_(proto)
-    {
+        : OwnedProto_(proto) {
         Init(true);
     }
 
     TImpl(Ydb::ResultSet&& proto)
-        : ProtoResultSet_(std::move(proto))
-    {
+        : OwnedProto_(std::move(proto)) {
         Init(true);
     }
 
     TImpl(const Ydb::ResultSet& proto, const std::string& arrowSchema, const std::vector<std::string>& bytesData)
-        : ProtoResultSet_(proto)
+        : OwnedProto_(proto)
         , ArrowSchema_(arrowSchema)
-        , BytesData_(bytesData)
-    {
+        , BytesData_(bytesData) {
         Init(false);
     }
 
     TImpl(Ydb::ResultSet&& proto, std::string&& arrowSchema, std::vector<std::string>&& bytesData)
-        : ProtoResultSet_(std::move(proto))
+        : OwnedProto_(std::move(proto))
         , ArrowSchema_(std::move(arrowSchema))
-        , BytesData_(std::move(bytesData))
-    {
+        , BytesData_(std::move(bytesData)) {
+        Init(false);
+    }
+
+    TImpl(Ydb::ResultSet& proto, std::shared_ptr<google::protobuf::Arena> arena)
+        : Arena_(std::move(arena))
+        , ProtoResultSet_(proto) {
+        Y_ASSERT(Arena_ && Arena_.get() == proto.GetArena());
         Init(false);
     }
 
@@ -83,7 +86,9 @@ public:
     }
 
 public:
-    Ydb::ResultSet ProtoResultSet_;
+    Ydb::ResultSet OwnedProto_;
+    std::shared_ptr<google::protobuf::Arena> Arena_;
+    Ydb::ResultSet& ProtoResultSet_ = OwnedProto_;
     std::vector<TColumn> ColumnsMeta_;
 
     std::string ArrowSchema_;
@@ -103,6 +108,10 @@ TResultSet::TResultSet(const Ydb::ResultSet& proto, const std::string& arrowSche
 
 TResultSet::TResultSet(Ydb::ResultSet&& proto, std::string&& arrowSchema, std::vector<std::string>&& bytesData)
     : Impl_(new TResultSet::TImpl(std::move(proto), std::move(arrowSchema), std::move(bytesData))) {}
+
+TResultSet::TResultSet(Ydb::ResultSet& proto, std::shared_ptr<google::protobuf::Arena> arena)
+    : Impl_(std::make_shared<TImpl>(proto, std::move(arena))) {
+}
 
 size_t TResultSet::ColumnsCount() const {
     return Impl_->ColumnsMeta_.size();

@@ -23,7 +23,8 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/arrow
     ydb/public/sdk/cpp/src/library/operation_id
     ydb/public/sdk/cpp/src/client/impl/session
-    ydb/public/sdk/cpp/src/client/query/impl 
+    ydb/public/sdk/cpp/src/client/proto
+    ydb/public/sdk/cpp/src/client/query/impl
     ydb/public/sdk/cpp/src/client/query
     ydb/public/sdk/cpp/src/client/types
 )

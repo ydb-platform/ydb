@@ -48,7 +48,7 @@ At the `PARTITION` level, wait for the counters to appear for all partitions. Me
 1. For each `tablet_id`, calculate the increase in both row counters. Use `table.datashard.partition.write.rows` for regular writes and `table.datashard.partition.bulk_upsert.rows` for bulk uploads.
 1. Add the two increases and divide by the number of seconds between samples. Compare the resulting rates in rows per second.
 
-These rates measure write activity. They can include writes that YDB rolled back and rows it skipped during bulk uploads.
+These rates measure write activity. They can include writes that YDB rolled back and rows it skipped during bulk uploads. An overloaded partition can show a zero bulk upload rate if it rejects every batch.
 
 To keep a history, collect `ydb_detailed` separately on every node that can host `SysViewProcessor`. This lets you follow the database if the processor moves. For [Prometheus](../../../devops/observability/monitoring.md#web-metrics-prometheus), use the path `/counters/counters=ydb_detailed/name_label=name/prometheus`. The exporter replaces dots in metric names with underscores.
 

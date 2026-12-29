@@ -39,7 +39,11 @@ public:
         if (Boxed) {
             NUdf::TUnboxedValue* columns;
             row = Factory.CreateDirectArrayHolder(2, columns);
-            columns[0] = NUdf::TUnboxedValuePod(Keys.front());
+            if (MultiGet) {
+                columns[0] = Row(Keys.front()); // singleton key list
+            } else {
+                columns[0] = NUdf::TUnboxedValuePod(Keys.front());
+            }
             NUdf::TUnboxedValue* items;
             columns[1] = Factory.CreateDirectArrayHolder(256, items);
             for (i32 i = 0; i < 256; ++i) {
@@ -54,6 +58,7 @@ public:
 
     const THolderFactory& Factory;
     bool Boxed = false;
+    bool MultiGet = false;
     std::deque<i32> Keys;
 };
 
@@ -103,7 +108,9 @@ struct TLookupTest {
 
     TStructType* OutputType = nullptr;
 
-    explicit TLookupTest(ui32 limit, ui32 maxDelayedRows = 10, bool boxed = false) {
+    enum class EInput { Simple, Boxed, BoxedMultiGet };
+
+    explicit TLookupTest(ui32 limit, ui32 maxDelayedRows = 10, EInput mode = EInput::Simple) {
         Runtime.Initialize();
         Runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
             NKikimrServices::EServiceKikimr_Name<NActors::NLog::EComponent>);
@@ -116,24 +123,32 @@ struct TLookupTest {
 
         auto* type = TDataType::Create(NUdf::TDataType<i32>::Id, Env);
         TStructTypeBuilder inputBuilder(Env), outputBuilder(Env);
-        inputBuilder.Add("k", type);
-        outputBuilder.Add("l.k", type);
-        Input->Boxed = boxed;
-        if (boxed) {
-            auto* list = TListType::Create(type, Env);
+        Input->Boxed = mode != EInput::Simple;
+        Input->MultiGet = mode == EInput::BoxedMultiGet;
+        auto* list = TListType::Create(type, Env);
+        TType* keyType = type;
+        TType* valueType = TOptionalType::Create(type, Env);
+        if (Input->MultiGet) {
+            keyType = list;
+            valueType = TOptionalType::Create(TListType::Create(valueType, Env), Env);
+        }
+        inputBuilder.Add("k", keyType);
+        outputBuilder.Add("l.k", keyType);
+        if (Input->Boxed) {
             inputBuilder.Add("list", list);
             outputBuilder.Add("l.list", list);
         }
         auto* input = inputBuilder.Build();
         auto* right = TStructTypeBuilder(Env).Add("k", type).Add("v", type).Build();
-        OutputType = outputBuilder.Add("r.v", TOptionalType::Create(type, Env)).Build();
+        OutputType = outputBuilder.Add("r.v", valueType).Build();
         NDqProto::TDqInputTransformLookupSettings settings;
         settings.SetLeftLabel("l");
         settings.SetRightLabel("r");
         settings.SetJoinType("Left");
         settings.AddLeftJoinKeyNames("k");
         settings.AddRightJoinKeyNames("k");
-        settings.SetIsMultiMatches(true);
+        settings.SetIsMultiMatches(!Input->MultiGet);
+        settings.SetIsMultiget(Input->MultiGet);
         settings.SetCacheLimit(10);
         settings.SetCacheTtlSeconds(300);
         settings.SetMaxDelayedRows(maxDelayedRows);
@@ -159,22 +174,39 @@ struct TLookupTest {
     // Payloads in these tests are positive. Zero denotes an unmatched row.
     using TRows = TVector<std::pair<i32, i32>>;
 
+    i64 LastBytes = 0;
+
     TRows Poll(TMaybe<TInstant> expectedWatermark = {}) {
         auto rows = Runtime.RunCall([&] {
             TRows result;
             TUnboxedValueBatch batch;
             bool finished = false;
             TMaybe<TInstant> watermark;
-            Transform->GetAsyncInputData(batch, watermark, finished, 1024);
+            LastBytes = Transform->GetAsyncInputData(batch, watermark, finished, 1024);
             UNIT_ASSERT_VALUES_EQUAL(watermark, expectedWatermark);
             batch.ForEachRow([&](const NUdf::TUnboxedValue& row) {
-                auto value = row.GetElement(1);
-                result.emplace_back(row.GetElement(0).Get<i32>(), value ? value.Get<i32>() : 0);
+                auto key = row.GetElement(0);
+                auto value = row.GetElement(Input->Boxed ? 2 : 1);
+                if (Input->Boxed) {
+                    UNIT_ASSERT_VALUES_EQUAL(row.GetElement(1).GetListLength(), 256);
+                }
+                if (Input->MultiGet) {
+                    UNIT_ASSERT_VALUES_EQUAL(key.GetListLength(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(value.GetListLength(), 1);
+                    key = key.GetElement(0);
+                    value = value.GetElement(0);
+                }
+                result.emplace_back(key.Get<i32>(), value ? value.Get<i32>() : 0);
             });
             return result;
         });
         Fence();
         return rows;
+    }
+
+    i64 PollBytes(const TRows& expected) {
+        UNIT_ASSERT_VALUES_EQUAL(Poll(), expected);
+        return LastBytes;
     }
 
     void Fence() {
@@ -195,7 +227,10 @@ struct TLookupTest {
             UNIT_ASSERT_VALUES_EQUAL(request->size(), 1);
             UNIT_ASSERT(request->contains(k));
         }
-        if (!values.empty()) {
+        if (Input->MultiGet) {
+            UNIT_ASSERT_VALUES_EQUAL(values.size(), 1);
+            (*request)[k] = Input->Row(values.front());
+        } else if (!values.empty()) {
             NUdf::TUnboxedValue* items;
             auto list = Factory.CreateDirectArrayHolder(values.size(), items);
             for (i32 value : values) {
@@ -338,7 +373,7 @@ Y_UNIT_TEST_SUITE(DqStreamLookup) {
     }
 
     Y_UNIT_TEST(BoxedRowsBackpressure) {
-        TLookupTest test(0, 10, /* boxed */ true);
+        TLookupTest test(0, 10, TLookupTest::EInput::Boxed);
         constexpr i64 capacity = 128;
         TComputeActorAsyncInputHelperSync helper("lookup", 0, NDqProto::WATERMARKS_MODE_DISABLED, TDuration::Max());
         helper.AsyncInput = test.Transform;
@@ -377,6 +412,48 @@ Y_UNIT_TEST_SUITE(DqStreamLookup) {
         test.Reply(0, 2, {20});
         UNIT_ASSERT(poll() == EResumeSource::CAPollAsync);
         drain(2);
+    }
+
+    Y_UNIT_TEST(MultiMatchSharedPayloadBytes) {
+        TLookupTest test(0, 10, TLookupTest::EInput::Boxed);
+        test.Input->Keys = {1};
+        test.PollBytes({});
+        test.Reply(0, 1, {10});
+        const auto single = test.PollBytes({{1, 10}});
+        const i64 slots = test.OutputType->GetMembersCount() * sizeof(NUdf::TUnboxedValuePod);
+        UNIT_ASSERT(single > slots);
+
+        // Only the three fixed-width output slots are new for each extra match.
+        test.Input->Keys = {2};
+        test.PollBytes({});
+        test.Reply(0, 2, {20, 21, 22});
+        const auto group = test.PollBytes({{2, 20}, {2, 21}, {2, 22}});
+        UNIT_ASSERT_VALUES_EQUAL(group, single + 2 * slots);
+
+        // Two separate input rows each own a list, even on a cache hit.
+        test.Input->Keys = {2, 2};
+        UNIT_ASSERT_VALUES_EQUAL(test.PollBytes({{2, 20}, {2, 21}, {2, 22}, {2, 20}, {2, 21}, {2, 22}}), 2 * group);
+    }
+
+    Y_UNIT_TEST(MultiGetBatchBytes) {
+        TLookupTest test(0, 10, TLookupTest::EInput::BoxedMultiGet);
+        test.Input->Keys = {1};
+        test.PollBytes({});
+        test.Reply(0, 1, {10});
+        const auto single = test.PollBytes({{1, 10}});
+        UNIT_ASSERT(single >= static_cast<i64>(256 * sizeof(i32)));
+
+        // Key 1 is ready immediately. Key 2 must keep all its bytes until
+        // the next batch, including space for both lists of key/value slots.
+        test.Input->Keys = {1, 2};
+        const auto hit = test.PollBytes({{1, 10}});
+        test.Reply(0, 2, {20});
+        const auto miss = test.PollBytes({{2, 20}});
+        UNIT_ASSERT_VALUES_EQUAL_C(hit, single, "pending row billed " << miss);
+        UNIT_ASSERT_VALUES_EQUAL(miss, single);
+
+        test.Input->Keys = {1};
+        UNIT_ASSERT_VALUES_EQUAL(test.PollBytes({{1, 10}}), single);
     }
 }
 

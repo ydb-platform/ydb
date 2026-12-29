@@ -1,11 +1,18 @@
 # -*- coding: utf-8 -*-
-import pytest
 import math
-from datetime import timedelta, datetime
+from datetime import datetime, timedelta
 
+import pytest
+
+from ydb.tests.datashard.lib.types_of_variables import (
+    cleanup_type_name,
+    non_pk_types,
+    pk_types,
+    string_to_ydb_type,
+    type_to_literal_lambda,
+)
 from ydb.tests.library.compatibility.fixtures import RestartToAnotherVersionFixture
 from ydb.tests.oss.ydb_sdk_import import ydb
-from ydb.tests.datashard.lib.types_of_variables import pk_types, non_pk_types, cleanup_type_name, type_to_literal_lambda
 
 
 class TestDefaultColumns(RestartToAnotherVersionFixture):
@@ -215,16 +222,30 @@ class TestDefaultColumns(RestartToAnotherVersionFixture):
                         assert f"V_{cleanup_type_name(type_name)}" not in rows[0], f"Column V_{cleanup_type_name(type_name)} should not be in the table"
 
     def add_columns(self):
-        queries = []
-        for i, name in enumerate(self.all_types.keys()):
-            query = f"""
-                ALTER TABLE `{self.table_name}`
-                ADD COLUMN V_{cleanup_type_name(name)} {name} NOT NULL DEFAULT {type_to_literal_lambda[name](i)};
-            """
-            queries.append(query)
+        ddl_settings = ydb.RetrySettings(max_retries=0)
+        read_settings = ydb.BaseRequestSettings().with_timeout(10)
         with ydb.QuerySessionPool(self.driver) as session_pool:
-            for query in queries:
-                session_pool.execute_with_retries(query)
+            for i, type_name in enumerate(self.all_types):
+                column_name = f"V_{cleanup_type_name(type_name)}"
+                query = f"""
+                    ALTER TABLE `{self.table_name}`
+                    ADD COLUMN {column_name} {type_name} NOT NULL DEFAULT {type_to_literal_lambda[type_name](i)};
+                """
+                try:
+                    session_pool.execute_with_retries(query, retry_settings=ddl_settings)
+                except (
+                    ydb.issues.BadSession, ydb.issues.SessionExpired, ydb.issues.Undetermined,
+                    ydb.issues.ConnectionLost, ydb.issues.Unavailable, ydb.issues.DeadlineExceed, ydb.issues.Timeout,
+                ) as ddl_error:
+                    # Check the schema after a lost response. check_table verifies the default values.
+                    try:
+                        result, = session_pool.execute_with_retries(
+                            f"SELECT {column_name} FROM `{self.table_name}` LIMIT 0;", settings=read_settings,
+                        )
+                    except ydb.issues.Error as read_error:
+                        raise ddl_error from read_error
+                    if result.columns[0].type != string_to_ydb_type[type_name].proto:
+                        raise
 
     def drop_columns(self):
         queries = []

@@ -48,6 +48,7 @@ PEERDIR(
     ydb/core/formats
     ydb/core/kqp/common/events
     ydb/core/protos
+    ydb/core/resource_pools
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/tx/columnshard/backup
@@ -97,6 +98,7 @@ PEERDIR(
     ydb/library/slide_limiter/usage
     ydb/library/yql/dq/actors/compute
     ydb/public/api/protos
+    ydb/services/workload_manager
 )
 
 IF (OS_WINDOWS)

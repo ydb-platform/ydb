@@ -51,6 +51,11 @@ void NPrivate::TWorkloadManagerGateway::TrackPool(const TString& databaseId, con
     }
 }
 
+bool NPrivate::TWorkloadManagerGateway::IsResourcePoolsEnabled(const TString& databaseId) const {
+    TSnapshotPtr snapshot = Snapshot_;
+    return snapshot && snapshot->EnableResourcePools && (snapshot->EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
+}
+
 NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {
     TSnapshotPtr snapshot = Snapshot_;
     if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {

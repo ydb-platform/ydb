@@ -168,6 +168,34 @@ Y_UNIT_TEST_SUITE(WorkloadManagerStateActor) {
         UNIT_ASSERT(fx.TryCreateQueryClassifier(serverlessId));
     }
 
+    // Background workloads ask whether resource pools are enabled for a database. The gateway:
+    // - tells no until the state actor has published its state,
+    // - checks an empty database id against the global switch only,
+    // - tells no for a serverless id while resource pools on serverless are off,
+    // - follows the switches at runtime.
+    Y_UNIT_TEST(TestIsResourcePoolsEnabled) {
+        const TString serverlessId = "72075186224037888:5:/Root/serverless";
+        UNIT_ASSERT(!NPrivate::TWorkloadManagerGateway().IsResourcePoolsEnabled(TEST_DB));
+
+        TFixture fx;
+        fx.Init();
+        UNIT_ASSERT(fx.Gateway->IsResourcePoolsEnabled(TEST_DB));
+        UNIT_ASSERT(fx.Gateway->IsResourcePoolsEnabled({}));
+        UNIT_ASSERT(!fx.Gateway->IsResourcePoolsEnabled(serverlessId));
+
+        fx.SetResourcePoolsOnServerlessEnabled(true);
+        UNIT_ASSERT(fx.Gateway->IsResourcePoolsEnabled(serverlessId));
+
+        fx.SetResourcePoolsEnabled(false);
+        UNIT_ASSERT(!fx.Gateway->IsResourcePoolsEnabled(TEST_DB));
+        UNIT_ASSERT(!fx.Gateway->IsResourcePoolsEnabled({}));
+        UNIT_ASSERT(!fx.Gateway->IsResourcePoolsEnabled(serverlessId));
+
+        fx.SetResourcePoolsEnabled(true);
+        UNIT_ASSERT(fx.Gateway->IsResourcePoolsEnabled(TEST_DB));
+        UNIT_ASSERT(!fx.Gateway->IsResourcePoolsEnabled(serverlessId));
+    }
+
     // Resource pools switched off and on at runtime. The state actor:
     // - drops classifiers on switch off, so none are applied after switch on until metadata re-delivers them,
     // - ignores a classifiers snapshot delivered after unsubscribe.

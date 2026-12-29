@@ -11,6 +11,8 @@
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
+#include <algorithm>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -452,7 +454,47 @@ TReadHint TBlocksDirtyMap::MakeReadHint(TBlockRange64 range)
     return result;
 }
 
-TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
+THashSet<ui64> TBlocksDirtyMap::GetBlockedFlushes()
+{
+    // Visit writes in LSN order once per batch. Pending and locked writes
+    // also constrain later writes, even though they are not ready to flush.
+    TSet<ui64> ordered;
+    Inflight.Enumerate(
+        [&](TInflightMap::TFindItem& item)
+        {
+            using EState = TInflightInfo::EState;
+            const auto state = item.Value.GetState();
+            if (state == EState::PBufferPendingWrite ||
+                state == EState::PBufferWritten ||
+                state == EState::PBufferFlushing)
+            {
+                ordered.insert(item.Key);
+            }
+            return TInflightMap::EEnumerateContinuation::Continue;
+        });
+
+    // Disjoint closed intervals keyed by end. Each interval is inserted
+    // once and merged at most once, for O(n log n) work per batch.
+    TMap<ui64, ui64> covered;
+    THashSet<ui64> blocked;
+    for (ui64 lsn: ordered) {
+        const auto item = Inflight.GetValue(lsn);
+        Y_ABORT_UNLESS(item);
+        ui64 start = item->Range.Start;
+        ui64 end = item->Range.End;
+        auto it = covered.lower_bound(start);
+        while (it != covered.end() && it->second <= end) {
+            blocked.insert(lsn);
+            start = std::min(start, it->second);
+            end = std::max(end, it->first);
+            covered.erase(it++);
+        }
+        covered.emplace(end, start);
+    }
+    return blocked;
+}
+
+TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize, bool retryFailed)
 {
     TFlushHints result;
 
@@ -466,16 +508,31 @@ TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
         return result;
     }
 
+    if (retryFailed) {
+        FailedFlushes.clear();
+    }
+    const auto blocked = GetBlockedFlushes();
     TSet<ui64> readyToFlush;
     readyToFlush.swap(ReadyToFlush);
+    OverlapDeferred = false;
 
     for (ui64 lsn: readyToFlush) {
         auto item = Inflight.GetValue(lsn);
         Y_ABORT_UNLESS(item);
         auto& val = item->Value;
 
-        if (InflightDDiskReads.HasOverlaps(item->Range)) {
-            // Can't flush to DDisk during reading from overlapped range.
+        // Different source hosts can complete their sync requests out of
+        // order. Keep the newer write queued until the older one is durable.
+        if (blocked.contains(lsn)) {
+            OverlapDeferred = true;
+            ReadyToFlush.insert(lsn);
+            continue;
+        }
+
+        if (FailedFlushes.contains(lsn) ||
+            InflightDDiskReads.HasOverlaps(item->Range))
+        {
+            // Leave failed routes to a regular retry, and respect read locks.
             ReadyToFlush.insert(lsn);
             continue;
         }
@@ -584,9 +641,9 @@ void TBlocksDirtyMap::FlushFinished(
     const TVector<ui64>& flushOk,
     const TVector<ui64>& flushFailed)
 {
-    if (DisabledHosts.Get(route.DestinationHostIndex)) {
-        // No processing is required, all inflight operations have been updated
-        // when transition to disabled state occurs.
+    if (!DesiredDDisks.Get(route.DestinationHostIndex)) {
+        // Evacuation drops the destination from the flush masks. A temporary
+        // outage keeps it there, so the outstanding reply still matters.
         return;
     }
 
@@ -610,6 +667,7 @@ void TBlocksDirtyMap::FlushFinished(
         auto& inflight = item->Value;
 
         inflight.FlushFailed(route.DestinationHostIndex);
+        FailedFlushes.insert(lsn);
     }
 }
 

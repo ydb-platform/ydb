@@ -373,6 +373,9 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
 
     DoFlush(false);
     DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
+    if (BlocksDirtyMap.NeedFlush() || BlocksDirtyMap.NeedErase()) {
+        ScheduleCleaningUp();
+    }
 }
 
 void TVChunk::DoStart()
@@ -568,15 +571,16 @@ void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
     writeExecutor->Run();
 }
 
-void TVChunk::DoFlush(bool force)
+void TVChunk::DoFlush(bool force, bool retryFailed)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
     if (!BlocksDirtyMap.NeedFlush()) {
         return;
     }
 
-    auto flushBatch =
-        BlocksDirtyMap.MakeFlushHint(force ? 1 : SyncRequestsBatchSize);
+    auto flushBatch = BlocksDirtyMap.MakeFlushHint(
+        force ? 1 : SyncRequestsBatchSize,
+        retryFailed);
 
     LOG_DEBUG(
         *ActorSystem,
@@ -586,6 +590,8 @@ void TVChunk::DoFlush(bool force)
         flushBatch.GetAllHints().size(),
         force ? "force" : "normal");
 
+    // A transport can complete inline. Count the whole batch before Run().
+    InflightFlushesCount += flushBatch.GetAllHints().size();
     for (auto& [route, hint]: flushBatch.TakeAllHints()) {
         auto flushExecutor = std::make_shared<TFlushRequestExecutor>(
             ActorSystem,
@@ -608,7 +614,6 @@ void TVChunk::DoFlush(bool force)
                 }
             });
 
-        ++InflightFlushesCount;
         flushExecutor->Run();
     }
 }
@@ -641,6 +646,18 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
 
     DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     ScheduleCleaningUp();
+
+    if (InflightFlushesCount == 0 && BlocksDirtyMap.HasDeferredOverlap()) {
+        // Queue a separate turn to avoid recursion on inline completions.
+        // An unrelated failed write must not stall a successful chain.
+        Executor->ExecuteSimple(
+            [weakSelf = weak_from_this()]()
+            {
+                if (auto self = weakSelf.lock(); self && !self->Stopped) {
+                    self->DoFlush(true, false);
+                }
+            });
+    }
 }
 
 void TVChunk::DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType)

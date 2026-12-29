@@ -942,11 +942,19 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         auto flushHint = dirtyMap.MakeFlushHint(3);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H0->H0:123[10..19],124[95..104],125[100..109];"
-            "H0->H3:123[10..19],124[95..104],125[100..109];"
-            "H1->H1:123[10..19],124[95..104],125[100..109];"
+            "H0->H0:123[10..19],124[95..104];"
+            "H0->H3:123[10..19],124[95..104];"
+            "H1->H1:123[10..19],124[95..104];"
             "H2->H2:123[10..19],124[95..104];",
             flushHint.DebugPrint());
+        for (const auto& [route, hint]: flushHint.GetAllHints()) {
+            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0->H0:125[100..109];"
+            "H0->H3:125[100..109];"
+            "H1->H1:125[100..109];",
+            dirtyMap.MakeFlushHint(1).DebugPrint());
     }
 
     Y_UNIT_TEST(ShouldBlockFlushOverWriteWatermark)
@@ -989,10 +997,231 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         auto flushHint = dirtyMap.MakeFlushHint(3);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H0->H0:123[10..19],124[95..104],125[100..109];"
-            "H1->H1:123[10..19],124[95..104],125[100..109];"
+            "H0->H0:123[10..19],124[95..104];"
+            "H1->H1:123[10..19],124[95..104];"
             "H2->H2:123[10..19],124[95..104];",
             flushHint.DebugPrint());
+        for (const auto& [route, hint]: flushHint.GetAllHints()) {
+            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0->H0:125[100..109];"
+            "H1->H1:125[100..109];",
+            dirtyMap.MakeFlushHint(1).DebugPrint());
+    }
+
+    Y_UNIT_TEST(ShouldAccountForFlushWhileTemporarilyOffline)
+    {
+        for (bool fail: {false, true}) {
+            auto config = MakeTestVChunkConfig();
+            TBlocksDirtyMap map(
+                config,
+                DefaultBlockSize,
+                DefaultVChunkSize / DefaultBlockSize);
+            const auto range = TBlockRange64::WithLength(10, 1);
+            const auto hosts = MakePrimaryHosts();
+            for (ui64 lsn: {10, 20}) {
+                map.RegisterInflightWrite(lsn, range);
+                map.WriteFinished(lsn, range, hosts, hosts);
+            }
+
+            auto first = map.MakeFlushHint(1);
+            UNIT_ASSERT_VALUES_EQUAL(3, first.GetAllHints().size());
+            config.DisableHost(0);
+            map.UpdateConfig(config);
+            for (const auto& [route, hint]: first.GetAllHints()) {
+                UNIT_ASSERT_VALUES_EQUAL(1, hint.Segments.size());
+                if (fail && route.DestinationHostIndex == 0) {
+                    map.FlushFinished(route, {}, {10});
+                } else {
+                    map.FlushFinished(route, {10}, {});
+                }
+            }
+            UNIT_ASSERT(map.MakeFlushHint(1).Empty());
+            config.EnableHost(0);
+            map.UpdateConfig(config);
+            if (fail) {
+                auto retry = map.MakeFlushHint(1);
+                UNIT_ASSERT_VALUES_EQUAL(1, retry.GetAllHints().size());
+                const auto& [route, hint] = *retry.GetAllHints().begin();
+                UNIT_ASSERT(route.DestinationHostIndex == 0);
+                UNIT_ASSERT_VALUES_EQUAL(10, hint.Segments.at(0).Lsn);
+                map.FlushFinished(route, {10}, {});
+            }
+            auto next = map.MakeFlushHint(1);
+            UNIT_ASSERT_VALUES_EQUAL(3, next.GetAllHints().size());
+            for (const auto& [route, hint]: next.GetAllHints()) {
+                Y_UNUSED(route);
+                UNIT_ASSERT_VALUES_EQUAL(20, hint.Segments.at(0).Lsn);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ShouldReleaseHandoffFlushAfterDestinationEvacuation)
+    {
+        auto config = MakeTestVChunkConfig();
+        TBlocksDirtyMap map(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+        const auto range = TBlockRange64::WithLength(10, 10);
+        for (THostIndex h = 1; h <= 3; ++h) {
+            map.RestorePBuffer(10, range, h);
+            map.RestorePBuffer(20, range, h);
+        }
+        auto first = map.MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, first.GetAllHints().size());
+        for (const auto& [route, hint]: first.GetAllHints()) {
+            UNIT_ASSERT_VALUES_EQUAL(10, hint.Segments.at(0).Lsn);
+            if (route.DestinationHostIndex != 0) {
+                map.FlushFinished(route, {10}, {});
+            }
+        }
+        config.EvacuateHost(0);
+        map.UpdateConfig(config);
+        // A late result for an evacuated destination is no longer relevant.
+        map.FlushFinished(
+            THostRoute{.SourceHostIndex = 1, .DestinationHostIndex = 0},
+            {},
+            {10});
+        UNIT_ASSERT_VALUES_EQUAL(3, map.MakeEraseHint(1).GetAllHints().size());
+        auto next = map.MakeFlushHint(1);
+        UNIT_ASSERT(!next.Empty());
+        for (const auto& [route, hint]: next.GetAllHints()) {
+            UNIT_ASSERT(route.DestinationHostIndex != 0);
+            UNIT_ASSERT_VALUES_EQUAL(20, hint.Segments.at(0).Lsn);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldDrainIndependentOverlapsBeforeRetry)
+    {
+        const auto config = MakeTestVChunkConfig();
+        TBlocksDirtyMap map(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+        const auto hosts = MakePrimaryHosts();
+        for (ui64 lsn: {10, 20, 30}) {
+            const auto range =
+                TBlockRange64::WithLength(lsn == 30 ? 20 : 10, 2);
+            map.RegisterInflightWrite(lsn, range);
+            map.WriteFinished(lsn, range, hosts, hosts);
+        }
+        auto batch = map.MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, batch.GetAllHints().size());
+        for (const auto& [route, hint]: batch.GetAllHints()) {
+            UNIT_ASSERT_VALUES_EQUAL(2, hint.Segments.size());
+            map.FlushFinished(route, {10}, {30});
+        }
+        UNIT_ASSERT(map.HasDeferredOverlap());
+        auto next = map.MakeFlushHint(1, false);
+        UNIT_ASSERT_VALUES_EQUAL(3, next.GetAllHints().size());
+        for (const auto& [route, hint]: next.GetAllHints()) {
+            UNIT_ASSERT_VALUES_EQUAL(1, hint.Segments.size());
+            UNIT_ASSERT_VALUES_EQUAL(20, hint.Segments.at(0).Lsn);
+            map.FlushFinished(route, {20}, {});
+        }
+        UNIT_ASSERT(map.MakeFlushHint(1, false).Empty());
+        UNIT_ASSERT_VALUES_EQUAL(3, map.MakeFlushHint(1).GetAllHints().size());
+    }
+
+    Y_UNIT_TEST(ShouldKeepTransitiveOverlapsOrdered)
+    {
+        const auto config = MakeTestVChunkConfig();
+        TBlocksDirtyMap map(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+        const auto hosts = MakePrimaryHosts();
+        for (ui64 lsn = 1; lsn <= 3; ++lsn) {
+            const auto range = TBlockRange64::WithLength(14 - 2 * lsn, 3);
+            map.RegisterInflightWrite(lsn, range);
+            map.WriteFinished(lsn, range, hosts, hosts);
+        }
+        for (ui64 lsn = 1; lsn <= 3; ++lsn) {
+            auto batch = map.MakeFlushHint(1);
+            UNIT_ASSERT_VALUES_EQUAL(3, batch.GetAllHints().size());
+            for (const auto& [route, hint]: batch.GetAllHints()) {
+                UNIT_ASSERT_VALUES_EQUAL(1, hint.Segments.size());
+                UNIT_ASSERT_VALUES_EQUAL(lsn, hint.Segments.at(0).Lsn);
+                map.FlushFinished(route, {lsn}, {});
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ShouldSerializeOverlappingFlushesAcrossRetries)
+    {
+        const auto config = MakeTestVChunkConfig();
+        TBlocksDirtyMap dirtyMap(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+        const auto range = TBlockRange64::WithLength(10, 10);
+        const auto disjoint = TBlockRange64::WithLength(20, 10);
+        const auto hosts = MakePrimaryHosts();
+
+        dirtyMap.RegisterInflightWrite(10, range);
+        dirtyMap.RegisterInflightWrite(20, range);
+        dirtyMap.WriteFinished(20, range, hosts, hosts);
+        dirtyMap.RegisterInflightWrite(30, disjoint);
+        dirtyMap.WriteFinished(30, disjoint, hosts, hosts);
+
+        auto checkBatch = [](const TFlushHints& hints, ui64 expected)
+        {
+            UNIT_ASSERT(!hints.Empty());
+            for (const auto& [route, hint]: hints.GetAllHints()) {
+                Y_UNUSED(route);
+                UNIT_ASSERT_VALUES_EQUAL(1, hint.Segments.size());
+                UNIT_ASSERT_VALUES_EQUAL(expected, hint.Segments.front().Lsn);
+            }
+        };
+        checkBatch(dirtyMap.MakeFlushHint(1), 30);
+        dirtyMap.WriteFinished(10, range, hosts, hosts);
+        auto older = dirtyMap.MakeFlushHint(1);
+        checkBatch(older, 10);
+        UNIT_ASSERT(dirtyMap.MakeFlushHint(1).Empty());
+        for (const auto& [route, hint]: older.GetAllHints()) {
+            dirtyMap.FlushFinished(route, {}, MakeLsnVector(hint.Segments));
+        }
+        dirtyMap.LockPBuffer(10);
+        UNIT_ASSERT(dirtyMap.MakeFlushHint(1).Empty());
+        dirtyMap.UnlockPBuffer(10);
+        auto retry = dirtyMap.MakeFlushHint(1);
+        checkBatch(retry, 10);
+        for (const auto& [route, hint]: retry.GetAllHints()) {
+            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+        }
+        checkBatch(dirtyMap.MakeFlushHint(1), 20);
+    }
+
+    Y_UNIT_TEST(ShouldNotWaitForSubQuorumRestoreToFlush)
+    {
+        const auto config = MakeTestVChunkConfig();
+        const auto range = TBlockRange64::WithLength(10, 10);
+        const auto hosts = MakePrimaryHosts();
+        for (THostIndex copies = 1; copies < 3; ++copies) {
+            TBlocksDirtyMap dirtyMap(
+                config,
+                DefaultBlockSize,
+                DefaultVChunkSize / DefaultBlockSize);
+            for (THostIndex host = 0; host < copies; ++host) {
+                dirtyMap.RestorePBuffer(10, range, host);
+            }
+            dirtyMap.RegisterInflightWrite(20, range);
+            dirtyMap.WriteFinished(20, range, hosts, hosts);
+            auto batch = dirtyMap.MakeFlushHint(1);
+            UNIT_ASSERT_VALUES_EQUAL(3, batch.GetAllHints().size());
+            for (const auto& [route, hint]: batch.GetAllHints()) {
+                UNIT_ASSERT_VALUES_EQUAL(1, hint.Segments.size());
+                UNIT_ASSERT_VALUES_EQUAL(20, hint.Segments.front().Lsn);
+                dirtyMap.FlushFinished(route, {20}, {});
+            }
+            // A partial record is neither replayed nor declared durable.
+            UNIT_ASSERT_VALUES_EQUAL(
+                10,
+                dirtyMap.GetSafeBarrierForErase().value());
+            UNIT_ASSERT(!dirtyMap.NeedFlush());
+        }
     }
 
     Y_UNIT_TEST(ShouldLockPBuffer)

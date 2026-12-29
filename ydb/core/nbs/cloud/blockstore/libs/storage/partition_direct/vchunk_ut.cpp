@@ -35,6 +35,46 @@ std::optional<ui64> GetSafeBarrierOnExecutor(
 
 Y_UNIT_TEST_SUITE(TVChunkTest)
 {
+    Y_UNIT_TEST_F(ShouldDrainOverlappingFlushesWithoutTimer, TBaseFixture)
+    {
+        Init();
+        DirectBlockGroup->RestoreDBGPBuffersHandler = [](ui32)
+        {
+            TDBGRestoreResponse result;
+            for (ui64 lsn = 1; lsn <= 3; ++lsn) {
+                for (THostIndex host = 0; host < 3; ++host) {
+                    result.Meta.push_back(
+                        {.Lsn = lsn,
+                         .Range = TBlockRange64::WithLength(10, 1),
+                         .HostIndex = host});
+                }
+            }
+            return NThreading::MakeFuture(std::move(result));
+        };
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            PartitionDirectService.get(),
+            VChunkConfig,
+            DirectBlockGroup,
+            3,
+            DefaultVChunkSize,
+            Counters);
+        vchunk->Start();
+        const auto timeout = TDuration::Seconds(10);
+        // No scheduled callback is dispatched between these batches.
+        for (size_t i = 0; i < 3; ++i) {
+            UNIT_ASSERT(WaitFlushRequests(3, timeout));
+            SetFlushResult(TDBGFlushResponse{.Errors{MakeError(S_OK)}}, true);
+        }
+        UNIT_ASSERT(WaitEraseRequests(3, timeout));
+        SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        const auto barrier =
+            GetSafeBarrierOnExecutor(DirectBlockGroup->GetExecutor(), *vchunk);
+        UNIT_ASSERT(!barrier.has_value());
+        vchunk->Stop().GetValue(timeout);
+    }
+
     Y_UNIT_TEST_F(ShouldScheduleCleanup, TBaseFixture)
     {
         Init();

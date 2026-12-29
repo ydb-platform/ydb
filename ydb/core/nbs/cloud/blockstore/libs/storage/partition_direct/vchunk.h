@@ -108,7 +108,7 @@ private:
     void OnReadBlocksResponse(const IReadRequestExecutor::TResponse& response);
 
     void DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle);
-    void DoFlush(bool force);
+    void DoFlush(bool force, bool retryFailed = true);
     void OnFlushResponse(const TFlushRequestExecutor::TResponse& response);
 
     void DoErase(bool force, TBlocksDirtyMap::EEraseType eraseType);

@@ -215,7 +215,9 @@ void TInflightInfo::FlushFailed(THostIndex host)
     Y_ABORT_UNLESS(!FlushConfirmed.Get(host));
 
     FlushRequested.Reset(host);
-    ReadyQueue->Register(Lsn, IReadyQueue::EQueueType::Flush);
+    if (!PBuffersLockCount) {
+        ReadyQueue->Register(Lsn, IReadyQueue::EQueueType::Flush);
+    }
 }
 
 THostMask TInflightInfo::GetRequestedFlushes() const
@@ -271,9 +273,8 @@ THostMask TInflightInfo::GetEraseNeeded() const
 void TInflightInfo::RemoveHosts(THostMask removed)
 {
     const THostMask removedFromWrite = WriteRequested.LogicalAnd(removed);
-    if (removedFromWrite.Empty()) {
-        return;
-    }
+    // A handoff can flush to a DDisk that did not receive the write.
+    // Drop removed destinations from the flush masks in that case too.
 
     // Release byte counters for removed hosts that had writes.
     ApplyBytes(removedFromWrite, IReadyQueue::EPBufferCounter::Total, false);
@@ -336,7 +337,12 @@ void TInflightInfo::UnlockPBuffer()
     if (PBuffersLockCount == 0) {
         ApplyBytes(WriteConfirmed, IReadyQueue::EPBufferCounter::Locked, false);
 
-        if (State == EState::PBufferWritten) {
+        // A read can remove a queued retry, or a route can fail while
+        // locked. Only requeue destinations that still need a request.
+        if (State == EState::PBufferWritten ||
+            (State == EState::PBufferFlushing &&
+             FlushRequested != FlushDesired))
+        {
             ReadyQueue->Register(Lsn, IReadyQueue::EQueueType::Flush);
         } else if (State == EState::PBufferFlushed) {
             ReadyQueue->Register(Lsn, IReadyQueue::EQueueType::Erase);

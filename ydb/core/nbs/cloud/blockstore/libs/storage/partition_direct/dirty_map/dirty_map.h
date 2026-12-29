@@ -239,7 +239,9 @@ public:
     // MakeReadHint can work with multiple locations and returns multiple
     // RangeHints
     [[nodiscard]] TReadHint MakeReadHint(TBlockRange64 range);
-    [[nodiscard]] TFlushHints MakeFlushHint(size_t batchSize);
+    [[nodiscard]] TFlushHints MakeFlushHint(
+        size_t batchSize,
+        bool retryFailed = true);
     [[nodiscard]] TEraseHints MakeEraseHint(size_t batchSize);
     [[nodiscard]] TEraseHints MakeEraseBelatedHint();
 
@@ -306,6 +308,12 @@ public:
         size_t byteCount) override;
 
     [[nodiscard]] bool NeedFlush() const;
+
+    [[nodiscard]] bool HasDeferredOverlap() const
+    {
+        return OverlapDeferred && NeedFlush();
+    }
+
     [[nodiscard]] bool NeedErase() const;
 
     // Debug purposes
@@ -318,6 +326,8 @@ public:
     [[nodiscard]] TString DebugPrintReadyToErase() const;
 
 private:
+    [[nodiscard]] THashSet<ui64> GetBlockedFlushes();
+
     using TInflightMap = TBlockRangeMap<ui64, TInflightInfo>;
     using TInflightDDiskReadsMap =
         TBlockRangeMap<ILockableRanges::TLockRangeHandle, THostMask>;
@@ -349,6 +359,8 @@ private:
     // Ranges that are written PBuffers with quorum and ready to be flushed to
     // DDisk. Using TSet for O(1) min LSN access.
     TSet<ui64> ReadyToFlush;
+    THashSet<ui64> FailedFlushes;
+    bool OverlapDeferred = false;
 
     // Ranges that are fully transferred to DDisk and can be erased.
     // Using TSet for O(1) min LSN access.

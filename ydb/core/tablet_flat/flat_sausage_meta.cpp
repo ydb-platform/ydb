@@ -41,6 +41,10 @@ size_t TMeta::BackingSize() const noexcept
     return Steps ? Steps.back() : 0;
 }
 
+size_t TMeta::GetAllocatedMemoryUsage() const noexcept {
+    return Raw.GetAllocationSize() + Steps.capacity() * sizeof(ui64);
+}
+
 TBorder TMeta::Bounds(ui32 begin, ui32 end) const
 {
     Y_ENSURE(begin <= end && Max(begin, end) < Header->Pages);

@@ -281,6 +281,8 @@ void TExecutor::RecreatePrivateCache()
         }
     }
 
+    ReleasePendingMetadata(nullptr);
+
     if (TransactionWaitPads) {
         auto it = TransactionWaitPads.begin();
         while (it != TransactionWaitPads.end()) {
@@ -772,6 +774,7 @@ void TExecutor::AddPartStorePageCollections(const NTable::TPartView &partView, c
 
 void TExecutor::AddPageCollection(const TIntrusivePtr<TPrivatePageCache::TPageCollection> &pageCollection)
 {
+    PendingMetadataCollections.erase(pageCollection->Id);
     auto syncPages = PrivatePageCache->AddPageCollection(pageCollection);
     Send(MakeSharedPageCacheId(), new NSharedCache::TEvAttach(pageCollection->PageCollection, pageCollection->GetCacheMode()));
 
@@ -867,7 +870,19 @@ TExecutorCaches TExecutor::CleanupState() {
     BorrowLogic.Destroy();
     VacuumLogic.Destroy();
 
+    ReleasePendingMetadata(&caches);
     return caches;
+}
+
+void TExecutor::ReleasePendingMetadata(const TExecutorCaches* caches) {
+    for (auto it = PendingMetadataCollections.begin(); it != PendingMetadataCollections.end();) {
+        if (caches && caches->PageCollections.contains(*it)) {
+            ++it;
+        } else {
+            Send(MakeSharedPageCacheId(), new NSharedCache::TEvDetach(*it));
+            PendingMetadataCollections.erase(it++);
+        }
+    }
 }
 
 void TExecutor::Boot(TEvTablet::TEvBoot::TPtr &ev, const TActorContext &ctx) {
@@ -900,7 +915,9 @@ void TExecutor::Boot(TEvTablet::TEvBoot::TPtr &ev, const TActorContext &ctx) {
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(
+        this, SelfId(), LastPartLoadCookie, PendingMetadataCollections, Owner->Info(),
+        maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -941,7 +958,9 @@ void TExecutor::FollowerBoot(TEvTablet::TEvFBoot::TPtr &ev, const TActorContext 
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(
+        this, SelfId(), LastPartLoadCookie, PendingMetadataCollections, Owner->Info(),
+        maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -1350,12 +1369,24 @@ bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPart
     }
 
     if (auto* stage = bundle.GetStage<TPendingPartSwitch::TLoaderStage>()) {
-        if (auto fetch = stage->Loader.Run({.PreloadIndex = true, .PreloadData = PreloadTablesData.contains(partSwitch.TableId)})) {
-            stage->Fetching = fetch.PageCollection.Get();
+        if (stage->FetchCookie) {
+            return true;
+        }
+        if (auto fetch = stage->Loader.Run(
+                {
+                    .PreloadIndex = true,
+                    .PreloadData = PreloadTablesData.contains(partSwitch.TableId),
+                    .ShareMetadata = true,
+                })) {
+            stage->FetchCookie = ++LastPartLoadCookie;
+            for (const auto& descriptor : fetch.MetadataCollections) {
+                PendingMetadataCollections.insert(descriptor->Label());
+            }
 
-            Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(
-                NBlockIO::EPriority::Fast, std::move(fetch.PageCollection), std::move(fetch.Pages)),
-                0, ui64(ERequestTypeCookie::PendingInit));
+            Send(
+                MakeSharedPageCacheId(),
+                std::move(fetch).MakeRequest(NBlockIO::EPriority::Fast, stage->FetchCookie), 0,
+                ui64(ERequestTypeCookie::PendingInit));
 
             ++partSwitch.PendingLoads;
             return true;
@@ -1534,9 +1565,14 @@ void TExecutor::RequestStickyPagesForPartStore(NTable::TPartView& partView, cons
 
         if (stickyGroup) {
             auto partStore = partView.As<NTable::TPartStore>();
-            Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(
-                NBlockIO::EPriority::Bkgr, partStore->PageCollections[groupIndex]->PageCollection, partStore->GetPages(groupIndex)),
-                0, ui64(ERequestTypeCookie::StickyPages));
+            if (auto pages = partStore->GetPages(groupIndex)) {
+                Send(
+                    MakeSharedPageCacheId(),
+                    new NSharedCache::TEvRequest(
+                        NBlockIO::EPriority::Bkgr,
+                        partStore->PageCollections[groupIndex]->PageCollection, std::move(pages)),
+                    0, ui64(ERequestTypeCookie::StickyPages));
+            }
         }
     }
 }
@@ -3219,14 +3255,13 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
 
     case ERequestTypeCookie::PendingInit:
         {
-            const auto *pageCollection = msg->PageCollection.Get();
             TPendingPartSwitch *foundSwitch = nullptr;
             TPendingPartSwitch::TNewBundle *foundBundle = nullptr;
             TPendingPartSwitch::TLoaderStage *foundStage = nullptr;
             for (auto &p : PendingPartSwitches) {
                 for (auto &bundle : p.NewBundles) {
                     if (auto *stage = bundle.GetStage<TPendingPartSwitch::TLoaderStage>()) {
-                        if (stage->Fetching == pageCollection) {
+                        if (stage->FetchCookie && stage->FetchCookie == msg->Cookie) {
                             foundSwitch = &p;
                             foundBundle = &bundle;
                             foundStage = stage;
@@ -3242,7 +3277,7 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
             if (!foundStage)
                 return;
 
-            foundStage->Fetching = nullptr;
+            foundStage->FetchCookie = 0;
 
             if (msg->Status != NKikimrProto::OK) {
                 if (auto logl = Logger->Log(ELnLev::Error)) {
@@ -3256,8 +3291,7 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
                 return Broken(EBrokenReason::Storage);
             }
 
-            Y_ENSURE(msg->Cookie == 0);
-            foundStage->Loader.Save(std::move(msg->Pages));
+            foundStage->Loader.Save(*msg);
             foundSwitch->PendingLoads--;
 
             if (PrepareExternalPart(*foundSwitch, *foundBundle)) {

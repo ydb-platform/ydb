@@ -29,6 +29,7 @@ struct TPage
     ECacheMode CacheMode : 2 = ECacheMode::Regular;
 
     ES3FIFOPageLocation Location : 4 = ES3FIFOPageLocation::None;
+    bool BodyAccountedAsMetadata: 1 = false;
 
     const TPageId PageId;
     const size_t Size;

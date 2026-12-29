@@ -1,4 +1,5 @@
 #include "shared_data.h"
+#include "shared_data_backtracing_owner.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -82,11 +83,17 @@ namespace NActors {
                 THeader* header = reinterpret_cast<THeader*>(raw);
                 new (header) THeader(this);
                 char* data = raw + sizeof(THeader);
-                Y_ABORT_UNLESS(Allocated_.insert(data).second);
+                Y_ABORT_UNLESS(Allocated_.emplace(data, sizeof(THeader) + size).second);
                 return TSharedData::AttachUnsafe(data, size);
             }
 
-            void Deallocate(char* data) noexcept {
+            size_t GetAllocationSize(const char* data) const noexcept override {
+                const auto it = Allocated_.find(data);
+                Y_ABORT_UNLESS(it != Allocated_.end());
+                return it->second;
+            }
+
+            void Deallocate(char* data) noexcept override {
                 Y_ABORT_UNLESS(Allocated_.erase(data) > 0);
                 char* raw = data - sizeof(THeader);
                 THeader* header = reinterpret_cast<THeader*>(raw);
@@ -105,9 +112,45 @@ namespace NActors {
             }
 
         private:
-            THashSet<void*> Allocated_;
+            THashMap<const void*, size_t> Allocated_;
             TDeque<char*> Deallocated_;
         };
+
+        Y_UNIT_TEST(AllocationSizeSurvivesTrim) {
+            UNIT_ASSERT_VALUES_EQUAL(TSharedData().GetAllocationSize(), 0);
+            auto data = TSharedData::Uninitialized(1024);
+            const auto copy = data;
+            UNIT_ASSERT_VALUES_EQUAL(data.GetAllocationSize(), 1024 + TSharedData::OverheadSize);
+            data.TrimBack(64);
+            UNIT_ASSERT_VALUES_EQUAL(data.GetAllocationSize(), copy.GetAllocationSize());
+            data.TrimBack(0);
+            UNIT_ASSERT_VALUES_EQUAL(data.GetAllocationSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(copy.GetAllocationSize(), 1024 + TSharedData::OverheadSize);
+        }
+
+        Y_UNIT_TEST(CustomOwnerAllocationSizeSurvivesTrim) {
+            TCustomOwner owner;
+            auto data = owner.Allocate(42);
+            data.TrimBack(10);
+            UNIT_ASSERT_VALUES_EQUAL(data.GetAllocationSize(), 42 + TSharedData::HeaderSize);
+        }
+
+        Y_UNIT_TEST(TracingOwnerAllocationSizeSurvivesTrim) {
+            auto data = TSharedData::AttachUnsafe(TBackTracingOwner::Allocate(42), 42);
+            data.TrimBack(10);
+            UNIT_ASSERT_VALUES_EQUAL(data.GetAllocationSize(), 42 + TSharedData::OverheadSize);
+        }
+
+        Y_UNIT_TEST(TracingOwnerDelegatesCustomAllocationSize) {
+            TCustomOwner owner;
+            auto data = owner.Allocate(42);
+            const char* pointer = data.data();
+            TBackTracingOwner::FakeOwner(data);
+            data.TrimBack(10);
+            UNIT_ASSERT_VALUES_EQUAL(data.GetAllocationSize(), 42 + TSharedData::HeaderSize);
+            data = {};
+            UNIT_ASSERT(owner.NextDeallocated() == pointer);
+        }
 
         Y_UNIT_TEST(CustomOwner) {
             TCustomOwner owner;
@@ -200,6 +243,19 @@ namespace NActors {
             UNIT_ASSERT(owner.NextDeallocated() == ptr);
             UNIT_ASSERT(owner.NextDeallocated() == nullptr);
 
+            // Test moved ownership preserves a custom owner
+            {
+                auto data = owner.Allocate(42);
+                ptr = data.data();
+                auto moved = std::move(data);
+                auto shared = moved;
+                moved = {};
+                UNIT_ASSERT(owner.NextDeallocated() == nullptr);
+                UNIT_ASSERT(shared.data() == ptr);
+            }
+
+            UNIT_ASSERT(owner.NextDeallocated() == ptr);
+            UNIT_ASSERT(owner.NextDeallocated() == nullptr);
         }
 
     }

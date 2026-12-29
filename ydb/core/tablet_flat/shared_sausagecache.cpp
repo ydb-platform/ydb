@@ -1,5 +1,7 @@
 #include "flat_bio_actor.h"
 #include "flat_bio_events.h"
+#include "flat_page_blobs.h"
+#include "flat_sausage_packet.h"
 #include "shared_cache_events.h"
 #include "shared_cache_pages.h"
 #include "shared_cache_tiered.h"
@@ -17,7 +19,11 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
 #include <util/generic/set.h>
+
+#include <typeinfo>
 
 namespace NKikimr::NSharedCache {
 
@@ -54,11 +60,13 @@ using TPendingRequests = THashMap<TIntrusivePtr<TRequest>, ui32>;
 
 struct TCollection {
     TLogoBlobID Id;
-    TMap<TActorId, TIntrusiveConstPtr<NPageCollection::IPageCollection>> InMemoryOwners;
+    TIntrusiveConstPtr<NPageCollection::IPageCollection> Descriptor;
+    TPageId GlobsPageId = Max<TPageId>();
+    size_t InFlightFetches = 0;
+    TSet<TActorId> InMemoryOwners;
     TSet<TActorId> Owners;
     TPageMap<TIntrusivePtr<TPage>> PageMap;
     ui64 TotalSize;
-    ui64 AliveBytes; // Include sizes of all pages presented in the PageMap (Active + Passive + InFly)
     TMap<TPageId, TPendingRequests> PendingRequests;
     TDeque<TPageId> DroppedPages;
 
@@ -155,6 +163,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
     TSharedPageCacheCounters Counters;
 
     THashMap<TLogoBlobID, TCollection> Collections;
+    struct TFetchInfo {
+        TLogoBlobID CollectionId;
+        TIntrusivePtr<TPage> GlobsPage;
+    };
+
+    THashMap<TActorId, TFetchInfo> Fetches;
     THashMap<TLogoBlobID, TSet<TPageId>> PendingInMemoryPages;
     THashMap<TActorId, THashMap<TCollection*, TIntrusiveList<TRequest>>> Owners;
     TRequestQueue AsyncRequests{EBlockIOFetchTypeCookie::AsyncQueue};
@@ -166,10 +180,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
     ui64 StatActiveBytes = 0;
     ui64 StatPassiveBytes = 0;
     ui64 StatLoadInFlyBytes = 0;
+    ui64 StatLoadInFlyPages = 0;
+    ui64 StatMetadataBytes = 0;
 
     ui64 MemLimitBytes = 0;
     ui64 TargetInMemoryBytes = 0;
-    ui64 AliveInMemoryBytes = 0; // Sum of AliveBytes of all in-memory collections (Active + Passive + InFly)
+    ui64 AliveInMemoryBytes =
+        0; // Active, passive and in-flight pages assigned to the in-memory tier
     ui64 ActiveInMemoryBytes = 0;
     ui64 InFlyInMemoryBytes = 0;
 
@@ -202,8 +219,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         return limit > size ? limit - size : 0;
     }
 
+    ui64 GetInMemoryPreloadRoomBytes() const {
+        const ui64 room = Min(Config.GetInMemoryInFlyLimit(), InMemoryTierRoomBytes());
+        return room - Min(room, InFlyInMemoryBytes);
+    }
+
     // An evicted page may be reloaded only when its tier can take it, whatever the call site.
     bool CanReloadEvictedPage(const TPage* page) const {
+        if (page->Collection && GetGlobsMetadata(*page->Collection, page->PageId)) {
+            return false;
+        }
         return page->CacheMode != ECacheMode::TryKeepInMemory || InMemoryTierHasRoomFor(TPageTraits::GetSize(page));
     }
 
@@ -212,6 +237,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
 
         const ui64 currentLimit = Cache.GetLimit();
         const ui64 targetLimit = GetTargetCacheLimitBytes();
+        const ui64 decreaseStep = Config.GetMaxLimitDecreaseStepBytes();
         ui64 newLimit;
         if (targetLimit >= currentLimit) {
             // Limit increased, no problem, do it right away.
@@ -219,13 +245,13 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         } else if (LimitDecreaseScheduled) {
             // Limit decreased, but we can't update it yet.
             newLimit = currentLimit;
-        } else if (targetLimit + Config.GetMaxLimitDecreaseStepBytes() >= currentLimit) {
-            // Limit decreased by a small amount, do it right away.
+        } else if (!decreaseStep || currentLimit - targetLimit <= decreaseStep) {
+            // Apply the target immediately when stepwise decreases are disabled or unnecessary.
             newLimit = targetLimit;
         } else {
             // A large decrease in target limit, decrease the current limit for a bit
             // and schedule another decrease after we process the current event queue.
-            newLimit = currentLimit - Config.GetMaxLimitDecreaseStepBytes();
+            newLimit = currentLimit - decreaseStep;
             LimitDecreaseScheduled = true;
             Send(SelfId(), new TKikimrEvents::TEvWakeup(static_cast<ui64>(EWakeupTag::DoLimitDecrease)));
         }
@@ -241,35 +267,56 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         // maybe we already have enough useless pages
         // update StatActiveBytes + StatPassiveBytes
         ProcessGCList();
+        EvictCachePages(0);
+    }
 
+    bool CanEvictRegularForPreload(ui64 usageLimit, ui64 reservation) const {
+        const ui64 retainedBytes = Max(reservation, ActiveInMemoryBytes + StatMetadataBytes);
+        if (!Cache.GetTierSize(static_cast<ui32>(ECacheMode::Regular))
+            || usageLimit < retainedBytes) {
+            return false;
+        }
+        const ui64 room = usageLimit - retainedBytes;
+        return StatPassiveBytes <= room && StatLoadInFlyBytes <= room - StatPassiveBytes;
+    }
+
+    void EvictCachePages(ui64 preloadHeadroom) {
         const ui64 cacheLimit = Cache.GetLimit();
-        // TODO: get rid of active pages reservation
-        const ui64 configActiveReservedBytes = cacheLimit * Config.GetActivePagesReservationPercent() / 100;
+        const ui64 configActiveReservedBytes = NMemory::GetActivePagesReservationBytes(
+            cacheLimit, Config.GetActivePagesReservationPercent());
+        const ui64 preloadUsageLimit = cacheLimit - Min(cacheLimit, preloadHeadroom);
 
         THashSet<TCollection*> recheck;
         ui64 evictedBytes = 0;
         ui64 evictedInMemoryBytes = 0;
-        // Evict pages from the cache until *all* used bytes get under the cache limit,
-        // but stop if *active* bytes get under configActiveReservedBytes to avoid the case
-        // where we just make all pages passive without actually freeing any memory.
-        while (GetStatAllBytes() > cacheLimit && StatActiveBytes > configActiveReservedBytes) {
+        while (true) {
+            const ui64 usage = GetStatAllBytes();
+            const bool overLimit = !preloadHeadroom
+                && usage > cacheLimit
+                && StatActiveBytes + StatMetadataBytes > configActiveReservedBytes;
+            const bool preloadNeedsRoom = preloadHeadroom
+                && usage > preloadUsageLimit
+                && CanEvictRegularForPreload(preloadUsageLimit, configActiveReservedBytes);
+            if (!overLimit && !preloadNeedsRoom) {
+                break;
+            }
             if (TPage* evictedPage = Cache.EvictNext()) {
                 auto pageSize = TPageTraits::GetSize(evictedPage);
                 evictedBytes += pageSize;
                 if (evictedPage->CacheMode == ECacheMode::TryKeepInMemory) {
                     evictedInMemoryBytes += pageSize;
                 }
+                auto* collection = evictedPage->Collection;
                 EvictNow(evictedPage, recheck);
+                if (collection->Owners.empty() && recheck.erase(collection)) {
+                    TryDropExpiredCollection(*collection);
+                }
             } else {
                 break;
             }
         }
         if (recheck) {
             CheckExpiredCollections(std::move(recheck));
-        }
-
-        if (MemoryConsumer) {
-            MemoryConsumer->SetConsumption(GetStatAllBytes());
         }
 
         Counters.S3FIFOEvictOps->Set(Cache.GetEvictOpsCounter());
@@ -324,10 +371,23 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         PassAway();
     }
 
-    TCollection& AttachCollection(const TLogoBlobID &pageCollectionId, const NPageCollection::IPageCollection &pageCollection, const TActorId &owner) {
-        TCollection &collection = EnsureCollection(pageCollectionId, pageCollection, owner);
+    TCollection& AttachCollection(
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+        const TActorId& owner)
+    {
+        const auto pageCollectionId = pageCollection->Label();
+        TCollection& collection = EnsureCollection(pageCollection, owner);
+        const bool sameDescriptor =
+            collection.Descriptor && CanReuseDescriptor(*collection.Descriptor, *pageCollection);
+        if (!sameDescriptor) {
+            SetDescriptor(collection, std::move(pageCollection));
+        }
 
+        const bool wasDetached = collection.Owners.empty();
         if (collection.Owners.insert(owner).second) {
+            if (wasDetached) {
+                UpdateDetachedCollectionStats(collection, -1);
+            }
             LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Add page collection " << pageCollectionId
                 << " owner " << owner);
             auto ownerIt = Owners.find(owner);
@@ -340,25 +400,114 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             Counters.PageCollectionOwners->Inc();
         }
 
+        if (!sameDescriptor) {
+            PromoteGlobsMetadata(collection);
+        }
         return collection;
+    }
+
+    static const NTable::NPage::TExtBlobs* GetGlobsDescriptor(const TCollection& collection) {
+        const auto* blobs =
+            dynamic_cast<const NTable::NPage::TExtBlobs*>(collection.Descriptor.Get());
+        return blobs && blobs->Origin ? blobs : nullptr;
+    }
+
+    const NTable::NPage::TExtBlobs* FindGlobsMetadata(const TCollection& source) const {
+        if (source.Id.Cookie() == TLogoBlobID::MaxCookie) {
+            return nullptr;
+        }
+        const auto label = NTable::NPage::TExtBlobs::CollectionLabel(source.Id);
+        const auto* collection = Collections.FindPtr(label);
+        const auto* blobs = collection ? GetGlobsDescriptor(*collection) : nullptr;
+        return blobs && blobs->Origin->CollectionId == source.Id ? blobs : nullptr;
+    }
+
+    const NTable::NPage::TExtBlobs* GetGlobsMetadata(const TCollection& source, TPageId pageId)
+        const {
+        return source.GlobsPageId == pageId ? FindGlobsMetadata(source) : nullptr;
+    }
+
+    bool TryShareGlobsBody(TPage& page, const TSharedData& raw) {
+        if (page.BodyAccountedAsMetadata) {
+            return true;
+        }
+        const auto body = page.Pin();
+        page.UnPin();
+        if (body.data() != raw.data() && !page.TryMove(raw)) {
+            return false;
+        }
+        SetGlobsBodyAccountedAsMetadata(page, true);
+        return true;
+    }
+
+    TSharedPageRef GetGlobsPageRef(TPage& page, const NTable::NPage::TExtBlobs& blobs) {
+        if (!page.HasMissingBody()) {
+            TryShareGlobsBody(page, blobs.Raw);
+            return TSharedPageRef::MakeUsed(&page, SharedCachePages->GCList);
+        }
+
+        page.ProvideBody(blobs.Raw);
+        page.State = PageStateEvicted;
+        page.BodyAccountedAsMetadata = true;
+        AddPassivePage(&page);
+        auto ref = TSharedPageRef::MakeUsed(&page, SharedCachePages->GCList);
+        // The reply owns the use until the reader releases the passive page
+        const bool needsGc = page.UnUse();
+        Y_DEBUG_ABORT_UNLESS(!needsGc);
+        return ref;
+    }
+
+    void PromoteGlobsMetadata(TCollection& collection) {
+        auto* source = &collection;
+        const auto* blobs = GetGlobsDescriptor(collection);
+        if (blobs) {
+            source = Collections.FindPtr(blobs->Origin->CollectionId);
+        } else {
+            blobs = FindGlobsMetadata(collection);
+        }
+        if (!source || !source->Descriptor || !blobs) {
+            return;
+        }
+
+        const auto pageId = blobs->Origin->PageId;
+        const auto info = source->Descriptor->Page(pageId);
+        Y_ENSURE(info.Type == ui32(EPage::Globs) && info.Size == blobs->Raw.size());
+        source->GlobsPageId = pageId;
+        if (auto* page = source->PageMap[pageId].Get()) {
+            if (page->HasMissingBody()) {
+                CompletePageRequests(*source, pageId, [&] {
+                    return GetGlobsPageRef(*page, *blobs);
+                });
+                if (page->HasMissingBody()) {
+                    // When every waiter canceled, retire the page without materializing its body
+                    RemoveAlivePage(page);
+                    Y_ENSURE(source->PageMap.erase(pageId));
+                    TryDropExpiredCollection(*source);
+                }
+            } else if (!TryShareGlobsBody(*page, blobs->Raw) && page->State == PageStateLoaded) {
+                THashSet<TCollection*> recheck;
+                Cache.Erase(page);
+                EvictNow(page, recheck);
+                CheckExpiredCollections(std::move(recheck));
+            }
+        }
     }
 
     void Handle(NSharedCache::TEvAttach::TPtr &ev, const TActorContext& ctx) {
         NSharedCache::TEvAttach *msg = ev->Get();
-        const auto &pageCollection = *msg->PageCollection;
-        const TLogoBlobID pageCollectionId = pageCollection.Label();
+        const auto pageCollectionId = msg->PageCollection->Label();
 
         LOG_DEBUG_S(ctx, NKikimrServices::TABLET_SAUSAGECACHE, "Attach page collection " << pageCollectionId
             << " owner " << ev->Sender
             << " cache mode " << msg->CacheMode);
 
-        TCollection& collection = AttachCollection(pageCollectionId, pageCollection, ev->Sender);
+        TCollection& collection = AttachCollection(std::move(msg->PageCollection), ev->Sender);
         switch (msg->CacheMode) {
         case ECacheMode::Regular:
             TryMoveToRegularCache(collection, ev->Sender);
             break;
         case ECacheMode::TryKeepInMemory:
-            TryMoveToTryKeepInMemoryCache(collection, std::move(msg->PageCollection), ev->Sender);
+            TryMoveToTryKeepInMemoryCache(collection, ev->Sender);
             break;
         }
     }
@@ -374,7 +523,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
 
         Y_ENSURE(pageCollectionId);
         Y_ENSURE(!Collections.contains(pageCollectionId), "Only new collections can save compacted pages");
-        auto& collection = EnsureCollection(pageCollectionId, pageCollection, ev->Sender);
+        auto& collection = EnsureCollection(msg->PageCollection, ev->Sender);
+        SetDescriptor(collection, std::move(msg->PageCollection));
 
         for (auto &page : msg->Pages) {
             Y_ENSURE(page->PageId < collection.PageMap.size());
@@ -386,15 +536,73 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             AddAlivePage(page.Get());
             BodyProvided(collection, page.Get());
         }
+        PromoteGlobsMetadata(collection);
+        if (auto* current = Collections.FindPtr(pageCollectionId)) {
+            TryDropExpiredCollection(*current);
+        }
+    }
+
+    static bool CanReuseDescriptor(
+        const NPageCollection::IPageCollection& registered,
+        const NPageCollection::IPageCollection& candidate)
+    {
+        if (&registered == &candidate) {
+            return true;
+        }
+        if (typeid(registered) != typeid(candidate)) {
+            return false;
+        }
+        if (const auto* existing =
+                dynamic_cast<const NPageCollection::TPageCollection*>(&registered)) {
+            const auto& incoming = static_cast<const NPageCollection::TPageCollection&>(candidate);
+            return existing->LargeGlobId == incoming.LargeGlobId;
+        }
+        return dynamic_cast<const NTable::NPage::TExtBlobs*>(&registered) != nullptr;
+    }
+
+    TIntrusiveConstPtr<NPageCollection::IPageCollection> LookupSharedMetadata(
+        const TIntrusiveConstPtr<NPageCollection::IPageCollection>& candidate,
+        const TActorId& owner)
+    {
+        Y_ENSURE(
+            candidate
+            && (dynamic_cast<const NPageCollection::TPageCollection*>(candidate.Get())
+                || dynamic_cast<const NTable::NPage::TExtBlobs*>(candidate.Get())));
+        if (const auto* collection = Collections.FindPtr(candidate->Label()); collection
+            && collection->Descriptor
+            && !CanReuseDescriptor(*collection->Descriptor, *candidate))
+        {
+            return candidate;
+        }
+        return AttachCollection(candidate, owner).Descriptor;
+    }
+
+    void HandleMetadataRequest(TEvRequest::TPtr& ev) {
+        auto* msg = ev->Get();
+        Y_ENSURE(msg->Pages.empty());
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> sharedCollections;
+        sharedCollections.reserve(msg->MetadataCollections.size());
+        for (const auto& candidate : msg->MetadataCollections) {
+            sharedCollections.push_back(LookupSharedMetadata(candidate, ev->Sender));
+        }
+        Send(
+            ev->Sender,
+            new TEvResult(
+                std::move(msg->PageCollection), std::move(sharedCollections), msg->Cookie),
+            0, ev->Cookie);
     }
 
     void Handle(NSharedCache::TEvRequest::TPtr &ev, const TActorContext& ctx) {
         NSharedCache::TEvRequest *msg = ev->Get();
-        const auto &pageCollection = *msg->PageCollection;
-        const TLogoBlobID pageCollectionId = pageCollection.Label();
+        if (msg->MetadataCollections) {
+            HandleMetadataRequest(ev);
+            return;
+        }
+        const auto pageCollectionId = msg->PageCollection->Label();
         const bool doTraceLog = DoTraceLog();
 
-        TCollection &collection = AttachCollection(pageCollectionId, pageCollection, ev->Sender);
+        TCollection& collection = AttachCollection(std::move(msg->PageCollection), ev->Sender);
+        const auto& pageCollection = *collection.Descriptor;
         ECacheMode cacheMode = collection.GetCacheMode();
 
         TStackVec<std::pair<TPageId, ui32>> pendingPages; // pageId, reqIdx
@@ -423,6 +631,16 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
 
             Counters.RequestedPages->Inc();
             Counters.RequestedBytes->Add(page->Size);
+
+            if (const auto* blobs = GetGlobsMetadata(collection, pageId)) {
+                Counters.CacheHitPages->Inc();
+                Counters.CacheHitBytes->Add(page->Size);
+                if (doTraceLog) {
+                    pagesFromCacheTraceLog.push_back(pageId);
+                }
+                readyPages.emplace_back(pageId, GetGlobsPageRef(*page, *blobs));
+                continue;
+            }
 
             bool wasEvicted = page->State == PageStateEvicted;
             if (wasEvicted) {
@@ -470,8 +688,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         }
 
         auto request = MakeIntrusive<TRequest>();
-        request->Label = msg->PageCollection->Label();
-        request->PageCollection = std::move(msg->PageCollection);
+        request->Label = pageCollectionId;
+        request->PageCollection = collection.Descriptor;
         request->Sender = ev->Sender;
         request->Priority = msg->Priority;
         request->EventCookie = ev->Cookie;
@@ -546,12 +764,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             
             Owners[ev->Sender][&collection].PushBack(request.Get());
 
-            if (pagesToRequest) {
-                if (queue) {
-                    RequestFromQueue(*queue);
-                } else {
-                    SendRequest(*request, std::move(pagesToRequest), pagesToRequestBytes, EBlockIOFetchTypeCookie::NoQueue);
-                }
+            if (queue) {
+                RequestFromQueue(*queue);
+            } else if (pagesToRequest) {
+                SendRequest(
+                    *request, std::move(pagesToRequest), pagesToRequestBytes,
+                    EBlockIOFetchTypeCookie::NoQueue);
             }
         } else {
             LOG_TRACE_S(ctx, NKikimrServices::TABLET_SAUSAGECACHE, "Request page collection " << pageCollectionId
@@ -672,17 +890,27 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         Y_ENSURE(collection);
 
         for (TPageId pageId : request->QueuePagesToRequest) {
-            auto pageRequestsIt = collection->PendingRequests.find(pageId);
-            if (pageRequestsIt != collection->PendingRequests.end()) {
-                if (pageRequestsIt->second.erase(request) && pageRequestsIt->second.empty()) {
-                    collection->PendingRequests.erase(pageRequestsIt);
+            auto it = collection->PendingRequests.find(pageId);
+            if (it == collection->PendingRequests.end()
+                || !it->second.erase(request)
+                || !it->second.empty()) {
+                continue;
+            }
+            collection->PendingRequests.erase(it);
+            if (auto* page = collection->PageMap[pageId].Get();
+                page && page->State == PageStatePending) {
+                if (page->CacheMode == ECacheMode::TryKeepInMemory
+                    && collection->InMemoryOwners
+                    && pageId != collection->GlobsPageId) {
+                    PendingInMemoryPages[collection->Id].insert(pageId);
                 }
+                RemoveAlivePage(page);
+                collection->PageMap.erase(pageId);
             }
         }
-
         TryDropExpiredCollection(*collection);
 
-        // Note: sent request pages will be kept in PendingRequests until their pages are loaded
+        // Sent requests remain pending until their disk replies arrive
     }
 
     void Handle(NSharedCache::TEvSync::TPtr &ev, const TActorContext& ctx) {
@@ -732,6 +960,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
                 << " owner " << ev->Sender);
             bool erased = collection->Owners.erase(ev->Sender);
             Y_ENSURE(erased);
+            if (collection->Owners.empty()) {
+                UpdateDetachedCollectionStats(*collection, 1);
+            }
             Counters.PageCollectionOwners->Dec();
 
             TryMoveToRegularCache(*collection, ev->Sender);
@@ -753,6 +984,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         if (!collection || !collection->Owners.erase(ev->Sender)) {
             return;
         }
+        if (collection->Owners.empty()) {
+            UpdateDetachedCollectionStats(*collection, 1);
+        }
 
         auto ownerIt = Owners.find(ev->Sender);
         Y_ENSURE(ownerIt != Owners.end());
@@ -760,8 +994,6 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         auto collectionIt = ownerIt->second.find(collection);
         Y_ENSURE(collectionIt != ownerIt->second.end());
 
-        // Note: sent request will be kept in PendingRequests until their pages are loaded
-        // while queued requests will be handled in RequestFromQueue
         for (auto& request : collectionIt->second) {
             SendError(request, NKikimrProto::RACE);
         }
@@ -778,6 +1010,21 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
 
     void Handle(NBlockIO::TEvData::TPtr &ev, const TActorContext& ctx) {
         auto *msg = ev->Get();
+        const auto collectionId = msg->PageCollection->Label();
+        TFetchInfo fetchInfo;
+        if (const auto it = Fetches.find(ev->Sender); it != Fetches.end()) {
+            fetchInfo = std::move(it->second);
+            Fetches.erase(it);
+            Y_ENSURE(fetchInfo.CollectionId == collectionId);
+        }
+        Y_DEFER {
+            if (fetchInfo.CollectionId) {
+                auto* collection = Collections.FindPtr(collectionId);
+                Y_ENSURE(collection && collection->InFlightFetches);
+                --collection->InFlightFetches;
+                TryDropExpiredCollection(*collection);
+            }
+        };
 
         LOG_TRACE_S(ctx, NKikimrServices::TABLET_SAUSAGECACHE, "Receive page collection " << msg->PageCollection->Label()
             << " status " << msg->Status
@@ -808,7 +1055,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             queue->InFly -= msg->Cookie;
         }
 
-        auto collection = Collections.FindPtr(msg->PageCollection->Label());
+        auto collection = Collections.FindPtr(collectionId);
         if (!collection) {
             if (queue) {
                 RequestFromQueue(*queue);
@@ -816,12 +1063,23 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             return;
         }
 
+        const auto isSupersededGlobs = [&](const auto& paged) {
+            return fetchInfo.GlobsPage
+                && paged.PageId == fetchInfo.GlobsPage->PageId
+                && (collection->PageMap[paged.PageId].Get() != fetchInfo.GlobsPage.Get()
+                    || !fetchInfo.GlobsPage->HasMissingBody());
+        };
         if (msg->Status != NKikimrProto::OK) {
-            DropCollection(*collection, msg->Status, fetchType);
+            if (msg->Pages.empty() || !AllOf(msg->Pages, isSupersededGlobs)) {
+                DropCollection(*collection, msg->Status, fetchType);
+            }
         } else {
             bool needNotifyOwners = fetchType == EBlockIOFetchTypeCookie::TryKeepInMemoryPreload && collection->InMemoryOwners;
             auto loadedPages = needNotifyOwners ? TVector<TPage*>(::Reserve(msg->Pages.size())) : TVector<TPage*>();
             for (auto &paged : msg->Pages) {
+                if (isSupersededGlobs(paged)) {
+                    continue;
+                }
                 Y_ENSURE(paged.PageId < collection->PageMap.size());
                 auto* page = collection->PageMap[paged.PageId].Get();
                 if (!page || !page->HasMissingBody()) {
@@ -836,8 +1094,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             }
 
             if (loadedPages) {
-                for (const auto& [owner, pageCollection] : collection->InMemoryOwners) {
-                    NotifyInMemOwner(pageCollection, loadedPages, owner);
+                for (const auto& owner : collection->InMemoryOwners) {
+                    NotifyInMemOwner(collection->Descriptor, loadedPages, owner);
                 }
                 ActualizeCacheSizeLimit();
                 Evict(Cache.EnsureLimits());
@@ -857,8 +1115,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         auto* page = collection.PageMap[pageId].Get();
 
         if (!page) {
-            Y_ENSURE(collection.PageMap.emplace(pageId, (page = new TPage(pageId, pageCollection.Page(pageId).Size, &collection))));
-            page->CacheMode = initialMode;
+            const auto info = pageCollection.Page(pageId);
+            Y_ENSURE(collection.PageMap.emplace(
+                pageId, (page = new TPage(pageId, info.Size, &collection))));
+            page->CacheMode = info.Type == ui32(EPage::Globs) ? ECacheMode::Regular : initialMode;
             AddAlivePage(page);
         }
 
@@ -878,37 +1138,88 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         }
     }
 
-    TCollection& EnsureCollection(const TLogoBlobID& pageCollectionId, const NPageCollection::IPageCollection& pageCollection, const TActorId& owner) {
-        TCollection &collection = Collections[pageCollectionId];
-        if (!collection.Id) {
+    TCollection& EnsureCollection(
+        const TIntrusiveConstPtr<NPageCollection::IPageCollection>& pageCollection,
+        const TActorId& owner)
+    {
+        const auto& pageCollectionId = pageCollection->Label();
+        auto [it, created] = Collections.try_emplace(pageCollectionId);
+        auto& collection = it->second;
+        if (created) {
             LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Add page collection " << pageCollectionId);
-            Counters.PageCollections->Inc();
             Y_ENSURE(pageCollectionId);
             collection.Id = pageCollectionId;
-            collection.PageMap.resize(pageCollection.Total());
-            collection.TotalSize = sizeof(TPage) * pageCollection.Total() + pageCollection.BackingSize();
+            collection.PageMap.resize(pageCollection->Total());
+            collection.TotalSize =
+                sizeof(TPage) * pageCollection->Total() + pageCollection->BackingSize();
+            Counters.PageCollections->Inc();
+            Counters.DetachedPageCollections->Inc();
         } else {
             Y_DEBUG_ABORT_UNLESS(collection.Id == pageCollectionId);
-            Y_ENSURE(collection.PageMap.size() == pageCollection.Total(),
-                "Page collection " << pageCollectionId
-                << " changed number of pages from " << collection.PageMap.size()
-                << " to " << pageCollection.Total() << " by " << owner);
+            Y_ENSURE(
+                collection.PageMap.size() == pageCollection->Total(),
+                "Page collection "
+                    << pageCollectionId
+                    << " changed number of pages from "
+                    << collection.PageMap.size()
+                    << " to "
+                    << pageCollection->Total()
+                    << " by "
+                    << owner);
         }
         return collection;
     }
 
-    void TryDropExpiredCollection(TCollection& collection) {
-        // Drop unnecessary collections from memory
-        if (!collection.Owners &&
-            !collection.PendingRequests &&
-            collection.PageMap.used() == 0)
-        {
-            Y_DEBUG_ABORT_UNLESS(collection.InMemoryOwners.empty());
-            auto pageCollectionId = collection.Id;
-            LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Drop expired page collection " << pageCollectionId);
-            Collections.erase(pageCollectionId);
-            Counters.PageCollections->Dec();
+    void SetDescriptor(
+        TCollection& collection,
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> descriptor) {
+        Y_ENSURE(!descriptor || descriptor->Label() == collection.Id);
+        const ui64 oldBytes =
+            collection.Descriptor ? collection.Descriptor->GetMetadataMemoryUsage() : 0;
+        const ui64 newBytes = descriptor ? descriptor->GetMetadataMemoryUsage() : 0;
+        if (const auto* blobs = GetGlobsDescriptor(collection)) {
+            if (auto* source = Collections.FindPtr(blobs->Origin->CollectionId)) {
+                const auto pageId = blobs->Origin->PageId;
+                if (auto* page = source->PageMap[pageId].Get();
+                    page && page->BodyAccountedAsMetadata) {
+                    SetGlobsBodyAccountedAsMetadata(*page, false);
+                }
+                source->GlobsPageId = Max<TPageId>();
+            }
         }
+        Y_ENSURE(StatMetadataBytes >= oldBytes);
+        StatMetadataBytes = StatMetadataBytes - oldBytes + newBytes;
+        const i64 delta = static_cast<i64>(newBytes) - static_cast<i64>(oldBytes);
+        Counters.CollectionMetadataBytes->Add(delta);
+        if (collection.Owners.empty()) {
+            Counters.DetachedCollectionMetadataBytes->Add(delta);
+        }
+        collection.Descriptor = std::move(descriptor);
+    }
+
+    void UpdateDetachedCollectionStats(const TCollection& collection, i64 delta) {
+        const i64 bytes =
+            collection.Descriptor ? collection.Descriptor->GetMetadataMemoryUsage() : 0;
+        Counters.DetachedCollectionMetadataBytes->Add(delta * bytes);
+        Counters.DetachedPageCollections->Add(delta);
+    }
+
+    void TryDropExpiredCollection(TCollection& collection) {
+        if (collection.Owners
+            || collection.PendingRequests
+            || collection.InFlightFetches
+            || collection.PageMap.used()) {
+            return;
+        }
+        Y_DEBUG_ABORT_UNLESS(collection.InMemoryOwners.empty());
+        SetDescriptor(collection, {});
+        UpdateDetachedCollectionStats(collection, -1);
+        const auto pageCollectionId = collection.Id;
+        LOG_DEBUG_S(
+            *TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE,
+            "Drop expired page collection " << pageCollectionId);
+        Collections.erase(pageCollectionId);
+        Counters.PageCollections->Dec();
     }
 
     void Wakeup(TKikimrEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
@@ -1019,9 +1330,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
 
     void BodyProvided(TCollection &collection, TPage *page) {
         AddActivePage(page);
-        auto pendingRequestsIt = collection.PendingRequests.find(page->PageId);
+        CompletePageRequests(collection, page->PageId, [&] {
+            return TSharedPageRef::MakeUsed(page, SharedCachePages->GCList);
+        });
+        Evict(Cache.Insert(page));
+    }
+
+    template <class TMakePageRef>
+    void
+    CompletePageRequests(TCollection& collection, TPageId pageId, const TMakePageRef& makePageRef) {
+        auto pendingRequestsIt = collection.PendingRequests.find(pageId);
         if (pendingRequestsIt == collection.PendingRequests.end()) {
-            Evict(Cache.Insert(page));
             return;
         }
         for (auto &[request, index] : pendingRequestsIt->second) {
@@ -1030,15 +1349,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             }
 
             auto &readyPage = request->ReadyPages[index];
-            Y_ENSURE(readyPage.PageId == page->PageId);
-            readyPage.Page = TSharedPageRef::MakeUsed(page, SharedCachePages->GCList);
+            Y_ENSURE(readyPage.PageId == pageId);
+            readyPage.Page = makePageRef();
 
             if (--request->PendingBlocks == 0) {
                 SendResult(*request);
             }
         }
         collection.PendingRequests.erase(pendingRequestsIt);
-        Evict(Cache.Insert(page));
     }
 
     void SendResult(TRequest &request) {
@@ -1116,6 +1434,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
     }
 
     void SendRequest(TRequest& request, TVector<TPageId>&& pages, ui64 bytes, EBlockIOFetchTypeCookie cookie) {
+        const auto& pageCollection = *request.PageCollection;
+        auto* collection = Collections.FindPtr(pageCollection.Label());
+        Y_ENSURE(collection);
+        TFetchInfo fetchInfo{ .CollectionId = collection->Id };
+        for (auto pageId : pages) {
+            if (pageCollection.Page(pageId).Type == ui32(EPage::Globs)) {
+                fetchInfo.GlobsPage = collection->PageMap[pageId];
+                Y_ENSURE(fetchInfo.GlobsPage);
+            }
+        }
+        ++collection->InFlightFetches;
         AddInFlyPages(pages.size(), bytes);
 
         // fetch cookie -> requested size
@@ -1127,7 +1456,8 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         } else {
             fetch->TraceId = std::move(request.TraceId);            
         }
-        NBlockIO::Start(this, request.Sender, static_cast<ui64>(cookie), fetch);
+        const auto actor = NBlockIO::Start(this, request.Sender, static_cast<ui64>(cookie), fetch);
+        Y_ENSURE(Fetches.emplace(actor, std::move(fetchInfo)).second);
     }
 
     void DropCollection(TCollection &collection, NKikimrProto::EReplyStatus blobStorageError, EBlockIOFetchTypeCookie fetchType) {
@@ -1165,6 +1495,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
                 continue;
             }
 
+            RemoveAlivePage(page);
             page->Collection = nullptr;
             ++droppedPagesCount;
         }
@@ -1185,9 +1516,9 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         }
 
         if (fetchType == EBlockIOFetchTypeCookie::TryKeepInMemoryPreload) {
-            for (const auto& [owner, pageCollection] : collection.InMemoryOwners) {
+            for (const auto& owner : collection.InMemoryOwners) {
                 // InMemoryOwners and Owners will be cleared on TEvUnregister response from tablet
-                NotifyInMemOwnerAboutError(pageCollection, blobStorageError, owner);
+                NotifyInMemOwnerAboutError(collection.Descriptor, blobStorageError, owner);
             }
         }
 
@@ -1210,8 +1541,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         TargetInMemoryBytes -= collection.TotalSize;
         Counters.TargetInMemoryBytes->Set(TargetInMemoryBytes);
 
-        Y_ENSURE(AliveInMemoryBytes >= collection.AliveBytes);
-        AliveInMemoryBytes -= collection.AliveBytes;
+        for (const auto& entry : collection.PageMap) {
+            const auto* page = entry.second.Get();
+            if (page->CacheMode == ECacheMode::TryKeepInMemory) {
+                const auto bytes = TPageTraits::GetSize(page);
+                Y_ENSURE(AliveInMemoryBytes >= bytes);
+                AliveInMemoryBytes -= bytes;
+            }
+        }
         ActualizeCacheSizeLimit();
 
         PendingInMemoryPages.erase(collection.Id);
@@ -1224,13 +1561,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         Evict(Cache.EnsureLimits());
     }
 
-    void TryMoveToTryKeepInMemoryCache(TCollection& collection, TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection, const TActorId& owner) {
+    void TryMoveToTryKeepInMemoryCache(TCollection& collection, const TActorId& owner) {
+        const auto& pageCollection = collection.Descriptor;
         if (collection.InMemoryOwners) {
-            if (collection.InMemoryOwners.emplace(owner, pageCollection).second) {
+            if (collection.InMemoryOwners.insert(owner).second) {
                 // new owner for already in-memory collection
                 TVector<TPage*> loadedPages;
                 for (const auto& kv : collection.PageMap) {
                     auto* page = kv.second.Get();
+                    if (page->CacheMode != ECacheMode::TryKeepInMemory) {
+                        continue;
+                    }
                     switch (page->State) {
                     case PageStateLoaded:
                         loadedPages.push_back(page);
@@ -1253,18 +1594,26 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
             return;
         }
 
-        Y_ENSURE(collection.InMemoryOwners.emplace(owner, pageCollection).second);
+        Y_ENSURE(collection.InMemoryOwners.insert(owner).second);
 
         LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::TABLET_SAUSAGECACHE, "Change mode of page collection " << collection.Id
             << " to " << ECacheMode::TryKeepInMemory);
         TargetInMemoryBytes += collection.TotalSize;
         Counters.TargetInMemoryBytes->Set(TargetInMemoryBytes);
-        AliveInMemoryBytes += collection.AliveBytes;
+        // Reserve capacity for pages that will move before inserting them into their new tier
+        for (const auto& [pageId, page] : collection.PageMap) {
+            if (pageCollection->Page(pageId).Type != ui32(EPage::Globs)) {
+                AliveInMemoryBytes += TPageTraits::GetSize(page.Get());
+            }
+        }
         ActualizeCacheSizeLimit();
 
         TVector<TPage*> loadedPages;
         auto& pagesToLoad = PendingInMemoryPages[collection.Id];
         for (const auto& pageId : xrange(pageCollection->Total())) {
+            if (pageCollection->Page(pageId).Type == ui32(EPage::Globs)) {
+                continue;
+            }
             auto* page = collection.PageMap[pageId].Get();
             if (!page) {
                 pagesToLoad.emplace(pageId);
@@ -1296,17 +1645,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         Evict(Cache.EnsureLimits());
     }
 
-    void TryLoadInMemoryCollections() {
+    void TryLoadInMemoryCollections(bool allowPreloadEviction) {
         if (PendingInMemoryPages.empty()) {
             return;
         }
 
-        ui64 remainBytes = Min(
-            Cache.GetLimit() > GetStatAllBytes() ? Cache.GetLimit() - GetStatAllBytes() : 0,                               // available in cache
-            Config.GetInMemoryInFlyLimit() > InFlyInMemoryBytes ? Config.GetInMemoryInFlyLimit() - InFlyInMemoryBytes : 0  // available in in-fly limit
-        );
-        // A preloaded page is inserted into the tier on arrival, so it must fit or it evicts a partner.
-        remainBytes = Min(remainBytes, InMemoryTierRoomBytes());
+        const ui64 cacheLimit = Cache.GetLimit();
+        const ui64 preloadRoom = GetInMemoryPreloadRoomBytes();
+        ui64 room = Min(cacheLimit - Min(cacheLimit, GetStatAllBytes()), preloadRoom);
 
         while (PendingInMemoryPages) {
             auto it = PendingInMemoryPages.begin();
@@ -1319,10 +1665,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
                 continue;
             }
 
-            // any owner (for reporting BIO stats) and any PageCollection are suitable
-            auto ownersIt = collection->InMemoryOwners.begin();
-            Y_DEBUG_ABORT_UNLESS(ownersIt != collection->InMemoryOwners.end());
-            const auto& [owner, pageCollection] = *ownersIt;
+            // Any in-memory owner can receive BIO statistics
+            Y_ENSURE(collection->InMemoryOwners);
+            const auto& owner = *collection->InMemoryOwners.begin();
+            const auto& pageCollection = collection->Descriptor;
 
             TVector<TPageId> pagesToRequest;
             ui64 pagesToRequestBytes = 0;
@@ -1331,15 +1677,26 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
 
                 auto* page = EnsurePage(*pageCollection, *collection, *pageIdIt, ECacheMode::TryKeepInMemory);
                 if (page->State == PageStateNo) {
-                    if (TPageTraits::GetSize(page) > remainBytes) {
+                    const ui64 pageBytes = TPageTraits::GetSize(page);
+                    if (allowPreloadEviction) {
+                        // Only the first missing page can evict before a preload batch is assembled
+                        allowPreloadEviction = false;
+                        if (pageBytes > room && pageBytes <= preloadRoom) {
+                            EvictCachePages(pageBytes);
+                            room =
+                                Min(cacheLimit - Min(cacheLimit, GetStatAllBytes()), preloadRoom);
+                        }
+                    }
+                    if (pageBytes > room) {
+                        RemoveAlivePage(page);
                         collection->PageMap.erase(page->PageId);
                         break;
                     }
-                    remainBytes -= TPageTraits::GetSize(page);
+                    room -= pageBytes;
                     page->State = PageStateRequestedAsync;
                     pagesToRequest.push_back(*pageIdIt);
                     pagesToRequestBytes += page->Size;
-                    InFlyInMemoryBytes += TPageTraits::GetSize(page);
+                    InFlyInMemoryBytes += pageBytes;
                 }
 
                 pagesToLoad.erase(pageIdIt);
@@ -1462,28 +1819,56 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         ScanRequests.Limit = Config.GetScanQueueInFlyLimit();
     }
 
+    ui64 GetLoadInFlyBodyBytes() const {
+        return StatLoadInFlyBytes - sizeof(TPage) * StatLoadInFlyPages;
+    }
+
     inline ui64 GetStatAllBytes() const {
-        return StatActiveBytes + StatPassiveBytes + StatLoadInFlyBytes;
+        const ui64 pages = StatActiveBytes + StatPassiveBytes + StatLoadInFlyBytes;
+        return pages + Min(StatMetadataBytes, Max<ui64>() - pages);
+    }
+
+    static ui64 GetPageCharge(const TPage* page) {
+        return sizeof(TPage) + (page->BodyAccountedAsMetadata ? 0 : page->Size);
+    }
+
+    void SetGlobsBodyAccountedAsMetadata(TPage& page, bool accountedAsMetadata) {
+        Y_DEBUG_ABORT_UNLESS(page.State == PageStateLoaded || page.State == PageStateEvicted);
+        Y_DEBUG_ABORT_UNLESS(page.BodyAccountedAsMetadata != accountedAsMetadata);
+        const bool active = page.State == PageStateLoaded;
+        auto& bytes = active ? StatActiveBytes : StatPassiveBytes;
+        const auto& counter = active ? Counters.ActiveBytes : Counters.PassiveBytes;
+        if (accountedAsMetadata) {
+            Y_ENSURE(bytes >= page.Size);
+            bytes -= page.Size;
+            counter->Sub(page.Size);
+        } else {
+            bytes += page.Size;
+            counter->Add(page.Size);
+        }
+        page.BodyAccountedAsMetadata = accountedAsMetadata;
     }
 
     inline void AddActivePage(const TPage* page) {
-        auto pageSize = TPageTraits::GetSize(page);
-        StatActiveBytes += pageSize;
+        const auto bytes = GetPageCharge(page);
+        StatActiveBytes += bytes;
         Counters.ActivePages->Inc();
-        Counters.ActiveBytes->Add(pageSize);
+        Counters.ActiveBytes->Add(bytes);
         if (page->CacheMode == ECacheMode::TryKeepInMemory) {
+            const auto pageSize = TPageTraits::GetSize(page);
             ActiveInMemoryBytes += pageSize;
             Counters.ActiveInMemoryBytes->Add(pageSize);
         }
     }
 
     inline void RemoveActivePage(const TPage* page) {
-        auto pageSize = TPageTraits::GetSize(page);
-        Y_DEBUG_ABORT_UNLESS(StatActiveBytes >= pageSize);
-        StatActiveBytes -= pageSize;
+        const auto bytes = GetPageCharge(page);
+        Y_DEBUG_ABORT_UNLESS(StatActiveBytes >= bytes);
+        StatActiveBytes -= bytes;
         Counters.ActivePages->Dec();
-        Counters.ActiveBytes->Sub(pageSize);
+        Counters.ActiveBytes->Sub(bytes);
         if (page->CacheMode == ECacheMode::TryKeepInMemory) {
+            const auto pageSize = TPageTraits::GetSize(page);
             Y_DEBUG_ABORT_UNLESS(ActiveInMemoryBytes >= pageSize);
             ActiveInMemoryBytes -= pageSize;
             Counters.ActiveInMemoryBytes->Sub(pageSize);
@@ -1491,14 +1876,14 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
     }
 
     inline void AddPassivePage(const TPage* page) {
-        auto pageSize = TPageTraits::GetSize(page);
+        const auto pageSize = GetPageCharge(page);
         StatPassiveBytes += pageSize;
         Counters.PassivePages->Inc();
         Counters.PassiveBytes->Add(pageSize);
     }
 
     inline void RemovePassivePage(const TPage* page) {
-        auto pageSize = TPageTraits::GetSize(page);
+        const auto pageSize = GetPageCharge(page);
         Y_DEBUG_ABORT_UNLESS(StatPassiveBytes >= pageSize);
         StatPassiveBytes -= pageSize;
         Counters.PassivePages->Dec();
@@ -1508,33 +1893,30 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
     inline void AddInFlyPages(ui64 count, ui64 size) {
         ui64 totalBytes = size + sizeof(TPage) * count;
         StatLoadInFlyBytes += totalBytes;
+        StatLoadInFlyPages += count;
         Counters.LoadInFlyPages->Add(count);
         Counters.LoadInFlyBytes->Add(totalBytes);
     }
 
     inline void RemoveInFlyPages(ui64 count, ui64 size) {
         ui64 totalBytes = size + sizeof(TPage) * count;
-        Y_ENSURE(StatLoadInFlyBytes >= totalBytes);
+        Y_ENSURE(StatLoadInFlyPages >= count);
+        Y_ENSURE(GetLoadInFlyBodyBytes() >= size);
         StatLoadInFlyBytes -= totalBytes;
+        StatLoadInFlyPages -= count;
         Counters.LoadInFlyPages->Sub(count);
         Counters.LoadInFlyBytes->Sub(totalBytes);
     }
 
     inline void AddAlivePage(const TPage* page) {
-        auto pageSize = TPageTraits::GetSize(page);
-        Y_DEBUG_ABORT_UNLESS(page->Collection);
-        page->Collection->AliveBytes += pageSize;
-        if (page->CacheMode == NTable::NPage::ECacheMode::TryKeepInMemory) {
-            AliveInMemoryBytes += pageSize;
+        if (page->CacheMode == ECacheMode::TryKeepInMemory) {
+            AliveInMemoryBytes += TPageTraits::GetSize(page);
         }
     }
 
     inline void RemoveAlivePage(const TPage* page) {
-        auto pageSize = TPageTraits::GetSize(page);
-        Y_DEBUG_ABORT_UNLESS(page->Collection);
-        Y_DEBUG_ABORT_UNLESS(page->Collection->AliveBytes >= pageSize);
-        page->Collection->AliveBytes -= pageSize;
-        if (page->CacheMode == NTable::NPage::ECacheMode::TryKeepInMemory) {
+        if (page->CacheMode == ECacheMode::TryKeepInMemory) {
+            const auto pageSize = TPageTraits::GetSize(page);
             Y_DEBUG_ABORT_UNLESS(AliveInMemoryBytes >= pageSize);
             AliveInMemoryBytes -= pageSize;
         }
@@ -1587,8 +1969,25 @@ public:
             HFunc(NMemory::TEvConsumerLimit, Handle);
         }
 
+        const bool allowPreloadEviction = !LimitDecreaseScheduled;
         DoGC();
-        TryLoadInMemoryCollections();
+        TryLoadInMemoryCollections(allowPreloadEviction);
+
+        Counters.MetadataBytes->Set(StatMetadataBytes);
+        const ui64 usedBytes = GetStatAllBytes();
+        Counters.UsedBytes->Set(usedBytes);
+        if (MemoryConsumer) {
+            MemoryConsumer->SetReport(
+                {
+                    .Used = usedBytes,
+                    .Demand = usedBytes,
+                    .Reclaimable = StatActiveBytes,
+                    .MetadataBytes = StatMetadataBytes,
+                    .ActivePagesReservationPercent = Config.GetActivePagesReservationPercent(),
+                    .LimitCap = Config.HasMemoryLimit() ? Config.GetMemoryLimit() : Max<ui64>(),
+                    .InFlightReadBytes = GetLoadInFlyBodyBytes(),
+                });
+        }
     }
 
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {

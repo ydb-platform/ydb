@@ -39,13 +39,20 @@ namespace NBoot {
         void Start() override
         {
             PageCollections.resize(LargeGlobIds.size());
+            Metadata.resize(LargeGlobIds.size());
 
             for (auto slot: xrange(LargeGlobIds.size())) {
-                if (auto *pageCollection = Back->PageCollections.FindPtr(LargeGlobIds[slot].Lead)) {
-                    PageCollections[slot] = *pageCollection;
-                } else {
-                    LeftMetas += Spawn<TLoadBlobs>(LargeGlobIds[slot], slot);
+                const auto& id = LargeGlobIds[slot];
+                Metadata[slot].LargeGlobId = id;
+                if (auto* cached = Back->PageCollections.FindPtr(id.Lead)) {
+                    const auto* descriptor = dynamic_cast<const NPageCollection::TPageCollection*>(
+                        (*cached)->PageCollection.Get());
+                    if (descriptor && descriptor->LargeGlobId == id) {
+                        PageCollections[slot] = *cached;
+                        continue;
+                    }
                 }
+                LeftMetas += Spawn<TLoadBlobs>(id, slot);
             }
 
             TryLoad();
@@ -58,7 +65,7 @@ namespace NBoot {
             LeftReads -= 1;
 
             if (msg.Status == NKikimrProto::OK) {
-                Loader->Save(std::move(msg.Pages));
+                Loader->Save(msg);
 
                 TryFinalize();
 
@@ -77,14 +84,12 @@ namespace NBoot {
 
             if (Loader) {
                 Y_TABLET_ERROR("Got an unexpected load blobs result");
-            } else if (load->Cookie >= PageCollections.size()) {
+            } else if (load->Cookie >= Metadata.size()) {
                 Y_TABLET_ERROR("Got blobs load step with an invalid cookie");
-            } else if (PageCollections[load->Cookie]) {
+            } else if (PageCollections[load->Cookie] || Metadata[load->Cookie].RawMeta) {
                 Y_TABLET_ERROR("Page collection is already loaded at room " << load->Cookie);
             } else {
-                auto *pack = new NPageCollection::TPageCollection(load->LargeGlobId, load->PlainData());
-
-                PageCollections[load->Cookie] = new TPageCollection(pack);
+                Metadata[load->Cookie].RawMeta = load->PlainData();
             }
 
             TryLoad();
@@ -95,11 +100,14 @@ namespace NBoot {
         {
             if (!LeftMetas) {
                 Loader = new NTable::TLoader(
-                    std::move(PageCollections),
-                    std::move(Legacy),
-                    std::move(Opaque),
-                    std::move(Deltas),
-                    Epoch);
+                    {
+                        .PageCollectionComponents = std::move(Metadata),
+                        .Legacy = std::move(Legacy),
+                        .Opaque = std::move(Opaque),
+                        .Deltas = std::move(Deltas),
+                        .Epoch = Epoch,
+                    },
+                    std::move(PageCollections));
 
                 TryFinalize();
             }
@@ -108,7 +116,8 @@ namespace NBoot {
         void TryFinalize()
         {
             if (!LeftReads) {
-                if (auto fetch = Loader->Run({.PreloadIndex = true, .PreloadData = false})) {
+                if (auto fetch = Loader->Run(
+                        { .PreloadIndex = true, .PreloadData = false, .ShareMetadata = true })) {
                     LeftReads += Logic->LoadPages(this, std::move(fetch));
                 }
             }
@@ -148,7 +157,8 @@ namespace NBoot {
 
         TAutoPtr<NTable::TLoader> Loader;
         TVector<NPageCollection::TLargeGlobId> LargeGlobIds;
-        TVector<TIntrusivePtr<TPrivatePageCache::TPageCollection>> PageCollections;
+        TVector<TIntrusivePtr<TPageCollection>> PageCollections;
+        TVector<NTable::TPageCollectionComponents> Metadata;
         TString Legacy;
         TString Opaque;
         TVector<TString> Deltas;

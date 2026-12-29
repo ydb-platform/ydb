@@ -93,6 +93,10 @@ public:
             return PageMap.erase(pageId);
         }
 
+        void DropStickyPage(TPageId pageId) {
+            StickyPages.erase(pageId);
+        }
+
         void Clear() {
             PageMap.clear();
             StickyPages.clear();

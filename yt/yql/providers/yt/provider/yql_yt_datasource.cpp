@@ -520,8 +520,10 @@ public:
                         inputs.push_back(TPinInfo(read.DataSource().Raw(), nullptr, maybeTable.Cast().Raw(), MakeTableDisplayName(maybeTable.Cast(), false), false));
                     }
                     else {
-                        auto tmpTable = GetOutTable(path.Table());
-                        inputs.push_back(TPinInfo(read.DataSource().Raw(), nullptr, tmpTable.Raw(), MakeTableDisplayName(tmpTable, false), true));
+                        const auto output = path.Table().Cast<TYtOutput>();
+                        const auto tmpTable = GetOutTable(output);
+                        const auto sink = GetOutputOp(output).DataSink();
+                        inputs.push_back(TPinInfo(nullptr, sink.Raw(), tmpTable.Raw(), MakeTableDisplayName(tmpTable, false), true));
                     }
                     if (withLimit && State_->PlanLimits && ++i >= State_->PlanLimits) {
                         break;

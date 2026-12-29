@@ -20,6 +20,8 @@ const THashSet<TString> IdentifierForbiddenTokens = {
     "AUTOMAP", "CALLABLE", "DICT", "ENUM", "FALSE", "FLOW", "LIST", "OPTIONAL",
     "REPEATABLE", "RESOURCE", "SET", "STRUCT", "TAGGED", "TRUE", "TUPLE", "VARIANT"};
 
+const THashSet<TString> IdOrTypeForbiddenTokens = {"AUTOMAP", "FALSE", "REPEATABLE", "TRUE"};
+
 const THashSet<TString> SchemaForbiddenTokens = {
     "ANY", "AUTOMAP", "CALLABLE", "COLUMN", "DICT", "ENUM", "ERASE", "FALSE", "FLOW", "LIST", "OPTIONAL",
     "REPEATABLE", "RESOURCE", "SET", "STREAM", "STRUCT", "TAGGED", "TRUE", "TUPLE", "VARIANT"};
@@ -193,6 +195,37 @@ void ValidateIdentifierTokens(const TString& queryTemplate, const THashSet<TStri
         return makeRequest(TStringBuilder() << '`' << token << '`');
     }, ParsesSql);
     UNIT_ASSERT_VALUES_EQUAL_C(quotedFailed, TVector<TString>{}, queryTemplate);
+}
+
+Y_UNIT_TEST(TokensAsModuleName) {
+    ValidateIdentifierTokens("CREATE MODULE {name} FROM packages WITH (TYPE = 'wasm');", IdOrTypeForbiddenTokens);
+    ValidateIdentifierTokens("CREATE MODULE plato.{name} FROM packages WITH (TYPE = 'wasm');", IdOrTypeForbiddenTokens);
+    ValidateIdentifierTokens("DROP MODULE {name};", IdOrTypeForbiddenTokens);
+    ValidateIdentifierTokens("DROP MODULE plato.{name};", IdOrTypeForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsModuleCluster) {
+    ValidateIdentifierTokens("CREATE MODULE {name}:plato.m FROM packages WITH (TYPE = 'wasm');");
+    ValidateIdentifierTokens("CREATE MODULE {name}.m FROM packages WITH (TYPE = 'wasm');");
+    ValidateIdentifierTokens("CREATE MODULE ${name}.m FROM packages WITH (TYPE = 'wasm');", {"AUTOMAP", "REPEATABLE"});
+    ValidateIdentifierTokens("DROP MODULE {name}:plato.m;");
+    ValidateIdentifierTokens("DROP MODULE {name}.m;");
+    ValidateIdentifierTokens("DROP MODULE ${name}.m;", {"AUTOMAP", "REPEATABLE"});
+}
+
+Y_UNIT_TEST(TokensAsModuleSource) {
+    ValidateIdentifierTokens("CREATE MODULE m FROM {name} WITH (TYPE = 'wasm');", IdOrTypeForbiddenTokens);
+    ValidateIdentifierTokens("CREATE MODULE m FROM {name}.file WITH (TYPE = 'wasm');", IdOrTypeForbiddenTokens);
+    ValidateIdentifierTokens("CREATE MODULE m FROM storage.{name} WITH (TYPE = 'wasm');", IdOrTypeForbiddenTokens);
+}
+
+Y_UNIT_TEST(TokensAsModuleSetting) {
+    ValidateIdentifierTokens("CREATE MODULE m FROM packages WITH ({name} = 'wasm');");
+    ValidateIdentifierTokens("CREATE MODULE m FROM storage.file WITH (TYPE = 'wasm', {name} = 'value',);");
+    auto forbidden = IdentifierForbiddenTokens;
+    forbidden.erase("TRUE"); // table_setting_value also accepts boolean literals.
+    forbidden.erase("FALSE");
+    ValidateIdentifierTokens("CREATE MODULE m FROM packages WITH (option = {name});", forbidden);
 }
 
 Y_UNIT_TEST(TokensAsTopicName) {

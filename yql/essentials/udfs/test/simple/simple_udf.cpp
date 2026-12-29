@@ -5,6 +5,7 @@
 #include <yql/essentials/public/udf/udf_helpers.h>
 #include <yql/essentials/public/udf/udf_value_builder.h>
 
+#include <cstdlib>
 #include <utility>
 
 using namespace NKikimr;
@@ -15,9 +16,7 @@ namespace {
 SIMPLE_UDF(TCrash, ui64(char*)) {
     Y_UNUSED(valueBuilder);
     Y_UNUSED(args);
-    int* ptr = nullptr;
-    *ptr = 1;
-    return TUnboxedValuePod(0);
+    std::abort();
 }
 
 void Throws(const TString& msg) {

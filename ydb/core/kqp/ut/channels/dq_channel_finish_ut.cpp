@@ -16,14 +16,8 @@ struct TEarlyFinishAtHardLimitTest : public TSessionTest {
 
     EDqFillLevel FillLevel() {
         if (Local) {
-            auto& registry = Service0->LocalBufferRegistry;
-            std::lock_guard lock(registry->Mutex);
-            for (auto& [info, weak] : registry->LocalBuffers) {
-                if (auto buffer = weak.lock()) {
-                    return buffer->GetFillLevel();
-                }
-            }
-            return EDqFillLevel::NoLimit;
+            auto buffer = LocalBuffer();
+            return buffer ? buffer->GetFillLevel() : EDqFillLevel::NoLimit;
         }
         auto session = FindNodeState(Service0, Runtime->GetNodeId(1));
         if (!session) {
@@ -62,14 +56,8 @@ struct TEarlyFinishFirstTest : public TSessionTest {
 
     bool EarlyFinished() {
         if (Local) {
-            auto& registry = Service0->LocalBufferRegistry;
-            std::lock_guard lock(registry->Mutex);
-            for (auto& [info, weak] : registry->LocalBuffers) {
-                if (auto buffer = weak.lock()) {
-                    return buffer->EarlyFinished.load();
-                }
-            }
-            return false;
+            auto buffer = LocalBuffer();
+            return buffer && buffer->EarlyFinished.load();
         }
         auto session = FindNodeState(Service0, Runtime->GetNodeId(1));
         if (!session) {
@@ -110,13 +98,9 @@ struct TConsumerLastTest : public TSessionTest {
 
     bool FinishQueued() {
         if (Local) {
-            auto& registry = Service0->LocalBufferRegistry;
-            std::lock_guard lock(registry->Mutex);
-            for (auto& [info, weak] : registry->LocalBuffers) {
-                if (auto buffer = weak.lock()) {
-                    std::lock_guard bufferLock(buffer->Mutex);
-                    return buffer->FinishPushed;
-                }
+            if (auto buffer = LocalBuffer()) {
+                std::lock_guard bufferLock(buffer->Mutex);
+                return !buffer->Queue.empty() && buffer->Queue.back().Finished;
             }
             return false;
         }

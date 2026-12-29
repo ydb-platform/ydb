@@ -3292,10 +3292,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
             TStringBuilder reason;
             reason << "Too many unavailable state storage rings. Restarting rings: 1"
                    << ". Temporarily locked rings (restart cooldown: " << TDuration::Minutes(2) << "): 1";
-            if (mode == MODE_KEEP_AVAILABLE) {
-                reason << ". Disabled rings: 0";
-            }
-            reason << ". Maximum allowed number of unavailable rings for this mode: "
+            reason << ". Disabled rings: 0"
+                   << ". Maximum allowed number of unavailable rings for this mode: "
                    << (mode == MODE_MAX_AVAILABILITY ? 1 : 2)
                    << ". Ring group: 0. Requested ring: " << requestedRing
                    << " (nodes: [" << env.GetNodeId(2 * requestedRing) << ", " << env.GetNodeId(2 * requestedRing + 1)
@@ -3346,11 +3344,46 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                                        MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1), 60000000, "storage"));
         const TString expected = TStringBuilder() << "Too many unavailable state storage rings. Restarting rings: 1"
             << ". Temporarily locked rings (restart cooldown: " << TDuration::Minutes(2) << "): 0"
-            << ". Maximum allowed number of unavailable rings for this mode: 1"
+            << ". Disabled rings: 0. Maximum allowed number of unavailable rings for this mode: 1"
             << ". Ring group: 0. Requested ring: 1 (nodes: [" << env.GetNodeId(1)
             << "]). Unavailable rings: [0 (nodes: [" << env.GetNodeId(0)
             << "], state: Restart by this request)]";
         UNIT_ASSERT_VALUES_EQUAL(denied.GetStatus().GetReason(), expected);
+    }
+
+    Y_UNIT_TEST(StateStorageDisabledRingsAvailability)
+    {
+        auto check = [](ui32 rings, ui32 disabled, TStatus::ECode keepAvailableStatus) {
+            TTestEnvOpts opts(rings, 0);
+            opts.NRings = rings;
+            opts.RingSize = 1;
+            opts.NToSelect = rings;
+            TCmsTestEnv env(opts.WithEnableCmsSmartAvailabilityMode());
+
+            auto info = MakeIntrusive<TStateStorageInfo>();
+            info->RingGroups = env.GetStateStorageInfo()->RingGroups;
+            for (ui32 i = 0; i < disabled; ++i) {
+                info->RingGroups[0].Rings[i].IsDisabled = true;
+            }
+            auto observer = env.AddObserver<TEvStateStorage::TEvListStateStorageResult>([&](auto& ev) {
+                ev->Get()->Info = info;
+            });
+            env.RestartCms();
+            env.AdvanceCurrentTime(TDuration::Minutes(3));
+
+            for (auto mode : {MODE_MAX_AVAILABILITY, MODE_KEEP_AVAILABLE, MODE_SMART_AVAILABILITY}) {
+                const auto expected = mode == MODE_MAX_AVAILABILITY ? TStatus::DISALLOW_TEMP : keepAvailableStatus;
+                const auto response = env.CheckPermissionRequest("user", false, true, false, true, mode, expected,
+                    MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(disabled), 60000000, "storage"));
+                if (expected == TStatus::DISALLOW_TEMP) {
+                    UNIT_ASSERT_STRING_CONTAINS(response.GetStatus().GetReason(), TStringBuilder() << ". Disabled rings: " << disabled);
+                }
+            }
+        };
+
+        check(3, 1, TStatus::DISALLOW_TEMP);
+        check(5, 2, TStatus::DISALLOW_TEMP);
+        check(5, 1, TStatus::ALLOW);
     }
 
     Y_UNIT_TEST(StateStorageDisabledRingsDiagnostics)

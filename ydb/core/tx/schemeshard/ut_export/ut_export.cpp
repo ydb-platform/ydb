@@ -2922,6 +2922,26 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
     Y_UNIT_TEST(CompletionMarkerTableAccessDenied) { CompletionMarkerUploadFailure(false, false, 1, false); }
     Y_UNIT_TEST(CompletionMarkerOperationAccessDenied) { CompletionMarkerUploadFailure(true, false, 1, false); }
 
+    Y_UNIT_TEST(SuccessfulExportCleanupAfterDirectoryWasRemoved) {
+        Env();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(Runtime(), [](auto& ev) {
+            const auto& tx = ev->Get()->Record.GetTransaction(0);
+            return tx.GetInternal() && tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir;
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("export directory cleanup", [&] { return !drops.empty(); });
+        UNIT_ASSERT(drops.front()->Get()->Record.GetTransaction(0).GetDrop().HasId());
+        drops.Stop().clear();
+        TestRmDir(Runtime(), 102, "/MyRoot", "export-101");
+        Env().TestWaitNotification(Runtime(), 102);
+        TestMkDir(Runtime(), 103, "/MyRoot", "export-101");
+        Env().TestWaitNotification(Runtime(), 103);
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101"), {NLs::PathExist});
+    }
+
     Y_UNIT_TEST(CompletionMarkerCancellation) {
         using namespace NKikimr::NWrappers::NExternalStorage;
         Env();

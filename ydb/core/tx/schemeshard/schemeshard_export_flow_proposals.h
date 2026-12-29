@@ -10,6 +10,8 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+TString ExportDirName(ui64 exportId);
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -48,7 +50,7 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
     TTxId backupTxId
 );
 
-TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
+TPath ExportItemPath(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 TTableInfo*
 FindExportBackupPublication(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 TString RestoreExportBackupEncoding(

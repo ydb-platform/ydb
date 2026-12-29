@@ -18,6 +18,7 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -344,6 +345,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // others are always supported
         auto& indexes = *scheme.mutable_indexes();
         NotReplicatedIndexes.clear();
+        CollidingBloomNames.clear();
         for (auto it = indexes.begin(); it != indexes.end();) {
             if (it->type_case() == Ydb::Table::TableIndex::kGlobalAsyncIndex &&
                 !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
@@ -387,7 +389,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             TxBody.SetInternal(true);
             desc = TxBody.MutableCreateIndexedTable()->MutableTableDescription();
             if (!FillIndexDescription(*TxBody.MutableCreateIndexedTable(), scheme,
-                    AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error, RestoreBloomPrefixes)) {
+                    AppData()->FeatureFlags.GetEnableCompactFulltextIndex(), status, error,
+                    RestoreBloomPrefixes ? EIndexDescriptionFilter::SkipLocalBloom : EIndexDescriptionFilter::All)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
             }
         } else {
@@ -405,7 +408,23 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         FillReplicationConfig(*desc->MutableReplicationConfig());
 
         if (scheme.indexes_size()) {
+            THashSet<ui32> bloomPrefixes;
             for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
+                // A source index and a changefeed can share a name only for a synthetic Bloom index.
+                if (!InitialScan && !Switchover && Kind == TReplication::ETargetKind::Table
+                        && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter
+                        && IsGeneratedBloomIndexName(index.GetName(), index.KeyColumnNamesSize())
+                        && std::any_of(source.changefeeds().begin(), source.changefeeds().end(),
+                            [&](const auto& feed) { return feed.name() == index.GetName(); })) {
+                    CollidingBloomNames.insert(index.GetName());
+                }
+                // Older SchemeShards need both representations in the create request.
+                if ((InitialScan || CreatePlaceholder) && Kind == TReplication::ETargetKind::Table
+                        && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                    if (!ApplyBloomFilterIndex(*desc, index, bloomPrefixes, error)) {
+                        return Error(NKikimrScheme::StatusSchemeError, error);
+                    }
+                }
                 // Local indexes live inside the table and have no impl tables to replicate.
                 // Async indexes are maintained by the destination's own change exchange.
                 // Other index tables have independent replication targets.
@@ -618,6 +637,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(record.GetStatus(), record.GetReason());
         case NKikimrScheme::StatusAlreadyExists:
             return DescribeDstPath();
+        case NKikimrScheme::StatusInvalidParameter:
+            // During a rolling upgrade the old SchemeShard rejects this combination.
+            // Retry the same create after upgrade without losing the explicit full-key setting.
+            if (!RestoreBloomPrefixes && (InitialScan || CreatePlaceholder) && TxBody.HasCreateIndexedTable()
+                    && record.GetReason() == "Cannot disable KEY_BLOOM_FILTER and add bloom filter prefixes in the same operation") {
+                return Retry();
+            }
+            return Error(record.GetStatus(), record.GetReason());
         case NKikimrScheme::StatusPreconditionFailed:
         case NKikimrScheme::StatusPathDoesNotExist:
             if (AttachTx.HasOperationType()) {
@@ -1087,6 +1114,22 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         for (const auto& index : indexedDesc->GetIndexDescription()) {
             auto it = indexes.find(index.GetName());
+            if (it == indexes.end() && IsImported(got) && CollidingBloomNames.contains(index.GetName())
+                    && std::any_of(got.GetCdcStreams().begin(), got.GetCdcStreams().end(),
+                        [&](const auto& stream) { return stream.GetName() == index.GetName(); })) {
+                // Import renamed the synthetic index to make room for the restored stream.
+                THashSet<TString> usedNames;
+                for (const auto& other : indexedDesc->GetIndexDescription()) {
+                    usedNames.insert(other.GetName());
+                }
+                for (const auto& seq : got.GetSequences()) {
+                    usedNames.insert(seq.GetName());
+                }
+                for (const auto& stream : got.GetCdcStreams()) {
+                    usedNames.insert(stream.GetName());
+                }
+                it = indexes.find(GenerateBloomIndexName(index.KeyColumnNamesSize(), usedNames));
+            }
             if (it == indexes.end()) {
                 error = TStringBuilder() << "Cannot find index"
                     << ": name: " << index.GetName();
@@ -1135,6 +1178,32 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                         << ", position: " << i
                         << ", expected: " << index.GetDataColumnNames(i)
                         << ", got: " << it->second->GetDataColumnNames(i);
+                    return false;
+                }
+            }
+
+            if (Kind == TReplication::ETargetKind::Table && index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                const double expected = NTable::GetBloomFilterFpp(index.GetBloomFilterDescription());
+                const double actual = NTable::GetBloomFilterFpp(it->second->GetBloomFilterDescription());
+                if (expected != actual) {
+                    error = TStringBuilder() << "Bloom filter probability mismatch: name: " << index.GetName()
+                        << ", expected: " << expected << ", got: " << actual;
+                    return false;
+                }
+
+                // Older destinations can have the named object without a filter in DataShard.
+                const auto& prefixes = got.GetPartitionConfig().GetByKeyFilterPrefixes();
+                // Import replaces the placeholder. Older controllers created it with only the named object.
+                if (CreatePlaceholder && prefixes.empty()
+                        && got.GetReplicationConfig().GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT) {
+                    continue;
+                }
+                if (std::none_of(prefixes.begin(), prefixes.end(), [&](const auto& prefix) {
+                    return prefix.GetPrefixLength() == index.KeyColumnNamesSize()
+                        && NTable::GetBloomFilterFpp(prefix) == expected;
+                })) {
+                    error = TStringBuilder() << "Missing or incompatible physical Bloom filter: name: " << index.GetName()
+                        << ", prefix length: " << index.KeyColumnNamesSize() << ", expected probability: " << expected;
                     return false;
                 }
             }
@@ -1586,6 +1655,7 @@ private:
     const TString Database;
     TString Owner;
     TVector<TNotReplicatedObject> NotReplicatedIndexes;
+    THashSet<TString> CollidingBloomNames;
     TTableProfiles TableProfiles;
     NKikimrSchemeOp::TModifyScheme TxBody;
     NKikimrSchemeOp::TModifyScheme AttachTx;

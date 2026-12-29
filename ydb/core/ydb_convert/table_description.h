@@ -22,6 +22,7 @@ namespace NKikimrSchemeOp {
     class TCdcStreamDescription;
     class TColumnDescription;
     class TColumnTableDescription;
+    class TIndexCreationConfig;
     class TIndexDescription;
     class TIndexedTableCreationConfig;
     class TModifyScheme;
@@ -173,6 +174,9 @@ void FillTableBoundary(Ydb::Table::DescribeTableResult& out,
 void FillTableBoundary(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in, const NKikimrMiniKQL::TType& splitKeyType);
 
+bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength);
+TString GenerateBloomIndexName(ui32 prefixLength, THashSet<TString>& usedNames);
+
 // out
 // DescribeTableIndex may omit impl tables while an index is being rebuilt.
 bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error = nullptr);
@@ -181,10 +185,16 @@ void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
     const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
-// in
+
+enum class EIndexDescriptionFilter {
+    All,
+    SkipLocalBloom,
+    OnlyLocalBloom,
+};
+
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
-    bool physicalBloomOnly = false);
+    EIndexDescriptionFilter filter = EIndexDescriptionFilter::All);
 
 // out
 void FillMultiColumnStatisticsDescription(Ydb::Table::DescribeTableResult& out,
@@ -279,6 +289,9 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
     Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false,
     const NKikimrSchemeOp::TTableDescription* validatedColumnSchema = nullptr);
+// Validate a row-table Bloom index and ensure its physical prefix has the same settings.
+bool ApplyBloomFilterIndex(NKikimrSchemeOp::TTableDescription& table,
+    NKikimrSchemeOp::TIndexCreationConfig& index, THashSet<ui32>& bloomPrefixes, TString& error);
 // Restore physical Bloom prefixes from a row-table snapshot without creating index objects.
 void RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TTableDescription& out,
     const Ydb::Table::CreateTableRequest& in);

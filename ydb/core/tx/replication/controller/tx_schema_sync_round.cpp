@@ -932,8 +932,14 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
         const TStringBuf prefix = legacy && legacy->GetKind() == kind
             ? notAdopted : TStringBuf("Not replicated");
-        TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.SrcPath, .SrcIdentity = entry.SrcIdentity,
-            .State = ESchemaObjectState::Blocked, .Issue = TStringBuilder() << prefix << ": " << entry.Reason, .Kind = kind};
+        TSchemaObject object{
+            .Id = state.NextObjectId++,
+            .SrcPath = entry.SrcPath,
+            .SrcIdentity = entry.SrcIdentity,
+            .State = ESchemaObjectState::Blocked,
+            .Issue = TStringBuilder() << prefix << ": " << entry.Reason,
+            .Kind = kind,
+        };
         PersistSchemaObject(db, rid, object);
         kept.emplace(object.Id, std::move(object));
     }

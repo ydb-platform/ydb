@@ -6702,31 +6702,65 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         for (size_t i = 0; i < 17; ++i) {
             directory += "/missing";
         }
-        const auto parentPath = SplitPath("/Root/" + directory);
         auto request = MakeRpcCreateTable(directory + "/NewTable");
         AddRpcDefaultColumn(request, "v", DefaultExpr);
         const auto tablePath = request.path();
-
-        using TEntry = NSchemeCache::TSchemeCacheNavigate::TEntry;
-        TActorId preparation;
-        TVector<size_t> batchSizes;
-        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
-            const auto& entries = ev->Get()->Request->ResultSet;
-            if (!preparation && AnyOf(entries, [&](const auto& entry) { return entry.Path == parentPath; })) {
-                preparation = ev->Sender;
-            }
-            if (preparation && ev->Sender == preparation && !entries.empty()
-                && entries.front().RequestType == TEntry::ERequestType::ByPath) {
-                batchSizes.push_back(entries.size());
-            }
-        });
 
         auto future = NRpcService::DoLocalRpc<TCreateTableRpc>(std::move(request), {}, Nothing(), runtime.GetActorSystem(0));
         const auto operation = runtime.WaitFuture(future, TableRpcWait).operation();
 
         CheckRpcStatus(operation, StatusIds::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(batchSizes, (TVector<size_t>{8, 8, 3}));
         AssertFromExpression(fixture.ColumnDesc(tablePath, "v"), DefaultExpr);
+    }
+
+    Y_UNIT_TEST_TWIN(CreateExpressionTableWithOverDepthPath, WithRootHeader) {
+        TTableRpcFixture fixture;
+        auto& runtime = fixture.Runtime();
+        runtime.GetAppData(0).FeatureFlags.SetEnableDefaultFromExpression(false);
+        constexpr size_t depth = 1024;
+        TString directory;
+        for (size_t i = 1; i < depth; ++i) {
+            directory += "missing/";
+        }
+        auto request = MakeRpcCreateTable(directory + "T");
+        AddRpcDefaultColumn(request, "v", DefaultExpr);
+
+        struct TLookups {
+            size_t Batches = 0;
+            size_t Prefixes = 0;
+            size_t Components = 0;
+        };
+        THashMap<TActorId, TLookups> lookups;
+        auto navigate = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+            auto& stats = lookups[ev->Sender];
+            for (const auto& entry : ev->Get()->Request->ResultSet) {
+                if (!entry.Path.empty()) {
+                    ++stats.Prefixes;
+                    stats.Components += entry.Path.size();
+                }
+            }
+            ++stats.Batches;
+        });
+        TActorId preparation;
+        auto prepared = runtime.AddObserver<NGRpcService::TEvTableExpressionsPrepared>([&](const auto& ev) {
+            preparation = ev->Sender;
+        });
+        size_t validations = 0;
+        auto validation = runtime.AddObserver<TValidationRequest>([&](const auto&) { ++validations; });
+
+        const TString database = WithRootHeader ? "/Root" : "";
+        auto future = NRpcService::DoLocalRpc<TCreateTableRpc>(std::move(request), database, Nothing(), runtime.GetActorSystem(0));
+        const auto operation = runtime.WaitFuture(future, TableRpcWait).operation();
+
+        UNIT_ASSERT(preparation);
+        const auto& stats = lookups.at(preparation);
+        // Four rounds of at most eight probes, plus the final database lookup by id.
+        UNIT_ASSERT_LE(stats.Batches, 5u);
+        UNIT_ASSERT_LE(stats.Prefixes, 32u);
+        UNIT_ASSERT_LE(stats.Components, 8 * depth);
+        UNIT_ASSERT_VALUES_EQUAL(validations, 0u);
+        CheckRpcStatus(operation, StatusIds::SCHEME_ERROR);
+        CheckTableRpcIssue(operation, "path depth limit exceeded");
     }
 
     using TTableServiceStub = Ydb::Table::V1::TableService::Stub;
@@ -6878,7 +6912,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         CheckRpcStatus(rejected, StatusIds::BAD_REQUEST);
         CheckTableRpcIssue(rejected, "DEFAULT expressions are disabled");
 
-        auto create = MakeRpcCreateTable("Tenant/NewDirectory/NewTable");
+        // The tenant lies between two probes in the first directory lookup.
+        auto create = MakeRpcCreateTable("Tenant/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/NewTable");
         AddRpcDefaultColumn(create, "v", DefaultExpr);
 
         const auto operation = fixture.Call(&TTableServiceStub::CreateTable, create);

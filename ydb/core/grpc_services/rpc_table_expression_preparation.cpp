@@ -14,6 +14,7 @@
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/string/builder.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
 
@@ -183,10 +184,11 @@ private:
     void StartCreateDirectoryLookup() {
         const auto& scheme = ModifyScheme();
         // The proposal stores the table name relative to the working directory.
-        CreateDirectoryPath = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
-        if (!CreateDirectoryPath.empty()) {
-            CreateDirectoryPath.pop_back();
+        CreateTablePath = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
+        if (CreateTablePath.size() < 2) {
+            return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
         }
+        MaxDirectoryDepth = CreateTablePath.size() - 1;
         RequestCreateDirectoryBatch();
     }
 
@@ -194,21 +196,21 @@ private:
         if (TActivationContext::Now() >= Deadline) {
             return HandleTimeout();
         }
-        if (CreateDirectoryPath.empty()) {
-            return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
-        }
 
+        // Probe both ends and evenly spaced prefixes in between. Each batch narrows
+        // the search to the gap between an existing directory and a missing one.
         constexpr size_t BatchSize = 8;
-        const size_t count = Min(BatchSize, CreateDirectoryPath.size());
+        const size_t span = MaxDirectoryDepth - MinDirectoryDepth;
+        const size_t count = Min(BatchSize, span + 1);
         auto navigate = MakeHolder<TNavigate>();
         navigate->ResultSet.reserve(count);
         for (size_t i = 0; i < count; ++i) {
+            const size_t depth = count == 1 ? MaxDirectoryDepth : MaxDirectoryDepth - i * span / (count - 1);
             auto& entry = navigate->ResultSet.emplace_back();
-            entry.Path = CreateDirectoryPath;
+            entry.Path.assign(CreateTablePath.begin(), CreateTablePath.begin() + depth);
             entry.Operation = TNavigate::OpPath;
             entry.RedirectRequired = false;
             entry.SyncVersion = true;
-            CreateDirectoryPath.pop_back();
         }
 
         SendSchemaLookup(std::move(navigate), ESchemaLookup::CreateDirectory);
@@ -251,12 +253,17 @@ private:
     }
 
     void HandleCreateDirectory(const TVector<TNavigate::TEntry>& entries) {
-        // TxProxy can create missing directories along the requested table path.
+        // TxProxy creates the missing suffix below the deepest existing directory.
         for (const auto& entry : entries) {
             switch (entry.Status) {
                 case TNavigate::EStatus::Ok:
-                    return RequestValidationDatabase(entry, ESchemaLookup::CreateDirectory);
+                    if (entry.Path.size() == MaxDirectoryDepth) {
+                        return RequestValidationDatabase(entry, ESchemaLookup::CreateDirectory);
+                    }
+                    MinDirectoryDepth = entry.Path.size();
+                    return RequestCreateDirectoryBatch();
                 case TNavigate::EStatus::PathErrorUnknown:
+                    MaxDirectoryDepth = entry.Path.size() - 1;
                     continue;
                 case TNavigate::EStatus::LookupError:
                 case TNavigate::EStatus::RedirectLookupError:
@@ -266,7 +273,10 @@ private:
                     return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
             }
         }
-        RequestCreateDirectoryBatch();
+        if (MinDirectoryDepth > 1) {
+            return Finish(StatusIds::UNAVAILABLE, "Table directory changed during column expression validation");
+        }
+        Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
     }
 
     void HandleValidationDatabase(const TNavigate::TEntry& entry) {
@@ -274,6 +284,15 @@ private:
             LogSchemaLookupFailure(ESchemaLookup::ValidationDatabase, entry.Status,
                 entry.Status == TNavigate::EStatus::Ok ? "Missing database path" : "Lookup error");
             return Finish(StatusIds::UNAVAILABLE, "Cannot resolve the database for column expression validation");
+        }
+        if (!IsAlterTable() && entry.DomainDescription && entry.Path.size() < CreateTablePath.size()) {
+            const auto& limits = entry.DomainDescription->Description.GetSchemeLimits();
+            // SchemeShard counts the root of the database as one path element.
+            const size_t depth = 1 + CreateTablePath.size() - entry.Path.size();
+            if (limits.HasMaxDepth() && depth > limits.GetMaxDepth()) {
+                return Finish(StatusIds::SCHEME_ERROR, TStringBuilder() << "Table path depth limit exceeded, limit: "
+                    << limits.GetMaxDepth() << ", depth: " << depth);
+            }
         }
         Database = NKikimr::CanonizePath(entry.Path);
         StartValidation();
@@ -427,7 +446,9 @@ private:
     const TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
     const TInstant Deadline;
     TString Database;
-    TVector<TString> CreateDirectoryPath;
+    TVector<TString> CreateTablePath;
+    size_t MinDirectoryDepth = 1;
+    size_t MaxDirectoryDepth = 0;
     TValidationClient Validation;
     ui64 ValidationCookie = 0;
     bool RetriedViaBoard = false;

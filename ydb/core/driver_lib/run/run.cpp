@@ -1639,10 +1639,6 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
     }
     AppData->DataShardExportFactory = ModuleFactories ? ModuleFactories->DataShardExportFactory.get() : nullptr;
     AppData->SqsEventsWriterFactory = ModuleFactories ? ModuleFactories->SqsEventsWriterFactory.get() : nullptr;
-    if (ModuleFactories && !ModuleFactories->PersQueueMirrorReaderFactory && runConfig.AppConfig.GetFeatureFlags().GetEnableInsecureMirrorFactory()) {
-        ModuleFactories->PersQueueMirrorReaderFactory =
-             std::make_shared<NKikimr::NPQ::TPersQueueInsecureMirrorReaderFactory>();
-    }
     AppData->PersQueueMirrorReaderFactory = ModuleFactories ? ModuleFactories->PersQueueMirrorReaderFactory.get() : nullptr;
     AppData->PersQueueGetReadSessionsInfoWorkerFactory = ModuleFactories ? ModuleFactories->PQReadSessionsInfoWorkerFactory.get() : nullptr;
     AppData->IoContextFactory = ModuleFactories ? ModuleFactories->IoContextFactory.get() : nullptr;
@@ -2142,18 +2138,6 @@ void TKikimrRunner::InitializeActorSystem(
     if (ModuleServiceInitializers) {
         ModuleServiceInitializers->OnActorSystemCreated(ActorSystem.Get());
     }
-
-    if (runConfig.AppConfig.HasPQConfig()) {
-        const auto& pqConfig = runConfig.AppConfig.GetPQConfig();
-        if (pqConfig.GetEnabled() && pqConfig.GetMirrorConfig().GetEnabled()) {
-            if (AppData->PersQueueMirrorReaderFactory) {
-                AppData->PersQueueMirrorReaderFactory->Initialize(
-                    ActorSystem.Get(),
-                    pqConfig.GetMirrorConfig().GetPQLibSettings()
-                );
-            }
-        }
-    }
 }
 
 void TKikimrRunner::RecordEmptyDomainSensor() {
@@ -2244,17 +2228,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     if (serviceMask.EnableSecurityServices) {
         sil->AddServiceInitializer(new TSecurityServicesInitializer(runConfig, ModuleFactories));
     }
-    if (serviceMask.EnablePersQueueClusterTracker) {
-        sil->AddServiceInitializer(new TPersQueueClusterTrackerInitializer(runConfig));
-    }
-
-    sil->AddServiceInitializer(new TWriteSessionsQuoterInitializer(runConfig));
-    sil->AddServiceInitializer(new TTopicDeferredPublishRegistryInitializer(runConfig));
-
-    if (serviceMask.EnablePersQueueDirectReadCache) {
-        sil->AddServiceInitializer(new TPersQueueDirectReadCacheInitializer(runConfig));
-    }
-
     if (serviceMask.EnableIcNodeCacheService) {
         sil->AddServiceInitializer(new TIcNodeCacheServiceInitializer(runConfig));
     }
@@ -2298,9 +2271,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     }
     if (serviceMask.EnableFailureInjectionService) {
         sil->AddServiceInitializer(new TFailureInjectionInitializer(runConfig));
-    }
-    if (serviceMask.EnablePersQueueL2Cache) {
-        sil->AddServiceInitializer(new TPersQueueL2CacheInitializer(runConfig));
     }
     if (serviceMask.EnableNetClassifier) {
         sil->AddServiceInitializer(new TNetClassifierInitializer(runConfig));

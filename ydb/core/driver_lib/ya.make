@@ -7,6 +7,7 @@ RECURSE(
     http_proxy
     kqp
     long_tx_service
+    persqueue
     run
     service_initializer
     udf_store

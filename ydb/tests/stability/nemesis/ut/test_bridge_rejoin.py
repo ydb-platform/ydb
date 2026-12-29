@@ -2,9 +2,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import requests
 
 from ydb.tests.stability.nemesis.internal.agent.nemesis.runner import NemesisManager
 from ydb.tests.stability.nemesis.internal.nemesis.runners import bridge_pile as bridge
+from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.runtime_topology import bridge_ready
 
 
 @pytest.mark.parametrize("reply", [False, TimeoutError("deadline exceeded")])
@@ -43,3 +45,65 @@ def test_one_sided_rejoin_is_still_pending(monkeypatch):
     views[1].per_pile_state[0].state = bridge.PileState.NOT_SYNCHRONIZED
     runner._finish_rejoin()
     assert runner._pending_rejoin is None
+
+
+def cluster_view(version):
+    info = {"Piles": [
+        {"Name": "r1", "State": "PRIMARY", "GroupStatuses": {"FULL": 3}},
+        {"Name": "r2", "State": "SYNCHRONIZED", "GroupStatuses": {"FULL": 3}},
+    ]}
+    if version != 8:
+        info.update(BridgeDatabasesComplete=True, BridgeDatabases="3",
+                    DatabaseCountsBySyncStatus={"SYNCED": "2", "NOT_REQUIRED": "1", "SYNCING": "0"})
+    return {"Version": version, "NodesTotal": 6, "NodesAlive": 6, "BridgeInfo": info}
+
+
+def check_views(*views):
+    nodes = {i: SimpleNamespace(bridge_pile_id=i // 2, viewer_url=f"http://n{i}") for i in range(4)}
+    get = Mock(side_effect=[v if isinstance(v, Exception) else Mock(json=Mock(return_value=v)) for v in views])
+    ready = bridge_ready(SimpleNamespace(nodes=nodes), {0: "r1", 1: "r2"}, None, get=get)
+    return ready, [call.args[0] for call in get.call_args_list]
+
+
+@pytest.mark.parametrize("version", [8, 12])
+def test_bridge_requires_both_piles_to_agree(version):
+    view = cluster_view(version)
+    assert check_views(view, view)[0]
+    other = cluster_view(version)
+    other["BridgeInfo"]["Piles"][1]["State"] = "NOT_SYNCHRONIZED"
+    assert not check_views(view, other)[0]
+    other["BridgeInfo"]["Piles"][1]["State"] = "PRIMARY"
+    other["BridgeInfo"]["Piles"][0]["State"] = "SYNCHRONIZED"
+    assert not check_views(view, other)[0]
+    assert not check_views(view, dict(view, NodesAlive=5))[0]
+
+
+@pytest.mark.parametrize("statuses", [{}, {"FULL": 0}, {"FULL": 2}, {"FULL": 2, "PARTIAL": 1}])
+def test_legacy_bridge_requires_complete_matching_storage(statuses):
+    other = cluster_view(8)
+    other["BridgeInfo"]["Piles"][1]["GroupStatuses"] = statuses
+    assert not check_views(cluster_view(8), other)[0]
+
+
+def test_bridge_never_downgrades_incomplete_or_mixed_views():
+    legacy = cluster_view(8)
+    modern = cluster_view(12)
+    assert not check_views(legacy, modern)[0]
+    for version in (None, 12):
+        assert not check_views(dict(legacy, Version=version))[0]
+    legacy["BridgeInfo"]["BridgeDatabasesComplete"] = False
+    assert not check_views(legacy)[0]
+    modern["BridgeInfo"]["DatabaseCountsBySyncStatus"]["SYNCING"] = "1"
+    assert not check_views(modern)[0]
+    modern["BridgeInfo"].pop("BridgeDatabasesComplete")
+    assert not check_views(modern)[0]
+
+
+@pytest.mark.parametrize("missing", [requests.ReadTimeout(), {"NodesTotal": 6}, {"NodesAlive": 6}])
+def test_bridge_retries_only_missing_data_within_pile(missing):
+    view = cluster_view(12)
+    ready, urls = check_views(missing, view, view)
+    assert ready and urls == [f"http://n{i}/viewer/cluster" for i in range(3)]
+    assert not check_views(missing, missing)[0]
+    ready, urls = check_views(dict(view, NodesAlive=5), view, view)
+    assert not ready and len(urls) == 1

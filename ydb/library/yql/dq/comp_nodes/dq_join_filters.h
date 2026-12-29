@@ -1,15 +1,20 @@
 #pragma once
 
+#include <ydb/library/yql/dq/comp_nodes/hash_join_utils/block_layout_converter.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/join_defs.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/scalar_layout_converter.h>
 
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
+#include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 
+#include <arrow/scalar.h>
+
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace NKikimr::NMiniKQL {
@@ -18,9 +23,14 @@ struct TJoinFilters {
     TSides<TComputationExternalNodePtrVector> Args;
     TSides<IComputationNode*> OneSide{};
     IComputationNode* BothSides = nullptr;
+    IComputationExternalNode* BlockLenArg = nullptr;
 
     explicit operator bool() const {
         return OneSide.Probe || OneSide.Build || BothSides;
+    }
+
+    bool IsBlock() const {
+        return BlockLenArg != nullptr;
     }
 
     void SwapSides() {
@@ -41,18 +51,25 @@ struct TJoinFilters {
         if (BothSides) {
             dependsOn(BothSides);
         }
+        if (BlockLenArg) {
+            own(BlockLenArg);
+        }
     }
 };
 
 inline constexpr ui32 JoinFilterInputs = 5;
+inline constexpr ui32 BlockJoinFilterInputs = 6;
+inline constexpr ui32 BlockFilterBatchSize = 1024;
 
 inline TJoinFilters ParseJoinFilters(const TComputationNodeFactoryContext& ctx, TCallable& callable, ui32 firstInput) {
-    if (callable.GetInputsCount() == firstInput) {
+    const ui32 inputs = callable.GetInputsCount();
+    if (inputs == firstInput) {
         return {};
     }
-    MKQL_ENSURE(callable.GetInputsCount() == firstInput + JoinFilterInputs,
-                "Expected " << firstInput << " or " << firstInput + JoinFilterInputs << " args, got "
-                            << callable.GetInputsCount());
+    const bool isBlock = inputs == firstInput + BlockJoinFilterInputs;
+    MKQL_ENSURE(inputs == firstInput + JoinFilterInputs || isBlock,
+                "Expected " << firstInput << ", " << firstInput + JoinFilterInputs << " or "
+                            << firstInput + BlockJoinFilterInputs << " args, got " << inputs);
 
     const auto locateArgs = [&](ui32 input, TComputationExternalNodePtrVector& args) {
         const auto* tuple = AS_VALUE(TTupleLiteral, callable.GetInput(input));
@@ -79,6 +96,12 @@ inline TJoinFilters ParseJoinFilters(const TComputationNodeFactoryContext& ctx, 
     filters.OneSide.Probe = locateBody(firstInput + 2);
     filters.OneSide.Build = locateBody(firstInput + 3);
     filters.BothSides = locateBody(firstInput + 4);
+    if (isBlock) {
+        auto* lenArg = dynamic_cast<IComputationExternalNode*>(
+            LocateNode(ctx.NodeLocator, *callable.GetInput(firstInput + 5).GetNode()));
+        MKQL_ENSURE(lenArg, "Expected an external node as a block join filter length argument");
+        filters.BlockLenArg = lenArg;
+    }
     return filters;
 }
 
@@ -88,7 +111,7 @@ class TPackedTuplePairFilter {
                                                            const TSides<TVector<TType*>>& columnTypes,
                                                            const TSides<TVector<ui32>>& keyColumns,
                                                            const TSides<TVector<int>>& columnPermutation) {
-        if (!filters) {
+        if (!filters || filters.IsBlock()) {
             return std::nullopt;
         }
         return TPackedTuplePairFilter(ctx, filters, columnTypes, keyColumns, columnPermutation);
@@ -192,6 +215,151 @@ class TPackedTuplePairFilter {
     TSingleTuple ProbeRow_{};
     bool ProbeChecked_ = false;
     bool ProbePasses_ = false;
+};
+
+struct TBlockFilterPair {
+    TSingleTuple Probe;
+    TSingleTuple Build;
+};
+
+class TBlockPairFilter {
+  public:
+    static std::optional<TBlockPairFilter> TryCreate(TComputationContext& ctx, const TJoinFilters& filters,
+                                                     TSides<IBlockLayoutConverter*> converters,
+                                                     const TSides<TVector<int>>& columnPermutation) {
+        if (!filters || !filters.IsBlock()) {
+            return std::nullopt;
+        }
+        return TBlockPairFilter(ctx, filters, converters, columnPermutation);
+    }
+
+    TBlockPairFilter(TComputationContext& ctx, const TJoinFilters& filters,
+                     TSides<IBlockLayoutConverter*> converters,
+                     const TSides<TVector<int>>& columnPermutation)
+        : Ctx_(&ctx)
+        , Filters_(filters)
+        , Converters_(converters)
+        , Permutations_(columnPermutation)
+    {}
+
+    const TVector<ui8>& EvalBatch(std::span<const TBlockFilterPair> pairs) {
+        const ui32 count = static_cast<ui32>(pairs.size());
+        Mask_.assign(count, 1);
+        if (count == 0) {
+            return Mask_;
+        }
+
+        const auto validationMode = Ctx_->RuntimeSettings.DatumValidation.Get();
+        TSides<bool> bound{.Build = false, .Probe = false};
+        bool lenBound = false;
+
+        const auto ensureBlockLen = [&]() {
+            if (!lenBound) {
+                Filters_.BlockLenArg->SetValue(
+                    *Ctx_, Ctx_->HolderFactory.CreateArrowBlock(arrow::Datum(static_cast<uint64_t>(count)), validationMode));
+                lenBound = true;
+            }
+        };
+
+        const auto ensureSide = [&](ESide side) {
+            if (bound.SelectSide(side)) {
+                return;
+            }
+            bound.SelectSide(side) = true;
+            const auto& args = Filters_.Args.SelectSide(side);
+            if (args.empty()) {
+                return;
+            }
+            IBlockLayoutConverter* converter = Converters_.SelectSide(side);
+            const auto* layout = converter->GetTupleLayout();
+            auto& pack = PackedBatch_.SelectSide(side);
+            pack.Reset();
+            for (const auto& pair : pairs) {
+                pack.AppendTuple(side == ESide::Probe ? pair.Probe : pair.Build, layout);
+            }
+            TVector<arrow::Datum> columns;
+            converter->Unpack(pack, columns);
+            MKQL_ENSURE(args.size() == columns.size(),
+                        "Block join filter takes " << args.size() << " arguments but the "
+                                                   << AsString(side) << " side has " << columns.size() << " columns");
+            const auto& perm = Permutations_.SelectSide(side);
+            if (perm.empty()) {
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    args[i]->SetValue(*Ctx_, Ctx_->HolderFactory.CreateArrowBlock(std::move(columns[i]), validationMode));
+                }
+            } else {
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    args[perm[i]]->SetValue(*Ctx_, Ctx_->HolderFactory.CreateArrowBlock(std::move(columns[i]), validationMode));
+                }
+            }
+        };
+
+        const auto applyBody = [&](IComputationNode* body) -> bool {
+            ensureBlockLen();
+            const NUdf::TUnboxedValue result = body->GetValue(*Ctx_);
+            const arrow::Datum datum = TArrowBlock::From(result).GetDatum();
+            if (datum.is_scalar()) {
+                const auto& scalar = *datum.scalar();
+                const bool pass = scalar.is_valid && static_cast<const arrow::UInt8Scalar&>(scalar).value != 0;
+                if (!pass) {
+                    std::fill(Mask_.begin(), Mask_.end(), 0);
+                    return false;
+                }
+                return true;
+            }
+            const auto& arr = *datum.array();
+            MKQL_ENSURE(static_cast<ui64>(arr.length) == count, "Block join filter result length mismatch");
+            if (arr.GetNullCount() == arr.length) {
+                std::fill(Mask_.begin(), Mask_.end(), 0);
+                return false;
+            }
+            const ui8* values = arr.GetValues<ui8>(1);
+            const ui8* validity = arr.GetNullCount() > 0 && arr.buffers[0] ? arr.buffers[0]->data() : nullptr;
+            bool any = false;
+            if (!validity) {
+                for (ui32 i = 0; i < count; ++i) {
+                    Mask_[i] &= (values[i] != 0);
+                    any |= (Mask_[i] != 0);
+                }
+            } else {
+                const int64_t offset = arr.offset;
+                for (ui32 i = 0; i < count; ++i) {
+                    const int64_t bit = offset + i;
+                    const bool valid = (validity[bit >> 3] >> (bit & 7)) & 1;
+                    Mask_[i] &= (valid && values[i] != 0);
+                    any |= (Mask_[i] != 0);
+                }
+            }
+            return any;
+        };
+
+        if (Filters_.OneSide.Probe) {
+            ensureSide(ESide::Probe);
+            if (!applyBody(Filters_.OneSide.Probe)) {
+                return Mask_;
+            }
+        }
+        if (Filters_.OneSide.Build) {
+            ensureSide(ESide::Build);
+            if (!applyBody(Filters_.OneSide.Build)) {
+                return Mask_;
+            }
+        }
+        if (Filters_.BothSides) {
+            ensureSide(ESide::Probe);
+            ensureSide(ESide::Build);
+            applyBody(Filters_.BothSides);
+        }
+        return Mask_;
+    }
+
+  private:
+    TComputationContext* Ctx_;
+    TJoinFilters Filters_;
+    TSides<IBlockLayoutConverter*> Converters_;
+    TSides<TVector<int>> Permutations_;
+    TSides<TPackResult> PackedBatch_;
+    TVector<ui8> Mask_;
 };
 
 } // namespace NKikimr::NMiniKQL

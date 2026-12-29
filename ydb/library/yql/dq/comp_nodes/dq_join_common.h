@@ -1017,14 +1017,19 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     }
 
     EFetchResult MatchRows(TComputationContext& ctx, auto consume, auto isFull,
-                           TPackedTuplePairFilter* filter = nullptr) {
-        return filter ? MatchRowsImpl<true>(ctx, consume, isFull, filter)
-                      : MatchRowsImpl<false>(ctx, consume, isFull, nullptr);
+                           TPackedTuplePairFilter* filter = nullptr,
+                           TBlockPairFilter* blockFilter = nullptr) {
+        if (blockFilter) {
+            return MatchRowsImpl<false, true>(ctx, consume, isFull, nullptr, blockFilter);
+        }
+        return filter ? MatchRowsImpl<true, false>(ctx, consume, isFull, filter, nullptr)
+                      : MatchRowsImpl<false, false>(ctx, consume, isFull, nullptr, nullptr);
     }
 
-    template <bool HasFilter>
+    template <bool HasFilter, bool HasBlockFilter>
     EFetchResult MatchRowsImpl([[maybe_unused]] TComputationContext& ctx, auto consume, auto isFull,
-                               [[maybe_unused]] TPackedTuplePairFilter* filter) {
+                               [[maybe_unused]] TPackedTuplePairFilter* filter,
+                               [[maybe_unused]] TBlockPairFilter* blockFilter) {
         auto notEnoughMemory = [hasSpiller = !!Spiller_] {
             return hasSpiller && TlsAllocState->IsMemoryYellowZoneEnabled();
         };
@@ -1086,6 +1091,66 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             }
             return true;
         };
+        struct TPendingCandidate {
+            TSingleTuple ProbeRow;
+            TSingleTuple BuildRow;
+            TTable* Table;
+            ui32 ProbeIdx;
+        };
+        struct TPendingProbe {
+            TSingleTuple ProbeRow;
+            bool Matched = false;
+            bool Finished = false;
+            bool EmitFinish = false;
+            bool* ExternalMatched = nullptr;
+            i32 MatchBitIndex = -1;
+        };
+        TVector<TPendingCandidate> pendingCandidates;
+        TVector<TPendingProbe> pendingProbes;
+        TVector<TBlockFilterPair> batchPairs;
+        auto flushBlockBatch = [&](auto&& onMatchBit) {
+            if constexpr (HasBlockFilter) {
+                if (!pendingCandidates.empty()) {
+                    batchPairs.clear();
+                    batchPairs.reserve(pendingCandidates.size());
+                    for (const auto& c : pendingCandidates) {
+                        batchPairs.push_back({.Probe = c.ProbeRow, .Build = c.BuildRow});
+                    }
+                    const auto& mask = blockFilter->EvalBatch(batchPairs);
+                    for (size_t i = 0; i < pendingCandidates.size(); ++i) {
+                        if (!mask[i]) {
+                            continue;
+                        }
+                        const auto& c = pendingCandidates[i];
+                        auto& p = pendingProbes[c.ProbeIdx];
+                        if constexpr (SemiOrOnlyJoin(Join.Kind) && !PreservedRowsInBuildTable()) {
+                            p.Matched = true;
+                        } else {
+                            p.Matched = true;
+                            c.Table->MarkUsed(c.BuildRow);
+                            if constexpr (Join.Kind == EJoinKind::Inner || Join.Kind == EJoinKind::Left ||
+                                          Join.Kind == EJoinKind::Full || Join.Kind == EJoinKind::Cross) {
+                                consume(TSides<TSingleTuple>{.Build = c.BuildRow, .Probe = c.ProbeRow});
+                            }
+                        }
+                    }
+                    pendingCandidates.clear();
+                }
+                for (auto& p : pendingProbes) {
+                    if (p.ExternalMatched) {
+                        *p.ExternalMatched = p.Matched;
+                    }
+                    if (p.MatchBitIndex >= 0) {
+                        onMatchBit(static_cast<ui32>(p.MatchBitIndex), p.Matched);
+                    }
+                    if (p.Finished && p.EmitFinish) {
+                        finishProbeRow(p.ProbeRow, p.Matched);
+                    }
+                }
+                pendingProbes.clear();
+            }
+        };
+        auto noMatchBit = [](ui32, bool) {};
         if constexpr (Join.Mark) {
             if (notEnoughMemory() && Mark_->SpillWhile(notEnoughMemory) == ESpillResult::Spilling) {
                 return WaitWhileSpilling();
@@ -1286,41 +1351,175 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                             prefetchBatch(idx - 1);
                         }
                     }
-                    if constexpr (IsGrid) {
-                        if (!MatchGridRowInMemory(state, tuple, lookupToTable, finishProbeRow, isFull)) {
-                            state.ResumeIndex = idx - 1;
-                            return EFetchResult::One;
-                        }
-                    } else if (SkipsProbeRow(tuple)) {
-                        finishProbeRow(tuple, false);
-                    } else {
-                        int bucketIndex = Settings.BucketIndex(tuple);
-                        bool thisBucketSpilled = state.Spiller.IsBucketSpilled(bucketIndex);
-                        if (thisBucketSpilled) {
-                            if constexpr (TracksProbeMatches()) {
-                                state.Spiller.AddRow(
-                                    {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex},
-                                    state.ProbeRowMatched);
-                            } else {
-                                state.Spiller.AddRow(
-                                    {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex});
+                    if constexpr (HasBlockFilter) {
+                        if constexpr (IsGrid) {
+                            auto& buckets = state.Spiller.GetState().Buckets;
+                            const bool hasSpilledGrid = state.GridProbeBucket.has_value();
+                            ui32 probeIdx = static_cast<ui32>(pendingProbes.size());
+                            pendingProbes.push_back({.ProbeRow = tuple,
+                                                     .Matched = state.ProbeRowMatched,
+                                                     .Finished = false,
+                                                     .EmitFinish = !hasSpilledGrid});
+                            for (; state.GridBuildBucket < std::ssize(buckets); ++state.GridBuildBucket) {
+                                TTable* table = std::get_if<TTable>(&buckets[state.GridBuildBucket]);
+                                if (!table || table->Empty()) {
+                                    continue;
+                                }
+                                if constexpr (Join.Mark) {
+                                    if (!Mark_->NeedsLookup(tuple)) {
+                                        continue;
+                                    }
+                                }
+                                while (true) {
+                                    auto collect = [&](TSingleTuple buildMatch) {
+                                        pendingCandidates.push_back(
+                                            {.ProbeRow = tuple, .BuildRow = buildMatch, .Table = table, .ProbeIdx = probeIdx});
+                                    };
+                                    auto batchFull = [&]() { return pendingCandidates.size() >= BlockFilterBatchSize; };
+                                    if (table->ForEachFrom(state.BuildCursor, collect, batchFull)) {
+                                        state.BuildCursor = 0;
+                                        break;
+                                    }
+                                    pendingProbes[probeIdx].ExternalMatched = &state.ProbeRowMatched;
+                                    flushBlockBatch(noMatchBit);
+                                    if (isFull()) {
+                                        state.ResumeIndex = idx - 1;
+                                        return EFetchResult::One;
+                                    }
+                                    probeIdx = static_cast<ui32>(pendingProbes.size());
+                                    pendingProbes.push_back({.ProbeRow = tuple,
+                                                             .Matched = state.ProbeRowMatched,
+                                                             .Finished = false,
+                                                             .EmitFinish = !hasSpilledGrid});
+                                }
                             }
+                            state.GridBuildBucket = 0;
+                            if (hasSpilledGrid) {
+                                if constexpr (TracksProbeMatches()) {
+                                    pendingProbes[probeIdx].ExternalMatched = &state.ProbeRowMatched;
+                                    flushBlockBatch(noMatchBit);
+                                    state.Spiller.AddRow(
+                                        {.Val = tuple, .Side = ESide::Probe, .BucketIndex = *state.GridProbeBucket},
+                                        state.ProbeRowMatched);
+                                } else {
+                                    pendingProbes[probeIdx].Finished = true;
+                                    state.Spiller.AddRow(
+                                        {.Val = tuple, .Side = ESide::Probe, .BucketIndex = *state.GridProbeBucket});
+                                }
+                            } else {
+                                pendingProbes[probeIdx].Finished = true;
+                            }
+                            state.ProbeRowMatched = false;
+                        } else if (SkipsProbeRow(tuple)) {
+                            pendingProbes.push_back(
+                                {.ProbeRow = tuple, .Matched = false, .Finished = true, .EmitFinish = true});
                         } else {
-                            TTable* thisTable = std::get_if<TTable>(&state.Spiller.GetState().Buckets[bucketIndex]);
-                            MKQL_ENSURE(thisTable, "sanity check");
-                            if (!lookupToTable(*thisTable, tuple, state.BuildCursor, state.ProbeRowMatched)) {
+                            int bucketIndex = Settings.BucketIndex(tuple);
+                            bool thisBucketSpilled = state.Spiller.IsBucketSpilled(bucketIndex);
+                            if (thisBucketSpilled) {
+                                if constexpr (TracksProbeMatches()) {
+                                    state.Spiller.AddRow(
+                                        {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex},
+                                        state.ProbeRowMatched);
+                                } else {
+                                    state.Spiller.AddRow(
+                                        {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex});
+                                }
+                            } else {
+                                TTable* thisTable = std::get_if<TTable>(&state.Spiller.GetState().Buckets[bucketIndex]);
+                                MKQL_ENSURE(thisTable, "sanity check");
+                                bool needsLookup = true;
+                                if constexpr (Join.Mark) {
+                                    needsLookup = Mark_->NeedsLookup(tuple);
+                                }
+                                if (!needsLookup) {
+                                    pendingProbes.push_back(
+                                        {.ProbeRow = tuple, .Matched = false, .Finished = true, .EmitFinish = true});
+                                } else {
+                                    while (true) {
+                                        const ui32 probeIdx = static_cast<ui32>(pendingProbes.size());
+                                        pendingProbes.push_back({.ProbeRow = tuple,
+                                                                 .Matched = state.ProbeRowMatched,
+                                                                 .Finished = false,
+                                                                 .EmitFinish = true});
+                                        auto collect = [&](TSingleTuple buildMatch) {
+                                            pendingCandidates.push_back({.ProbeRow = tuple,
+                                                                         .BuildRow = buildMatch,
+                                                                         .Table = thisTable,
+                                                                         .ProbeIdx = probeIdx});
+                                        };
+                                        auto batchFull = [&]() {
+                                            return pendingCandidates.size() >= BlockFilterBatchSize;
+                                        };
+                                        if (thisTable->Lookup(tuple, state.BuildCursor, collect, batchFull)) {
+                                            pendingProbes[probeIdx].Finished = true;
+                                            state.ProbeRowMatched = false;
+                                            break;
+                                        }
+                                        pendingProbes[probeIdx].ExternalMatched = &state.ProbeRowMatched;
+                                        flushBlockBatch(noMatchBit);
+                                        if constexpr (SemiOrOnlyJoin(Join.Kind) && !PreservedRowsInBuildTable()) {
+                                            if (state.ProbeRowMatched) {
+                                                state.BuildCursor = 0;
+                                                finishProbeRow(tuple, true);
+                                                state.ProbeRowMatched = false;
+                                                break;
+                                            }
+                                        }
+                                        if (isFull()) {
+                                            state.ResumeIndex = idx - 1;
+                                            return EFetchResult::One;
+                                        }
+                                    }
+                                }
+                            }
+                            state.ProbeRowMatched = false;
+                        }
+                        if (pendingProbes.size() >= BlockFilterBatchSize || isFull()) {
+                            flushBlockBatch(noMatchBit);
+                            if (isFull()) {
+                                state.ResumeIndex = idx;
+                                return EFetchResult::One;
+                            }
+                        }
+                    } else {
+                        if constexpr (IsGrid) {
+                            if (!MatchGridRowInMemory(state, tuple, lookupToTable, finishProbeRow, isFull)) {
                                 state.ResumeIndex = idx - 1;
                                 return EFetchResult::One;
                             }
-                            finishProbeRow(tuple, state.ProbeRowMatched);
+                        } else if (SkipsProbeRow(tuple)) {
+                            finishProbeRow(tuple, false);
+                        } else {
+                            int bucketIndex = Settings.BucketIndex(tuple);
+                            bool thisBucketSpilled = state.Spiller.IsBucketSpilled(bucketIndex);
+                            if (thisBucketSpilled) {
+                                if constexpr (TracksProbeMatches()) {
+                                    state.Spiller.AddRow(
+                                        {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex},
+                                        state.ProbeRowMatched);
+                                } else {
+                                    state.Spiller.AddRow(
+                                        {.Val = tuple, .Side = ESide::Probe, .BucketIndex = bucketIndex});
+                                }
+                            } else {
+                                TTable* thisTable = std::get_if<TTable>(&state.Spiller.GetState().Buckets[bucketIndex]);
+                                MKQL_ENSURE(thisTable, "sanity check");
+                                if (!lookupToTable(*thisTable, tuple, state.BuildCursor, state.ProbeRowMatched)) {
+                                    state.ResumeIndex = idx - 1;
+                                    return EFetchResult::One;
+                                }
+                                finishProbeRow(tuple, state.ProbeRowMatched);
+                            }
+                        }
+                        state.ProbeRowMatched = false;
+                        if (isFull()) {
+                            state.ResumeIndex = idx;
+                            return EFetchResult::One;
                         }
                     }
-                    state.ProbeRowMatched = false;
-                    if (isFull()) {
-                        state.ResumeIndex = idx;
-                        return EFetchResult::One;
-                    }
                 }
+                flushBlockBatch(noMatchBit);
                 state.FetchedPack = std::nullopt;
                 state.ResumeIndex = 0;
             }
@@ -1463,23 +1662,103 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                             "missing current probe page match state");
                                 matched = table->CurrentMatchBits.Get(idx - 1);
                             }
-                            if (!lookupToTable(table->Table, probeTuple, table->BuildCursor, matched)) {
+                            if constexpr (HasBlockFilter) {
+                                auto setMatchBit = [&](ui32 bitIdx, bool value) {
+                                    if constexpr (TracksProbeMatches()) {
+                                        table->CurrentMatchBits.Set(bitIdx, value);
+                                    }
+                                };
+                                bool needsLookup = true;
+                                if constexpr (Join.Mark) {
+                                    needsLookup = Mark_->NeedsLookup(probeTuple);
+                                }
+                                const i32 matchBitIdx = TracksProbeMatches() ? static_cast<i32>(idx - 1) : -1;
+                                if (!needsLookup) {
+                                    pendingProbes.push_back({.ProbeRow = probeTuple,
+                                                             .Matched = matched,
+                                                             .Finished = true,
+                                                             .EmitFinish = lastProbePass,
+                                                             .MatchBitIndex = matchBitIdx});
+                                } else {
+                                    while (true) {
+                                        const ui32 probeIdx = static_cast<ui32>(pendingProbes.size());
+                                        pendingProbes.push_back({.ProbeRow = probeTuple,
+                                                                 .Matched = matched,
+                                                                 .Finished = false,
+                                                                 .EmitFinish = lastProbePass,
+                                                                 .MatchBitIndex = matchBitIdx});
+                                        auto collect = [&](TSingleTuple buildMatch) {
+                                            pendingCandidates.push_back({.ProbeRow = probeTuple,
+                                                                         .BuildRow = buildMatch,
+                                                                         .Table = &table->Table,
+                                                                         .ProbeIdx = probeIdx});
+                                        };
+                                        auto batchFull = [&]() {
+                                            return pendingCandidates.size() >= BlockFilterBatchSize;
+                                        };
+                                        bool done = false;
+                                        if constexpr (IsGrid) {
+                                            done = table->Table.ForEachFrom(table->BuildCursor, collect, batchFull);
+                                            if (done) {
+                                                table->BuildCursor = 0;
+                                            }
+                                        } else {
+                                            done = table->Table.Lookup(probeTuple, table->BuildCursor, collect, batchFull);
+                                        }
+                                        if (done) {
+                                            pendingProbes[probeIdx].Finished = true;
+                                            break;
+                                        }
+                                        pendingProbes[probeIdx].ExternalMatched = &matched;
+                                        flushBlockBatch(setMatchBit);
+                                        if constexpr (SemiOrOnlyJoin(Join.Kind) && !PreservedRowsInBuildTable()) {
+                                            if (matched) {
+                                                table->BuildCursor = 0;
+                                                if (lastProbePass) {
+                                                    finishProbeRow(probeTuple, true);
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        if (isFull()) {
+                                            table->ProbeResumeIndex = idx - 1;
+                                            return EFetchResult::One;
+                                        }
+                                    }
+                                }
+                                if (pendingProbes.size() >= BlockFilterBatchSize || isFull()) {
+                                    flushBlockBatch(setMatchBit);
+                                    if (isFull()) {
+                                        table->ProbeResumeIndex = idx;
+                                        return EFetchResult::One;
+                                    }
+                                }
+                            } else {
+                                if (!lookupToTable(table->Table, probeTuple, table->BuildCursor, matched)) {
+                                    if constexpr (TracksProbeMatches()) {
+                                        table->CurrentMatchBits.Set(idx - 1, matched);
+                                    }
+                                    table->ProbeResumeIndex = idx - 1;
+                                    return EFetchResult::One;
+                                }
+                                if (lastProbePass) {
+                                    finishProbeRow(probeTuple, matched);
+                                }
                                 if constexpr (TracksProbeMatches()) {
                                     table->CurrentMatchBits.Set(idx - 1, matched);
                                 }
-                                table->ProbeResumeIndex = idx - 1;
-                                return EFetchResult::One;
+                                if (isFull()) {
+                                    table->ProbeResumeIndex = idx;
+                                    return EFetchResult::One;
+                                }
                             }
-                            if (lastProbePass) {
-                                finishProbeRow(probeTuple, matched);
-                            }
-                            if constexpr (TracksProbeMatches()) {
-                                table->CurrentMatchBits.Set(idx - 1, matched);
-                            }
-                            if (isFull()) {
-                                table->ProbeResumeIndex = idx;
-                                return EFetchResult::One;
-                            }
+                        }
+                        if constexpr (HasBlockFilter) {
+                            flushBlockBatch([&](ui32 bitIdx, bool value) {
+                                if constexpr (TracksProbeMatches()) {
+                                    table->CurrentMatchBits.Set(bitIdx, value);
+                                }
+                            });
                         }
                         if constexpr (TracksProbeMatches()) {
                             MKQL_ENSURE(!table->CurrentMatchBits.Empty(),
@@ -2051,11 +2330,11 @@ protected:
 
 template <typename JoinType, typename OutputType, typename FlushSink>
 EFetchResult RunPackedHashJoinBatch(TComputationContext& ctx, JoinType& join, OutputType& output, FlushSink&& onFlush,
-                                    TPackedTuplePairFilter* filter = nullptr) {
-    // Bound the batch in bytes, not rows: rows say nothing about memory once overflow columns are fat
+                                    TPackedTuplePairFilter* filter = nullptr,
+                                    TBlockPairFilter* blockFilter = nullptr) {
     auto outputIsFull = [&]() { return output.SizeBytes() >= static_cast<i64>(MaxBlockSizeInBytes); };
     while (!outputIsFull()) {
-        switch (join.MatchRows(ctx, output.MakeConsumeFn(), outputIsFull, filter)) {
+        switch (join.MatchRows(ctx, output.MakeConsumeFn(), outputIsFull, filter, blockFilter)) {
         case EFetchResult::Finish:
             if (output.SizeTuples() == 0) {
                 return EFetchResult::Finish;

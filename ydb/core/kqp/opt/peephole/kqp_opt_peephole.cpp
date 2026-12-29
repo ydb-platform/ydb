@@ -10,6 +10,7 @@
 #include <ydb/core/protos/table_service_config.pb.h>
 #include <ydb/library/naming_conventions/naming_conventions.h>
 
+#include <yql/essentials/core/peephole_opt/yql_opt_block_rewriter.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/yql_expr_constraint.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -249,6 +250,7 @@ public:
     {
 #define HNDL(name) "KqpPeepholeBlockPackUnpack-"#name, Hndl(&TKqpPeepholeBlockPackUnpackTransformer::name)
         AddHandler(0, &TCoWideMap::Match, HNDL(EliminateWideMapPackUnpack));
+        AddHandler(0, &TDqBlockHashJoinCore::Match, HNDL(RewriteBlockHashJoinFilters));
 #undef HNDL
     }
 
@@ -257,6 +259,102 @@ private:
         TExprBase output = KqpEliminateWideMapPackUnpack(node, ctx, *GetTypes());
         DumpAppliedRule(__func__, node.Ptr(), output.Ptr(), ctx);
         return output;
+    }
+
+    TMaybeNode<TExprBase> RewriteBlockHashJoinFilters(TExprBase node, TExprContext& ctx) {
+        const auto join = node.Cast<TDqBlockHashJoinCore>();
+        const auto childrenSize = join.Ref().ChildrenSize();
+        if (childrenSize <= TDqBlockHashJoinCore::idx_LeftFilter) {
+            return node;
+        }
+
+        auto extractItemTypes = [](const TExprNode& input) -> TTypeAnnotationNode::TListType {
+            const auto* multi = input.GetTypeAnn()->Cast<TStreamExprType>()->GetItemType()->Cast<TMultiExprType>();
+            const auto& raw = multi->GetItems();
+            TTypeAnnotationNode::TListType items;
+            if (raw.empty()) {
+                return items;
+            }
+            items.reserve(raw.size() - 1);
+            for (size_t i = 0; i + 1 < raw.size(); ++i) {
+                items.push_back(raw[i]->Cast<TBlockExprType>()->GetItemType());
+            }
+            return items;
+        };
+
+        auto makeNullable = [&](TTypeAnnotationNode::TListType& cols) {
+            for (auto& col : cols) {
+                if (!col->IsOptionalOrNull()) {
+                    col = ctx.MakeType<TOptionalExprType>(col);
+                }
+            }
+        };
+
+        auto leftItemTypes = extractItemTypes(join.LeftInput().Ref());
+        auto rightItemTypes = extractItemTypes(join.RightInput().Ref());
+        const auto joinType = join.JoinKind().Value();
+        if (joinType == "Full") {
+            makeNullable(leftItemTypes);
+        }
+        if (joinType == "Left" || joinType == "Full") {
+            makeNullable(rightItemTypes);
+        }
+
+        auto commonItemTypes = leftItemTypes;
+        commonItemTypes.insert(commonItemTypes.end(), rightItemTypes.begin(), rightItemTypes.end());
+
+        struct TFilterSlot {
+            ui32 Index;
+            const TTypeAnnotationNode::TListType* ArgTypes;
+        };
+        const std::array<TFilterSlot, 3> slots = {{
+            {TDqBlockHashJoinCore::idx_LeftFilter, &leftItemTypes},
+            {TDqBlockHashJoinCore::idx_RightFilter, &rightItemTypes},
+            {TDqBlockHashJoinCore::idx_CommonFilter, &commonItemTypes},
+        }};
+
+        bool hasScalarFilter = false;
+        TExprNode::TListType newChildren = join.Ref().ChildrenList();
+
+        for (const auto& slot : slots) {
+            if (childrenSize <= slot.Index) {
+                continue;
+            }
+            const auto filter = join.Ref().ChildPtr(slot.Index);
+            if (!filter->IsLambda() || TCoLambda(filter).Body().Maybe<TCoVoid>()) {
+                continue;
+            }
+            if (filter->Head().ChildrenSize() == slot.ArgTypes->size() + 1) {
+                continue;
+            }
+            if (slot.ArgTypes->empty() || filter->Head().ChildrenSize() != slot.ArgTypes->size()) {
+                return node;
+            }
+            hasScalarFilter = true;
+
+            ui32 newNodes = 0;
+            TNodeMap<size_t> rewritePositions;
+            TExprNode::TPtr blockLambda;
+            TExprNode::TPtr restLambda;
+            if (!CollectBlockRewrites(ctx, *GetTypes(), *slot.ArgTypes, false, filter,
+                    newNodes, rewritePositions, blockLambda, restLambda))
+            {
+                return node;
+            }
+            const auto it = rewritePositions.find(filter->Child(1));
+            if (it == rewritePositions.end()) {
+                return node;
+            }
+            newChildren[slot.Index] = ctx.NewLambda(filter->Pos(), blockLambda->HeadPtr(), blockLambda->ChildPtr(1 + it->second));
+        }
+
+        if (!hasScalarFilter) {
+            return node;
+        }
+
+        auto output = ctx.ChangeChildren(join.Ref(), std::move(newChildren));
+        DumpAppliedRule(__func__, node.Ptr(), output, ctx);
+        return TExprBase(output);
     }
 };
 

@@ -178,6 +178,21 @@ TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forc
     return args;
 }
 
+TRuntimeNode::TList TDqProgramBuilder::MakeBlockRowArgs(TRuntimeNode input, bool forceOptional) {
+    std::vector<TType*> columns;
+    MKQL_ENSURE(UnwrapBlockTypes(GetWideComponents(input.GetStaticType()), columns) && !columns.empty(),
+                "Expected a block length column in a block input");
+    columns.pop_back();
+
+    TRuntimeNode::TList args;
+    args.reserve(columns.size());
+    for (TType* column : columns) {
+        TType* itemType = forceOptional && !column->IsOptional() && !column->IsNull() ? NewOptionalType(column) : column;
+        args.push_back(Arg(NewBlockType(itemType, TBlockType::EShape::Many)));
+    }
+    return args;
+}
+
 TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSettings& settings) {
     TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
     const bool hasAny = settings.Any != EAnyJoinSettings::None;
@@ -197,18 +212,50 @@ TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSetting
 void TDqProgramBuilder::AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput,
                                        TRuntimeNode rightInput, EJoinKind joinKind,
                                        const TJoinFilterLambda& leftFilter, const TJoinFilterLambda& rightFilter,
-                                       const TJoinCommonFilterLambda& commonFilter) {
+                                       const TJoinCommonFilterLambda& commonFilter, bool blockFilters) {
     if (!leftFilter && !rightFilter && !commonFilter) {
         return;
     }
 
     TRuntimeNode::TList leftArgs;
     if (leftFilter || commonFilter) {
-        leftArgs = MakeRowArgs(leftInput, ForceLeftOptional(joinKind));
+        leftArgs = blockFilters ? MakeBlockRowArgs(leftInput, ForceLeftOptional(joinKind))
+                                : MakeRowArgs(leftInput, ForceLeftOptional(joinKind));
     }
     TRuntimeNode::TList rightArgs;
     if (rightFilter || commonFilter) {
-        rightArgs = MakeRowArgs(rightInput, ForceRightOptional(joinKind));
+        rightArgs = blockFilters ? MakeBlockRowArgs(rightInput, ForceRightOptional(joinKind))
+                                 : MakeRowArgs(rightInput, ForceRightOptional(joinKind));
+    }
+
+    if (blockFilters) {
+        TRuntimeNode blockLenArg = Arg(NewBlockType(NewDataType(NUdf::TDataType<ui64>::Id), TBlockType::EShape::Scalar));
+        const auto asBlockPredicate = [this](TRuntimeNode body) {
+            TType* type = body.GetStaticType();
+            MKQL_ENSURE(type->IsBlock(),
+                        "Block join filter must return a block or scalar type, got " << type->GetKindAsStr());
+            TType* item = AS_TYPE(TBlockType, type)->GetItemType();
+            if (item->IsOptional()) {
+                item = AS_TYPE(TOptionalType, item)->GetItemType();
+            }
+            MKQL_ENSURE(item->IsData() && AS_TYPE(TDataType, item)->GetSchemeType() == NUdf::TDataType<bool>::Id,
+                        "Block join filter must return Bool or Optional<Bool>, got " << type->GetKindAsStr());
+            return NewTuple({body});
+        };
+
+        auto withLen = [&](const TRuntimeNode::TList& args) {
+            TRuntimeNode::TList extended = args;
+            extended.push_back(blockLenArg);
+            return extended;
+        };
+
+        callableBuilder.Add(NewTuple(leftArgs));
+        callableBuilder.Add(NewTuple(rightArgs));
+        callableBuilder.Add(leftFilter ? asBlockPredicate(leftFilter(withLen(leftArgs))) : NewEmptyTuple());
+        callableBuilder.Add(rightFilter ? asBlockPredicate(rightFilter(withLen(rightArgs))) : NewEmptyTuple());
+        callableBuilder.Add(commonFilter ? asBlockPredicate(commonFilter(leftArgs, withLen(rightArgs))) : NewEmptyTuple());
+        callableBuilder.Add(blockLenArg);
+        return;
     }
 
     const auto asPredicate = [this](TRuntimeNode body) {
@@ -234,7 +281,7 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
                                                 TBlockHashJoinSettings settings,
                                                 const TJoinFilterLambda& leftFilter,
                                                 const TJoinFilterLambda& rightFilter,
-                                                const TJoinCommonFilterLambda& commonFilter) {
+                                                const TJoinCommonFilterLambda& commonFilter, bool blockFilters) {
 
     ValidateHashJoinKeyColumns(joinKind, leftKeyColumns, rightKeyColumns);
 
@@ -247,7 +294,8 @@ TRuntimeNode TDqProgramBuilder::DqBlockHashJoin(TRuntimeNode leftStream, TRuntim
     callableBuilder.Add(AsTuple(leftRenames));
     callableBuilder.Add(AsTuple(rightRenames));
     callableBuilder.Add(MakeHashJoinSettings(settings));
-    AddJoinFilters(callableBuilder, leftStream, rightStream, joinKind, leftFilter, rightFilter, commonFilter);
+    AddJoinFilters(callableBuilder, leftStream, rightStream, joinKind, leftFilter, rightFilter, commonFilter,
+                   blockFilters);
 
     return TRuntimeNode(callableBuilder.Build(), false);
 }

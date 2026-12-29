@@ -26,6 +26,7 @@ struct TJoinDescription {
     TDqProgramBuilder::TJoinFilterLambda LeftFilter;
     TDqProgramBuilder::TJoinFilterLambda RightFilter;
     TDqProgramBuilder::TJoinCommonFilterLambda CommonFilter;
+    bool BlockFilters = false;
 };
 
 bool IsBlockJoin(ETestedJoinAlgo algo);

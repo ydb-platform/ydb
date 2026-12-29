@@ -79,6 +79,7 @@ struct TJoinTestData {
     TDqProgramBuilder::TJoinFilterLambda LeftFilter;
     TDqProgramBuilder::TJoinFilterLambda RightFilter;
     TDqProgramBuilder::TJoinCommonFilterLambda CommonFilter;
+    bool BlockFilters = false;
 };
 
 void FilterRenamesForSemiAndOnlyJoins(TJoinTestData& td) {
@@ -3145,6 +3146,7 @@ TJoinDescription MakeJoinDescription(TJoinTestData& td) {
     descr.LeftFilter = td.LeftFilter;
     descr.RightFilter = td.RightFilter;
     descr.CommonFilter = td.CommonFilter;
+    descr.BlockFilters = td.BlockFilters;
     return descr;
 }
 
@@ -3981,6 +3983,289 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     // FromFlow compiles its input. Without a codegen stub on the join this throws TNoCodegen.
+    Y_UNIT_TEST(BlockFiltersAllJoinKinds) {
+        auto makeBlockCmp = [](TDqSetup<false, true>* setup, std::string_view op, ui32 col, bool rightFirst) {
+            return [setup, op, col, rightFirst](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+                auto& pb = setup->GetDqProgramBuilder();
+                auto lhs = rightFirst ? right[col] : left[col];
+                auto rhs = rightFirst ? left[col] : right[col];
+                const bool isOpt = AS_TYPE(TBlockType, lhs.GetStaticType())->GetItemType()->IsOptional() ||
+                                   AS_TYPE(TBlockType, rhs.GetStaticType())->GetItemType()->IsOptional();
+                TType* itemType = pb.NewDataType(NUdf::EDataSlot::Bool);
+                if (isOpt) {
+                    itemType = pb.NewOptionalType(itemType);
+                }
+                return pb.BlockFunc(op, pb.NewBlockType(itemType, TBlockType::EShape::Many), {lhs, rhs});
+            };
+        };
+
+        auto makeBlockConstCmp = [](TDqSetup<false, true>* setup, std::string_view op, ui32 col, ui64 bound) {
+            return [setup, op, col, bound](TRuntimeNode::TList side) -> TRuntimeNode {
+                auto& pb = setup->GetDqProgramBuilder();
+                const bool isOpt = AS_TYPE(TBlockType, side[col].GetStaticType())->GetItemType()->IsOptional();
+                TType* itemType = pb.NewDataType(NUdf::EDataSlot::Bool);
+                if (isOpt) {
+                    itemType = pb.NewOptionalType(itemType);
+                }
+                auto scalar = pb.AsScalar(pb.NewDataLiteral<ui64>(bound));
+                return pb.BlockFunc(op, pb.NewBlockType(itemType, TBlockType::EShape::Many), {side[col], scalar});
+            };
+        };
+
+        for (EBuildSide buildSide : {EBuildSide::Right, EBuildSide::Left}) {
+            {
+                auto td = CommonFilterInnerTestData();
+                td.BlockFilters = true;
+                td.JoinSettings.BuildSide = buildSide;
+                td.CommonFilter = makeBlockCmp(td.Setup.get(), "Greater", 1, true);
+                Test(std::move(td), true);
+            }
+            {
+                auto td = LeftFilterInnerTestData();
+                td.BlockFilters = true;
+                td.JoinSettings.BuildSide = buildSide;
+                td.LeftFilter = makeBlockConstCmp(td.Setup.get(), "Greater", 1, 10);
+                Test(std::move(td), true);
+            }
+            {
+                auto td = RightFilterInnerTestData();
+                td.BlockFilters = true;
+                td.JoinSettings.BuildSide = buildSide;
+                td.RightFilter = makeBlockConstCmp(td.Setup.get(), "Less", 1, 80);
+                Test(std::move(td), true);
+            }
+            {
+                auto td = LeftJoinCommonFilterTestData();
+                td.BlockFilters = true;
+                td.JoinSettings.BuildSide = buildSide;
+                td.CommonFilter = makeBlockCmp(td.Setup.get(), "Greater", 1, true);
+                Test(std::move(td), true);
+            }
+            {
+                auto td = LeftSemiCommonFilterTestData();
+                td.BlockFilters = true;
+                td.JoinSettings.BuildSide = buildSide;
+                td.CommonFilter = makeBlockCmp(td.Setup.get(), "Greater", 1, true);
+                Test(std::move(td), true);
+            }
+            {
+                auto td = LeftOnlyCommonFilterTestData();
+                td.BlockFilters = true;
+                td.JoinSettings.BuildSide = buildSide;
+                td.CommonFilter = makeBlockCmp(td.Setup.get(), "Greater", 1, true);
+                Test(std::move(td), true);
+            }
+            {
+                auto td = CrossJoinCommonFilterTestData();
+                td.BlockFilters = true;
+                td.JoinSettings.BuildSide = buildSide;
+                td.CommonFilter = makeBlockCmp(td.Setup.get(), "Greater", 1, true);
+                Test(std::move(td), true);
+            }
+            {
+                TJoinTestData td;
+                auto& setup = *td.Setup;
+                td.Kind = EJoinKind::Full;
+                td.JoinSettings.BuildSide = buildSide;
+                td.BlockFilters = true;
+                td.Left = ConvertVectorsToTuples(setup, TVector<ui64>{1, 2, 3}, TVector<ui64>{10, 50, 30});
+                td.Right = ConvertVectorsToTuples(setup, TVector<ui64>{1, 2, 4}, TVector<ui64>{20, 40, 60});
+                td.Result = ConvertVectorsToTuples(
+                    setup,
+                    TVector<std::optional<ui64>>{1, 2, 3, std::nullopt, std::nullopt},
+                    TVector<std::optional<ui64>>{10, 50, 30, std::nullopt, std::nullopt},
+                    TVector<std::optional<ui64>>{1, std::nullopt, std::nullopt, 2, 4},
+                    TVector<std::optional<ui64>>{20, std::nullopt, std::nullopt, 40, 60});
+                td.CommonFilter = makeBlockCmp(td.Setup.get(), "Greater", 1, true);
+                Test(std::move(td), true);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(BlockFiltersCombinedAndComplexExpr) {
+        TJoinTestData td;
+        auto& setup = *td.Setup;
+        TVector<ui64> leftKeys = {1, 2, 3, 4};
+        TVector<ui64> leftVals = {5, 15, 25, 35};
+        TVector<ui64> rightKeys = {1, 2, 3, 4};
+        TVector<ui64> rightVals = {20, 31, 50, 90};
+        td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+        td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+        td.Kind = EJoinKind::Inner;
+        td.BlockFilters = true;
+        td.SliceBlocks = true;
+
+        td.LeftFilter = [&setup](TRuntimeNode::TList left) -> TRuntimeNode {
+            auto& pb = setup.GetDqProgramBuilder();
+            auto* boolBlock = pb.NewBlockType(pb.NewDataType(NUdf::EDataSlot::Bool), TBlockType::EShape::Many);
+            return pb.BlockFunc("Greater", boolBlock, {left[1], pb.AsScalar(pb.NewDataLiteral<ui64>(10))});
+        };
+        td.RightFilter = [&setup](TRuntimeNode::TList right) -> TRuntimeNode {
+            auto& pb = setup.GetDqProgramBuilder();
+            auto* boolBlock = pb.NewBlockType(pb.NewDataType(NUdf::EDataSlot::Bool), TBlockType::EShape::Many);
+            return pb.BlockFunc("Less", boolBlock, {right[1], pb.AsScalar(pb.NewDataLiteral<ui64>(80))});
+        };
+        td.CommonFilter = [&setup](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+            auto& pb = setup.GetDqProgramBuilder();
+            auto* ui64Block = pb.NewBlockType(pb.NewDataType(NUdf::EDataSlot::Uint64), TBlockType::EShape::Many);
+            auto* boolBlock = pb.NewBlockType(pb.NewDataType(NUdf::EDataSlot::Bool), TBlockType::EShape::Many);
+            auto doubled = pb.BlockFunc("Mul", ui64Block, {left[1], pb.AsScalar(pb.NewDataLiteral<ui64>(2))});
+            auto threshold = pb.BlockFunc("Add", ui64Block, {doubled, pb.AsScalar(pb.NewDataLiteral<ui64>(1))});
+            return pb.BlockFunc("GreaterOrEqual", boolBlock, {right[1], threshold});
+        };
+
+        td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{2}, TVector<ui64>{15}, TVector<ui64>{2}, TVector<ui64>{31});
+        Test(std::move(td), true);
+    }
+
+    Y_UNIT_TEST(BlockFiltersNullableAndScalarResult) {
+        {
+            TJoinTestData td;
+            auto& setup = *td.Setup;
+            TVector<ui64> leftKeys = {1, 2, 3, 4};
+            TVector<std::optional<ui64>> leftVals = {10, std::nullopt, 30, 40};
+            TVector<ui64> rightKeys = {1, 2, 3, 4};
+            TVector<std::optional<ui64>> rightVals = {20, 25, std::nullopt, 35};
+            td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+            td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+            td.Kind = EJoinKind::Left;
+            td.BlockFilters = true;
+            td.CommonFilter = [&setup](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+                auto& pb = setup.GetDqProgramBuilder();
+                auto* optBoolBlock = pb.NewBlockType(pb.NewOptionalType(pb.NewDataType(NUdf::EDataSlot::Bool)),
+                                                     TBlockType::EShape::Many);
+                return pb.BlockFunc("Greater", optBoolBlock, {right[1], left[1]});
+            };
+            td.Result = ConvertVectorsToTuples(
+                setup, leftKeys, leftVals,
+                TVector<std::optional<ui64>>{1, std::nullopt, std::nullopt, std::nullopt},
+                TVector<std::optional<ui64>>{20, std::nullopt, std::nullopt, std::nullopt});
+            Test(std::move(td), true);
+        }
+        {
+            TJoinTestData td;
+            auto& setup = *td.Setup;
+            TVector<ui64> leftKeys = {1, 2};
+            TVector<ui64> leftVals = {10, 20};
+            TVector<ui64> rightKeys = {1, 2};
+            TVector<ui64> rightVals = {30, 40};
+            td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+            td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+            td.Kind = EJoinKind::Left;
+            td.BlockFilters = true;
+            td.CommonFilter = [&setup](TRuntimeNode::TList, TRuntimeNode::TList) -> TRuntimeNode {
+                auto& pb = setup.GetDqProgramBuilder();
+                return pb.AsScalar(pb.NewDataLiteral<bool>(false));
+            };
+            td.Result = ConvertVectorsToTuples(
+                setup, leftKeys, leftVals,
+                TVector<std::optional<ui64>>{std::nullopt, std::nullopt},
+                TVector<std::optional<ui64>>{std::nullopt, std::nullopt});
+            Test(std::move(td), true);
+        }
+    }
+
+    Y_UNIT_TEST(BlockFiltersLargeBatchAndCross) {
+        {
+            TJoinTestData td;
+            auto& setup = *td.Setup;
+            constexpr ui64 rows = 2500;
+            TVector<ui64> leftKeys(rows);
+            TVector<ui64> leftVals(rows);
+            TVector<ui64> rightKeys(rows);
+            TVector<ui64> rightVals(rows);
+            TVector<ui64> expKeys;
+            TVector<ui64> expLeftVals;
+            TVector<ui64> expRightVals;
+            for (ui64 i = 0; i < rows; ++i) {
+                leftKeys[i] = i;
+                leftVals[i] = i;
+                rightKeys[i] = i;
+                rightVals[i] = (i % 3 == 0) ? i + 10 : i;
+                if (rightVals[i] > leftVals[i]) {
+                    expKeys.push_back(i);
+                    expLeftVals.push_back(leftVals[i]);
+                    expRightVals.push_back(rightVals[i]);
+                }
+            }
+            td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+            td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+            td.Result = ConvertVectorsToTuples(setup, expKeys, expLeftVals, expKeys, expRightVals);
+            td.Kind = EJoinKind::Inner;
+            td.BlockFilters = true;
+            td.CommonFilter = [&setup](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+                auto& pb = setup.GetDqProgramBuilder();
+                auto* boolBlock = pb.NewBlockType(pb.NewDataType(NUdf::EDataSlot::Bool), TBlockType::EShape::Many);
+                return pb.BlockFunc("Greater", boolBlock, {right[1], left[1]});
+            };
+            Test(std::move(td), true);
+        }
+        {
+            TJoinTestData td;
+            auto& setup = *td.Setup;
+            constexpr ui64 probeRows = 2500;
+            TVector<ui64> leftKeys(probeRows);
+            TVector<ui64> leftVals(probeRows);
+            TVector<ui64> expLeftKeys;
+            TVector<ui64> expLeftVals;
+            TVector<ui64> expRightKeys;
+            TVector<ui64> expRightVals;
+            for (ui64 i = 0; i < probeRows; ++i) {
+                leftKeys[i] = i;
+                leftVals[i] = i;
+                if (i > 1200) {
+                    expLeftKeys.push_back(i);
+                    expLeftVals.push_back(i);
+                    expRightKeys.push_back(0);
+                    expRightVals.push_back(1200);
+                }
+            }
+            td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+            td.Right = ConvertVectorsToTuples(setup, TVector<ui64>{0}, TVector<ui64>{1200});
+            td.Result = ConvertVectorsToTuples(setup, expLeftKeys, expLeftVals, expRightKeys, expRightVals);
+            AsCrossJoin(td);
+            td.BlockFilters = true;
+            td.CommonFilter = [&setup](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+                auto& pb = setup.GetDqProgramBuilder();
+                auto* boolBlock = pb.NewBlockType(pb.NewDataType(NUdf::EDataSlot::Bool), TBlockType::EShape::Many);
+                return pb.BlockFunc("Greater", boolBlock, {left[1], right[1]});
+            };
+            Test(std::move(td), true);
+        }
+        {
+            TJoinTestData td;
+            auto& setup = *td.Setup;
+            constexpr ui64 buildRows = 1500;
+            TVector<ui64> rightKeys(buildRows);
+            TVector<ui64> rightVals(buildRows);
+            TVector<ui64> expLeftKeys;
+            TVector<ui64> expLeftVals;
+            TVector<ui64> expRightKeys;
+            TVector<ui64> expRightVals;
+            for (ui64 i = 0; i < buildRows; ++i) {
+                rightKeys[i] = i;
+                rightVals[i] = i;
+                if (i > 1400) {
+                    expLeftKeys.push_back(0);
+                    expLeftVals.push_back(1400);
+                    expRightKeys.push_back(i);
+                    expRightVals.push_back(i);
+                }
+            }
+            td.Left = ConvertVectorsToTuples(setup, TVector<ui64>{0, 1}, TVector<ui64>{1400, 2000});
+            td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+            td.Result = ConvertVectorsToTuples(setup, expLeftKeys, expLeftVals, expRightKeys, expRightVals);
+            AsCrossJoin(td);
+            td.BlockFilters = true;
+            td.CommonFilter = [&setup](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+                auto& pb = setup.GetDqProgramBuilder();
+                auto* boolBlock = pb.NewBlockType(pb.NewDataType(NUdf::EDataSlot::Bool), TBlockType::EShape::Many);
+                return pb.BlockFunc("Greater", boolBlock, {right[1], left[1]});
+            };
+            Test(std::move(td), true);
+        }
+    }
+
     Y_UNIT_TEST_LLVM(ScalarHashJoinUnderCodegen) {
         TDqSetup<LLVM> setup;
         const TVector<ui64> leftKeys = {1, 2, 3};

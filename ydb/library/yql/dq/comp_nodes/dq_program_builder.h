@@ -32,7 +32,7 @@ class TDqProgramBuilder : public TProgramBuilder {
                                  const TArrayRef<const ui32>& rightRenames, TType* returnType,
                                  TBlockHashJoinSettings settings = {}, const TJoinFilterLambda& leftFilter = {},
                                  const TJoinFilterLambda& rightFilter = {},
-                                 const TJoinCommonFilterLambda& commonFilter = {});
+                                 const TJoinCommonFilterLambda& commonFilter = {}, bool blockFilters = false);
 
     TRuntimeNode DqScalarHashJoin(TRuntimeNode leftFlow, TRuntimeNode rightFlow, EJoinKind joinKind,
                                   const TArrayRef<const ui32>& leftKeyColumns,
@@ -59,11 +59,14 @@ class TDqProgramBuilder : public TProgramBuilder {
   protected:
     TRuntimeNode::TList MakeRowArgs(TRuntimeNode input, bool forceOptional);
 
+    TRuntimeNode::TList MakeBlockRowArgs(TRuntimeNode input, bool forceOptional);
+
     TRuntimeNode MakeHashJoinSettings(const TBlockHashJoinSettings& settings);
 
     void AddJoinFilters(TCallableBuilder& callableBuilder, TRuntimeNode leftInput, TRuntimeNode rightInput,
                         EJoinKind joinKind, const TJoinFilterLambda& leftFilter,
-                        const TJoinFilterLambda& rightFilter, const TJoinCommonFilterLambda& commonFilter);
+                        const TJoinFilterLambda& rightFilter, const TJoinCommonFilterLambda& commonFilter,
+                        bool blockFilters = false);
 
     TRuntimeNode BuildHashOperator(TRuntimeNode flow, std::optional<ui64> combineMemLimit, bool spilling,
                                    const TWideLambda& keyExtractor, const TBinaryWideLambda& init,

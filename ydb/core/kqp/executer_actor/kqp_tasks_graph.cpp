@@ -1495,7 +1495,8 @@ void TKqpTasksGraph::FillInputDesc(NYql::NDqProto::TTaskInput& inputDesc, const 
     }
 }
 
-void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings) const {
+void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDqTask* result, bool serializeAsyncIoSettings,
+    NYql::NDqProto::TDqTask* sharedProgram) const {
     auto& stageInfo = GetStageInfo(task.StageId);
     ActorIdToProto(task.Meta.ExecuterId, result->MutableExecuter()->MutableActorId());
     result->SetId(task.Id);
@@ -1532,15 +1533,14 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
         FillOutputDesc(*result->AddOutputs(), output, outputIdx, enableSpilling, stageInfo);
     }
 
-    const NKqpProto::TKqpPhyStage& stage = stageInfo.Meta.GetStage(stageInfo.Id);
-    result->MutableProgram()->CopyFrom(stage.GetProgram());
-
-    for (auto& paramName : stage.GetProgramParameters()) {
-        auto& dqParams = *result->MutableParameters();
-        if (task.Meta.ShardId) {
-            dqParams[paramName] = stageInfo.Meta.Tx.Params->GetShardParam(task.Meta.ShardId, paramName);
-        } else {
-            dqParams[paramName] = stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
+    if (!sharedProgram || !sharedProgram->HasProgram()) {
+        auto* program = sharedProgram ? sharedProgram : result;
+        const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
+        program->MutableProgram()->CopyFrom(stage.GetProgram());
+        for (const auto& paramName : stage.GetProgramParameters()) {
+            (*program->MutableParameters())[paramName] = task.Meta.ShardId
+                ? stageInfo.Meta.Tx.Params->GetShardParam(task.Meta.ShardId, paramName)
+                : stageInfo.Meta.Tx.Params->SerializeParamValue(paramName);
         }
     }
 
@@ -1557,9 +1557,10 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     FillTaskMeta(stageInfo, task, *result);
 }
 
-NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings) {
+NYql::NDqProto::TDqTask* TKqpTasksGraph::ArenaSerializeTaskToProto(const TTask& task, bool serializeAsyncIoSettings,
+    NYql::NDqProto::TDqTask* sharedProgram) {
     NYql::NDqProto::TDqTask* result = GetMeta().Allocate<NYql::NDqProto::TDqTask>();
-    SerializeTaskToProto(task, result, serializeAsyncIoSettings);
+    SerializeTaskToProto(task, result, serializeAsyncIoSettings, sharedProgram);
     return result;
 }
 

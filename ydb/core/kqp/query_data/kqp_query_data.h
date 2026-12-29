@@ -236,6 +236,10 @@ public:
     void ClearPrunedParams();
     NYql::NDqProto::TData GetShardParam(ui64 shardId, const TString& name);
 
+    bool HasShardParam(ui64 shardId, const TString& name) const {
+        return !PartitionedParams.empty() && PartitionedParams.contains(std::make_pair(shardId, name));
+    }
+
     bool HasResult(ui32 txIndex, ui32 resultIndex) {
         if (!TxResults.contains(txIndex))
             return false;

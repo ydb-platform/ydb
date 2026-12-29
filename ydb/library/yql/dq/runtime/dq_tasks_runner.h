@@ -258,10 +258,13 @@ using TDqTaskRunnerParameterProvider = std::function<
 /// It accepts pointer and accepts ownership.
 class TDqTaskSettings {
 public:
-    explicit TDqTaskSettings(NDqProto::TDqTask* task, TIntrusivePtr<NActors::TProtoArenaHolder> arena = nullptr)
+    explicit TDqTaskSettings(NDqProto::TDqTask* task, TIntrusivePtr<NActors::TProtoArenaHolder> arena = nullptr,
+        const NDqProto::TDqTask* sharedProgram = nullptr)
         : Task_(nullptr)
+        , SharedProgram_(sharedProgram)
         , Arena(std::move(arena))
     {
+        Y_ABORT_UNLESS(!SharedProgram_ || (Arena && SharedProgram_->GetArena() == Arena->Get()));
         if (!task->GetArena()) {
             HeapTask_ = std::make_unique<NDqProto::TDqTask>();
             HeapTask_->Swap(task);
@@ -274,6 +277,8 @@ public:
         }
     }
 
+    TDqTaskSettings(TDqTaskSettings&&) = default;
+
     TDqTaskSettings(const TDqTaskSettings& task) {
         if (Y_LIKELY(task.HeapTask_)) {
             HeapTask_ = std::make_unique<NDqProto::TDqTask>();
@@ -282,7 +287,8 @@ public:
             Y_ABORT_UNLESS(!task.Arena);
         } else {
             Task_ = task.GetTask();
-            Arena = const_cast<TIntrusivePtr<NActors::TProtoArenaHolder>&>(task.GetArena());
+            SharedProgram_ = task.SharedProgram_;
+            Arena = task.GetArena();
         }
     }
 
@@ -296,6 +302,7 @@ public:
 
     const NDqProto::TDqTask& GetSerializedTask() const {
         Y_ABORT_UNLESS(!ParamProvider, "GetSerialized isn't supported if external ParamProvider callback is specified!");
+        Y_ABORT_UNLESS(!SharedProgram_, "A task with a shared program is not self-contained");
         return *Task_;
     }
 
@@ -334,11 +341,12 @@ public:
     {
         if (ParamProvider && ParamProvider(name, type, typeEnv, holderFactory, value)) {
 #ifndef NDEBUG
-            YQL_ENSURE(!Task_->GetParameters().contains(name), "param: " << name);
+            YQL_ENSURE(!GetParameters().contains(name), "param: " << name);
 #endif
         } else {
-            auto it = Task_->GetParameters().find(name);
-            YQL_ENSURE(it != Task_->GetParameters().end());
+            const auto& parameters = GetParameters();
+            auto it = parameters.find(name);
+            YQL_ENSURE(it != parameters.end());
 
             auto guard = typeEnv.BindAllocator();
             TDqDataSerializer::DeserializeParam(it->second, type, holderFactory, value);
@@ -354,7 +362,7 @@ public:
     }
 
     const ::NYql::NDqProto::TProgram& GetProgram() const {
-        return Task_->GetProgram();
+        return GetProgramTask().GetProgram();
     }
 
     const TProtoStringType & GetRateLimiterResource() const {
@@ -370,7 +378,7 @@ public:
     }
 
     const ::google::protobuf::Map<TProtoStringType, ::NYql::NDqProto::TData>& GetParameters() const {
-        return Task_->GetParameters();
+        return GetProgramTask().GetParameters();
     }
 
     const ::google::protobuf::Map<TProtoStringType, TProtoStringType>& GetTaskParams() const {
@@ -434,10 +442,15 @@ public:
     }
 
 private:
+    const NDqProto::TDqTask& GetProgramTask() const {
+        return SharedProgram_ ? *SharedProgram_ : *Task_;
+    }
 
     // external callback to retrieve parameter value.
     TDqTaskRunnerParameterProvider ParamProvider;
     NDqProto::TDqTask* Task_ = nullptr;
+    // Immutable fields shared by tasks on the same arena. Task_ remains independently mutable.
+    const NDqProto::TDqTask* SharedProgram_ = nullptr;
     std::unique_ptr<NDqProto::TDqTask> HeapTask_;
     TIntrusivePtr<NActors::TProtoArenaHolder> Arena;
     TVector<google::protobuf::Message*> SourceSettings;  // used only in case if we execute compute actor locally

@@ -42,6 +42,12 @@ struct TEvKqpNode {
         explicit TEvStartKqpTasksRequest(TIntrusivePtr<NActors::TProtoArenaHolder> arena)
             : TEventPBBase(std::move(arena))
         {}
+
+        NYql::NDq::TDqTaskSettings GetTaskSettings(NYql::NDqProto::TDqTask& task) const {
+            const auto& programs = Record.GetStagePrograms();
+            const auto it = programs.find(task.GetStageId());
+            return NYql::NDq::TDqTaskSettings(&task, Arena, it == programs.end() ? nullptr : &it->second);
+        }
     };
 
     struct TEvStartKqpTasksResponse : public TEventPB<TEvStartKqpTasksResponse,

@@ -40,10 +40,52 @@ namespace {
 
 const ui64 MaxTaskSize = 48_MB;
 
+void PrepareStagePrograms(const TKqpTasksGraph& graph, const TVector<ui64>& taskIds, NKikimrKqp::TEvStartKqpTasksRequest& request) {
+    // The wire key is just the stage index. All tasks with that index in this
+    // request must belong to one physical transaction and use identical parameters.
+    struct TStageGroup {
+        ui64 TxId;
+        size_t Count = 0;
+        bool CanShare = true;
+    };
+    THashMap<ui32, TStageGroup> groups;
+    for (ui64 taskId : taskIds) {
+        const auto& task = graph.GetTask(taskId);
+        auto& group = groups.try_emplace(task.StageId.StageId, TStageGroup{task.StageId.TxId}).first->second;
+        ++group.Count;
+        if (group.TxId != task.StageId.TxId) {
+            group.CanShare = false;
+        }
+        if (group.CanShare && task.Meta.ShardId) {
+            const auto& meta = graph.GetStageInfo(task.StageId).Meta;
+            for (const auto& name : meta.GetStage(task.StageId).GetProgramParameters()) {
+                if (meta.Tx.Params->HasShardParam(task.Meta.ShardId, name)) {
+                    group.CanShare = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    for (const auto& [stageId, group] : groups) {
+        if (group.CanShare && group.Count > 1) {
+            (*request.MutableStagePrograms())[stageId];
+        }
+    }
+}
+
 std::unique_ptr<TEvKqp::TEvAbortExecution> CheckRequestSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext,
         ui64 nodeId, const TEvKqpNode::TEvStartKqpTasksRequest& request) {
+    // The task limit includes its program. The request limit counts the shared bytes just once.
+    THashMap<ui32, size_t> programSizes;
+    for (const auto& [stageId, program] : request.Record.GetStagePrograms()) {
+        programSizes.emplace(stageId, program.ByteSizeLong());
+    }
     for (const auto& task : request.Record.GetTasks()) {
-        const auto size = task.ByteSizeLong();
+        size_t size = task.ByteSizeLong();
+        if (auto it = programSizes.find(task.GetStageId()); it != programSizes.end()) {
+            size += it->second;
+        }
         if (size > MaxTaskSize) {
             LOG_E("Abort execution. Task #" << task.GetId() << " size is too big: " << size << " > " << MaxTaskSize);
             return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
@@ -258,9 +300,15 @@ std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeReque
         request.MutableRuntimeSettings()->SetTimeoutMs(timeout.MilliSeconds());
     }
 
+    // Each node and each retry gets a self-contained request.
+    if (requestData.TaskIds.size() > 1 && AppData()->FeatureFlags.GetEnableKqpStageProgramSharing()) {
+        PrepareStagePrograms(TasksGraph, requestData.TaskIds, request);
+    }
+    auto& programs = *request.MutableStagePrograms();
     for (ui64 taskId : requestData.TaskIds) {
         const auto& task = TasksGraph.GetTask(taskId);
-        auto* serializedTask = TasksGraph.ArenaSerializeTaskToProto(task, true);
+        auto it = programs.find(task.StageId.StageId);
+        auto* serializedTask = TasksGraph.ArenaSerializeTaskToProto(task, true, it == programs.end() ? nullptr : &it->second);
         if (ArrayBufferMinFillPercentage) {
             serializedTask->SetArrayBufferMinFillPercentage(*ArrayBufferMinFillPercentage);
         }
@@ -544,11 +592,10 @@ TString TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize) 
         .LockTxId = TasksGraph.GetMeta().LockTxId,
         .LockNodeId = TasksGraph.GetMeta().LockNodeId,
         .LockMode = TasksGraph.GetMeta().LockMode,
-        .Task = taskDesc,
+        .Task = NDq::TDqTaskSettings(taskDesc, TasksGraph.GetMeta().GetArenaIntrusivePtr()),
         .TxInfo = TxInfo,
         .RuntimeSettings = settings,
         .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),
-        .Arena = TasksGraph.GetMeta().GetArenaIntrusivePtr(),
         .SerializedGUCSettings = SerializedGUCSettings,
         .NumberOfTasks = computeTasksSize,
         .OutputChunkMaxSize = OutputChunkMaxSize,

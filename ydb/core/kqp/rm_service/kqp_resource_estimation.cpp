@@ -7,9 +7,9 @@ using namespace NKikimrConfig;
 
 
 
-TTaskResourceEstimation BuildInitialTaskResources(const TDqTask& task) {
+TTaskResourceEstimation BuildInitialTaskResources(const TDqTask& task, const TProgram& program) {
     TTaskResourceEstimation ret;
-    const auto& opts = task.GetProgram().GetSettings();
+    const auto& opts = program.GetSettings();
     ret.TaskId = task.GetId();
     ret.ChannelBuffersCount += task.GetInputs().size() ? 1 : 0;
     ret.ChannelBuffersCount += task.GetOutputs().size() ? 1 : 0;

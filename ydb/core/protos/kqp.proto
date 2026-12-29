@@ -639,6 +639,10 @@ message TEvStartKqpTasksRequest {
     optional bool SupportShuttingDown = 21 [default = true];
     optional bool EnableWatermarks = 22 [default = false];
 
+    // Program and Parameters omitted from Tasks, keyed by StageId within this request.
+    // Stages with the same index in different transactions must stay inline.
+    map<uint32, NYql.NDqProto.TDqTask> StagePrograms = 24;
+
     reserved 15;
     reserved 16;
     reserved 18;

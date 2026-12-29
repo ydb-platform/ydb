@@ -282,4 +282,6 @@ message TFeatureFlags {
     optional bool EnableStreamingQueryDisposition = 260 [default = false];
     optional bool EnableExtraSidsControlForHttpViewer = 270 [default = false];
     optional bool EnableKqpConstraintsTransformer = 277 [default = false];
+    // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
+    optional bool EnableKqpStageProgramSharing = 444 [default = false];
 }

@@ -1258,14 +1258,22 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             const bool driveChanged = info.IsDriveStatusChanged();
             const bool maintenanceChanged = info.IsMaintenanceStatusChanged();
 
-            // Count earlier waves against the pile limit without requesting another status change.
-            // Forced drives and drives recovering in this cycle do not consume the budget.
-            if (!driveChanged && info.GetStatus() == EPDiskStatus::FAULTY && !info.HasForcedStatus() && it->second.PileId.Defined()) {
-                ++all.AlreadyFaultyByPile[ToString(*it->second.PileId)];
+            // A new failure is counted by changed below. Keep confirmed failures until BSC
+            // accepts recovery, and reserve space for outstanding requests, but not rejected ones.
+            const bool newFailure = driveChanged && !info.IsNewStatusGood();
+            if (it->second.PileId.Defined() && !info.HasForcedStatus() && !newFailure) {
+                const bool requestedFaulty = info.GetStatus() == EPDiskStatus::FAULTY
+                    && (SentinelState->ChangeRequests.contains(id) || maintenanceChanged);
+                const bool alreadyFaulty = Config.DryRun
+                    ? info.GetStatus() == EPDiskStatus::FAULTY
+                    : info.ActualStatus == EPDiskStatus::FAULTY || requestedFaulty;
+                if (alreadyFaulty) {
+                    ++all.AlreadyFaultyByPile[ToString(*it->second.PileId)];
+                }
             }
 
             if (driveChanged) {
-                if (info.IsNewStatusGood() || info.HasForcedStatus()) {
+                if (!newFailure || info.HasForcedStatus()) {
                     alwaysAllowed.insert(id);
                 } else {
                     changed.AddPDisk(id, hasGoodState);

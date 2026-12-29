@@ -232,7 +232,8 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
     Y_UNIT_TEST(DecimalColumns) {
         TKikimrRunner kikimr(TKikimrSettings().SetEnableExternalDataSources(true).SetWithSampleTables(false));
         auto client = kikimr.GetQueryClient();
-        const auto created = client.ExecuteQuery(R"(
+        const auto created = client
+                                 .ExecuteQuery(R"(
             CREATE EXTERNAL DATA SOURCE ds WITH (
                 SOURCE_TYPE = "ObjectStorage", LOCATION = "https://storage.example/bucket", AUTH_METHOD = "NONE"
             );
@@ -241,7 +242,8 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 whole Decimal(1, 0) NOT NULL,
                 fraction Decimal(35, 35)
             ) WITH (DATA_SOURCE = "ds", LOCATION = "/", FORMAT = "parquet");
-        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        )", NYdb::NQuery::TTxControl::NoTx())
+                                 .GetValueSync();
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
 
         auto stub = Ydb::Table::V1::TableService::NewStub(grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials()));
@@ -258,9 +260,11 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
         UNIT_ASSERT_VALUES_EQUAL(fraction.scale(), 35);
 
         for (const auto* type : { "Decimal(0,0)", "Decimal(36,0)", "Decimal(12,13)" }) {
-            const auto invalid = client.ExecuteQuery(fmt::format(R"(
+            const auto invalid = client
+                                     .ExecuteQuery(fmt::format(R"(
                 CREATE EXTERNAL TABLE invalid (amount {}) WITH (DATA_SOURCE = "ds", LOCATION = "/", FORMAT = "parquet");
-            )", type), NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            )", type), NYdb::NQuery::TTxControl::NoTx())
+                                     .GetValueSync();
             UNIT_ASSERT_C(!invalid.IsSuccess(), type);
             UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Invalid decimal");
         }

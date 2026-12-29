@@ -158,7 +158,7 @@ class TLiveCdcMirror {
 
     static void CreateReplication(TEnv<>& destination, const TString& sourceEndpoint, bool global = false) {
         const char* options = global
-            ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
+            ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
             : R"(CONSISTENCY_LEVEL = "ROW")";
         Scheme(destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",

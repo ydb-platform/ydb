@@ -6,6 +6,9 @@ namespace NStorage {
 class TNodeWardenTestPeer {
 public:
     using TRestartDrainReminder = TNodeWarden::TEvPrivate::TEvRestartDrainReminder;
+    static NKikimrBlobStorage::TDriveData* AddMockDevice(TNodeWarden& warden) {
+        return warden.MockDevicesConfig.AddDevices();
+    }
     static auto& AddPDisk(TNodeWarden& warden, ui32 pdiskId) {
         NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk record;
         return warden.LocalPDisks.emplace(TPDiskKey(1, pdiskId), TPDiskRecord(std::move(record))).first->second.Record;

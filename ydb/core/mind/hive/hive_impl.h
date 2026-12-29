@@ -354,7 +354,7 @@ protected:
 
     void EnqueueForcedReassign(TForcedReassign reassign);
     void Handle(TEvApplyForcedReassign::TPtr& ev);
-    ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups = {});
+    ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TEvHive::TEvReassignTablet::TPtr forcedRequest = {});
     ITransaction* CreateUpdateTabletGroups(TForcedReassign reassign);
     ITransaction* CreateCheckTablets();
     ITransaction* CreateSyncTablets(const TActorId &local, NKikimrLocal::TEvSyncTablets& rec);

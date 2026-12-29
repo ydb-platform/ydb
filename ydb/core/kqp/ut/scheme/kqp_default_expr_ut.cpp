@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/cms/console/console.h>
@@ -824,8 +825,9 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT(!parser.ColumnParser("matched").GetBool());
     }
 
-    Y_UNIT_TEST_TWIN(AlterDefaultDialectIsStableAcrossApis, AlterThroughTableApi) {
-        TTestFixture fixture;
+    Y_UNIT_TEST_QUAD(AlterDefaultDialectIsStableAcrossApis, AlterThroughTableApi, NewRbo) {
+        auto appConfig = RowTablePlanConfig(NewRbo, DefaultExprAppConfig());
+        TTestFixture fixture(TKikimrSettings(appConfig).SetWithSampleTables(false));
         fixture.Exec(DefaultExprDDL("v Bool DEFAULT true, empty_in Bool DEFAULT true"));
 
         auto tableClient = fixture.Runner().GetTableClient();
@@ -839,7 +841,16 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         alter(TStringBuilder() << "ALTER TABLE TestTable ALTER COLUMN empty_in SET DEFAULT " << emptyIn << ";");
 
         AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "v"), "2 IN (1, NULL)");
-        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "empty_in"), emptyIn);
+        const auto emptyInColumn = fixture.ColumnDesc("/Root/TestTable", "empty_in");
+        if (NewRbo || AlterThroughTableApi) {
+            AssertFromExpression(emptyInColumn, emptyIn);
+        } else {
+            // The old Query API optimizer folds ANSI IN () to false before storing the default.
+            UNIT_ASSERT_C(emptyInColumn.HasDefaultFromLiteral(), emptyInColumn.ShortDebugString());
+            const auto& value = emptyInColumn.GetDefaultFromLiteral().value();
+            UNIT_ASSERT(value.has_bool_value());
+            UNIT_ASSERT(!value.bool_value());
+        }
 
         auto result = session.ExecuteDataQuery("INSERT INTO `/Root/TestTable` (k) VALUES (1);",
             NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();

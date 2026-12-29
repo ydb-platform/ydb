@@ -379,7 +379,6 @@ struct TPartitionTablesOptions
     //! If #EnableCookies is true and both #DataWeightPerPartition and #CompressedDataSizePerPartition are std::nullopt,
     //! return one cookie per static table row range in input path and range order.
     //! An omitted range list selects the whole table.
-    //! Nonempty ranges for each input path must together form a contiguous interval.
     bool EnableCookies = false;
     //! Whether to include node descriptors in the cookie (effective only when EnableCookies is true).
     //! Increases cookie size but likely reduces read latency with ReadTablePartition.

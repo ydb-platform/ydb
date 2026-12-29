@@ -78,7 +78,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         TResponseDataTracker req{GetElapsedTicksAsSeconds(), Now() - ReadQueue.front().ReadStartTime, ev};
         if (AppData()->FeatureFlags.GetTransferInternalDataDecompression()) {
             DecompressQueue.emplace_back(std::move(req));
-            Send(SelfId(), new TEvents::TEvWakeup(DecompressWakeupTag));
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(DecompressWakeupTag));
         } else {
             ResponseQueue.emplace_back(std::move(req));
             ProcessData();
@@ -112,7 +112,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         }
         ResponseQueue.emplace_back(std::move(requestData));
         DecompressQueue.pop_front();
-        Send(SelfId(), new TEvents::TEvWakeup(DecompressionDoneWakeupTag));
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(DecompressionDoneWakeupTag));
     }
 
     void DecompressMessage(TTopicMessage& message) {
@@ -253,6 +253,9 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
 
     void Handle(TEvYdbProxy::TEvCommitOffsetResponse::TPtr& ev) {
         if (!ev->Get()->Result.IsSuccess()) {
+            if (LeaveOnAuthenticationFailure(ev->Get()->Result.GetStatus())) {
+                return;
+            }
             YDB_LOG_WARN("Handle",
                 {"ev", ev->Get()->ToString()});
             return Leave(TEvWorker::TEvGone::UNAVAILABLE);
@@ -285,7 +288,34 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         return std::make_unique<TEvYdbProxy::TEvCommitOffsetRequest>(topicName, partitionId, consumerName, CommittedOffset, std::move(settings));
     }
 
+    bool LeaveOnAuthenticationFailure(NYdb::EStatus status) {
+        const auto failure = ClassifyAuthFailure(status, Settings.AuthFailurePolicy_);
+        if (failure == EAuthFailure::None) {
+            return false;
+        }
+
+        // Remote issues are untrusted and may contain credentials. Preserve
+        // the typed SDK cause, without logging or forwarding their text.
+        YDB_LOG_WARN("Source authentication failed",
+            {"status", status});
+        if (Settings.ReportStats_) {
+            SendError();
+        }
+
+        const TString issue = TStringBuilder() << "Source authentication failed (" << status << ")";
+        if (failure == EAuthFailure::Stop) {
+            Leave(TEvWorker::TEvGone::AUTH_ERROR, issue);
+        } else {
+            Leave(TEvWorker::TEvGone::UNAVAILABLE, issue);
+        }
+        return true;
+    }
+
     void Handle(TEvYdbProxy::TEvTopicReaderGone::TPtr& ev) {
+        if (LeaveOnAuthenticationFailure(ev->Get()->Result.GetStatus())) {
+            return;
+        }
+
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
         if (Settings.ReportStats_) {

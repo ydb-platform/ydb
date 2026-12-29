@@ -22,11 +22,11 @@ namespace NKikimr::NStorage {
             ev->Record.SetBridgeCapable(static_cast<bool>(Cfg->BridgeConfig));
             ev->Record.SetPileListChangeCapable(true);
             ev->Record.SetBridgeFeatureLevel(BridgeFeatureLevelCombined);
-            TActivationContext::Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
+            TActivationContext::Send(IEventHandle::New(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
                 ev.release(), IEventHandle::FlagSubscribeOnSession, ++StaticNodeSubscriptionCookie));
         } else if (timestamp != TMonotonic::Max()) {
             if (!ReconnectScheduled) {
-                TActivationContext::Schedule(timestamp, IEventHandle::Create(TEvPrivate::EvReconnect, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Schedule(timestamp, IEventHandle::New(TEvPrivate::EvReconnect, 0, SelfId(), {}, nullptr, 0));
                 ReconnectScheduled = true;
             }
         }
@@ -64,7 +64,7 @@ namespace NKikimr::NStorage {
             ApplyStorageConfig(record.GetConfig());
         }
         if (record.GetNoQuorum()) {
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, StaticNodeSessionId, SelfId(),
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0, StaticNodeSessionId, SelfId(),
                 nullptr, 0));
             ConnectedToStaticNode = 0;
             StaticNodeSessionId = {};
@@ -166,7 +166,7 @@ namespace NKikimr::NStorage {
                 AddCacheUpdate(record.MutableCacheUpdate(), it, true);
             }
         }
-        auto handle = IEventHandle::CreateUnique(actorId, SelfId(), ev.release());
+        auto handle = IEventHandle::MakeUnique(actorId, SelfId(), ev.release());
         handle->Rewrite(TEvInterconnect::EvForward, sessionId);
         TActivationContext::Send(std::move(handle));
     }

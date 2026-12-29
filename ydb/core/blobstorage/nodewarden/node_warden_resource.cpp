@@ -312,7 +312,7 @@ void TNodeWarden::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         }
     }
 
-    TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, 0, ev->Sender, SelfId(),
+    TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, 0, ev->Sender, SelfId(),
         nullptr, ev->Cookie));
 
     if (BridgeInfo) {
@@ -467,7 +467,7 @@ void TNodeWarden::ApplyStateStorageConfig() {
         const TActorId newInstance = as->Register(CreateStateStorageProxy(StateStorageInfo, BoardInfo, SchemeBoardInfo),
             TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
         const TActorId stubInstance = as->RegisterLocalService(MakeStateStorageProxyID(), newInstance);
-        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, stubInstance, newInstance, nullptr, 0));
+        TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, stubInstance, newInstance, nullptr, 0));
         StateStorageProxyConfigured = true;
     }
 
@@ -478,7 +478,7 @@ void TNodeWarden::ApplyStateStorageConfig() {
                 {"marker", "NW43"},
                 {"replicaId", replicaId});
             const TActorId actorId = as->RegisterLocalService(replicaId, TActorId());
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
 }

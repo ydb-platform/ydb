@@ -1,0 +1,19 @@
+use plato;
+
+pragma Engine = "ytflow";
+
+$rows =
+    select
+        AsTuple(key, category) as composite,
+        ts
+    from Input;
+
+insert into Output
+select
+    SessionStart() as session_start,
+    count(*) as count_values,
+    0ul as count_if_values
+from $rows
+group by
+    composite,
+    SessionWindow(Unwrap(cast(Datetime::FromSeconds(Unwrap(ts)) as Timestamp)), Interval("PT5S"));

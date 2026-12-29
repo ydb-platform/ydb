@@ -422,8 +422,7 @@ class GrpcTransport:
                 raise WaitTimeout('TestShardControl RPC deadline expired; outcome may be unknown')
             request.NbsDbgLikeLoadControl.RpcTimeoutMs = max(1, int(remaining * 1000))
             options = [('grpc.max_receive_message_length', 256 << 20)]
-            channel = (grpc.secure_channel(endpoint.host_with_grpc_port,
-                       grpc.ssl_channel_credentials(self.params.get_cafile_data()), options)
+            channel = (grpc.secure_channel(endpoint.host_with_grpc_port, self.params.grpc_credentials(), options)
                        if endpoint.protocol == 'grpcs' else
                        grpc.insecure_channel(endpoint.host_with_grpc_port, options))
             try:

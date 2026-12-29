@@ -119,6 +119,10 @@ namespace NKikimr::NGroupSyncer {
             (Stage != NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP || Step != 1);
     }
 
+    bool TSyncerActor::ChecksTargetData() const {
+        return Reconcile ? Thorough : Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA;
+    }
+
     void TSyncerActor::CountToCopy(const TLogoBlobID& id) {
         SyncerDataStats->BytesToCopy += id.BlobSize();
     }
@@ -171,10 +175,6 @@ namespace NKikimr::NGroupSyncer {
     }
 
     void TSyncerActor::DoMergeLoop() {
-        if (SourceState.RequestInFlight || TargetState.RequestInFlight) {
-            return; // nothing to merge yet
-        }
-
         std::vector<TLogoBlobID> keepToIssue;
         std::vector<TLogoBlobID> doNotKeepToIssue;
 
@@ -256,8 +256,25 @@ namespace NKikimr::NGroupSyncer {
             issueCollectGarbage(sourceItem->Hard, targetItem ? &targetItem->Hard : nullptr, true);
         };
 
+        // the target holds the data of the blob, only the flags may differ
+        auto syncFlags = [&](auto *sourceItem, auto *targetItem, const TLogoBlobID& blobId) {
+            if (sourceItem->DoNotKeep && !targetItem->DoNotKeep) {
+                doNotKeepToIssue.push_back(blobId);
+            } else if (sourceItem->Keep && !targetItem->Keep && !targetItem->DoNotKeep) {
+                keepToIssue.push_back(blobId);
+            }
+        };
+
         // check the target blob (restoring its redundancy) and copy it from the source when it is missing
         auto restoreBlob = [&](auto *sourceItem, auto *targetItem, const TLogoBlobID& blobId, bool missingData) {
+            SyncerDataStats->BytesTotal += blobId.BlobSize();
+            ++SyncerDataStats->BlobsTotal;
+            if (!missingData && targetItem->Complete) { // the scan has already found all the parts of it
+                syncFlags(sourceItem, targetItem, blobId);
+                SyncerDataStats->BytesDone += blobId.BlobSize();
+                ++SyncerDataStats->BlobsDone;
+                return;
+            }
             RestoreQueue.push_back(blobId);
             if (missingData) {
                 CountToCopy(blobId);
@@ -271,8 +288,6 @@ namespace NKikimr::NGroupSyncer {
             if (sourceItem->DoNotKeep && (!targetItem || !targetItem->DoNotKeep)) {
                 doNotKeepToIssue.push_back(blobId);
             }
-            SyncerDataStats->BytesTotal += blobId.BlobSize();
-            ++SyncerDataStats->BlobsTotal;
         };
 
         auto mergeBlobs = [&](auto *sourceItem, auto *targetItem, const auto& key) {
@@ -292,11 +307,7 @@ namespace NKikimr::NGroupSyncer {
                 if (sourceItem && (Thorough || missingData)) {
                     restoreBlob(sourceItem, targetItem, blobId, missingData);
                 } else if (sourceItem) {
-                    if (sourceItem->DoNotKeep && !targetItem->DoNotKeep) {
-                        doNotKeepToIssue.push_back(blobId);
-                    } else if (sourceItem->Keep && !targetItem->Keep && !targetItem->DoNotKeep) {
-                        keepToIssue.push_back(blobId);
-                    }
+                    syncFlags(sourceItem, targetItem, blobId);
                 } else if (targetItem->Keep && !targetItem->DoNotKeep) {
                     // the source has collected the blob (or the write racing the scan has got to the target first)
                     AbsenceQueue.push_back(blobId);
@@ -377,6 +388,7 @@ namespace NKikimr::NGroupSyncer {
 #define MERGE(NAME) \
         if (!DoMergeEntities(SourceState.NAME, TargetState.NAME, SourceState.NAME##Finished, TargetState.NAME##Finished, \
                 merge##NAME, LastMerged##NAME)) { \
+            ReadAhead(); \
             finish(); \
             ProcessRestoreQueue(); \
             return; \
@@ -501,13 +513,6 @@ namespace NKikimr::NGroupSyncer {
             if (targetItem) {
                 target.pop_front();
             }
-        }
-
-        if (!sourceFinished && source.empty()) {
-            IssueAssimilateRequest(false);
-        }
-        if (!targetFinished && target.empty()) {
-            IssueAssimilateRequest(true);
         }
 
         return false;
@@ -846,6 +851,16 @@ namespace NKikimr::NGroupSyncer {
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Assimilator operation
 
+    void TSyncerActor::ReadAhead() {
+        for (const bool toTargetGroup : {false, true}) {
+            const TAssimilateState& state = GroupAssimilateState[toTargetGroup];
+            const size_t numItems = state.Blocks.size() + state.Barriers.size() + state.Blobs.size();
+            if (!state.RequestInFlight && !state.BlobsFinished && numItems < MaxItemsToReadAhead) {
+                IssueAssimilateRequest(toTargetGroup);
+            }
+        }
+    }
+
     void TSyncerActor::IssueAssimilateRequest(bool toTargetGroup) {
         TAssimilateState& state = GroupAssimilateState[toTargetGroup];
 
@@ -869,9 +884,11 @@ namespace NKikimr::NGroupSyncer {
         // The size of a page is known only after it has come, so a page gets charged when the next one is requested. There
         // is one such request at a time, so this can't let much through. Reading ends with a result having no items, and it
         // is the only one left uncharged, unless the syncer gets stopped between pages.
-        IssueQuery(toTargetGroup, NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(
+        auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(
             state.SkipBlocksUpTo, state.SkipBarriersUpTo, state.SkipBlobsUpTo,
-            /*ignoreDecommitState=*/ true, /*reverse=*/ true),
+            /*ignoreDecommitState=*/ true, /*reverse=*/ true);
+        request->IncludePartPlacement = toTargetGroup && ScansBlobs() && ChecksTargetData();
+        IssueQuery(toTargetGroup, std::move(request),
             TQueryPayload{
                 .ToTargetGroup = toTargetGroup,
             }, std::exchange(state.UnchargedReplyBytes, 0));

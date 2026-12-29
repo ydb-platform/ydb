@@ -120,6 +120,7 @@ void RunTPCHBenchmark(bool columnStore, std::vector<ui32> queries, bool newRbo) 
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
@@ -368,6 +369,7 @@ void TimePerf_YqlTest(const EBenchType type, ui32 queryId, const bool columnStor
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     if (!useCBO) {
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(0);
@@ -376,7 +378,7 @@ void TimePerf_YqlTest(const EBenchType type, ui32 queryId, const bool columnStor
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     auto kikimrSettings = NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false);
 
-    kikimrSettings.LogSettings->DefaultLogPriority = NActors::NLog::EPriority::PRI_CRIT;
+    kikimrSettings.LogSettings.emplace().DefaultLogPriority = NActors::NLog::EPriority::PRI_CRIT;
     TKikimrRunner kikimr(kikimrSettings);
     
     auto db = kikimr.GetTableClient();

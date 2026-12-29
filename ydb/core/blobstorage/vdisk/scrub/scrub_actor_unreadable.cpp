@@ -153,7 +153,7 @@ namespace NKikimr {
                 }
             }
             if (when != TInstant::Max()) {
-                GetActorSystem()->Schedule(when, IEventHandle::Create(ScrubCtx->SkeletonId, SelfActorId,
+                GetActorSystem()->Schedule(when, IEventHandle::New(ScrubCtx->SkeletonId, SelfActorId,
                     NActors::NewEvent<TEvTakeHullSnapshot>(false)));
                 GenerateRestoreCorruptedBlobQueryScheduled = true;
             }

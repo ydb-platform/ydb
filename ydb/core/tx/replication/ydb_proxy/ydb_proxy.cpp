@@ -28,6 +28,13 @@ using namespace NYdb::NTopic;
 using namespace NYdb::NExport;
 using namespace NYdb::NOperation;
 
+EAuthFailurePolicy GetAuthFailurePolicy(const NKikimrReplication::TConnectionParams& params) {
+    if (!params.GetEndpoint().empty() && params.HasStaticCredentials()) {
+        return EAuthFailurePolicy::StaticLoginInitialization;
+    }
+    return EAuthFailurePolicy::SourceRejectionOnly;
+}
+
 void TEvYdbProxy::TReadTopicResult::Out(IOutputStream& out) const {
     out << "{"
         << " PartitionId: " << PartitionId
@@ -106,7 +113,7 @@ private:
             std::lock_guard<std::mutex> lock(RWActorSystem);
 
             if (ActorSystem) {
-                ActorSystem->Send(IEventHandle::Create(recipient, Self, ev, 0, cookie));
+                ActorSystem->Send(IEventHandle::New(recipient, Self, ev, 0, cookie));
             }
         }
 

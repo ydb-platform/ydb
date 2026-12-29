@@ -113,7 +113,7 @@ void TDDiskActor::TDirectIoOpBase::OnComplete(NActors::TActorSystem* actorSystem
     // Defer logical Done() until retries finish or fail terminally.
     if (Y_UNLIKELY(PrepareRetry())) {
         ++RetryCount;
-        actorSystem->Send(IEventHandle::Create(DDiskId, {},
+        actorSystem->Send(IEventHandle::New(DDiskId, {},
             NActors::NewEvent<TDDiskActor::TEvPrivate::TEvRetryIO>(guard.Release())));
         return;
     }

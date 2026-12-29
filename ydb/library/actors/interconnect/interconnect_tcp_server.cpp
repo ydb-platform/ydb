@@ -29,7 +29,7 @@ namespace NActors {
     }
 
     TAutoPtr<IEventHandle> TInterconnectListenerTCP::AfterRegister(const TActorId& self, const TActorId& parentId) {
-        return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>(), 0);
+        return IEventHandle::New(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>(), 0);
     }
 
     void TInterconnectListenerTCP::Die(const TActorContext& ctx) {

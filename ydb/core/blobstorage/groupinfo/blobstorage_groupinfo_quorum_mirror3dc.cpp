@@ -246,6 +246,25 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPart
     return copies[localRealm] < requiredCopies ? 1u << localRealm : 0;
 }
 
+// The others may have never learned about a copy written right before its VDisk lost the data. Without this copy a confirmed
+// blob may look like an unconfirmed one, and Discover skips such blobs. So the VDisk adds the copy again, wherever its place
+// in the subgroup is, unless the known copies are enough for a confirmed blob.
+ui32 TBlobStorageGroupInfo::TBlobQuorum::GetForgottenParts(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+    Y_ABORT_UNLESS(idxInSubgroup < 9);
+    const std::array<ui32, 3> copies = CountParts(parts);
+    const ui32 localRealm = idxInSubgroup % 3;
+    const bool localPartPresent = parts.GetDisksWithPart(localRealm) & (1u << idxInSubgroup);
+    if (!IsIncluded(Realms[localRealm]) || localPartPresent || copies[localRealm] >= 2 || CheckEnsuredLayout(copies)) {
+        return 0; // no layout needs more than two copies in a realm
+    }
+    for (ui32 realm = 0; realm < 3; ++realm) {
+        if (copies[realm] && IsReadable(Realms[realm])) { // there is a source to restore the copy from
+            return 1u << localRealm;
+        }
+    }
+    return 0;
+}
+
 // Uncertain disks include errors and NOT_YET replies.
 TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::TBlobQuorum::GetBlobState(const TSubgroupPartLayout& parts,
         const TBlobStorageGroupInfo::TSubgroupVDisks& failedDisks) const {

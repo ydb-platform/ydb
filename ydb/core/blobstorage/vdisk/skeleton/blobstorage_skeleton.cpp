@@ -2226,7 +2226,7 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         // ANUBIS/OSIRIS SECTOR
         ////////////////////////////////////////////////////////////////////////
-        TActorId StartOsiris(const TActorId& notifyId, const TActorContext& ctx) {
+        TActorId StartOsiris(const TActorId& notifyId, bool lostData, const TActorContext& ctx) {
             // NOTE:
             // We take ordinary snapshot. Their can be a race, that LocalSyncData
             // may be in-flight at this moment, so we can't take lsn exclusively.
@@ -2236,14 +2236,14 @@ namespace NKikimr {
             const auto& hullDs = Hull->GetHullDs();
             IActor *actor = CreateHullOsiris(notifyId, ctx.SelfID, ctx.SelfID, GInfo, hullDs->HullCtx,
                 hullDs->LogoBlobs->GetIndexSnapshot(), hullDs->Barriers->GetMemViewSnapshot(),
-                confirmedLsn, Config->AnubisOsirisMaxInFly);
+                confirmedLsn, Config->AnubisOsirisMaxInFly, lostData);
             const TActorId aid = ctx.Register(actor);
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             return aid;
         }
 
         void Handle(TEvCallOsiris::TPtr& ev, const TActorContext& ctx) {
-            StartOsiris(ev->Sender, ctx);
+            StartOsiris(ev->Sender, true /*lostData*/, ctx);
         }
 
         void Handle(TEvPeerSyncedForGeneration::TPtr& ev, const TActorContext& ctx) {
@@ -2337,7 +2337,7 @@ namespace NKikimr {
             }
             if (GenerationSync->RepeatOsiris) {
                 ReplOnlyPhantomsRemain = false;
-                RepeatOsirisId = StartOsiris(SelfId(), ctx);
+                RepeatOsirisId = StartOsiris(SelfId(), false /*lostData*/, ctx);
             }
             GenerationSync.reset();
             UpdateReplState();

@@ -700,12 +700,13 @@ TBlobStorageGroupInfo::EBlobState TBlobStorageGroupInfo::GetGeometryBlobStateWit
 }
 
 ui32 TBlobStorageGroupInfo::GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
-        bool allowNormalOsiris22) const {
+        bool allowNormalOsiris22, bool lostData) const {
     switch (Type.GetErasure()) {
         case TBlobStorageGroupType::ErasureMirror3dc: {
             const auto quorum = TryPrepareBlobQuorum(blobHash);
             Y_ABORT_UNLESS(quorum, "Unsupported mirror-3-dc realm states");
-            return quorum->GetPartsToResurrect(parts, idxInSubgroup, allowNormalOsiris22);
+            const ui32 partsMask = quorum->GetPartsToResurrect(parts, idxInSubgroup, allowNormalOsiris22);
+            return partsMask || !lostData ? partsMask : quorum->GetForgottenParts(parts, idxInSubgroup);
         }
         case TBlobStorageGroupType::ErasureMirror3of4:
             return NQuorum::GetMirror3of4PartsToResurrect(parts, idxInSubgroup);

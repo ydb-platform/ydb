@@ -2225,6 +2225,7 @@ namespace NKikimr::NBsController {
             settings->AddPDiskSpaceColorBorder(PDiskSpaceColorBorder);
             settings->AddDatabaseSpaceBlockColor(DatabaseSpace.GetBlockColor());
             settings->AddDatabaseSpaceUnblockColor(DatabaseSpace.GetUnblockColor());
+            settings->AddEnableSeparateDatabaseSpaceErrors(DatabaseSpace.GetSeparateErrors());
             settings->AddEnableGroupLayoutSanitizer(GroupLayoutSanitizerEnabled);
             // TODO: settings->AddSerialManagementStage(SerialManagementStage);
             settings->AddAllowMultipleRealmsOccupation(AllowMultipleRealmsOccupation);

@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+import "google/protobuf/empty.proto";
+import "ydb/public/api/protos/draft/ydb_replication.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
+import "ydb/public/api/protos/ydb_status_codes.proto";
+import "ydb/public/api/protos/ydb_table.proto";
+
+package Ydb.Cdc;
+option java_package = "com.yandex.ydb.cdc";
+
+// Each tag is the physical column ID of the corresponding cell in data.
+message SerializedCells {
+    repeated uint32 tags = 1;
+    bytes data = 2;
+}
+
+message DataChange {
+    SerializedCells key = 1;
+    SerializedCells old_image = 2;
+    SerializedCells new_image = 3;
+    oneof row_operation {
+        SerializedCells upsert = 4;
+        google.protobuf.Empty erase = 5;
+        SerializedCells reset = 6;
+    }
+    string user_sid = 7;
+    string trace_id = 8;
+}
+
+message SchemaChange {
+    uint64 version = 1;
+    repeated Table.ColumnMeta columns = 2;
+    repeated string primary_key = 3;
+    repeated Table.ColumnFamily families = 4;
+    repeated Table.TableIndex indexes = 5;
+}
+
+message Heartbeat {}
+
+message ChecksumCheckpoint {
+    string algorithm = 1;
+    uint32 algorithm_version = 2;
+}
+
+message ChecksumResult {
+    ChecksumCheckpoint checkpoint = 1;
+    StatusIds.StatusCode status = 2;
+    repeated Issue.IssueMessage issues = 3;
+    Replication.TableChecksum checksum = 4;
+}
+
+message ChangeRecord {
+    optional uint64 step = 3;
+    optional uint64 tx_id = 4;
+    oneof kind {
+        DataChange data_change = 8;
+        Heartbeat heartbeat = 9;
+        SchemaChange schema_change = 11;
+        ChecksumCheckpoint checksum_checkpoint = 12;
+        ChecksumResult checksum_result = 13;
+    }
+}

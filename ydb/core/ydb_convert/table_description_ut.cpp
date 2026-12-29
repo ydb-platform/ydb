@@ -221,6 +221,22 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         return result;
     }
 
+    Y_UNIT_TEST(BinaryChangefeedNotSupported) {
+        Ydb::Table::Changefeed feed;
+        feed.set_name("feed");
+        feed.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        feed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        feed.set_schema_changes(true);
+        feed.mutable_compression()->mutable_zstd()->set_level(5);
+
+        NKikimrSchemeOp::TCdcStreamDescription out;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT(!FillChangefeedDescription(out, feed, status, error));
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_STRING_CONTAINS(error, "BINARY changefeed format");
+    }
+
     Y_UNIT_TEST(ChangefeedTopicMaxDefaultsToMin) {
         Ydb::Table::Changefeed changefeed;
         auto& settings = *changefeed.mutable_topic_partitioning_settings();

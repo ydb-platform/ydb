@@ -30,6 +30,7 @@ SRCS(
     persqueue_error_codes_v1.proto
     ydb_auth.proto
     ydb_bridge_common.proto
+    ydb_cdc.proto
     ydb_clickhouse_internal.proto
     ydb_cms.proto
     ydb_common.proto

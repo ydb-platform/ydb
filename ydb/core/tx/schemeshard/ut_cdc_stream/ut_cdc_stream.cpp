@@ -2939,9 +2939,9 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
-    void CheckHashPartitioningWhenKeyRangeIsDefault(const NKikimrSchemeOp::TCreateCdcStream& op) {
+    void CheckHashPartitioningWhenKeyRangeIsDefault(const NKikimrSchemeOp::TCreateCdcStream& op, bool keyRangeEnabled = true) {
         TFeatureFlags featureFlags;
-        featureFlags.SetEnableCdcKeyRangePartitioning(true);
+        featureFlags.SetEnableCdcKeyRangePartitioning(keyRangeEnabled);
         featureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
         const auto choice = NCdc::ChoosePartitioningMode(op, 4, TSchemeLimits{}.MaxShardsInPath, featureFlags);
         UNIT_ASSERT_C(choice.first, choice.second);
@@ -2950,6 +2950,16 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(ShouldKeepHashPartitioningForReplicationWithoutKeyRangeSupportWhenKeyRangeIsDefault) {
         CheckHashPartitioningWhenKeyRangeIsDefault(ReplicationStream(false));
+    }
+
+    Y_UNIT_TEST(ShouldKeepHashPartitioningForChangefeedWhenKeyRangeIsDefaultButDisabled) {
+        CheckHashPartitioningWhenKeyRangeIsDefault(OrdinaryChangefeed(), false);
+    }
+
+    Y_UNIT_TEST(ShouldKeepHashPartitioningForDisabledTopicAutoPartitioningWhenKeyRangeIsDefault) {
+        auto changefeed = OrdinaryChangefeed();
+        changefeed.SetTopicAutoPartitioning(false);
+        CheckHashPartitioningWhenKeyRangeIsDefault(changefeed);
     }
 
     Y_UNIT_TEST_FLAG(ShouldKeepHashPartitioningForExplicitTopicPartitioningWhenKeyRangeIsDefault, topicAutoPartitioning) {

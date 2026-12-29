@@ -51,15 +51,18 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
     return false;
 }
 
+bool IsAsyncReplicationStream(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
+    return AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
+}
+
 bool ShouldUseKeyRangeByDefault(const NKikimrSchemeOp::TCreateCdcStream& op, const TFeatureFlags& featureFlags) {
     const auto& streamDesc = op.GetStreamDescription();
     const bool isBackup = streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto;
-    const bool isReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
-        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
-    });
     const bool hasOwnPartitioning = op.HasTopicPartitions() || op.HasTopicAutoPartitioning();
     return featureFlags.GetEnableChangefeedKeyRangePartitioningByDefault()
-        && !isBackup && !isReplication && !hasOwnPartitioning;
+        && !isBackup && !IsAsyncReplicationStream(streamDesc) && !hasOwnPartitioning;
 }
 
 bool ShouldUseKeyRangePartitioning(
@@ -1194,9 +1197,7 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     const auto& streamDesc = op.GetStreamDescription();
     const auto& streamName = streamDesc.GetName();
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
-    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
-        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
-    });
+    const bool isAsyncReplication = IsAsyncReplicationStream(streamDesc);
 
     const auto access = GetStreamAccess(tx);
     const auto checksResult = DoNewStreamPathChecks(

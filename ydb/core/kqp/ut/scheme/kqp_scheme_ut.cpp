@@ -10138,21 +10138,12 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             --!syntax_v1
             ALTER TABLE `/Root/table` ADD CHANGEFEED `feed` WITH (MODE = 'UPDATES', FORMAT = 'JSON');
         )");
-        execute(R"(
-            --!syntax_v1
-            ALTER TABLE `/Root/table` ADD CHANGEFEED `hash_feed` WITH (
-                MODE = 'UPDATES', FORMAT = 'JSON', TOPIC_AUTO_PARTITIONING = 'DISABLED'
-            );
-        )");
 
         // then
         const auto feed = DescribeTopic(pq, "/Root/table/feed");
         UNIT_ASSERT_VALUES_EQUAL(feed.GetPartitions().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(feed.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy(),
             KeyRangeByDefault ? EAutoPartitioningStrategy::ScaleUp : EAutoPartitioningStrategy::Disabled);
-        const auto hashFeed = DescribeTopic(pq, "/Root/table/hash_feed");
-        UNIT_ASSERT_VALUES_EQUAL(hashFeed.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy(),
-            EAutoPartitioningStrategy::Disabled);
     }
 
     Y_UNIT_TEST(ChangefeedAttributes) {

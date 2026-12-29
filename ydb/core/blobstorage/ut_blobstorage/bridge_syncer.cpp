@@ -2377,6 +2377,149 @@ Y_UNIT_TEST_SUITE(BridgeSyncerDataCheck) {
     }
 }
 
+Y_UNIT_TEST_SUITE(BridgeSyncerReadAhead) {
+    // A syncer comparing blobs that exist only in the pages the test answers its scan requests with. The blob ids differ in
+    // steps only and go from the greatest one to 1, and the source has one blob more, which is the first of all.
+    struct TScanEnv {
+        static constexpr ui32 NumTargetBlobs = 30'000;
+        static constexpr ui32 NumBlobs[2] = {NumTargetBlobs + 1, NumTargetBlobs}; // indexed by toTargetGroup
+        static constexpr ui32 BlobSize = 100;
+
+        const ui32 PageSize;
+        TEnvironmentSetup Env{{
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        }};
+        std::shared_ptr<NGroupSyncer::TSyncerDataStats> Stats = std::make_shared<NGroupSyncer::TSyncerDataStats>();
+        TActorId Syncer;
+        std::unique_ptr<IEventHandle> Requests[2]; // the ones waiting for a page
+        std::unique_ptr<IEventHandle> Completion;
+
+        TScanEnv(ui32 pageSize)
+            : PageSize(pageSize)
+        {
+            using namespace NBridgeTest;
+            auto group = GetGroupInfo(Env, CreatePoolAndGetGroup(Env));
+            auto *state = group.MutableBridgeGroupState();
+            const TGroupId source = TGroupId::FromValue(state->GetPile(0).GetGroupId());
+            const TGroupId target = TGroupId::FromValue(state->GetPile(1).GetGroupId());
+            state->MutablePile(1)->SetStage(NKikimrBridge::TGroupState::WRITE_KEEP);
+            const auto info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
+            UNIT_ASSERT(info);
+            const TActorId sourceProxy = MakeBlobStorageProxyID(source);
+            const TActorId targetProxy = MakeBlobStorageProxyID(target);
+            Env.Runtime->FilterFunction = [this, sourceProxy, targetProxy](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (!Syncer || ev->Sender != Syncer) {
+                    return true;
+                }
+                // a request to a proxy that hasn't started on this node yet comes to NodeWarden first
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvAssimilate &&
+                        (ev->Recipient == sourceProxy || ev->Recipient == targetProxy)) {
+                    auto& request = Requests[ev->Recipient == targetProxy];
+                    UNIT_ASSERT(!request); // there is one request to a side at a time
+                    request = std::move(ev);
+                    return false;
+                } else if (ev->GetTypeRewrite() == NStorage::TEvNodeWardenNotifySyncerFinished::EventType) {
+                    Completion = std::move(ev);
+                    return false;
+                }
+                return true;
+            };
+            Syncer = Env.Runtime->Register(NGroupSyncer::CreateSyncerActor(info, source, target, Stats, nullptr), 1);
+            WaitUntil(Env, [&] { return Requests[0] && Requests[1]; }, "the first requests");
+        }
+
+        ~TScanEnv() {
+            Env.Runtime->FilterFunction = {};
+        }
+
+        void Wait() {
+            Env.Sim(TDuration::Seconds(1));
+        }
+
+        // returns false when this page is the last one of the side
+        bool Answer(bool toTargetGroup) {
+            const auto request = std::exchange(Requests[toTargetGroup], nullptr);
+            UNIT_ASSERT(request);
+            const auto& skipUpTo = request->Get<TEvBlobStorage::TEvAssimilate>()->SkipBlobsUpTo;
+            auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilateResult>(NKikimrProto::OK);
+            for (ui32 step = skipUpTo ? skipUpTo->Step() - 1 : NumBlobs[toTargetGroup];
+                    step && result->Blobs.size() < PageSize; --step) {
+                result->Blobs.push_back({.Id = TLogoBlobID(100500, 1, step, 0, BlobSize, 0)});
+            }
+            const bool more = !result->Blobs.empty();
+            Env.Runtime->Send(IEventHandle::New(request->Sender, request->Recipient, result.release(), 0, request->Cookie), 1);
+            return more;
+        }
+
+        void CheckCompletion() {
+            UNIT_ASSERT(!Requests[0] && !Requests[1]);
+            UNIT_ASSERT(Completion);
+            UNIT_ASSERT(!Completion->Get<NStorage::TEvNodeWardenNotifySyncerFinished>()->ErrorReason);
+            UNIT_ASSERT(Stats->ScanFinished.load());
+            UNIT_ASSERT_VALUES_EQUAL(Stats->ScannedItems.load(), NumBlobs[0]);
+            UNIT_ASSERT_VALUES_EQUAL(Stats->BytesToCopy.load(), BlobSize); // the only blob the target doesn't have
+        }
+    };
+
+    // A blob missing in the target shifts its pages against the ones of the source, but both sides go on loading pages at
+    // the same time.
+    Y_UNIT_TEST(DifferentSidesReadTogether) {
+        TScanEnv test(10'000);
+        bool more[2] = {true, true};
+        ui32 rounds = 0;
+        for (; more[0] || more[1]; ++rounds) {
+            for (const bool toTargetGroup : {false, true}) {
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(test.Requests[toTargetGroup]), more[toTargetGroup],
+                    "round# " << rounds << " toTargetGroup# " << toTargetGroup);
+            }
+            for (const bool toTargetGroup : {false, true}) {
+                if (more[toTargetGroup]) {
+                    more[toTargetGroup] = test.Answer(toTargetGroup);
+                }
+            }
+            test.Wait();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rounds, 5); // four pages of the source and the empty one
+        test.CheckCompletion();
+    }
+
+    // The side that gets its pages faster waits for the other one having about two pages at most.
+    void CheckFastSideWaits(bool fast, ui32 pageSize, ui32 numPagesAhead) {
+        TScanEnv test(pageSize);
+        bool more = true;
+        auto answerFast = [&] {
+            ui32 numPages = 0;
+            for (; test.Requests[fast]; ++numPages) {
+                UNIT_ASSERT(more);
+                more = test.Answer(fast);
+                test.Wait();
+            }
+            return numPages;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(answerFast(), numPagesAhead);
+        while (test.Requests[!fast]) {
+            test.Answer(!fast);
+            test.Wait();
+            UNIT_ASSERT_LE(answerFast(), 2);
+        }
+        UNIT_ASSERT(!more);
+        test.CheckCompletion();
+    }
+
+    Y_UNIT_TEST_TWIN(FastSideWaitsWithFullPages, fastTarget) {
+        CheckFastSideWaits(fastTarget, 10'000, 1);
+    }
+
+    Y_UNIT_TEST_TWIN(FastSideWaitsWithSmallPages, fastTarget) {
+        CheckFastSideWaits(fastTarget, 6'000, 2);
+    }
+}
+
 Y_UNIT_TEST_SUITE(BridgeSyncerCopyEstimate) {
     Y_UNIT_TEST_TWIN(KeepWithoutDataDoesNotIncreaseEstimate, withBarriers) {
         using namespace NBridgeTest;

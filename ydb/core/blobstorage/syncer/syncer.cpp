@@ -175,10 +175,6 @@ namespace NKikimr::NGroupSyncer {
     }
 
     void TSyncerActor::DoMergeLoop() {
-        if (SourceState.RequestInFlight || TargetState.RequestInFlight) {
-            return; // nothing to merge yet
-        }
-
         std::vector<TLogoBlobID> keepToIssue;
         std::vector<TLogoBlobID> doNotKeepToIssue;
 
@@ -392,6 +388,7 @@ namespace NKikimr::NGroupSyncer {
 #define MERGE(NAME) \
         if (!DoMergeEntities(SourceState.NAME, TargetState.NAME, SourceState.NAME##Finished, TargetState.NAME##Finished, \
                 merge##NAME, LastMerged##NAME)) { \
+            ReadAhead(); \
             finish(); \
             ProcessRestoreQueue(); \
             return; \
@@ -516,13 +513,6 @@ namespace NKikimr::NGroupSyncer {
             if (targetItem) {
                 target.pop_front();
             }
-        }
-
-        if (!sourceFinished && source.empty()) {
-            IssueAssimilateRequest(false);
-        }
-        if (!targetFinished && target.empty()) {
-            IssueAssimilateRequest(true);
         }
 
         return false;
@@ -860,6 +850,16 @@ namespace NKikimr::NGroupSyncer {
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Assimilator operation
+
+    void TSyncerActor::ReadAhead() {
+        for (const bool toTargetGroup : {false, true}) {
+            const TAssimilateState& state = GroupAssimilateState[toTargetGroup];
+            const size_t numItems = state.Blocks.size() + state.Barriers.size() + state.Blobs.size();
+            if (!state.RequestInFlight && !state.BlobsFinished && numItems < MaxItemsToReadAhead) {
+                IssueAssimilateRequest(toTargetGroup);
+            }
+        }
+    }
 
     void TSyncerActor::IssueAssimilateRequest(bool toTargetGroup) {
         TAssimilateState& state = GroupAssimilateState[toTargetGroup];

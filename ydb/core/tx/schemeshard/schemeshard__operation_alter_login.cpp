@@ -186,7 +186,17 @@ public:
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
                     } else {
                         db.Table<Schema::LoginSids>().Key(group).Delete();
+                        const auto& sid = context.SS->LoginProvider.Sids.at(newName);
+                        db.Table<Schema::LoginSids>().Key(sid.Name).Update<Schema::LoginSids::SidType,
+                                                                           Schema::LoginSids::CreatedAt>(sid.Type, ToMicroSeconds(sid.CreatedAt));
+                        for (const TString& member : sid.Members) {
+                            db.Table<Schema::LoginSidMembers>().Key(group, member == newName ? group : member).Delete();
+                            db.Table<Schema::LoginSidMembers>().Key(newName, member).Update();
+                        }
                         for (const TString& parent : response.TouchedGroups) {
+                            if (parent == group) {
+                                continue;
+                            }
                             db.Table<Schema::LoginSidMembers>().Key(parent, group).Delete();
                             db.Table<Schema::LoginSidMembers>().Key(parent, newName).Update();
                         }

@@ -542,6 +542,50 @@ Y_UNIT_TEST_SUITE(Login) {
         }
     }
 
+    Y_UNIT_TEST(RenameGroupPreservesMembers) {
+        for (bool selfMembership : {false, true}) {
+            TLoginProvider provider;
+            UNIT_ASSERT_VALUES_EQUAL(provider.CreateUser({.User = "user"}).Error, "");
+            UNIT_ASSERT_VALUES_EQUAL(provider.CreateGroup({.Group = "group"}).Error, "");
+            UNIT_ASSERT_VALUES_EQUAL(provider.CreateGroup({.Group = "child"}).Error, "");
+            UNIT_ASSERT_VALUES_EQUAL(provider.CreateGroup({.Group = "parent"}).Error, "");
+            UNIT_ASSERT_VALUES_EQUAL(provider.AddGroupMembership({.Group = "group", .Member = "user"}).Error, "");
+            UNIT_ASSERT_VALUES_EQUAL(provider.AddGroupMembership({.Group = "group", .Member = "child"}).Error, "");
+            UNIT_ASSERT_VALUES_EQUAL(provider.AddGroupMembership({.Group = "parent", .Member = "group"}).Error, "");
+            if (selfMembership) {
+                UNIT_ASSERT_VALUES_EQUAL(provider.AddGroupMembership({.Group = "group", .Member = "group"}).Error, "");
+            }
+            const auto createdAt = provider.Sids.at("group").CreatedAt;
+
+            const auto sidBuckets = provider.Sids.bucket_count();
+            const auto indexBuckets = provider.ChildToParentIndex.bucket_count();
+            provider.Sids.max_load_factor(0.1f);
+            provider.ChildToParentIndex.max_load_factor(0.1f);
+
+            UNIT_ASSERT_VALUES_EQUAL(provider.RenameGroup({.Group = "group", .NewName = "renamed"}).Error, "");
+            UNIT_ASSERT(provider.Sids.bucket_count() > sidBuckets);
+            UNIT_ASSERT(provider.ChildToParentIndex.bucket_count() > indexBuckets);
+            UNIT_ASSERT(provider.Sids.at("renamed").CreatedAt == createdAt);
+
+            TLoginProvider consumer;
+            consumer.UpdateSecurityState(provider.GetSecurityState());
+            for (const auto* login : {&provider, &consumer}) {
+                UNIT_ASSERT(!login->Sids.contains("group"));
+                const auto& members = login->Sids.at("renamed").Members;
+                UNIT_ASSERT_VALUES_EQUAL(members.size(), selfMembership ? 3 : 2);
+                UNIT_ASSERT(members.contains("user"));
+                UNIT_ASSERT(members.contains("child"));
+                UNIT_ASSERT_VALUES_EQUAL(members.contains("renamed"), selfMembership);
+                UNIT_ASSERT(login->Sids.at("parent").Members.contains("renamed"));
+                UNIT_ASSERT(!login->Sids.at("parent").Members.contains("group"));
+                const auto groups = login->GetGroupsMembership("user");
+                UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(Count(groups, "renamed"), 1);
+                UNIT_ASSERT_VALUES_EQUAL(Count(groups, "parent"), 1);
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestTokenWithGroups) {
         TLoginProvider provider;
         provider.Audience = "test_audience1";

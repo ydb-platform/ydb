@@ -389,6 +389,57 @@ Y_UNIT_TEST_SUITE(TSchemeShardLoginTest) {
         }
     }
 
+    Y_UNIT_TEST_FLAG(RenameGroupPreservesMembers, SelfMembership) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        const auto hashes = MakeTestPasswordHashes("password1");
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "user", hashes.HashedPassword);
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "group");
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "child");
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "parent");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "user", "group");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "child", "group");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "group", "parent");
+        if (SelfMembership) {
+            AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "group", "group");
+        }
+
+        auto modifyTx = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, TTestTxConfig::SchemeShard);
+        auto transaction = modifyTx->Record.AddTransaction();
+        transaction->SetWorkingDir("/MyRoot");
+        transaction->SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpAlterLogin);
+        auto renameGroup = transaction->MutableAlterLogin()->MutableRenameGroup();
+        renameGroup->SetGroup("group");
+        renameGroup->SetNewName("renamed");
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, modifyTx.release());
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+
+        TSet<TString> members = {"user", "child"};
+        if (SelfMembership) {
+            members.insert("renamed");
+        }
+        const TActorId sender = runtime.AllocateEdgeActor();
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+            }
+            TestDescribeResult(DescribePath(runtime, "/MyRoot"), {
+                NLs::HasNoGroup("group"),
+                NLs::HasGroup("renamed", members),
+                NLs::HasGroup("parent", {"renamed"}),
+                NLs::HasGroup("child", {})});
+        }
+
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "group");
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"), {
+            NLs::HasGroup("group", {}),
+            NLs::HasGroup("renamed", members),
+            NLs::HasGroup("parent", {"renamed"})});
+    }
+
     Y_UNIT_TEST_FLAG(RemoveGroup, StrictAclCheck) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableStrictAclCheck(StrictAclCheck));

@@ -197,9 +197,12 @@ public:
         // is a good thing.
         auto paths = context.SS->ListSubTree(pathId, context.Ctx);
         paths.erase(pathId);
-        context.SS->DropPaths(paths, step, OperationId.GetTxId(), db, context.Ctx);
+        const auto changedOutside = context.SS->DropPaths(paths, step, OperationId.GetTxId(), db, context.Ctx);
 
         for (auto id: paths) {
+            context.OnComplete.PublishToSchemeBoard(OperationId, id);
+        }
+        for (auto id: changedOutside) {
             context.OnComplete.PublishToSchemeBoard(OperationId, id);
         }
 

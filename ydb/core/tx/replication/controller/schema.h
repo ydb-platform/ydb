@@ -38,6 +38,25 @@ struct TControllerSchema: NIceDb::Schema {
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct FirstCommitProposed: Column<16, NScheme::NTypeIds::Bool> { static constexpr bool Default = true; };
 
+        // AUTO_IMPORT progress; kept through DROP, which needs the operation ids to release.
+        struct BootstrapPhase: Column<17, NScheme::NTypeIds::Uint8> {
+            using Type = TReplication::EBootstrapPhase;
+            static constexpr Type Default = TReplication::EBootstrapPhase::None;
+        };
+        // Random: path ids collide between clusters sharing a bucket.
+        struct BootstrapId: Column<18, NScheme::NTypeIds::Utf8> {};
+        struct BootstrapAttempt: Column<19, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+        struct BootstrapPrefix: Column<20, NScheme::NTypeIds::Utf8> {};
+        struct BootstrapExportId: Column<21, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct BootstrapImportId: Column<22, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct DropSourceCleanupAbandon: Column<23, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct BootstrapReleased: Column<24, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct BootstrapCreatePending: Column<25, NScheme::NTypeIds::Uint8> {
+            using Type = TReplication::EBootstrapPhase;
+            static constexpr Type Default = TReplication::EBootstrapPhase::None;
+        };
+        struct BootstrapImportOwner: Column<26, NScheme::NTypeIds::Utf8> {}; // the import create's UserSID; null on old rows
+
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
             Id,
@@ -53,7 +72,17 @@ struct TControllerSchema: NIceDb::Schema {
             CommittedStep,
             CommittedTxId,
             SourceOffsetMismatch,
-            FirstCommitProposed
+            FirstCommitProposed,
+            BootstrapPhase,
+            BootstrapId,
+            BootstrapAttempt,
+            BootstrapPrefix,
+            BootstrapExportId,
+            BootstrapImportId,
+            DropSourceCleanupAbandon,
+            BootstrapReleased,
+            BootstrapCreatePending,
+            BootstrapImportOwner
         >;
     };
 

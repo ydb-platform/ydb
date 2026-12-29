@@ -424,6 +424,8 @@ public:
                 Self->SendInReply(*Request, std::move(Response));
                 Self->Execute(new TTxUpdateNodeDrives(std::move(UpdateNodeDrivesRecord), Self));
             }
+            // The comprehensive report can mark standby parts dirty even if the pipe has already closed.
+            Self->ScheduleSyncers();
         }
         Self->ShredState.OnNodeReportTxComplete();
     }
@@ -699,6 +701,12 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     node.LastDisconnectTimestamp = now;
     node.DisconnectedTimestampMono = mono;
     Execute(new TTxUpdateNodeDisconnectTimestamp(nodeId, this));
+<<<<<<< HEAD
+=======
+    if (!StandbySealingTargets.empty()) {
+        ScheduleSyncers(); // the seals waiting for the node stop waiting in a while
+    }
+>>>>>>> 8ac7e0038ed (Avoid repeated syncer scans during bridge pile rejoin (#63463))
 }
 
 void TBlobStorageController::EraseKnownDrivesOnDisconnected(TNodeInfo *nodeInfo) {

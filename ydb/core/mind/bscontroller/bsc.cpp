@@ -504,6 +504,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     }
 
     ApplyStaticGroupUpdateForSyncers(prevStaticGroups);
+    ScheduleSyncers();
     UpdateWaitingGroups(groupsToCheck);
 
     if (Loaded && BridgeInfo && (!prevStorageConfig || prevStorageConfig->GetClusterState().GetGeneration() <
@@ -1201,6 +1202,7 @@ STFUNC(TBlobStorageController::StateWork) {
         cFunc(TEvPrivate::EvRetryBridgePileOperation, HandleRetryBridgePileOperation);
         cFunc(TEvPrivate::EvRetryBridgeGroupModes, HandleRetryBridgeGroupModes);
         cFunc(TEvPrivate::EvCheckBridgeGroupModes, HandleCheckBridgeGroupModes);
+        cFunc(TEvPrivate::EvProcessSyncers, HandleProcessSyncers);
         cFunc(TEvPrivate::EvRetrySyncers, HandleRetrySyncers);
         hFunc(TEvBlobStorage::TEvControllerUpdateSyncerState, Handle);
         hFunc(TEvBlobStorage::TEvBlockResult, Handle);
@@ -1217,9 +1219,6 @@ STFUNC(TBlobStorageController::StateWork) {
             }
         break;
     }
-
-    // start any pending bridge syncers
-    ProcessSyncers();
 
     if (const TDuration time = TDuration::Seconds(timer.Passed()); time >= TDuration::MilliSeconds(100)) {
         YDB_LOG_ERROR("StateWork event processing took too much time",

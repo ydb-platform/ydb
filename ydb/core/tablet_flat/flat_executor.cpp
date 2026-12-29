@@ -286,6 +286,8 @@ void TExecutor::RecreatePrivateCache()
         }
     }
 
+    ReleasePendingMetadata(nullptr);
+
     if (TransactionWaitPads) {
         auto it = TransactionWaitPads.begin();
         while (it != TransactionWaitPads.end()) {
@@ -768,6 +770,7 @@ TVector<NSharedCache::TEvAttach::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartS
         return {};
     }
 
+    using EVersion = NSharedCache::TEvAttach::TBtreeSeed::EVersion;
     TVector<NSharedCache::TEvAttach::TBtreeSeed> seeds;
     // At most two seeds per group, always current then historic.
     for (bool historic : {false, true}) {
@@ -776,20 +779,41 @@ TVector<NSharedCache::TEvAttach::TBtreeSeed> MakeBtreeSeeds(const NTable::TPartS
             continue;
         }
         const auto& meta = metas[groupIndex];
-        if (!meta.HasRootV2()) {
+        const bool v2 = meta.HasRootV2();
+        if (!v2 && !keepIndexPages && !keepDataPages) {
             continue;
         }
-        seeds.push_back({
-            .IndexCollectionId = partStore.PageCollections[0]->Id,
-            .DataCollectionId = partStore.PageCollections[groupIndex]->Id,
-            .Root = meta.RootV2,
-            .LevelCount = meta.LevelCount(),
-            .QueueDataPages = keepDataPages || sticky,
-            .Sticky = sticky,
-            .IndexCollectionSticky = stickyGroups[0],
-        });
+        seeds.push_back(
+            {
+                .IndexCollectionId = partStore.PageCollections[0]->Id,
+                .DataCollectionId = partStore.PageCollections[groupIndex]->Id,
+                .Root = indexes.GetRootLocation(
+                    &partStore, NTable::NPage::TGroupId(groupIndex, historic)),
+                .LevelCount = meta.LevelCount(),
+                .QueueDataPages = keepDataPages || sticky,
+                .Sticky = sticky,
+                .IndexCollectionSticky = stickyGroups[0],
+                .Version = v2 ? EVersion::V2 : EVersion::V1,
+            });
     }
     return seeds;
+}
+
+TVector<TVector<NSharedCache::TEvAttach::TBtreeSeed>> MakePartBtreeSeeds(
+    const NTable::TPartStore& partStore,
+    const TVector<bool>& stickyGroups)
+{
+    TVector<TVector<NSharedCache::TEvAttach::TBtreeSeed>> slotSeeds(
+        partStore.PageCollections.size());
+    for (size_t groupIndex : xrange(partStore.GroupsCount)) {
+        for (auto& seed : MakeBtreeSeeds(partStore, groupIndex, stickyGroups)) {
+            if (groupIndex != 0) {
+                slotSeeds[0].push_back(seed);
+            }
+            slotSeeds[groupIndex].push_back(std::move(seed));
+        }
+    }
+    return slotSeeds;
 }
 
 // The groups the owner keeps stickily, i.e. the groups with a column of a sticky family.
@@ -831,14 +855,16 @@ void TExecutor::AddPartStorePageCollections(const NTable::TPartView &partView, c
         );
     }
 
-    for (size_t groupIndex = 0; groupIndex < partStore->PageCollections.size(); ++groupIndex) {
-        auto& cache = partStore->PageCollections[groupIndex];
-        auto seeds = groupIndex < partView->GroupsCount
-            ? MakeBtreeSeeds(*partStore, groupIndex, stickyGroups)
-            : TVector<NSharedCache::TEvAttach::TBtreeSeed>{};
-        const bool replayStickyWalk = replayStickyWalks && std::any_of(seeds.begin(), seeds.end(), [](const auto& seed) {
-            return seed.Sticky || seed.IndexCollectionSticky;
-        });
+    auto slotSeeds = MakePartBtreeSeeds(*partStore, stickyGroups);
+    for (size_t slot : xrange(partStore->PageCollections.size())) {
+        const auto& cache = partStore->PageCollections[slot];
+        auto& seeds = slotSeeds[slot];
+        const bool replayStickyWalk =
+            replayStickyWalks && std::any_of(seeds.begin(), seeds.end(), [&](const auto& seed) {
+                return seed.DataCollectionId == cache->Id
+                    && seed.Version == NSharedCache::TEvAttach::TBtreeSeed::EVersion::V2
+                    && (seed.Sticky || seed.IndexCollectionSticky);
+            });
         AddPageCollection(cache, std::move(seeds), replayStickyWalk);
     }
 
@@ -849,6 +875,7 @@ void TExecutor::AddPartStorePageCollections(const NTable::TPartView &partView, c
 void TExecutor::AddPageCollection(const TIntrusivePtr<TPrivatePageCache::TPageCollection> &pageCollection,
     TVector<NSharedCache::TEvAttach::TBtreeSeed> btreeSeeds, bool replayStickyWalk)
 {
+    PendingMetadataCollections.erase(pageCollection->Id);
     auto syncPages = PrivatePageCache->AddPageCollection(pageCollection);
     Send(MakeSharedPageCacheId(), new NSharedCache::TEvAttach(pageCollection->PageCollection, pageCollection->GetCacheMode(),
         std::move(btreeSeeds), replayStickyWalk));
@@ -945,7 +972,19 @@ TExecutorCaches TExecutor::CleanupState() {
     BorrowLogic.Destroy();
     VacuumLogic.Destroy();
 
+    ReleasePendingMetadata(&caches);
     return caches;
+}
+
+void TExecutor::ReleasePendingMetadata(const TExecutorCaches* caches) {
+    for (auto it = PendingMetadataCollections.begin(); it != PendingMetadataCollections.end();) {
+        if (caches && caches->PageCollections.contains(*it)) {
+            ++it;
+        } else {
+            Send(MakeSharedPageCacheId(), new NSharedCache::TEvDetach(*it));
+            PendingMetadataCollections.erase(it++);
+        }
+    }
 }
 
 void TExecutor::Boot(TEvTablet::TEvBoot::TPtr &ev, const TActorContext &ctx) {
@@ -978,7 +1017,9 @@ void TExecutor::Boot(TEvTablet::TEvBoot::TPtr &ev, const TActorContext &ctx) {
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(
+        this, SelfId(), LastPartLoadCookie, PendingMetadataCollections, Owner->Info(),
+        maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -1019,7 +1060,9 @@ void TExecutor::FollowerBoot(TEvTablet::TEvFBoot::TPtr &ev, const TActorContext 
 
     auto executorCaches = CleanupState();
 
-    BootLogic.Reset(new TExecutorBootLogic(this, SelfId(), ++BootAttempt, Owner->Info(), maxBootBytesInFly));
+    BootLogic.Reset(new TExecutorBootLogic(
+        this, SelfId(), LastPartLoadCookie, PendingMetadataCollections, Owner->Info(),
+        maxBootBytesInFly));
 
     ProcessIoStats(
         NBlockIO::EDir::Read, NBlockIO::EPriority::Fast,
@@ -1448,12 +1491,26 @@ bool TExecutor::PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPart
     }
 
     if (auto* stage = bundle.GetStage<TPendingPartSwitch::TLoaderStage>()) {
+        if (stage->FetchCookie) {
+            return true;
+        }
         if (auto fetch = stage->Loader.Run({.PreloadIndex = true, .PreloadData = PreloadTablesData.contains(partSwitch.TableId)})) {
-            stage->Fetching = fetch.PageCollection.Get();
-
-            Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(
-                NBlockIO::EPriority::Fast, std::move(fetch.PageCollection), std::move(fetch.Pages)),
-                0, ui64(ERequestTypeCookie::PendingInit));
+            const ui64 cookie = stage->FetchCookie = ++LastPartLoadCookie;
+            THolder<NSharedCache::TEvRequest> request;
+            if (fetch.MetadataCollections.empty()) {
+                request = MakeHolder<NSharedCache::TEvRequest>(
+                    NBlockIO::EPriority::Fast, std::move(fetch.PageCollection),
+                    std::move(fetch.Pages), cookie);
+            } else {
+                for (const auto& collection : fetch.MetadataCollections) {
+                    PendingMetadataCollections.insert(collection->Label());
+                }
+                request = MakeHolder<NSharedCache::TEvRequest>(
+                    NBlockIO::EPriority::Fast, std::move(fetch.MetadataCollections), cookie);
+            }
+            Send(
+                MakeSharedPageCacheId(), std::move(request), 0,
+                ui64(ERequestTypeCookie::PendingInit));
 
             ++partSwitch.PendingLoads;
             return true;
@@ -1625,15 +1682,23 @@ void TExecutor::UpdateCacheModesForPartStore(NTable::TPartView& partView, const 
         }
     }
 
-    // The B-trees of all groups live in the main collection, so its mode change re-seeds them all.
+    if (std::find(modeChanged.begin(), modeChanged.end(), true) == modeChanged.end()) {
+        return;
+    }
+
+    auto slotSeeds = MakePartBtreeSeeds(*partStore, stickyGroups);
+    // Group mode changes also update the seeds on the main collection, which holds all indexes
     for (size_t groupIndex : xrange(partView->GroupsCount)) {
-        if (!modeChanged[groupIndex] && !indexModeChanged) {
+        if (groupIndex != 0 && !modeChanged[groupIndex] && !indexModeChanged) {
             continue;
         }
 
         auto* pageCollection = partStore->PageCollections[groupIndex].Get();
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvAttach(pageCollection->PageCollection, pageCollection->GetCacheMode(),
-            MakeBtreeSeeds(*partStore, groupIndex, stickyGroups)));
+        Send(
+            MakeSharedPageCacheId(),
+            new NSharedCache::TEvAttach(
+                pageCollection->PageCollection, pageCollection->GetCacheMode(),
+                std::move(slotSeeds[groupIndex])));
     }
 }
 
@@ -1644,11 +1709,15 @@ void TExecutor::RequestStickyPagesForPartStore(NTable::TPartView& partView, cons
     const auto stickyGroups = MakeStickyGroups(partView, stickyColumns);
 
     // The V2 trees are not enumerable from the part, so the shared cache walks the sticky groups.
+    auto slotSeeds = MakePartBtreeSeeds(*partStore, stickyGroups);
     for (size_t groupIndex : xrange(partView->GroupsCount)) {
         auto* pageCollection = partStore->PageCollections[groupIndex].Get();
-        if (auto seeds = MakeBtreeSeeds(*partStore, groupIndex, stickyGroups); seeds) {
-            Send(MakeSharedPageCacheId(), new NSharedCache::TEvAttach(pageCollection->PageCollection,
-                pageCollection->GetCacheMode(), std::move(seeds)));
+        if (slotSeeds[groupIndex]) {
+            Send(
+                MakeSharedPageCacheId(),
+                new NSharedCache::TEvAttach(
+                    pageCollection->PageCollection, pageCollection->GetCacheMode(),
+                    std::move(slotSeeds[groupIndex])));
         }
 
         if (stickyGroups[groupIndex]) {
@@ -3344,14 +3413,16 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
 
     case ERequestTypeCookie::PendingInit:
         {
-            const auto *pageCollection = msg->PageCollection.Get();
+            if (!msg->Cookie) {
+                return;
+            }
             TPendingPartSwitch *foundSwitch = nullptr;
             TPendingPartSwitch::TNewBundle *foundBundle = nullptr;
             TPendingPartSwitch::TLoaderStage *foundStage = nullptr;
             for (auto &p : PendingPartSwitches) {
                 for (auto &bundle : p.NewBundles) {
                     if (auto *stage = bundle.GetStage<TPendingPartSwitch::TLoaderStage>()) {
-                        if (stage->Fetching == pageCollection) {
+                        if (stage->FetchCookie == msg->Cookie) {
                             foundSwitch = &p;
                             foundBundle = &bundle;
                             foundStage = stage;
@@ -3367,7 +3438,7 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
             if (!foundStage)
                 return;
 
-            foundStage->Fetching = nullptr;
+            foundStage->FetchCookie = 0;
 
             if (msg->Status != NKikimrProto::OK) {
                 if (auto logl = Logger->Log(ELnLev::Error)) {
@@ -3381,8 +3452,7 @@ void TExecutor::Handle(NSharedCache::TEvResult::TPtr &ev) {
                 return Broken(EBrokenReason::Storage);
             }
 
-            Y_ENSURE(msg->Cookie == 0);
-            foundStage->Loader.Save(std::move(msg->Pages));
+            foundStage->Loader.Save(*msg);
             foundSwitch->PendingLoads--;
 
             if (PrepareExternalPart(*foundSwitch, *foundBundle)) {

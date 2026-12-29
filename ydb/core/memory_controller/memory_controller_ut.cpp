@@ -5,9 +5,13 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/testlib/actors/wait_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/tablet_flat/flat_sausage_packet.h>
+#include <ydb/core/tablet_flat/flat_sausage_record.h>
 #include <ydb/core/tablet_flat/shared_cache_counters.h>
+#include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/columnshard/common/limits.h>
@@ -15,6 +19,7 @@
 #include <ydb/core/tx/limiter/grouped_memory/usage/service.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
+#include <library/cpp/malloc/api/malloc.h>
 #include <util/generic/scope.h>
 
 #ifdef _linux_
@@ -44,7 +49,7 @@ struct TFixedProcessMemoryInfoProvider : public IProcessMemoryInfoProvider {
         return ProcessMemoryInfo;
     }
 
-    TProcessMemoryInfo ProcessMemoryInfo{0_MB, 0_MB, {}, {}, {}, {}};
+    TProcessMemoryInfo ProcessMemoryInfo{0_MB, 0_MB, {}, {}, {}, {}, {}};
 };
 
 // A memory controller on a bare runtime, driven through the provider and edge actors
@@ -55,11 +60,16 @@ struct TControllerFixture {
     TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
     TActorId MemoryController;
 
-    explicit TControllerFixture(const NKikimrConfig::TMemoryControllerConfig& config) {
+    explicit TControllerFixture(
+        const NKikimrConfig::TMemoryControllerConfig& config,
+        bool enablePeriodicTicks = true)
+    {
         Runtime.Initialize(TAppPrepare().Unwrap());
         MemoryController = Runtime.Register(CreateMemoryController(
             TDuration::Seconds(1), TIntrusivePtr<IProcessMemoryInfoProvider>(Provider), config, TResourceBrokerConfig{}, CountersRoot));
-        Runtime.EnableScheduleForActor(MemoryController);
+        if (enablePeriodicTicks) {
+            Runtime.EnableScheduleForActor(MemoryController);
+        }
         NActors::TDispatchOptions bootstrapOptions;
         bootstrapOptions.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
         Runtime.DispatchEvents(bootstrapOptions);
@@ -70,15 +80,30 @@ struct TControllerFixture {
         return Counters->GetCounter(name, derivative)->Val();
     }
 
-    TIntrusivePtr<IMemoryConsumer> Register(TActorId registrant, EMemoryConsumerKind kind) {
-        Runtime.Send(new IEventHandle(MemoryController, registrant, new TEvConsumerRegister(kind)));
+    TIntrusivePtr<IMemoryConsumer> Register(TActorId registrant, EMemoryConsumerKind kind, bool demandOnly = false) {
+        Runtime.Send(new IEventHandle(MemoryController, registrant, new TEvConsumerRegister(kind, demandOnly)));
         return Runtime.GrabEdgeEvent<TEvConsumerRegistered>(registrant)->Get()->Consumer;
+    }
+
+    TIntrusivePtr<IMemoryConsumer> RegisterMemTable(TActorId owner, ui32 table) {
+        Runtime.Send(new IEventHandle(MemoryController, owner, new TEvMemTableRegister(table)));
+        return Runtime.GrabEdgeEvent<TEvMemTableRegistered>(owner)->Get()->Consumer;
     }
 
     void Tick() {
         Runtime.SimulateSleep(TDuration::Seconds(2));
     }
 };
+
+NKikimrConfig::TMemoryControllerConfig AllocatorPressureConfig() {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(16_GB);
+    config.SetSharedCacheMinBytes(8_GB);
+    config.SetSharedCacheMaxBytes(8_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    return config;
+}
 
 class TWithMemoryControllerServer : public TServer {
 public:
@@ -389,36 +414,57 @@ Y_UNIT_TEST(SharedCache) {
 
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), static_cast<i64>(94_MB), static_cast<i64>(1_MB));
+    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), 32_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->ConfigLimitBytes->Val());
 
     server->ProcessMemoryInfo->AllocatedMemory = 30_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), static_cast<i64>(66_MB), static_cast<i64>(1_MB));
+    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), 32_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->ConfigLimitBytes->Val());
 
     server->ProcessMemoryInfo->AllocatedMemory = 70_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), static_cast<i64>(40_MB), static_cast<i64>(1_MB));
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->ConfigLimitBytes->Val());
+    const auto checkCacheBudget = [&] {
+        const auto limit = server->SharedPageCacheCounters->MemLimitBytes->Val();
+        const auto cap = server->SharedPageCacheCounters->ConfigLimitBytes->Val();
+        UNIT_ASSERT_LE(limit, cap);
+        UNIT_ASSERT_VALUES_EQUAL(
+            server->SharedPageCacheCounters->ActiveLimitBytes->Val(), Min(limit, cap));
+        const auto observed =
+            server->MemoryControllerCounters->GetCounter("Stats/ConsumersConsumption")->Val();
+        const auto target =
+            server->MemoryControllerCounters->GetCounter("Stats/TargetConsumersConsumption")->Val();
+        const auto memTableMinimum =
+            server->MemoryControllerCounters->GetCounter("Consumer/MemTable/LimitMin")->Val();
+        const auto memTableUsed =
+            server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val();
+        const auto memTableMinimumGrowth = Max<i64>(0, memTableMinimum - memTableUsed);
+        UNIT_ASSERT_LE(
+            server->MemoryControllerCounters->GetCounter("Stats/ResultingConsumersConsumption")
+                ->Val(),
+            Max(observed + memTableMinimumGrowth, target));
+    };
+    checkCacheBudget();
 
     server->ProcessMemoryInfo->AllocatedMemory = 90_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), static_cast<i64>(40_MB), static_cast<i64>(1_MB));
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->ConfigLimitBytes->Val());
+    checkCacheBudget();
 
-    server->ProcessMemoryInfo->AllocatedMemory = 120_MB; // exceeds soft limit
+    server->ProcessMemoryInfo->AllocatedMemory = 120_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), static_cast<i64>(28_MB), static_cast<i64>(1_MB));
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->MemLimitBytes->Val());
-
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->ActiveBytes->Val(), static_cast<i64>(32_KB), static_cast<i64>(5_KB));
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->PassiveBytes->Val(), 0);
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveBytes->Val(), server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
+    checkCacheBudget();
+    UNIT_ASSERT_VALUES_EQUAL(
+        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Reservation")->Val(), 0);
+    const auto sharedCacheConsumption = [&] {
+        return server->SharedPageCacheCounters->UsedBytes->Val();
+    };
+    UNIT_ASSERT_GT(server->SharedPageCacheCounters->MetadataBytes->Val(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(sharedCacheConsumption(),
+        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
 
     server->ProcessMemoryInfo->AllocatedMemory = 1000_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
@@ -428,7 +474,8 @@ Y_UNIT_TEST(SharedCache) {
 
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveBytes->Val(), 0);
     UNIT_ASSERT_GT(server->SharedPageCacheCounters->PassiveBytes->Val(), 0);
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->PassiveBytes->Val(), server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
+    UNIT_ASSERT_VALUES_EQUAL(sharedCacheConsumption(),
+        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
 }
 
 Y_UNIT_TEST(SharedCache_ConfigLimit) {
@@ -452,15 +499,19 @@ Y_UNIT_TEST(SharedCache_ConfigLimit) {
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ConfigLimitBytes->Val(), 100_MB);
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), static_cast<i64>(141_MB), static_cast<i64>(1_MB));
+    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), 100_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->ConfigLimitBytes->Val());
 
     server->ProcessMemoryInfo->AllocatedMemory = 150_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ConfigLimitBytes->Val(), 100_MB);
-    UNIT_ASSERT_DOUBLES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), static_cast<i64>(60_MB), static_cast<i64>(1_MB));
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->MemLimitBytes->Val());
+    UNIT_ASSERT_LE(
+        server->SharedPageCacheCounters->MemLimitBytes->Val(),
+        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
+    UNIT_ASSERT_VALUES_EQUAL(
+        server->SharedPageCacheCounters->ActiveLimitBytes->Val(),
+        server->SharedPageCacheCounters->MemLimitBytes->Val());
 }
 
 Y_UNIT_TEST(MemTable) {
@@ -473,7 +524,8 @@ Y_UNIT_TEST(MemTable) {
     memoryControllerConfig->SetHardLimitBytes(200_MB);
     memoryControllerConfig->SetMemTableMinPercent(0);
     memoryControllerConfig->SetMemTableMaxPercent(100);
-    memoryControllerConfig->SetMemTableMinBytes(100_KB);
+    // Leave room for system-table memtables, which share the node-wide limit.
+    memoryControllerConfig->SetMemTableMinBytes(1_MB);
     memoryControllerConfig->SetMemTableMaxBytes(10_MB);
 
     auto server = MakeIntrusive<TWithMemoryControllerServer>(serverSettings);
@@ -483,19 +535,28 @@ Y_UNIT_TEST(MemTable) {
     InitRoot(server, sender);
     CreateShardedTable(server, sender, "/Root", "table-1", 1);
     const auto tableId1 = ResolveTableId(server, sender, "/Root/table-1");
-    UpsertRows(server, sender);
+    // Generate enough rows to exceed the low limit without a large VALUES expression.
+    ExecSQL(server, sender, R"(
+        $rows = ListMap(ListFromRange(0u, 20000u), ($key) -> {
+            RETURN AsStruct($key AS key, $key AS value);
+        });
+        UPSERT INTO `/Root/table-1` SELECT * FROM AS_TABLE($rows);
+    )");
 
     runtime.SimulateSleep(TDuration::Seconds(2));
-    UNIT_ASSERT_DOUBLES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Limit")->Val(), static_cast<i64>(8_MB), static_cast<i64>(1_MB));
-    UNIT_ASSERT_GT(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val(), static_cast<i64>(100_KB));
+    UNIT_ASSERT_DOUBLES_EQUAL(
+        server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Limit")->Val(),
+        static_cast<i64>(10_MB), static_cast<i64>(1_MB));
+    UNIT_ASSERT_GT(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val(), static_cast<i64>(1_MB));
 
     server->ProcessMemoryInfo->AllocatedMemory = 1000_MB;
     // Consumption is refreshed on a controller tick after asynchronous compactions finish.
     runtime.WaitFor("MemTable consumption below limit", [&] {
-        return server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val() <= static_cast<i64>(100_KB);
+        return server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val() <= static_cast<i64>(1_MB);
     }, TDuration::Seconds(10));
-    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Limit")->Val(), static_cast<i64>(100_KB));
-    UNIT_ASSERT_LE(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val(), static_cast<i64>(100_KB));
+    UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Limit")->Val(),
+        server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val());
+    UNIT_ASSERT_LE(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val(), static_cast<i64>(1_MB));
     UNIT_ASSERT_GT(server->MemoryControllerCounters->GetCounter("Consumer/MemTable/Consumption")->Val(), static_cast<i64>(1_KB));
 }
 
@@ -874,12 +935,13 @@ Y_UNIT_TEST(ConsumerReportDegradedCoefficient) {
     sharedCacheConsumer->SetConsumption(30_MB);
     memTableConsumer->SetConsumption(7_MB);
 
-    // Nothing else allocated: the whole elastic range fits, so the search saturates at 1 - 2^-20
+    // Nothing else allocated, so the whole elastic range fits
     fixture.Tick();
-    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/Coefficient"), 999999046);
-    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 62914520);
-    UNIT_ASSERT_VALUES_EQUAL(fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(sender)->Get()->LimitBytes, 62914520);
-    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 31457240);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/Coefficient"), 1000000000);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 60_MB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(sender)->Get()->LimitBytes, 60_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 30_MB);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 10_MB);
 
     // Foreign allocation leaves less than the minimums demand: the search bottoms out and the limit is the minimum
@@ -888,6 +950,8 @@ Y_UNIT_TEST(ConsumerReportDegradedCoefficient) {
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/Coefficient"), 0);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 20_MB);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 10_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 3_MB);
 
     // Interior point: the 100 MB target utilization minus 53 MB of other memory and the 10 MB memtable leaves 37 MB
     fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 90_MB;
@@ -896,6 +960,937 @@ Y_UNIT_TEST(ConsumerReportDegradedCoefficient) {
     UNIT_ASSERT_DOUBLES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit") / double(1_MB), 37.0, 0.01);
     UNIT_ASSERT_DOUBLES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation") / double(1_MB), 7.0, 0.01);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 10_MB);
+}
+
+Y_UNIT_TEST_TWIN(OverLimitConsumptionConstrainsOtherConsumers, SharedCacheOverLimit) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(256_MB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(256_MB);
+    TControllerFixture fixture(config);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(sender, EMemoryConsumerKind::SharedCache);
+    auto memTable = fixture.RegisterMemTable(sender, 1);
+    auto& overLimit = SharedCacheOverLimit ? *cache : *memTable;
+    const TString peerLimit =
+        SharedCacheOverLimit ? "Consumer/MemTable/Limit" : "Consumer/SharedCache/Limit";
+
+    // Lowering a limit does not immediately release the consumer's allocated memory
+    overLimit.SetConsumption(960_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 960_MB;
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/OtherConsumption"), 0);
+    UNIT_ASSERT_DOUBLES_EQUAL(fixture.Counter(peerLimit), static_cast<i64>(64_MB), static_cast<i64>(1_KB));
+    fixture.Tick();
+    UNIT_ASSERT_DOUBLES_EQUAL(fixture.Counter(peerLimit), static_cast<i64>(64_MB), static_cast<i64>(1_KB));
+
+    // Other consumers regain their budget only after the actual footprint decreases
+    overLimit.SetConsumption(128_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 128_MB;
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/OtherConsumption"), 0);
+    UNIT_ASSERT_DOUBLES_EQUAL(fixture.Counter(peerLimit), static_cast<i64>(256_MB), static_cast<i64>(1_KB));
+}
+
+Y_UNIT_TEST(AllocatorPressureCapsGrowthUntilResidentMemoryFalls) {
+    auto config = AllocatorPressureConfig();
+    config.SetHardLimitBytes(20_GB);
+    TControllerFixture fixture(config);
+    const bool usesTcMalloc = TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc");
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    const auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(6_GB);
+
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 4_GB;
+    memory.AnonRss = 10_GB;
+    memory.Rss = 15_GB - 256_MB;
+
+    const auto checkGrant = [&](ui64 reservation) {
+        fixture.Tick();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/OtherConsumption"), 1_GB);
+        const ui64 expected = usesTcMalloc ? reservation : 2_GB;
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), expected);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 6_GB + expected);
+    };
+    checkGrant(768_MB);
+
+    memory.Rss = 15_GB;
+    checkGrant(512_MB);
+    memory.Rss = 16_GB;
+    checkGrant(0);
+
+    // The allocator reports less retained memory, but RSS is still high
+    memory.AllocatorCachesMemory = 0;
+    checkGrant(0);
+
+    memory.Rss = 14_GB;
+    checkGrant(1_GB);
+
+    cache->SetReport(
+        {
+            .Used = 6_GB,
+            .Demand = 6_GB,
+            .InFlightReadBytes = 1_GB,
+        });
+    checkGrant(0);
+
+    cache->SetConsumption(6_GB);
+    checkGrant(1_GB);
+}
+
+Y_UNIT_TEST(AllocatorPressureReservesMemTableGrowthBeforeSharedCache) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config);
+    const bool usesTcMalloc = TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc");
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(256_MB);
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(128_MB);
+
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 384_MB;
+    const auto checkGrants = [&](ui64 rss, ui64 memTableGrowth, ui64 cacheGrowth) {
+        memory.Rss = rss;
+        fixture.Tick();
+
+        const ui64 expectedCacheGrowth = usesTcMalloc ? cacheGrowth : 256_MB;
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/MemTable/Limit"), 128_MB + memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/SharedCache/Limit"), 256_MB + expectedCacheGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/SharedCache/Reservation"), expectedCacheGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Stats/ResultingConsumersConsumption"),
+            384_MB + memTableGrowth + expectedCacheGrowth);
+    };
+    checkGrants(1536_MB, 384_MB, 0);
+    checkGrants(1024_MB, 384_MB, 128_MB);
+    checkGrants(896_MB, 384_MB, 256_MB);
+
+    // Retained bytes can increase soft headroom. Pending reads still count against the MemTable ceiling.
+    memory.AllocatorCachesMemory = 400_MB;
+    cache->SetReport({ .Used = 256_MB, .Demand = 256_MB, .InFlightReadBytes = 32_MB });
+    constexpr ui64 MemTableRssLimit = 2_GB * 95 / 100;
+    checkGrants(MemTableRssLimit - 96_MB, 64_MB, 0);
+    checkGrants(MemTableRssLimit, 0, 0);
+}
+
+Y_UNIT_TEST(MemTableMinimumGrowthReclaimsCacheWhenTargetHeadroomIsInsufficient) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(128_MB);
+    config.SetMemTableMaxBytes(128_MB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .Used = 512_MB, .Demand = 512_MB, .Reclaimable = 512_MB });
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(64_MB);
+
+    const auto checkLimits = [&](ui64 memTableGrowth, ui64 cacheLimit) {
+        fixture.Tick();
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/MemTable/Limit"), 64_MB + memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), cacheLimit);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Stats/ResultingConsumersConsumption"), 576_MB + memTableGrowth);
+    };
+
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 992_MB;
+    checkLimits(64_MB, 480_MB);
+
+    memory.AllocatedMemory = 1_GB;
+    checkLimits(64_MB, 448_MB);
+
+    constexpr ui64 MemTableRssLimit = 2_GB * 95 / 100;
+    memory.Rss = MemTableRssLimit - 32_MB;
+    checkLimits(32_MB, 480_MB);
+
+    memory.Rss = MemTableRssLimit;
+    checkLimits(0, 512_MB);
+}
+
+Y_UNIT_TEST(AllocatorPressureCreditsMeasuredRssAndFallsBackToAllocatorFootprint) {
+    auto config = AllocatorPressureConfig();
+    config.SetHardLimitBytes(20_GB);
+    config.SetSoftLimitBytes(12_GB);
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 8_GB - 256_MB;
+    memory.AnonRss = 10_GB;
+    memory.Rss = 11_GB;
+
+    const auto checkHeadroom = [&](ui64 expectedHardLimit, ui64 expectedHeadroom) {
+        bool hasMemTotalHardLimit = false;
+        const ui64 hardLimit = GetHardLimitBytes(config, memory, hasMemTotalHardLimit);
+        UNIT_ASSERT_VALUES_EQUAL(hardLimit, expectedHardLimit);
+        const auto budget = GetResidentBudget(
+            memory, 6_GB, /* inFlightReadBytes */ 0, hardLimit, hasMemTotalHardLimit,
+            /* hasAllocatorRetentionStats */ true);
+        UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expectedHeadroom);
+    };
+    checkHeadroom(20_GB, 4_GB + 512_MB);
+
+    memory.Rss.reset();
+    memory.AnonRss = 15_GB - 128_MB;
+    checkHeadroom(20_GB, 640_MB);
+
+    memory.AnonRss.reset();
+    checkHeadroom(20_GB, 256_MB);
+
+    // The growth ceiling follows the effective hard limit even with an explicit soft limit
+    memory.CGroupLimit = 10_GB;
+    memory.Rss = 7_GB + 256_MB;
+    memory.AllocatorCachesMemory = 128_MB;
+    checkHeadroom(10_GB, 384_MB);
+}
+
+Y_UNIT_TEST(AllocatorPressureIgnoresCumulativeFreesWithoutRetentionStats) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 9_GB - 256_MB;
+    memory.Rss = 17_GB;
+    memory.MemTotal = 20_GB;
+    memory.MemAvailable = 1_GB;
+    const auto budget = GetResidentBudget(
+        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
+        /* hasAllocatorRetentionStats */ false);
+    UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 12_GB);
+    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, Max<ui64>());
+}
+
+Y_UNIT_TEST(AllocatorPressureHostBudgetDoesNotCountFileRssTwice) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 7_GB + 512_MB;
+    memory.AnonRss = 10_GB - 256_MB;
+    memory.Rss = 18_GB;
+    memory.MemTotal = 20_GB;
+    memory.MemAvailable = 10_GB;
+    const auto budget = GetResidentBudget(
+        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
+        /* hasAllocatorRetentionStats */ true);
+    UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 256_MB);
+    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 5_GB + 512_MB);
+}
+
+Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 1_GB;
+    memory.MemTotal = 20_GB;
+    memory.MemAvailable = 1_GB;
+    const auto budget = GetResidentBudget(
+        memory, 6_GB, /* inFlightReadBytes */ 0, 20_GB, /* hasMemTotalHardLimit */ true,
+        /* hasAllocatorRetentionStats */ true);
+    UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 11_GB);
+    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 0);
+}
+
+Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 250_MB;
+    memory.AllocatorCachesMemory = 400_MB;
+    memory.Rss = 650_MB;
+
+    const auto headroom = [&](ui64 consumersConsumption, ui64 inFlightReadBytes = 0) {
+        return GetResidentBudget(
+                   memory, consumersConsumption, inFlightReadBytes, 1000_MB,
+                   /* hasMemTotalHardLimit */ false,
+                   /* hasAllocatorRetentionStats */ true)
+            .GrowthHeadroom;
+    };
+    // The retained-memory credit leaves 500 MiB before pending usage
+    UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 400_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 425_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB, 50_MB), 425_MB);
+
+    memory.Rss = 700_MB;
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 375_MB);
+
+    // Process allocations include unrelated memory and exceed the SharedCache report
+    memory.AllocatedMemory = 700_MB;
+    memory.AllocatorCachesMemory = 0;
+    UNIT_ASSERT_VALUES_EQUAL(headroom(600_MB), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(600_MB, 200_MB), 0);
+}
+
+Y_UNIT_TEST(AllocatorPressureGrowthLimitIsIndependentOfLiveSoftLimit) {
+    auto config = AllocatorPressureConfig();
+    config.SetHardLimitBytes(20_GB);
+    config.SetSoftLimitBytes(12_GB);
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 4_GB;
+    memory.AnonRss = 10_GB;
+
+    bool hasMemTotalHardLimit = false;
+    const ui64 hardLimit = GetHardLimitBytes(config, memory, hasMemTotalHardLimit);
+    UNIT_ASSERT_VALUES_EQUAL(GetSoftLimitBytes(config, hardLimit), 12_GB);
+    const auto checkHeadroom = [&](ui64 rss, ui64 expected) {
+        memory.Rss = rss;
+        const auto budget = GetResidentBudget(
+            memory, 6_GB, /* inFlightReadBytes */ 0, hardLimit, hasMemTotalHardLimit,
+            /* hasAllocatorRetentionStats */ true);
+        UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expected);
+    };
+    checkHeadroom(14_GB - 256_MB, 1_GB + 768_MB);
+    checkHeadroom(14_GB, 1_GB + 512_MB);
+    checkHeadroom(15_GB - 256_MB, 768_MB);
+    checkHeadroom(15_GB, 512_MB);
+    checkHeadroom(15_GB + 512_MB, 0);
+}
+
+Y_UNIT_TEST(OverTargetConsumptionLimitsElasticConsumers) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSoftLimitBytes(1536_MB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(sender, EMemoryConsumerKind::SharedCache);
+    auto memTable = fixture.RegisterMemTable(sender, 1);
+
+    cache->SetReport({ .Used = 513_MB, .Demand = 513_MB, .Reclaimable = 513_MB });
+    memTable->SetConsumption(512_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 1025_MB;
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1025_MB);
+    UNIT_ASSERT_DOUBLES_EQUAL(
+        static_cast<i64>(512_MB), fixture.Counter("Consumer/SharedCache/Limit"),
+        static_cast<i64>(1_KB));
+    UNIT_ASSERT_DOUBLES_EQUAL(
+        static_cast<i64>(512_MB), fixture.Counter("Consumer/MemTable/Limit"),
+        static_cast<i64>(1_KB));
+
+    cache->SetReport({ .Used = 1025_MB, .Demand = 1025_MB, .Reclaimable = 1025_MB });
+    memTable->SetConsumption(0);
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1025_MB);
+    UNIT_ASSERT_DOUBLES_EQUAL(
+        static_cast<i64>(1_GB), fixture.Counter("Consumer/SharedCache/Limit"),
+        static_cast<i64>(1_KB));
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 0);
+
+    auto checkRecovery = [&](ui64 cacheConsumption, ui64 memTableLimit) {
+        cache->SetConsumption(cacheConsumption);
+        fixture.Provider->ProcessMemoryInfo.AllocatedMemory = cacheConsumption;
+        fixture.Tick();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1_GB);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 512_MB);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), memTableLimit);
+    };
+    checkRecovery(1024_MB, 0);
+    checkRecovery(1023_MB, 1_MB);
+    checkRecovery(512_MB, 512_MB);
+}
+
+Y_UNIT_TEST(PinnedCacheConsumptionConstrainsMemTableReclaim) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSoftLimitBytes(1536_MB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config);
+    const auto sender = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(sender, EMemoryConsumerKind::SharedCache);
+    auto memTable = fixture.RegisterMemTable(sender, 1);
+
+    cache->SetConsumption(1000_MB);
+    memTable->SetConsumption(100_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 1100_MB;
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1100_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 24_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 24_MB);
+}
+
+Y_UNIT_TEST(ReclaimUsesRealSharedCachePassiveBytesOnNextTick) {
+    const TString body(64_KB, 'x');
+    NPageCollection::TRecord record(0);
+    record.Push(TLogoBlobID(1, 1, 1, 1, body.size(), 0));
+    record.Push(ui32(NTable::NPage::EPage::DataPage), body);
+    auto raw = record.Finish();
+    const NPageCollection::TLargeGlobId id(0, TLogoBlobID(1, 1, 10, 1, raw.size(), 0), raw.size());
+    const auto collection =
+        MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(raw));
+    const auto location = collection->GetLocation(0);
+    const ui64 pageBytes = sizeof(TPage) + location.Size;
+    const ui64 cacheUsed = pageBytes + collection->GetMetadataMemoryUsage();
+
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(512_KB);
+    config.SetSoftLimitBytes(512_KB);
+    config.SetTargetUtilizationBytes(cacheUsed + 16_KB);
+    config.SetSharedCacheMinBytes(32_KB);
+    config.SetSharedCacheMaxBytes(32_KB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(32_KB);
+    TControllerFixture fixture(config, false);
+    auto& runtime = fixture.Runtime;
+    runtime.RegisterService(MakeMemoryControllerId(), fixture.MemoryController);
+
+    const auto timeout = TDuration::Seconds(5);
+    TSharedCacheConfig cacheConfig;
+    cacheConfig.SetMemoryLimit(128_KB);
+    cacheConfig.SetActivePagesReservationPercent(0);
+    cacheConfig.SetMaxLimitDecreaseStepBytes(0);
+    NActors::TWaitForFirstEvent<TEvConsumerRegistered> registered(runtime);
+    const auto cacheActor =
+        runtime.Register(CreateSharedPageCache(cacheConfig, fixture.CountersRoot));
+    registered.Wait(timeout);
+    const TSharedPageCacheCounters counters(
+        GetServiceCounters(fixture.CountersRoot, "tablets")->GetSubgroup("type", "S_CACHE"));
+
+    const auto reader = runtime.AllocateEdgeActor();
+    auto saved = MakeHolder<TEvSaveCompactedPages>(collection);
+    auto page = MakeIntrusive<TPage>(
+        location.Offset, location.Size, location.Type, location.Crc32, nullptr);
+    page->ProvideBody(TSharedData::Copy(body.data(), body.size()));
+    saved->Pages.push_back(std::move(page));
+    runtime.Send(new IEventHandle(cacheActor, reader, saved.Release()));
+    runtime.Send(new IEventHandle(
+        cacheActor, reader,
+        new TEvRequest(NTabletFlatExecutor::NBlockIO::EPriority::Fast, collection, { location })));
+    // Keep the reply alive across both ticks so eviction leaves the body in the passive tier.
+    const auto reply = runtime.GrabEdgeEvent<TEvResult>(reader, timeout);
+    UNIT_ASSERT(reply);
+    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Pages.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(counters.ActiveBytes->Val(), pageBytes);
+    UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), cacheUsed);
+
+    const auto peerActor = runtime.AllocateEdgeActor();
+    runtime.Send(new IEventHandle(
+        fixture.MemoryController, peerActor,
+        new TEvConsumerRegister(EMemoryConsumerKind::SharedCache, true)));
+    const auto peerRegistered = runtime.GrabEdgeEvent<TEvConsumerRegistered>(peerActor, timeout);
+    UNIT_ASSERT(peerRegistered);
+    peerRegistered->Get()->Consumer->SetReport({ .Demand = cacheUsed });
+    const auto memTableOwner = runtime.AllocateEdgeActor();
+    runtime.Send(
+        new IEventHandle(fixture.MemoryController, memTableOwner, new TEvMemTableRegister(1)));
+    const auto memTableRegistered =
+        runtime.GrabEdgeEvent<TEvMemTableRegistered>(memTableOwner, timeout);
+    UNIT_ASSERT(memTableRegistered);
+    memTableRegistered->Get()->Consumer->SetConsumption(32_KB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = cacheUsed + 32_KB;
+    const auto wakeController = [&] {
+        runtime.Send(new IEventHandle(fixture.MemoryController, reader, new TEvents::TEvWakeup()));
+    };
+
+    wakeController();
+    runtime.WaitFor(
+        "cache page becomes passive",
+        [&] {
+            return counters.ActiveBytes->Val() == 0
+                && counters.PassiveBytes->Val() == static_cast<i64>(pageBytes);
+        },
+        timeout);
+    UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), cacheUsed);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 32_KB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reclaimable"), pageBytes);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    const auto peerLimit = runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor, timeout);
+    UNIT_ASSERT(peerLimit);
+    UNIT_ASSERT_VALUES_EQUAL(peerLimit->Get()->LimitBytes, 0);
+
+    wakeController();
+    const auto compact = runtime.GrabEdgeEvent<TEvMemTableCompact>(memTableOwner, timeout);
+    UNIT_ASSERT(compact);
+    UNIT_ASSERT_VALUES_EQUAL(compact->Get()->Table, 1u);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 16_KB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reclaimable"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Counter("Stats/ResultingConsumersConsumption"), cacheUsed + 32_KB);
+    UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), cacheUsed);
+}
+
+Y_UNIT_TEST(ReclaimFallsBackToNominalLimitsWhenForecastCannotFit) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(1000_MB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport(
+        {
+            .Used = 400_MB,
+            .Demand = 400_MB,
+            .Reclaimable = 50_MB,
+            .MetadataBytes = 350_MB,
+            .ActivePagesReservationPercent = 50,
+        });
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(20_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 620_MB;
+
+    fixture.Tick();
+    const auto cacheLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes;
+    UNIT_ASSERT_VALUES_EQUAL(cacheLimit, 284_MB + 384_KB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 15_MB + 640_KB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 420_MB);
+}
+
+Y_UNIT_TEST_TWIN(ReclaimAccountsForCacheReservationAtDeliveredLimit, WithDemandOnlyConsumer) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSoftLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(WithDemandOnlyConsumer ? 2024_MB : 1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(2_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(2_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport(
+        {
+            .Used = 1000_MB,
+            .Demand = 1000_MB,
+            .Reclaimable = 400_MB,
+            .ActivePagesReservationPercent = 50,
+        });
+    if (WithDemandOnlyConsumer) {
+        const auto demandOnlyActor = fixture.Runtime.AllocateEdgeActor();
+        auto demandOnly = fixture.Register(demandOnlyActor, EMemoryConsumerKind::SharedCache, true);
+        demandOnly->SetConsumption(1000_MB);
+    }
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    auto memTable = fixture.RegisterMemTable(memTableActor, 1);
+    memTable->SetConsumption(28_MB);
+    const ui64 allocatedMemory = WithDemandOnlyConsumer ? 2028_MB : 1028_MB;
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = allocatedMemory;
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Counter("Stats/ResultingConsumersConsumption"), allocatedMemory);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Counter("Consumer/SharedCache/Limit"), WithDemandOnlyConsumer ? 1408_MB : 792_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 28_MB);
+    auto cacheLimit = fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor);
+    UNIT_ASSERT_VALUES_EQUAL(cacheLimit->Get()->LimitBytes, 792_MB);
+}
+
+Y_UNIT_TEST(GrowthRedistributesCappedCacheShareAtMaximumLimit) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSoftLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .Used = 64_MB, .Demand = 64_MB, .LimitCap = 64_MB });
+
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Demand = 960_MB });
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 64_MB;
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1_GB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes, 64_MB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, 960_MB);
+}
+
+Y_UNIT_TEST(MaximumCacheLimitFitsBudget) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSoftLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(2_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(64_MB);
+    TControllerFixture fixture(config);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 1_GB - 1_KB;
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+
+    fixture.Tick();
+    auto cacheLimit = fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor);
+    UNIT_ASSERT_GE(cacheLimit->Get()->LimitBytes, ui64{ 960 });
+    UNIT_ASSERT_LE(cacheLimit->Get()->LimitBytes, 1_KB);
+    UNIT_ASSERT_LE(fixture.Counter("Stats/ResultingConsumersConsumption"), static_cast<i64>(1_KB));
+}
+
+Y_UNIT_TEST_TWIN(GrowthHonorsCacheLimitCap, MemTableAlreadyUsesBudget) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSoftLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    const ui64 cacheBytes = MemTableAlreadyUsesBudget ? 0 : 128_MB;
+    cache->SetReport({ .Used = cacheBytes, .Demand = cacheBytes, .LimitCap = 128_MB });
+
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    auto memTable = fixture.RegisterMemTable(memTableActor, 1);
+    const ui64 memTableBytes = MemTableAlreadyUsesBudget ? 1000_MB : 0;
+    memTable->SetConsumption(memTableBytes);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = cacheBytes + memTableBytes;
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1_GB);
+    const ui64 cacheLimit = MemTableAlreadyUsesBudget ? 24_MB : 128_MB;
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), cacheLimit);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Counter("Consumer/SharedCache/Reservation"), cacheLimit - cacheBytes);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 896_MB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes, cacheLimit);
+}
+
+Y_UNIT_TEST(GrowthRetainsCacheUsageWithoutGrantingPeerHeadroom) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetSoftLimitBytes(1536_MB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(1000_MB);
+
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Demand = 1000_MB });
+
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    auto memTable = fixture.RegisterMemTable(memTableActor, 1);
+    memTable->SetConsumption(24_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 1_GB;
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1_GB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 288_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 24_MB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes, 288_MB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, 0);
+}
+
+Y_UNIT_TEST(GrowthRetainsDemandOnlyUsageWithUnevenDemands) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(20_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(2_GB);
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    const ui64 peerUsed = 6_GB + 768_MB;
+    peer->SetReport({ .Used = peerUsed, .Demand = 20_GB });
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 9_GB + 256_MB;
+
+    fixture.Tick();
+    const auto cacheLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes;
+    const auto peerLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes;
+    UNIT_ASSERT_GE(peerLimit, peerUsed);
+    const ui64 projectedUsage = 512_MB
+        + Max(cacheLimit, 2_GB)
+        + peerLimit
+        + static_cast<ui64>(fixture.Counter("Consumer/MemTable/Limit"));
+    UNIT_ASSERT_LE(projectedUsage, 10_GB);
+}
+
+Y_UNIT_TEST(ReclaimKeepsResidentShareWithIdlePeer) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(4_GB);
+    config.SetSoftLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(2_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(2_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .Used = 900_MB, .Demand = 900_MB, .Reclaimable = 900_MB });
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true)
+        ->SetReport({ .Demand = 900_MB });
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(125_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 1025_MB;
+
+    fixture.Tick();
+    const auto cacheLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes;
+    UNIT_ASSERT_DOUBLES_EQUAL(
+        static_cast<i64>(cacheLimit), static_cast<i64>(899_MB), static_cast<i64>(1_KB));
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 125_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, 0);
+}
+
+Y_UNIT_TEST(ReclaimMinimumDoesNotFundIdleRegistrantsFromPinnedUsage) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(1000_MB);
+
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Demand = 1000_MB });
+
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    auto memTable = fixture.RegisterMemTable(memTableActor, 1);
+    memTable->SetConsumption(24_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 1_GB;
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 1_GB);
+    UNIT_ASSERT_DOUBLES_EQUAL(
+        fixture.Counter("Consumer/SharedCache/Limit") / double(1_MB), 543.6, 0.001);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 24_MB);
+    UNIT_ASSERT_DOUBLES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes
+            / double(1_MB),
+        543.6, 0.001);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, 0);
+}
+
+Y_UNIT_TEST(SoftLimitReductionUsesExactProjectedUsage) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(1000);
+    config.SetSoftLimitBytes(500);
+    config.SetTargetUtilizationBytes(700);
+    config.SetMemTableMinBytes(10);
+    config.SetMemTableMaxBytes(10);
+    config.SetSharedCacheMinBytes(600);
+    config.SetSharedCacheMaxBytes(600);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 10);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 490);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 500);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes, 490);
+}
+
+Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBesidePinnedCache, HasHeadroom) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(600_MB);
+    config.SetSoftLimitBytes(384_MB);
+    config.SetTargetUtilizationBytes(448_MB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    config.SetSharedCacheMinBytes(128_MB);
+    config.SetSharedCacheMaxBytes(128_MB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(96_MB);
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Demand = 96_MB });
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = HasHeadroom ? 380_MB : 384_MB;
+
+    fixture.Tick();
+    const ui64 expected = HasHeadroom ? 4_MB : 0;
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), expected);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, expected);
+}
+
+Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBeforeResidentGrants, HasHeadroom) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(100_GB);
+    config.SetSoftLimitBytes(70_GB);
+    config.SetTargetUtilizationBytes(75_GB);
+    config.SetMemTableMinBytes(1_GB);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .LimitCap = HasHeadroom ? 4_GB : Max<ui64>() });
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Used = 5_GB, .Demand = 5_GB + 640_MB });
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(1_GB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = HasHeadroom ? 69_GB : 70_GB;
+
+    fixture.Tick();
+    const auto cacheLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes;
+    const auto peerLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes;
+    UNIT_ASSERT_GE(peerLimit, 5_GB);
+    const ui64 growthBudget = HasHeadroom ? 1_GB : 0;
+    UNIT_ASSERT_GE(cacheLimit + peerLimit, 5_GB + growthBudget - 1);
+    UNIT_ASSERT_LE(cacheLimit + peerLimit, 5_GB + growthBudget);
+    UNIT_ASSERT_LE(
+        fixture.Counter("Consumer/SharedCache/Reservation"), static_cast<i64>(growthBudget));
+}
+
+Y_UNIT_TEST(SoftLimitReductionUsesProratedGrowthExactly) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(100_GB);
+    config.SetSoftLimitBytes(70_GB);
+    config.SetTargetUtilizationBytes(75_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache)->SetReport({ .LimitCap = 9_GB });
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true)
+        ->SetReport({ .Used = 5_GB, .Demand = 5_GB + 640_MB });
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    const ui64 memTableUsed = 1_GB - 1;
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(memTableUsed);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 70_GB;
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 1_GB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 1);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes, 5_GB - 1);
+}
+
+Y_UNIT_TEST(MinimumLimitGrowthUsesExactProjectedUsage) {
+    constexpr ui64 Limit = 1_GB;
+    constexpr ui64 Target = Limit - Limit / 8;
+    constexpr ui64 Used = Limit / 2;
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2 * Limit);
+    config.SetSoftLimitBytes(Limit);
+    config.SetTargetUtilizationBytes(Target);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    config.SetSharedCacheMinBytes(Limit);
+    config.SetSharedCacheMaxBytes(Limit);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(Used);
+
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Demand = Limit });
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = Used;
+
+    fixture.Tick();
+    const auto cacheLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes;
+    const auto peerLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes;
+    UNIT_ASSERT_VALUES_EQUAL(peerLimit, Target - Used);
+    UNIT_ASSERT_VALUES_EQUAL(Max(Used, cacheLimit), Target - peerLimit);
+}
+
+Y_UNIT_TEST(MinimumLimitGrowthWaitsForObservedHeadroom) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(1000_MB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(150_MB);
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    auto memTable = fixture.RegisterMemTable(memTableActor, 1);
+    memTable->SetConsumption(95_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 495_MB;
+
+    fixture.Tick();
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 5_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), 12_MB + 512_KB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ResultingConsumersConsumption"), 250_MB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(cacheActor)->Get()->LimitBytes, 155_MB);
+
+    memTable->SetConsumption(20_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 420_MB;
+    fixture.Tick();
+    UNIT_ASSERT_GE(fixture.Counter("Consumer/SharedCache/Limit"), static_cast<i64>(200_MB));
+    UNIT_ASSERT_LE(
+        fixture.Counter("Stats/ResultingConsumersConsumption"), static_cast<i64>(250_MB));
+}
+
+Y_UNIT_TEST(MinimumLimitGrowthUsesAvailableHeadroom) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(900_MB);
+
+    const auto peerActor = fixture.Runtime.AllocateEdgeActor();
+    auto peer = fixture.Register(peerActor, EMemoryConsumerKind::SharedCache, true);
+    peer->SetReport({ .Demand = 1000_MB });
+
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    auto memTable = fixture.RegisterMemTable(memTableActor, 1);
+    memTable->SetConsumption(24_MB);
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 924_MB;
+
+    fixture.Tick();
+    const auto peerLimit =
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(peerActor)->Get()->LimitBytes;
+    const auto memTableLimit = static_cast<ui64>(fixture.Counter("Consumer/MemTable/Limit"));
+    UNIT_ASSERT_GT(peerLimit, ui64{ 0 });
+    UNIT_ASSERT_GT(memTableLimit, 24_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), peerLimit);
+    UNIT_ASSERT_GE(peerLimit + memTableLimit, 124_MB - 1);
+    UNIT_ASSERT_LE(peerLimit + memTableLimit, 124_MB);
 }
 
 Y_UNIT_TEST(ConsumerReportClamp) {

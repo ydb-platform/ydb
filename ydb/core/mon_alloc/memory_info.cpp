@@ -10,12 +10,17 @@ TProcessMemoryInfo TProcessMemoryInfoProvider::Get() const {
     TProcessMemoryInfo result{
         allocState.AllocatedMemory,
         allocState.AllocatorCachesMemory,
-        {}, {}, {}, {}
+        {}, {}, {}, {}, {}
     };
 
     NActors::TProcStat procStat;
     if (procStat.Fill(getpid())) {
-        result.AnonRss.emplace(procStat.AnonRss);
+        if (procStat.AnonRss) {
+            result.AnonRss.emplace(procStat.AnonRss);
+        }
+        if (procStat.Rss) {
+            result.Rss.emplace(procStat.Rss);
+        }
         if (procStat.CGroupMemLim) {
             result.CGroupLimit.emplace(procStat.CGroupMemLim);
         }

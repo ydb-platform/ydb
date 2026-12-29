@@ -5,9 +5,8 @@
 
 namespace NKikimr::NSharedCache {
 
-struct TSharedPageCacheCounters final : public TAtomicRefCount<TSharedPageCacheCounters> {
+struct TPageCacheCounters {
     using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
-    using TReplacementPolicy = NKikimrSharedCache::TReplacementPolicy;
 
     const TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
 
@@ -33,12 +32,30 @@ struct TSharedPageCacheCounters final : public TAtomicRefCount<TSharedPageCacheC
     const TCounterPtr ActiveInMemoryBytes;
     const TCounterPtr EvictedPages;
     const TCounterPtr EvictedBytes;
+
+protected:
+    explicit TPageCacheCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters);
+};
+
+struct TSharedPageCacheCounters final : public TAtomicRefCount<TSharedPageCacheCounters>,
+                                        public TPageCacheCounters {
+    using TReplacementPolicy = NKikimrSharedCache::TReplacementPolicy;
+
     const TCounterPtr S3FIFOEvictOps;
 
     // page collection counters:
     const TCounterPtr PageCollections;
     const TCounterPtr Owners;
     const TCounterPtr PageCollectionOwners;
+    // Metadata charge included in the cache's total memory consumption
+    const TCounterPtr MetadataBytes;
+    // Total cache charge, including the existing page and outstanding IO reservations
+    const TCounterPtr UsedBytes;
+    // Current collection-entry reference footprints, excluding request/event-held descriptors
+    // Shared Raw allocations, executor attribution and page bodies can overlap these bytes
+    const TCounterPtr CollectionMetadataBytes;
+    const TCounterPtr DetachedCollectionMetadataBytes;
+    const TCounterPtr DetachedPageCollections;
 
     // request counters:
     const TCounterPtr PendingRequests;

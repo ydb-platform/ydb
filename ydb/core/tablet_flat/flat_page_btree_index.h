@@ -816,6 +816,9 @@ namespace NKikimr::NTable::NPage {
         ui32 LevelCountV2 = Max<ui32>();
         ui64 IndexSize = 0;
 
+        // The loader removed a root that is still present on disk
+        bool HasOtherRootOnDisk = false;
+
         auto operator<=>(const TBtreeIndexMeta&) const = default;
 
         /// Root location for v2 format — root page carries full byte-offset location.
@@ -833,6 +836,10 @@ namespace NKikimr::NTable::NPage {
         bool HasRootV2() const noexcept
         {
             return RootV2 && RootV2.Offset.IsByteOffset();
+        }
+
+        bool HasBothRootsOnDisk() const noexcept {
+            return HasOtherRootOnDisk || (HasRootV1() && HasRootV2());
         }
 
         /// Returns true when a V2-specific level count is available (non-sentinel).

@@ -2084,7 +2084,7 @@ namespace NKikimr::NDDisk {
         if (IsBroken()) {
             if (removal.Request) {
                 SendReply(*removal.Request, std::make_unique<TEvUnregisterPersistentBufferResult>(
-                    NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason()));
+                    NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason()));
             }
             PersistentBufferRemovals.erase(it);
             UpdatePersistentBufferMonRegistration(key);

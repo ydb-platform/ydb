@@ -2279,6 +2279,51 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT_VALUES_EQUAL(0, Service->BlockedGenerationCount);
     }
 
+    Y_UNIT_TEST_F(ShouldMarkBrokenPBufferDuringStartup, TDBGFixture)
+    {
+        using TReplyStatus = TStorageTransportMock::TReplyStatus;
+        for (const bool failConnect: {true, false}) {
+            auto executor = MakeExecutor();
+            auto transport = std::make_shared<TStorageTransportMock>();
+            const auto id = transport->GetPBufferIds().front();
+            auto connect =
+                transport->SetPendingConnect(EConnectionType::PBuffer, id);
+            auto listing = NewPromise<TListPersistentBufferResult>();
+            transport->ListResponsesByPBufferId[id] = listing.GetFuture();
+
+            auto dbg = MakeDirectBlockGroup(executor, transport);
+            auto ready = RunAndGetInitialReady(dbg, true);
+            WaitReady(executor, ready);
+            auto restored = RunOnExecutor(
+                                executor,
+                                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                                .GetValue(WaitTimeout);
+            DrainExecutor(executor);
+            connect.SetValue(TStorageTransportMock::MakeConnectResult(
+                1,
+                failConnect ? TReplyStatus::BROKEN : TReplyStatus::OK));
+            if (!failConnect) {
+                TListPersistentBufferResult result;
+                result.SetStatus(TReplyStatus::BROKEN);
+                listing.SetValue(std::move(result));
+            }
+            DrainExecutor(executor);
+            DrainExecutor(executor);
+
+            // Mark only the failed host and never publish a partial restore.
+            UNIT_ASSERT_VALUES_EQUAL(
+                1,
+                Service->PersistHostHealthRequests.size());
+            const auto& request = Service->PersistHostHealthRequests.front();
+            UNIT_ASSERT_VALUES_EQUAL(0, request.HostIndex);
+            UNIT_ASSERT(request.NewHealth == EHostHealth::Broken);
+            UNIT_ASSERT_VALUES_EQUAL(
+                failConnect ? 0u : 1u,
+                CountListRequests(*transport, id));
+            UNIT_ASSERT(!restored.HasValue());
+        }
+    }
+
     // A non-BLOCKED connect failure on PBuffer is retried the same way. PBuffer
     // has no session/lock, so only the reconnect (a fresh Connect) is asserted,
     // and no suicide happens.

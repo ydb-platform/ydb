@@ -1472,6 +1472,9 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
         [promise = std::move(promise),
          executor = Executor,
          threadChecker = ExecutorThreadChecker.CreateDelegate(),
+         weakSelf = weak_from_this(),
+         hostIndex,
+         connectAttempt = connection.ConnectAttempt,
          blockSize = BlockSize]   //
         (const TFuture<TEvListPersistentBufferResult>& f) mutable
         {
@@ -1480,13 +1483,28 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
                 [promise = std::move(promise),
                  threadChecker,
                  f,
+                 weakSelf,
+                 hostIndex,
+                 connectAttempt,
                  blockSize]   //
                 () mutable
                 {
                     Y_ABORT_UNLESS(threadChecker.Check());
 
-                    promise.SetValue(
-                        MakeListPBufferResponse(f.GetValue(), blockSize));
+                    auto response =
+                        MakeListPBufferResponse(f.GetValue(), blockSize);
+                    if (IsDeviceBrokenError(response.Error)) {
+                        // A late listing must not condemn a replacement
+                        // session.
+                        auto self = weakSelf.lock();
+                        if (self && !self->Connections.IsSlotDead(hostIndex) &&
+                            self->Connections.GetPBuffer(hostIndex)
+                                    .ConnectAttempt == connectAttempt)
+                        {
+                            self->Oracle.OnDDiskBroken(hostIndex);
+                        }
+                    }
+                    promise.SetValue(std::move(response));
                 });
         });
 
@@ -1993,6 +2011,13 @@ void TDirectBlockGroup::OnConnectResponse(
             LogTitle.GetWithTime().c_str(),
             PrintHostAndNode(hostIndex).c_str(),
             FormatError(error).Quote().c_str());
+        if (IsDeviceBrokenError(error)) {
+            // Fail this attempt before ResetSession can replace BROKEN with
+            // a generic reset. Restore still needs a complete PB listing.
+            Oracle.OnDDiskBroken(hostIndex);
+            Connections.Get(connectionType, hostIndex)
+                .AbandonPendingConnect(error);
+        }
         ReEstablishConnection(connectionType, hostIndex);
         return;
     }

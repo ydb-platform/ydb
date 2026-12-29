@@ -22,6 +22,8 @@ namespace NFq {
 
 using namespace NActors;
 
+constexpr ui64 SKIPPED_CHECKPOINTS_LIMIT = 10;
+
 TCheckpointCoordinatorSettings::TCheckpointCoordinatorSettings() {
     ui64 ms = 0;
     if (!TryFromString<ui64>(GetEnv("YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"), ms)) {
@@ -190,6 +192,13 @@ bool TCheckpointCoordinator::CanStartNewCheckpoint(const bool log) {
             {"limit", Settings.GetMaxInflight()});
         Metrics.SkippedDueToInFlightLimit->Inc();
         ++SkippedDueToInFlightLimitCounter;
+        if (SkippedDueToInFlightLimitCounter == SKIPPED_CHECKPOINTS_LIMIT) {
+            YDB_LOG_ERROR("Too many skipped checkpoints, abort query",
+                {"coordinatorId", CoordinatorId},
+                {"skippedCheckpoints", SkippedDueToInFlightLimitCounter});
+            OnInternalError("Too many skipped checkpoints; there might be a problem with the output (topics/logbroker/monitoring/...)");
+            Metrics.FailedBySkippedCheckpoints->Inc();
+        }
     }
 
     return false;

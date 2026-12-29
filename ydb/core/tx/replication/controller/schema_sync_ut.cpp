@@ -695,7 +695,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
                 env.WaitFor([&] { return held->load() > 0; }, "a held round");
                 UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
                 closed->store(false);
-                source.Send(new IEventHandle(hold, env.Source.GetSender(), new TEvents::TEvWakeup(TNavigateHold::ReleaseTag)));
+                source.Send(IEventHandle::New(hold, env.Source.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>(TNavigateHold::ReleaseTag)));
             }
             for (int i = 0; i < 3; ++i) {
                 env.WaitRound();

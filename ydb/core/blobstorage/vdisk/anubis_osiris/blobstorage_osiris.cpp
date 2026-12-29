@@ -223,10 +223,10 @@ namespace NKikimr {
 
         void Retry(const TActorContext& ctx) {
             if (HullCtx->VCtx->GetOutOfSpaceState().GetGlobalColor() >= TSpaceColor::RED) {
-                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
                 return;
             }
-            ctx.Send(SkeletonId, new TEvTakeHullSnapshot(true));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
         }
 
         void Handle(TEvTakeHullSnapshotResult::TPtr& ev, const TActorContext& ctx) {

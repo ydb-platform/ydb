@@ -166,7 +166,7 @@ namespace {
         if (rejoin) {
             SwitchPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
         } else if (hold == EHoldRepair::ReconcileKeep) {
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), {},
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), {},
                 NActors::NewEvent<NStorage::TEvNodeWardenStandbyDirty>(TGroupId::FromValue(target), /*data=*/false)), 1);
         } else {
             client = StartRepair(env, groupId, id);
@@ -306,7 +306,7 @@ namespace {
                     failedSyncer = ev->Sender;
                     auto result = msg->MakeErrorResponse(*confirmationError, "source confirmation failed",
                         TGroupId::FromValue(pileGroups[0]));
-                    env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                    env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                     return false;
                 }
             }

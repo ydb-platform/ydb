@@ -2868,10 +2868,22 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
         // Both formats may contain stats for the same table. Aggregate once, after
         // loading both, so newer ShardIdx rows can replace legacy partition stats.
+        // A tenant schemeshard serves a single subdomain, so one subdomain info
+        // covers all its tables; a root schemeshard can serve several plain
+        // subdomains, so the owning subdomain is resolved for each table.
+        TSubDomainInfo* singleSubdomain = nullptr;
+        if (!Self->IsDomainSchemeShard && Self->SubDomains.size() == 1) {
+            singleSubdomain = Self->SubDomains.at(Self->RootPathId()).Get();
+        }
         for (const auto& [tableId, tableInfo] : Self->Tables) {
-            if (!tableInfo->IsBackup && !tableInfo->IsShardsStatsDetached()) {
-                Self->ResolveDomainInfo(tableId)->AggrDiskSpaceUsage(Self, tableInfo->GetStats().Aggregated);
+            if (tableInfo->IsBackup || tableInfo->IsShardsStatsDetached()) {
+                continue;
             }
+            TSubDomainInfo* subdomainInfo = singleSubdomain;
+            if (!subdomainInfo) {
+                subdomainInfo = Self->ResolveDomainInfo(tableId).Get();
+            }
+            subdomainInfo->AggrDiskSpaceUsage(Self, tableInfo->GetStats().Aggregated);
         }
 
         // Read channels binding

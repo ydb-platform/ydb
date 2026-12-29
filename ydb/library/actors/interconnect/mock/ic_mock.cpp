@@ -61,7 +61,7 @@ namespace NActors {
                 TPeerInfo *peer = GetPeer(peerNodeId);
                 auto guard = TReadGuard(peer->Mutex);
                 if (peer->ActorSystem) {
-                    peer->ActorSystem->Send(IEventHandle::Create(peer->ProxyId, TActorId(), NActors::NewEvent<TEvInject>(std::move(messages),
+                    peer->ActorSystem->Send(IEventHandle::New(peer->ProxyId, TActorId(), NActors::NewEvent<TEvInject>(std::move(messages),
                         originScopeId, senderSessionId)));
                 } else {
                     for (auto&& ev : messages) {

@@ -16,7 +16,7 @@ Minidump collection works on Linux only. On other platforms (for example, macOS)
 
 ## Enabling minidump collection {#enable}
 
-By default, minidump collection is disabled. To enable it, specify the directory where dumps will be written. This can be done in two ways: through environment variables or through `ydbd server` command-line options. Command-line options take precedence over environment variables.
+By default, minidump collection is disabled. To enable it, specify the directory where dumps will be written. This can be done in two ways: through environment variables or through [`ydbd server`](../../reference/ydbd/server.md) command-line options. Command-line options take precedence over environment variables.
 
 If the directory is not set by either method, the built-in Breakpad is not activated and does not install signal handlers.
 

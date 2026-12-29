@@ -151,7 +151,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         }
 
         void SendToNodeWarden(std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> ev, ui32 nodeId) {
-            Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
+            Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
         }
 
         // report VDisk's space color through its NodeWarden the way VDisk does

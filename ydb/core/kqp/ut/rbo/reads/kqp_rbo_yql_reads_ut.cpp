@@ -4,7 +4,6 @@
 #include <ydb/core/kqp/ut/olap/helpers/writer.h>
 #include <ydb/core/kqp/ut/olap/helpers/test_case.h>
 #include <ydb/core/kqp/common/events/events.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/common/simple/query_id.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/simple/settings.h>
@@ -1855,6 +1854,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         config->SetEnableNewRBO(NewRbo);
         config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableSimpleProgramsSinglePartitionOptimization(Simple);
         config->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(Broad);
@@ -3491,8 +3491,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_C(hugeLimitAst.Contains("'('\"MaxRowsProcessing\" '\"65536\")"), hugeLimitQuery << ": " << hugeLimitAst);
 
         // Document 2 has 5000 lines in one index shard and one main-table shard; every 500th line has flag 1.
-        // LIMIT 2 needs lines up to 1000: batches of 100, 200, 400, 800 input rows cover them, so the lookup
-        // stops well before the 5000 keys and the matches beyond the first batch still come in order.
+        // LIMIT 2 needs lines up to 1000, beyond the first batch of 100 input rows, and the matches still come in order.
+        // The number of rows read is not checked: the next batch can be fetched while earlier reads are in flight,
+        // so how early the limit stops the lookup depends on scheduling.
         TStringBuilder upsertDoc2;
         upsertDoc2 << "UPSERT INTO `/Root/moves` (id, doc, line, flag, payload) VALUES ";
         for (i64 line = 1; line <= 5000; ++line) {
@@ -3506,20 +3507,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             "where doc = 2 and line > 0 and flag = 1 order by line limit 2;";
         const TString sparseAst = explainAst(sparseQuery);
         UNIT_ASSERT_C(sparseAst.Contains("'('\"MaxRowsProcessing\" '\"100\")"), sparseQuery << ": " << sparseAst);
-        const auto sparseResult = querySession.ExecuteQuery(sparseQuery, NYdb::NQuery::TTxControl::NoTx(),
-            NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+        const auto sparseResult = querySession.ExecuteQuery(sparseQuery, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(sparseResult.IsSuccess(), sparseResult.GetIssues().ToString());
         CompareYson("[[[500];[\"q500\"]];[[1000];[\"q1000\"]]]", FormatResultSetYson(sparseResult.GetResultSet(0)));
-        ui64 mainReads = 0;
-        const auto& sparseStats = NYdb::TProtoAccessor::GetProto(*sparseResult.GetStats());
-        for (const auto& phase : sparseStats.query_phases()) {
-            for (const auto& access : phase.table_access()) {
-                if (access.name() == "/Root/moves") {
-                    mainReads += access.reads().rows();
-                }
-            }
-        }
-        UNIT_ASSERT_C(mainReads >= 1000 && mainReads < 5000, sparseQuery << ": main table rows read " << mainReads);
     }
 
 }

@@ -188,7 +188,7 @@ protected:
     void Retry(TFileUpload& upload) {
         Delay = Min(Delay * ++upload.Attempt, MaxDelay);
         const TDuration random = TDuration::FromValue(TAppData::RandomProvider->GenRand64() % Delay.MicroSeconds());
-        this->Schedule(Delay + random, new TEvents::TEvWakeup());
+        this->Schedule(Delay + random, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STATEFN(UploadStateFunc) {
@@ -374,7 +374,7 @@ public:
 
     void Bootstrap() {
         Deadline = Now() + TDuration::Minutes(1);
-        Schedule(TDuration::Minutes(1), new TEvPrivate::TEvExportKesusTimeout());
+        Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvPrivate::TEvExportKesusTimeout>());
         DescribeResources();
     }
 
@@ -481,7 +481,7 @@ private:
             {"delay", delay},
         );
         Become(&TKesusResourcesDescriber::StateWaitRetry);
-        Schedule(delay, new TEvents::TEvWakeup());
+        Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
         RetryDelay = Min(RetryDelay * 2, TDuration::Seconds(5));
     }
 
@@ -513,7 +513,7 @@ private:
             result->Error = std::move(error);
             Send(Owner, result.Release());
         } else {
-            Send(Owner, new TEvPrivate::TEvKesusResourcesDescribeResult(success, std::move(resources), std::move(error)));
+            Send(Owner, NActors::NewEvent<TEvPrivate::TEvKesusResourcesDescribeResult>(success, std::move(resources), std::move(error)));
         }
         PassAway();
     }
@@ -743,7 +743,7 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
             {"error", error},
         );
 
-        this->Send(SchemeShard, new TEvPrivate::TEvExportSchemeUploadResult(ExportId, ItemIdx, success, error));
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportSchemeUploadResult>(ExportId, ItemIdx, success, error));
         this->PassAway();
     }
 
@@ -933,7 +933,7 @@ private:
             {"error", error},
         );
 
-        this->Send(SchemeShard, new TEvPrivate::TEvExportUploadMetadataResult(ExportId, success, error));
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportUploadMetadataResult>(ExportId, success, error));
         this->PassAway();
     }
 

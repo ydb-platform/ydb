@@ -1485,7 +1485,7 @@ private:
                 Info.SetBytesRemaining(Info.GetBytesRemaining());
                 Info.SetBytesPerSecond(Info.GetBytesPerSecond());
                 Info.SetGroupsNotEstimated(Info.GetGroupsNotEstimated());
-                if (Info.GetBytesPerSecond()) {
+                if (Info.GetBytesPerSecond() && !Info.GetGroupsNotEstimated()) {
                     Info.SetSecondsLeft(Info.GetBytesRemaining() / Info.GetBytesPerSecond());
                 }
             }

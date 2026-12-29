@@ -67,7 +67,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         if (!Snapshot) {
             Snapshot = std::make_shared<const TDescribeResult::TResult>(std::move(Result));
         }
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, cursor, std::move(Snapshot)));
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvDescribeTargetsResult>(Sender, ReplicationId, Revision, cursor, std::move(Snapshot)));
         PassAway();
     }
 
@@ -81,7 +81,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Handle(TEvPrivate::TEvJoinTargetDescriber::TPtr& ev) {
         if (ev->Get()->Deadline < DeadlineAt) {
             Waiters.push_back(ev->Get()->Waiter);
-            Schedule(ev->Get()->Deadline - TActivationContext::Now(), new TEvents::TEvWakeup(Waiters.size()));
+            Schedule(ev->Get()->Deadline - TActivationContext::Now(), NActors::NewEvent<TEvents::TEvWakeup>(Waiters.size()));
         }
     }
 
@@ -91,7 +91,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
             return Reply();
         }
         // A waiter out of time gets the stats collected so far.
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvDescribeTargetsResult>(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
             GetSnapshot(), true));
     }
 
@@ -223,7 +223,7 @@ public:
         // Even a live proxy may never receive a response from the source: return the available results on timeout.
         const auto timeout = DeadlineAt - now;
         Deadline = NYdb::TDeadline::AfterDuration(timeout);
-        Schedule(timeout, new TEvents::TEvWakeup());
+        Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
         // Start where the previous round stopped, so a timeout cannot starve the same targets.
         Next = Targets.lower_bound(Cursor);
         SendRequests();
@@ -740,7 +740,7 @@ public:
                 {
                     // A replayed caller may have less time than the describer: it enforces the caller's deadline.
                     if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
+                        ctx.Send(describer, NActors::NewEvent<TEvPrivate::TEvJoinTargetDescriber>(Sender, carry.Deadline));
                     }
                     info->Waiters.emplace_back(Sender, std::move(carry));
                     return;
@@ -750,7 +750,7 @@ public:
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 if (auto* info = Self->TargetDescriberInfos.FindPtr(describer)) {
                     if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
+                        ctx.Send(describer, NActors::NewEvent<TEvPrivate::TEvJoinTargetDescriber>(Sender, carry.Deadline));
                     }
                     info->Queued.emplace_back(std::move(PubEv), std::move(carry));
                     return;

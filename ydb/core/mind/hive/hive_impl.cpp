@@ -1310,7 +1310,7 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
         if (!tablet->CanParticipateInReassign()
                 && Find(tablet->ActorsToNotifyOnRestart, ev->Sender) != tablet->ActorsToNotifyOnRestart.end())
         {
-            Send(ev->Sender, new TEvPrivate::TEvRestartCancelled(tablet->GetFullTabletId()));
+            Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvRestartCancelled>(tablet->GetFullTabletId()));
             return;
         }
         const auto& record(ev->Get()->Record);
@@ -4370,7 +4370,7 @@ void THive::Handle(TEvPrivate::TEvProcessIncomingEvent::TPtr&) {
 
 void THive::EnqueueForcedReassign(TForcedReassign reassign) {
     // Apply earlier pool replies before submitting the checked transaction.
-    TAutoPtr<IEventHandle> ev = IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvApplyForcedReassign>(std::move(reassign)));
+    TAutoPtr<IEventHandle> ev = IEventHandle::New(SelfId(), SelfId(), NActors::NewEvent<TEvApplyForcedReassign>(std::move(reassign)));
     EnqueueIncomingEvent(ev);
 }
 

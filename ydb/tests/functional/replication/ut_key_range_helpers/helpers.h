@@ -23,6 +23,8 @@ NYdb::NTable::TTableDescription DescribeTable(MainTestCase& testCase, const std:
 
 TString WaitReplicationTopicPath(MainTestCase& testCase);
 
+void AllowSingleTopicSplitUnderLightLoad(MainTestCase& testCase, const TString& topicPath);
+
 size_t CountActivePartitions(MainTestCase& testCase, const TString& topicPath);
 
 void CheckSourceTableShards(MainTestCase& testCase, ESourceTable sourceTable);

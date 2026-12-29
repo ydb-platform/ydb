@@ -67,7 +67,7 @@ namespace {
             };
             auto single = makeLog(TLogSignature::SignatureBlock, 1);
             ui64 expectedBytes = single->ApproximateSize();
-            runtime.Send(IEventHandle::Create(writer, edge, single.release()));
+            runtime.Send(IEventHandle::New(writer, edge, single.release()));
             runtime.GrabEdgeEventRethrow<NPDisk::TEvLog>(edge);
 
             auto batch = NActors::MakeEventUnique<NPDisk::TEvMultiLog>();
@@ -76,7 +76,7 @@ namespace {
                 expectedBytes += log->ApproximateSize();
                 batch->AddLog(std::move(log));
             }
-            runtime.Send(IEventHandle::Create(writer, edge, batch.release()));
+            runtime.Send(IEventHandle::New(writer, edge, batch.release()));
             runtime.GrabEdgeEventRethrow<NPDisk::TEvMultiLog>(edge);
 
             auto regularLogrecs = counters.Regular->FindSubgroup("subsystem", "logrecs");

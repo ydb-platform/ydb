@@ -83,7 +83,7 @@ JSON-индексы автоматически поддерживаются пр
 
 Массовая загрузка данных через `BulkUpsert` для таблиц с JSON-индексами завершится ошибкой.
 
-Автоматическое удаление строк по TTL поддерживается только для [JSON-индексов в компактном формате](fulltext-indexes.md#ttl).
+В таблицах с JSON-индексами автоматическое удаление строк по [TTL](../concepts/ttl.md) работает в экспериментальном режиме и требует включённого флага [`enable_fulltext_index_ttl`](../reference/configuration/feature_flags.md#experimental). Если флаг выключен или отсутствует в вашей версии {{ ydb-short-name }}, попытка совместить TTL и JSON-индекс в `CREATE TABLE` или `ALTER TABLE` завершится ошибкой.
 
 ## Поддерживаемые предикаты {#predicates}
 
@@ -241,6 +241,8 @@ WHERE JSON_VALUE(JSON_QUERY(doc, '$.a'), '$.b' RETURNING Utf8) = "x"
 Предикаты с `ERROR ON EMPTY` или `ERROR ON ERROR` не используются для поиска по индексу: пропуск строк мог бы скрыть ошибки. См. [обработку ошибок](../yql/reference/syntax/select/json_index.md#error-handling).
 
 ## Ограничения {#limitations}
+
+{% include [fulltext-json-primary-key](../_includes/fulltext-json-primary-key.md) %}
 
 * JSON-индексы поддерживаются только для [строковых](../concepts/datamodel/table.md#row-oriented-tables) таблиц.
 * В одном JSON-индексе индексируется ровно одна колонка типа `Json` или `JsonDocument`.

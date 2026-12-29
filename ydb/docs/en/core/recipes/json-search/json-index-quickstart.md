@@ -17,6 +17,8 @@ CREATE TABLE documents (
 
 The column type `JsonDocument` stores JSON in a compact binary format and is preferred for an indexed column. Alternatively, the type `Json` (text representation) can be used.
 
+{% include [fulltext-json-primary-key](../../_includes/fulltext-json-primary-key.md) %}
+
 ## Add test data
 
 

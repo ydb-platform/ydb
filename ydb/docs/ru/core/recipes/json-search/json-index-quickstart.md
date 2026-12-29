@@ -15,6 +15,8 @@ CREATE TABLE documents (
 
 Тип колонки `JsonDocument` хранит JSON в компактном бинарном формате и предпочтителен для индексируемой колонки. Альтернативно может использоваться тип `Json` (текстовое представление).
 
+{% include [fulltext-json-primary-key](../../_includes/fulltext-json-primary-key.md) %}
+
 ## Добавьте тестовые данные
 
 ```yql

@@ -540,7 +540,6 @@ public:
                 return;
             }
         }
-        AuditCtx.LogOnReceived();
         if (const TString forbiddenReason = GetSecureTabletDevUiForbiddenReason(); !forbiddenReason.empty()) {
             return ReplyForbiddenAndPassAway(forbiddenReason);
         }
@@ -621,6 +620,7 @@ public:
     }
 
     void ReplyErrorAndPassAway(Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues, bool addAccessControlHeaders) {
+        AuditCtx.LogOnReceived(Container, false);
         NHttp::THttpIncomingRequestPtr request = Event->Get()->Request;
         TStringBuilder response;
         TStringBuilder body;
@@ -683,6 +683,7 @@ public:
     }
 
     void SendRequest(const NKikimr::NGRpcService::TEvRequestAuthAndCheckResult* result = nullptr) {
+        AuditCtx.LogOnReceived(Container, true);
         NHttp::THttpIncomingRequestPtr request = Event->Get()->Request;
         if (ActorMonPage->Authorizer) {
             LogAuthorizedHttpRequest(AppData(), ActorMonPage->GrpcProxyCounters, result, *request, Event->Get()->Database);
@@ -693,7 +694,10 @@ public:
         Send(ActorMonPage->TargetActorId, requestEvent, IEventHandle::FlagTrackDelivery);
     }
 
-    void HandleUndelivered(TEvents::TEvUndelivered::TPtr&) {
+    void HandleUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == NKikimr::NGRpcService::TEvHttpRequestAuthAndCheck::EventType) {
+            AuditCtx.LogOnReceived(Container, false);
+        }
         NHttp::THttpIncomingRequestPtr request = Event->Get()->Request;
         ReplyWith(request->CreateResponseServiceUnavailable(
             TStringBuilder() << "Actor " << ActorMonPage->TargetActorId << " is not available"));
@@ -726,7 +730,6 @@ public:
             AuditCtx.SetSubjectType(result.UserToken->GetSubjectType());
             Event->Get()->UserToken = result.UserToken->GetSerializedToken();
         }
-        AuditCtx.LogOnReceived();
         TString forbiddenReason;
         if (ActorMonPage->AuthMode == TMon::EAuthMode::Relaxed) {
             // No AllowedSIDs or auth-RPC failure gate here.

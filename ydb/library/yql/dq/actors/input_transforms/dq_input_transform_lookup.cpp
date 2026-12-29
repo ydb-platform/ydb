@@ -362,7 +362,8 @@ private:   //events
     )
 
 private:
-    void AddSingleReadyQueue(NUdf::TUnboxedValue& lookupKey, NUdf::TUnboxedValue& inputOther, const NUdf::TUnboxedValue* lookupPayload, bool firstRow = true) {
+    void AddSingleReadyQueue(
+        NUdf::TUnboxedValue& lookupKey, NUdf::TUnboxedValue& inputOther, const NUdf::TUnboxedValue* lookupPayload, bool firstRow = true) {
         NUdf::TUnboxedValue* outputRowItems;
         NUdf::TUnboxedValue outputRow = HolderFactory.CreateDirectArrayHolder(OutputRowColumnOrder.size(), outputRowItems);
         for (size_t i = 0; i != OutputRowColumnOrder.size(); ++i) {

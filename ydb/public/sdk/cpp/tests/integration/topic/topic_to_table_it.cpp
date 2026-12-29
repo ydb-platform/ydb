@@ -12,6 +12,7 @@
 #include <grpcpp/create_channel.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/scope.h>
 
 #include <thread>
 
@@ -706,6 +707,10 @@ void TxUsage::WriteToTopicWithInvalidTxId(bool invalidTxId)
 
     NTopic::TTopicClient client(GetDriver());
     auto writeSession = client.CreateWriteSession(options);
+    Y_DEFER {
+        // The write callback can still be running when we receive TSessionClosedEvent.
+        Driver->Stop(true);
+    };
 
     auto event = writeSession->GetEvent(true);
     ASSERT_TRUE(event && std::holds_alternative<TWriteSessionEvent::TReadyToAcceptEvent>(event.value()));

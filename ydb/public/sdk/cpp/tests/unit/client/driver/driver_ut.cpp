@@ -778,7 +778,11 @@ not-base64
         TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
             .SetDiscoveryMode(EDiscoveryMode::Async).SetClientThreadsNum(2));
         TTableClient client(driver);
-        Y_DEFER { release.Signal(); };
+        Y_DEFER {
+            release.Signal();
+            // The Apply callback can still hold the client after the nested future is ready.
+            driver.Stop(true);
+        };
         UNIT_ASSERT(started.WaitT(TDuration::Seconds(5)));
         auto nested = client.CreateSession().Apply([client](const auto& result) mutable {
             UNIT_ASSERT_VALUES_EQUAL(result.GetValue().GetStatus(), EStatus::TRANSPORT_UNAVAILABLE);

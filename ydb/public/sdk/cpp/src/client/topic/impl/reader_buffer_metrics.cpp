@@ -1,7 +1,6 @@
 #include "reader_buffer_metrics.h"
 
 #include <ydb/public/sdk/cpp/src/client/impl/observability/constants.h>
-#include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
 #include <algorithm>
 #include <map>
@@ -144,18 +143,7 @@ bool TReaderBufferMetrics::TakeLocked(TReceipt& receipt, std::uint64_t records) 
     return taken != 0;
 }
 
-void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const std::string& blob) noexcept {
-    // The receipt counted the records the blob's header announced, as GetReadMessageCount does.
-    std::uint64_t announced = 1;
-    if (codec == Ydb::Topic::CODEC_BATCH_KAFKA) {
-        try {
-            if (const auto header = NKafka::ReadKafkaBatchHeader(blob)) {
-                announced = static_cast<std::uint64_t>(header->RecordsCount);
-            }
-        } catch (...) {
-            return; // out of memory: the rest leaves with the response object
-        }
-    }
+void TReaderBufferMetrics::DropUndecoded(const void* response, std::uint64_t announced) noexcept {
     if (announced == 1) {
         return;
     }

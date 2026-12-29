@@ -1357,7 +1357,7 @@ namespace NKikimr {
         }
 
         void HandleWakeup() {
-            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(),
+            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::New(TEvents::TSystem::Wakeup, 0, SelfId(),
                 {}, nullptr, 0));
         }
 
@@ -1479,10 +1479,10 @@ namespace NKikimr {
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<NStorage::TEvNodeWardenRegisterBridgeProxy>(GroupId,
                 false));
 
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
             if (InnerProxyId) {
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
             }
             TActorBootstrapped::PassAway();
         }
@@ -1542,7 +1542,7 @@ namespace NKikimr {
             if (const auto *counters = GetRoutingCounters(*common)) {
                 ++*counters->RoutingRestarts;
             }
-            return {IEventHandle::CreateUnique(SelfId(), request.Sender, ev.release(), 0, request.Cookie), common};
+            return {IEventHandle::MakeUnique(SelfId(), request.Sender, ev.release(), 0, request.Cookie), common};
         }
 
         // The request waiting for the pile which takes no part in data quorum by the new cluster state is restarted with
@@ -1670,7 +1670,7 @@ namespace NKikimr {
 
         // preserve the caller while waiting; handles of puts restarted by DS proxy come unaddressed
         std::unique_ptr<IEventHandle> MakePendingHandle(IEventHandle& ev) {
-            return IEventHandle::CreateUnique(SelfId(), ev.Sender, ev.ReleaseBase().Release(), 0, ev.Cookie, nullptr,
+            return IEventHandle::MakeUnique(SelfId(), ev.Sender, ev.ReleaseBase().Release(), 0, ev.Cookie, nullptr,
                 std::move(ev.TraceId));
         }
 
@@ -1702,7 +1702,7 @@ namespace NKikimr {
             // The original nondelivery recipient handles a group service ID. The inner proxy is a concrete actor.
             // Track this hop so a missing inner proxy releases the observer even for an untracked client request.
             const ui32 flags = (ev.Flags & ~IEventHandle::FlagForwardOnNondelivery) | IEventHandle::FlagTrackDelivery;
-            TActivationContext::Send(IEventHandle::Create(InnerProxyId, *observer, ev.ReleaseBase().Release(), flags,
+            TActivationContext::Send(IEventHandle::New(InnerProxyId, *observer, ev.ReleaseBase().Release(), flags,
                 ev.Cookie, nullptr, std::move(ev.TraceId)));
         }
 
@@ -1989,7 +1989,7 @@ namespace NKikimr {
                 // do the ones issued afterwards (like restore writes)
                 ReplyWithError(*ev, replyTo, cookie, "inline pile has been removed from the cluster");
             } else if (groupId == GroupId) {
-                TActivationContext::Send(IEventHandle::Create(InnerProxyId, replyTo, ev.release(), 0, cookie, nullptr, std::move(traceId)));
+                TActivationContext::Send(IEventHandle::New(InnerProxyId, replyTo, ev.release(), 0, cookie, nullptr, std::move(traceId)));
             } else {
                 SendToBSProxy(replyTo, groupId, ev.release(), cookie, std::move(traceId));
             }
@@ -2535,7 +2535,7 @@ namespace NKikimr {
                         FinishRequest(*request);
                     } else if (request->RestartNeeded && item.Payload.LeaseQuery != ELeaseQuery::None) {
                         // Falling back from a local confirmation doesn't spend a routing restart.
-                        redispatch = IEventHandle::CreateUnique(SelfId(), request->Sender,
+                        redispatch = IEventHandle::MakeUnique(SelfId(), request->Sender,
                             request->OriginalRequest.release(), 0, request->Cookie);
                         FinishRequest(*request);
                     } else if (request->RestartNeeded) {
@@ -2599,7 +2599,7 @@ namespace NKikimr {
             if (InnerProxyId && msg->Info && !msg->Info->IsInlinePile()) {
                 // the pile of the inline pile has been removed from the cluster along with its VDisks, the group serves
                 // as bridge proxy group only now
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
                 InnerProxyId = {};
             }
             if (InnerProxyId) {

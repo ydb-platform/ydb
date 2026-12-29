@@ -96,7 +96,8 @@ def _pending_disks(config, expected):
         key = (node.HostKey.Fqdn, disk.Path)
         if key not in pending:
             continue
-        if not node.Connected:
+        # Older BSC versions (26.3) omit Connected, which defaults to false in proto3.
+        if not node.Connected and node.LastConnectTimestamp <= node.LastDisconnectTimestamp:
             pending[key] = 'node disconnected'
         elif disk.DriveStatus != blobstorage_base3_pb2.ACTIVE:
             pending[key] = blobstorage_base3_pb2.EDriveStatus.Name(disk.DriveStatus)

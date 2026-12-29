@@ -33,7 +33,7 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx, TStatsCollectingActor* actor) {
-        ctx.Schedule(TDuration::Seconds(IntervalSec), new TEvents::TEvWakeup());
+        ctx.Schedule(TDuration::Seconds(IntervalSec), NActors::NewEvent<TEvents::TEvWakeup>());
         actor->Become(&TStatsCollectingActor::StateWork);
     }
 
@@ -50,7 +50,7 @@ public:
             TExecutorPoolStats poolStats;
             statsSubSystem.GetPoolStats(poolId, poolStats, stats, sharedStats);
             SetAggregatedCounters(PoolCounters[poolId], poolStats, stats, sharedStats);
-            ctx.Schedule(TDuration::MilliSeconds(1), new TEvents::TEvWakeup(poolId + 1));
+            ctx.Schedule(TDuration::MilliSeconds(1), NActors::NewEvent<TEvents::TEvWakeup>(poolId + 1));
             return;
         }
         THarmonizerStats harmonizerStats;
@@ -62,7 +62,7 @@ public:
         ActorSystemCounters.Set(harmonizerStats);
         ActorSystemCounters.SetAllocationCacheStats(AllocationCacheStats);
         actor->OnWakeup(ctx);
-        ctx.Schedule(TDuration::Seconds(IntervalSec) - (ctx.Now() - StartOfCollecting), new TEvents::TEvWakeup(0));
+        ctx.Schedule(TDuration::Seconds(IntervalSec) - (ctx.Now() - StartOfCollecting), NActors::NewEvent<TEvents::TEvWakeup>(0));
     }
 
     void SetAggregatedCounters(TExecutorPoolCounters& poolCounters, TExecutorPoolStats& poolStats, TVector<TExecutorThreadStats>& stats, TVector<TExecutorThreadStats>& sharedStats) {

@@ -64,7 +64,7 @@ struct TTestCtx : public TTestCtxBase {
     void AllocateChunk() {
         TSubsystem subsystem = RandomSubsystem();
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge,
+            TActivationContext::Send(IEventHandle::New(ChunkKeeperId, Edge,
                 NActors::NewEvent<TEvChunkKeeperAllocate>(subsystem)));
         });
         ADD_TO_HISTORY("TEvChunkKeeperAllocate(" << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
@@ -103,7 +103,7 @@ struct TTestCtx : public TTestCtxBase {
         ui32 chunkIdx = *it;
 
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge,
+            TActivationContext::Send(IEventHandle::New(ChunkKeeperId, Edge,
                 NActors::NewEvent<TEvChunkKeeperFree>(chunkIdx, subsystem)));
         });
         ADD_TO_HISTORY("TEvChunkKeeperFree(" << chunkIdx << ","
@@ -128,7 +128,7 @@ struct TTestCtx : public TTestCtxBase {
     void Discover() {
         TSubsystem subsystem = RandomSubsystem();
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            TActivationContext::Send(IEventHandle::Create(ChunkKeeperId, Edge,
+            TActivationContext::Send(IEventHandle::New(ChunkKeeperId, Edge,
                 NActors::NewEvent<TEvChunkKeeperDiscover>(subsystem)));
         });
         ADD_TO_HISTORY("TEvChunkKeeperDiscover(" << NKikimrVDiskData::TChunkKeeperEntryPoint::ESubsystem_Name(subsystem) << ")");
@@ -148,7 +148,7 @@ struct TTestCtx : public TTestCtxBase {
         TActorId skeletonFront = groupInfo->GetActorId(0);
         AllocateEdgeActorOnSpecificNode(skeletonFront.NodeId());
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            auto ev = IEventHandle::CreateUnique(skeletonFront, Edge, NActors::NewEvent<TEvGetSkeletonState>());
+            auto ev = IEventHandle::MakeUnique(skeletonFront, Edge, NActors::NewEvent<TEvGetSkeletonState>());
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, skeletonFront);
             TActivationContext::Send(std::move(ev));
         });

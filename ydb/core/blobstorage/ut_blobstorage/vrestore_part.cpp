@@ -67,7 +67,7 @@ namespace {
                 } else {
                     reply->AddResult(response.Status, FullId);
                 }
-                Env.Runtime->Schedule(response.ReplyDelay, IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                Env.Runtime->Schedule(response.ReplyDelay, IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(),
                     reply.release(), 0, ev->Cookie), nullptr, ev->Sender.NodeId());
                 return false;
             };
@@ -120,7 +120,7 @@ namespace {
             LogoBlobIDFromLogoBlobID(TLogoBlobID(FullId, partId), request->Record.MutableBlobID());
             request->Record.SetDeadline(deadline.GetValue());
             request->Record.SetIssueKeepFlag(issueKeepFlag);
-            Env.Runtime->Send(IEventHandle::Create(target, edge, request.release()), target.NodeId());
+            Env.Runtime->Send(IEventHandle::New(target, edge, request.release()), target.NodeId());
             const auto result = Env.WaitForEdgeActorEvent<TEvVRestorePartResult>(edge, true,
                 deadline + TDuration::Seconds(1));
             UNIT_ASSERT(result);
@@ -136,9 +136,9 @@ namespace {
                 NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::ShowInternals, {},
                 {TLogoBlobID(FullId, partId)});
             query->SuppressCorruptedBlobRestoration = true;
-            Env.Runtime->Send(IEventHandle::Create(queue, edge, query.release()), edge.NodeId());
+            Env.Runtime->Send(IEventHandle::New(queue, edge, query.release()), edge.NodeId());
             const auto result = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
-            Env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queue, {}, nullptr, 0), queue.NodeId());
+            Env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Poison, 0, queue, {}, nullptr, 0), queue.NodeId());
             const auto& record = result->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 1);
@@ -233,7 +233,7 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         auto request = std::make_unique<NGroupSyncer::TEvRunMirror3dcRepair>();
         request->Record.SetGroupId(groupId);
         request->Record.SetGeneration(f.Info->GroupGeneration);
-        f.Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
+        f.Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
         auto result = f.Env.WaitForEdgeActorEvent<NGroupSyncer::TEvRunMirror3dcRepairResult>(
             edge, false, f.Env.Runtime->GetClock() + TDuration::Minutes(1));
         UNIT_ASSERT(result);
@@ -276,66 +276,92 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
     }
 
     Y_UNIT_TEST(Mirror3dcRepairSyncerPropagatesBlocks) {
+        using TEv = TEvBlobStorage;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
         TEnvironmentSetup env({
             .NodeCount = 9,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags,
         });
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Minutes(1));
         const ui32 groupId = env.GetGroups().front();
         const ui32 generation = 5;
-        const ui64 numTablets = 20; // more than the syncer keeps in flight
+        constexpr ui64 numTablets = 20; // more than the syncer keeps in flight
         const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        auto send = [&](IEventBase *request) {
-            env.Runtime->WrapInActorContext(edge, [&] { SendToBSProxy(edge, groupId, request); });
-        };
 
         // Nodes 1-3, 4-6 and 7-9 make data centers 1, 2 and 3. The last one is cut off while the blocks get confirmed.
-        // Its VDisks keep running, so they remain replicated all the time.
         auto isLate = [](ui32 nodeId) { return nodeId >= 7; };
         for (ui32 nodeId = 7; nodeId <= 9; ++nodeId) {
             env.Runtime->WrapInActorContext(env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__), [&] {
                 for (ui32 peer = 1; peer <= 6; ++peer) {
-                    TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                         TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                 }
             });
         }
         env.Sim(TDuration::Seconds(5));
         for (ui64 tabletId = 1; tabletId <= numTablets; ++tabletId) {
-            send(NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, generation, TInstant::Max()));
-            const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false);
+            env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEv::TEvBlock>(tabletId, generation, TInstant::Max()));
+            });
+            const auto res = env.WaitForEdgeActorEvent<TEv::TEvBlockResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ErrorReason);
         }
 
-        // The connection is back, but these VDisks don't catch up with SyncLog of their peers before the peers are
-        // excluded.
+        // Keep SyncLog blocked even after reconnect so only repair can supply the missing blocks.
+        std::optional<ui32> repairedGeneration;
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            return !isLate(nodeId) || (ev->GetTypeRewrite() != TEvBlobStorage::EvVSyncResult &&
-                ev->GetTypeRewrite() != TEvBlobStorage::EvVSyncFullResult);
+            const auto type = ev->GetTypeRewrite();
+            if (type == NGroupSyncer::TEvRunMirror3dcRepairResult::EventType) {
+                const auto& result = ev->Get<NGroupSyncer::TEvRunMirror3dcRepairResult>()->Record;
+                if (result.GetGroupId() == groupId && result.GetStatus() == NKikimrProto::OK) {
+                    repairedGeneration = result.GetGeneration();
+                }
+            }
+            return !isLate(nodeId) || (type != TEv::EvVSyncResult && type != TEv::EvVSyncFullResult);
         };
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
         for (ui32 nodeId = 7; nodeId <= 9; ++nodeId) {
             for (ui32 peer = 1; peer <= 6; ++peer) {
                 env.Runtime->ReconnectNodes(nodeId, peer);
             }
         }
         env.Sim(TDuration::Seconds(30));
-        const auto info = env.GetGroupInfo(groupId);
-        ui32 numLateDisks = 0;
-        for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
-            if (isLate(info->GetActorId(i).NodeId())) {
-                const TVDiskID vdiskId = info->GetVDiskId(i);
-                env.WithQueueId(vdiskId, NKikimrBlobStorage::GetFastRead, [&](TActorId queueId) {
-                    const auto res = env.SyncQuery<TEvBlobStorage::TEvVGetBlockResult, TEvBlobStorage::TEvVGetBlock>(
-                        queueId, 1u, vdiskId, TInstant::Max());
-                    UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::NODATA);
-                });
-                ++numLateDisks;
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(numLateDisks, 3);
 
-        // BSC takes the group through DC_FAILURE and DC_FAILURE_INV1 to DC_SOLO_INV1 on its own.
+        auto checkBlocks = [&](bool repaired) {
+            const auto info = env.GetGroupInfo(groupId);
+            std::array<ui32, numTablets> copies{};
+            ui32 numLateDisks = 0;
+            for (const auto& disk : info->GetVDisks()) {
+                if (!isLate(info->GetActorId(disk.OrderNumber).NodeId())) {
+                    continue;
+                }
+                ++numLateDisks;
+                const auto id = info->GetVDiskId(disk.OrderNumber);
+                env.WithQueueId(id, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+                    for (ui64 tablet = 1; tablet <= numTablets; ++tablet) {
+                        const auto reply = env.SyncQuery<TEv::TEvVGetBlockResult, TEv::TEvVGetBlock>(
+                            queue, tablet, id, TInstant::Max());
+                        const auto& record = reply->Record;
+                        if (record.GetStatus() != NKikimrProto::NODATA) {
+                            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                            UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), generation);
+                            ++copies[tablet - 1];
+                        }
+                    }
+                });
+            }
+            UNIT_ASSERT_VALUES_EQUAL(numLateDisks, 3);
+            // DC_FAILURE writes require two copies in each remaining Included realm.
+            for (ui64 tablet = 1; tablet <= numTablets; ++tablet) {
+                const ui32 count = copies[tablet - 1];
+                UNIT_ASSERT_C(repaired ? count >= 2 : count == 0, "tablet# " << tablet << " copies# " << count);
+            }
+        };
+        checkBlocks(false);
+
         NKikimrBlobStorage::TConfigRequest request;
         auto *command = request.AddCommand()->MutableDefineDataCenterStates();
         for (const char *name : {"1", "2"}) {
@@ -345,28 +371,16 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         }
         const auto response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
-        auto isSolo = [&] {
-            return env.GetGroupInfo(groupId)->GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::DC_SOLO_INV1;
-        };
-        for (ui32 i = 0; i < 60 && !isSolo(); ++i) {
+        for (ui32 i = 0; i < 60 && !repairedGeneration; ++i) {
             env.Sim(TDuration::Seconds(5));
         }
-        UNIT_ASSERT(isSolo());
+        UNIT_ASSERT(repairedGeneration);
+        // Repair can finish, but promotion still needs the third realm to finish GenerationSync.
         env.Sim(TDuration::Seconds(30));
-
-        for (ui64 tabletId = 1; tabletId <= numTablets; ++tabletId) {
-            const TString data(1024, 'x');
-            send(NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(tabletId, generation, 1, 0, data.size(), 0), data,
-                TInstant::Max()));
-            const auto put = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(put->Get()->Status, NKikimrProto::BLOCKED, put->Get()->ErrorReason);
-
-            send(NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max()));
-            const auto block = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetBlockResult>(edge, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(block->Get()->Status, NKikimrProto::OK, block->Get()->ErrorReason);
-            UNIT_ASSERT_VALUES_EQUAL(block->Get()->BlockedGeneration, generation);
-        }
-        env.Runtime->FilterFunction = nullptr;
+        const auto info = env.GetGroupInfo(groupId);
+        UNIT_ASSERT_VALUES_EQUAL(info->GroupGeneration, *repairedGeneration);
+        UNIT_ASSERT(info->GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::DC_FAILURE);
+        checkBlocks(true);
     }
 
     Y_UNIT_TEST(NodeWardenStartsRepairSyncer) {
@@ -381,7 +395,7 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         std::unique_ptr<NGroupSyncer::TEvRunMirror3dcRepair> request = std::make_unique<NGroupSyncer::TEvRunMirror3dcRepair>();
         request->Record.SetGroupId(fixture.Info->GroupID.GetRawId());
         request->Record.SetGeneration(fixture.Info->GroupGeneration);
-        fixture.Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), edge, request.release(), 0, 17), node);
+        fixture.Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(node), edge, request.release(), 0, 17), node);
         NGroupSyncer::TEvRunMirror3dcRepairResult::TPtr result =
             fixture.Env.WaitForEdgeActorEvent<NGroupSyncer::TEvRunMirror3dcRepairResult>(
                 edge, true, fixture.Env.Runtime->GetClock() + TDuration::Minutes(1));
@@ -398,7 +412,7 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         std::unique_ptr<NGroupSyncer::TEvRunMirror3dcRepair> request = std::make_unique<NGroupSyncer::TEvRunMirror3dcRepair>();
         request->Record.SetGroupId(fixture.Info->GroupID.GetRawId());
         request->Record.SetGeneration(fixture.Info->GroupGeneration - 1);
-        fixture.Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, 18), 1);
+        fixture.Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, 18), 1);
         NGroupSyncer::TEvRunMirror3dcRepairResult::TPtr result =
             fixture.Env.WaitForEdgeActorEvent<NGroupSyncer::TEvRunMirror3dcRepairResult>(edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 18);

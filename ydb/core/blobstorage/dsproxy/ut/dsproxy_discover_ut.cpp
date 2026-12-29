@@ -17,7 +17,7 @@ namespace NDSProxyDiscoverTest {
 Y_UNIT_TEST_SUITE(TDSProxyDiscover) {
 
 void SendDiscover(TTestBasicRuntime& runtime, const TDSProxyEnv& env, const TTestState& state, ui64 tabletId) {
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvDiscover>(
             tabletId, 1, true, false, TInstant::Max(), 0, true)), 0, true);
 }
@@ -31,7 +31,7 @@ Y_UNIT_TEST(MalformedDiscoverGetBlock) {
             env.Configure(runtime, TBlobStorageGroupType(erasure), 0, 0, TBlobStorageGroupInfo::EEM_NONE);
             TTestState state(runtime, env.Info);
             const ui64 tabletId = 123456;
-            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
                 NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, false, true, TInstant::Max(), 0, true)), 0, true);
             auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGetBlock>();
             auto reply = state.CreateEventResultPtr(request, status, tabletId);
@@ -348,7 +348,7 @@ void CheckBlock42LateGetBlock(bool readBody, bool hasBlob) {
     if (hasBlob) {
         testState.GetGroupMock().Put(id, testState.BlobData);
     }
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, testState.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, readBody, true, TInstant::Max(), 0, true)), 0, true);
 
     testState.HandleVGetsWithMock(8);
@@ -526,7 +526,7 @@ void CheckMirror3dcSurvivingDiscovery(const TMirror3dcGroupState& states,
     });
     std::unique_ptr<TEvBlobStorage::TEvDiscover> discover = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(
         tabletId, 1, readBody, true, TInstant::Max(), 0, true);
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
     const TEvBlobStorage::TEvDiscoverResult::TPtr result = testState.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();
     const bool allFailed = std::all_of(states.FailRealmStates.begin(), states.FailRealmStates.end(), [](EMirror3dcFailRealmState state) { return state == TDataCenterState::EXCLUDED; });
     const NKikimrProto::EReplyStatus expected = allFailed ? NKikimrProto::ERROR
@@ -624,7 +624,7 @@ Y_UNIT_TEST(Mirror3dcLeavingRealmCompletesEnsuredCandidate) {
     const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
     auto& group = state.GetGroupMock();
     group.Put(id, state.BlobData); // 1+1+1 satisfies E for a blob written before the exclusion.
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvDiscover>(id.TabletID(), 1, true, false, TInstant::Max(), 0, true)), 0);
     state.HandleVGetsWithMock(9);
     group.Wipe();

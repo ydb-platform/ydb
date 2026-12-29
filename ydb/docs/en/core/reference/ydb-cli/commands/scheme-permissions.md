@@ -25,8 +25,7 @@ permissions                 Modify permissions
 └─ set-inheritance          Inherit permissions from the parent
 ```
 
-All commands have an additional parameter, which is not critical for them:
-`--timeout ms` - a technical parameter that sets the server response timeout.
+For all `scheme permissions` commands, `--timeout DURATION` sets the timeout for each server request, for example, `30s` or `1m`. A number without a unit specifies milliseconds.
 
 ## grant, revoke {#grant-revoke}
 
@@ -152,29 +151,34 @@ DATABASE-ADMINS:ydb.generic.manage
 
 Note that the `Permissions` section is now empty. This means all permissions for this object have been revoked. Also, there have been changes in the contents of the `Effective permissions` section: it no longer lists the permissions that were granted directly to the object `/Root/db1/MyApp`.
 
-## chown
+## chown {#chown}
 
-The `chown` command allows you to change the owner of a schema object.
-
-Command syntax:
+The `chown` command changes the owner of a schema object. By default, it leaves the owner of each child object unchanged.
 
 ```bash
-{{ ydb-cli }} [connection options] scheme permissions chown [options...] <path> <owner>
+{{ ydb-cli }} [global options] scheme permissions chown [options] <path> <owner>
 ```
 
-Parameters:
-`<path>` — the full path from the root of the cluster to the object whose permissions need to be modified.
-`<owner>` — the name of the new owner (a user or a group) of the specified object.
+Specify [connection options](../connect.md). The `<path>` argument specifies the object path. The `<owner>` argument is the name of the new owner, a user or a group.
 
-Example of a `chown` command:
+With `-R` (`--recursive`), the client first lists the objects and then changes the owner of each object in a separate request. The operation is not transactional. The command stops at the first error without rolling back earlier changes.
+
+In this example, the user `testuser` already exists. Make this user the owner of the [`archive` directory](scheme-cp.md#directory) and the table inside it. The global `-v` option prints each path before processing it:
 
 ```bash
-{{ ydb-cli }} scheme permissions chown '/Root/db1' testuser
+{{ ydb-cli }} -e grpc://localhost:2136 -d /Root/test -v scheme permissions chown -R archive testuser
+```
+
+Standard output (stdout):
+
+```text
+/Root/test/archive
+/Root/test/archive/orders
 ```
 
 {% note info %}
 
-In the current version of {{ ydb }}, there is a restriction that only the user who is the current owner of the schema object can change the owner.
+For each object, the server checks that you own the object, belong to the group that owns it, or have administrator privileges. A database administrator cannot change the owner of the database itself.
 
 {% endnote %}
 

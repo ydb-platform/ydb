@@ -123,7 +123,7 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         TGrpcMock grpc;
         for (const auto bindingIndex : { 2, 3 }) {
             auto binding = Bindings(http, grpc)[bindingIndex];
-            TQueryTransformEnv env(binding, 5000, 1, 0, 65536, 0, true, true);
+            TQueryTransformEnv env(binding, 5000, 1, 0, 65536, 0, true, NResource::Find("/fq_transport_coroutine.wasm"));
             NFq::NConfig::TWasmServicesConfig config;
             config.SetEnabled(true);   // Store is the ydbd default; no local paths.
             auto source = CreateServiceModuleSource(config);
@@ -254,8 +254,8 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
             factory->CreateDqFunctionGateway("WASM_PROFILE", {}, "service")->ResolveFunction({}, "Profile").GetValueSync().Type, "WASM_PROFILE");
     }
 
-    Y_UNIT_TEST(DqGuestCpuBudgetForLargeValidResponse) {
-        // Legal 256-byte names encoded as JSON escapes keep the parser busy within the 32 KiB wire limit.
+    Y_UNIT_TEST(DqLargeValidResponse) {
+        // Exercise the 32 KiB wire limit independently of how fast the guest parses JSON.
         TString escaped;
         for (size_t i = 0; i < MaxProfileNameBytes; ++i) {
             escaped += "\\u0061";
@@ -273,18 +273,55 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         UNIT_ASSERT(response.size() <= MaxProfileBatchResponseBytes);
         response.resize(MaxProfileBatchResponseBytes, ' ');
 
+        THttpMock http;
+        TGrpcMock grpc;
+        TQueryTransformEnv env(Bindings(http, grpc)[2], 10000, 64, MaxProfileBatchBytes, 64, 0, true, {}, 5000);
+        const auto error = env.Setup.AsyncOutputPromises->Issue.GetFuture();
+        env.Start(ids);
+        http.State->Wait();
+        http.State->Reply(0, response, 200);
+        Eventually([&] {
+            return env.Output->Finished.load() || error.HasValue();
+        });
+        std::lock_guard lock(env.Output->Mutex);
+        UNIT_ASSERT(!error.HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.size(), ids.size());
+        UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.back().Id, ids.back());
+        UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.back().NameBytes, MaxProfileNameBytes);
+    }
+
+    Y_UNIT_TEST(DqGuestCpuBudget) {
+        // Spend 10 ms in a single guest entry, between the small budget and the
+        // 100 ms runtime default. Ignoring CpuBudgetMs would let both calls finish.
+        constexpr TStringBuf guest = R"((module
+            (import "env" "memory" (memory i64 8 2097152))
+            (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i64) (result i32)))
+            (import "env" "WasmAsyncCallComplete" (func $complete (param i64 i64 i32)))
+            (func $now (param $ptr i64) (result i64)
+                (if (call $clock (i32.const 1) (i64.const 0) (local.get $ptr)) (then unreachable))
+                (i64.load (local.get $ptr)))
+            (func (export "WasmAsyncAbiVersion") (result i32) (i32.const 1))
+            (func (export "WasmAsyncCallStart") (param $args i64) (param i64) (result i64) (local.get $args))
+            (func (export "WasmAsyncCallPoll") (param $frame i64) (local $end i64)
+                (local.set $end (i64.add (call $now (local.get $frame)) (i64.const 10000000)))
+                (loop $work
+                    (br_if $work (i64.lt_u (call $now (local.get $frame)) (local.get $end))))
+                ;; Reuse the request buffer for TServiceResult and one Profile row (42, "", 0).
+                (i32.store (local.get $frame) (i32.const 2))
+                (i32.store offset=4 (local.get $frame) (i32.const 1))
+                (i64.store offset=8 (local.get $frame) (i64.const 0))
+                (i64.store offset=16 (local.get $frame) (i64.const 42))
+                (i64.store offset=24 (local.get $frame) (i64.const 0))
+                (call $complete (local.get $frame) (i64.const 32) (i32.const 1)))
+            (func (export "WasmAsyncCallCancel") (param i64))
+            (func (export "WasmAsyncCallDrop") (param i64))
+        ))";
         for (const ui32 cpuBudgetMs : { 5000u, 1u }) {
             THttpMock http;
             TGrpcMock grpc;
-            TQueryTransformEnv env(Bindings(http, grpc)[2], 10000, 64, MaxProfileBatchBytes, 64, 0, true, false, cpuBudgetMs);
+            TQueryTransformEnv env(Bindings(http, grpc)[2], 10000, 1, 0, 65536, 0, true, guest, cpuBudgetMs);
             const auto error = env.Setup.AsyncOutputPromises->Issue.GetFuture();
-            env.Start(ids);
-            Eventually([&] {
-                return http.State->Count() || error.HasValue();
-            });
-            if (http.State->Count()) {
-                http.State->Reply(0, response, 200);
-            }
+            env.Start();
             Eventually([&] {
                 return env.Output->Finished.load() || error.HasValue();
             });
@@ -296,9 +333,8 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
                 UNIT_ASSERT(!env.Output->Finished);
             } else {
                 UNIT_ASSERT(!error.HasValue());
-                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.size(), ids.size());
-                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.back().Id, ids.back());
-                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.back().NameBytes, MaxProfileNameBytes);
+                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(env.Output->Rows.front().Id, 42);
             }
         }
     }

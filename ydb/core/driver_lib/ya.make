@@ -9,6 +9,7 @@ RECURSE(
     long_tx_service
     run
     service_initializer
+    udf_store
     version
     workload_manager
 )

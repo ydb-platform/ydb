@@ -70,7 +70,7 @@ Y_UNIT_TEST_SUITE(GarbageCollection) {
         UNIT_ASSERT(env.Dump(vdisk, vdiskId).Contains(id.ToString()));
         env.CheckBlob(vdisk, vdiskId, part, data, NKikimrProto::NODATA);
 
-        runtime->Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, vdisk, {}, nullptr, 0), nodeId);
+        runtime->Send(IEventHandle::New(TEvBlobStorage::EvCommenceRepl, 0, vdisk, {}, nullptr, 0), nodeId);
         env.Sim(TDuration::Minutes(2));
         auto status = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(vdisk, vdiskId);
         UNIT_ASSERT_VALUES_EQUAL(status->Record.GetStatus(), NKikimrProto::OK);
@@ -171,7 +171,7 @@ Y_UNIT_TEST_SUITE(GarbageCollection) {
             for (const auto& vdisk : info->GetVDisks()) {
                 const auto& actorId = info->GetActorId(vdisk.VDiskIdShort);
                 const auto& sender = env.Runtime->AllocateEdgeActor(actorId.NodeId());
-                auto ev = IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+                auto ev = IEventHandle::MakeUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
                 ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
                 env.Runtime->Send(std::move(ev), sender.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);

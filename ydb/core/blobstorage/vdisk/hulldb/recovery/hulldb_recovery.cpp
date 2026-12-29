@@ -197,6 +197,9 @@ namespace NKikimr {
     }
 
     void THullDbRecovery::UpdateBarrierCache(const TKeyBarrier& key) {
+        if (!key.Hard && HullDs->Barriers->AreSoftBarriersSuspended()) {
+            return;
+        }
         // take a snapshot of the database including new record's LSN
         auto snapshot = HullDs->Barriers->GetSnapshotForLocalRead();
 
@@ -431,6 +434,13 @@ namespace NKikimr {
         HullDs->LogoBlobs->ForEachStripeExtent(stripeChunks, callback);
         HullDs->Blocks->ForEachStripeExtent(stripeChunks, callback);
         HullDs->Barriers->ForEachStripeExtent(stripeChunks, callback);
+    }
+
+    void THullDbRecovery::ResumeSoftBarriers() {
+        if (HullDs->Barriers->AreSoftBarriersSuspended()) {
+            HullDs->Barriers->ResumeSoftBarriers();
+            BuildBarrierCache();
+        }
     }
 
     void THullDbRecovery::BuildBarrierCache()

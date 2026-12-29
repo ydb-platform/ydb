@@ -11,6 +11,7 @@
 #include <yql/essentials/minikql/computation/mkql_value_builder.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_hash_combine.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_hash_combine_layout.h>
+#include <ydb/library/yql/dq/comp_nodes/dq_hash_operator_serdes.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_rh_hash.h>
 #include <yql/essentials/minikql/computation/mkql_block_builder.h>
 
@@ -1970,6 +1971,91 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, EStringKeySpilling 
     }
 }
 
+template<bool UseLLVM>
+void RunSetStateSpilling(bool useFlow, bool spilling, const TDqNativeAggregationParams& native = {}) {
+    TDqSetup<UseLLVM> setup;
+    auto registry = setup.FunctionRegistry->Clone();
+    FillStaticModules(*registry);
+    setup.FunctionRegistry = registry;
+    TDqProgramBuilder pb(*setup.Env, *registry);
+    auto* text = pb.NewDataType(NUdf::EDataSlot::Utf8);
+    auto* number = pb.NewDataType(NUdf::EDataSlot::Uint32);
+    const auto udf = [&](TStringBuf name, TType* item, TArrayRef<TType* const> args) {
+        return pb.Udf(name, {}, pb.NewTupleType({pb.NewTupleType(args), pb.NewEmptyStructType(), item}));
+    };
+    const auto source = TCallableBuilder(pb.GetTypeEnvironment(), "ExternalNode",
+        pb.NewStreamType(pb.NewMultiType({number, text, number}))).Build();
+    TRuntimeNode input(source, false);
+    if (useFlow) input = pb.ToFlow(input, {});
+    const auto one = pb.NewDataLiteral<ui64>(1);
+    auto root = pb.DqHashAggregate(input, spilling,
+        [](TRuntimeNode::TList row) -> TRuntimeNode::TList { return {row[0]}; },
+        [&](TRuntimeNode::TList, TRuntimeNode::TList row) -> TRuntimeNode::TList {
+            return {pb.Apply(udf("Set.Create", text, {text, number}), {row[1], pb.NewDataLiteral<ui32>(0)}),
+                one, pb.Apply(udf("Set.Create", number, {number, number}), {row[2], pb.NewDataLiteral<ui32>(2)})};
+        },
+        [&](TRuntimeNode::TList, TRuntimeNode::TList row, TRuntimeNode::TList state) -> TRuntimeNode::TList {
+            return {pb.Apply(udf("Set.AddValue", text, {state[0].GetStaticType(), text}), {state[0], row[1]}),
+                pb.Increment(state[1]),
+                pb.Apply(udf("Set.AddValue", number, {state[2].GetStaticType(), number}), {state[2], row[2]})};
+        },
+        [&](TRuntimeNode::TList keys, TRuntimeNode::TList state) -> TRuntimeNode::TList {
+            return {keys[0], pb.Apply(udf("Set.GetResult", text, {state[0].GetStaticType()}), {state[0]}),
+                state[1], pb.Apply(udf("Set.GetResult", number, {state[2].GetStaticType()}), {state[2]})};
+        }, native);
+    using namespace NDqHashOperatorParams;
+    const auto* aggregate = AS_CALLABLE("DqHashAggregate", root);
+    const TTupleLiteral* params = AS_VALUE(TTupleLiteral, aggregate->GetInput(OperatorParams));
+    UNIT_ASSERT(!aggregate->GetType()->GetPayload());
+    UNIT_ASSERT_VALUES_EQUAL(params->GetValuesCount(), spilling ? 3 : native.Version ? 2 : 1);
+    UNIT_ASSERT(!AS_VALUE(TDataLiteral, params->GetValue(AggregateParamEnableSpilling))->AsValue().Get<bool>());
+    if (spilling) {
+        UNIT_ASSERT_VALUES_EQUAL(AS_VALUE(TDataLiteral, params->GetValue(NativeDescriptorVersion))->AsValue().Get<ui32>(), native.Version);
+        UNIT_ASSERT(AS_VALUE(TDataLiteral, params->GetValue(AggregateParamEnableSetSpilling))->AsValue().Get<bool>());
+    }
+    if (useFlow) root = pb.FromFlow(root);
+    auto graph = setup.BuildGraph(root, {source});
+    graph->GetContext().SpillerFactory = std::make_shared<TPreallocatedSpillerFactory>(1_MB);
+    size_t bucketsRead = 0;
+    SetTestStateCallback(graph, [&](const TDqHashCombineTestState& state) { bucketsRead = state.SpillingBucketsRead; });
+    const TString prefix("heap-backed distinct value ");
+    graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(
+        new TGeneratedWideStream(120, [&](size_t row) {
+            if (row == 50) setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+            const ui32 key = row % 3;
+            const ui32 value = key * 10 + row / 30;
+            return TGeneratedWideStream::TRow{NUdf::TUnboxedValuePod(key),
+                NUdf::TUnboxedValuePod(NUdf::TStringValue(prefix + ToString(value))), NUdf::TUnboxedValuePod(value)};
+        })));
+    auto stream = graph->GetValue();
+    NUdf::TUnboxedValue output[4];
+    std::set<ui32> seen;
+    for (;;) {
+        const auto status = stream.WideFetch(output, 4);
+        if (status == NUdf::EFetchStatus::Finish) break;
+        if (status == NUdf::EFetchStatus::Yield) continue;
+        const auto key = output[0].Get<ui32>();
+        UNIT_ASSERT(key < 3 && seen.insert(key).second);
+        UNIT_ASSERT_VALUES_EQUAL(output[2].Get<ui64>(), 40);
+        UNIT_ASSERT_VALUES_EQUAL(output[1].GetListLength(), 4);
+        auto iter = output[1].GetListIterator();
+        std::set<TString> values;
+        for (NUdf::TUnboxedValue value; iter.Next(value);) {
+            values.emplace(value.AsStringRef());
+        }
+        for (ui32 i = 0; i < 4; ++i) {
+            UNIT_ASSERT(values.contains(prefix + ToString(key * 10 + i)));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(output[3].GetListLength(), 2);
+        iter = output[3].GetListIterator();
+        for (NUdf::TUnboxedValue value; iter.Next(value);) {
+            UNIT_ASSERT(value.Get<ui32>() - key * 10 < 2);
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(seen.size(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(bucketsRead > 0, spilling);
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
@@ -2168,12 +2254,18 @@ Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
         }
     }
 
+    Y_UNIT_TEST_QUAD(TestSetStateSpilling, UseLLVM, UseFlow) {
+        RunSetStateSpilling<UseLLVM>(UseFlow, false);
+        RunSetStateSpilling<UseLLVM>(UseFlow, true);
+        RunSetStateSpilling<UseLLVM>(UseFlow, true, {1, {{"count_rows", "identity", {}, {2}, {1}}}});
+    }
+
     Y_UNIT_TEST_QUAD(TestSpillingInputMemoryEstimation, UseLLVM, UseFlow) {
         for (const bool indirect : {false, true}) {
             TDqSetup<UseLLVM, true> setup(GetDqNodeFactory());
             auto& pb = setup.GetDqProgramBuilder();
             auto* stringType = pb.NewDataType(NUdf::TDataType<char*>::Id);
-            auto* compositeType = pb.NewTupleType({stringType});
+            auto* compositeType = pb.NewTupleType({pb.NewListType(stringType)});
             const auto source = TCallableBuilder(pb.GetTypeEnvironment(), "ExternalNode",
                 pb.NewStreamType(pb.NewMultiType({pb.NewDataType(NUdf::TDataType<ui32>::Id), compositeType}))).Build();
             TRuntimeNode input(source, false);
@@ -2192,9 +2284,12 @@ Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
             const TString text("heap-backed field in sampled spilling input");
             NUdf::TUnboxedValue string = NUdf::TUnboxedValuePod(NUdf::TStringValue(text));
             NUdf::TUnboxedValue* items = nullptr;
-            NUdf::TUnboxedValue direct = graph->GetContext().Builder->NewArray(1, items);
+            NUdf::TUnboxedValue list = graph->GetContext().Builder->NewArray(2, items);
             items[0] = string;
-            NUdf::TUnboxedValue custom = NUdf::TUnboxedValuePod(new TSingleFieldComposite(string));
+            items[1] = NUdf::TUnboxedValuePod::Embedded("short");
+            NUdf::TUnboxedValue direct = graph->GetContext().Builder->NewArray(1, items);
+            items[0] = list;
+            NUdf::TUnboxedValue custom = NUdf::TUnboxedValuePod(new TSingleFieldComposite(list));
             const size_t rows = 4096;
             graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(
                 new TGeneratedWideStream(rows, [&](size_t row) {
@@ -2210,7 +2305,11 @@ Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
                 if (status == NUdf::EFetchStatus::Finish) break;
                 if (status == NUdf::EFetchStatus::Yield) continue;
                 const auto field = output[1].GetElement(0);
-                UNIT_ASSERT_VALUES_EQUAL(TString(field.AsStringRef()), text);
+                UNIT_ASSERT_VALUES_EQUAL(field.GetListLength(), 2);
+                const auto first = field.GetElement(0);
+                const auto second = field.GetElement(1);
+                UNIT_ASSERT_VALUES_EQUAL(TString(first.AsStringRef()), text);
+                UNIT_ASSERT_VALUES_EQUAL(TString(second.AsStringRef()), "short");
                 ++outputRows;
             }
             setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
@@ -2218,7 +2317,7 @@ Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
             UNIT_ASSERT(lastState.SpillingBucketsRead > 0);
             UNIT_ASSERT_VALUES_EQUAL(lastState.InputRowMemoryUsageMultiplier.has_value(), !indirect);
             if (!indirect) {
-                const size_t rowBytes = 3 * sizeof(NUdf::TUnboxedValuePod) + sizeof(TDirectArrayHolderInplace) +
+                const size_t rowBytes = 5 * sizeof(NUdf::TUnboxedValuePod) + 2 * sizeof(TDirectArrayHolderInplace) +
                     sizeof(*string.AsRawStringValue()) + text.size();
                 UNIT_ASSERT_DOUBLES_EQUAL(*lastState.InputRowMemoryUsageMultiplier,
                     double(rowBytes) / (2 * sizeof(NUdf::TUnboxedValuePod)), 1e-12);

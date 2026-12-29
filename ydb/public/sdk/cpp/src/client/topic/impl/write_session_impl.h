@@ -32,6 +32,9 @@ public:
         TWaiter waiter;
         {
             std::lock_guard guard(Mutex);
+            if (Closed) {
+                return;
+            }
             Events.emplace(std::move(eventInfo));
             waiter = PopWaiterImpl();
         }
@@ -350,7 +353,6 @@ private:
         bool DoRestart = false;
         TDuration StartDelay = TDuration::Zero();
         bool DoStop = false;
-        bool DoSetSeqNo = false;
     };
     struct TProcessSrvMessageResult {
         THandleResult HandleResult;
@@ -490,7 +492,7 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
-    TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
+    [[nodiscard]] TCloseNotification PrepareCloseImpl(TSessionClosedEvent event);
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
     void CloseImpl(TPlainStatus&& status);
@@ -499,7 +501,6 @@ private:
         RetryState = nullptr;
         KeepRetryStateUntilAck = false;
     }
-    void CheckHandleResultImpl(THandleResult& result);
     void ProcessHandleResult(THandleResult& result);
     void HandleWakeUpImpl();
     void UpdateTimedCountersImpl();

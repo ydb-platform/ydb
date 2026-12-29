@@ -1014,6 +1014,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
 
+            if (column.HasDefaultFromSequence() != it->second->HasDefaultFromSequence()) {
+                error = TStringBuilder() << "Column sequence default mismatch"
+                    << ": name: " << column.GetName()
+                    << ", expected: " << (column.HasDefaultFromSequence() ? "sequence" : "none")
+                    << ", got: " << (it->second->HasDefaultFromSequence() ? "sequence" : "none");
+                return false;
+            }
+
             const auto expectedFamily = GetColumnFamilyName(column);
             const auto name = gotFamilyNames.find(it->second->GetFamily());
             const TStringBuf actualFamily = name == gotFamilyNames.end() ? TStringBuf("<unknown>") : name->second;
@@ -1335,7 +1343,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(RetryGeneration));
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -1509,7 +1517,7 @@ public:
             const auto& createdAt = result.GetEntry().CreatedAt;
             StreamCreated.emplace(createdAt.PlanStep, createdAt.TxId);
         } else if (IsRetryableError(result)) {
-            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(RetryGeneration));
+            return Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
         } else {
             // Left unset: the check refuses rather than guesses.
             YDB_LOG_WARN("Cannot describe changefeed",

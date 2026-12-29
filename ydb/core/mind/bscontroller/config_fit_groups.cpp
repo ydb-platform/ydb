@@ -7,6 +7,8 @@
 namespace NKikimr {
     namespace NBsController {
 
+        void FillGroupMapperError(NKikimrBlobStorage::TGroupMapperError& proto, const TGroupMapperError& error);
+
         class TBlobStorageController::TGroupFitter {
             TConfigState& State;
             const ui32 AvailabilityDomainId;
@@ -104,7 +106,12 @@ namespace NKikimr {
                         TGroupMapper::TGroupDefinition group;
                         try {
                             AllocateNewGroup(TGroupId::Zero(), group, 1u, 0, pileId);
-                        } catch (const TExFitGroupError&) {
+                        } catch (const TExFitGroupError& ex) {
+                            if (ex.GroupMapperError) {
+                                TExInsufficientStorageCapacity err;
+                                FillGroupMapperError(*err.FailParams.emplace_back().MutableGroupMapperError(), *ex.GroupMapperError);
+                                throw err << "group reserve constraint hit";
+                            }
                             throw TExError() << "group reserve constraint hit";
                         }
                     }
@@ -1086,6 +1093,7 @@ namespace NKikimr {
                     storagePoolId, storagePool, status, VSlotReadyTimestampQ, requireCorrectLayout, validatedBackupPiles);
 
                 ui32 numActualGroups = 0;
+                bool fittingNewGroup = false;
 
                 try {
                     TStringBuilder identifier;
@@ -1117,20 +1125,26 @@ namespace NKikimr {
                             changedFilters.insert(identifier);
                         }
                         for (; numActualGroups < storagePool.NumGroups; ++numActualGroups) {
+                            fittingNewGroup = true;
                             fitter.CreateGroup();
                         }
                     }
                 } catch (const TExFitGroupError& ex) {
-                    TExError err;
-                    err << "Group fit error"
-                        << " BoxId# " << std::get<0>(storagePoolId)
-                        << " StoragePoolId# " << std::get<1>(storagePoolId)
-                        << " Error# " << ex.what();
-                    if (ex.GroupMapperError) {
-                        auto& failParam = err.FailParams.emplace_back();
-                        FillGroupMapperError(*failParam.MutableGroupMapperError(), *ex.GroupMapperError);
+                    auto throwFitError = [&](auto err) {
+                        err << "Group fit error"
+                            << " BoxId# " << std::get<0>(storagePoolId)
+                            << " StoragePoolId# " << std::get<1>(storagePoolId)
+                            << " Error# " << ex.what();
+                        if (ex.GroupMapperError) {
+                            auto& failParam = err.FailParams.emplace_back();
+                            FillGroupMapperError(*failParam.MutableGroupMapperError(), *ex.GroupMapperError);
+                        }
+                        throw err;
+                    };
+                    if (fittingNewGroup && ex.GroupMapperError) {
+                        throwFitError(TExInsufficientStorageCapacity());
                     }
-                    throw err;
+                    throwFitError(TExError());
                 }
                 if (storagePool.NumGroups < numActualGroups) {
                     throw TExError() << "Storage pool modification error"

@@ -132,6 +132,10 @@ public:
             }
         }
 
+        bool CheckMinWindowStart() const {
+            return Self_->CheckMinWindowStart_ || DataWatermarkTracker_.has_value();
+        }
+
         NUdf::TUnboxedValue Save() const override {
             MKQL_ENSURE(Ready_.empty(), "Inconsistent state to save, not all elements are fetched");
             bool hasFutureEvents = false;
@@ -142,12 +146,12 @@ public:
                 }
             }
 
-            const auto version = Self_->CheckMinWindowStart_
+            const auto version = CheckMinWindowStart()
                                      ? StateVersionWithMinWindowStart
                                      : (hasFutureEvents ? StateVersionWithFutureEvents : StateVersion);
             TOutputSerializer out(EMkqlStateType::SIMPLE_BLOB, version, Ctx_);
 
-            if (Self_->CheckMinWindowStart_) {
+            if (CheckMinWindowStart()) {
                 out(MinWindowStartIndex_);
                 hasFutureEvents = true;
             }
@@ -260,6 +264,13 @@ public:
             MKQL_SET_STAT(Ctx_.Stats, Hop_KeysCount, StatesMap_.size());
 
             in(Finished_);
+            if (loadStateVersion != StateVersionWithMinWindowStart && DataWatermarkTracker_) {
+                // Older data-watermark checkpoints may still contain surviving key states.
+                for (const auto& [key, state] : StatesMap_) {
+                    MinWindowStartIndex_ = Max(MinWindowStartIndex_, state.HopIndex);
+                }
+            }
+            MKQL_ENSURE(in.Empty(), "State is corrupted");
         }
 
         bool HasListItems() const override {
@@ -458,7 +469,7 @@ public:
         }
 
         TKeyState& GetOrCreateKeyState(NUdf::TUnboxedValue& key, ui64 hopIndex) {
-            const i64 keyHopIndex = Max<i64>(hopIndex + 1 - IntervalHopCount_, Self_->CheckMinWindowStart_ ? MinWindowStartIndex_ : 0);
+            const i64 keyHopIndex = Max<i64>(hopIndex + 1 - IntervalHopCount_, CheckMinWindowStart() ? MinWindowStartIndex_ : 0);
             // For first element we shouldn't forget windows in the past
             // Overflow is not possible, because hopIndex is a product of a division
             const auto iter = StatesMap_.try_emplace(
@@ -613,7 +624,7 @@ public:
             const auto watermarkIndex = watermarkTs / HopTime_;
             const ui64 closeBeforeIndex = Max<i64>(watermarkIndex + 1 - IntervalHopCount_, 0);
 
-            if (Self_->CheckMinWindowStart_ && watermarkTs != Max<ui64>()) {
+            if (CheckMinWindowStart() && watermarkTs != Max<ui64>()) {
                 MinWindowStartIndex_ = Max(MinWindowStartIndex_, closeBeforeIndex);
             }
 

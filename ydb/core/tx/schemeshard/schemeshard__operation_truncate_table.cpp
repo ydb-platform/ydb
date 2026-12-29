@@ -307,15 +307,6 @@ public:
                 result->SetError(checks.GetStatus(), checks.GetError());
                 return result;
             }
-
-            Y_ABORT_UNLESS(context.SS->ColumnTables.contains(tablePath.Base()->PathId));
-            auto tableInfo = context.SS->ColumnTables.GetVerified(tablePath.Base()->PathId);
-
-            if (!tableInfo->IsStandalone()) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "TRUNCATE TABLE is not supported for column tables in a column store");
-                return result;
-            }
         }
 
         {
@@ -360,12 +351,26 @@ private:
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxTruncateTable, tablePath.Base()->PathId);
         txState.State = TTxState::ConfigureParts;
 
-        for (auto shardIdx : tableInfo->BuildOwnedColumnShardsVerified()) {
-            Y_VERIFY_S(context.SS->ShardInfos.contains(shardIdx), "Unknown shardIdx " << shardIdx);
+        if (!tableInfo->IsStandalone()) {
+            const auto storePathId = tableInfo->GetOlapStorePathIdVerified();
+            context.MemChanges.GrabPath(context.SS, storePathId);
+            context.MemChanges.GrabOlapStore(context.SS, storePathId);
+            context.SS->OlapStores.at(storePathId)->ColumnTablesUnderOperation.insert(tablePath->PathId);
+
+            auto& lastTxId = context.SS->PathsById.at(storePathId)->LastTxId;
+            if (context.SS->Operations.contains(lastTxId)) {
+                context.OnComplete.Dependence(lastTxId, OperationId.GetTxId());
+            }
+            lastTxId = OperationId.GetTxId();
+            context.DbChanges.PersistPath(storePathId);
+        }
+
+        for (ui64 tabletId : tableInfo->GetColumnShards()) {
+            const auto shardIdx = context.SS->MustGetShardIdx(TTabletId(tabletId));
             context.MemChanges.GrabShard(context.SS, shardIdx);
             context.DbChanges.PersistShard(shardIdx);
 
-            TShardInfo& shardInfo = context.SS->ShardInfos[shardIdx];
+            TShardInfo& shardInfo = context.SS->ShardInfos.at(shardIdx);
             txState.Shards.emplace_back(shardIdx, shardInfo.TabletType, TTxState::ConfigureParts);
             shardInfo.CurrentTxId = OperationId.GetTxId();
         }

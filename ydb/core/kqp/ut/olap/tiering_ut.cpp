@@ -882,19 +882,23 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         controller->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
         auto& testHelper = tieringHelper.GetTestHelper();
         const TString tablePath = "/Root/olapTable";
-        tieringHelper.SetTablePath(tablePath);
         tieringHelper.GetOlapHelper().CreateTestOlapStandaloneTable("olapTable", 1);
         testHelper.CreateTier(DEFAULT_TIER_NAME);
         WriteTestData(testHelper.GetKikimr(), tablePath, 0, 3600000000, 1000);
         testHelper.SetTiering(tablePath, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
-        controller->WaitActualization(TDuration::Seconds(5), true);
-        tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
+
+        auto client = testHelper.GetKikimr().GetTableClient();
+        const TString activeTiersQuery = TStringBuilder()
+            << "SELECT DISTINCT TierName FROM `" << tablePath << "/.sys/primary_index_portion_stats` WHERE Activity == 1";
+        controller->WaitCondition(TDuration::Seconds(60), [&]() {
+            const auto tiers = ExecuteScanQuery(client, activeTiersQuery);
+            return tiers.size() == 1 && GetUtf8(tiers[0].at("TierName")) == DEFAULT_TIER_PATH;
+        });
         UNIT_ASSERT(!storage->GetBucket("olap-tier1").GetObjectKeys().empty());
 
         const auto result = testHelper.GetSession().ExecuteSchemeQuery("TRUNCATE TABLE `" + tablePath + "`;").GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
-        auto client = testHelper.GetKikimr().GetTableClient();
         const auto rows = ExecuteScanQuery(client, "SELECT COUNT(*) AS cnt FROM `" + tablePath + "`;");
         UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("cnt")), 0);

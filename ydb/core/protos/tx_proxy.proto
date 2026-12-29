@@ -207,7 +207,6 @@ message TEvProposeTransaction {
     optional string DatabaseName = 7;
     optional string RequestType = 8;
     optional string PeerName = 9;
-    // The logical database used to validate CREATE TABLE column expressions.
     optional NKikimrProto.TPathID ExpectedDomainKey = 10;
 }
 

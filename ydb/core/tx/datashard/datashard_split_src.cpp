@@ -151,7 +151,7 @@ private:
             }
         }
         while (!locks.EndOfSet()) {
-            auto& entry = Self->SrcCommitLocksToTransfer.emplace_back();
+            auto& entry = Self->SrcCommitLockLinksToTransfer.emplace_back();
             entry.SetCommitId(locks.GetValue<TLocks::CommitId>());
             entry.SetLockId(locks.GetValue<TLocks::LockId>());
             entry.SetOwnerNodeId(locks.GetValue<TLocks::OwnerNodeId>());
@@ -387,7 +387,7 @@ public:
 
         // A page fault may have left partial results from an earlier Execute.
         Self->SrcCommitResultsToTransfer.clear();
-        Self->SrcCommitLocksToTransfer.clear();
+        Self->SrcCommitLockLinksToTransfer.clear();
         // Commit results can outlive all physical locks.
         if (lockTransferEnabled && !ReadCommitState(db)) {
             return false;
@@ -621,7 +621,8 @@ public:
 
                 // Every descendant can report the original participant's outcome.
                 snapshot->MutableCommitResults()->Assign(Self->SrcCommitResultsToTransfer.begin(), Self->SrcCommitResultsToTransfer.end());
-                snapshot->MutableCommitLocks()->Assign(Self->SrcCommitLocksToTransfer.begin(), Self->SrcCommitLocksToTransfer.end());
+                snapshot->MutableCommitLockLinks()->Assign(
+                    Self->SrcCommitLockLinksToTransfer.begin(), Self->SrcCommitLockLinksToTransfer.end());
 
                 // Logical copies follow CreatedOnRange. Every other destination
                 // retains only the transaction's lifetime and borrowed references.
@@ -710,7 +711,7 @@ public:
 
     void Complete(const TActorContext &ctx) override {
         Self->SrcCommitResultsToTransfer.clear();
-        Self->SrcCommitLocksToTransfer.clear();
+        Self->SrcCommitLockLinksToTransfer.clear();
         YDB_LOG_DEBUG_CTX(ctx, "Sending snapshots from src for split",
             {"tabletId", Self->TabletID()},
             {"opId", Self->SrcSplitOpId});

@@ -2132,9 +2132,9 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         // Model a snapshot taken after the last owner left but before deferred GC ran.
         auto observer = runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshot>([&](auto& ev) {
             auto& record = ev->Get()->Record;
-            UNIT_ASSERT_VALUES_EQUAL(record.CommitLocksSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(record.CommitLockLinksSize(), 1);
             if (CleanupRequested) {
-                record.MutableCommitLocks(0)->SetCleanupRequested(true);
+                record.MutableCommitLockLinks(0)->SetCleanupRequested(true);
             }
         });
         NKikimrMiniKQL::TValue splitAt;

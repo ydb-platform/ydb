@@ -1913,7 +1913,9 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
         writeOp->SetGlobalWriterFlag();
     }
 
-    // KQP never schedules a plan step for an immediate commit or rollback with CommitId.
+    // Skip both overrides for IMMEDIATE commits and rollbacks with CommitId.
+    // ForceOnline would wait for a plan step that KQP never schedules.
+    // ForceDirty could acknowledge the result or cleanup before it is durable in LocalDB.
     if (writeOp->IsImmediate() && !rec.GetCommitId()) {
         if (Config.NoImmediate() || (Config.ForceOnlineRW())) {
             YDB_LOG_INFO_CTX(TActivationContext::AsActorContext(), "Force immediate writeOp to online according to config",

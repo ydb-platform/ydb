@@ -782,7 +782,7 @@ public:
             DataShard.TrackCommitOwner(commitId, ownerNodeId);
         };
 
-        auto persistCommitLocks = [&](bool eraseLocks) {
+        auto persistCommitLockLinks = [&](bool eraseLocks) {
             Y_ENSURE(commitId && kqpLocks);
             auto& sysLocks = DataShard.SysLocksTable();
             absl::flat_hash_set<ui64> processedLockIds;
@@ -793,7 +793,7 @@ public:
                     continue;
                 }
                 // Cleanup uses the physical LockId even if the logical lock is already gone.
-                DataShard.PersistCommitLock(db, commitId, lockId, ownerNodeId);
+                DataShard.PersistCommitLockLink(db, commitId, lockId, ownerNodeId);
                 if (eraseLocks) {
                     sysLocks.EraseLock(lockId);
                 }
@@ -937,7 +937,7 @@ public:
                 Y_ENSURE(commitId && brokenLocks.empty());
                 writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL,
                     "Distributed commit attempt aborted by a readset");
-                persistCommitLocks(/* eraseLocks */ false);
+                persistCommitLockLinks(/* eraseLocks */ false);
                 // This path saves no commit result, so register the owner here.
                 DataShard.TrackCommitOwner(commitId, ownerNodeId);
 
@@ -974,7 +974,7 @@ public:
                 }
 
                 if (localCommitError) {
-                    persistCommitLocks(/* eraseLocks */ true);
+                    persistCommitLockLinks(/* eraseLocks */ true);
                 } else {
                     KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
                 }
@@ -1075,7 +1075,7 @@ public:
                 }
                 TVector<ui64> participants(awaitingDecisions.begin(), awaitingDecisions.end());
                 for (ui64 lockId : retainedLocks) {
-                    DataShard.PersistCommitLock(db, commitId, lockId, ownerNodeId);
+                    DataShard.PersistCommitLockLink(db, commitId, lockId, ownerNodeId);
                 }
                 DataShard.GetVolatileTxManager().PersistAddVolatileTx(
                     userDb.GetVolatileTxId(),

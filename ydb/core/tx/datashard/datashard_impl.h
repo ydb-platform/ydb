@@ -1329,6 +1329,10 @@ class TDataShard
             using TColumns = TableColumns<LockId, Owner, CreatedOn, WriterIndex, ShardsPath, WriteSeqNum, WriteResult>;
         };
 
+        // KQP assigns one CommitId to all attempts to commit the same transaction.
+        // During ExecuteWrite each shard stores its TEvWriteResult under (CommitId, OriginalShardId)
+        // for replay on retry. It records an IMMEDIATE decision, a local commit vote or a permanent error.
+        // A non-fatal abort removes the vote so another attempt can proceed.
         struct CommitResults : Table<48> {
             struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
             struct OriginalShardId : Column<2, NScheme::NTypeIds::Uint64> {};
@@ -1339,6 +1343,8 @@ class TDataShard
             using TColumns = TableColumns<CommitId, OriginalShardId, OwnerNodeId, Result>;
         };
 
+        // Link a retryable KQP commit to its locks for recovery and cleanup.
+        // A non-fatal abort can leave these links without a CommitResults entry.
         struct CommitIdToLockIds : Table<47> {
             struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
             struct LockId : Column<2, NScheme::NTypeIds::Uint64> {};
@@ -2599,13 +2605,23 @@ public:
     TVolatileTxManager& GetVolatileTxManager() { return VolatileTxManager; }
     const TVolatileTxManager& GetVolatileTxManager() const { return VolatileTxManager; }
 
+    // KQP reuses one CommitId across attempts of a logical commit. Each original shard
+    // stores its TEvWriteResult for replay on retry, even after a split or merge.
     bool LoadCommitResults(NIceDb::TNiceDb& db, ui64 commitId, TWriteOperation::TCommitHistory& results);
     void PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
         const NKikimrDataEvents::TEvWriteResult& result);
-    void PersistCommitLock(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested = false);
-    // Call after the last possible restart because sending a subscription cannot be rolled back.
+    // Record the physical LockId so cleanup can find its deltas by CommitId
+    // even if the lock itself is already gone.
+    void PersistCommitLockLink(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested = false);
+    // KQP holds a dedicated LongTxService lock across all attempts to commit the same
+    // transaction. Its id is the CommitId, distinct from the locks protecting the data.
+    // Subscribe once per CommitId so the shard can clean up saved results and linked
+    // locks if the KQP owner disappears without sending a rollback.
+    // Call after the last possible LocalDB restart because the subscription cannot be rolled back.
     void TrackCommitOwner(ui64 commitId, ui32 ownerNodeId);
     bool HasCommitState(ui64 commitId) const { return CommitOwners.contains(commitId); }
+    // On rollback or loss of the KQP owner, remove the retryable commit's saved results,
+    // lock links, remaining locks and uncommitted deltas.
     bool CleanupCommit(ui64 commitId, TTransactionContext& txc);
 
     TConflictsCache& GetConflictsCache() { return ConflictsCache; }
@@ -3343,7 +3359,7 @@ private:
     // Populated in TTxStartSplit when all remaining locks are qualifying (persistent, no reads).
     TVector<NKikimrTxDataShard::TSplitSrcLockInfo> SrcLocksToTransfer;
     TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitResult> SrcCommitResultsToTransfer;
-    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitLock> SrcCommitLocksToTransfer;
+    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitLockLink> SrcCommitLockLinksToTransfer;
     // TODO: make this persitent
     THashSet<ui64> ReceiveSnapshotsFrom;
     ui64 DstSplitOpId;

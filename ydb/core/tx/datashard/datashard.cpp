@@ -1868,7 +1868,7 @@ void TDataShard::PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ow
         NIceDb::TUpdate<TResults::Result>(result));
 }
 
-void TDataShard::PersistCommitLock(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested) {
+void TDataShard::PersistCommitLockLink(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested) {
     Y_ENSURE(commitId && lockId);
     using TLocks = Schema::CommitIdToLockIds;
     auto row = db.Table<TLocks>().Key(commitId, lockId);

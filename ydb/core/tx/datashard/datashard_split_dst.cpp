@@ -558,8 +558,8 @@ public:
             Self->PersistCommitResult(db, entry.GetCommitId(), entry.GetOwnerNodeId(), entry.GetResult());
             Self->RestoreCommitOwner(entry.GetCommitId(), entry.GetOwnerNodeId());
         }
-        for (const auto& entry : record.GetCommitLocks()) {
-            Self->PersistCommitLock(db, entry.GetCommitId(), entry.GetLockId(), entry.GetOwnerNodeId(), entry.GetCleanupRequested());
+        for (const auto& entry : record.GetCommitLockLinks()) {
+            Self->PersistCommitLockLink(db, entry.GetCommitId(), entry.GetLockId(), entry.GetOwnerNodeId(), entry.GetCleanupRequested());
             Self->RestoreCommitOwner(entry.GetCommitId(), entry.GetOwnerNodeId(), entry.GetCleanupRequested());
         }
 

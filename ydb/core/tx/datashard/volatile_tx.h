@@ -64,6 +64,7 @@ namespace NKikimr::NDataShard {
     {
         ui64 CommitOrder;
         ui64 TxId;
+        // KQP reuses this id across attempts of one logical commit. Zero for non-retryable transactions.
         ui64 CommitId = 0;
         EVolatileTxState State = EVolatileTxState::Waiting;
         ui32 AddCommitted : 1 = false;
@@ -73,8 +74,10 @@ namespace NKikimr::NDataShard {
         ui32 DisableExpectations : 1 = false;
         ui32 AbortNotFatal : 1 = false;
         TRowVersion Version;
+        // LocalDB transaction ids that own the deltas: lock ids for previously
+        // flushed writes and the volatile transaction's own TxId for direct writes.
         absl::flat_hash_set<ui64> CommitTxIds;
-        // Retained locks, restored from CommitIdToLockIds after a restart.
+        // Retained locks, including those without deltas, restored from CommitIdToLockIds.
         TVector<ui64> LockIds;
         // Only used for retryable commits (CommitId != 0). Keep the fatal abort
         // result written to CommitResults in Execute until OnAbort sends it.

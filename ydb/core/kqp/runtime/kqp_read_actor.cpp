@@ -97,6 +97,7 @@ public:
         TMaybe<ui32> NodeId;
         bool IsFirst = false;
         bool IsFake = false;
+        bool ReadFromLeader = false;
 
 
         TShardState(ui64 tabletId)
@@ -466,6 +467,25 @@ public:
 
     IKqpGateway::TKqpSnapshot& GetReadSnapshot(TShardState& shard) {
         return UsePerShardFollowerSnapshots ? shard.FollowerSnapshot : Snapshot;
+    }
+
+    TActorId GetReadPipeCache(const TShardState& shard) const {
+        return shard.ReadFromLeader ? MainPipeCacheId : PipeCacheId;
+    }
+
+    TEvPipeCache::TEvForwardOptions GetReadPipeOptions(const TShardState& shard) {
+        auto& pipes = shard.ReadFromLeader ? EstablishedLeaderPipes : HasEstablishedPipe;
+        const bool connect = pipes.insert(shard.TabletId).second;
+        return {.AutoConnect = connect, .Subscribe = connect, .SubscribeCookie = shard.ReadFromLeader};
+    }
+
+    void UseLeaderSnapshot() {
+        Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        HasEstablishedPipe.clear();
+        PipeCacheId = MainPipeCacheId;
+        UseFollowers = false;
+        UsePerShardFollowerSnapshots = false;
+        UseSharedHnswFollowerSnapshot = false;
     }
 
     void StartTableScan() {
@@ -863,15 +883,19 @@ public:
             return;
         }
 
-        if (useSnapshotForHnswFanout && newShards.size() > 1) {
-            // Posting rows can move between shards. Read them at one snapshot
-            // on the leaders, including when a previously read shard splits.
-            Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
-            HasEstablishedPipe.clear();
-            PipeCacheId = MainPipeCacheId;
+        if (useSnapshotForHnswFanout && newShards.size() > 1 && !UseSharedHnswFollowerSnapshot) {
+            // Posting rows can move between shards. Even when using replicas,
+            // all shards must read the same version.
             Snapshot = GetReadSnapshot(*state);
-            UseFollowers = false;
             UsePerShardFollowerSnapshots = false;
+            const auto& flags = AppData()->FeatureFlags;
+            UseSharedHnswFollowerSnapshot = state->IsFake && !Snapshot.IsValid()
+                && ExpandToFullShards && Settings->GetVectorTopK().GetOmitVectorPayload()
+                && request->ResultSet.front().HasReadReplicas
+                && flags.GetEnableHnswIndex() && flags.GetEnableSnapshotsLocking();
+            if (!UseSharedHnswFollowerSnapshot) {
+                UseLeaderSnapshot();
+            }
             if (!Snapshot.IsValid()) {
                 ResolveSnapshotDatabase(request->ResultSet.front().DomainInfo);
             }
@@ -880,6 +904,9 @@ public:
         YQL_ENSURE(!newShards.empty());
         if (!state->IsFake) {
             Counters->IteratorsReadSplits->Add(newShards.size() - 1);
+            for (auto& shard : newShards) {
+                shard->ReadFromLeader = state->ReadFromLeader;
+            }
         }
         if (Settings->GetReverse()) {
             for (size_t i = 0; i < newShards.size(); ++i) {
@@ -949,13 +976,30 @@ public:
     }
 
     void AcquireReadSnapshot(const TString& database) {
-        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
-            new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(database, {TableId}));
+        auto request = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+            database, TVector<TTableId>{TableId});
+        if (UseSharedHnswFollowerSnapshot) {
+            // Leave time for the repeatable read edge to reach the replicas.
+            const auto staleStep = (AppData()->TimeProvider->Now() - HnswFollowerSnapshotLag).MilliSeconds();
+            if (staleStep) {
+                request->Snapshot = TRowVersion(staleStep, Max<ui64>());
+                SnapshotDatabase = database;
+            } else {
+                UseLeaderSnapshot();
+            }
+        }
+        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()), request.Release());
     }
 
     void HandleReadSnapshot(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult::TPtr& ev) {
         auto& result = *ev->Get();
         if (result.Status != Ydb::StatusIds::SUCCESS) {
+            if (UseSharedHnswFollowerSnapshot && (result.Status == Ydb::StatusIds::PRECONDITION_FAILED
+                    || result.Status == Ydb::StatusIds::UNSUPPORTED)) {
+                UseLeaderSnapshot();
+                AcquireReadSnapshot(SnapshotDatabase);
+                return;
+            }
             RuntimeError("Cannot acquire a snapshot for the HNSW posting read",
                 NYql::NDq::YdbStatusToDqStatus(result.Status), result.Issues);
             return;
@@ -963,6 +1007,7 @@ public:
         Snapshot = IKqpGateway::TKqpSnapshot(result.Snapshot.Step, result.Snapshot.TxId);
         SnapshotHandle = std::move(result.SnapshotHandle);
         WaitingForSnapshot = false;
+        SnapshotDatabase.clear();
         StartShards();
     }
 
@@ -1178,11 +1223,8 @@ public:
         Counters->CreatedIterators->Inc();
         ReadIdByTabletId[state->TabletId].push_back(id);
 
-        bool newPipe = HasEstablishedPipe.insert(state->TabletId).second;
-        Send(PipeCacheId, new TEvPipeCache::TEvForward(
-            ev.Release(), state->TabletId, TEvPipeCache::TEvForwardOptions{
-                .AutoConnect = newPipe,
-                .Subscribe = newPipe}),
+        Send(GetReadPipeCache(*state), new TEvPipeCache::TEvForward(
+            ev.Release(), state->TabletId, GetReadPipeOptions(*state)),
             IEventHandle::FlagTrackDelivery, 0, ShardReadTrace.Start(ReadActorSpan, state->TabletId, id));
 
         if (!FirstShardStarted) {
@@ -1326,7 +1368,12 @@ public:
             }
         }
 
-        if (UseFollowers && record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS && Reads[id].Shard->SuccessBatches > 0) {
+        if (record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED && RetryHnswReadOnLeader(id)) {
+            return;
+        }
+
+        if (UseFollowers && !Reads[id].Shard->ReadFromLeader
+                && record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS && Reads[id].Shard->SuccessBatches > 0) {
             // read from follower is interrupted with error after several successful responses.
             // in this case read is not safe because we can return inconsistent data.
             return replyError("Failed to read from follower", NYql::NDqProto::StatusIds::UNAVAILABLE);
@@ -1422,10 +1469,26 @@ public:
         NotifyCA();
     }
 
+    bool RetryHnswReadOnLeader(ui64 id) {
+        auto* shard = Reads[id].Shard;
+        if (!UseSharedHnswFollowerSnapshot || shard->ReadFromLeader || shard->SuccessBatches) {
+            return false;
+        }
+        ShardReadTrace.Retry(ReadActorSpan, shard->TabletId, id);
+        ResetRead(id);
+        shard->ReadFromLeader = true;
+        UsedLeaderFallback = true;
+        Counters->ReadActorRetries->Inc();
+        StartRead(shard);
+        return true;
+    }
+
     void HandleError(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         auto& msg = *ev->Get();
 
-        HasEstablishedPipe.erase(msg.TabletId);
+        const bool leaderFallback = ev->Cookie != 0;
+        auto& pipes = leaderFallback ? EstablishedLeaderPipes : HasEstablishedPipe;
+        pipes.erase(msg.TabletId);
         TVector<ui32> reads;
         reads = ReadIdByTabletId[msg.TabletId];
         YDB_LOG_WARN("Received TEvDeliveryProblem from pipe cache",
@@ -1433,10 +1496,12 @@ public:
             {"tabletId", msg.TabletId},
             {"notDelivered", msg.NotDelivered});
         for (auto read : reads) {
-            if (Reads[read]) {
+            if (Reads[read] && !Reads[read].Finished && Reads[read].Shard->ReadFromLeader == leaderFallback) {
                 Counters->IteratorDeliveryProblems->Inc();
+                if (!RetryHnswReadOnLeader(read)) {
+                    RetryRead(read);
+                }
             }
-            RetryRead(read);
         }
     }
 
@@ -1451,7 +1516,7 @@ public:
             auto* state = Reads[id].Shard;
             auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
             cancel->Record.SetReadId(id);
-            Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId, false));
+            Send(GetReadPipeCache(*state), new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId, false));
 
             Reads[id].Reset();
             ResetReads++;
@@ -1793,10 +1858,9 @@ public:
                             {"readId", id},
                             {"limit", limit},
                             {"seqNo", record.GetSeqNo()});
-                        bool newPipe = HasEstablishedPipe.insert(Reads[id].Shard->TabletId).second;
-                        Send(PipeCacheId, new TEvPipeCache::TEvForward(request.Release(), Reads[id].Shard->TabletId, TEvPipeCache::TEvForwardOptions{
-                            .AutoConnect = newPipe,
-                            .Subscribe = newPipe}),
+                        const auto& shard = *Reads[id].Shard;
+                        Send(GetReadPipeCache(shard), new TEvPipeCache::TEvForward(
+                            request.Release(), shard.TabletId, GetReadPipeOptions(shard)),
                             IEventHandle::FlagTrackDelivery);
 
                         if (auto delay = ShardTimeout()) {
@@ -1899,6 +1963,9 @@ public:
                 ResetRead(i);
             }
             Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+            if (UsedLeaderFallback) {
+                Send(MainPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+            }
         }
         if (ReadActorSpan) {
             AddReadTraceAttributes(ReadActorSpan, Settings->GetTable().GetTablePath(), ReceivedRowCount, TotalRetries);
@@ -2011,6 +2078,7 @@ private:
     IKqpGateway::TKqpSnapshot Snapshot;
     TSnapshotHandle SnapshotHandle;
     bool WaitingForSnapshot = false;
+    TString SnapshotDatabase;
 
     ui32 MaxInFlight = 1024;
     TString LogPrefix;
@@ -2029,6 +2097,8 @@ private:
     TIntrusivePtr<TKqpCounters> Counters;
     bool UseFollowers;
     bool UsePerShardFollowerSnapshots = false;
+    bool UseSharedHnswFollowerSnapshot = false;
+    bool UsedLeaderFallback = false;
     NActors::TActorId PipeCacheId;
 
     size_t TotalRetries = 0;
@@ -2040,6 +2110,7 @@ private:
     NWilson::TSpan ReadActorStateSpan;
 
     THashSet<ui64> HasEstablishedPipe;
+    THashSet<ui64> EstablishedLeaderPipes;
 
     struct TBatchOperationColumnMeta {
         size_t ReadIndex;

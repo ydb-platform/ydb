@@ -2,6 +2,7 @@
 
 #include <ydb/library/actors/core/actorid.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/ptr.h>
 #include <util/system/yassert.h>
 
@@ -14,6 +15,8 @@ namespace NKikimr {
 struct TPipePerNodeCacheConfig;
 
 inline constexpr ui32 VectorReadFollowerPipeCacheCount = 32;
+inline constexpr TDuration HnswFollowerReadEdgeInterval = TDuration::Seconds(1);
+inline constexpr TDuration HnswFollowerSnapshotLag = TDuration::Seconds(2);
 
 NActors::IActor* CreateVectorReadFollowerPipeCache(const TIntrusivePtr<TPipePerNodeCacheConfig>& config);
 

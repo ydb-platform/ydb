@@ -3976,7 +3976,7 @@ public:
                     && AppData()->FeatureFlags.GetEnableHnswIndex() && record.HasVectorTopK()
                     && record.GetVectorTopK().GetOmitVectorPayload()
                     && record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC
-                    && !state.IsHeadRead && !record.HasSnapshot() && !record.GetLockTxId() && !state.SchedulableRead
+                    && !state.IsHeadRead && !record.GetLockTxId() && !state.SchedulableRead
                     && request->Keys.empty() && request->Ranges.size() == 1 && !record.GetReverse()
                     && !Self->Pipeline.HasCommittingOpsBelow(state.ReadVersion)
                     && !Self->VolatileTxManager.HasUnstableVolatileTxsAtSnapshot(state.ReadVersion)

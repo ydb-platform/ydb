@@ -1,5 +1,7 @@
 #include "datashard_impl.h"
 
+#include <ydb/core/base/tablet_vector_read_pipecache.h>
+
 namespace NKikimr::NDataShard {
 
 std::tuple<TRowVersion, bool, ui64> TDataShard::CalculateFollowerReadEdge() const {
@@ -66,8 +68,9 @@ class TDataShard::TTxUpdateFollowerReadEdge
     : public NTabletFlatExecutor::TTransactionBase<TDataShard>
 {
 public:
-    TTxUpdateFollowerReadEdge(TDataShard* self)
+    TTxUpdateFollowerReadEdge(TDataShard* self, bool refreshHnsw = false)
         : TBase(self)
+        , RefreshHnsw(refreshHnsw)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_UPDATE_FOLLOWER_READ_EDGE; }
@@ -76,6 +79,20 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         Y_ENSURE(Self->UpdateFollowerReadEdgePending);
         Self->UpdateFollowerReadEdgePending = false;
+        if (RefreshHnsw && Self->CanRefreshHnswFollowerReadEdge() && Self->TransQueue.GetPlan().empty()) {
+            // Idle shards normally publish the version of their last write.
+            // Protect a recent repeatable version so posting shards whose last
+            // writes differ can serve the same stale snapshot on their replicas.
+            const auto version = Self->GetMvccTxVersion(EMvccTxMode::ReadOnly);
+            const auto [edge, repeatable] = Self->SnapshotManager.GetFollowerReadEdge();
+            if ((version > edge || (version == edge && !repeatable))
+                    && version < Self->Pipeline.GetUnreadableEdge()
+                    && !Self->Pipeline.HasCommittingOpsBelow(version)
+                    && !Self->VolatileTxManager.HasVolatileTxsAtSnapshot(version)) {
+                Self->PromoteImmediatePostExecuteEdges(version, EPromotePostExecuteEdges::RepeatableRead, txc);
+                Self->SnapshotManager.PromoteCompleteEdge(version, txc);
+            }
+        }
         Self->PromoteFollowerReadEdge(txc);
         return true;
     }
@@ -83,6 +100,9 @@ public:
     void Complete(const TActorContext&) override {
         // nothing
     }
+
+private:
+    const bool RefreshHnsw;
 };
 
 bool TDataShard::PromoteFollowerReadEdge() {
@@ -109,6 +129,40 @@ bool TDataShard::PromoteFollowerReadEdge() {
 void TDataShard::OnFollowersCountChanged() {
     if (HasFollowers()) {
         PromoteFollowerReadEdge();
+        ScheduleHnswFollowerReadEdge();
+    }
+}
+
+bool TDataShard::CanRefreshHnswFollowerReadEdge() const {
+    if (IsFollower() || HnswIndexCache.empty() || !CanBuildHnswIndex() || !HasFollowers()
+            || !AppData()->FeatureFlags.GetEnableSnapshotsLocking()) {
+        return false;
+    }
+    for (const auto& [_, indexes] : HnswIndexCache) {
+        for (const auto& [_, entry] : indexes) {
+            if (entry.Index) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void TDataShard::ScheduleHnswFollowerReadEdge() {
+    if (!HnswFollowerReadEdgeScheduled && CanRefreshHnswFollowerReadEdge()) {
+        HnswFollowerReadEdgeScheduled = true;
+        Schedule(HnswFollowerReadEdgeInterval, NActors::NewEvent<TEvPrivate::TEvHnswFollowerReadEdge>());
+    }
+}
+
+void TDataShard::Handle(TEvPrivate::TEvHnswFollowerReadEdge::TPtr&, const TActorContext& ctx) {
+    HnswFollowerReadEdgeScheduled = false;
+    if (CanRefreshHnswFollowerReadEdge()) {
+        if (!UpdateFollowerReadEdgePending) {
+            UpdateFollowerReadEdgePending = true;
+            Execute(new TTxUpdateFollowerReadEdge(this, /*refreshHnsw=*/true), ctx);
+        }
+        ScheduleHnswFollowerReadEdge();
     }
 }
 

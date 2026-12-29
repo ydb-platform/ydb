@@ -838,7 +838,7 @@ namespace NKikimr {
                 const bool hnswShardRouting = UsesHnswShardRouting();
                 if (src->GetUseFollowers() && IsHnsw()) {
                     // Resolve the posting shards before choosing between a single follower
-                    // and a shared snapshot on the leaders. Postings can move between shards.
+                    // and a shared snapshot for fan-out. Postings can move between shards.
                     src->SetAllowInconsistentReads(false);
                 }
                 const bool routeShards = hnswShardRouting && !parents.empty();

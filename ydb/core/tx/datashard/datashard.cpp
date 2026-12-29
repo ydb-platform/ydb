@@ -4272,6 +4272,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     // the shard. Stop active direct imports on the next periodic check as well.
     AbortDirectImportsForSpace();
     PruneHnswIndexes();
+    ScheduleHnswFollowerReadEdge();
     CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
     SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());

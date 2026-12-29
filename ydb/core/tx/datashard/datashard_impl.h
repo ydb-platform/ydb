@@ -417,6 +417,7 @@ class TDataShard
             EvStartHnswSnapshotScan,
             EvHnswSnapshotFinished,
             EvIndexBuildUploadChecked,
+            EvHnswFollowerReadEdge,
             EvEnd
         };
 
@@ -481,6 +482,8 @@ class TDataShard
             THnswSnapshotScanCallback Finish;
             std::shared_ptr<THnswSnapshotScanControl> Control;
         };
+
+        struct TEvHnswFollowerReadEdge : public TEventLocal<TEvHnswFollowerReadEdge, EvHnswFollowerReadEdge> {};
 
         struct TEvHnswSnapshotFinished : public TEventLocal<TEvHnswSnapshotFinished, EvHnswSnapshotFinished> {
             ui32 LocalTid = 0;
@@ -2627,6 +2630,9 @@ public:
     // Promotes current follower read edge
     bool PromoteFollowerReadEdge(TTransactionContext& txc);
     bool PromoteFollowerReadEdge();
+    bool CanRefreshHnswFollowerReadEdge() const;
+    void ScheduleHnswFollowerReadEdge();
+    void Handle(TEvPrivate::TEvHnswFollowerReadEdge::TPtr&, const TActorContext&);
 
     // Returns true when this shard has potential followers
     bool HasFollowers() const;
@@ -3875,6 +3881,7 @@ private:
     NTable::ITransactionObserverPtr BreakWriteConflictsTxObserver;
 
     bool UpdateFollowerReadEdgePending = false;
+    bool HnswFollowerReadEdgeScheduled = false;
 
     bool ScheduledPlanPredictedTxs = false;
 
@@ -4009,6 +4016,7 @@ protected:
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
             HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvHnswFollowerReadEdge, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
@@ -4090,6 +4098,7 @@ protected:
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
             HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvHnswFollowerReadEdge, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
@@ -4220,6 +4229,7 @@ protected:
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
             HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvHnswFollowerReadEdge, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);

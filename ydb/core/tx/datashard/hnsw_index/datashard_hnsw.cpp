@@ -3,6 +3,7 @@
 #include <ydb/core/tx/datashard/build_index/kmeans_helper.h>
 
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/tablet_flat/flat_scan_iface.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 
@@ -987,6 +988,7 @@ namespace NKikimr::NDataShard {
         entry.NextScanAttemptAt = TInstant::Zero();
         HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
         PublishHnswGraph(localTid, indexId);
+        ScheduleHnswFollowerReadEdge();
         PruneHnswIndexes();
         ScheduleHnswRebuild(localTid, indexId);
     }
@@ -1086,7 +1088,14 @@ namespace NKikimr::NDataShard {
             return;
         }
         const auto low = SnapshotManager.GetLowWatermark();
-        const auto floor = GetHnswBuildVersion();
+        auto floor = GetHnswBuildVersion();
+        if (IsFollower() && AppData()->FeatureFlags.GetEnableSnapshotsLocking()) {
+            // Leave room for shared stale reads whose snapshot precedes the
+            // latest replayed edge, including requests already in flight.
+            const auto retention = HnswFollowerSnapshotLag + HnswFollowerReadEdgeInterval;
+            const auto oldest = (AppData()->TimeProvider->Now() - retention).MilliSeconds();
+            floor = Min(floor, TRowVersion(oldest, Max<ui64>()));
+        }
         THashMap<ui32, std::vector<TRowVersion>> readVersions;
         ForEachHnswIndexEntry([&](ui32 tid, const TPathId& indexId, auto& entry) {
             if (entry.BorrowedGraph) {

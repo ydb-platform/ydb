@@ -14,6 +14,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+#include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -292,7 +293,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         }
     }
 
-    Y_UNIT_TEST(HnswSpecializedMultiShardSharesSnapshot) {
+    Y_UNIT_TEST_TWIN(HnswSpecializedMultiShardSharesSnapshot, RejectFollowerSnapshot) {
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
             .SetUseRealThreads(false);
         NKikimrKqp::TKqpSetting scoreTransport;
@@ -331,24 +332,25 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         boundary[1].SetUint64(2);
         WaitTxNotification(server, sender, AsyncSplitTable(server, sender, posting, shards.front(), std::move(boundary)));
         UNIT_ASSERT_VALUES_EQUAL(GetTableShards(server, sender, posting).size(), 2u);
-        const auto replicas = kikimr.RunCall([&] {
-            return client.ExecuteQuery(
-                "ALTER TABLE `/Root/Vectors/idx/indexImplPostingTable` "
-                "SET (READ_REPLICAS_SETTINGS='PER_AZ:3', AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=2);",
-                NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
-        });
-        UNIT_ASSERT_C(replicas.IsSuccess(), replicas.GetIssues().ToString());
-        runtime.SimulateSleep(TDuration::Seconds(2));
-
         THashSet<ui64> readShards;
+        THashSet<ui64> followerShards;
         std::optional<TRowVersion> postingSnapshot;
+        std::optional<ui64> rejectedShard;
         bool observedScoreRead = false;
+        bool expectFollower = false;
+        bool observedLeaderRetry = false;
+        bool registeredStaleSnapshot = false;
+        const auto observeSnapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
+            if (ev->Get()->Snapshot) {
+                UNIT_ASSERT(expectFollower);
+                registeredStaleSnapshot = true;
+            }
+        });
         const auto observeReads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
             const auto& read = ev->Get()->Record;
             if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
                 const auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
                 UNIT_ASSERT(shard);
-                UNIT_ASSERT(!shard->IsFollower());
                 UNIT_ASSERT(read.HasSnapshot());
                 const TRowVersion version(read.GetSnapshot().GetStep(), read.GetSnapshot().GetTxId());
                 if (!postingSnapshot) {
@@ -357,6 +359,22 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 UNIT_ASSERT_VALUES_EQUAL(version, *postingSnapshot);
                 observedScoreRead |= read.GetVectorTopK().GetReturnScores();
                 readShards.insert(shard->TabletID());
+                if (shard->IsFollower()) {
+                    UNIT_ASSERT(expectFollower);
+                    followerShards.insert(shard->TabletID());
+                    if (RejectFollowerSnapshot && !rejectedShard) {
+                        rejectedShard = shard->TabletID();
+                        auto reply = MakeHolder<TEvDataShard::TEvReadResult>();
+                        reply->Record.SetReadId(read.GetReadId());
+                        reply->Record.MutableStatus()->SetCode(Ydb::StatusIds::PRECONDITION_FAILED);
+                        runtime.SendAsync(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.Release()));
+                        ev.Reset();
+                        return;
+                    }
+                } else if (expectFollower) {
+                    UNIT_ASSERT(rejectedShard && shard->TabletID() == *rejectedShard);
+                    observedLeaderRetry = true;
+                }
             }
         });
         const auto params = NYdb::TParamsBuilder()
@@ -376,10 +394,30 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         };
         auto counters = GetServiceCounters(runtime.GetAppData().Counters, "kqp");
         auto completed = counters->GetCounter("Vector/SpecializedCompleted", true);
+        // A table without replicas uses a freshly acquired leader snapshot.
+        search(NYdb::NQuery::TTxSettings::StaleRO());
+        UNIT_ASSERT(followerShards.empty());
+        UNIT_ASSERT(!registeredStaleSnapshot);
+        const auto replicas = kikimr.RunCall([&] {
+            return client.ExecuteQuery(
+                "ALTER TABLE `/Root/Vectors/idx/indexImplPostingTable` "
+                "SET (READ_REPLICAS_SETTINGS='PER_AZ:3', AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=2);",
+                NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(replicas.IsSuccess(), replicas.GetIssues().ToString());
+        runtime.SimulateSleep(TDuration::Seconds(8));
+        readShards.clear();
+        postingSnapshot.reset();
+        observedScoreRead = false;
+        expectFollower = true;
         const auto before = completed->Val();
         search(NYdb::NQuery::TTxSettings::StaleRO());
         UNIT_ASSERT_VALUES_EQUAL(completed->Val(), before + 1);
         UNIT_ASSERT(observedScoreRead);
+        UNIT_ASSERT(registeredStaleSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(followerShards.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(observedLeaderRetry, RejectFollowerSnapshot);
+        expectFollower = false;
         readShards.clear();
         postingSnapshot.reset();
         search(NYdb::NQuery::TTxSettings::SnapshotRO());

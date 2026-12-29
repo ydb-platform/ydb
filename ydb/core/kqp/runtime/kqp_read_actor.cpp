@@ -448,7 +448,6 @@ public:
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvDataShard::TEvReadResult, HandleRead);
                 hFunc(TEvTxProxySchemeCache::TEvResolveKeySetResult, HandleResolve);
-                hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleSnapshotDatabase);
                 hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, HandleReadSnapshot);
                 hFunc(TEvPipeCache::TEvDeliveryProblem, HandleError);
                 hFunc(TEvRetryShard, HandleRetry);
@@ -897,7 +896,17 @@ public:
                 UseLeaderSnapshot();
             }
             if (!Snapshot.IsValid()) {
-                ResolveSnapshotDatabase(request->ResultSet.front().DomainInfo);
+                if (!Settings->GetDatabase()) {
+                    // Legacy requests can omit the database even for tables in a subdomain.
+                    const auto& domain = request->ResultSet.front().DomainInfo;
+                    if (!domain) {
+                        RuntimeError("Cannot determine the database for the HNSW posting read",
+                            NDqProto::StatusIds::SCHEME_ERROR);
+                        return;
+                    }
+                    SnapshotDomainHint = domain->DomainKey;
+                }
+                AcquireReadSnapshot();
             }
         }
 
@@ -943,47 +952,16 @@ public:
         StartShards();
     }
 
-    void ResolveSnapshotDatabase(const NSchemeCache::TDomainInfo::TPtr& domainInfo) {
+    void AcquireReadSnapshot() {
         WaitingForSnapshot = true;
-        if (Settings->GetDatabase()) {
-            AcquireReadSnapshot(Settings->GetDatabase());
-            return;
-        }
-        // Legacy requests can omit the database even for tables in a subdomain.
-        if (!domainInfo) {
-            RuntimeError("Cannot determine the database for the HNSW posting read",
-                NDqProto::StatusIds::SCHEME_ERROR);
-            return;
-        }
-        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
-        request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
-        auto& entry = request->ResultSet.emplace_back();
-        entry.TableId = TTableId(domainInfo->DomainKey);
-        entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
-        entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
-        entry.RedirectRequired = false;
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
-    }
-
-    void HandleSnapshotDatabase(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-        const auto& request = *ev->Get()->Request;
-        if (request.ErrorCount || request.ResultSet.empty() || request.ResultSet.front().Path.empty()) {
-            RuntimeError("Cannot resolve the database for the HNSW posting read",
-                NDqProto::StatusIds::SCHEME_ERROR);
-            return;
-        }
-        AcquireReadSnapshot(CanonizePath(request.ResultSet.front().Path));
-    }
-
-    void AcquireReadSnapshot(const TString& database) {
         auto request = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
-            database, TVector<TTableId>{TableId});
+            Settings->GetDatabase(), TVector<TTableId>{TableId});
+        request->DatabaseDomainHint = SnapshotDomainHint;
         if (UseSharedHnswFollowerSnapshot) {
             // Leave time for the repeatable read edge to reach the replicas.
             const auto staleStep = (AppData()->TimeProvider->Now() - HnswFollowerSnapshotLag).MilliSeconds();
             if (staleStep) {
                 request->Snapshot = TRowVersion(staleStep, Max<ui64>());
-                SnapshotDatabase = database;
             } else {
                 UseLeaderSnapshot();
             }
@@ -997,7 +975,7 @@ public:
             if (UseSharedHnswFollowerSnapshot && (result.Status == Ydb::StatusIds::PRECONDITION_FAILED
                     || result.Status == Ydb::StatusIds::UNSUPPORTED)) {
                 UseLeaderSnapshot();
-                AcquireReadSnapshot(SnapshotDatabase);
+                AcquireReadSnapshot();
                 return;
             }
             RuntimeError("Cannot acquire a snapshot for the HNSW posting read",
@@ -1007,7 +985,7 @@ public:
         Snapshot = IKqpGateway::TKqpSnapshot(result.Snapshot.Step, result.Snapshot.TxId);
         SnapshotHandle = std::move(result.SnapshotHandle);
         WaitingForSnapshot = false;
-        SnapshotDatabase.clear();
+        SnapshotDomainHint = {};
         StartShards();
     }
 
@@ -2078,7 +2056,7 @@ private:
     IKqpGateway::TKqpSnapshot Snapshot;
     TSnapshotHandle SnapshotHandle;
     bool WaitingForSnapshot = false;
-    TString SnapshotDatabase;
+    TPathId SnapshotDomainHint;
 
     ui32 MaxInFlight = 1024;
     TString LogPrefix;

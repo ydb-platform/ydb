@@ -393,11 +393,16 @@ const TString& TLongTxServiceActor::GetDatabaseNameOrLegacyDefault(const TString
 }
 
 void TLongTxServiceActor::Handle(TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev) {
+    auto* msg = ev->Get();
+    if (msg->DatabaseName.empty() && (msg->DatabaseDomainHint || msg->DatabaseTableHint)) {
+        ResolveSnapshotDatabase(ev);
+        return;
+    }
+
     if (Settings.Counters) {
         Settings.Counters->AcquireReadSnapshotInRequests->Inc();
     }
 
-    auto* msg = ev->Get();
     const TString& databaseName = GetDatabaseNameOrLegacyDefault(msg->DatabaseName);
     YDB_LOG_DEBUG("Received TEvAcquireReadSnapshot from for database",
         {"logPrefix", LogPrefix},

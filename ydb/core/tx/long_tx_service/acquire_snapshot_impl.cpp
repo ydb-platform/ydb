@@ -1,5 +1,7 @@
 #include "long_tx_service_impl.h"
 
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -13,6 +15,88 @@
 
 namespace NKikimr {
 namespace NLongTxService {
+
+    class TLongTxServiceActor::TResolveSnapshotDatabaseActor
+        : public TActorBootstrapped<TResolveSnapshotDatabaseActor>
+    {
+    public:
+        TResolveSnapshotDatabaseActor(const TActorId& parent, TEvLongTxService::TEvAcquireReadSnapshot::TPtr request)
+            : Parent(parent)
+            , Request(std::move(request))
+        {}
+
+        static constexpr auto ActorActivityType() {
+            return NKikimrServices::TActivity::LONG_TX_SERVICE_ACQUIRE_SNAPSHOT;
+        }
+
+        void Bootstrap() {
+            Become(&TThis::StateNavigate);
+            const auto& request = *Request->Get();
+            if (request.DatabaseDomainHint) {
+                Navigate(TTableId(request.DatabaseDomainHint), NSchemeCache::TSchemeCacheNavigate::OpPath);
+            } else {
+                Navigate(request.DatabaseTableHint, NSchemeCache::TSchemeCacheNavigate::OpTable);
+            }
+        }
+
+    private:
+        void Navigate(const TTableId& id, NSchemeCache::TSchemeCacheNavigate::EOp operation) {
+            auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
+            request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
+            auto& entry = request->ResultSet.emplace_back();
+            entry.TableId = id;
+            entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
+            entry.Operation = operation;
+            entry.ShowPrivatePath = true;
+            entry.RedirectRequired = false;
+            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()),
+                IEventHandle::FlagTrackDelivery, operation == NSchemeCache::TSchemeCacheNavigate::OpPath);
+        }
+
+        STFUNC(StateNavigate) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+                hFunc(TEvents::TEvUndelivered, Handle);
+            }
+        }
+
+        void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+            const auto& result = *ev->Get()->Request;
+            const bool byDomain = ev->Cookie;
+            const auto* entry = result.ResultSet.empty() ? nullptr : &result.ResultSet.front();
+            if (result.ErrorCount || !entry || (byDomain ? entry->Path.empty() : !entry->DomainInfo)) {
+                ReplyError(Ydb::StatusIds::SCHEME_ERROR, "Cannot resolve the database for the read snapshot");
+                return;
+            }
+            if (!byDomain) {
+                Navigate(TTableId(entry->DomainInfo->DomainKey), NSchemeCache::TSchemeCacheNavigate::OpPath);
+                return;
+            }
+
+            Request->Get()->DatabaseName = CanonizePath(entry->Path);
+            // Keep the original sender as the snapshot owner and preserve the reply cookie.
+            Send(Request->Forward(Parent));
+            PassAway();
+        }
+
+        void Handle(TEvents::TEvUndelivered::TPtr&) {
+            ReplyError(Ydb::StatusIds::UNAVAILABLE, "Schema service unavailable");
+        }
+
+        void ReplyError(Ydb::StatusIds::StatusCode status, const TString& message) {
+            Send(Request->Sender, new TEvLongTxService::TEvAcquireReadSnapshotResult(
+                status, NYql::TIssues{NYql::TIssue(message)}, std::move(Request->Get()->Orbit)), 0, Request->Cookie);
+            PassAway();
+        }
+
+    private:
+        const TActorId Parent;
+        TEvLongTxService::TEvAcquireReadSnapshot::TPtr Request;
+    };
+
+    void TLongTxServiceActor::ResolveSnapshotDatabase(TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev) {
+        Register(new TResolveSnapshotDatabaseActor(SelfId(), std::move(ev)));
+    }
 
     class TLongTxServiceActor::TAcquireSnapshotActor : public TActorBootstrapped<TAcquireSnapshotActor> {
     public:

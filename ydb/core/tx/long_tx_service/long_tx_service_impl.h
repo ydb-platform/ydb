@@ -24,6 +24,7 @@ namespace NLongTxService {
     private:
         class TCommitActor;
         class TAcquireSnapshotActor;
+        class TResolveSnapshotDatabaseActor;
 
     private:
         enum class ETxState {
@@ -543,6 +544,7 @@ namespace NLongTxService {
 
     private:
         void StartCommitActor(TTransaction& tx);
+        void ResolveSnapshotDatabase(TEvLongTxService::TEvAcquireReadSnapshot::TPtr& ev);
         void ScheduleAcquireSnapshot(const TString& databaseName, TDatabaseSnapshotState& state);
         void StartAcquireSnapshotActor(const TString& databaseName, TDatabaseSnapshotState& state);
         void StartAcquireSnapshotAttempt(ui64 requestId, const TString& databaseName);

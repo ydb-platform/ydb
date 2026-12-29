@@ -685,6 +685,28 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         UNIT_ASSERT(acquired->Get()->SnapshotHandle);
     }
 
+    Y_UNIT_TEST(ExplicitSnapshotRegistrationWithDatabaseDomainHint) {
+        TTenantTestRuntime runtime(MakeTenantTestConfig(false, 1), MakeSnapshotRegistrationTestConfig());
+        StartSchemeCache(runtime);
+        runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot = false;
+        SimulateSleep(runtime, TDuration::Seconds(10));
+
+        const auto service = MakeLongTxServiceID(runtime.GetNodeId(0));
+        const auto sender = runtime.AllocateEdgeActor();
+        const TRowVersion version(runtime.GetCurrentTime().MilliSeconds(), 123);
+        auto* request = NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>(
+            TString(), TVector<TTableId>{}, version);
+        request->DatabaseDomainHint = TPathId(DOMAIN1_KEY.first, DOMAIN1_KEY.second);
+        runtime.Send(IEventHandle::Create(service, sender, request, 0, 123), 0, true);
+
+        const auto result = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->DatabaseName, "/dc-1");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Snapshot, version);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
+        UNIT_ASSERT(result->Get()->SnapshotHandle);
+    }
+
     Y_UNIT_TEST(ExplicitSnapshotRegistrationWindow) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableFeatureFlags()->SetEnableSnapshotsLocking(true);

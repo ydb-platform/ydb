@@ -32,6 +32,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
+#include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/wrappers/events/get_object.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
@@ -13888,6 +13889,142 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
     template <bool IsFs>
     void ShouldSucceed(TTestWithReboots& t, const TTypedScheme& scheme, bool enableDataShardDirectPartImport) {
         ShouldSucceed<IsFs>(t, {{"", scheme}}, enableDataShardDirectPartImport);
+    }
+
+    Y_UNIT_TEST(ReplicaImportSchemeCommitSizeLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        NTestSuiteTImportTests::CreateReplicaPlaceholder(runtime, env, 90, "Table", true);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+
+        // Both schemes fit separately. Together they exceed the 1 MiB preventive budget
+        // with ample space before the executor's 2 MiB limit.
+        const TString scheme = NTestSuiteTImportTests::Utf8KeyValueScheme() + R"pb(
+            columns {
+                name: "payload"
+                type { optional_type { item { type_id: UTF8 } } }
+                from_literal {
+                    type { optional_type { item { type_id: UTF8 } } }
+                    value { text_value: ")pb" + TString(768_KB, 'a') + R"pb(" }
+                }
+            }
+            indexes { name: "by_value" index_columns: "value" global_index {} }
+        )pb";
+        TStringBuilder indexScheme;
+        indexScheme << R"pb(
+            columns { name: "value" type { optional_type { item { type_id: UTF8 } } } }
+            columns { name: "key" type { optional_type { item { type_id: UTF8 } } } }
+            primary_key: ["value", "key"]
+            partition_at_keys {
+        )pb";
+        const TString splitPointSuffix(4_KB, 'x');
+        for (ui32 i : xrange(96)) {
+            indexScheme << R"pb(
+                split_points {
+                    type { tuple_type { elements { optional_type { item { type_id: UTF8 } } } } }
+                    value { items { text_value: ")pb" << Sprintf("%02u", i) << splitPointSuffix << R"pb(" } }
+                }
+            )pb";
+        }
+        indexScheme << "}";
+
+        TImportEnv<false> storage(ConvertTestData({
+            {"/table", TTestDataWithScheme(TString(scheme), {})},
+            {"/table/by_value/indexImplTable", TTestDataWithScheme(TString(indexScheme), {})},
+        }), {{"table", "/MyRoot/Table"}}, "index_population_mode: INDEX_POPULATION_MODE_IMPORT");
+        TControlWrapper limit;
+        auto& control = runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(limit, control);
+        limit.Reset(2, 1, 4096);
+        UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 2);
+
+        constexpr ui64 importId = 100;
+        auto allocation = runtime.AddObserver<TEvTxAllocatorClient::TEvAllocate>([&](const auto& ev) {
+            UNIT_ASSERT_UNEQUAL(ev->Cookie, importId);
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return IsIn({ESchemeOpDropTable, ESchemeOpCreateIndexedTable, ESchemeOpRestore}, tx.GetOperationType());
+            });
+        });
+        TestImport(runtime, importId, "/MyRoot", storage.Request);
+        env.TestWaitNotification(runtime, importId);
+
+        const auto checkCancelled = [&] {
+            const auto response = TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response.GetResponse().GetEntry().GetIssues()),
+                "Table backup exceeds the SchemeShard commit redo budget");
+            UNIT_ASSERT(proposals.empty());
+            const auto dst = DescribePath(runtime, "/MyRoot/Table");
+            UNIT_ASSERT_VALUES_EQUAL(dst.GetPathId(), placeholder);
+            UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+                TTableReplicationConfig::WAITING_IMPORT);
+
+            const auto* ss = dynamic_cast<TSchemeShard*>(runtime.FindActor(ResolveTablet(runtime, TTestTxConfig::SchemeShard)));
+            UNIT_ASSERT(ss);
+            const auto& items = ss->Imports.at(importId)->Items;
+            UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
+            const auto& item = items.front();
+            UNIT_ASSERT_VALUES_EQUAL(item.DstPathName, "/MyRoot/Table");
+            UNIT_ASSERT_VALUES_EQUAL(item.SrcPrefix, "table");
+            UNIT_ASSERT(item.State == TImportInfo::EState::GetScheme);
+            UNIT_ASSERT(!item.DstPathId && !item.ReplicationConfig);
+            UNIT_ASSERT(!item.Table && !item.SchemeGetter);
+            UNIT_ASSERT(item.MaterializedIndexes.empty() && item.ChildItems.empty());
+
+            const auto stored = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "ImportItems",
+                {"ImportId", "Index"}, {"Scheme", "Metadata", "DstPathLocalId", "ReplicationConfig"});
+            const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+            for (ui32 i : xrange(4)) {
+                UNIT_ASSERT(!rows.GetList(0).GetStruct(i).HasOptional());
+            }
+        };
+        checkCancelled();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkCancelled();
+        TestForgetImport(runtime, 101, "/MyRoot", importId);
+        const auto stored = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "ImportItems",
+            {"ImportId", "Index"}, {"Scheme"});
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetValue().GetStruct(0).GetOptional().GetStruct(0).ListSize(), 0);
+    }
+
+    Y_UNIT_TEST(ImportIgnoresStaleSchemeGetterResult) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        TImportEnv<false> storage(ConvertTestData(GenerateTestData(NTestSuiteTImportTests::Utf8KeyValueScheme())),
+            DefaultImportItems());
+
+        using TReady = TEvPrivate::TEvImportSchemeReady;
+        TBlockEvents<TReady> replies(runtime, [](const auto& ev) {
+            // The executor's TEvLeaseExtend shares this private event id.
+            return dynamic_cast<TReady*>(ev->GetBase()) != nullptr;
+        });
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", storage.Request);
+        runtime.WaitFor("table scheme downloaded", [&] { return !replies.empty(); });
+        const auto oldGetter = replies.front()->Sender;
+        replies.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("table scheme downloaded again", [&] { return !replies.empty(); });
+        replies.Stop();
+        const auto& reply = replies.front();
+        UNIT_ASSERT_UNEQUAL(reply->Sender, oldGetter);
+        UNIT_ASSERT_C(reply->Get()->Success, reply->Get()->Error);
+
+        // A late failure must not cancel the import or detach the new getter.
+        runtime.Send(new IEventHandle(reply->GetRecipientRewrite(), oldGetter,
+            NActors::NewEvent<TReady>(importId, 0, false, "stale failure")));
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        const auto* ss = dynamic_cast<TSchemeShard*>(runtime.FindActor(ResolveTablet(runtime, TTestTxConfig::SchemeShard)));
+        UNIT_ASSERT(ss);
+        UNIT_ASSERT_EQUAL(ss->Imports.at(importId)->Items.at(0).SchemeGetter, reply->Sender);
+        UNIT_ASSERT(ss->RunningImportSchemeGetters.contains(reply->Sender));
+
+        replies.Unblock();
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist, NLs::IsTable});
     }
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS_QUAD(ShouldSucceedOnSimpleTable, 2, 1, false, IsFs, EnableDataShardDirectPartImport) {

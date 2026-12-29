@@ -682,6 +682,9 @@ private:
     void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+        if (item.SchemeGetter) {
+            return;
+        }
 
         YDB_LOG_INFO("TImport::TTxProgress: Get scheme",
             {"info", importInfo->ToString()},
@@ -1981,38 +1984,21 @@ private:
             {"success", msg.Success},
         );
 
-        if (!Self->Imports.contains(msg.ImportId)) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown id",
-                {"id", msg.ImportId},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+        auto it = Self->Imports.find(msg.ImportId);
+        if (it == Self->Imports.end() || it->second->State != EState::Waiting
+                || msg.ItemIdx >= it->second->Items.size()) {
             return;
         }
 
-        TImportInfo::TPtr importInfo = Self->Imports.at(msg.ImportId);
-        if (msg.ItemIdx >= importInfo->Items.size()) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown item",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
-            return;
-        }
-
-        NIceDb::TNiceDb db(txc.DB);
-
+        TImportInfo::TPtr importInfo = it->second;
         auto& item = importInfo->Items.at(msg.ItemIdx);
+        if (item.State != EState::GetScheme || !item.SchemeGetter || item.SchemeGetter != SchemeResult->Sender) {
+            return;
+        }
+
         Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
 
-        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
-            // A late getter reply must not resurrect a finished import
-            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult dropped, import is finished",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-            );
-            return;
-        }
-
+        NIceDb::TNiceDb db(txc.DB);
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
         }
@@ -2141,10 +2127,11 @@ private:
             }
         }
 
+        const bool isTable = item.Table.Defined();
         if (!IsCreatedByQuery(item)) {
             if (item.SysView) {
                 ProcessSysViewRestore(txc, importInfo, msg.ItemIdx, ctx);
-            } else {
+            } else if (!isTable) {
                 AllocateTxId(*importInfo, msg.ItemIdx);
             }
         }
@@ -2167,8 +2154,10 @@ private:
             // duplicate impl-table items (and their persisted schemes) on re-runs
             materializedIndexes.clear();
         }
-        item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
-        importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
+        const size_t childCount = item.ChildItems.size();
+        const size_t itemCount = importInfo->Items.size();
+        item.ChildItems.reserve(childCount + materializedIndexes.size());
+        importInfo->Items.reserve(itemCount + materializedIndexes.size());
 
         for (auto& [indexMetadata, scheme, metadata, checksumIssue] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
@@ -2197,6 +2186,22 @@ private:
         }
 
         Self->PersistImportState(db, *importInfo);
+
+        if (isTable) {
+            // Check the whole scheme-ready commit, including the materialized index items.
+            const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+            const ui64 redoBytes = txc.DB.GetCommitRedoBytes();
+            if (redoBytes >= limitBytes) {
+                txc.DB.RollbackChanges();
+                importInfo->Items.resize(itemCount);
+                importInfo->Items.at(msg.ItemIdx).RollbackScheme(childCount);
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    TStringBuilder() << "Table backup exceeds the SchemeShard commit redo budget: "
+                        << redoBytes << " bytes, limit " << limitBytes << " bytes",
+                    "table backup is too large");
+            }
+            AllocateTxId(*importInfo, msg.ItemIdx);
+        }
 
         SendNotificationsIfFinished(importInfo);
 

@@ -1,5 +1,7 @@
 items:
 - name: Справка по метрикам
   href: index.md
+- name: Детализированные метрики строковых таблиц
+  href: detailed-table-metrics.md
 - name: Дашборды Grafana 
   href: grafana-dashboards.md

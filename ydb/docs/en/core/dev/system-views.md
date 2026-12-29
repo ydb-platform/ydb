@@ -48,7 +48,7 @@ View structure:
 | `TxRejectedByOverload` | Number of transactions cancelled due to [high load](../troubleshooting/performance/queries/overloaded-errors.md). | `Uint64` | Cumulative |
 | `TxRejectedByOutOfStorage` | Number of transactions cancelled due to insufficient storage space. | `Uint64` | Cumulative |
 | `TxCompleteLag` | Transaction execution delay (how far transactions lag behind the scheduled time). | `Interval` | Instantaneous |
-| `LastTtlRunTime` | Last start time of partition cleanup by TTL | `Timestamp` | Instant |
+| `LastTtlRunTime` | Time when YDB last processed a final response to a TTL cleanup request, including an error response. Available only for the partition leader (`FollowerId = 0`). If the connection drops before the response arrives, the timestamp can remain unchanged. After a [SchemeShard](../concepts/glossary.md#scheme-shard) restart, the field can be `NULL` until the next response. | `Timestamp` | Instant |
 | `LastTtlRowsProcessed` | Number of partition rows checked during the last TTL cleanup | `Uint64` | Instant |
 | `LastTtlRowsErased` | Number of partition rows deleted during the last TTL cleanup | `Uint64` | Instant |
 | `LocksAcquired` | Number of acquired [locks](../contributor/datashard-locks-and-change-visibility.md). | `Uint64` | Cumulative |

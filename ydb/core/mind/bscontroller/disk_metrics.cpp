@@ -1,11 +1,7 @@
 #include "impl.h"
 
-#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
-
 #include <util/generic/algorithm.h>
 #include <util/generic/ylimits.h>
-
-#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_CONTROLLER
 
@@ -17,48 +13,6 @@ void TStoragePoolStat::UpdateAvailableSize(const TBoxStoragePoolId& id, i64 incr
     }
 }
 
-static ui64 GetLightYellowLimitBytes(const NKikimrBlobStorage::TVDiskMetrics& metrics) {
-    if (metrics.HasLightYellowLimitBytes()) {
-        return metrics.GetLightYellowLimitBytes();
-    }
-
-    // Legacy PDisks report 100 * used / LightYellow limit. Free space is clamped
-    // to zero after a quota reduction, so used + free is only an upper bound.
-    const ui64 allocated = metrics.GetAllocatedSize();
-    const double usage = metrics.GetVDiskSlotUsage();
-    if (!metrics.HasAvailableSize() || !allocated || !std::isfinite(usage) || usage <= 0.0) {
-        return 0;
-    }
-    if (usage == 100.0) {
-        const ui64 quota = allocated + metrics.GetAvailableSize();
-        if (quota <= allocated) {
-            return 0;
-        }
-        // Legacy PDisks also report 100% for a zero limit. TQuotaRecord::ForceHardLimit
-        // reaches zero at 8 chunks with ordinary reserves or 20 with tight floors.
-        // Count zero only if either quota fits the sample with a valid physical chunk size.
-        for (const ui32 quotaChunks : {8u, 20u}) {
-            if (quota % quotaChunks != 0) {
-                continue;
-            }
-            const ui64 chunkSize = quota / quotaChunks;
-            if (chunkSize > Max<ui32>() || chunkSize % NPDisk::ChunkSizeAlignment != 0) {
-                continue;
-            }
-            if (allocated % chunkSize == 0) {
-                return 0;
-            }
-        }
-        return allocated;
-    }
-    const double limit = std::round(100.0 * static_cast<double>(allocated) / usage);
-    const double upperBound = static_cast<double>(allocated) + static_cast<double>(metrics.GetAvailableSize());
-    if (limit >= upperBound || limit > MaxFloor<ui64>()) {
-        return 0;
-    }
-    return static_cast<ui64>(limit);
-}
-
 i64 TBlobStorageController::TGroupInfo::CalculatePoolAvailableSize() const {
     if (VDisksInGroup.empty()) {
         return 0;
@@ -66,7 +20,7 @@ i64 TBlobStorageController::TGroupInfo::CalculatePoolAvailableSize() const {
 
     ui64 minLimit = Max<ui64>();
     for (const TVSlotInfo* slot : VDisksInGroup) {
-        minLimit = Min(minLimit, GetLightYellowLimitBytes(slot->Metrics));
+        minLimit = Min(minLimit, slot->Metrics.GetLightYellowLimitBytes());
     }
     const size_t count = VDisksInGroup.size();
     if (minLimit > static_cast<ui64>(Max<i64>()) / count) {
@@ -192,19 +146,15 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
 
             // process persistent metrics
             NKikimrBlobStorage::TVDiskMetrics newMetrics(slot->PersistedMetrics);
-            // A complete size sample replaces both sources of the limit. Don't mix
-            // its allocation with an older usage percentage or explicit limit.
-            if (m.HasAllocatedSize() && m.HasAvailableSize()) {
+            // A full size report from an older PDisk invalidates the previous limit.
+            // Partial status updates leave it unchanged.
+            if (m.HasAllocatedSize() && m.HasAvailableSize() && !m.HasLightYellowLimitBytes()) {
                 newMetrics.ClearLightYellowLimitBytes();
                 slot->Metrics.ClearLightYellowLimitBytes();
-                newMetrics.ClearVDiskSlotUsage();
-                slot->Metrics.ClearVDiskSlotUsage();
             }
             newMetrics.MergeFrom(m);
             newMetrics.DiscardUnknownFields();
-            // A quota change can fall below the normal usage persistence threshold.
-            if (CompareMetrics(slot->PersistedMetrics, newMetrics, slot->MetricsCommitted) ||
-                    GetLightYellowLimitBytes(slot->PersistedMetrics) != GetLightYellowLimitBytes(newMetrics)) {
+            if (CompareMetrics(slot->PersistedMetrics, newMetrics, slot->MetricsCommitted)) {
                 newMetrics.Swap(&slot->PersistedMetrics);
                 slot->MetricsCommitted = true;
                 vslotIds.push_back(slot->VSlotId);

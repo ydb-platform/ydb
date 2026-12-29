@@ -942,7 +942,7 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
                 if (slot.GetGroupId() == firstGroup) {
                     metrics->SetLightYellowLimitBytes(85 - node);
                 } else {
-                    metrics->SetVDiskSlotUsage(100.0 * (20.0 / (84 + node)));
+                    metrics->SetLightYellowLimitBytes(84 + node);
                 }
             }
             env.Runtime->SendToPipe(pipe, sender, report.release(), node);
@@ -969,7 +969,7 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:2", "target"), firstSize);
     }
 
-    Y_UNIT_TEST(LegacyStoragePoolAvailableSizeAfterQuotaReduction) {
+    Y_UNIT_TEST(StoragePoolAvailableSizeReportUpdates) {
         TEnv env;
         env.Register(env.Owner);
         constexpr ui64 chunkSize = 128ULL << 20;
@@ -999,64 +999,20 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         UNIT_ASSERT_VALUES_EQUAL(report(status), 227 * chunkSize);
         UNIT_ASSERT_VALUES_EQUAL(reboot(), 227 * chunkSize);
 
-        // A legacy PDisk still owns 194 chunks after the quota shrinks to 97.
-        sample.ClearLightYellowLimitBytes();
+        // A limit change alone must be persisted even when usage barely changes.
         sample.SetAvailableSize(0);
-        sample.SetVDiskRawUsage(200.0);
-        sample.SetVDiskSlotUsage(100.0 * (194.0 / 81.0));
-        UNIT_ASSERT_VALUES_EQUAL(report(sample), 81 * chunkSize);
-        UNIT_ASSERT_VALUES_EQUAL(reboot(), 81 * chunkSize);
-
-        // Both usage percentages change by less than one point with no free space.
-        sample.SetVDiskRawUsage(100.0);
+        sample.SetLightYellowLimitBytes(168 * chunkSize);
         sample.SetVDiskSlotUsage(100.0 * (194.0 / 168.0));
         UNIT_ASSERT_VALUES_EQUAL(report(sample), 168 * chunkSize);
-        sample.SetVDiskRawUsage(100.0 * (194.0 / 193.0));
+        sample.SetLightYellowLimitBytes(167 * chunkSize);
         sample.SetVDiskSlotUsage(100.0 * (194.0 / 167.0));
         UNIT_ASSERT_VALUES_EQUAL(report(sample), 167 * chunkSize);
         UNIT_ASSERT_VALUES_EQUAL(reboot(), 167 * chunkSize);
 
-        sample.ClearVDiskSlotUsage();
-        UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
-        UNIT_ASSERT_VALUES_EQUAL(reboot(), 0);
-
-        // Legacy PDisk reports 100% when the LightYellow limit is zero.
-        sample.SetVDiskRawUsage(100.0 * (194.0 / 8.0));
-        sample.SetVDiskSlotUsage(100.0);
-        UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
-
-        // Four chunks exactly reach LightYellow at a quota of twelve chunks.
-        sample.SetAllocatedSize(4 * chunkSize);
-        sample.SetAvailableSize(8 * chunkSize);
-        sample.SetVDiskRawUsage(100.0 * (4.0 / 12.0));
-        UNIT_ASSERT_VALUES_EQUAL(report(sample), 4 * chunkSize);
-        UNIT_ASSERT_VALUES_EQUAL(reboot(), 4 * chunkSize);
-
-        // Shrinking the quota to eight leaves free space but no LightYellow capacity.
-        sample.SetAvailableSize(4 * chunkSize);
-        sample.SetVDiskRawUsage(50.0);
-        UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
-        UNIT_ASSERT_VALUES_EQUAL(reboot(), 0);
-
-        // The same byte counts can also mean eight of sixteen half-sized chunks.
-        sample.SetLightYellowLimitBytes(4 * chunkSize);
-        UNIT_ASSERT_VALUES_EQUAL(report(sample), 4 * chunkSize);
-
-        // With tight space colors the zero limit occurs at twenty chunks.
+        // A complete legacy report supplies usage but no explicit capacity.
         sample.ClearLightYellowLimitBytes();
-        sample.SetAllocatedSize(7 * chunkSize);
-        sample.SetAvailableSize(13 * chunkSize);
-        sample.SetVDiskRawUsage(35.0);
         UNIT_ASSERT_VALUES_EQUAL(report(sample), 0);
-
-        // Two of ten 130 MiB chunks reach LightYellow. A zero limit at twenty
-        // chunks would require 65 MiB chunks, which PDisk cannot format.
-        constexpr ui64 physicalChunkSize = 130ULL << 20;
-        sample.SetAllocatedSize(2 * physicalChunkSize);
-        sample.SetAvailableSize(8 * physicalChunkSize);
-        sample.SetVDiskRawUsage(20.0);
-        UNIT_ASSERT_VALUES_EQUAL(report(sample), 2 * physicalChunkSize);
-        UNIT_ASSERT_VALUES_EQUAL(reboot(), 2 * physicalChunkSize);
+        UNIT_ASSERT_VALUES_EQUAL(reboot(), 0);
     }
 
     Y_UNIT_TEST(MetricsAfterReassignment) {

@@ -39,23 +39,15 @@ namespace NKikimr::NBsController::NBridgeStorage {
         return result;
     }
 
-    void TCopyRateEstimate::RecordProgress(TMonotonic now, ui64 copied) {
-        if (!FirstBytes) {
-            First = now;
-            FirstBytes = copied;
-        }
-        Last = now;
+    void TNodeCopyWindow::Include(TMonotonic firstCopy, TMonotonic oldestSample) {
+        Since = Min(Since, Max(firstCopy, oldestSample));
     }
 
-    ui64 TCopyRateEstimate::GetRate(TMonotonic now, ui64 copied, ui64 windowRate, TDuration window) const {
-        if (!FirstBytes || !windowRate || copied <= FirstBytes) {
+    ui64 TNodeCopyWindow::GetRate(TMonotonic now, ui64 bytesSinceFirstCopy, ui64 bytesSinceOldestSample) const {
+        if (Since >= now || now - Since < TDuration::Seconds(1)) {
             return 0;
         }
-        if (now >= First + window) {
-            return windowRate;
-        }
-        const auto elapsed = Last - First;
-        return elapsed >= TDuration::Seconds(1) ? static_cast<ui64>((copied - FirstBytes) / elapsed.SecondsFloat()) : 0;
+        return static_cast<ui64>(Min(bytesSinceFirstCopy, bytesSinceOldestSample) / (now - Since).SecondsFloat());
     }
 
     void TCounts::Count(ECopyState state) {
@@ -503,15 +495,10 @@ namespace NKikimr::NBsController {
                 return;
             }
             const auto& [nodeId, worker] = *it->second.NodeIds.begin();
-            if (worker.ProgressStage != copy.Part->GetStage() || worker.ProgressRound != copy.Part->GetBecameUnsyncedGeneration()) {
-                return;
-            }
-            const auto& baseline = worker.ProgressBaseline;
-            const ui64 rate = baseline.CopyRate.GetRate(now, baseline.BytesCopied, it->second.CopyRate, BridgeSyncRateWindow);
-            if (rate) {
-                auto& node = (*estimate.mutable_nodes())[nodeId];
-                node.set_remaining_bytes(node.remaining_bytes() + bytes);
-                node.set_bytes_per_second(node.bytes_per_second() + rate);
+            auto& node = (*estimate.mutable_nodes())[nodeId];
+            node.set_remaining_bytes(node.remaining_bytes() + bytes);
+            if (worker.ProgressStage == copy.Part->GetStage() && worker.ProgressRound == copy.Part->GetBecameUnsyncedGeneration()) {
+                node.set_bytes_per_second(node.bytes_per_second() + worker.ProgressBaseline.EstimatedRate);
             }
         };
         auto resolveOrdinaryPlacement = [&](const TGroupInfo& group, const NBridgeStorage::TGroupContext& context,

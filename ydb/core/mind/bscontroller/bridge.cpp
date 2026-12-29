@@ -1489,6 +1489,7 @@ void TBlobStorageController::UpdateBridgeSyncCopyProgress(TSyncerState& syncerSt
 
 void TBlobStorageController::UpdateBridgeSyncCopyRates() {
     const TMonotonic now = TActivationContext::Monotonic();
+    THashMap<TNodeId, NBridgeStorage::TNodeCopyWindow> nodeWindows;
     for (auto& [targetGroupId, syncerState] : TargetGroupToSyncerState) {
         auto& samples = syncerState.CopiedSamples;
         samples.emplace_back(now, syncerState.CopiedTotal);
@@ -1504,6 +1505,15 @@ void TBlobStorageController::UpdateBridgeSyncCopyRates() {
             syncerState.CopyRate = rate;
             SysViewChangedGroups.insert(targetGroupId);
         }
+        for (const auto& [nodeId, worker] : syncerState.NodeIds) {
+            nodeWindows[nodeId].Include(worker.ProgressBaseline.FirstCopyAt, since);
+        }
+    }
+
+    for (const auto& [nodeId, state] : NodeToSyncerState) {
+        auto& baseline = state->NodeIds.at(nodeId).ProgressBaseline;
+        const ui64 windowBytes = state->CopiedTotal - std::get<1>(state->CopiedSamples.front());
+        baseline.EstimatedRate = nodeWindows.at(nodeId).GetRate(now, baseline.BytesCopied - baseline.FirstBytesCopied, windowBytes);
     }
 }
 
@@ -1709,8 +1719,9 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             observe(syncer.HasBlobsDone(), 2, baseline.BlobsDone, progress.BlobsDone);
             observe(syncer.HasBytesCopied(), 4, baseline.BytesCopied, progress.BytesCopied);
             observe(syncer.HasScannedItems(), 8, baseline.ScannedItems, progress.ScannedItems);
-            if (baseline.BytesCopied > previousBytesCopied) {
-                baseline.CopyRate.RecordProgress(TActivationContext::Monotonic(), baseline.BytesCopied);
+            if (!previousBytesCopied && baseline.BytesCopied) {
+                baseline.FirstCopyAt = TActivationContext::Monotonic();
+                baseline.FirstBytesCopied = baseline.BytesCopied;
             }
             // First reports establish baselines, and replays preserve high-water marks.
             perNodeInfo.ProgressBaselineFields |= reportedFields;

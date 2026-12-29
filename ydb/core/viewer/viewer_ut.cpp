@@ -1626,6 +1626,13 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const auto sharedNode = TBridgeStorageSnapshot(state).Resolve({"b"});
         UNIT_ASSERT(sharedNode);
         UNIT_ASSERT_VALUES_EQUAL(sharedNode->SecondsLeft.value(), 15);
+
+        add(30, "c", "pile1", 1, 1000, 100);
+        add(30, "c", "pile2", 1, 9000, 0);
+        add(30, "c", "pile3", 2, 1000, 900);
+        const auto assigned = TBridgeStorageSnapshot(state).Resolve({"c"});
+        UNIT_ASSERT(assigned);
+        UNIT_ASSERT_VALUES_EQUAL(assigned->SecondsLeft.value(), 100);
     }
 
     Y_UNIT_TEST(TenantInfoBridgeStorage) {

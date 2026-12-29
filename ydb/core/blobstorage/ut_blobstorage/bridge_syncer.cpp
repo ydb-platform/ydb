@@ -2440,7 +2440,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
             UNIT_ASSERT(info.HasBridgeSyncLastProgressTimestamp());
             return info.GetBridgeSyncLastProgressTimestamp();
         };
-        auto checkEstimate = [&](ui64 remainingMiB, ui64 estimatedMiB) {
+        auto checkEstimate = [&](ui64 remainingMiB, ui64 estimatedMiB, bool complete = false) {
             NKikimrBridge::TStorageQuery query;
             query.SetView(NKikimrBridge::TStorageQuery::DATABASES);
             query.SetGroupByStoragePool(true);
@@ -2451,11 +2451,18 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
             UNIT_ASSERT_C(result.GetStatus() == Ydb::StatusIds::SUCCESS, result.ShortDebugString());
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetDatabases().databases_size(), 1, result.ShortDebugString());
             const auto& row = result.GetDatabases().databases(0);
-            UNIT_ASSERT(row.has_remaining_bytes_complete() && !row.remaining_bytes_complete());
+            UNIT_ASSERT(row.has_remaining_bytes_complete());
+            UNIT_ASSERT_VALUES_EQUAL(row.remaining_bytes_complete(), complete);
             UNIT_ASSERT_VALUES_EQUAL(row.remaining_bytes(), remainingMiB << 20);
             UNIT_ASSERT(row.has_copy_estimate());
             UNIT_ASSERT_VALUES_EQUAL(row.copy_estimate().remaining_bytes(), estimatedMiB << 20);
+            const auto& nodes = row.copy_estimate().nodes();
+            UNIT_ASSERT_VALUES_EQUAL(nodes.size(), 1);
+            const auto node = nodes.find(assignedNodeId);
+            UNIT_ASSERT(node != nodes.end());
+            UNIT_ASSERT_VALUES_EQUAL(node->second.remaining_bytes(), estimatedMiB << 20);
         };
+        checkEstimate(100, 100, true);
         sendProgress(true);
         const ui64 baselineProgress = lastProgress();
         sendProgress(true, 80);

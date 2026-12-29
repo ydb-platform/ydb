@@ -787,6 +787,10 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         UNIT_ASSERT_VALUES_EQUAL(scannedDatabase.remaining_bytes(), expected);
         UNIT_ASSERT_VALUES_EQUAL(scannedDatabase.copy_estimate().remaining_bytes(), expected);
         UNIT_ASSERT_VALUES_EQUAL(scannedDatabase.copy_bytes_per_second(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(scannedDatabase.copy_estimate().nodes_size(), 1);
+        const auto& assigned = scannedDatabase.copy_estimate().nodes().begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(assigned.remaining_bytes(), expected);
+        UNIT_ASSERT_VALUES_EQUAL(assigned.bytes_per_second(), 0);
         UNIT_ASSERT(scanned.HasBridgeSyncLastProgressTimestamp());
         const ui64 scanProgress = scanned.GetBridgeSyncLastProgressTimestamp();
         UNIT_ASSERT_GT(scanProgress, stageProgress);
@@ -813,6 +817,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             releaseOne(put);
             env.Sim(TDuration::Seconds(11));
         }
+        env.Sim(TDuration::Seconds(5)); // BSC samples rates every 5 s
         const auto copying = databaseMetrics();
         UNIT_ASSERT_VALUES_EQUAL(copying.copy_estimate().nodes_size(), 1);
         const auto& node = copying.copy_estimate().nodes().begin()->second;

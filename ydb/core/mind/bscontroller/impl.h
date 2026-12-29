@@ -2509,7 +2509,9 @@ private:
                 ui64 BlobsDone = 0;
                 ui64 BytesCopied = 0;
                 ui64 ScannedItems = 0;
-                NBridgeStorage::TCopyRateEstimate CopyRate;
+                TMonotonic FirstCopyAt = TMonotonic::Max();
+                ui64 FirstBytesCopied = 0;
+                ui64 EstimatedRate = 0;
             };
             TGroupId SourceGroupId;
             TSyncerProgress Progress;

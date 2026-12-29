@@ -81,9 +81,10 @@ JSON indexes are automatically maintained when data is modified and are updated 
 
 Batch operations (`BATCH UPDATE` and `BATCH DELETE`) are not supported for tables with JSON indexes. When attempting to execute such a query on a table for which a JSON index has been created, the query will be rejected, a corresponding error will be returned to the application, and the data will remain unchanged.
 
-Bulk data loading via `BulkUpsert` fails for tables with JSON indexes.
+Additionally, tables with JSON indexes do not support:
 
-Automatic row deletion by [TTL](../concepts/ttl.md) is experimental for tables with JSON indexes. It requires the [`enable_fulltext_index_ttl`](../reference/configuration/feature_flags.md#experimental) flag to be enabled. If the flag is disabled or unavailable in your version of {{ ydb-short-name }}, `CREATE TABLE` and `ALTER TABLE` reject attempts to combine a TTL policy with a JSON index.
+* bulk data loading via a `BulkUpsert` call — the requested operation will be rejected with a corresponding error message;
+* automatic deletion of rows by [TTL](../concepts/ttl.md) if the [`enable_fulltext_index_ttl`](../reference/configuration/feature_flags.md#experimental) flag is disabled or unavailable. In this case, `CREATE TABLE` and `ALTER TABLE` reject attempts to combine a TTL policy with a JSON index. When the flag is enabled, TTL support is experimental.
 
 ## Supported predicates {#predicates}
 

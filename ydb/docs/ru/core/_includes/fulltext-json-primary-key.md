@@ -6,6 +6,4 @@
 {% include [experimental-feature-warning-body](experimental-feature-warning-body.md) %}
 
 {% endnote %}
-{% else %}
-По умолчанию индекс можно создать на таблице с любым [первичным ключом](../concepts/glossary.md#primary-key), в том числе составным.
 {% endif %}

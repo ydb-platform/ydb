@@ -2,10 +2,6 @@
 
 The `table_service_config` section contains configuration parameters for the table service, including spilling settings.
 
-## enable_hybrid_search {#enable-hybrid-search}
-
-Setting this flag to `true` enables [hybrid search](../../dev/hybrid-search.md). When the flag is set to `false`, queries that use [`HybridRank`](../../yql/reference/syntax/select/hybrid_search.md) fail.
-
 ## resource_manager {#resource-manager}
 
 The `resource_manager` subsection specifies resource management parameters for the table service.

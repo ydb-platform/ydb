@@ -6,6 +6,8 @@
 #include <ydb/core/scheme/scheme_types_defs.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 #include <ydb/core/tablet_flat/flat_dbase_apply.h>
+#include <ydb/core/tablet_flat/tablet_flat_executor.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -644,6 +646,45 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         UNIT_ASSERT(!reported.empty());
         UNIT_ASSERT_VALUES_EQUAL(reported.back().TablePath, "/Root/table-1-moved");
         UNIT_ASSERT_UNEQUAL(reported.back().TableId, prevTableId);
+    }
+
+    Y_UNIT_TEST(TestPeriodicTasksResumeAfterInactiveExecutor) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false)
+            .SetEnableDataShardDetailedMetrics(true);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", 1);
+        const ui64 shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+
+        const auto actorId = ResolveTablet(runtime, shard);
+        const auto* tablet = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::ITablet*>(runtime.FindActor(actorId));
+        UNIT_ASSERT(tablet);
+        const auto* executor = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::IExecutor*>(
+            runtime.FindActor(tablet->ExecutorID()));
+        UNIT_ASSERT(executor);
+
+        bool reported = false;
+        const auto observer = runtime.AddObserver<TEvTabletCounters::TEvTabletSetTableInfo>([&](const auto& ev) {
+            reported |= ev->Sender == actorId && ev->Get()->TabletID == shard;
+        });
+        runtime.WaitFor("periodic shard report", [&] { return reported; }, TDuration::Seconds(10));
+
+        // Simulate an executor boot overlapping the next periodic tick.
+        auto& stats = const_cast<NTabletFlatExecutor::TExecutorStats&>(executor->GetStats());
+        UNIT_ASSERT(stats.IsActive);
+        reported = false;
+        stats.IsActive = false;
+        SimulateSleep(server, TDuration::Seconds(6));
+        stats.IsActive = true;
+        UNIT_ASSERT(!reported);
+        SimulateSleep(server, TDuration::Seconds(6));
+        UNIT_ASSERT_C(reported, "Expected periodic shard reporting to resume after executor reactivation");
     }
 
     Y_UNIT_TEST(TestSetTableInfoNotSentWithoutFeatureFlag) {

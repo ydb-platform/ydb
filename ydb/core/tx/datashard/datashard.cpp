@@ -4320,8 +4320,10 @@ void TDataShard::SchedulePeriodicWakeup() {
 void TDataShard::DoPeriodicTasks(TEvPrivate::TEvPeriodicWakeup::TPtr&, const TActorContext &ctx) {
     Y_ENSURE(PeriodicWakeupPending, "Unexpected TEvPeriodicWakeup message");
     PeriodicWakeupPending = false;
-    if (Executor()->GetStats().IsActive) {
+    if (Executor() && Executor()->GetStats().IsActive) {
         DoPeriodicTasks(ctx);
+    } else {
+        SchedulePeriodicWakeup();
     }
 }
 

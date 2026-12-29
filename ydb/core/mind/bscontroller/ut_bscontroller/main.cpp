@@ -920,9 +920,9 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         UNIT_ASSERT_VALUES_EQUAL(base.GroupSize(), 2);
         const ui32 firstGroup = base.GetGroup(0).GetGroupId();
 
-        // Each block-4-2 group has one VDisk per node. Only the last report completes both groups.
+        // Each block-4-2 group has one VDisk per node. Only positive limits constrain the minimum.
+        UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "source"), 0);
         for (ui32 node = 0; node < env.NodeCount; ++node) {
-            UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "source"), 0);
             const TActorId sender = env.Runtime->AllocateEdgeActor(node);
             const TActorId pipe = env.Runtime->ConnectToPipe(env.TabletId, sender, node, GetPipeConfigWithRetries());
             env.Runtime->SendToPipe(pipe, sender, new TEvBlobStorage::TEvControllerRegisterNode(sender.NodeId(),
@@ -941,12 +941,15 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
                 metrics->SetAvailableSize(81 + node);
                 if (slot.GetGroupId() == firstGroup) {
                     metrics->SetLightYellowLimitBytes(85 - node);
-                } else {
-                    metrics->SetLightYellowLimitBytes(84 + node);
+                } else if (node == 0) {
+                    metrics->SetLightYellowLimitBytes(84);
+                } else if (node == 1) {
+                    metrics->SetLightYellowLimitBytes(0);
                 }
             }
             env.Runtime->SendToPipe(pipe, sender, report.release(), node);
             FetchBaseConfig(&env);
+            UNIT_ASSERT_VALUES_EQUAL(PoolAvailableSize(env, "1:1", "source"), (85 - node + 84) * 8);
         }
         constexpr i64 firstSize = 78 * 8;
         constexpr i64 secondSize = 84 * 8;

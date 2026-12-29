@@ -18,9 +18,13 @@ i64 TBlobStorageController::TGroupInfo::CalculatePoolAvailableSize() const {
         return 0;
     }
 
-    ui64 minLimit = Max<ui64>();
+    // Unknown or zero limits do not constrain the estimate, but every slot counts towards group size.
+    ui64 minLimit = 0;
     for (const TVSlotInfo* slot : VDisksInGroup) {
-        minLimit = Min(minLimit, slot->Metrics.GetLightYellowLimitBytes());
+        const ui64 limit = slot->Metrics.GetLightYellowLimitBytes();
+        if (limit && (!minLimit || limit < minLimit)) {
+            minLimit = limit;
+        }
     }
     const size_t count = VDisksInGroup.size();
     if (minLimit > static_cast<ui64>(Max<i64>()) / count) {

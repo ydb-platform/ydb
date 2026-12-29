@@ -288,7 +288,10 @@ class TestDefaultColumns(RestartToAnotherVersionFixture):
 
     def clear_table(self):
         with ydb.QuerySessionPool(self.driver) as session_pool:
-            session_pool.execute_with_retries(f"DELETE FROM `{self.table_name}`")
+            session_pool.execute_with_retries(
+                f"DELETE FROM `{self.table_name}`",
+                retry_settings=ydb.RetrySettings(idempotent=True),
+            )
 
     def check_columns_are_null(self):
         last_partition_num = 2 ** 64 - self.rows_per_partition - 1

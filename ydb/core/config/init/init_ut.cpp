@@ -236,6 +236,67 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 
 } // namespace
 
+Y_UNIT_TEST_SUITE(IamDelegationConfig) {
+    Y_UNIT_TEST(BootstrapConfigFillsMissingIamSettingsFromReplication) {
+        auto proto = CreateConfigFile(R"(
+            DomainsConfig { Domain { DomainId: 1 Name: "Root" } }
+            ChannelProfileConfig {}
+            AuthConfig { TokenManager { IamDelegation {
+                ServiceControlEndpoint: "control:443"
+                ServiceId: "explicit-service"
+                SystemTokenName: "system-token"
+            } } }
+            ReplicationConfig { IamServiceControl {
+                Endpoint: "mint:443"
+                ServiceId: "replication-service"
+                MicroserviceId: "replication-microservice"
+                ResourceType: "resource-manager.cloud"
+                EnableSsl: false
+            } }
+        )");
+        const auto config = TransformConfig({"server", "--node", "1", proto.Name()}, GetEnvMock());
+        const auto& iam = config.GetAuthConfig().GetTokenManager().GetIamDelegation();
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceId(), "explicit-service");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetMicroserviceId(), "replication-microservice");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetResourceType(), "resource-manager.cloud");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetTokenServiceEndpoint(), "mint:443");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceControlEndpoint(), "control:443");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetSystemTokenName(), "system-token");
+        UNIT_ASSERT(iam.GetEnableSsl());
+        UNIT_ASSERT(!config.HasReplicationConfig());
+    }
+
+    Y_UNIT_TEST(BootstrapIamFallbackRespectsEffectiveReplicationSettings) {
+        auto proto = CreateConfigFile(R"(
+            ReplicationConfig { IamServiceControl { ServiceId: "bootstrap-service" } }
+        )");
+        const auto configure = [&](const TString& replication) {
+            auto yaml = CreateConfigFile(TStringBuilder() << R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  hosts: [{host: localhost}]
+  host_configs: [{nvme: [/dev/disk1]}]
+  auth_config:
+    token_manager:
+      iam_delegation: {microservice_id: explicit-microservice}
+  replication_config:
+    retention_period_seconds: 42
+)" << replication);
+            return TransformConfig({"server", "--node", "1", "--yaml-config", yaml.Name(), proto.Name()}, GetEnvMock());
+        };
+
+        const auto unrelated = configure("");
+        const auto& iam = unrelated.GetAuthConfig().GetTokenManager().GetIamDelegation();
+        UNIT_ASSERT_VALUES_EQUAL(unrelated.GetReplicationConfig().GetRetentionPeriodSeconds(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceId(), "bootstrap-service");
+        UNIT_ASSERT_VALUES_EQUAL(iam.GetMicroserviceId(), "explicit-microservice");
+
+        const auto effective = configure("    iam_service_control: {service_id: effective-service}\n");
+        UNIT_ASSERT_VALUES_EQUAL(effective.GetReplicationConfig().GetIamServiceControl().GetServiceId(), "effective-service");
+        UNIT_ASSERT(!effective.GetAuthConfig().GetTokenManager().GetIamDelegation().HasServiceId());
+    }
+}
+
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
     Y_UNIT_TEST(StartupWithLegacyPDiskSchedulerWeight) {
         TTempDir dir;

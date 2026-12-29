@@ -171,6 +171,16 @@ message TAccountLockout {
     optional string AttemptResetDuration = 2 [default = "1h"];
 }
 
+message TIamDelegationConfig {
+    optional string TokenServiceEndpoint = 1;
+    optional string ServiceControlEndpoint = 2;
+    optional string ServiceId = 3;
+    optional string MicroserviceId = 4;
+    optional string ResourceType = 5;
+    optional bool EnableSsl = 6 [default = true];
+    optional string SystemTokenName = 7;
+}
+
 message TTokenManager {
     message TTokenProviderSettings {
         optional string SuccessRefreshPeriod = 1 [default = "1h"];
@@ -208,6 +218,7 @@ message TTokenManager {
     optional string RefreshCheckPeriod = 2 [default = "1s"];
     optional TVmMetadataProvider VmMetadataProvider = 3;
     optional TTokenAgentProvider TokenAgentProvider = 4;
+    optional TIamDelegationConfig IamDelegation = 5;
 }
 
 message TExternalIdpConfig {

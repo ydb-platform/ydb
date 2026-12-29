@@ -31,7 +31,7 @@ View command help:
 || `--pile <name>` | Show only the specified pile. An empty name is valid. ||
 || `--database-path <path>` | Only for `databases` and `groups`: select a database by its absolute path. A serverless database path selects its shared storage. ||
 || `--not-synced` | Only for `databases` and `groups`: show only incomplete required synchronization, including unknown states. ||
-|| `--mode <mode>` | Only for `databases`: filter by the mode of all database pools: `bridged`, `ordinary`, or `mixed`. ||
+|| `--mode <mode>` | Only for `databases`: filter by the mode of all database pools: `bridged`, `non-bridged`, or `mixed`. ||
 || `--pool <name>` | Only for `groups`: select a uniquely named storage pool. Mutually exclusive with `--database-path` and `--pool-id`. ||
 || `--pool-id <box:pool>` | Only for `groups`: select a storage pool by its `BOX:POOL` IDs. Mutually exclusive with `--database-path` and `--pool`. ||
 |#
@@ -40,7 +40,7 @@ View command help:
 
 ### piles {#piles}
 
-The state of each pile, conversion or rollback progress, and pending pile operations. This is the default view. With `--detailed`, it also shows a database synchronization summary by pile.
+The state of each pile, conversion or rollback progress, and pending pile operations. This is the default view. Use `--detailed` for additional synchronization counters by pile.
 
 ### databases {#databases}
 
@@ -58,20 +58,11 @@ List piles in human-readable format:
 {{ ydb-cli }} admin cluster bridge list
 ```
 
-```text
-Pile pile-a: PRIMARY
-Pile pile-b: SYNCHRONIZED
-Generation: 4
-```
+The table shows each pile's name and state (`Pile`, `PileState`), its type (`PileType`), and the number of synchronized databases out of those requiring synchronization (`DatabasesSync`). During provisioning or removal, `CurrentOperation` shows `provision-pile` or `destroy-pile`. The `LastError` column shows the error from the last attempt. Wait for a dash in `CurrentOperation` and a pile state of `DISCONNECTED` after provisioning or `NOT_PROVISIONED` after removal.
 
-During conversion, the output also contains `Conversion from non-bridged cluster is in progress, piles can't be added yet`. During [rollback to ordinary mode](rollback.md), it contains `Rollback: storage in progress`; after storage rollback completes, it reports `Bridge configuration still in use` until the nodes are restarted without `bridge_config`. During pile provisioning or removal, it contains the pending operation and, after a failed attempt, its error:
+The generation appears below the table, for example `Generation: 4`. While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, do not change the pile list. During [rollback](rollback.md), the output includes `Rollback: storage in progress` and, if an attempt fails, `Rollback last error (being retried): <error>`.
 
-```text
-Pending operation on pile pile-b: ADD
-Last attempt has failed (being retried): <error>
-```
-
-Output state in JSON format:
+Example JSON output with the synchronization summary omitted:
 
 ```bash
 {{ ydb-cli }} admin cluster bridge list --format json
@@ -83,29 +74,31 @@ Output state in JSON format:
   "piles": [
     {
       "pile_name": "pile-a",
-      "state": "PRIMARY"
+      "state": "PRIMARY",
+      "type": "REGULAR"
     },
     {
       "pile_name": "pile-b",
-      "state": "SYNCHRONIZED"
+      "state": "SYNCHRONIZED",
+      "type": "REGULAR"
     }
   ],
   "conversion_in_progress": false
 }
 ```
 
-If a pile operation is pending, the JSON output additionally contains `pending_pile_operation` with `pile_name`, `kind`, and `error_reason` fields.
+If a pile operation is pending, the JSON output additionally contains `pending_pile_operation` with `pile_name`, `kind`, and `error_reason` fields. Possible values of `kind` are `provision-pile`, `destroy-pile`, and `rollback`.
 
-Output state in CSV format:
+Show pile states in CSV format. Use `pretty` or `json` output to check conversion and rollback progress.
 
 ```bash
 {{ ydb-cli }} admin cluster bridge list --format csv
 ```
 
 ```csv
-pile_name,state,generation
-pile-a,PRIMARY,4
-pile-b,SYNCHRONIZED,4
+Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation
+pile-a,PRIMARY,REGULAR,2/2,,,4
+pile-b,SYNCHRONIZED,REGULAR,2/2,,,4
 ```
 
 Show a detailed synchronization summary for database `/Root/db1` by pile:

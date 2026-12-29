@@ -31,7 +31,7 @@
 || `--pile <name>` | Показать только указанный pile. Допускается пустое имя. ||
 || `--database-path <path>` | Только для `databases` и `groups`: выбрать базу данных по абсолютному пути. Для serverless-базы данных выбирается её коммунальное хранилище. ||
 || `--not-synced` | Только для `databases` и `groups`: показать только незавершённую требуемую синхронизацию, включая неизвестные состояния. ||
-|| `--mode <mode>` | Только для `databases`: фильтр по режиму всех пулов базы данных: `bridged`, `ordinary` или `mixed`. ||
+|| `--mode <mode>` | Только для `databases`: фильтр по режиму всех пулов базы данных: `bridged`, `non-bridged` или `mixed`. ||
 || `--pool <name>` | Только для `groups`: выбрать пул хранения с уникальным именем. Несовместимо с `--database-path` и `--pool-id`. ||
 || `--pool-id <box:pool>` | Только для `groups`: выбрать пул хранения по идентификаторам `BOX:POOL`. Несовместимо с `--database-path` и `--pool`. ||
 |#
@@ -40,7 +40,7 @@
 
 ### piles {#piles}
 
-Состояние каждого pile, ход преобразования или отката и ожидающие операции с pile. Это представление используется по умолчанию. С `--detailed` дополнительно показывается сводка синхронизации баз данных по pile.
+Состояние каждого pile, ход преобразования или отката и ожидающие операции с pile. Это представление используется по умолчанию. С `--detailed` выводятся дополнительные счётчики синхронизации по pile.
 
 ### databases {#databases}
 
@@ -58,20 +58,11 @@
 {{ ydb-cli }} admin cluster bridge list
 ```
 
-```text
-Pile pile-a: PRIMARY
-Pile pile-b: SYNCHRONIZED
-Generation: 4
-```
+В таблице показаны имя и состояние pile (`Pile`, `PileState`), тип (`PileType`) и число синхронизированных баз данных из числа требующих синхронизации (`DatabasesSync`). Во время подготовки или удаления pile в столбце `CurrentOperation` указано `provision-pile` или `destroy-pile`. В `LastError` отображается ошибка последней попытки. Дождитесь, пока в `CurrentOperation` появится прочерк и состояние pile изменится на `DISCONNECTED` после подготовки или `NOT_PROVISIONED` после удаления.
 
-Во время преобразования вывод также содержит `Conversion from non-bridged cluster is in progress, piles can't be added yet`. Во время [отката в обычный режим](rollback.md) выводится `Rollback: storage in progress`, а после завершения отката хранилища — `Bridge configuration still in use`, пока узлы не перезапущены без `bridge_config`. Во время подготовки или удаления pile выводится выполняющаяся операция и, после неудачной попытки, её ошибка:
+Под таблицей выводится поколение конфигурации, например `Generation: 4`. Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, не меняйте список pile. Во время [отката](rollback.md) выводится `Rollback: storage in progress`, а при ошибке — `Rollback last error (being retried): <error>`.
 
-```text
-Pending operation on pile pile-b: ADD
-Last attempt has failed (being retried): <error>
-```
-
-Вывести состояние в формате JSON:
+Фрагмент вывода в формате JSON без сводки синхронизации:
 
 ```bash
 {{ ydb-cli }} admin cluster bridge list --format json
@@ -83,29 +74,31 @@ Last attempt has failed (being retried): <error>
   "piles": [
     {
       "pile_name": "pile-a",
-      "state": "PRIMARY"
+      "state": "PRIMARY",
+      "type": "REGULAR"
     },
     {
       "pile_name": "pile-b",
-      "state": "SYNCHRONIZED"
+      "state": "SYNCHRONIZED",
+      "type": "REGULAR"
     }
   ],
   "conversion_in_progress": false
 }
 ```
 
-Если операция с pile выполняется, вывод JSON дополнительно содержит `pending_pile_operation` с полями `pile_name`, `kind` и `error_reason`.
+Если операция с pile выполняется, вывод JSON дополнительно содержит `pending_pile_operation` с полями `pile_name`, `kind` и `error_reason`. Значения `kind` — `provision-pile`, `destroy-pile` и `rollback`.
 
-Вывести состояние в формате CSV:
+Вывести состояние pile в формате CSV. Для проверки хода преобразования и отката используйте формат `pretty` или `json`.
 
 ```bash
 {{ ydb-cli }} admin cluster bridge list --format csv
 ```
 
 ```csv
-pile_name,state,generation
-pile-a,PRIMARY,4
-pile-b,SYNCHRONIZED,4
+Pile,PileState,PileType,DatabasesSync,CurrentOperation,LastError,Generation
+pile-a,PRIMARY,REGULAR,2/2,,,4
+pile-b,SYNCHRONIZED,REGULAR,2/2,,,4
 ```
 
 Показать подробную сводку синхронизации базы данных `/Root/db1` по pile:

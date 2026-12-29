@@ -54,4 +54,6 @@
 
 ### Проверка результата {#verify}
 
-С помощью [list piles](list.md#piles) дождитесь завершения преобразования. Пока вывод содержит `Conversion from non-bridged cluster is in progress, piles can't be added yet`, список pile изменять нельзя. После завершения единственный pile отображается как `PRIMARY`. Для диагностики синхронизации отдельных баз данных используйте `admin cluster bridge list databases --not-synced`.
+С помощью [list piles](list.md#piles) дождитесь завершения преобразования. Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, список pile изменять нельзя. Для диагностики синхронизации отдельных баз данных используйте `admin cluster bridge list databases --not-synced`.
+
+Выполните `admin cluster bridge list piles --format json` и убедитесь, что команда завершилась успешно. После завершения преобразования поле `conversion_in_progress` равно `false`, а единственный pile находится в состоянии `PRIMARY`.

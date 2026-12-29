@@ -606,6 +606,14 @@ namespace NActors {
     }
 
     void TTestActorRuntimeBase::CleanupNodes() {
+        if (!UseRealThreads) {
+            // SetEventFilter serializes with TExecutorPoolStub::Send. Finish in-flight sends
+            // and drop later ones before they can look up actors in mailboxes being destroyed.
+            // Actor destructors may join sending threads, so keep cleanup outside the mutex.
+            SetEventFilter([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>&) {
+                return true;
+            });
+        }
         Nodes.clear();
     }
 

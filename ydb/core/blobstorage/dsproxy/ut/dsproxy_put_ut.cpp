@@ -917,6 +917,9 @@ Y_UNIT_TEST(MultiPutTimeStatsAfterPartialReply) {
     TEvBlobStorage::TEvPutResult::TPtr result = testState.GrabEventPtr<TEvBlobStorage::TEvPutResult>();
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, blobs[1].Id);
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back(TEvTimeStats::EventType);
+    runtime.DispatchEvents(options);
     UNIT_ASSERT_VALUES_EQUAL(statsEvents, 1);
 }
 

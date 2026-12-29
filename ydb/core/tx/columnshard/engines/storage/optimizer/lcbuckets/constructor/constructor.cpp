@@ -5,9 +5,43 @@
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/lcbuckets/planner/optimizer.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/lcbuckets/planner/selector/transparent.h>
 
+#include <util/string/builder.h>
+
+#include <set>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap::NStorageOptimizer::NLCBuckets {
+
+TConclusionStatus TOptimizerPlannerConstructor::Validate() const {
+    std::set<TString> selectorNames;
+    for (auto&& i : SelectorConstructors) {
+        if (!selectorNames.emplace(i->GetName()).second) {
+            return TConclusionStatus::Fail(
+                TStringBuilder() << "duplicate selector name '" << i->GetName() << "' in lc-buckets compaction planner constructor");
+        }
+    }
+    if (!SelectorConstructors.empty() && !selectorNames.contains("default")) {
+        return TConclusionStatus::Fail("lc-buckets compaction planner constructor selectors have no selector named 'default'");
+    }
+    if (LevelConstructors.size() > 10) {
+        return TConclusionStatus::Fail(
+            TStringBuilder() << "too many levels in lc-buckets compaction planner constructor: " << LevelConstructors.size() << ", limit: 10");
+    }
+    for (auto&& i : LevelConstructors) {
+        if (SelectorConstructors.empty()) {
+            if (i->GetDefaultSelectorName() != "default") {
+                return TConclusionStatus::Fail(TStringBuilder()
+                                               << "level default selector '" << i->GetDefaultSelectorName()
+                                               << "' is not defined: lc-buckets compaction planner constructor has no selectors");
+            }
+        } else if (!selectorNames.contains(i->GetDefaultSelectorName())) {
+            return TConclusionStatus::Fail(TStringBuilder() << "level default selector '" << i->GetDefaultSelectorName()
+                                                            << "' is not defined in lc-buckets compaction planner constructor selectors");
+        }
+    }
+    return TConclusionStatus::Success();
+}
 
 TConclusion<std::shared_ptr<IOptimizerPlanner>> TOptimizerPlannerConstructor::DoBuildPlanner(const TBuildContext& context) const {
     auto counters = std::make_shared<TCounters>();
@@ -108,7 +142,7 @@ bool TOptimizerPlannerConstructor::DoDeserializeFromProto(const TProto& proto) {
     }
     for (auto&& i : proto.GetLCBuckets().GetLevels()) {
         TLevelConstructorContainer lContainer;
-        if (!lContainer.DeserializeFromProto(i)) {
+        if (!lContainer.DeserializeFromProto(i) || !lContainer.HasObject()) {
             YDB_LOG_ERROR("",
                 {"error", "cannot parse lc-bucket level"},
                 {"proto", i.DebugString()});
@@ -118,7 +152,7 @@ bool TOptimizerPlannerConstructor::DoDeserializeFromProto(const TProto& proto) {
     }
     for (auto&& i : proto.GetLCBuckets().GetSelectors()) {
         TSelectorConstructorContainer container;
-        if (!container.DeserializeFromProto(i)) {
+        if (!container.DeserializeFromProto(i) || !container.HasObject()) {
             YDB_LOG_ERROR("",
                 {"error", "cannot parse lc-bucket selector"},
                 {"proto", i.DebugString()});

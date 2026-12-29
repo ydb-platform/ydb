@@ -59,8 +59,10 @@ lists IDs, generated names and the types available at their definitions.
 The CLI accepts the same ID in `plan`, `info`, `show` or `image` with `--node %58`.
 If two producers share an ID the entry has no jump target.
 
-Normal capture reads available types, estimates and liveness. It refreshes
-the structural output IDs after a rewrite. Set `NEW_RBO_LOG_TYPES=1` alongside
+Normal capture reads available types, estimates and liveness. It follows
+existing column bindings without asking a rewrite to allocate new IDs.
+A new Replicate binding appears only after the optimizer creates it.
+Set `NEW_RBO_LOG_TYPES=1` alongside
 `NEW_RBO_LOG` for type annotation at intermediate steps. This diagnostic
 option adds work and can simplify expressions earlier. Leave it off when
 checking which rule changed an expression or measuring compilation overhead.
@@ -89,12 +91,16 @@ with monitoring access can read these explicit captures.
 
 ## Find and share a change
 
-Build `optimizer-trace.cjs` in the viewer checkout and copy it beside the
-log. Node.js 20+ runs the CLI. Keep the report and tool together so an agent
-can inspect a small slice without pasting the whole plan into a conversation.
+Use Node.js 20+ from the YDB root. Set `report` to the log path. The included
+CLI reads the records without executing the HTML. Inspection needs only
+the CLI. For HTML and image exports keep the matching `js/` directory next
+to `tools/`. The [agent guide](../.agents/skills/ydb-rbo-trace/SKILL.md)
+has the short workflow.
 
 ```bash
-trace=./optimizer-trace.cjs
+trace=ydb/core/kqp/opt/rbo/html_log/tools/optimizer-trace.cjs
+node "$trace" summary "$report"
+node "$trace" summary "$report" "@TPCH Q9"
 node "$trace" overview "$report" --match "TPCH Q9" --limit 3
 node "$trace" changes "$report" 9 --series RBO --match Broadcast --limit 1
 node "$trace" plan "$report" 9/last:RBO --limit 6
@@ -102,9 +108,10 @@ node "$trace" show "$report" 9/first:RBO 9/last:RBO -o q9.html
 node "$trace" recover "$report" --compact -o shared.html
 ```
 
-A selector can use a trace entry number and tile ID from `overview`, a
-unique title or either end of a named series. The first RBO root uses
-`RBO`. Further roots use `RBO 2` and so on. Logical and physical ASTs
+Select entries by number or exact title, for example `"@TPCH Q9/last:RBO"`.
+Use the entry number for duplicate titles or titles containing a slash.
+Select tiles by ID from `overview`, a unique step title or either end of a
+named series. The first RBO root uses `RBO`. Further roots use `RBO 2` and so on. Logical and physical ASTs
 have separate histories. The CLI and viewer compare execution choices,
 including requested shuffles, join implementations and installed exchanges.
 Estimates and inferred distributions are visible metadata. They do not
@@ -114,8 +121,19 @@ To compare two compilations of the same queries, ask for
 `compare before.html after.html --by text --series RBO`. This pairs the exact
 SQL, including comments and whitespace, even if timestamps or query order
 changed. The default pairs titles. The tool reports changed pairs and flags
-ambiguous or incomplete ones. Feed the two printed selectors to `diff` or
-`show` with `--source after=after.html`.
+ambiguous or incomplete ones. Use the paired selectors of a changed row
+with `diff` or `show`. Pass `--source after=after.html` to resolve references
+that start with `after:`. This also works for `plan` and `info`.
+
+Add `--first` to find the earliest difference in a series, even if the
+final plans match. `--entry` selects an entry in the earlier report. The
+CLI checks stage, group and step titles in order. A mismatch stops the
+comparison as unverified. `--json` includes the preceding matching pair
+when available. For example, with `before` set to the earlier log path,
+
+```bash
+node "$trace" compare "$before" "$report" --entry 9 --series RBO --by text --first --json
+```
 
 Use `scan` to test several fields on the same operator across the log.
 The step title includes every RBO root. With `--series RBO --last` only the
@@ -156,7 +174,7 @@ node "$trace" serve "$report" 9/last:RBO
 
 At **Optimize CBO tree**, open **Joins**. The Compact diagram uses the
 relations and join conditions from the solver's actual search graph. The
-capture keeps that graph until the trace has recorded it. Each region
+trace copies the labels and forward edges at search time. Each region
 shows the participants of one hyperedge, including multi-relation sides.
 Select a relation or a connection to find the corresponding inputs in the
 plan. **Search** shows the algorithm, outcome and planning time.
@@ -174,13 +192,13 @@ to physical planning. The **DFSM** and **NFSM** views expose the optimizer's
 orderings and transitions when available. Change the column spelling to
 match EXPLAIN while inspecting an equality.
 
-For example, TPC-DS Q97 in the combined report reuses partitioning on the
-left and requests a shuffle on the right. Select the connection to see both
+For example, TPC-DS Q97 in the combined report requests a shuffle on the
+left and reuses partitioning on the right. Select the connection to see both
 operators. Compare it with the exchanges at **Assign physical stages**.
 
 ```bash
 node "$trace" info "$report" 119/tile-36 Shuffles --limit 2
-node "$trace" image "$report" 119/tile-36 --tab Shuffles --edge join-0-right-request --diagram -o requested.png
+node "$trace" image "$report" 119/tile-36 --tab Shuffles --edge join-0-left-request --diagram -o requested.png
 ```
 
 ## Follow an exchange
@@ -227,12 +245,34 @@ Compare the final physical queries to see where the conversions disappeared.
 node "$trace" diff v1.html "21/title:Final physical query" "v2:21/title:Final physical query" --source "v2=$report" --match ChannelFormat
 ```
 
+## Extend the capture
+
+Keep operator and rule code independent of HTML and the wire format.
+
+- For an existing property, read it from the snapshot in
+  [kqp_rbo_trace.cpp](../traces/kqp_rbo_trace.cpp). For a new operator,
+  project its existing bindings in
+  [kqp_rbo_trace_columns.cpp](../traces/kqp_rbo_trace_columns.cpp).
+  Avoid lazy getters that allocate IDs, run analysis or rebind expressions.
+- For a choice that disappears in the next rewrite, record its small value
+  when chosen, as in `RecordHashChoice`. Use the stage edge or operator as
+  the key within the current root. Only execution decisions belong in
+  `comparisonFields`. Test both a changed decision and an unchanged
+  estimate-only variant.
+- For a rule-specific tab, register `AddPostBuildEnricher` while a rule is
+  active. Resolve operator targets after the tree exists, as in
+  [the CBO adapter](../rules/traces/kqp_cbo_trace.cpp). Never put optimizer
+  work in `Capture`. If a diagnostic fails it closes the sink and preserves
+  the most recent checkpoint as incomplete.
+
 ## Refresh the viewer
 
 Build and check `new-rbo-log` with `npm ci`, `npm run build` and `npm run check`.
 From its `build/release`, copy `js/` and `cpp/optimizer_trace.{h,cpp}` into
-this directory. Also copy `cpp/optimizer_trace_assets.h`. Keep the YDB resource
-adapter in `cpp/optimizer_trace_assets.cpp` and the archive writer in
+this directory. Also copy `cpp/optimizer_trace_assets.h` and install
+`build/embedded/optimizer-trace.cjs` from the viewer checkout as
+`tools/optimizer-trace.cjs` here. The CLI is a development tool outside
+the YDB binary. Keep the YDB resource adapter in `cpp/optimizer_trace_assets.cpp` and the archive writer in
 `cpp/optimizer_trace_output.cpp`. Check the assets
 against `manifest.json`, update the source digest in `ya.make` from
 `source.sha256`, and keep the resource paths in sync.

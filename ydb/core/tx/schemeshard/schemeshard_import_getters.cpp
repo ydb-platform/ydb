@@ -1284,7 +1284,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         CloseClient();
         ExternalStorageConfig.reset();
         if (Database.empty()) {
-            return Finish(Ydb::StatusIds::BAD_REQUEST, "Import destination database no longer exists");
+            return Finish(Ydb::StatusIds::BAD_REQUEST, "Cannot validate column expressions outside the import database");
         }
 
         const auto& controls = AppData()->Icb->BackupControls.ImportColumnExpressionValidation;

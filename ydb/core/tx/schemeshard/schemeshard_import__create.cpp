@@ -688,9 +688,15 @@ private:
             {"item", item.ToString(itemIdx)},
         );
 
+        // The import root can be a directory. Only route KQP validation to its
+        // owning database if the destination resolves to the same database.
         const auto root = TPath::Init(importInfo->DomainPathId, Self);
-        const auto database = root.IsResolved() && !root.IsDeleted() && !root.IsUnderDeleting()
-            ? root.GetDomainPathString() : TString();
+        const auto destination = TPath::Resolve(item.DstPathName, Self).FirstExistedParent();
+        TString database;
+        if (root.IsResolved() && !root.IsDeleted() && !root.IsUnderDeleting()
+                && destination.IsResolved() && destination.GetPathIdForDomain() == root.GetPathIdForDomain()) {
+            database = root.GetDomainPathString();
+        }
         item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
             Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, database));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);

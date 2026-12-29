@@ -13912,6 +13912,11 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
     using TValidateExpressions = NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest;
     using TValidatedExpressions = NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse;
 
+    bool IsImportSchemeReady(const TEvPrivate::TEvImportSchemeReady::TPtr& ev) {
+        // The executor's TEvLeaseExtend shares this private event id.
+        return dynamic_cast<TEvPrivate::TEvImportSchemeReady*>(ev->GetBase()) != nullptr;
+    }
+
     const TString ExpressionKey = R"(
         columns { name: "key" type { optional_type { item { type_id: UTF8 } } } }
         primary_key: "key"
@@ -14135,6 +14140,23 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         }
     }
 
+    Y_UNIT_TEST_FLAG(ReplicaImportRejectsDisabledGeneratedMode, Stored) {
+        TExpressionImportEnv<> t;
+        if constexpr (Stored) {
+            t.Runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(false);
+            CheckRejectedExpressionSchema(t, "STORED GENERATED columns are disabled", /*replica=*/true);
+        } else {
+            t.Runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(false);
+            CheckRejectedExpressionSchema(t, "VIRTUAL GENERATED columns are disabled", /*replica=*/true);
+        }
+    }
+
+    Y_UNIT_TEST(ReplicaImportRejectsDisabledDefaultExpressions) {
+        TExpressionImportEnv<> t;
+        t.Runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(false);
+        CheckRejectedExpressionSchema(t, "DEFAULT expressions are disabled", /*replica=*/true);
+    }
+
     Y_UNIT_TEST(ImportRejectsGeneratedPrimaryKey) {
         TExpressionImportEnv<> t(MixedExpressions + R"(primary_key: "stored")");
         CheckRejectedExpressionSchema(t, "Generated column 'stored' cannot be part of the primary key");
@@ -14287,7 +14309,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "Compute nodes are unavailable for database '/MyRoot'");
             return ++unavailableLookups == 1;
         });
-        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime);
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime, IsImportSchemeReady);
         t.Start();
         t.Runtime.WaitFor("KQP discovery after undelivered column expression validation",
             [&] { return !firstUnavailableLookup.empty(); }, TDuration::Seconds(30));
@@ -14334,7 +14356,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
     Y_UNIT_TEST(ImportColumnExpressionsRejectsDuplicateValidationResult) {
         TExpressionImportEnv<true> t;
         TBlockEvents<TValidatedExpressions> responses(t.Runtime);
-        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime);
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime, IsImportSchemeReady);
         t.Start();
         t.Runtime.WaitFor("column expressions validated", [&] { return !responses.empty(); }, TDuration::Seconds(30));
 
@@ -14363,9 +14385,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
 
     Y_UNIT_TEST(ImportColumnExpressionsRejectsExpiredGetterReply) {
         TExpressionImportEnv<true> t;
-        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime, [](const auto& ev) {
-            return dynamic_cast<TEvPrivate::TEvImportSchemeReady*>(ev->GetBase()) != nullptr;
-        });
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime, IsImportSchemeReady);
         t.Start();
         t.Runtime.WaitFor("validated schema from the getter", [&] { return !ready.empty(); });
         const auto& reply = *ready.front()->Get();
@@ -14497,7 +14517,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         TExpressionImportEnv<> t;
         size_t requests = 0;
         auto observe = t.Runtime.AddObserver<TValidateExpressions>([&](const auto&) { ++requests; });
-        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime);
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> ready(t.Runtime, IsImportSchemeReady);
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
             return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
                 return tx.GetOperationType() == ESchemeOpCreateIndexedTable;
@@ -14571,7 +14591,7 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         UNIT_ASSERT_VALUES_EQUAL(requests, 1);
     }
 
-    Y_UNIT_TEST(ImportColumnExpressionsRoutesToDestinationDatabase) {
+    Y_UNIT_TEST_FLAG(ImportColumnExpressionsRoutesToDestinationDatabase, WrongDatabase) {
         const TString database = "/MyRoot/Tenant";
         const TString destination = database + "/Table";
         TExpressionImportEnv<> t(MixedExpressions, false, destination);
@@ -14596,10 +14616,19 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetLogicalDatabase(), database);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetExpectedComputeDatabase(), database);
         });
-        t.Start(database);
-        t.Finish(Ydb::StatusIds::SUCCESS, database);
-        TestDescribeResult(DescribePath(t.Runtime, destination), {NLs::PathExist});
-        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+        if constexpr (WrongDatabase) {
+            t.Start("/MyRoot");
+            const auto result = t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues()),
+                "Cannot validate column expressions outside the import database");
+            UNIT_ASSERT_VALUES_EQUAL(requests, 0);
+            TestDescribeResult(DescribePath(t.Runtime, destination), {NLs::PathNotExist});
+        } else {
+            t.Start(database);
+            t.Finish(Ydb::StatusIds::SUCCESS, database);
+            TestDescribeResult(DescribePath(t.Runtime, destination), {NLs::PathExist});
+            UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+        }
         TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
     }
 

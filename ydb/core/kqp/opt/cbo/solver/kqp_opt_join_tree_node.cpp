@@ -31,9 +31,9 @@ bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
 void TJoinOptimizerNodeInternal::Print(std::stringstream& stream, int ntabs) {
     const std::string indent(3 * ntabs, ' ');
     stream << indent << ToString(JoinType) << "," << ToString(JoinAlgo) << "\n";
-    if (Exchange) {
-        stream << indent << "  Shuffle edge " << Exchange->Edge << " (left=" << Exchange->Left
-               << ", right=" << Exchange->Right << ")\n";
+    if (Shuffle) {
+        stream << indent << "  Shuffle edge " << Shuffle->EdgeIndex << " (left=" << Shuffle->Left
+               << ", right=" << Shuffle->Right << ")\n";
     }
     LeftArg->Print(stream, ntabs + 1);
     RightArg->Print(stream, ntabs + 1);

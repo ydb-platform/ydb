@@ -167,7 +167,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(root->LeftArg->Stats.Cost, 180);
         UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 4060);
-        UNIT_ASSERT(root->Exchange && !root->Exchange->Left && root->Exchange->Right);
+        UNIT_ASSERT(root->Shuffle && !root->Shuffle->Left && root->Shuffle->Right);
         UNIT_ASSERT(MaterializeJoinTree(graph, root)->ShuffleRightSideBy == graph.GetEdge(2).RightJoinKeys);
     }
 
@@ -210,7 +210,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         }
     }
 
-    Y_UNIT_TEST(OnlyPruneExchangesWhenNoOtherPropertyCanObserveThem) {
+    Y_UNIT_TEST(OnlyPruneShufflesWhenNoOtherPropertyCanObserveThem) {
         TRNG rng(42);
         auto graph = MakeGraph(GeneratePath(rng, 2, {.Theta = 2.0}));
         auto fsm = AssignShuffleOrderings(graph);
@@ -225,7 +225,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         const auto right = distribution.Seed(rhs);
 
         // All four placements deliver the same partition. A standalone
-        // distribution rule can skip the three that require an exchange.
+        // distribution rule can skip the three that require a shuffle.
         size_t count = 0;
         auto visit = [&](const TJoinActions&) { ++count; };
         using TSingle = TJoinStates<TDistributionProperty>;
@@ -249,8 +249,8 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         }
         graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
         graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, false, {{"b", "y"}}, {{"c", "z"}}});
-        // The first join must exchange both sides, but only b.y is
-        // registered. The parent can reuse it without an exchange on AB.
+        // The first join must shuffle both sides, but only b.y is
+        // registered. The parent can reuse it without a shuffle on AB.
         TFDStorage storage;
         storage.AddShuffling(TShuffling(graph.GetEdge(2).LeftJoinKeys));
         storage.AddShuffling(TShuffling(graph.GetEdge(2).RightJoinKeys));
@@ -261,7 +261,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         provider.MapSurcharge = 50;
         auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, 160);
-        UNIT_ASSERT(plan->Exchange && !plan->Exchange->Left && plan->Exchange->Right);
+        UNIT_ASSERT(plan->Shuffle && !plan->Shuffle->Left && plan->Shuffle->Right);
         UNIT_ASSERT(MaterializeJoinTree(graph, plan)->ShuffleRightSideBy == graph.GetEdge(2).RightJoinKeys);
     }
 
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         // The machine knows both layouts but lacks the equivalence a.x = b.y.
         // If only B is partitioned, reshuffle both to obtain a.x. If both are
         // partitioned, shuffle just A to obtain b.y instead of preserving A.
-        // Either extra exchange costs 20 rows here and saves 80 above AB.
+        // Either extra shuffle costs 20 rows here and saves 80 above AB.
         for (bool both : {false, true}) {
             TGraph graph;
             graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 20)));
@@ -302,7 +302,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         }
     }
 
-    Y_UNIT_TEST(ChooseExchangeByCostWhenBothInputsMatch) {
+    Y_UNIT_TEST(ChooseShuffleByCostWhenBothInputsMatch) {
         TGraph graph;
         graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 10, 1, 1000)));
         graph.AddNode(std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 50, 1, 100)));
@@ -317,7 +317,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         provider.MapSurcharge = 10;
         auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 220);
-        UNIT_ASSERT(root->Exchange && root->Exchange->Left && !root->Exchange->Right);
+        UNIT_ASSERT(root->Shuffle && root->Shuffle->Left && !root->Shuffle->Right);
         UNIT_ASSERT(MaterializeJoinTree(graph, root)->ShuffleLeftSideBy == edge.LeftJoinKeys);
     }
 
@@ -531,7 +531,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             const auto root = TPropertyJoinSolver(graph, provider, Timeout, distribution).Solve();
             UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 10045);
             UNIT_ASSERT_VALUES_EQUAL(Order(root->LeftArg), "c");
-            UNIT_ASSERT(root->Exchange && !root->Exchange->Left && root->Exchange->Right);
+            UNIT_ASSERT(root->Shuffle && !root->Shuffle->Left && root->Shuffle->Right);
             auto tree = MaterializeJoinTree(graph, root);
             UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.size(), 1);
@@ -622,7 +622,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         UNIT_ASSERT(estimate(reversed, {{"s", "part"}, {"ps", "supp"}}).Type == ManyManyJoin);
     }
 
-    Y_UNIT_TEST(CompositeExchangeKeepsItsHashArity) {
+    Y_UNIT_TEST(CompositeShuffleKeepsItsHashArity) {
         TGraph graph;
         for (auto name : {"a", "b", "c"}) {
             graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 5)));

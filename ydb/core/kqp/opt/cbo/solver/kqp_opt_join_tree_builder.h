@@ -7,7 +7,7 @@
 namespace NKikimr::NKqp {
 
 // Rebuild the winning cuts bottom-up after releasing the search memo.
-// Exchange arguments must be literal ON keys. Prefer the selected edge
+// Shuffle keys must appear in ON. Prefer the selected edge
 // when choosing among equivalent comparisons on the winning plan.
 template <class TNodeSet>
 std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
@@ -42,9 +42,9 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
         if (deferredDistribution) {
             deferredDistribution->ChooseForFixedJoin(inputs, *join, left.Plan->Stats, right.Plan->Stats);
         }
-        const bool partitioned = TJoinExchange::IsPartitioned(join->JoinType, join->JoinAlgo);
-        const auto exchange = join->Exchange.value_or(TJoinExchange{0, partitioned, partitioned});
-        const auto required = partitioned ? std::optional{exchange.Edge} : std::nullopt;
+        const bool partitioned = TJoinShuffle::IsPartitioned(join->JoinType, join->JoinAlgo);
+        const auto shuffle = join->Shuffle.value_or(TJoinShuffle{0, partitioned, partitioned});
+        const auto required = partitioned ? std::optional{shuffle.EdgeIndex} : std::nullopt;
         const TJoinKeys keys(inputs, left.Equalities, right.Equalities, required);
         auto result = std::make_shared<TJoinOptimizerNode>(left.Plan, right.Plan,
             TVector<TJoinColumn>(keys.Left.begin(), keys.Left.end()),
@@ -53,11 +53,11 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
         result->Stats = std::move(join->Stats);
         result->StatsBeforeFilter = std::move(join->StatsBeforeFilter);
 
-        const auto& edge = inputs.Edge(exchange.Edge);
-        if (exchange.Left) {
+        const auto& edge = inputs.Edge(shuffle.EdgeIndex);
+        if (shuffle.Left) {
             result->ShuffleLeftSideBy = edge.LeftJoinKeys;
         }
-        if (exchange.Right) {
+        if (shuffle.Right) {
             result->ShuffleRightSideBy = edge.RightJoinKeys;
         }
         result->PostJoinConditions.assign(keys.Filters.begin(), keys.Filters.end());

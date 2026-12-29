@@ -33,6 +33,7 @@ private:
     // The MVP tracks one client in memory. A remount through another NBS1
     // service can register a new pipe before the previous one closes.
     TString RegisteredClientId;
+    ui64 RegisteredMountSeqNumber = 0;
     THashSet<TActorId> ClientPipes;
 
     // Returns true if the pipe was registered. Removing the last pipe

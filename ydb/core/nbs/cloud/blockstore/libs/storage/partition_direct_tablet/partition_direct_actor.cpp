@@ -986,7 +986,8 @@ void TPartitionActor::HandleMountSession(
             MakeError(E_REJECTED, "Partition registration is unavailable"));
         return;
     }
-    request->Result.TrySetValue(Session->Mount(request->ClientId));
+    request->Result.TrySetValue(
+        Session->Mount(request->ClientId, request->MountSeqNumber));
 }
 
 void TPartitionActor::HandleUnmountSession(

@@ -1280,6 +1280,128 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         });
     }
 
+    CUSTOM_UNIT_TEST(TestDDiskDonorStaysStoppedAfterGone) {
+        using TWarden = NStorage::TNodeWarden;
+        TTestActorSystem runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>());
+        const auto wardenId = SetupNodeWardenForMetadataTest(runtime);
+        const TWarden::TVSlotId slot(1, 2095, 1);
+        const auto disk = runtime.AllocateEdgeActor(1);
+        AddMetadataTestPDisk(runtime, wardenId, slot.PDiskId, "/dev/test-donor");
+        runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+            auto& warden = *static_cast<TWarden*>(actor);
+            auto& record = warden.LocalVDisks[slot];
+            auto* location = record.Config.MutableVDiskLocation();
+            location->SetNodeID(slot.NodeId);
+            location->SetPDiskID(slot.PDiskId);
+            location->SetPDiskGuid(slot.PDiskId);
+            location->SetVDiskSlotID(slot.VDiskSlotId);
+            record.RuntimeData.emplace(TWarden::TVDiskRecord::TRuntimeData{
+                .GroupInfo = MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::ErasureNone),
+                .ActorId = disk,
+                .OrderNumber = 0,
+                .DonorMode = false,
+                .ReadOnly = false,
+                .DDisk = true,
+            });
+            warden.VDiskIdByActor.emplace(disk, slot);
+            warden.DDiskBySlot.emplace(slot, disk);
+            record.Config.MutableDonorMode();
+            warden.PoisonLocalVDisk(record);
+            warden.StartLocalVDiskActor(record);
+            UNIT_ASSERT(record.RestartAfterShutdown);
+        });
+        runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(disk);
+        runtime.Send(new IEventHandle(wardenId, disk, new TEvents::TEvGone()), 1);
+        runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+        runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+            auto& warden = *static_cast<TWarden*>(actor);
+            auto& record = warden.LocalVDisks.at(slot);
+            UNIT_ASSERT(!record.ShutdownPending);
+            UNIT_ASSERT(!record.RuntimeData);
+            warden.StartLocalVDiskActor(record);
+            UNIT_ASSERT(!record.RuntimeData);
+        });
+    }
+
+    CUSTOM_UNIT_TEST(TestDDiskSlayAndRestartWaitForGone) {
+        using TWarden = NStorage::TNodeWarden;
+        enum class EAction { Drain, Restart, Replace };
+        for (const auto action : {EAction::Drain, EAction::Restart, EAction::Replace}) {
+            const bool restart = action == EAction::Restart;
+            TTestActorSystem runtime(1, NLog::PRI_ERROR, MakeIntrusive<TDomainsInfo>());
+            const TActorId wardenId = SetupNodeWardenForMetadataTest(runtime);
+            const TWarden::TVSlotId slot(1, 2094, 1);
+            const auto disk = runtime.AllocateEdgeActor(1);
+            const auto pdisk = runtime.AllocateEdgeActor(1);
+            runtime.RegisterService(MakeBlobStoragePDiskID(1, slot.PDiskId), pdisk);
+            AddMetadataTestPDisk(runtime, wardenId, slot.PDiskId, "/dev/test-ddisk");
+            runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+                auto& warden = *static_cast<TWarden*>(actor);
+                auto& record = warden.LocalVDisks[slot];
+                auto* location = record.Config.MutableVDiskLocation();
+                location->SetNodeID(1);
+                location->SetPDiskID(slot.PDiskId);
+                location->SetVDiskSlotID(slot.VDiskSlotId);
+                record.RuntimeData.emplace(TWarden::TVDiskRecord::TRuntimeData{
+                    .GroupInfo = MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::ErasureNone),
+                    .ActorId = disk,
+                    .OrderNumber = 0,
+                    .DonorMode = false,
+                    .ReadOnly = false,
+                    .DDisk = true,
+                });
+                warden.VDiskIdByActor.emplace(disk, slot);
+                warden.DDiskBySlot.emplace(slot, disk);
+                if (restart) {
+                    warden.DoRestartLocalPDisk(NStorage::TNodeWardenTestPeer::GetPDisk(warden, slot.PDiskId));
+                    UNIT_ASSERT(warden.PDisksWaitingForDDisks.contains(slot.PDiskId));
+                }
+                warden.Slay(record);
+                record.Config.SetDoDestroy(true);
+                warden.Slay(record);
+                UNIT_ASSERT(warden.SlayInFlight.at(slot).Destroy);
+                UNIT_ASSERT_VALUES_EQUAL(warden.SlayInFlight.at(slot).Round, 0);
+                UNIT_ASSERT_VALUES_EQUAL(record.ShutdownActorId, disk);
+                warden.LocalVDisks.erase(slot);
+            });
+            runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(disk);
+            if (action == EAction::Replace) {
+                runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+                    auto& warden = *static_cast<TWarden*>(actor);
+                    UNIT_ASSERT_VALUES_EQUAL(warden.SlayInFlight.at(slot).PDiskActorId, pdisk);
+                    warden.FinishDestroyLocalPDisk(slot.PDiskId);
+                    UNIT_ASSERT(!warden.SlayInFlight.contains(slot));
+                });
+                runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(pdisk);
+                const auto replacement = runtime.AllocateEdgeActor(1);
+                runtime.RegisterService(MakeBlobStoragePDiskID(1, slot.PDiskId), replacement);
+                AddMetadataTestPDisk(runtime, wardenId, slot.PDiskId, "/dev/replacement");
+                runtime.Send(new IEventHandle(wardenId, disk, new TEvents::TEvGone()), 1);
+                runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+                runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+                    auto& warden = *static_cast<TWarden*>(actor);
+                    UNIT_ASSERT(!warden.DDiskBySlot.contains(slot));
+                    UNIT_ASSERT(!warden.SlayInFlight.contains(slot));
+                });
+                continue;
+            }
+            runtime.Send(new IEventHandle(wardenId, disk, new TEvents::TEvGone()), 1);
+            auto target = pdisk;
+            if (restart) {
+                runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdisk, false);
+                target = runtime.AllocateEdgeActor(1);
+                runtime.RegisterService(MakeBlobStoragePDiskID(1, slot.PDiskId), target);
+                runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+                    auto& warden = *static_cast<TWarden*>(actor);
+                    UNIT_ASSERT_VALUES_EQUAL(warden.SlayInFlight.at(slot).Round, 0);
+                    warden.OnPDiskRestartFinished(slot.PDiskId, NKikimrProto::OK);
+                });
+            }
+            const auto slay = runtime.WaitForEdgeActorEvent<NPDisk::TEvSlay>(target);
+            UNIT_ASSERT_VALUES_EQUAL(slay->Get()->VSlotId, slot.VDiskSlotId);
+        }
+    }
+
     ui32 GetMetadataTestPDiskRefs(TTestActorSystem& runtime, TActorId wardenId, ui32 pdiskId) {
         ui32 refs = 0;
         runtime.WrapInActorContext(wardenId, [&](IActor* actor) {

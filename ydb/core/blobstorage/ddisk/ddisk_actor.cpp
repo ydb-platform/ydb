@@ -7,10 +7,6 @@
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/util/stlog.h>
 
-#if defined(__linux__)
-#include <unistd.h>
-
-#endif
 #define YDB_LOG_THIS_FILE_COMPONENT BS_DDISK
 
 namespace NKikimr::NDDisk {
@@ -275,6 +271,11 @@ namespace {
         };
 
         STRICT_STFUNC_BODY(
+            case TEvents::TSystem::Gone:
+                if (ev->Sender == PersistentBufferActorId) {
+                    PersistentBufferActorId = {};
+                }
+                break;
             hFunc(TEvConnect, handleQuery)
             hFunc(TEvDisconnect, handleQuery)
             hFunc(TEvWrite, handleQuery)
@@ -356,11 +357,16 @@ namespace {
     }
 
     STFUNC(TDDiskActor::StateFuncTerminate) {
-        // Mirrors VDisk's PDISK_TERMINATE_STATE_FUNC_DEF: ignore everything except poison.
+        // Mirrors VDisk's PDISK_TERMINATE_STATE_FUNC_DEF: remember a stopped child and wait for poison.
         // Reaching this state means PDisk's session for our owner is gone (INVALID_ROUND etc).
         // The owning environment (warden in production, test scaffolding in tests) is expected
         // to send TEvPoison and start a replacement DDisk actor with a fresh OwnerRound.
         switch (ev->GetTypeRewrite()) {
+            case TEvents::TSystem::Gone:
+                if (ev->Sender == PersistentBufferActorId) {
+                    PersistentBufferActorId = {};
+                }
+                break;
             cFunc(TEvents::TSystem::Poison, PassAway)
             default:
                 break;
@@ -395,19 +401,112 @@ namespace {
     void TDDiskActor::PassAway() {
         if (IsPersistentBufferActor) {
             Send(WritePersistentBuffersActor, new NActors::TEvents::TEvPoison());
-        } else {
-            Send(PersistentBufferActorId, new NActors::TEvents::TEvPoison());
+        } else if (PersistentBufferActorId) {
+            Send(PersistentBufferActorId, new TEvents::TEvPoison());
+            Become(&TThis::StateWaitForPersistentBuffer);
+            return;
         }
+        FinishShutdown();
+    }
+
+    STFUNC(TDDiskActor::StateWaitForPersistentBuffer) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Gone && ev->Sender == PersistentBufferActorId) {
+            FinishShutdown();
+            return;
+        }
+
+        // The actor stays alive only to drain its child. Give tracked requests
+        // the same delivery outcome as after the actor has been unregistered.
+        if (auto reply = IEventHandle::ForwardOnNondelivery(
+                std::move(ev), TEvents::TEvUndelivered::ReasonActorUnknown)) {
+            TActivationContext::Send(std::move(reply));
+        }
+    }
+
+    void TDDiskActor::FailOutstandingReads() {
+        using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+        // A sync peer tracks delivery, but once we accept a read it needs
+        // an explicit result even if the underlying I/O has not replied.
+        auto failQueued = [this](std::queue<TPendingEvent>& queue) {
+            while (!queue.empty()) {
+                const auto& ev = *queue.front().Ev;
+                if (ev.GetTypeRewrite() == TEv::EvRead) {
+                    SendReply(ev, std::make_unique<TEvReadResult>(TStatus::ERROR, "DDisk is stopping"));
+                } else if (ev.GetTypeRewrite() == TEv::EvReadPersistentBuffer) {
+                    SendReply(ev, std::make_unique<TEvReadPersistentBufferResult>(
+                        TStatus::ERROR, "PersistentBuffer is stopping"));
+                } else if (ev.GetTypeRewrite() == TEv::EvSync) {
+                    SendReply(ev, std::make_unique<TEvSyncResult>(TStatus::ERROR, "DDisk is stopping"));
+                }
+                queue.pop();
+            }
+        };
+        failQueued(PendingQueries);
+        failQueued(PendingPersistentBufferEvents);
+        for (auto& [_, chunks] : ChunkRefs) {
+            for (auto& [index, chunk] : chunks) {
+                failQueued(chunk.PendingEventsForChunk);
+            }
+        }
+
+        if (IsPersistentBufferActor) {
+            // Part completions are local messages, possibly still in our
+            // mailbox after Stop(). Reply once per reader, not per part.
+            for (auto it = PersistentBufferDiskOperationInflight.begin(); it != PersistentBufferDiskOperationInflight.end();) {
+                auto& [cookie, op] = *it++;
+                if (op.IsRead) {
+                    op.Status = TStatus::ERROR;
+                    op.ErrorMessage = "PersistentBuffer is stopping";
+                    ReplyReadPersistentBuffer(cookie);
+                }
+            }
+        } else {
+            // Submitted direct reads reply on the completion thread, which
+            // has already joined. Only unsubmitted and fallback reads remain.
+            for (auto& [_, pending] : ReadCallbacks) {
+                pending.Op->Reply(TActivationContext::ActorSystem(), TStatus::ERROR, "DDisk is stopping");
+            }
+            while (!DirectIoQueue.empty()) {
+                auto& op = DirectIoQueue.front();
+                if (op->GetOperationType() == NPDisk::TUringOperationBase::EREAD) {
+                    op->Reply(TActivationContext::ActorSystem(), TStatus::ERROR, "DDisk is stopping");
+                }
+                DirectIoQueue.pop();
+            }
+        }
+    }
+
+    void TDDiskActor::FinishShutdown() {
 #if defined(__linux__)
         if (UringRouter) {
-            for (int i = 0; i < 1000 && UringRouter->GetInflight() > 0; ++i) {
-                usleep(1000);
-            }
+            // Stop submits an IO_DRAIN marker and joins the completion thread.
             UringRouter->Stop();
             UringRouter.reset();
         }
 #endif
+        FailOutstandingReads();
+
+        // A sync accepted before poison may still be waiting for a remote
+        // read or a local completion. Its sender already saw delivery.
+        using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+        while (!SyncsInFlight.empty()) {
+            auto it = SyncsInFlight.begin();
+            auto& sync = it->second;
+            sync.ErrorReason << "DDisk is stopping";
+            for (auto& request : sync.Requests) {
+                if (request.Status == TStatus::UNKNOWN) {
+                    request.Status = TStatus::ERROR;
+                    request.ErrorReason << "DDisk is stopping";
+                }
+            }
+            ReplySync(it);
+        }
         CountersBase->RemoveSubgroupChain(CountersChain);
+        if (!IsPersistentBufferActor) {
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvents::TEvGone());
+        } else if (ParentDDiskId) {
+            Send(ParentDDiskId, new TEvents::TEvGone());
+        }
         TActorBootstrapped::PassAway();
     }
 

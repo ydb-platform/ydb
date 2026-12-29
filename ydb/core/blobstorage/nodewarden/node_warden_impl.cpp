@@ -709,34 +709,34 @@ void TNodeWarden::Handle(NPDisk::TEvSlayResult::TPtr ev) {
     const NPDisk::TEvSlayResult &msg = *ev->Get();
     const TVSlotId vslotId(LocalNodeId, msg.PDiskId, msg.VSlotId);
     const auto it = SlayInFlight.find(vslotId);
-    Y_DEBUG_ABORT_UNLESS(it != SlayInFlight.end());
     YDB_LOG_INFO_COMP(BS_NODE, "Handle(NPDisk::TEvSlayResult)",
         {"marker", "NW28"},
         {"msg", msg},
-        {"expectedRound", it != SlayInFlight.end() ? std::make_optional(it->second) : std::nullopt});
-    if (it == SlayInFlight.end() || it->second != msg.SlayOwnerRound) {
+        {"expectedRound", it != SlayInFlight.end() ? std::make_optional(it->second.Round) : std::nullopt});
+    if (it == SlayInFlight.end() || !it->second.Round || it->second.Round != msg.SlayOwnerRound) {
         return; // outdated response
     }
     switch (msg.Status) {
         case NKikimrProto::NOTREADY: {
             const ui64 round = NextLocalPDiskInitOwnerRound();
-            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(MakeBlobStoragePDiskID(LocalNodeId,
-                msg.PDiskId), SelfId(), new NPDisk::TEvSlay(msg.VDiskId, round, msg.PDiskId, msg.VSlotId)));
-            it->second = round;
+            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(it->second.PDiskActorId,
+                SelfId(), new NPDisk::TEvSlay(msg.VDiskId, round, msg.PDiskId, msg.VSlotId)));
+            it->second.Round = round;
             break;
         }
 
         case NKikimrProto::OK:
-        case NKikimrProto::ALREADY:
+        case NKikimrProto::ALREADY: {
+            const auto vdiskIt = LocalVDisks.find(vslotId);
+            const bool destroyed = it->second.Destroy || vdiskIt == LocalVDisks.end();
             SlayInFlight.erase(it);
-            if (const auto vdiskIt = LocalVDisks.find(vslotId); vdiskIt == LocalVDisks.end()) {
-                SendVDiskReport(vslotId, msg.VDiskId, NKikimrBlobStorage::TEvControllerNodeReport::DESTROYED);
-            } else {
-                SendVDiskReport(vslotId, msg.VDiskId, NKikimrBlobStorage::TEvControllerNodeReport::WIPED);
-                TVDiskRecord& vdisk = vdiskIt->second;
-                StartLocalVDiskActor(vdisk); // restart actor after successful wiping
+            using TReport = NKikimrBlobStorage::TEvControllerNodeReport;
+            SendVDiskReport(vslotId, msg.VDiskId, destroyed ? TReport::DESTROYED : TReport::WIPED);
+            if (vdiskIt != LocalVDisks.end()) {
+                StartLocalVDiskActor(vdiskIt->second);
             }
             break;
+        }
 
         case NKikimrProto::CORRUPTED: // this branch doesn't really work
         case NKikimrProto::ERROR:

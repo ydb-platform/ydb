@@ -343,8 +343,15 @@ namespace NKikimr::NStorage {
                 const auto& [cookie, generation] = *it++;
                 ProcessShredStatus(cookie, generation, "pdisk has been restarted");
             }
+            // Retire outstanding rounds, including slots already erased while
+            // their DDisk was draining. A replacement must start unblocked.
+            auto slay = SlayInFlight.lower_bound({LocalNodeId, pdiskId, 0});
+            while (slay != SlayInFlight.end() && slay->first.NodeId == LocalNodeId && slay->first.PDiskId == pdiskId) {
+                slay = SlayInFlight.erase(slay);
+            }
             LocalPDisks.erase(it);
             PDiskRestartInFlight.erase(pdiskId);
+            PDisksWaitingForDDisks.erase(pdiskId);
 
             // mark vdisks still living over this PDisk as destroyed ones
             for (auto it = LocalVDisks.lower_bound({LocalNodeId, pdiskId, 0}); it != LocalVDisks.end() &&
@@ -426,7 +433,7 @@ namespace NKikimr::NStorage {
 
     void TNodeWarden::OnPDiskRestartFinished(ui32 pdiskId, NKikimrProto::EReplyStatus status) {
         auto it = PDiskRestartInFlight.find(pdiskId);
-        if (it == PDiskRestartInFlight.end()) {
+        if (it == PDiskRestartInFlight.end() || PDisksWaitingForDDisks.contains(pdiskId)) {
             // There was no restart in progress.
             return;
         }
@@ -437,6 +444,21 @@ namespace NKikimr::NStorage {
 
         const TPDiskKey pdiskKey(LocalNodeId, pdiskId);
 
+        // A successful restart replaces the actor behind the service. A
+        // removed PDisk cannot carry these slays over to its replacement:
+        // FinishDestroyLocalPDisk erases both the restart and the slays.
+        // Invalidate old rounds even if another restart is already queued.
+        if (status == NKikimrProto::OK) {
+            const auto actorId = TActivationContext::ActorSystem()->LookupLocalService(
+                MakeBlobStoragePDiskID(LocalNodeId, pdiskId));
+            for (auto& [slot, slay] : SlayInFlight) {
+                if (slot.PDiskId == pdiskId) {
+                    slay.PDiskActorId = actorId;
+                    slay.Round = 0;
+                }
+            }
+        }
+
         if (requiresAnotherRestart) {
             auto it = LocalPDisks.find(pdiskKey);
             auto pdisk = it->second.Record;
@@ -444,6 +466,12 @@ namespace NKikimr::NStorage {
             return;
         }
 
+        // Replay even if a destroy already erased the local slot record.
+        for (auto& [slot, slay] : SlayInFlight) {
+            if (slot.PDiskId == pdiskId && !slay.Round) {
+                IssueSlay(slot, slay);
+            }
+        }
         const TVSlotId from(pdiskKey.NodeId, pdiskKey.PDiskId, 0);
         const TVSlotId to(pdiskKey.NodeId, pdiskKey.PDiskId, Max<ui32>());
 
@@ -456,14 +484,7 @@ namespace NKikimr::NStorage {
 
                 PoisonLocalVDisk(value);
                 vdisks << (std::exchange(first, false) ? "" : ", ") << value.GetVDiskId().ToString();
-                if (const auto it = SlayInFlight.find(key); it != SlayInFlight.end()) {
-                    const ui64 round = NextLocalPDiskInitOwnerRound();
-                    Send(MakeBlobStoragePDiskID(key.NodeId, key.PDiskId), new NPDisk::TEvSlay(value.GetVDiskId(), round,
-                        key.PDiskId, key.VDiskSlotId));
-                    it->second = round;
-                } else {
-                    StartLocalVDiskActor(value);
-                }
+                StartLocalVDiskActor(value);
             }
 
             vdisks << "}";
@@ -516,6 +537,34 @@ namespace NKikimr::NStorage {
             return;
         }
 
+        PDisksWaitingForDDisks.insert(pdiskId);
+        for (const auto& [slot, actorId] : DDiskBySlot) {
+            if (slot.PDiskId != pdiskId) {
+                continue;
+            }
+            auto record = LocalVDisks.find(slot);
+            if (record != LocalVDisks.end() && record->second.RuntimeData
+                    && record->second.RuntimeData->ActorId == actorId) {
+                PoisonLocalVDisk(record->second);
+            }
+        }
+        TrySendPDiskRestart(pdiskId);
+    }
+
+    void TNodeWarden::TrySendPDiskRestart(ui32 pdiskId) {
+        if (!PDisksWaitingForDDisks.contains(pdiskId)) {
+            return;
+        }
+        const auto disk = DDiskBySlot.lower_bound(TVSlotId(LocalNodeId, pdiskId, 0));
+        if (disk != DDiskBySlot.end() && disk->first.PDiskId == pdiskId) {
+            return;
+        }
+        PDisksWaitingForDDisks.erase(pdiskId);
+        auto it = LocalPDisks.find(TPDiskKey(LocalNodeId, pdiskId));
+        if (it == LocalPDisks.end()) {
+            PDiskRestartInFlight.erase(pdiskId);
+            return;
+        }
         const TActorId actorId = MakeBlobStoragePDiskID(LocalNodeId, pdiskId);
 
         TIntrusivePtr<TPDiskConfig> pdiskConfig = CreatePDiskConfig(it->second.Record);

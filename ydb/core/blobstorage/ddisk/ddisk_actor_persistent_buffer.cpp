@@ -1313,6 +1313,7 @@ namespace NKikimr::NDDisk {
         ui64 operationCookie = NextCookie++;
         auto [inflightIt, inserted] = PersistentBufferDiskOperationInflight.try_emplace(operationCookie, TPersistentBufferDiskOperationInFlight{
             .StartTs = HPNow(),
+            .IsRead = true,
         });
         Y_ABORT_UNLESS(inserted);
         inflightIt->second.Records.push_back({

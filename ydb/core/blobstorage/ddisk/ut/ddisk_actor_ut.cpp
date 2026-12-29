@@ -306,6 +306,63 @@ std::unique_ptr<TEventHandle<NDDisk::TEvWriteResult>> DoWrite(TTestContext& ctx,
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDDiskActorTest) {
+    Y_UNIT_TEST(PoisonWaitsForPersistentBufferBeforeNotifyingNodeWarden) {
+        TTestContext ctx;
+        ctx.Runtime.RegisterService(MakeBlobStorageNodeWardenID(NodeId), ctx.Edge);
+
+        const TDiskHandle disk = ctx.CreateDDisk(43, 1);
+        const TActorId ddiskActorId =
+            ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.ServiceId);
+        const TActorId persistentBufferActorId =
+            ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+        UNIT_ASSERT(ddiskActorId);
+        UNIT_ASSERT(persistentBufferActorId);
+
+        std::unique_ptr<IEventHandle> blockedPersistentBufferPoison;
+        ctx.Runtime.FilterFunction = [&](ui32 /*nodeId*/, std::unique_ptr<IEventHandle>& ev) {
+            if (!blockedPersistentBufferPoison &&
+                    ev->GetTypeRewrite() == TEvents::TSystem::Poison &&
+                    ev->Recipient == persistentBufferActorId) {
+                blockedPersistentBufferPoison = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+
+        SendToDDisk(ctx, disk.ServiceId, new TEvents::TEvPoison());
+        ui32 eventsProcessed = 0;
+        ctx.Runtime.Sim([&] {
+            return !blockedPersistentBufferPoison && ++eventsProcessed <= 200;
+        });
+        UNIT_ASSERT_C(blockedPersistentBufferPoison, "DDisk must poison its persistent buffer actor");
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(ddiskActorId, [](IActor*) {}));
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}));
+
+        // A sync reader must not wait forever while the child drains.
+        constexpr ui64 cookie = 12345;
+        ctx.Runtime.Send(new IEventHandle(disk.ServiceId, ctx.Edge,
+            new NDDisk::TEvRead(), IEventHandle::FlagTrackDelivery, cookie), NodeId);
+        const auto failed = WaitFromDDisk<TEvents::TEvUndelivered>(ctx);
+        UNIT_ASSERT_VALUES_EQUAL(failed->Cookie, cookie);
+        UNIT_ASSERT_VALUES_EQUAL(failed->Get()->SourceType, NDDisk::TEvRead::EventType);
+        UNIT_ASSERT_VALUES_EQUAL(failed->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);
+        UNIT_ASSERT(ctx.Runtime.WrapInActorContext(ddiskActorId, [](IActor*) {}));
+
+        ctx.Runtime.FilterFunction = {};
+        ctx.Runtime.Send(std::move(blockedPersistentBufferPoison), NodeId);
+        const auto gone = WaitFromDDisk<TEvents::TEvGone>(ctx);
+
+        UNIT_ASSERT_VALUES_EQUAL(gone->Sender, ddiskActorId);
+        UNIT_ASSERT(!ctx.Runtime.WrapInActorContext(ddiskActorId, [](IActor*) {}));
+        ui32 persistentBufferEventsProcessed = 0;
+        ctx.Runtime.Sim([&] {
+            return ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {})
+                && ++persistentBufferEventsProcessed <= 200;
+        });
+        UNIT_ASSERT_C(!ctx.Runtime.WrapInActorContext(persistentBufferActorId, [](IActor*) {}),
+            "Persistent buffer must stop after receiving poison");
+    }
+
     Y_UNIT_TEST(SessionValidation) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(1, 1);
@@ -1140,6 +1197,67 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         auto syncResult = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
         AssertStatus(syncResult, TReplyStatus::ERROR);
+    }
+
+    Y_UNIT_TEST(SyncFailsWhenSourceStopsDuringRead) {
+        for (const bool fromBuffer : {false, true}) {
+            TTestContext ctx;
+            NDDisk::TPersistentBufferFormat format;
+            format.MaxInMemoryCache = 0; // force a read from PDisk
+            const auto source = ctx.CreateDDisk(10, 1, format);
+            const auto dest = ctx.CreateDDisk(11, 1);
+            const auto creds = Connect(ctx, fromBuffer ? source.PBServiceId : source.ServiceId, 50, 1);
+            const auto destCreds = Connect(ctx, dest.ServiceId, 50, 1);
+            const auto sourceId = MakeSyncSourceId(10, 1);
+            const NDDisk::TBlockSelector selector{7, 0, BlockSize};
+            const TString payload = MakeData('R', BlockSize);
+            auto sync = std::make_unique<NDDisk::TEvSync>(destCreds);
+            if (fromBuffer) {
+                auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
+                    creds, selector, 10, NDDisk::TWriteInstruction(0));
+                write->AddPayload(TRope(payload));
+                SendToDDisk(ctx, source.PBServiceId, write.release());
+                auto raw = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(source);
+                ctx.SendPDiskResponse(source, *raw, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+                AssertStatus(WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx), TReplyStatus::OK);
+                sync->AddSegmentFromPB(sourceId, *creds.DDiskInstanceGuid, selector, 10, 1);
+            } else {
+                auto write = std::make_unique<NDDisk::TEvWrite>(creds, selector, NDDisk::TWriteInstruction(0));
+                write->AddPayload(MakeAlignedRope(payload));
+                auto initial = DoWriteWithChunkAllocation(ctx, source, std::move(write),
+                    source.FirstChunkId + PersistentBufferInitChunks, 0, payload, true, true);
+                AssertStatus(initial.WriteResult, TReplyStatus::OK);
+                sync->AddSegmentFromDDisk(sourceId, *creds.DDiskInstanceGuid, selector);
+            }
+
+            SendToDDisk(ctx, dest.ServiceId, sync.release(), 456);
+            // Stop the source after delivery, before the PDisk reply.
+            auto read = ctx.WaitPDiskRequest<NPDisk::TEvChunkReadRaw>(source);
+            SendToDDisk(ctx, source.ServiceId, new TEvents::TEvPoison());
+            auto result = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
+            AssertStatus(result, TReplyStatus::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 456);
+            ctx.SendPDiskResponse(source, *read, new NPDisk::TEvChunkReadRawResult(TRope(payload)));
+        }
+    }
+
+    Y_UNIT_TEST(PoisonFailsAcceptedSyncWaitingForRead) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(10, 1);
+        const auto creds = Connect(ctx, disk.ServiceId, 50, 1);
+        const auto source = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(MakeBlobStorageDDiskId(NodeId, 99, 1), source);
+        const auto sourceId = MakeSyncSourceId(99, 1);
+        auto sync = std::make_unique<NDDisk::TEvSync>(creds);
+        sync->AddSegmentFromDDisk(sourceId, 42, NDDisk::TBlockSelector(0, 0, BlockSize));
+        SendToDDisk(ctx, disk.ServiceId, sync.release(), 123);
+        auto read = ctx.Runtime.WaitForEdgeActorEvent({source});
+        UNIT_ASSERT_VALUES_EQUAL(read->GetTypeRewrite(), static_cast<ui32>(NDDisk::TEv::EvRead));
+
+        SendToDDisk(ctx, disk.ServiceId, new TEvents::TEvPoison());
+        auto result = WaitFromDDisk<NDDisk::TEvSyncResult>(ctx);
+        AssertStatus(result, TReplyStatus::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 123);
     }
 
     Y_UNIT_TEST(LateOutdatedSyncReadResultDoesNotLogUnknownSync) {

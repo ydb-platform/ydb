@@ -498,7 +498,10 @@ TClusterMap::TPDiskIDSet TGuardian::GetAllowedPDisks(
     for (const auto& kv : ByPile) {
         Y_ABORT_UNLESS(all.ByPile.contains(kv.first));
 
-        if (kv.first && !CheckRatio(kv, all.ByPile, PileRatio)) {
+        const auto it = all.AlreadyFaultyByPile.find(kv.first);
+        const ui32 alreadyFaulty = it == all.AlreadyFaultyByPile.end() ? 0 : it->second;
+        if (kv.first && !CheckRatio(alreadyFaulty + kv.second.size(), all.ByPile.at(kv.first).size(), PileRatio)) {
+            issuesBuilder << "Already FAULTY in pile " << kv.first << "# " << alreadyFaulty << ". ";
             LOG_IGNORED(Pile);
             for (auto& pdisk : kv.second) {
                 disallowed.emplace(pdisk, NKikimrCms::TPDiskInfo::RATIO_BY_PILE);
@@ -1254,6 +1257,12 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
 
             const bool driveChanged = info.IsDriveStatusChanged();
             const bool maintenanceChanged = info.IsMaintenanceStatusChanged();
+
+            // Count earlier waves against the pile limit without requesting another status change.
+            // Forced drives and drives recovering in this cycle do not consume the budget.
+            if (!driveChanged && info.GetStatus() == EPDiskStatus::FAULTY && !info.HasForcedStatus() && it->second.PileId.Defined()) {
+                ++all.AlreadyFaultyByPile[ToString(*it->second.PileId)];
+            }
 
             if (driveChanged) {
                 if (info.IsNewStatusGood() || info.HasForcedStatus()) {

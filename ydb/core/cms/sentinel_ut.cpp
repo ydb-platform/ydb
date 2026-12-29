@@ -843,6 +843,37 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         env.SetPDiskState(pdisks, NKikimrBlobStorage::TPDiskState::Normal, EPDiskStatus::ACTIVE);
     }
 
+    Y_UNIT_TEST(PDiskPileGuardSuccessiveFailures) {
+        NKikimrCms::TCmsConfig config;
+        config.MutableSentinelConfig()->SetDefaultStateLimit(1);
+        config.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::FAULTY);
+        TTestEnv env(8, 1, config);
+        env.MockBridgeModePiles(2);
+        env.UpdateConfig();
+
+        // Even-indexed nodes form one pile. A forced drive does not count towards the 50% limit.
+        env.SetNodeFaulty(env.GetNodeId(6), true);
+        env.SetPDiskState({env.PDiskId(6)}, NKikimrBlobStorage::TPDiskState::Normal, EPDiskStatus::FAULTY);
+        env.SetPDiskState({env.PDiskId(0), env.PDiskId(2)}, FaultyStates[0], EPDiskStatus::FAULTY);
+
+        const auto next = env.PDiskId(4);
+        env.SetPDiskState({next}, FaultyStates[0]);
+        const auto edge = env.AllocateEdgeActor();
+        auto request = MakeHolder<TEvCms::TEvGetSentinelStateRequest>();
+        auto* range = request->Record.AddRanges();
+        range->SetBegin(next.NodeId);
+        range->SetEnd(next.NodeId);
+        env.Send(new IEventHandle(env.GetSentinelActor(), edge, request.Release()));
+        auto response = env.GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(edge);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.PDisksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetPDisks(0).GetInfo().GetIgnoreReason(), NKikimrCms::TPDiskInfo::RATIO_BY_PILE);
+
+        // Recovery releases capacity. Sentinel rechecks the previously blocked drive after resetting its counter.
+        env.SetPDiskState({env.PDiskId(0)}, NKikimrBlobStorage::TPDiskState::Normal, EPDiskStatus::ACTIVE);
+        env.SetPDiskState({next}, FaultyStates[0], EPDiskStatus::FAULTY);
+    }
+
     Y_UNIT_TEST(PDiskPileGuardFullPile) {
         TTestEnv env(8, 4);
         env.MockBridgeModePiles(2);

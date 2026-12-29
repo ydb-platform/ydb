@@ -173,10 +173,8 @@ public:
         }
 
         // Metadata is shared by all reads of a topic, but each read can select its own consumer.
-        // YTFlow provisions hinted consumers and their read rules during pipeline preparation.
-        const bool managedByYtflow = State_->IsYtflowEngine() && topicKeyParser.GetConsumer() &&
-                                     !State_->Configuration->ClustersConfigurationSettings.at(cluster).ConfigManagerEndpoint.empty();
-        if (!managedByYtflow && consumerName && !consumerName->empty() && topicMeta->FederatedTopic) {
+        // YTFlow provisions consumers and read rules during pipeline preparation.
+        if (!State_->IsYtflowEngine() && consumerName && !consumerName->empty() && topicMeta->FederatedTopic) {
             for (const auto& topic : *topicMeta->FederatedTopic) {
                 // A zero partition count means that topic description failed or the physical cluster is unavailable for read.
                 if (topic.PartitionsCount && !topic.Consumers.contains(*consumerName)) {

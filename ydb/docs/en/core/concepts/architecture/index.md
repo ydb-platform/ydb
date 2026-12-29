@@ -66,7 +66,7 @@ From the user's perspective, everything inside {{ ydb-short-name }} is organized
 
 Logically, from the user's perspective, both types of tables look the same. The main difference between row-oriented and column-oriented tables lies in how the data is physically stored. In row-oriented tables, the values of all columns in each row are stored together. In contrast, in column-oriented tables, each column is stored separately, meaning that cells from different rows are stored next to each other within the same column.
 
-Regardless of the type, each table must have a primary key. Column-oriented tables can only have `NOT NULL` columns in primary keys. Table data is physically sorted by the primary key.
+Regardless of the type, each table must have a primary key. By default, column-oriented tables can only have `NOT NULL` columns in primary keys; for details, see [NULL in the primary key of a column-oriented table](../datamodel/table.md#olap-nullable-primary-key). Table data is physically sorted by the primary key.
 
 Partitioning works differently in row-oriented and column-oriented tables:
 

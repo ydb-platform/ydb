@@ -2327,10 +2327,8 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
 
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         csControllerGuard->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
-        for (ui32 i = 0; i < 60 && !csControllerGuard->GetCompactionFinishedCounter().Val(); ++i) {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPeriodicWakeup>(true));
-            runtime.SimulateSleep(TDuration::Seconds(1));
-        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            CompactTable(runtime, sender, tableId, /*forcedCompactionTxId=*/1), NKikimrTxDataShard::TEvCompactTableResult::OK);
         UNIT_ASSERT_GT(csControllerGuard->GetCompactionFinishedCounter().Val(), 0);
     }
 

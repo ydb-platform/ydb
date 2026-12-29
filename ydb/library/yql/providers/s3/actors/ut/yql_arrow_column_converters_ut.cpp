@@ -27,7 +27,10 @@ using namespace NKikimr::NMiniKQL;
 
 namespace {
 
-enum class ENullability { Optional, Required };
+enum class ENullability {
+    Optional,
+    Required
+};
 
 struct TTestFixture {
     TScopedAlloc Alloc{ __LOCATION__ };
@@ -63,7 +66,8 @@ struct TTestFixture {
         return TOptionalType::Create(type, Env);
     }
 
-    std::shared_ptr<arrow::Array> ConvertDecimal(const std::shared_ptr<arrow::Array>& input, ui8 precision, ui8 scale, ENullability nullability = ENullability::Optional) {
+    std::shared_ptr<arrow::Array> ConvertDecimal(
+        const std::shared_ptr<arrow::Array>& input, ui8 precision, ui8 scale, ENullability nullability = ENullability::Optional) {
         auto type = DecimalType(precision, scale, nullability);
         std::shared_ptr<arrow::DataType> targetType;
         UNIT_ASSERT(ConvertArrowType(type, targetType));
@@ -116,8 +120,8 @@ std::vector<TString> GetDecimalValues(const std::shared_ptr<arrow::Array>& array
 // Exercise real Parquet serialization and decoding, including row groups and chunks.
 std::shared_ptr<arrow::Table> ReadDecimalParquet(const arrow::ArrayVector& chunks) {
     const auto type = chunks.front()->type();
-    const auto table = arrow::Table::Make(arrow::schema({arrow::field("amount", type)}),
-        {std::make_shared<arrow::ChunkedArray>(chunks, type)});
+    const auto table =
+        arrow::Table::Make(arrow::schema({ arrow::field("amount", type) }), { std::make_shared<arrow::ChunkedArray>(chunks, type) });
     const auto stream = arrow::io::BufferOutputStream::Create();
     UNIT_ASSERT_C(stream.ok(), stream.status().ToString());
     const auto status = parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *stream, 2);
@@ -125,8 +129,7 @@ std::shared_ptr<arrow::Table> ReadDecimalParquet(const arrow::ArrayVector& chunk
     const auto buffer = (*stream)->Finish();
     UNIT_ASSERT_C(buffer.ok(), buffer.status().ToString());
     std::unique_ptr<parquet::arrow::FileReader> reader;
-    UNIT_ASSERT(parquet::arrow::OpenFile(std::make_shared<arrow::io::BufferReader>(*buffer),
-        arrow::default_memory_pool(), &reader).ok());
+    UNIT_ASSERT(parquet::arrow::OpenFile(std::make_shared<arrow::io::BufferReader>(*buffer), arrow::default_memory_pool(), &reader).ok());
     reader->set_batch_size(2);
     std::vector<std::shared_ptr<arrow::Table>> rowGroups;
     for (int i = 0; i < reader->num_row_groups(); ++i) {
@@ -346,101 +349,104 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
 
     Y_UNIT_TEST(DecimalMatchingNonDefaultControl) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(10, 2, {"12345", "-1", "0", std::nullopt});
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input, 10, 2), 10, 2),
-            (std::vector<TString>{"123.45", "-0.01", "0", "NULL"}));
+        const auto input = MakeDecimalArray(10, 2, { "12345", "-1", "0", std::nullopt });
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetDecimalValues(f.ConvertDecimal(input, 10, 2), 10, 2), (std::vector<TString>{ "123.45", "-0.01", "0", "NULL" }));
     }
 
     Y_UNIT_TEST(DecimalScaleIncreasePreservesValue) {
         TTestFixture f;
-        for (const auto precision : {10, 12}) {
-            const auto input = MakeDecimalArray(precision, 2, {"999", "12345", "-1", "0", std::nullopt, "67890"})->Slice(1);
+        for (const auto precision : { 10, 12 }) {
+            const auto input = MakeDecimalArray(precision, 2, { "999", "12345", "-1", "0", std::nullopt, "67890" })->Slice(1);
             const auto output = f.ConvertDecimal(input, 22, 9);
-            UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(output, 22, 9),
-                (std::vector<TString>{"123.45", "-0.01", "0", "NULL", "678.9"}));
+            UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(output, 22, 9), (std::vector<TString>{ "123.45", "-0.01", "0", "NULL", "678.9" }));
         }
     }
 
     Y_UNIT_TEST(DecimalMatchingNonDefaultAndSlicedInput) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(10, 2, {"100", "200", std::nullopt, "-300", "0"});
-        for (const auto& array : {input, input->Slice(1, 3), input->Slice(3, 0)}) {
+        const auto input = MakeDecimalArray(10, 2, { "100", "200", std::nullopt, "-300", "0" });
+        for (const auto& array : { input, input->Slice(1, 3), input->Slice(3, 0) }) {
             const auto output = f.ConvertDecimal(array, 10, 2);
             UNIT_ASSERT_VALUES_EQUAL(output->offset(), array->offset());
             UNIT_ASSERT_VALUES_EQUAL(output->null_count(), array->null_count());
             UNIT_ASSERT(output->data()->buffers[1] == array->data()->buffers[1]);
         }
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input->Slice(1, 3), 10, 2), 10, 2),
-            (std::vector<TString>{"2", "NULL", "-3"}));
-        const auto required = MakeDecimalArray(10, 2, {"100", "-200", "300"})->Slice(2);
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(required, 10, 2, ENullability::Required), 10, 2),
-            (std::vector<TString>{"3"}));
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetDecimalValues(f.ConvertDecimal(input->Slice(1, 3), 10, 2), 10, 2), (std::vector<TString>{ "2", "NULL", "-3" }));
+        const auto required = MakeDecimalArray(10, 2, { "100", "-200", "300" })->Slice(2);
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetDecimalValues(f.ConvertDecimal(required, 10, 2, ENullability::Required), 10, 2), (std::vector<TString>{ "3" }));
     }
 
     Y_UNIT_TEST(DecimalWiderPrecisionPreservesOffsetAndNulls) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(5, 2,
-            {"1", std::nullopt, "2", std::nullopt, "3", "4", "5", std::nullopt, "6", "-99999", std::nullopt, "0"})->Slice(9);
+        const auto input =
+            MakeDecimalArray(5, 2, { "1", std::nullopt, "2", std::nullopt, "3", "4", "5", std::nullopt, "6", "-99999", std::nullopt, "0" })
+                ->Slice(9);
         const auto output = f.ConvertDecimal(input, 22, 2);
         UNIT_ASSERT_VALUES_EQUAL(output->offset(), 9);
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(output, 22, 2),
-            (std::vector<TString>{"-999.99", "NULL", "0"}));
+        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(output, 22, 2), (std::vector<TString>{ "-999.99", "NULL", "0" }));
     }
 
     Y_UNIT_TEST(DecimalExactScaleDecreasePreservesValue) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(12, 4, {"1", "1234500", "-100", std::nullopt, "0"})->Slice(1);
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input, 5, 2), 5, 2),
-            (std::vector<TString>{"123.45", "-0.01", "NULL", "0"}));
+        const auto input = MakeDecimalArray(12, 4, { "1", "1234500", "-100", std::nullopt, "0" })->Slice(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetDecimalValues(f.ConvertDecimal(input, 5, 2), 5, 2), (std::vector<TString>{ "123.45", "-0.01", "NULL", "0" }));
     }
 
     Y_UNIT_TEST(DecimalNonExactScaleDecreaseIsRejected) {
         TTestFixture f;
-        for (const auto& value : {"1234501", "-1234501"}) {
-            AssertDecimalConversionError([&] { f.ConvertDecimal(MakeDecimalArray(12, 4, {value}), 22, 2); },
-                "Decimal(12, 4)", "Decimal(22, 2)", "lose data");
+        for (const auto& value : { "1234501", "-1234501" }) {
+            AssertDecimalConversionError([&] {
+                f.ConvertDecimal(MakeDecimalArray(12, 4, { value }), 22, 2);
+            }, "Decimal(12, 4)", "Decimal(22, 2)", "lose data");
         }
     }
 
     Y_UNIT_TEST(DecimalNarrowerPrecisionChecksValues) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(38, 2, {"100000", "99999", "-99999", std::nullopt, "0"})->Slice(1);
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input, 5, 2), 5, 2),
-            (std::vector<TString>{"999.99", "-999.99", "NULL", "0"}));
-        for (const auto& value : {"100000", "-100000"}) {
-            AssertDecimalConversionError([&] { f.ConvertDecimal(MakeDecimalArray(38, 2, {value}), 5, 2); },
-                "Decimal(38, 2)", "Decimal(5, 2)", "precision");
+        const auto input = MakeDecimalArray(38, 2, { "100000", "99999", "-99999", std::nullopt, "0" })->Slice(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetDecimalValues(f.ConvertDecimal(input, 5, 2), 5, 2), (std::vector<TString>{ "999.99", "-999.99", "NULL", "0" }));
+        for (const auto& value : { "100000", "-100000" }) {
+            AssertDecimalConversionError([&] {
+                f.ConvertDecimal(MakeDecimalArray(38, 2, { value }), 5, 2);
+            }, "Decimal(38, 2)", "Decimal(5, 2)", "precision");
         }
     }
 
     Y_UNIT_TEST(DecimalScaleIncreaseChecksTargetRange) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(16, 2, {"999999999999999", "-999999999999999", "0"});
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input, 22, 9), 22, 9),
-            (std::vector<TString>{"9999999999999.99", "-9999999999999.99", "0"}));
-        for (const auto& value : {"1000000000000000", "-1000000000000000"}) {
-            AssertDecimalConversionError([&] { f.ConvertDecimal(MakeDecimalArray(16, 2, {value}), 22, 9); },
-                "Decimal(16, 2)", "Decimal(22, 9)", "precision");
+        const auto input = MakeDecimalArray(16, 2, { "999999999999999", "-999999999999999", "0" });
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetDecimalValues(f.ConvertDecimal(input, 22, 9), 22, 9), (std::vector<TString>{ "9999999999999.99", "-9999999999999.99", "0" }));
+        for (const auto& value : { "1000000000000000", "-1000000000000000" }) {
+            AssertDecimalConversionError([&] {
+                f.ConvertDecimal(MakeDecimalArray(16, 2, { value }), 22, 9);
+            }, "Decimal(16, 2)", "Decimal(22, 9)", "precision");
         }
     }
 
     Y_UNIT_TEST(DecimalRescaleCannotWrapInt128) {
         TTestFixture f;
         // (2^94 + 1) * 10^34 wraps to 10^34 in 128 bits, which fits precision 35.
-        for (const auto& value : {"19807040628566084398385987585", "-19807040628566084398385987585"}) {
-            AssertDecimalConversionError([&] { f.ConvertDecimal(MakeDecimalArray(29, 0, {value}), 35, 34); },
-                "Decimal(29, 0)", "Decimal(35, 34)", "precision");
+        for (const auto& value : { "19807040628566084398385987585", "-19807040628566084398385987585" }) {
+            AssertDecimalConversionError([&] {
+                f.ConvertDecimal(MakeDecimalArray(29, 0, { value }), 35, 34);
+            }, "Decimal(29, 0)", "Decimal(35, 34)", "precision");
         }
     }
 
     Y_UNIT_TEST(DecimalScaleIncreaseWithNoIntegerDigits) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(38, 0, {"0", std::nullopt});
-        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input, 35, 35), 35, 35),
-            (std::vector<TString>{"0", "NULL"}));
-        for (const auto& value : {"1", "-1"}) {
-            AssertDecimalConversionError([&] { f.ConvertDecimal(MakeDecimalArray(38, 0, {value}), 35, 35); },
-                "Decimal(38, 0)", "Decimal(35, 35)", "precision");
+        const auto input = MakeDecimalArray(38, 0, { "0", std::nullopt });
+        UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input, 35, 35), 35, 35), (std::vector<TString>{ "0", "NULL" }));
+        for (const auto& value : { "1", "-1" }) {
+            AssertDecimalConversionError([&] {
+                f.ConvertDecimal(MakeDecimalArray(38, 0, { value }), 35, 35);
+            }, "Decimal(38, 0)", "Decimal(35, 35)", "precision");
         }
     }
 
@@ -448,38 +454,37 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
         TTestFixture f;
         // Arrow permits scales outside Parquet's [0, 38] range. Neither direction
         // may index Rescale's multiplier table beyond 38, even for zero.
-        for (const auto scale : {39, -39}) {
-            const auto zeros = MakeDecimalArray(38, scale, {"1", "0", std::nullopt})->Slice(1);
-            UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(zeros, 35, 0), 35, 0),
-                (std::vector<TString>{"0", "NULL"}));
-            for (const auto& input : {MakeDecimalArray(38, scale, {std::nullopt}), MakeDecimalArray(38, scale, {})}) {
+        for (const auto scale : { 39, -39 }) {
+            const auto zeros = MakeDecimalArray(38, scale, { "1", "0", std::nullopt })->Slice(1);
+            UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(zeros, 35, 0), 35, 0), (std::vector<TString>{ "0", "NULL" }));
+            for (const auto& input : { MakeDecimalArray(38, scale, { std::nullopt }), MakeDecimalArray(38, scale, {}) }) {
                 const auto output = f.ConvertDecimal(input, 35, 0);
                 UNIT_ASSERT(output->ValidateFull().ok());
                 UNIT_ASSERT_VALUES_EQUAL(output->length(), input->length());
                 UNIT_ASSERT_VALUES_EQUAL(output->null_count(), input->null_count());
             }
             const TString source = TStringBuilder() << "Decimal(38, " << scale << ")";
-            for (const auto& value : {"1", "-1"}) {
-                AssertDecimalConversionError([&] { f.ConvertDecimal(MakeDecimalArray(38, scale, {value}), 35, 0); },
-                    source, "Decimal(35, 0)", scale > 0 ? "lose data" : "precision");
+            for (const auto& value : { "1", "-1" }) {
+                AssertDecimalConversionError([&] {
+                    f.ConvertDecimal(MakeDecimalArray(38, scale, { value }), 35, 0);
+                }, source, "Decimal(35, 0)", scale > 0 ? "lose data" : "precision");
             }
         }
     }
 
     Y_UNIT_TEST(DecimalMaximumPrecisionBoundary) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(38, 0,
-            {"99999999999999999999999999999999999", "-99999999999999999999999999999999999"});
+        const auto input = MakeDecimalArray(38, 0, { "99999999999999999999999999999999999", "-99999999999999999999999999999999999" });
         UNIT_ASSERT_VALUES_EQUAL(GetDecimalValues(f.ConvertDecimal(input, 35, 0), 35, 0),
-            (std::vector<TString>{"99999999999999999999999999999999999", "-99999999999999999999999999999999999"}));
-        AssertDecimalConversionError([&] { f.ConvertDecimal(MakeDecimalArray(38, 0,
-            {"100000000000000000000000000000000000"}), 35, 0); },
-            "Decimal(38, 0)", "Decimal(35, 0)", "precision");
+            (std::vector<TString>{ "99999999999999999999999999999999999", "-99999999999999999999999999999999999" }));
+        AssertDecimalConversionError([&] {
+            f.ConvertDecimal(MakeDecimalArray(38, 0, { "100000000000000000000000000000000000" }), 35, 0);
+        }, "Decimal(38, 0)", "Decimal(35, 0)", "precision");
     }
 
     Y_UNIT_TEST(DecimalAllNullAndEmptyArrays) {
         TTestFixture f;
-        for (const auto& input : {MakeDecimalArray(38, 38, {std::nullopt, std::nullopt})->Slice(1), MakeDecimalArray(38, 38, {})}) {
+        for (const auto& input : { MakeDecimalArray(38, 38, { std::nullopt, std::nullopt })->Slice(1), MakeDecimalArray(38, 38, {}) }) {
             const auto output = f.ConvertDecimal(input, 5, 2);
             UNIT_ASSERT(output->ValidateFull().ok());
             UNIT_ASSERT_VALUES_EQUAL(output->length(), input->length());
@@ -488,60 +493,57 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
     }
 
     Y_UNIT_TEST(DecimalParquetScaleIncreaseAndChunks) {
-        const auto table = ReadDecimalParquet({
-            MakeDecimalArray(12, 2, {"0", "12345", "-1"})->Slice(1),
-            MakeDecimalArray(12, 2, {std::nullopt, "0", "67890"})});
+        const auto table = ReadDecimalParquet(
+            { MakeDecimalArray(12, 2, { "0", "12345", "-1" })->Slice(1), MakeDecimalArray(12, 2, { std::nullopt, "0", "67890" }) });
         UNIT_ASSERT(table->column(0)->num_chunks() > 1);
-        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 22, 9),
-            (std::vector<TString>{"123.45", "-0.01", "NULL", "0", "678.9"}));
+        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 22, 9), (std::vector<TString>{ "123.45", "-0.01", "NULL", "0", "678.9" }));
     }
 
     Y_UNIT_TEST(DecimalParquetExactScaleDecrease) {
-        const auto table = ReadDecimalParquet({MakeDecimalArray(12, 4, {"1234500", "-100", "0", std::nullopt})});
-        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 5, 2),
-            (std::vector<TString>{"123.45", "-0.01", "0", "NULL"}));
+        const auto table = ReadDecimalParquet({ MakeDecimalArray(12, 4, { "1234500", "-100", "0", std::nullopt }) });
+        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 5, 2), (std::vector<TString>{ "123.45", "-0.01", "0", "NULL" }));
     }
 
     Y_UNIT_TEST(DecimalParquetLossyScaleDecreaseIsRejected) {
-        const auto table = ReadDecimalParquet({MakeDecimalArray(12, 4, {"1234500", std::nullopt, "-1234501"})});
-        AssertDecimalConversionError([&] { ConvertDecimalParquet(table, 22, 2); },
-            "Decimal(12, 4)", "Decimal(22, 2)", "lose data");
+        const auto table = ReadDecimalParquet({ MakeDecimalArray(12, 4, { "1234500", std::nullopt, "-1234501" }) });
+        AssertDecimalConversionError([&] {
+            ConvertDecimalParquet(table, 22, 2);
+        }, "Decimal(12, 4)", "Decimal(22, 2)", "lose data");
     }
 
     Y_UNIT_TEST(DecimalParquetNarrowerPrecision) {
-        const auto table = ReadDecimalParquet({MakeDecimalArray(12, 2, {"99999", "-99999", "0", std::nullopt})});
-        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 5, 2),
-            (std::vector<TString>{"999.99", "-999.99", "0", "NULL"}));
-        const auto overflow = ReadDecimalParquet({MakeDecimalArray(12, 2, {"99999", std::nullopt, "-100000"})});
-        AssertDecimalConversionError([&] { ConvertDecimalParquet(overflow, 5, 2); },
-            "Decimal(12, 2)", "Decimal(5, 2)", "precision");
+        const auto table = ReadDecimalParquet({ MakeDecimalArray(12, 2, { "99999", "-99999", "0", std::nullopt }) });
+        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 5, 2), (std::vector<TString>{ "999.99", "-999.99", "0", "NULL" }));
+        const auto overflow = ReadDecimalParquet({ MakeDecimalArray(12, 2, { "99999", std::nullopt, "-100000" }) });
+        AssertDecimalConversionError([&] {
+            ConvertDecimalParquet(overflow, 5, 2);
+        }, "Decimal(12, 2)", "Decimal(5, 2)", "precision");
     }
 
     Y_UNIT_TEST(DecimalParquetRescaleOverflowIsRejected) {
-        const auto table = ReadDecimalParquet({MakeDecimalArray(29, 0, {"19807040628566084398385987585"})});
-        AssertDecimalConversionError([&] { ConvertDecimalParquet(table, 35, 34); },
-            "Decimal(29, 0)", "Decimal(35, 34)", "precision");
+        const auto table = ReadDecimalParquet({ MakeDecimalArray(29, 0, { "19807040628566084398385987585" }) });
+        AssertDecimalConversionError([&] {
+            ConvertDecimalParquet(table, 35, 34);
+        }, "Decimal(29, 0)", "Decimal(35, 34)", "precision");
     }
 
     Y_UNIT_TEST(DecimalParquetDifferentFileSchemas) {
-        const std::vector<std::tuple<int, int, std::string>> schemas = {
-            {12, 2, "12345"}, {22, 9, "123450000000"}, {14, 4, "1234500"}};
+        const std::vector<std::tuple<int, int, std::string>> schemas = { { 12, 2, "12345" }, { 22, 9, "123450000000" }, { 14, 4, "1234500" } };
         for (const auto& [precision, scale, value] : schemas) {
-            const auto table = ReadDecimalParquet({MakeDecimalArray(precision, scale, {value, std::nullopt})});
-            UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 22, 9), (std::vector<TString>{"123.45", "NULL"}));
+            const auto table = ReadDecimalParquet({ MakeDecimalArray(precision, scale, { value, std::nullopt }) });
+            UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 22, 9), (std::vector<TString>{ "123.45", "NULL" }));
         }
     }
 
     Y_UNIT_TEST(DecimalParquetMatchingNonDefaultWriteRead) {
         TTestFixture f;
-        const auto input = MakeDecimalArray(10, 2, {"12345", "-9999999999", "0", std::nullopt});
+        const auto input = MakeDecimalArray(10, 2, { "12345", "-9999999999", "0", std::nullopt });
         const auto block = f.ConvertDecimal(input, 10, 2);
         const auto writer = BuildOutputColumnConverter("amount", f.DecimalType(10, 2));
         const auto fileArray = writer(block);
         UNIT_ASSERT(fileArray->type()->Equals(arrow::decimal128(10, 2)));
-        const auto table = ReadDecimalParquet({fileArray});
-        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 10, 2),
-            (std::vector<TString>{"123.45", "-99999999.99", "0", "NULL"}));
+        const auto table = ReadDecimalParquet({ fileArray });
+        UNIT_ASSERT_VALUES_EQUAL(ConvertDecimalParquet(table, 10, 2), (std::vector<TString>{ "123.45", "-99999999.99", "0", "NULL" }));
     }
 
     Y_UNIT_TEST(Decimal256IsExplicitlyRejected) {
@@ -550,11 +552,13 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
         UNIT_ASSERT(builder.Append(arrow::Decimal256("12345")).ok());
         std::shared_ptr<arrow::Array> input;
         UNIT_ASSERT(builder.Finish(&input).ok());
-        AssertDecimalConversionError([&] { f.ConvertDecimal(input, 22, 9); },
-            "Decimal256(40, 2)", "Decimal(22, 9)", "Unsupported");
-        const auto table = ReadDecimalParquet({input});
-        AssertDecimalConversionError([&] { ConvertDecimalParquet(table, 22, 9); },
-            "Decimal256(40, 2)", "Decimal(22, 9)", "Unsupported");
+        AssertDecimalConversionError([&] {
+            f.ConvertDecimal(input, 22, 9);
+        }, "Decimal256(40, 2)", "Decimal(22, 9)", "Unsupported");
+        const auto table = ReadDecimalParquet({ input });
+        AssertDecimalConversionError([&] {
+            ConvertDecimalParquet(table, 22, 9);
+        }, "Decimal256(40, 2)", "Decimal(22, 9)", "Unsupported");
     }
 
     Y_UNIT_TEST(MissingOptionalColumnIsFilledWithNulls) {

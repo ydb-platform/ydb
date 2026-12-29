@@ -592,14 +592,14 @@ TColumnConverter ArrowDecimalAsYqlDecimal(const std::string& columnName, i32 src
         // Every valid source value fits, and the unscaled representation is unchanged.
         return [](const std::shared_ptr<arrow::Array>& value) -> std::shared_ptr<arrow::Array> {
             const auto decimals = std::static_pointer_cast<arrow::Decimal128Array>(value);
-            return std::make_shared<arrow::FixedSizeBinaryArray>(arrow::fixed_size_binary(16), decimals->length(),
-                decimals->values(), decimals->null_bitmap(), decimals->null_count(), decimals->offset());
+            return std::make_shared<arrow::FixedSizeBinaryArray>(arrow::fixed_size_binary(16), decimals->length(), decimals->values(),
+                decimals->null_bitmap(), decimals->null_count(), decimals->offset());
         };
     }
 
-    const TString context = TStringBuilder() << "Cannot convert Decimal(" << srcPrecision << ", " << srcScale
-        << ") to Decimal(" << static_cast<ui32>(dstPrecision) << ", " << static_cast<ui32>(dstScale)
-        << ") for field: " << columnName << ": ";
+    const TString context = TStringBuilder() << "Cannot convert Decimal(" << srcPrecision << ", " << srcScale << ") to Decimal("
+                                             << static_cast<ui32>(dstPrecision) << ", " << static_cast<ui32>(dstScale)
+                                             << ") for field: " << columnName << ": ";
     const i64 scaleIncrease = static_cast<i64>(dstScale) - srcScale;
     const i64 unscaledPrecision = dstPrecision - scaleIncrease;
     return [context, srcScale, dstPrecision, dstScale, scaleIncrease, unscaledPrecision](const std::shared_ptr<arrow::Array>& value) {
@@ -798,9 +798,9 @@ TColumnConverter BuildCustomConverter(const std::string& columnName, const std::
             if (slotItem == NUdf::EDataSlot::Decimal) {
                 const auto& decimalType = static_cast<const arrow::Decimal256Type&>(*originalType);
                 const auto [precision, scale] = static_cast<TDataDecimalType*>(unpackedYqlType)->GetParams();
-                throw parquet::ParquetException(TStringBuilder() << "Unsupported Decimal256(" << decimalType.precision()
-                    << ", " << decimalType.scale() << ") for field: " << columnName << ", declared Decimal("
-                    << static_cast<ui32>(precision) << ", " << static_cast<ui32>(scale) << ")");
+                throw parquet::ParquetException(TStringBuilder() << "Unsupported Decimal256(" << decimalType.precision() << ", "
+                                                                 << decimalType.scale() << ") for field: " << columnName << ", declared Decimal("
+                                                                 << static_cast<ui32>(precision) << ", " << static_cast<ui32>(scale) << ")");
             }
             return {};
         }

@@ -9,38 +9,19 @@
 
 namespace NKikimr::NOlap::NIndexes {
 
-namespace {
-
-bool IsSupportedTypeForEquals(const NScheme::TTypeId typeId) {
-    if (!NScheme::NTypeIds::IsYqlType(typeId)) {
-        return false;
-    }
-
-    switch (typeId) {
-        case NScheme::NTypeIds::Yson:
-        case NScheme::NTypeIds::Json:
-            return false;
-        default:
-            return true;
-    }
-}
-
-bool IsSupportedColumnType(const NScheme::TTypeId typeId, const TReadDataExtractorContainer& dataExtractor) {
-    const bool isJsonSubColumn = typeId == NScheme::NTypeIds::JsonDocument && dataExtractor.HasSubColumn();
-    return IsSupportedTypeForEquals(typeId) || isJsonSubColumn;
-}
-
-}   // namespace
-
 std::shared_ptr<IIndexMeta> TBloomIndexConstructor::DoCreateIndexMeta(
     const ui32 indexId, const TString& indexName, const NSchemeShard::TOlapSchema& currentSchema, NSchemeShard::IErrorCollector& errors) const {
+    if (ColumnName.empty()) {
+        errors.AddError("column_name cannot be empty for a new index");
+        return nullptr;
+    }
     auto* columnInfo = currentSchema.GetColumns().GetByName(GetColumnName());
     if (!columnInfo) {
         errors.AddError("no column with name " + GetColumnName());
         return nullptr;
     }
 
-    if (!IsSupportedColumnType(columnInfo->GetType().GetTypeId(), GetDataExtractor())) {
+    if (!IsSupportedBloomColumnType(columnInfo->GetType().GetTypeId())) {
         errors.AddError(Sprintf("inappropriate column type for bloom index: %s", columnInfo->GetTypeName().c_str()));
         return nullptr;
     }

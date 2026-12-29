@@ -36,11 +36,13 @@ protected:
     virtual TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> DoBuildIndexOptional(
         const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>>& data, const ui32 recordsCount,
         const TIndexInfo& indexInfo) const override final;
-    virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override;
+    virtual TConclusionStatus DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override;
 
     TConclusionStatus CheckSameColumnsForModification(const IIndexMeta& newMeta) const;
 
 public:
+    TConclusionStatus ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const override;
+
     void AddColumnId(const ui32 columnId) {
         YDB_LOG_VERIFY(ColumnIds.emplace(columnId).second);
         YDB_LOG_VERIFY(ColumnIds.size() == 1);

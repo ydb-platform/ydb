@@ -19,7 +19,7 @@ For `<table_name>`, specify the table name or its full path, for example `/Root/
 ## Concurrent reads and writes
 
 * **Row-oriented tables** are locked for reads and writes while the operation runs.
-* **Column-oriented tables** remain readable. New snapshots no longer include the deleted rows. A [Snapshot Read-Only](../../../concepts/transactions.md#snapshot-read-only) transaction that took its snapshot before `TRUNCATE TABLE` can continue reading the original data. {{ ydb-short-name }} physically deletes the data in the background once older snapshots no longer need it. A concurrent read-write transaction may abort if it conflicts with `TRUNCATE TABLE`.
+* **Column-oriented tables** remain readable. [Snapshot Read-Only](../../../concepts/transactions.md#snapshot-read-only) transactions that took their snapshots before `TRUNCATE TABLE` continue to see the original data. New snapshots no longer include the deleted rows. {{ ydb-short-name }} physically deletes the data in the background once readers no longer need it. Concurrent read-write transactions may abort if they conflict with `TRUNCATE TABLE`.
 
 ## Limitations
 

@@ -31,7 +31,7 @@ View command help:
 
 ## Requirements {#requirements}
 
-- Cluster conversion must be complete. Check this with [`admin cluster bridge list piles`](list.md#piles): its output must not contain `Conversion: storage in progress; piles cannot be provisioned yet`.
+- Cluster conversion must be complete. Check this with [`admin cluster bridge list piles`](list.md#piles): the output must contain neither `Conversion: storage in progress; piles cannot be provisioned yet` nor `Rollback: storage in progress`.
 - The pile and its hosts must be present in the configuration, its static nodes must be running, and [list](list.md) must show it as `NOT_PROVISIONED`.
 - The pile must have enough drives and failure domains for static groups, State Storage, and all bridged pools. The command validates resource allocation before starting the operation: if resources are insufficient, it returns an error without starting `provision-pile`. Add the missing resources and rerun the command.
 - No other pile addition or removal can be in progress.

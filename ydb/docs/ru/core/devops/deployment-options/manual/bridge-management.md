@@ -57,9 +57,9 @@
     {{ ydb-cli }} admin cluster bridge list piles
     ```
 
-    Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, список pile изменять нельзя. Для диагностики синхронизации отдельных баз данных используйте `admin cluster bridge list databases --not-synced`.
+    Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, список pile изменять нельзя. Если вывод содержит `Rollback: storage in progress`, перейдите к [процедуре отката](#rollback). Для диагностики синхронизации отдельных баз данных используйте `admin cluster bridge list databases --not-synced`.
 
-    Выполните `admin cluster bridge list piles --format json` и убедитесь, что команда завершилась успешно. После завершения преобразования поле `conversion_in_progress` равно `false`, а единственный pile находится в состоянии `PRIMARY`.
+    Выполните `admin cluster bridge list piles --format json` и убедитесь, что команда завершилась успешно. Продолжайте только в том случае, если `conversion_in_progress` равно `false`, единственный pile находится в состоянии `PRIMARY`, а поле `pending_pile_operation` отсутствует. При откате первые два условия могут выполняться, но в поле `pending_pile_operation.kind` будет указано `rollback`.
 
 Преобразование объединяет все существующие узлы в один pile и не создаёт отдельный pile для каждого существующего датацентра. Подробнее о команде см. в [admin cluster bridge convert](../../../reference/ydb-cli/commands/bridge/convert.md).
 
@@ -147,7 +147,7 @@
     {{ ydb-cli }} admin cluster bridge list
     ```
 
-    Дождитесь исчезновения сообщения `Conversion: storage in progress; piles cannot be provisioned yet` и операций `provision-pile` или `destroy-pile` из столбца `CurrentOperation`.
+    Дождитесь исчезновения сообщения `Conversion: storage in progress; piles cannot be provisioned yet` и операций `provision-pile` или `destroy-pile` из столбца `CurrentOperation`. Если под таблицей есть сообщение `Rollback: storage in progress`, не добавляйте pile, даже если в столбце `CurrentOperation` стоит прочерк.
 
 2. Если всем существующим узлам уже назначены имена их pile, пропустите этот шаг. Иначе назначьте имена до добавления нового pile в `bridge_config`.
 
@@ -389,7 +389,7 @@ ORDER BY GroupId;
 {{ ydb-cli }} admin cluster bridge list
 ```
 
-Проверьте столбцы `PileState`, `CurrentOperation` и `LastError` для каждого pile. Поколение конфигурации и сообщения о преобразовании или откате выводятся под таблицей. См. [примеры вывода](../../../reference/ydb-cli/commands/bridge/list.md#examples).
+Проверьте столбцы `PileState`, `CurrentOperation` и `LastError` для каждого pile. Поколение состояния кластера и сообщения о преобразовании или откате выводятся под таблицей. См. [примеры вывода](../../../reference/ydb-cli/commands/bridge/list.md#examples).
 
 ### Плановая смена `PRIMARY` (switchover) {#switchover}
 

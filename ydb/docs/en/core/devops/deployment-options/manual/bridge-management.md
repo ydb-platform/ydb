@@ -57,9 +57,9 @@ Conversion enables bridge mode for system storage and, by default, for all exist
     {{ ydb-cli }} admin cluster bridge list piles
     ```
 
-    While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, do not change the pile list. To diagnose synchronization of individual databases, use `admin cluster bridge list databases --not-synced`.
+    While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, do not change the pile list. If you see `Rollback: storage in progress`, follow the [rollback procedure](#rollback) instead. To diagnose synchronization of individual databases, use `admin cluster bridge list databases --not-synced`.
 
-    Run `admin cluster bridge list piles --format json` and check that the command succeeds. When conversion is complete, `conversion_in_progress` is `false` and the only pile is `PRIMARY`.
+    Run `admin cluster bridge list piles --format json` and check that the command succeeds. Proceed only if `conversion_in_progress` is `false`, the only pile is `PRIMARY`, and the `pending_pile_operation` field is absent. During rollback, the first two conditions can hold, but `pending_pile_operation.kind` is `rollback`.
 
 Conversion puts all existing nodes into one pile; it does not create a separate pile for each existing data center. For command details, see [admin cluster bridge convert](../../../reference/ydb-cli/commands/bridge/convert.md).
 
@@ -147,7 +147,7 @@ Adding a pile allocates its storage and synchronizes bridged data without stoppi
     {{ ydb-cli }} admin cluster bridge list
     ```
 
-    Wait until the `Conversion: storage in progress; piles cannot be provisioned yet` message and any `provision-pile` or `destroy-pile` entries in `CurrentOperation` disappear.
+    Wait until the `Conversion: storage in progress; piles cannot be provisioned yet` message and any `provision-pile` or `destroy-pile` entries in `CurrentOperation` disappear. If `Rollback: storage in progress` appears below the table, do not add a pile even if `CurrentOperation` shows a dash.
 
 2. If every existing node already has its pile name assigned, skip this step. Otherwise, assign the names before adding the new pile to `bridge_config`.
 
@@ -389,7 +389,7 @@ Shows the current state of each pile configured on the {{ ydb-short-name }} clus
 {{ ydb-cli }} admin cluster bridge list
 ```
 
-Check `PileState`, `CurrentOperation`, and `LastError` for each pile. The generation and any conversion or rollback messages appear below the table. See [output examples](../../../reference/ydb-cli/commands/bridge/list.md#examples).
+Check `PileState`, `CurrentOperation`, and `LastError` for each pile. The cluster state generation and any conversion or rollback messages appear below the table. See [output examples](../../../reference/ydb-cli/commands/bridge/list.md#examples).
 
 ### Planned `PRIMARY` change (switchover) {#switchover}
 

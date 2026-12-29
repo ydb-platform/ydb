@@ -60,7 +60,7 @@ List piles in human-readable format:
 
 The table shows each pile's name and state (`Pile`, `PileState`), its type (`PileType`), and the number of synchronized databases out of those requiring synchronization (`DatabasesSync`). During provisioning or removal, `CurrentOperation` shows `provision-pile` or `destroy-pile`. The `LastError` column shows the error from the last attempt. Wait for a dash in `CurrentOperation` and a pile state of `DISCONNECTED` after provisioning or `NOT_PROVISIONED` after removal.
 
-The generation appears below the table, for example `Generation: 4`. While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, do not change the pile list. During [rollback](rollback.md), the output includes `Rollback: storage in progress` and, if an attempt fails, `Rollback last error (being retried): <error>`.
+The cluster state generation appears below the table, for example `Generation: 4`. While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, do not change the pile list. During [rollback](rollback.md), the output includes `Rollback: storage in progress` and, if an attempt fails, `Rollback last error (being retried): <error>`.
 
 Example JSON output with the synchronization summary omitted:
 

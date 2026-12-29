@@ -60,7 +60,7 @@
 
 В таблице показаны имя и состояние pile (`Pile`, `PileState`), тип (`PileType`) и число синхронизированных баз данных из числа требующих синхронизации (`DatabasesSync`). Во время подготовки или удаления pile в столбце `CurrentOperation` указано `provision-pile` или `destroy-pile`. В `LastError` отображается ошибка последней попытки. Дождитесь, пока в `CurrentOperation` появится прочерк и состояние pile изменится на `DISCONNECTED` после подготовки или `NOT_PROVISIONED` после удаления.
 
-Под таблицей выводится поколение конфигурации, например `Generation: 4`. Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, не меняйте список pile. Во время [отката](rollback.md) выводится `Rollback: storage in progress`, а при ошибке — `Rollback last error (being retried): <error>`.
+Под таблицей выводится поколение состояния кластера, например `Generation: 4`. Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, не меняйте список pile. Во время [отката](rollback.md) выводится `Rollback: storage in progress`, а при ошибке — `Rollback last error (being retried): <error>`.
 
 Фрагмент вывода в формате JSON без сводки синхронизации:
 

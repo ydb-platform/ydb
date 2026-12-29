@@ -54,6 +54,6 @@
 
 ### Проверка результата {#verify}
 
-С помощью [list piles](list.md#piles) дождитесь завершения преобразования. Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, список pile изменять нельзя. Для диагностики синхронизации отдельных баз данных используйте `admin cluster bridge list databases --not-synced`.
+С помощью [list piles](list.md#piles) дождитесь завершения преобразования. Пока вывод содержит `Conversion: storage in progress; piles cannot be provisioned yet`, список pile изменять нельзя. Если вывод содержит `Rollback: storage in progress`, перейдите к [процедуре отката](rollback.md). Для диагностики синхронизации отдельных баз данных используйте `admin cluster bridge list databases --not-synced`.
 
-Выполните `admin cluster bridge list piles --format json` и убедитесь, что команда завершилась успешно. После завершения преобразования поле `conversion_in_progress` равно `false`, а единственный pile находится в состоянии `PRIMARY`.
+Выполните `admin cluster bridge list piles --format json` и убедитесь, что команда завершилась успешно. Продолжайте только в том случае, если `conversion_in_progress` равно `false`, единственный pile находится в состоянии `PRIMARY`, а поле `pending_pile_operation` отсутствует. При откате первые два условия могут выполняться, но в поле `pending_pile_operation.kind` будет указано `rollback`.

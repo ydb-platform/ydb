@@ -748,9 +748,13 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         sample();
         checkNodeState(ENodeState::GOOD);
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
-        auto* result = new NStorage::TEvNodeConfigInvokeOnRootResult;
-        result->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
-        env.Send(new IEventHandle(env.GetSentinelActor(), MakeBlobStorageNodeWardenID(nodeId), result, 0, pushCookie));
+        auto acknowledgePush = [&] {
+            auto* result = new NStorage::TEvNodeConfigInvokeOnRootResult;
+            result->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
+            result->Record.SetSelfHealCompleted(true);
+            env.Send(new IEventHandle(env.GetSentinelActor(), MakeBlobStorageNodeWardenID(nodeId), result, 0, pushCookie));
+        };
+        acknowledgePush();
         pushes.clear();
 
         {
@@ -778,6 +782,7 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
         pushes.front().MutableSelfHealNodesStateUpdate()->ClearWaitForCompletion();
         UNIT_ASSERT_VALUES_EQUAL(pushes.front().SerializeAsString(), pulled);
+        acknowledgePush();
         env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
         sample();
         checkNodeState(ENodeState::BAD);

@@ -249,7 +249,7 @@ At the moment, the main use case for {{ ydb-short-name }} column-oriented tables
 In most cases, working with columnar tables {{ ydb-short-name }} is similar to working with row-based tables, but there are differences:
 
 {% if proto_flags.NKikimrConfig.TColumnShardConfig.allow_nullable_columns_in_pk == false %}
-* By default, only `NOT NULL` columns can be used in the primary key. Support for key columns that accept `NULL` is under development, see [NULL in the primary key of a column-oriented table](#olap-nullable-primary-key).
+* By default, only `NOT NULL` columns can be used in the primary key. Support for key columns that accept `NULL` is [under development](#olap-nullable-primary-key).
 {% endif %}
 * Data is partitioned not by the primary key, but by the hash of the partitioning columns.
 * You can configure compression individually for each column when [creating](../../../yql/reference/syntax/create_table/index.md#compression) a column-oriented table or [change](../../../yql/reference/syntax/alter_table/columns.md#compression) it later. See also [{#T}](../../compression.md).
@@ -268,7 +268,7 @@ CREATE TABLE article_column_table (
 WITH (STORE = COLUMN);
 ```
 
-### NULL in the primary key of a column-oriented table {#olap-nullable-primary-key}
+### NULL in the Primary Key of a Column-Oriented Table {#olap-nullable-primary-key}
 
 {% if proto_flags.NKikimrConfig.TColumnShardConfig.allow_nullable_columns_in_pk == false %}
 {% note warning "Experimental feature" %}
@@ -279,7 +279,7 @@ This feature is under development and is disabled by default by the `allow_nulla
 
 {% endnote %}
 
-While the flag is disabled, every primary key column of a column-oriented table must be declared with the `NOT NULL` constraint. A request that creates a column-oriented table with a key column declared without `NOT NULL` fails with an error like `Nullable key column 'author'`, where `author` is the name of that column. The flag is checked only when a table is created: if it is disabled later, the tables that already exist keep working.
+While the flag is disabled, every primary key column of a column-oriented table must be declared with the `NOT NULL` constraint. A request that creates a column-oriented table with a key column declared without `NOT NULL` fails with an error like `Nullable key column 'author'`, where `author` is the name of that column. The flag is checked when a table is created: if it is disabled later, the tables that already exist keep working. To find out whether the flag is enabled in your cluster, check its value in the [final configuration](../../../reference/configuration/feature_flags.md#check-availability).
 
 {% endif %}
 
@@ -298,18 +298,10 @@ WITH (STORE = COLUMN);
 `NULL` in a key column of a column-oriented table is handled the same way as in [row-oriented tables](#row-oriented-tables):
 
 * `NULL` is a regular key value, and the primary key remains unique. A table can contain only one row with a given set of key column values, including the case when some or all of these values are `NULL`.
-* When rows are sorted in ascending order, rows with `NULL` in a key column come before rows with any other value in this column.
-* To find rows with `NULL` in a key column, use the [IS NULL](../../../yql/reference/syntax/expressions.md#is-null) condition. The `author = NULL` comparison is not true for any row.
+* When rows are sorted by a key column in ascending order, rows with `NULL` in this column come first.
+* To find rows with `NULL` in a key column, use the [`IS NULL`](../../../yql/reference/syntax/expressions.md#is-null) condition. For example, the `author IS NULL` condition selects the articles that have no author specified. The `author = NULL` condition does not select any rows.
 
-For example, the following query returns the articles that have no author specified:
-
-```yql
-SELECT id, title
-FROM article_by_author
-WHERE author IS NULL;
-```
-
-Whether a key column accepts `NULL` is defined when the table is created. Currently, it cannot be changed later: [DROP NOT NULL](../../../yql/reference/syntax/alter_table/not_null.md) applies only to non-key columns, and `SET NOT NULL` is not supported for column-oriented tables. Therefore, declare a key column without `NOT NULL` only if its value can really be missing. For the other key columns, specify `NOT NULL`: then writing a row with a missing value fails with an error.
+Whether a key column accepts `NULL` is defined when the table is created. Currently, it cannot be changed later: [`DROP NOT NULL`](../../../yql/reference/syntax/alter_table/not_null.md) applies only to non-key columns, and `SET NOT NULL` is not supported for column-oriented tables. Therefore, declare a key column without `NOT NULL` only if its value can really be missing. For the other key columns, specify `NOT NULL`: then an attempt to write `NULL` to such a column fails with an error.
 
 ### Local Bloom skip indexes {#local-bloom-indexes}
 

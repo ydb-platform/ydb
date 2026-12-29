@@ -167,15 +167,7 @@ TDataQueryResult Test(
     TKikimrSettings settings(RowTablePlanConfig(newRbo));
     settings.SetDomainRoot(KikimrDefaultUtDomainRoot);
     settings.SetDisablePgCompatibility(!withPgTypes);
-<<<<<<< HEAD
-    if (newRbo.has_value()) {
-        settings.SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(*newRbo);
-    }
-=======
     settings.SetWithSampleTables(false);
->>>>>>> main
     TKikimrRunner kikimr(settings);
     auto db = kikimr.GetTableClient();
     auto session = db.CreateSession().GetValueSync().GetSession();

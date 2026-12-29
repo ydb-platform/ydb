@@ -118,16 +118,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-<<<<<<< HEAD
-        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (Map)-Filter-TableFullScan");
-        UNIT_ASSERT(join.IsDefined());
-        auto left = FindPlanNodeByKv(join, "Table", "EightShard");
-        UNIT_ASSERT(left.IsDefined());
-        auto right = FindPlanNodeByKv(join, "Table", "KeyValue");
-        UNIT_ASSERT(right.IsDefined());
-=======
         CheckCountJoinPlan(plan, NewRbo);
->>>>>>> main
     }
 
     Y_UNIT_TEST_TWIN(ExplainStream, NewRbo) {
@@ -150,16 +141,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-<<<<<<< HEAD
-        auto join = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (Map)-Filter-TableFullScan");
-        UNIT_ASSERT(join.IsDefined());
-        auto left = FindPlanNodeByKv(join, "Table", "EightShard");
-        UNIT_ASSERT(left.IsDefined());
-        auto right = FindPlanNodeByKv(join, "Table", "KeyValue");
-        UNIT_ASSERT(right.IsDefined());
-=======
         CheckCountJoinPlan(plan, NewRbo);
->>>>>>> main
     }
 
     Y_UNIT_TEST(ExplainScanQueryWithParams) {
@@ -346,7 +328,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         auto join = FindPlanNodeByKv(
             plan,
             "Node Type",
-            "Aggregate-InnerJoin (Map)-Filter-TableFullScan"
+            "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter"
         );
 
         UNIT_ASSERT(join.IsDefined());
@@ -516,9 +498,6 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         NJson::ReadJsonTree(*res.PlanJson, &plan, true);
         UNIT_ASSERT(ValidatePlanNodeIds(plan));
 
-<<<<<<< HEAD
-        auto join1 = FindPlanNodeByKv(plan, "Node Type", "Sort-InnerJoin (Map)-Filter");
-=======
         if (NewRbo) {
             CheckSharedKeyValueScan(plan, 2);
             UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "Name", "InnerJoin (BlockHash)"), 2);
@@ -528,9 +507,8 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         }
 
         auto join1 = FindPlanNodeByKv(plan, "Node Type", "Sort-InnerJoin (ScalarHash)-Filter-Filter");
->>>>>>> main
         UNIT_ASSERT(join1.IsDefined());
-        auto join2 = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (Map)-Filter");
+        auto join2 = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (ScalarHash)-Filter-Filter");
         UNIT_ASSERT(join2.IsDefined());
     }
 

@@ -2439,7 +2439,8 @@ FROM `{table_name}`"""
                 ;
                 $in = SELECT foo.bar AS bar, foo.baz AS baz, foo.bat AS bat, foo.bet AS bet, foo.bum AS bum, test FROM $in;
                 -- $in = SELECT * FROM $in FLATTEN LIST BY baz; -- prevents pushdown
-                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+                INSERT INTO {out}
+                SELECT "{query_name}:" || ToBytes(UNWRAP(Yson::SerializeJson(Yson::From(TableRow())))) FROM $in;
             END DO;'''
 
         query_name1 = f"test_structured_json1_{local_topics!s:.1}"
@@ -2457,7 +2458,9 @@ FROM `{table_name}`"""
 
         longstr = '23456789876543212345678987654321'  # so that it won't fit SSO/embedded
         data = [
-            '{"foo":{"bar":"before lunch", "bat":[0]}}',
+            # Only the second query accepts six elements. Neither accepts exactly five.
+            '{"foo":{"bar":"before lunch", "bat":[0], "baz":[1,2,3,4,5]}}',
+            '{"foo":{"bar":"before lunch", "bat":[0,"x"], "baz":[1,2,3,4,5,6], "bet":{}, "bum":{}},"test":"list-only"}',
             '{"fo\\u006f":{"bar":"lunch time", "baz":[1,2], "bat":[1,"{longstr}"],"bet":{"a":1,"b{longstr}c":2},"bum":{"\\u043fолдни\\u043a":null,"обед":true}},"test":"xy{longstr}z"}',
             '{"foo":{"bar":"after lunch", "baz":[], "bat":[2,"t{longstr}a"],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false}},"test":"x{longstr}yz"}',
         ]
@@ -2465,8 +2468,17 @@ FROM `{table_name}`"""
         expected_data = [
             '{"bar":"lunch time","bat":[1,"{longstr}"],"baz":[1,2],"bet":{"a":1,"b{longstr}c":2},"bum":{"обед":true,"полдник":null},"test":"xy{longstr}z"}',
             '{"bar":"after lunch","bat":[2,"t{longstr}a"],"baz":[],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false},"test":"x{longstr}yz"}',
-        ] * 2
-        expected_data = [*map(lambda x: x.replace('{longstr}', longstr), expected_data)]
+        ]
+        # Both readers write to the same topic. Identify the producer of each result.
+        expected_data = [
+            f"{query}:{row.replace('{longstr}', longstr)}"
+            for query in (query_name1, query_name2)
+            for row in expected_data
+        ]
+        expected_data.append(
+            query_name2
+            + ':{"bar":"before lunch","bat":[0,"x"],"baz":[1,2,3,4,5,6],"bet":{},"bum":{},"test":"list-only"}'
+        )
 
         self.write_stream(data, endpoint=endpoint)
         assert sorted(self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint)) == sorted(

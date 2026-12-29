@@ -273,7 +273,9 @@ bool TPipeline::IsReadyOp(TOperation::TPtr op)
     }
 
     auto &unit = GetExecutionUnit(op->GetCurrentUnit());
-    return unit.IsReadyToExecute(op);
+    const bool ready = unit.IsReadyToExecute(op);
+    op->TracePipelineEvent(ready ? "unit ready" : "unit blocked");
+    return ready;
 }
 
 TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
@@ -299,6 +301,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
             TOperation::TPtr res = NextActiveOp;
             if (!dryRun)
                 NextActiveOp = nullptr;
+            res->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return res;
         } else {
             YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Cached ready operation is not ready anymore",
@@ -324,6 +327,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"currentUnit", op->GetCurrentUnit()});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -353,6 +357,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"tabletId", Self->TabletID()});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -392,6 +397,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"operation", *op});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -420,6 +426,7 @@ TOperation::TPtr TPipeline::GetNextActiveOp(bool dryRun)
                 {"tabletId", Self->TabletID()});
             if (dryRun)
                 NextActiveOp = op;
+            op->TracePipelineEvent(dryRun ? "ready probe" : "operation selected", nullptr, dryRun);
             return op;
         }
 
@@ -503,6 +510,7 @@ void TPipeline::AddActiveOp(TOperation::TPtr op)
                    << "] already on shard");
     }
 
+    op->TracePipelineEvent("operation activated");
     auto inserted = ActiveOps.emplace(op->GetStepOrder(), op);
     Y_ENSURE(inserted.second,
                " cannot activate " << op->GetKind() << " operation " << *op << " at "
@@ -517,6 +525,7 @@ void TPipeline::AddActiveOp(TOperation::TPtr op)
 
 void TPipeline::RemoveActiveOp(TOperation::TPtr op)
 {
+    op->TracePipelineEvent("operation deactivated");
     UnblockNormalDependencies(op);
     UnblockSpecialDependencies(op);
 
@@ -545,6 +554,7 @@ void TPipeline::UnblockNormalDependencies(const TOperation::TPtr &op)
     // N.B. we only need to walk Dependents since operations only
     // wait for their Dependencies, never for their Depenents
     for (auto &dep : op->GetDependents()) {
+        dep->TracePipelineEvent("normal dependency released", op.Get());
         if (dep->GetDependencies().size() == 1) {
             Y_ENSURE(op == *dep->GetDependencies().begin());
             if (dep->GetSpecialDependencies().empty()) {
@@ -565,6 +575,7 @@ void TPipeline::UnblockNormalDependencies(const TOperation::TPtr &op)
 void TPipeline::UnblockSpecialDependencies(const TOperation::TPtr &op)
 {
     for (auto &dep : op->GetSpecialDependents()) {
+        dep->TracePipelineEvent("special dependency released", op.Get());
         if (dep->GetSpecialDependencies().size() == 1) {
             Y_ENSURE(op == *dep->GetSpecialDependencies().begin());
             if (dep->GetDependencies().empty()) {
@@ -1119,6 +1130,7 @@ void TPipeline::PlanTxImpl(ui64 step, ui64 txId, TTransactionContext &txc, const
 
     NIceDb::TNiceDb db(txc.DB);
     Self->TransQueue.PlanTx(op, step, db);
+    op->TracePipelineEvent("plan applied");
 
     // Execute WaitForPlan unit here to correctly compute operation
     // profile. Otherwise profile might count time spent in plan
@@ -1158,6 +1170,7 @@ void TPipeline::SaveLastPlannedTx(NIceDb::TNiceDb& db, TStepOrder stepTxId) {
 }
 
 void TPipeline::CompleteTx(const TOperation::TPtr op, TTransactionContext& txc, const TActorContext &ctx) {
+    op->TracePipelineEvent("transaction execution complete");
     NIceDb::TNiceDb db(txc.DB);
     using Schema = TDataShard::Schema;
 
@@ -1959,6 +1972,7 @@ EExecutionStatus TPipeline::RunExecutionUnit(TOperation::TPtr op, TTransactionCo
         {"unitKind", unit.GetKind()});
 
     if (!unit.IsReadyToExecute(op)) {
+        op->TracePipelineEvent("execution readiness blocked");
         YDB_LOG_TRACE_CTX(ctx, "Operation is not ready to execute on unit",
             {"operation", *op},
             {"tabletId", Self->TabletID()},
@@ -1966,9 +1980,11 @@ EExecutionStatus TPipeline::RunExecutionUnit(TOperation::TPtr op, TTransactionCo
         return EExecutionStatus::Continue;
     }
 
+    op->TracePipelineEvent("unit execution started");
     NCpuTime::TCpuTimer timer;
     auto status = unit.Execute(op, txc, ctx);
     op->AddExecutionTime(timer.GetTime());
+    op->TracePipelineEvent("unit execution returned", nullptr, false, 0, static_cast<ui32>(status));
 
     YDB_LOG_TRACE_CTX(ctx, "Execution status for operation",
         {"operation", *op},
@@ -1999,6 +2015,7 @@ EExecutionStatus TPipeline::RunExecutionPlan(TOperation::TPtr op,
             {"unitKind", unit.GetKind()});
 
         if (!unit.IsReadyToExecute(op)) {
+            op->TracePipelineEvent("execution readiness blocked");
             YDB_LOG_TRACE_CTX(ctx, "Operation is not ready to execute on unit",
                 {"operation", *op},
                 {"tabletId", Self->TabletID()},
@@ -2015,14 +2032,17 @@ EExecutionStatus TPipeline::RunExecutionPlan(TOperation::TPtr op,
                 {"tabletId", Self->TabletID()},
                 {"unitKind", unit.GetKind()});
 
+            op->TracePipelineEvent("unit execution rescheduled: restart forbidden");
             return EExecutionStatus::Reschedule;
         }
 
         NWilson::TSpan unitSpan(TWilsonTablet::TabletDetailed, txc.TransactionExecutionSpan.GetTraceId(), "Datashard.Unit");
 
+        op->TracePipelineEvent("unit execution started");
         NCpuTime::TCpuTimer timer;
         auto status = unit.Execute(op, txc, ctx);
         op->AddExecutionTime(timer.GetTime());
+        op->TracePipelineEvent("unit execution returned", nullptr, false, 0, static_cast<ui32>(status));
 
         if (unitSpan) {
             unitSpan.Attribute("Type", TypeName(unit))

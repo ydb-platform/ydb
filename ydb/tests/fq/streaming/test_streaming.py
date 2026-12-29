@@ -2459,6 +2459,7 @@ FROM `{table_name}`"""
         longstr = '23456789876543212345678987654321'  # so that it won't fit SSO/embedded
         data = [
             # Only the second query accepts six elements. Neither accepts exactly five.
+            '{"foo":{"bar":"before lunch", "bat":[0]}}',
             '{"foo":{"bar":"before lunch", "bat":[0], "baz":[1,2,3,4,5]}}',
             '{"foo":{"bar":"before lunch", "bat":[0,"x"], "baz":[1,2,3,4,5,6], "bet":{}, "bum":{}},"test":"list-only"}',
             '{"fo\\u006f":{"bar":"lunch time", "baz":[1,2], "bat":[1,"{longstr}"],"bet":{"a":1,"b{longstr}c":2},"bum":{"\\u043fолдни\\u043a":null,"обед":true}},"test":"xy{longstr}z"}',

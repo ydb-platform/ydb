@@ -53,6 +53,34 @@ TOrderedIUs<> MissingDomainColumns(const TUnorderedIUs& dependencies, const TUno
     return result;
 }
 
+// A binding replaces the captured value in every consumer, including nested
+// subqueries. Keep its original type even when the inner column is wider.
+const TTypeAnnotationNode* GetDomainBindingType(const TTypeAnnotationNode* source, const TTypeAnnotationNode* target, TExprContext& ctx) {
+    if (IsSameAnnotation(*source, *target)) {
+        return target;
+    }
+
+    const auto& from = RemoveOptionality(*source);
+    const auto& to = RemoveOptionality(*target);
+    if (from.GetKind() != ETypeAnnotationKind::Data || to.GetKind() != ETypeAnnotationKind::Data) {
+        return nullptr;
+    }
+
+    // An out-of-range integer cannot equal any value of the captured type.
+    // For other conversions only accept a lossless cast of the present values.
+    const auto cast = CastResult<true>(&from, &to);
+    const bool checkedIntegerCast = cast == NUdf::ECastOptions::MayFail &&
+        IsDataTypeIntegral(from.Cast<TDataExprType>()->GetSlot()) && IsDataTypeIntegral(to.Cast<TDataExprType>()->GetSlot());
+    if (cast != NUdf::ECastOptions::Complete && !checkedIntegerCast) {
+        return nullptr;
+    }
+
+    if (!target->IsOptionalOrNull() && (source->IsOptionalOrNull() || checkedIntegerCast)) {
+        return ctx.MakeType<TOptionalExprType>(target);
+    }
+    return target;
+}
+
 bool NeedsNullSafeEncoding(const TIntrusivePtr<IOperator>& leftInput, TInfoUnitId leftKey,
                            const TIntrusivePtr<IOperator>& rightInput, TInfoUnitId rightKey, TExprContext& ctx) {
     // Only ok if the keys are domain keys, which always carry the same values.
@@ -152,7 +180,7 @@ TIntrusivePtr<IOperator> RestoreEmptyGroupCounts(const TIntrusivePtr<TOpDependen
         const auto column = dependentJoin->GetDomainColumn(iu);
         joinKeys.Add(leftRenames.At(column), column);
     }
-    joinKeys = MakeNullSafeJoinKeys(leftInput, rightInput, joinKeys, pos, ctx, props);
+    joinKeys = MakeNullSafeJoinKeys(leftInput, rightInput, joinKeys, ctx.ExprCtx);
 
     TSubstitutions renamedCounts;
     for (const auto iu : countResults) {
@@ -238,43 +266,12 @@ bool IsNullableIU(const TIntrusivePtr<IOperator>& input, TInfoUnitId iu, TExprCo
     return !columnType || columnType->IsOptionalOrNull();
 }
 
-TJoinIUs MakeNullSafeJoinKeys(TIntrusivePtr<IOperator>& leftInput, TIntrusivePtr<IOperator>& rightInput,
-                              const TJoinIUs& joinKeys, TPositionHandle pos, TRBOContext& ctx,
-                              TPlanProps& props) {
+TJoinIUs MakeNullSafeJoinKeys(const TIntrusivePtr<IOperator>& leftInput, const TIntrusivePtr<IOperator>& rightInput,
+                              const TJoinIUs& joinKeys, TExprContext& ctx) {
     TJoinIUs result;
-    const bool nativeEqualNulls =
-        ctx.KqpCtx.Config->GetUseBlockHashJoin() && ctx.KqpCtx.Config->GetEnableBlockHashJoinEqualNulls();
-
-    TMapIUs leftElements;
-    TMapIUs rightElements;
-
-    auto encode = [&](TInfoUnitId iu, TMapIUs& elements) {
-        auto encodedIU = props.InfoUnitRegistry.AddGenerated("null_safe_key");
-        // Emulates null == null.
-        elements.Add(encodedIU, MakeUnaryCallable("StablePickle", MakeColumnAccess(iu, pos, &ctx.ExprCtx, &props)));
-        return encodedIU;
-    };
-
     for (const auto& [leftKey, rightKey, equalNulls] : joinKeys.Items()) {
-        if (!NeedsNullSafeEncoding(leftInput, leftKey, rightInput, rightKey, ctx.ExprCtx)) {
-            result.Add({leftKey, rightKey, equalNulls});
-            continue;
-        }
-
-        if (nativeEqualNulls) {
-            result.Add({leftKey, rightKey, /*equalNulls=*/true});
-        } else {
-            result.Add(encode(leftKey, leftElements), encode(rightKey, rightElements));
-        }
+        result.Add({leftKey, rightKey, equalNulls || NeedsNullSafeEncoding(leftInput, leftKey, rightInput, rightKey, ctx)});
     }
-
-    if (!leftElements.Keys().Empty()) {
-        leftInput = MakeIntrusive<TOpMap>(leftInput, pos, leftElements);
-    }
-    if (!rightElements.Keys().Empty()) {
-        rightInput = MakeIntrusive<TOpMap>(rightInput, pos, rightElements);
-    }
-
     return result;
 }
 
@@ -368,7 +365,7 @@ TIntrusivePtr<IOperator> TEliminateDependentJoinDomainRule::SimpleMatchAndApply(
     auto addDependencies = CastOperator<TOpAddDependencies>(filter->GetInput());
     auto correlatedInput = addDependencies->GetInput();
     const auto& captures = addDependencies->GetDependencies();
-    if (!captures.MappedIUs().IsSubsetOf(dependentJoin->Dependencies)) {
+    if (!correlatedInput->Type || !captures.MappedIUs().IsSubsetOf(dependentJoin->Dependencies)) {
         return input;
     }
     if (HasFreeCorrelation(correlatedInput, dependentJoin->Dependencies)) {
@@ -403,44 +400,71 @@ TIntrusivePtr<IOperator> TEliminateDependentJoinDomainRule::SimpleMatchAndApply(
 
     // Consumers read each bound parameter from its capture instead of the domain.
     TSubstitutions boundColumns;
-    for (const auto& [iu, capture] : captures.Items()) {
-        if (!bindings.contains(iu)) {
-            return input;
-        }
-        if (innerIUs.Contains(iu) || boundColumns.Keys().Contains(dependentJoin->GetDomainColumn(capture.Outer))) {
-            return input;
-        }
-        boundColumns.Add(dependentJoin->GetDomainColumn(capture.Outer), iu);
-    }
-
-    // Here we want to put them into map.
     TMapIUs bindingElements;
-    for (const auto iu : captures.Keys()) {
-        const auto& source = bindings.at(iu);
-        bindingElements.Add(iu, MakeColumnAccess(source, filter->Pos, &ctx.ExprCtx, &props));
+    TVector<std::pair<TInfoUnitId, TExpression>> requiredBindings;
+    const auto pos = filter->Pos;
+    auto column = [&](TInfoUnitId id) { return MakeColumnAccess(id, pos, &ctx.ExprCtx, &props); };
+    for (const auto& [iu, capture] : captures.Items()) {
+        const auto domainColumn = dependentJoin->GetDomainColumn(capture.Outer);
+        const auto it = bindings.find(iu);
+        if (it == bindings.end() || innerIUs.Contains(iu) || boundColumns.Keys().Contains(domainColumn)) {
+            return input;
+        }
+        const auto source = it->second;
+        const auto* sourceType = correlatedInput->GetIUType(source, ctx.ExprCtx);
+        const auto* bindingType = sourceType ? GetDomainBindingType(sourceType, capture.Type, ctx.ExprCtx) : nullptr;
+        if (!bindingType) {
+            return input;
+        }
+        boundColumns.Add(domainColumn, iu);
 
-        // Special case for optional column.
-        if (IsNullableIU(correlatedInput, source, ctx.ExprCtx)) {
-            restConjuncts.push_back(MakeUnaryCallable("Exists", MakeColumnAccess(source, filter->Pos, &ctx.ExprCtx, &props)));
+        auto value = column(source);
+        if (!IsSameAnnotation(*sourceType, *bindingType)) {
+            auto cast = ctx.ExprCtx.NewCallable(pos, "StrictCast", {value.GetExpressionBody(), ExpandType(pos, *bindingType, ctx.ExprCtx)});
+            value = TExpression(std::move(cast), &ctx.ExprCtx, &props);
+        }
+
+        // The removed equality rejects NULL inputs and failed casts.
+        if (bindingType->IsOptionalOrNull() && !capture.Type->IsOptionalOrNull()) {
+            requiredBindings.emplace_back(iu, std::move(value));
+            continue;
+        }
+        bindingElements.Add(iu, std::move(value));
+        if (bindingType->IsOptionalOrNull()) {
+            restConjuncts.push_back(MakeUnaryCallable("Exists", column(iu)));
         }
     }
 
-    TIntrusivePtr<IOperator> newBody = MakeIntrusive<TOpMap>(correlatedInput, filter->Pos, bindingElements);
-    // Keep rest conj in filter, if all domain columns binded into eq prdicates, we can eliminate a filter.
-    if (!restConjuncts.empty()) {
-        newBody = MakeIntrusive<TOpFilter>(newBody, filter->Pos, MakeConjunction(restConjuncts, props.PgSyntax));
+    auto remainingDependencies = MissingDomainColumns(dependentJoin->Dependencies, captures.MappedIUs());
+    auto domain = dependentJoin->GetDomain();
+    if (!remainingDependencies.Items().empty() &&
+        (domain->Kind != EOperator::Aggregate || !CastOperator<TOpAggregate>(domain)->GetAggregationTraits().Keys().Empty())) {
+        return input;
     }
 
-    // If nothing remaining we can return map/filter.
-    auto remainingDependencies = MissingDomainColumns(dependentJoin->Dependencies, captures.MappedIUs());
+    // Allocate temporary columns only after all bindings have passed validation.
+    // Filter the converted values before unwrapping required captures.
+    TMapIUs requiredElements;
+    TVector<TExpression> requiredChecks;
+    for (auto& [iu, value] : requiredBindings) {
+        const auto key = props.InfoUnitRegistry.AddGenerated("domain_key");
+        bindingElements.Add(key, std::move(value));
+        requiredChecks.push_back(MakeUnaryCallable("Exists", column(key)));
+        requiredElements.Add(iu, MakeUnaryCallable("Unwrap", column(key)));
+    }
+
+    TIntrusivePtr<IOperator> newBody = MakeIntrusive<TOpMap>(correlatedInput, pos, std::move(bindingElements));
+    if (!requiredChecks.empty()) {
+        newBody = MakeIntrusive<TOpFilter>(newBody, pos, MakeConjunction(requiredChecks, props.PgSyntax));
+        newBody = MakeIntrusive<TOpMap>(newBody, pos, std::move(requiredElements));
+    }
+    if (!restConjuncts.empty()) {
+        newBody = MakeIntrusive<TOpFilter>(newBody, pos, MakeConjunction(restConjuncts, props.PgSyntax));
+    }
+
     if (remainingDependencies.Items().empty()) {
         RebindConsumers(*dependentJoin, boundColumns, props.Subplans);
         return newBody;
-    }
-
-    auto domain = dependentJoin->GetDomain();
-    if (domain->Kind != EOperator::Aggregate || !CastOperator<TOpAggregate>(domain)->GetAggregationTraits().Keys().Empty()) {
-        return input;
     }
 
     // Reduce domain.
@@ -639,7 +663,7 @@ TIntrusivePtr<IOperator> TPushDependentJoinThroughJoinRule::SimpleMatchAndApply(
     for (const auto iu : dependencies) {
         domainKeys.Add(CastOperator<TOpDependentJoin>(newLeft)->GetDomainColumn(iu), CastOperator<TOpDependentJoin>(newRight)->GetDomainColumn(iu));
     }
-    domainKeys = MakeNullSafeJoinKeys(newLeft, newRight, domainKeys, join->Pos, ctx, props);
+    domainKeys = MakeNullSafeJoinKeys(newLeft, newRight, domainKeys, ctx.ExprCtx);
 
     auto joinKeys = join->JoinKeys;
     for (const auto& key : domainKeys.Items()) {

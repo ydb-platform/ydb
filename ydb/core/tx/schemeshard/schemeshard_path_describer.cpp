@@ -6,6 +6,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/public/api/protos/annotations/sensitive.pb.h>
 
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
@@ -1925,8 +1926,9 @@ void FilterExportIndexes(const TSchemeShard* ss, const TPathId& tablePathId, NKi
     auto& indexes = *table.MutableTableIndexes();
     indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](const auto& index) {
         const TPathId indexPathId(index.GetPathOwnerId(), index.GetLocalPathId());
-        // A definition-only export can rebuild an index whose data is unavailable.
-        return (includeIndexData && index.GetState() != NKikimrSchemeOp::EIndexStateReady)
+        // Only indexes whose data is exported need a ready implementation table.
+        return (includeIndexData && !NBackup::RequiresIndexRebuild(index.GetType())
+                && index.GetState() != NKikimrSchemeOp::EIndexStateReady)
             || IsTemporaryRebuildIndex(ss, tablePathId, indexPathId, index.GetName());
     }), indexes.end());
 }

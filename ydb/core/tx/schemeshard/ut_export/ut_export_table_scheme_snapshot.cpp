@@ -2909,6 +2909,38 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
+    Y_UNIT_TEST_QUAD(ExportPreservesWriteOnlyAsyncIndexDefinition, IsFs, IncludeIndexData) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        test.CreateTable();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> apply(test.Runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() == 1
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild;
+        });
+        Ydb::Table::TableIndex index;
+        index.set_name("async_idx");
+        index.mutable_global_async_index();
+        index.add_index_columns("value");
+        const ui64 buildId = ++test.TxId;
+        AsyncBuildIndex(test.Runtime, buildId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", index);
+        test.Runtime.WaitFor("async index build ready to apply", [&] { return !apply.empty(); });
+        const auto table = DescribePath(test.Runtime, "/MyRoot/Table").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateWriteOnly);
+
+        const auto exportId = test.Export(IncludeIndexData ? "include_index_data: true" : "");
+        test.WaitForExport(exportId);
+        const auto scheme = test.ReadScheme();
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes(0).name(), "async_idx");
+        UNIT_ASSERT(scheme.indexes(0).has_global_async_index());
+        UNIT_ASSERT(!test.HasFile("async_idx/indexImplTable/scheme.pb"));
+
+        apply.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, buildId);
+        test.Forget(exportId);
+    }
+
     Y_UNIT_TEST_TWIN(OnlyExportedIndexTablesGetSchemeSnapshots, IsFs) {
         TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
         test.Runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(true);

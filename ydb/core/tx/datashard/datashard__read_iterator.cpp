@@ -489,6 +489,15 @@ class TReader {
     TString LastProcessedKey;
     bool LastProcessedKeyErased = false;
 
+    // Key of the last row returned when a range read stopped because
+    // TotalRowsLimit was reached, and the index of the range it belonged
+    // to. AcquireLock uses this to narrow that range's optimistic lock to
+    // the visited prefix; keys beyond the last returned row cannot affect
+    // the result once the limit is filled. Kept on the reader rather than
+    // the persistent state, so a retry with a fresh reader starts clean.
+    TOwnedCellVec LimitCutKey;
+    ui64 LimitCutQuery = Max<ui64>();
+
     ui64 RowsRead = 0;
     ui64 RowsProcessed = 0;
     ui64 RowsSinceLastCheck  = 0;
@@ -1136,6 +1145,28 @@ public:
     bool HadInvisibleRowSkips() const { return InvisibleRowSkips > 0; }
     bool HadInconsistentResult() const { return HadInconsistentResult_; }
 
+    // Lock range for the i-th query range. When the read finished because
+    // TotalRowsLimit was reached, keys beyond the last returned row cannot
+    // affect the result, so that range's lock narrows to the visited
+    // prefix. Every other range keeps the full lock, as does the cut range
+    // when the read stopped for any other reason (quota, bytes, time,
+    // skipped rows).
+    TTableRange GetLockRange(size_t i) const {
+        auto range = State.Request->Ranges[i].ToTableRange();
+        if (!range.Point && i == LimitCutQuery && !State.Sampling && !State.VectorTopK
+            && !HadInvisibleRowSkips() && !HadInconsistentResult() && !HasUnreadQueries()
+            && State.TotalRows + RowsRead >= State.TotalRowsLimit) {
+            if (!State.Reverse) {
+                range.To = LimitCutKey;
+                range.InclusiveTo = true;
+            } else {
+                range.From = LimitCutKey;
+                range.InclusiveFrom = true;
+            }
+        }
+        return range;
+    }
+
     const absl::flat_hash_set<ui64>& GetVolatileReadDependencies() const { return VolatileReadDependencies; }
     bool NeedVolatileWaitForCommit() const { return VolatileWaitForCommit; }
 
@@ -1603,6 +1634,15 @@ private:
             }
 
             if (ReachedTotalRowsLimit()) {
+                // The read is finished: no continuation will revisit keys
+                // beyond this row. Remember it so AcquireLock can narrow
+                // this range's optimistic lock to the visited prefix. Only
+                // locked optimistic range reads can consume the cut.
+                if (State.LockId && State.LockMode == NKikimrDataEvents::OPTIMISTIC
+                    && State.Request->Keys.empty() && !State.Sampling && !State.VectorTopK) {
+                    LimitCutKey = TOwnedCellVec(rowKey.Cells());
+                    LimitCutQuery = FirstUnprocessedQuery;
+                }
                 LastProcessedKey.clear();
                 return EReadStatus::Done;
             }
@@ -3509,8 +3549,7 @@ private:
             } else {
                 // no keys, so we must have ranges (has been checked initially)
                 for (size_t i = 0; i < state.Request->Ranges.size(); ++i) {
-                    auto range = state.Request->Ranges[i].ToTableRange();
-                    sysLocks.SetLock(tableId, range);
+                    sysLocks.SetLock(tableId, Reader->GetLockRange(i));
                 }
             }
 

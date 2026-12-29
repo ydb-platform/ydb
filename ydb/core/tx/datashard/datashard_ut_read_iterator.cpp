@@ -3981,6 +3981,79 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
         helper.CheckLockBroken(tableName, 3, {11, 11, 11}, lockTxId, *readResult1);
     }
 
+    Y_UNIT_TEST(KeepFullRangeLockWhenQuotaStopsReadBeforeLimit) {
+        TTestHelper helper;
+        const TString tableName = "table-1";
+        auto request = helper.GetBaseReadRequest(tableName, 1);
+        request->Record.SetLockTxId(1011121314);
+        request->Record.SetMaxRows(1);
+        request->Record.SetTotalRowsLimit(2);
+        AddRangeQuery<ui32>(*request, {1, 1, 1}, true, {5, 5, 5}, true);
+
+        auto first = helper.SendRead(tableName, request.release());
+        CheckResult(helper.Tables[tableName].UserTable, *first, {{1, 1, 1, 100}});
+        // The page quota (MaxRows) stopped the read before the total limit.
+        UNIT_ASSERT(!first->Record.GetFinished());
+        UNIT_ASSERT(first->Record.GetLimitReached());
+        UNIT_ASSERT_VALUES_EQUAL(first->Record.TxLocksSize(), 1);
+
+        // Key 4 is beyond both the first page and the eventual second row.
+        helper.WriteRowTwin(tableName, {4, 4, 4, 400}, false);
+        helper.SendReadAck(tableName, first->Record, 3, 10000);
+        auto second = helper.WaitReadResult();
+        // The continuation stops at the total limit on key 3, so the write
+        // to key 4 must break the full (un-narrowed) first-page lock.
+        CheckResult(helper.Tables[tableName].UserTable, *second, {{3, 3, 3, 300}});
+        UNIT_ASSERT(second->Record.GetFinished());
+        // A total-limit stop finishes the read without setting LimitReached.
+        UNIT_ASSERT(!second->Record.GetLimitReached());
+        UNIT_ASSERT_VALUES_EQUAL(second->Record.BrokenTxLocksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(second->Record.GetBrokenTxLocks(0).GetLockId(), first->Record.GetTxLocks(0).GetLockId());
+    }
+
+    Y_UNIT_TEST(NarrowOnlyCutRangeLockInMultiRangeRead) {
+        TTestHelper helper;
+        const TString tableName = "table-1";
+        const TVector<ui32> checkKey = {11, 11, 11};
+
+        // Range 0 holds key 1; range 1 holds keys 3 and 5. The limit is
+        // reached on key 3, so only range 1's lock narrows to {3, 3, 3}.
+        auto doRead = [&](ui64 readId, ui64 lockTxId, ui32 key3Value) {
+            auto request = helper.GetBaseReadRequest(tableName, readId);
+            request->Record.SetLockTxId(lockTxId);
+            request->Record.SetTotalRowsLimit(2);
+            AddRangeQuery<ui32>(*request, {1, 1, 1}, true, {2, 2, 2}, true);
+            AddRangeQuery<ui32>(*request, {3, 3, 3}, true, {5, 5, 5}, true);
+            auto readResult = helper.SendRead(tableName, request.release());
+            CheckResult(helper.Tables[tableName].UserTable, *readResult, {{1, 1, 1, 100}, {3, 3, 3, key3Value}});
+            UNIT_ASSERT(readResult->Record.GetFinished());
+            // One lock record per table, covering both ranges.
+            UNIT_ASSERT_VALUES_EQUAL(readResult->Record.TxLocksSize(), 1);
+            return readResult;
+        };
+
+        // First read: the returned key 3 itself stays covered by the
+        // narrowed lock. Probe it before any other write breaks the lock.
+        auto first = doRead(1, 1011121314, 300);
+        helper.WriteRowTwin(tableName, {3, 3, 3, 303}, false);
+        helper.CheckLockBroken(tableName, 2, checkKey, 1011121314, *first);
+
+        // Second read (fresh lock id; only key 3's value changed):
+        // key 4 lies inside range 1's original bounds but beyond the cut.
+        auto second = doRead(3, 1516171819, 303);
+        helper.WriteRowTwin(tableName, {4, 4, 4, 400}, false);
+        helper.CheckLockValid(tableName, 4, checkKey, 1516171819);
+
+        // {2, 2, 3} lies above range 0's upper bound and below the cut;
+        // it must stay valid even if range 0's lock were widened to the cut.
+        helper.WriteRowTwin(tableName, {2, 2, 3, 203}, false);
+        helper.CheckLockValid(tableName, 5, checkKey, 1516171819);
+
+        // Key 2 lies inside range 0, which keeps its full lock.
+        helper.WriteRowTwin(tableName, {2, 2, 2, 200}, false);
+        helper.CheckLockBroken(tableName, 6, checkKey, 1516171819, *second);
+    }
+
     Y_UNIT_TEST_TWIN(ShouldReturnBrokenLockWhenReadKeyWithContinue, EvWrite) {
         TTestHelper helper;
 

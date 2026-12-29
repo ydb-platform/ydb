@@ -1,7 +1,8 @@
 #include "kqp_worker_common.h"
 
-#include <ydb/core/ydb_convert/ydb_convert.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_status.h>
 
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 namespace NKikimr {
@@ -10,27 +11,6 @@ namespace NKqp {
 using namespace NYql;
 
 namespace {
-
-void CollectYdbStatuses(const TIssue& issue, TSet<Ydb::StatusIds::StatusCode>& statuses) {
-    // Diagnostic-only issues, including optimizer fallback notes, must not change the error status.
-    if (issue.GetSeverity() == TSeverityIds::S_WARNING || issue.GetSeverity() == TSeverityIds::S_INFO) {
-        return;
-    }
-
-    if (auto status = GetYdbStatus(issue)) {
-        statuses.insert(*status);
-        return;
-    }
-
-    const auto& subIssues = issue.GetSubIssues();
-    if (subIssues.empty()) {
-        statuses.insert(Ydb::StatusIds::GENERIC_ERROR);
-    }
-
-    for (auto& subIssue : subIssues) {
-        CollectYdbStatuses(*subIssue, statuses);
-    }
-}
 
 bool HasSchemeOrFatalIssues(const TIssue& issue) {
     if (issue.GetSeverity() == TSeverityIds::S_FATAL) {
@@ -55,66 +35,7 @@ bool HasSchemeOrFatalIssues(const TIssue& issue) {
 } // namespace
 
 TMaybe<Ydb::StatusIds::StatusCode> GetYdbStatus(const TIssue& issue) {
-    if (issue.GetSeverity() == TSeverityIds::S_FATAL) {
-        return Ydb::StatusIds::INTERNAL_ERROR;
-    }
-
-    switch (issue.GetCode()) {
-        case TIssuesIds::KIKIMR_LOCKS_INVALIDATED:
-        case TIssuesIds::KIKIMR_LOCKS_ACQUIRE_FAILURE:
-        case TIssuesIds::KIKIMR_OPERATION_ABORTED:
-        case TIssuesIds::KIKIMR_SCHEME_MISMATCH:
-            return Ydb::StatusIds::ABORTED;
-
-        case TIssuesIds::KIKIMR_SCHEME_ERROR:
-            return Ydb::StatusIds::SCHEME_ERROR;
-
-        case TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE:
-            return Ydb::StatusIds::UNAVAILABLE;
-
-        case TIssuesIds::KIKIMR_OVERLOADED:
-        case TIssuesIds::KIKIMR_MULTIPLE_SCHEME_MODIFICATIONS:
-            return Ydb::StatusIds::OVERLOADED;
-
-        case TIssuesIds::KIKIMR_CONSTRAINT_VIOLATION:
-            return Ydb::StatusIds::PRECONDITION_FAILED;
-
-        case TIssuesIds::KIKIMR_TRANSACTION_NOT_FOUND:
-            return Ydb::StatusIds::NOT_FOUND;
-
-        case TIssuesIds::KIKIMR_BAD_REQUEST:
-        case TIssuesIds::KIKIMR_BAD_COLUMN_TYPE:
-        case TIssuesIds::KIKIMR_NO_COLUMN_DEFAULT_VALUE:
-            return Ydb::StatusIds::BAD_REQUEST;
-
-        case TIssuesIds::CORE_GC_STRINGS_LIMIT_EXCEEDED:
-        case TIssuesIds::KIKIMR_TOO_MANY_TRANSACTIONS:
-            return Ydb::StatusIds::BAD_SESSION;
-
-        case TIssuesIds::KIKIMR_ACCESS_DENIED:
-            return Ydb::StatusIds::UNAUTHORIZED;
-
-        case TIssuesIds::KIKIMR_TIMEOUT:
-            return Ydb::StatusIds::TIMEOUT;
-
-        case TIssuesIds::KIKIMR_OPERATION_CANCELLED:
-            return Ydb::StatusIds::CANCELLED;
-
-        case TIssuesIds::KIKIMR_RESULT_UNAVAILABLE:
-        case TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN:
-            return Ydb::StatusIds::UNDETERMINED;
-
-        case TIssuesIds::KIKIMR_PRECONDITION_FAILED:
-            return Ydb::StatusIds::PRECONDITION_FAILED;
-
-        case TIssuesIds::KIKIMR_UNSUPPORTED:
-            return Ydb::StatusIds::UNSUPPORTED;
-
-        default:
-            break;
-    }
-
-    return TMaybe<Ydb::StatusIds::StatusCode>();
+    return GetYdbStatusForIssue(issue.GetCode(), issue.GetSeverity());
 }
 
 Ydb::StatusIds::StatusCode GetYdbStatus(const NYql::NCommon::TOperationResult& queryResult) {
@@ -125,28 +46,7 @@ Ydb::StatusIds::StatusCode GetYdbStatus(const NYql::NCommon::TOperationResult& q
 }
 
 Ydb::StatusIds::StatusCode GetYdbStatus(const TIssues& issues) {
-    TSet<Ydb::StatusIds::StatusCode> statuses;
-    for (const auto& topIssue : issues) {
-        CollectYdbStatuses(topIssue, statuses);
-    }
-
-    if (statuses.contains(Ydb::StatusIds::UNAUTHORIZED)) {
-        return Ydb::StatusIds::UNAUTHORIZED;
-    }
-
-    if (statuses.contains(Ydb::StatusIds::INTERNAL_ERROR)) {
-        return Ydb::StatusIds::INTERNAL_ERROR;
-    }
-
-    if (statuses.contains(Ydb::StatusIds::GENERIC_ERROR)) {
-        return Ydb::StatusIds::GENERIC_ERROR;
-    }
-
-    if (statuses.size() != 1) {
-        return Ydb::StatusIds::GENERIC_ERROR;
-    }
-
-    return *statuses.begin();
+    return ResolveYdbIssues(issues).Status;
 }
 
 void AddQueryIssues(NKikimrKqp::TQueryResponse& response, const TIssues& issues) {

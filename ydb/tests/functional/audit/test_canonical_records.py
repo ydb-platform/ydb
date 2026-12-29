@@ -3,15 +3,21 @@ import logging
 import json
 from contextlib import closing
 
+import grpc
+import pytest
+
 from ydb import Driver, DriverConfig, SessionPool, TableClient, TableDescription, Column, OptionalType, PrimitiveType
 from ydb.topic import TopicClient, TopicAlterConsumer
-from ydb.issues import Unauthorized, SchemeError
+from ydb.issues import GenericError, PreconditionFailed, Unauthorized, SchemeError
 from ydb.draft import DynamicConfigClient
 from ydb.query import QuerySessionPool
+from ydb.public.api.grpc.ydb_table_v1_pb2_grpc import TableServiceStub
 from ydb.public.api.protos.draft.ydb_bridge_pb2 import SetBackupCredentialsRequest
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
+from ydb.public.api.protos.ydb_table_pb2 import BulkUpsertRequest
 from ydb.tests.library.clients.kikimr_bridge_client import BridgeClient
 from ydb.tests.library.harness.util import LogLevels
+from yql.essentials.public.issue.protos.issue_id_pb2 import TIssuesIds
 
 import http_helpers
 from helpers import (
@@ -240,6 +246,59 @@ def test_dml(ydb_cluster):
                     pass
 
     return capture_audit.canonize()
+
+
+def _assert_safe_error(capture, operation, reason, marker):
+    records = [json.loads(line) for line in capture.captured.splitlines()]
+    errors = [r for r in records if r['operation'] == operation and r['status'] == 'ERROR']
+    assert len(errors) == 1, records
+    assert marker not in capture.captured
+    assert errors[0]['reason'] == reason
+
+
+def test_query_error_does_not_log_parameters(ydb_cluster):
+    query = 'DECLARE $message AS Utf8; SELECT Ensure(1, false, $message);'
+    marker = 'private-query-parameter'
+    capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
+    with Driver(DriverConfig(cluster_endpoint(ydb_cluster), DATABASE, auth_token=TOKEN)) as driver:
+        with capture, QuerySessionPool(driver) as pool:
+            with pytest.raises(PreconditionFailed, match=marker) as error:
+                pool.execute_with_retries(query, parameters={'$message': (marker, PrimitiveType.Utf8.proto)})
+
+    issue = next(issue for issue in error.value.issues if marker in issue.message)
+    reason = TIssuesIds.EIssueCode.Name(issue.issue_code) if issue.issue_code else 'PRECONDITION_FAILED'
+    _assert_safe_error(capture, 'ExecuteQueryRequest', reason, marker)
+
+
+def test_scheme_query_error_does_not_log_password(ydb_cluster):
+    marker = 'privatePassMarker'
+    capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
+    with Driver(DriverConfig(cluster_endpoint(ydb_cluster), DATABASE, auth_token=TOKEN)) as driver:
+        with capture, SessionPool(driver) as pool:
+            with pytest.raises(GenericError, match=marker):
+                pool.retry_operation_sync(lambda session: session.execute_scheme(f'CREATE USER user1 PASSWORD {marker};'))
+
+    _assert_safe_error(capture, 'ExecuteSchemeQueryRequest', 'GENERIC_ERROR', marker)
+
+
+def test_bulk_upsert_error_does_not_log_csv_cell(ydb_cluster):
+    marker = 'private-csv-cell'
+    endpoint = cluster_endpoint(ydb_cluster)
+    with Driver(DriverConfig(endpoint, DATABASE, auth_token=TOKEN)) as driver:
+        with SessionPool(driver) as pool:
+            pool.retry_operation_sync(lambda session: session.execute_scheme(
+                'CREATE TABLE TestUuid (id Uint64 NOT NULL, v Uuid, PRIMARY KEY (id));'))
+
+    request = BulkUpsertRequest(table=f'{DATABASE}/TestUuid', data=f'id,v\n1,{marker}\n'.encode())
+    request.csv_settings.header = True
+    metadata = (('x-ydb-database', DATABASE), ('x-ydb-auth-ticket', TOKEN))
+    capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, ['grpc-proxy'])
+    with capture, grpc.insecure_channel(endpoint) as channel:
+        response = TableServiceStub(channel).BulkUpsert(request, metadata=metadata, timeout=10)
+        assert response.operation.status == StatusIds.BAD_REQUEST
+        assert any(marker in issue.message for issue in response.operation.issues)
+
+    _assert_safe_error(capture, 'BulkUpsertRequest', 'BAD_REQUEST', marker)
 
 
 def test_kill_tablet_using_developer_ui(ydb_cluster):

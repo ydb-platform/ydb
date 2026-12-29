@@ -10,9 +10,12 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/containers/stack_vector
     ydb/core/audit
     ydb/core/path_aliasing
     ydb/library/grpc/server
+    ydb/library/ydb_issue/proto
+    ydb/library/yql/public/ydb_issue
     library/cpp/string_utils/quote
     ydb/core/base
     ydb/core/grpc_services/counters
@@ -21,6 +24,7 @@ PEERDIR(
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/resources
     yql/essentials/public/issue
+    yql/essentials/public/issue/protos
 )
 
 GENERATE_ENUM_SERIALIZATION(http_database_access_verdict.h)

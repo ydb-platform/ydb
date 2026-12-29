@@ -492,12 +492,8 @@ private:
         if (hasTrailingMessage) {
             response.set_status(record.GetYdbStatus());
             response.mutable_issues()->CopyFrom(issueMessage);
-            TString out;
-            Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
-            ReplySerializedAndFinishStream(record.GetYdbStatus(), std::move(out));
+            ReplyFinishStream(response);
         } else {
-            NYql::TIssues issues;
-            NYql::IssuesFromMessage(issueMessage, issues);
             ReplyFinishStream(record.GetYdbStatus(), issueMessage);
         }
     }
@@ -514,10 +510,9 @@ private:
         ReplyFinishStream(Ydb::StatusIds::INTERNAL_ERROR, issue);
     }
 
-    void ReplySerializedAndFinishStream(Ydb::StatusIds::StatusCode status, TString&& buf) {
-        const auto finishStreamFlag = NYdbGrpc::IRequestContextBase::EStreamCtrl::FINISH;
-        Request_->SendSerializedResult(std::move(buf), status, finishStreamFlag);
-        NWilson::EndSpanWithStatus(Span_, status);
+    void ReplyFinishStream(const Ydb::Query::ExecuteQueryResponsePart& response) {
+        Request_->SendStreamResponse(response, NYdbGrpc::IRequestContextBase::EStreamCtrl::FINISH);
+        NWilson::EndSpanWithStatus(Span_, response.status());
         this->PassAway();
     }
 
@@ -546,16 +541,12 @@ private:
 
         // Skip sending empty result in case of success status - simplify client logic
         if (status != Ydb::StatusIds::SUCCESS || message.size() > 0) {
-            TString out;
             Ydb::Query::ExecuteQueryResponsePart response;
             response.set_status(status);
             response.mutable_issues()->CopyFrom(message);
-            Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
-            const auto finishStreamFlag = NYdbGrpc::IRequestContextBase::EStreamCtrl::FINISH;
-            Request_->SendSerializedResult(std::move(out), status, finishStreamFlag);
-        } else {
-            Request_->FinishStream(status);
+            return ReplyFinishStream(response);
         }
+        Request_->FinishStream(status);
         NWilson::EndSpanWithStatus(Span_, status);
         this->PassAway();
     }

@@ -6,6 +6,7 @@
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/testlib/grpc_request/grpc_request.h>
 #include <ydb/library/actors/wilson/test_util/fake_wilson_uploader.h>
 #include <ydb/library/testlib/helpers.h>
 
@@ -377,37 +378,13 @@ private:
 };
 
 class TTestBiStreamContext
-    : public NGRpcServer::IGRpcStreamingContext<Draft::Dummy::PingRequest, Draft::Dummy::PingResponse>
+    : public Tests::NGrpc::TBiStreamContext<Draft::Dummy::PingRequest, Draft::Dummy::PingResponse>
 {
 public:
     explicit TTestBiStreamContext(TMaybe<TString> traceId, TMaybe<TString> database = Nothing())
         : TraceId_(std::move(traceId))
         , Database_(std::move(database))
     {}
-
-    void Cancel() override {
-    }
-
-    void Attach(TActorId) override {
-        ++AttachCount;
-    }
-
-    bool Read() override {
-        return true;
-    }
-
-    bool Finish(const grpc::Status&) override {
-        ++FinishCount;
-        return true;
-    }
-
-    NYdbGrpc::TAuthState& GetAuthState() const override {
-        return AuthState_;
-    }
-
-    TString GetPeerName() const override {
-        return "127.0.0.1";
-    }
 
     TVector<TStringBuf> GetPeerMetaValues(TStringBuf key) const override {
         if (key == NYdb::YDB_TRACE_ID_HEADER && TraceId_) {
@@ -419,10 +396,6 @@ public:
         return {};
     }
 
-    grpc_compression_level GetCompressionLevel() const override {
-        return GRPC_COMPRESS_LEVEL_NONE;
-    }
-
     void UseDatabase(const TString& database) override {
         UsedDatabase = database;
     }
@@ -431,29 +404,9 @@ public:
         return "Draft.Dummy.Ping";
     }
 
-    bool Write(Draft::Dummy::PingResponse&&, const grpc::WriteOptions& = {}) override {
-        return true;
-    }
-
-    bool WriteAndFinish(Draft::Dummy::PingResponse&&, const grpc::Status&) override {
-        ++WriteAndFinishCount;
-        return true;
-    }
-
-    bool WriteAndFinish(Draft::Dummy::PingResponse&&, const grpc::WriteOptions&, const grpc::Status&) override {
-        ++WriteAndFinishWithOptionsCount;
-        return true;
-    }
-
-public:
     TString UsedDatabase;
-    ui32 AttachCount = 0;
-    ui32 FinishCount = 0;
-    ui32 WriteAndFinishCount = 0;
-    ui32 WriteAndFinishWithOptionsCount = 0;
 
 private:
-    mutable NYdbGrpc::TAuthState AuthState_{true};
     TMaybe<TString> TraceId_;
     TMaybe<TString> Database_;
 };

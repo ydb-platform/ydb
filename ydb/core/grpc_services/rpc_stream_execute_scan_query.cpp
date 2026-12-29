@@ -482,12 +482,10 @@ private:
 
         // Skip sending empty result in case of success status - simplify client logic
         if (status != Ydb::StatusIds::SUCCESS) {
-            TString out;
             Ydb::Table::ExecuteScanQueryPartialResponse response;
             response.set_status(status);
             response.mutable_issues()->CopyFrom(message);
-            Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
-            Request_->SendSerializedResult(std::move(out), status);
+            Request_->SendStreamResponse(response);
         }
 
         Request_->FinishStream(status);

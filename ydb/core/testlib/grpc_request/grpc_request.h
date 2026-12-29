@@ -12,6 +12,72 @@
 
 namespace NKikimr::Tests::NGrpc {
 
+template <typename TReq, typename TRes>
+class TBiStreamContext : public NGRpcServer::IGRpcStreamingContext<TReq, TRes> {
+public:
+    void Cancel() override {
+    }
+
+    void Attach(NActors::TActorId) override {
+        ++AttachCount;
+    }
+
+    bool Read() override {
+        return true;
+    }
+
+    bool Finish(const grpc::Status&) override {
+        ++FinishCount;
+        return true;
+    }
+
+    NYdbGrpc::TAuthState& GetAuthState() const override {
+        return AuthState_;
+    }
+
+    TString GetPeerName() const override {
+        return "127.0.0.1";
+    }
+
+    TVector<TStringBuf> GetPeerMetaValues(TStringBuf) const override {
+        return {};
+    }
+
+    grpc_compression_level GetCompressionLevel() const override {
+        return GRPC_COMPRESS_LEVEL_NONE;
+    }
+
+    void UseDatabase(const TString&) override {
+    }
+
+    TString GetRpcMethodName() const override {
+        return {};
+    }
+
+    bool Write(TRes&&, const grpc::WriteOptions& = {}) override {
+        return true;
+    }
+
+    bool WriteAndFinish(TRes&&, const grpc::Status&) override {
+        ++WriteAndFinishCount;
+        return true;
+    }
+
+    bool WriteAndFinish(TRes&&, const grpc::WriteOptions&, const grpc::Status&) override {
+        ++WriteAndFinishWithOptionsCount;
+        return true;
+    }
+
+public:
+    ui32 AttachCount = 0;
+    ui32 FinishCount = 0;
+    ui32 WriteAndFinishCount = 0;
+    ui32 WriteAndFinishWithOptionsCount = 0;
+
+private:
+    mutable NYdbGrpc::TAuthState AuthState_{true};
+};
+
 template<typename TRes>
 struct TResultHolder {
     std::optional<Ydb::StatusIds::StatusCode> ResultStatus;

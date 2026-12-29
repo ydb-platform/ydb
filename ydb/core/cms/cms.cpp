@@ -800,6 +800,7 @@ bool TCms::CheckAction(const TAction &action, const TActionOptions &opts, TError
 }
 
 bool TCms::CheckActionShutdownNode(const NKikimrCms::TAction &action,
+                                   TActionRings& actionRings,
                                    const TActionOptions &opts,
                                    const TNodeInfo &node,
                                    TErrorInfo &error,
@@ -814,7 +815,7 @@ bool TCms::CheckActionShutdownNode(const NKikimrCms::TAction &action,
     }
 
     // node is not locked
-    if (!TryToLockStateStorageReplica(action, opts, node, error, ctx)) {
+    if (!TryToLockStateStorageReplica(action, actionRings, opts, node, error, ctx)) {
         return false;
     }
 
@@ -842,10 +843,11 @@ bool TCms::CheckActionRestartServices(const TAction &action,
     }
 
     bool found = false;
+    TActionRings actionRings;
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
         if (node->Services & services) {
             found = true;
-            if (!CheckActionShutdownNode(action, opts, *node, error, ctx)) {
+            if (!CheckActionShutdownNode(action, actionRings, opts, *node, error, ctx)) {
                 return false;
             }
         }
@@ -868,8 +870,9 @@ bool TCms::CheckActionShutdownHost(const TAction &action,
                                    const TActorContext &ctx) const
 {
     const bool forciblyAllow = action.GetType() == TAction::REBOOT_HOST;
+    TActionRings actionRings;
     for (const auto node : ClusterInfo->HostNodes(action.GetHost())) {
-        if (!CheckActionShutdownNode(action, opts, *node, error, ctx)) {
+        if (!CheckActionShutdownNode(action, actionRings, opts, *node, error, ctx)) {
             if (forciblyAllow && node->State == DOWN) {
                 continue;
             }
@@ -882,6 +885,7 @@ bool TCms::CheckActionShutdownHost(const TAction &action,
 }
 
 bool TCms::TryToLockStateStorageReplica(const TAction& action,
+                                        TActionRings& actionRings,
                                         const TActionOptions& opts,
                                         const TNodeInfo& node,
                                         TErrorInfo& error,
@@ -914,15 +918,21 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
         if (ClusterInfo->StateStorageInfo->RingGroups[ringGroupId].WriteOnly) {
             continue;
         }
-        if (!CheckStateStorageRingGroup(ringGroupId, ringId, opts, now, duration, defaultDeadline, error)) {
+        // Several nodes of this action may belong to the same ring.
+        if (actionRings.contains({ringGroupId, ringId})) {
+            continue;
+        }
+        if (!CheckStateStorageRingGroup(ringGroupId, ringId, actionRings, opts, now, duration, defaultDeadline, error)) {
             return false;
         }
+        actionRings.emplace(ringGroupId, ringId);
     }
     return true;
 }
 
 bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
     ui32 currentRing,
+    const TActionRings& actionRings,
     const TActionOptions& opts,
     TInstant now,
     TDuration duration,
@@ -940,6 +950,10 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
     for (auto ringInfo : ClusterInfo->StateStorageRings[ringGroupId]) {
         auto state = ringInfo->CountState(now, State->Config.DefaultRetryTime, duration, opts.RequestId,
                                           State->Config.StateStorageRestartCooldown);
+        // The outer request installs locks only after the whole action passes.
+        if (state != TStateStorageRingInfo::Disabled && actionRings.contains({ringGroupId, ringInfo->RingId})) {
+            state = TStateStorageRingInfo::RestartByThisRequest;
+        }
         YDB_LOG_DEBUG("Dump ring",
             {"ring", ringInfo->RingId},
             {"state", TStateStorageRingInfo::RingStateToString(state)});

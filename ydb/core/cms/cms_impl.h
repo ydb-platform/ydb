@@ -352,7 +352,9 @@ private:
         const TActionOptions &opts,
         TErrorInfo &error,
         const TActorContext &ctx) const;
+    using TActionRings = TSet<std::pair<ui32, ui32>>;
     bool CheckActionShutdownNode(const NKikimrCms::TAction &action,
+        TActionRings& actionRings,
         const TActionOptions &options,
         const TNodeInfo &node,
         TErrorInfo &error,
@@ -390,12 +392,14 @@ private:
         TDuration duration,
         TErrorInfo &error) const;
     bool TryToLockStateStorageReplica(const NKikimrCms::TAction &action,
+        TActionRings& actionRings,
         const TActionOptions &options,
         const TNodeInfo &node,
         TErrorInfo &error,
         const TActorContext &ctx) const;
     bool CheckStateStorageRingGroup(ui32 ringGroupId,
         ui32 currentRing,
+        const TActionRings& actionRings,
         const TActionOptions& options,
         TInstant now,
         TDuration duration,

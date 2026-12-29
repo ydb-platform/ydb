@@ -85,12 +85,16 @@ public:
             Pool->AllocatedNumGroups = AllocatedNumGroups;
             Tenant->SubdomainVersion = SubdomainVersion;
 
+            if (State == TStoragePool::SHRINKING) {
+                Self->OnPoolShrinkCommitted(Tenant, Pool, ctx);
+            }
+
             if (Tenant->State == TTenant::CREATING_POOLS && !Tenant->HasPoolsToCreate())
                 Self->TxProcessor->ProcessTx(Self->CreateTxUpdateTenantState(Tenant, TTenant::CREATING_SUBDOMAIN), ctx);
             else if (Tenant->State == TTenant::REMOVING_POOLS && !Tenant->HasPoolsToDelete())
                 Self->TxProcessor->ProcessTx(Self->CreateTxRemoveTenantDone(Tenant), ctx);
             else if (Tenant->State == TTenant::REMOVING_GROUPS) {
-                if (!Pool->GroupsToDecommit.empty()) {
+                if (Pool->GroupsToDecommit) {
                     Self->ProcessTenantActions(Tenant, ctx);
                 } else if (!Tenant->HasPoolsToCreate()) {
                     Self->TxProcessor->ProcessTx(Self->CreateTxUpdateTenantState(Tenant, TTenant::RUNNING), ctx);

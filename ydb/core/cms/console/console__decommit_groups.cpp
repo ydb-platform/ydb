@@ -57,8 +57,12 @@ public:
                              ? Pool->AllocatedNumGroups - decommitNumGroups
                              : 0;
         State = Pool->State;
-        if (State == TStoragePool::SHRINKING && AllocatedNumGroups == Pool->Config.GetNumGroups()) {
-            State = TStoragePool::ALLOCATED;
+        if (State == TStoragePool::SHRINKING) {
+            if (AllocatedNumGroups == Pool->GetGroups()) {
+                State = TStoragePool::ALLOCATED;
+            } else if (AllocatedNumGroups < Pool->GetGroups()) {
+                State = TStoragePool::NOT_UPDATED;
+            }
         }
         Self->DbUpdatePoolState(Tenant, Pool, State, AllocatedNumGroups, txc, ctx);
         return true;

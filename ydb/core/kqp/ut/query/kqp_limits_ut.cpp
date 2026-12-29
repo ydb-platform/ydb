@@ -823,14 +823,16 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
 
     Y_UNIT_TEST_TWIN(ComputeNodeMemoryLimit, EnableComputeSchedulerMemory) {
         NKikimrConfig::TAppConfig appConfig;
-        // FIXME: Switch back to the new optimizer after the MiniKQL unpacking cleanup fix (PR #61010).
-        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         appConfig.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetMkqlLightProgramMemoryLimit(1'000'000);
         auto& queryLimits = *appConfig.MutableTableServiceConfig()->MutableQueryLimits();
         queryLimits.MutablePhaseLimits()->SetComputeNodeMemoryLimitBytes(100'000'000);
 
-        TKikimrRunner kikimr(appConfig);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
 
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();

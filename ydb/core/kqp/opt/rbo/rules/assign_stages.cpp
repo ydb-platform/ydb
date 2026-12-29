@@ -292,7 +292,9 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
                     connection = MakeIntrusive<TShuffleConnection>(std::move(keys), output, /*useSpilling=*/true);
                 }
                 const auto& producer = props.GetStage(*join->GetChild(index));
-                props.BindStageInput(*join, index, props.StageGraph.Connect(producer, newStage, std::move(connection)));
+                const auto& edge = props.StageGraph.Connect(producer, newStage, std::move(connection));
+                props.BindStageInput(*join, index, edge);
+                if (reuse && ctx.NeedToLog()) ctx.TraceLog.RecordReuse(edge.Id(), keys.Items());
             };
             connect(0, leftOutput, std::move(leftKeys), reuseLeft);
             connect(1, rightOutput, std::move(rightKeys), reuseRight);
@@ -356,7 +358,12 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         const auto& newStage = props.StageGraph.AddStage();
         aggregate->Props.StageId = newStage.Id();
         if (CanEliminateAggregateShuffle(*aggregate, ctx)) {
-            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TMapConnection>(output)));
+            const auto& producer = *aggregate->GetInput();
+            const auto& edge = props.StageGraph.Connect(props.GetStage(producer), newStage, MakeIntrusive<TMapConnection>(output));
+            props.BindStageInput(*input, 0, edge);
+            // The aggregate only asks for colocation. Its input's inferred
+            // partitioning is not an explicit list of requested keys.
+            if (ctx.NeedToLog()) ctx.TraceLog.RecordReuse(edge.Id());
         } else if (!aggregate->GetKeyColumns().Items().empty()) {
             props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*input->GetChild(0)), newStage, MakeIntrusive<TShuffleConnection>(GetAggregateInputShuffle(*aggregate), output)));
         } else {

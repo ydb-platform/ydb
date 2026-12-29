@@ -1,0 +1,243 @@
+# RBO HTML traces
+
+Set `NEW_RBO_LOG` to an absolute HTML filename to record optimized queries in
+one self-contained viewer. Leave it unset to disable capture. Use a fresh path
+for a new run. Appending to an existing v7 archive keeps its original viewer.
+The archive format is v7. Its embedded records use optimizer trace schema v3.
+For a different viewer build, use a fresh path or repack with the current CLI.
+Hosted reports also work when a browser blocks blob workers or WebAssembly.
+They reuse the sandboxed viewer's JavaScript implementation where needed.
+
+Each KQP compilation supplies its own SQL and optional title. Setting the SDK
+request trace ID to `rbo:My query` labels an existing capture `My query` (up to
+128 bytes). A trace ID alone never enables capture. File-only traces stay out
+of the KQP Node preview. KQP suppresses both destinations for statements its
+sensitive-query check flags. Treat all other logs as containing private SQL,
+literals and schema information.
+
+## Capture the benchmarks
+
+Run the suites in order from the YDB worktree root to put the 22 TPC-H queries
+first and the 99 TPC-DS queries second. In a workspace with `balance` installed,
+use the same destination for both runs.
+
+```bash
+set -o pipefail
+report="$(mktemp -d)/rbo.html"
+for suite in TPCH_YQL TPCDS_YQL; do
+    balance ./ya make --build relwithdebinfo -tA ydb/core/kqp/ut/rbo/workloads \
+        -F "KqpRboYql::${suite}" --test-env="NEW_RBO_LOG=$report" 2>&1 | tail -n 12 || break
+done
+printf '%s\n' "$report"
+```
+
+The writer commits a complete tile with a small checkpoint after the record.
+Payloads use independent Brotli streams at quality 1. Only the active query
+holds the writer lock. After a process crash, open the file as is, use
+`recover`, or append again. The reader and the next writer ignore the suffix
+after the last checkpoint. Use `tail FILE --limit 3` in the CLI for the last
+saved steps and `overview FILE --incomplete` for older interrupted queries.
+The closing marker commits a whole query. YDB
+flushes the file on close, so a machine crash or disk failure can lose more.
+The 128 MiB document budget rolls over to another part of the same archive.
+Keep the HTML comments when copying the file.
+
+A busy file gets a separate sibling so one compiler does not wait on another.
+An incompatible archive stays intact. YDB first tries a sibling ending in
+`.fallback.v7.html`. Check the log for the actual destination in either case.
+
+The trace contains SQL and can include literal values. Keep captures private.
+Use **Final RBO plan** for estimates, column types, the final stage graph and
+execution decisions. **Final physical query** shows the result after lowering.
+A physical stage exposes its GUID and logical ID in operator details. Fresh
+IDs do not count as plan changes. Stage settings that affect the program
+remain in the AST. Switch to **Text** on an AST tile to read, copy or search
+its source. The CLI exposes the same source with `plan --mode text`.
+
+Click an input column in a label or field to visit its producer. **Columns**
+lists IDs, generated names and the types available at their definitions.
+The CLI accepts the same ID in `plan`, `info`, `show` or `image` with `--node %58`.
+If two producers share an ID the entry has no jump target.
+
+Normal capture reads available types, estimates and liveness. It refreshes
+the structural output IDs after a rewrite. Set `NEW_RBO_LOG_TYPES=1` alongside
+`NEW_RBO_LOG` for type annotation at intermediate steps. This diagnostic
+option adds work and can simplify expressions earlier. Leave it off when
+checking which rule changed an expression or measuring compilation overhead.
+
+Output columns reuse a dictionary per plan. Each operator keeps an ordered
+list of references. A type change such as an outer join making a column
+nullable gets a separate entry, so the two sides retain their own types.
+
+## Inspect one compilation in YDB
+
+Open **KQP Node** → **RBO traces** on the compiling node
+(`/actors/kqp_node?view=rbo`). With the new optimizer enabled, begin the
+query text with the exact comment `/* rbo-trace */`. Compile the query,
+then refresh the page. Use `/* rbo-trace types */` to request intermediate
+types just for this compilation with the same access checks. Select a timestamp or use **Save HTML**. The actor
+owns the capture through compilation. A cache hit without compilation adds
+nothing. YDB skips statements identified as sensitive for this preview.
+
+The page keeps four captures per node for five minutes. Each has an 8 MiB
+record budget and can end at a partial checkpoint. The preview is in memory.
+Set `NEW_RBO_LOG` separately for crash recovery. The file writer keeps
+recording if the preview fills up. The admin check covers capture and reads.
+With enforced authentication configure `AdministrationAllowedSIDs`. On a
+development node with authentication off and an empty admin list, anyone
+with monitoring access can read these explicit captures.
+
+## Find and share a change
+
+Build `optimizer-trace.cjs` in the viewer checkout and copy it beside the
+log. Node.js 20+ runs the CLI. Keep the report and tool together so an agent
+can inspect a small slice without pasting the whole plan into a conversation.
+
+```bash
+trace=./optimizer-trace.cjs
+node "$trace" overview "$report" --match "TPCH Q9" --limit 3
+node "$trace" changes "$report" 9 --series RBO --match Broadcast --limit 1
+node "$trace" plan "$report" 9/last:RBO --limit 6
+node "$trace" show "$report" 9/first:RBO 9/last:RBO -o q9.html
+node "$trace" recover "$report" --compact -o shared.html
+```
+
+A selector can use a trace entry number and tile ID from `overview`, a
+unique title or either end of a named series. The first RBO root uses
+`RBO`. Further roots use `RBO 2` and so on. Logical and physical ASTs
+have separate histories. The CLI and viewer compare execution choices,
+including requested shuffles, join implementations and installed exchanges.
+Estimates and inferred distributions are visible metadata. They do not
+create changes on their own.
+
+To compare two compilations of the same queries, ask for
+`compare before.html after.html --by text --series RBO`. This pairs the exact
+SQL, including comments and whitespace, even if timestamps or query order
+changed. The default pairs titles. The tool reports changed pairs and flags
+ambiguous or incomplete ones. Feed the two printed selectors to `diff` or
+`show` with `--source after=after.html`.
+
+Use `scan` to test several fields on the same operator across the log.
+The step title includes every RBO root. With `--series RBO --last` only the
+last saved plan of the first series per trace is eligible, even if a run
+stopped early. Add `--count` for totals, or use `--json` for full values.
+Use `--group-by` to count observed combinations with one representative
+tile and operator per combination.
+
+```bash
+node "$trace" scan "$report" --title "Final RBO plan" --op Join --where LeftShuffleBy --where RightShuffleBy
+node "$trace" scan "$report" --title "Final RBO plan" --op Join --group-by JoinAlgo,JoinImplementation
+node "$trace" scan "$report" --title "Optimize CBO tree" --tab Joins --where label=LeftOnly --limit 3
+```
+
+The last command gives a tile and edge ID for each condition. For
+TPC-DS Q69 in the combined report, open the exclusion of customers with web
+sales in the interactive viewer, or export that same Compact region to SVG
+using only Node. Use `--graph-node rel-5` instead of `--edge hyperedge-5` to
+select the web_sales relation. The SVG embeds Geist Sans. The viewer supports panning
+and Ctrl or Cmd with the wheel to zoom around the pointer.
+
+```bash
+node "$trace" show "$report" 91/tile-67 --tab Joins --edge hyperedge-5 --info-height 360 -o exclusion.html
+node "$trace" image "$report" 91/tile-67 --tab Joins --edge hyperedge-5 -o exclusion.svg
+```
+
+Use `serve` to host a snapshot on loopback. With Playwright and its Chromium
+browser installed next to the CLI, export a full view or either diagram as a PNG.
+
+```bash
+node "$trace" image "$report" "9/title:Optimize CBO tree" --tab Joins --diagram -o joins.png
+node "$trace" image "$report" 9/last:RBO --tab Stages --diagram -o stages.png
+node "$trace" image q9.html 1 --size 1440x880 -o q9.png
+node "$trace" serve "$report" 9/last:RBO
+```
+
+## Inspect a join
+
+At **Optimize CBO tree**, open **Joins**. The Compact diagram uses the
+relations and join conditions from the solver's actual search graph. The
+capture keeps that graph until the trace has recorded it. Each region
+shows the participants of one hyperedge, including multi-relation sides.
+Select a relation or a connection to find the corresponding inputs in the
+plan. **Search** shows the algorithm, outcome and planning time.
+
+After stage assignment, the join strategy describes the distribution
+chosen for the operator. A cross join broadcasts its right input. The
+implementation is BlockHash for a block join and FlatMap for a row join.
+A full join without keys collects both sides in a single task. Look at
+**Left exchange** and **Right exchange** for the installed connections.
+
+When the join optimizer requests a distribution, **Shuffles** opens on
+**Inputs**. An empty set of requested keys means the join can reuse the
+existing partitioning on that side. A missing request leaves the decision
+to physical planning. The **DFSM** and **NFSM** views expose the optimizer's
+orderings and transitions when available. Change the column spelling to
+match EXPLAIN while inspecting an equality.
+
+For example, TPC-DS Q97 in the combined report reuses partitioning on the
+left and requests a shuffle on the right. Select the connection to see both
+operators. Compare it with the exchanges at **Assign physical stages**.
+
+```bash
+node "$trace" info "$report" 119/tile-36 Shuffles --limit 2
+node "$trace" image "$report" 119/tile-36 --tab Shuffles --edge join-0-right-request --diagram -o requested.png
+```
+
+## Follow an exchange
+
+In the **Stages** diagram, hover over a stage to see its operators, including
+shared reads. Hover over a connection to see the operator that sends the data
+and the operator that consumes it. The receiver has a warmer outline. Click
+to keep either selection while scrolling. Escape clears it.
+
+The emitter resolves the connection through the consumer's bound input.
+Two parallel edges between the same stages can therefore lead to different
+operators. An edge without an input binding has no plan link.
+
+The diagram keeps connection labels short. Hover or select a shuffle to see
+its keys, spill policy and hash in the tab strip. The receiving operator's
+Details show the final function beside the input and explain whether YDB
+matched ColumnShard partitioning or used its default. This explanation comes
+from the actual branch taken during hash propagation. Two policies that
+choose the same function have the same execution diff.
+
+Compare two **Stages** diagrams with A and B. The viewer matches stages
+by their operators and marks changed connections, even when only their
+hash functions differ. TPC-H Q9 illustrates a single assignment. Q20 shows
+both a default and a ColumnShard choice in the same plan.
+
+```bash
+node "$trace" diff "$report" 9/tile-57 9/tile-60 --graph Stages
+node "$trace" info "$report" 9/tile-60 --node op-37 HashFunction
+node "$trace" show "$report" 20/tile-74 20/tile-77 --tab Stages -o hash.html
+```
+
+On a physical AST, inspect **Channel** on the connection to see what the
+receiving stage actually accepts. The viewer distinguishes rows, wide rows
+and blocks by reading the corresponding typed program argument. Untyped
+inputs have no channel field. The hash alone cannot tell you the format.
+
+For example, TPC-H Q21 has two hash shuffles feeding one semi join. With
+`DefaultHashShuffleFuncType` set to `HASH_V1`, the physical optimizer skips
+block propagation on a stage with multiple HashV1 inputs. With `HASH_V2`,
+both inputs in this plan carry blocks after the physical peephole pass.
+Compare the final physical queries to see where the conversions disappeared.
+
+```bash
+node "$trace" diff v1.html "21/title:Final physical query" "v2:21/title:Final physical query" --source "v2=$report" --match ChannelFormat
+```
+
+## Refresh the viewer
+
+Build and check `new-rbo-log` with `npm ci`, `npm run build` and `npm run check`.
+From its `build/release`, copy `js/` and `cpp/optimizer_trace.{h,cpp}` into
+this directory. Also copy `cpp/optimizer_trace_assets.h`. Keep the YDB resource
+adapter in `cpp/optimizer_trace_assets.cpp` and the archive writer in
+`cpp/optimizer_trace_output.cpp`. Check the assets
+against `manifest.json`, update the source digest in `ya.make` from
+`source.sha256`, and keep the resource paths in sync.
+
+YDB supplies the plan labels, column bindings, pinned fields and linked
+panels in [traces](../traces) and [CBO traces](../rules/traces).
+The generic viewer supplies the diagram layouts, metadata display, diff
+matcher and offline query CLI. Keep optimizer-specific logic here.

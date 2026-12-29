@@ -6,13 +6,22 @@ SPLIT_FACTOR(10)
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
 
+# The full workload runner exceeds DWARF32 relocation limits with debug symbols.
+IF (OS_LINUX)
+    LDFLAGS(-Wl,--strip-debug)
+ENDIF()
+
 SRCS(
     kqp_rbo_yql_workloads_ut.cpp
+    kqp_rbo_monitor_ut.cpp
 )
 
 PEERDIR(
+    library/cpp/monlib/service
     library/cpp/resource
     ydb/core/kqp/common/simple
+    ydb/core/kqp/opt/rbo/html_log
+    ydb/core/kqp/opt/rbo/html_log/monitor
     ydb/core/kqp/ut/common
     ydb/core/kqp/ut/olap/helpers
     ydb/core/statistics/ut_common

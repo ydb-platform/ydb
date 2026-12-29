@@ -1,20 +1,21 @@
 #include "kqp_rbo_trace_output.h"
+#include "kqp_rbo_trace.h"
 
 #include "../kqp_rbo_context.h"
 #include "../html_log/cpp/optimizer_trace_output.h"
 
-#include <util/generic/maybe.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
+#include <ydb/core/kqp/opt/rbo/html_log/monitor/kqp_rbo_monitor.h>
+
 #include <util/generic/string.h>
-#include <util/system/env.h>
 #include <util/system/types.h>
 
 #include <yql/essentials/utils/log/log.h>
 
 #include <atomic>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace NKikimr::NKqp {
@@ -24,44 +25,26 @@ using namespace NYql;
 namespace {
 
 std::atomic<ui64> RboTraceSeq = 0;
-std::mutex RboTraceMetadataOverrideMutex;
 
-struct TRboTraceMetadataOverride {
-    std::optional<std::string> Title;
-    std::optional<std::string> QueryText;
-};
-
-std::optional<TRboTraceMetadataOverride> RboTraceMetadataOverride;
-
-optimizer_trace::TracePageOptions MakeRboTracePageOptions() {
-    optimizer_trace::TracePageOptions options;
-    options.maxBufferedRules = 20;
-    options.maxBufferedPayloadBytes = 8 * 1024 * 1024;
-    options.flushOnEverySubmit = false;
-    return options;
+NRboMonitor::TDestination DestinationFor(const NRboMonitor::TCapture* capture) {
+    if (capture) return capture->Destination;
+    // The optimizer can also run outside the compilation actor.
+    return NRboMonitor::TDestination::FromEnvironment();
 }
 
-std::string ToStdString(const TString& value) {
-    return std::string(value.data(), value.size());
-}
-
-std::optional<TRboTraceMetadataOverride> GetRboTraceMetadataOverride() {
-    std::lock_guard<std::mutex> lock(RboTraceMetadataOverrideMutex);
-    return RboTraceMetadataOverride;
-}
-
-std::string BuildRboTraceTitle(const std::optional<TRboTraceMetadataOverride>& metadata) {
-    if (metadata && metadata->Title && !metadata->Title->empty()) {
-        return *metadata->Title;
+std::string TraceTitle(const TRBOContext& ctx) {
+    if (const auto& request = ctx.KqpCtx.UserRequestContext) {
+        const std::string_view id(request->TraceId.data(), request->TraceId.size());
+        if (id.starts_with("rbo:") && id.size() > 4 && id.size() <= 132) {
+            return std::string(id.substr(4));
+        }
     }
-
     return optimizer_trace::MakeDefaultTraceTitle();
 }
 
 optimizer_trace::TraceOutputOptions MakeRboTraceOutputOptions(const TString& output, ui64 traceSeq) {
     optimizer_trace::TraceOutputOptions options;
-    options.output = ToStdString(output);
-    options.pageOptions = MakeRboTracePageOptions();
+    options.output.assign(output.data(), output.size());
     options.fallbackSuffix = std::to_string(traceSeq);
     options.httpTitle = "RBO Trace";
     options.emptyHttpMessage = "RBO trace is not flushed yet. Refreshing...";
@@ -71,112 +54,72 @@ optimizer_trace::TraceOutputOptions MakeRboTraceOutputOptions(const TString& out
 
 } // anonymous namespace
 
-struct TScopedRboTraceTitleOverride::TImpl {
-    explicit TImpl(TString title, std::optional<TString> queryText) {
-        std::lock_guard<std::mutex> lock(RboTraceMetadataOverrideMutex);
-        Previous_ = RboTraceMetadataOverride;
-
-        TRboTraceMetadataOverride metadata;
-        metadata.Title = ToStdString(title);
-        if (queryText && !queryText->empty()) {
-            metadata.QueryText = ToStdString(*queryText);
-        }
-        RboTraceMetadataOverride = std::move(metadata);
-    }
-
-    ~TImpl() {
-        std::lock_guard<std::mutex> lock(RboTraceMetadataOverrideMutex);
-        RboTraceMetadataOverride = std::move(Previous_);
-    }
-
-private:
-    std::optional<TRboTraceMetadataOverride> Previous_;
-};
-
-TScopedRboTraceTitleOverride::TScopedRboTraceTitleOverride(TString title)
-    : Impl_(std::make_unique<TImpl>(std::move(title), std::nullopt))
-{
+bool TRBOTraceOutput::Requested(TCompileTrace* trace) {
+    return DestinationFor(dynamic_cast<const NRboMonitor::TCapture*>(trace)).Enabled();
 }
 
-TScopedRboTraceTitleOverride::TScopedRboTraceTitleOverride(TString title, TString queryText)
-    : Impl_(std::make_unique<TImpl>(std::move(title), std::move(queryText)))
-{
-}
+TRBOTraceOutput::TRBOTraceOutput(TRBOContext& ctx) {
+    auto* capture = dynamic_cast<NRboMonitor::TCapture*>(ctx.GetCompileTrace());
+    const auto destination = DestinationFor(capture);
+    if (!destination.Enabled()) return;
 
-TScopedRboTraceTitleOverride::~TScopedRboTraceTitleOverride() = default;
-
-struct TRBOTraceOutput::TImpl {
-    explicit TImpl(TRBOContext& ctx) {
-        TMaybe<TString> htmlTraceOutput = TryGetEnv("NEW_RBO_LOG");
-        if (!htmlTraceOutput.Defined() || htmlTraceOutput->empty()) {
-            return;
-        }
-
-        TraceSeq = ++RboTraceSeq;
-        Output = std::make_unique<optimizer_trace::TraceOutput>(
-            MakeRboTraceOutputOptions(*htmlTraceOutput, TraceSeq));
-        if (!Output->isOpen()) {
-            YQL_CLOG(WARN, CoreDq) << "Failed to prepare new RBO HTML trace log: "
-                                   << Output->error();
-            return;
-        }
-
-        if (Output->httpMode()) {
-            YQL_CLOG(WARN, CoreDq) << "Serving new RBO HTML trace log at "
-                                   << Output->traceUrl();
-        }
-
-        auto metadata = GetRboTraceMetadataOverride();
-        auto& trace = Output->trace(BuildRboTraceTitle(metadata));
-        ctx.TraceLog.Configure(trace, [
-            tracePath = Output->output(),
-            traceOutput = Output.get(),
-            reportedSubmitFailure = false
-        ](optimizer_trace::Trace::Tile& tile) mutable {
-            if (!traceOutput) {
-                return;
-            }
-
-            auto result = traceOutput->submit(tile);
-            if (!result && !reportedSubmitFailure) {
-                YQL_CLOG(WARN, CoreDq) << "Failed to submit new RBO HTML trace tile to "
-                                       << tracePath << ": " << result.error;
-                reportedSubmitFailure = true;
-            }
-        });
-        if (metadata && metadata->QueryText && !metadata->QueryText->empty()) {
-            ctx.TraceLog.SetQueryText(metadata->QueryText);
-        }
+    auto options = MakeRboTraceOutputOptions(destination.File, ++RboTraceSeq);
+    if (destination.Preview) {
+        auto owner = TIntrusivePtr<NRboMonitor::TCapture>(capture);
+        options.observer = [owner](optimizer_trace::TraceEvent event, std::string_view block) {
+            return owner->Append(event, block);
+        };
+    }
+    Output = std::make_unique<optimizer_trace::TraceOutput>(std::move(options));
+    if (!Output->isOpen()) {
+        YQL_CLOG(WARN, CoreDq) << "Failed to prepare new RBO HTML trace log: "
+                               << Output->error();
+        return;
     }
 
-    void Flush() {
-        if (!Output || !Output->isOpen()) {
-            return;
-        }
+    if (!Output->httpMode() && Output->output().find(".fallback.") != std::string::npos) {
+        YQL_CLOG(WARN, CoreDq) << "Writing RBO trace to " << Output->output();
+    }
+    if (Output->httpMode()) {
+        YQL_CLOG(WARN, CoreDq) << "Serving new RBO HTML trace log at "
+                               << Output->traceUrl();
+    }
 
-        auto result = Output->flush();
+    auto started = Output->begin(MakeHtmlTraceMetadata(TraceTitle(ctx)));
+    if (!started) {
+        YQL_CLOG(WARN, CoreDq) << "Failed to start RBO trace: " << started.error;
+        return;
+    }
+    Log = &ctx.TraceLog;
+    Log->Configure([this](const std::string& stage, optimizer_trace::Tile tile) {
+        const auto result = Output->submit(stage, std::move(tile));
         if (!result) {
-            YQL_CLOG(WARN, CoreDq) << "Failed to flush new RBO HTML trace log: "
-                                   << result.error;
+            YQL_CLOG(WARN, CoreDq) << "Stopped recording RBO trace to " << Output->output() << ": " << result.error;
         }
+        return static_cast<bool>(result);
+    }, destination.ForceTypes);
+    if (capture && !capture->Query.empty()) {
+        Log->SetQueryText(std::string(capture->Query.data(), capture->Query.size()));
     }
-
-    ui64 TraceSeq = 0;
-    std::unique_ptr<optimizer_trace::TraceOutput> Output;
-};
-
-TRBOTraceOutput::TRBOTraceOutput(TRBOContext& ctx)
-    : Impl_(std::make_unique<TImpl>(ctx))
-{
 }
 
-TRBOTraceOutput::~TRBOTraceOutput() = default;
-TRBOTraceOutput::TRBOTraceOutput(TRBOTraceOutput&&) noexcept = default;
-TRBOTraceOutput& TRBOTraceOutput::operator=(TRBOTraceOutput&&) noexcept = default;
+TRBOTraceOutput::~TRBOTraceOutput() {
+    if (Log) Log->Configure({});
+}
 
 void TRBOTraceOutput::Flush() {
-    if (Impl_) {
-        Impl_->Flush();
+    if (!Output || !Output->isOpen()) {
+        return;
+    }
+
+    auto result = Output->finish();
+    if (!result) {
+        YQL_CLOG(WARN, CoreDq) << "Failed to flush new RBO HTML trace log: "
+                               << result.error;
+    }
+    if (Log) {
+        Log->Configure({});
+        Log = nullptr;
     }
 }
 

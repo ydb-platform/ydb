@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../html_log/cpp/optimizer_trace.h"
 #include "../kqp_rbo.h"
 
 #include <optional>
@@ -11,18 +12,22 @@ class TRuleTraceAttempt {
 public:
     TRuleTraceAttempt(TRBOContext& ctx, TStringBuf ruleName);
 
-    void CloseRule();
-    void SubmitIfHasInfo(TOpRoot& root, TStringBuf stageName);
-    void SubmitApplied(TOpRoot& root, TStringBuf stageName);
+    ~TRuleTraceAttempt();
+
+    TRuleTraceAttempt(const TRuleTraceAttempt&) = delete;
+    TRuleTraceAttempt& operator=(const TRuleTraceAttempt&) = delete;
+
+    void Submit(TOpRoot& root, TStringBuf stageName, bool applied);
 
 private:
-    void Submit(TOpRoot& root, TStringBuf stageName);
-
     TRBOContext& Ctx;
-    std::optional<optimizer_trace::Trace::Tile> Tile;
-    bool Closed = false;
+    std::optional<optimizer_trace::Tile> Tile;
 };
 
-void SubmitInitialPlanTrace(TOpRoot& root, TRBOContext& ctx);
+void SubmitQueryInputTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& input);
+void SubmitInitialPlanTrace(TOpRoot& root, TRBOContext& ctx, size_t rootIndex);
+void SubmitGlobalStageTrace(TOpRoot& root, TRBOContext& ctx, const IRBOStage& stage);
+void SubmitFinalPlanTrace(TOpRoot& root, TRBOContext& ctx);
+void SubmitFinalQueryTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& output);
 
 } // namespace NKikimr::NKqp

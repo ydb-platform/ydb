@@ -9,6 +9,11 @@
 namespace NKikimr::NKqp {
 
 class TExplainContext;
+struct TPhysicalOpProps;
+enum class EJoinAlgoType;
+
+TString GetJoinAlgoName(EJoinAlgoType joinAlgo);
+TString GetExplainJoinAlgoName(const TPhysicalOpProps& props);
 
 namespace NExplain {
 
@@ -17,6 +22,7 @@ TString QuoteText(TStringBuf value);
 TString QuoteValue(TStringBuf value);
 TString QuoteIdentifier(TStringBuf name);
 TString FormatParameter(TStringBuf name);
+TString FormatDisplayColumn(const TInfoUnitRegistry& registry, TInfoUnitId id);
 TString FormatColumn(const TInfoUnitRegistry& registry, TInfoUnitId id);
 
 std::optional<TString> FormatLiteral(const NYql::TExprNode::TPtr& node, TExplainContext& explain);

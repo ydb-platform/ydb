@@ -5,6 +5,7 @@
 #include "kqp_plan_conversion_utils.h"
 #include "kqp_rbo_rules.h"
 #include "kqp_rbo_snapshot.h"
+#include "traces/kqp_rbo_rule_trace.h"
 #include "traces/kqp_rbo_trace_output.h"
 
 #include <ydb/core/kqp/host/kqp_transform.h>
@@ -13,7 +14,6 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/string.h>
 #include <util/generic/scope.h>
-#include <util/system/env.h>
 
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
@@ -115,11 +115,6 @@ void CollectTopLevelSelects(TExprNode::TPtr input, THashSet<TExprNode*>& topLeve
     return;
 }
 
-bool IsRboTraceLogEnabled() {
-    TMaybe<TString> htmlTracePath = TryGetEnv("NEW_RBO_LOG");
-    return htmlTracePath.Defined() && !htmlTracePath->empty();
-}
-
 // Each query root is imported independently by RBO. If two writes consume the
 // same random row producer, they can consequently store different generated keys.
 // Reject shared non-repeatable inputs involving an effect while compiling, so
@@ -210,7 +205,7 @@ IGraphTransformer::TStatus TKqpRewriteSelectTransformer::DoTransform(TExprNode::
     CheckSharedNonRepeatableInputs(input, udfs);
 
     TOptimizeExprSettings settings(&TypeCtx);
-    const bool needTraceAst = IsRboTraceLogEnabled();
+    const bool needTraceAst = TRBOTraceOutput::Requested(KqpCtx.GetCompileTrace());
     if (needTraceAst) {
         if (!RboTraceRewriteSelectStarted) {
             KqpCtx.RboTraceAstBeforeRewriteSelect = input;
@@ -814,6 +809,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
     TRBOTraceOutput traceOutput(rboCtx);
+    SubmitQueryInputTrace(rboCtx, input);
     // A compiled plan captures a pre-CBO snapshot; a restored plan replays what it captured.
     std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;
     const bool captureSnapshot = !RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot();
@@ -873,6 +869,9 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
         (*NTesting::RboCacheHook)(KqpCtx.OptimizerInput, TransformCtx->CacheOutput);
     }
     output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot);
+    // Cleanup selects this KqpPhysicalQuery unchanged. Capture the finished
+    // expression (including final type annotation and scope repair) once.
+    SubmitFinalQueryTrace(rboCtx, output);
     traceOutput.Flush();
     const bool enableCompilerOptimizations = KqpCtx.Config->GetEnableCompilerOptimizations();
     AddPlans(

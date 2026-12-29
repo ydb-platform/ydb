@@ -6,8 +6,15 @@ SPLIT_FACTOR(16)
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
 
+# This test executable exceeds DWARF32 relocation limits in relwithdebinfo builds.
+IF (OS_LINUX)
+    LDFLAGS(-Wl,--strip-debug)
+ENDIF()
+
 SRCS(
     kqp_stage_graph_ut.cpp
+    kqp_rbo_ast_trace_ut.cpp
+    kqp_rbo_cbo_trace_ut.cpp
     kqp_rbo_compatibility_ut.cpp
     kqp_rbo_lowering_ut.cpp
     kqp_rbo_yql_physical_ut.cpp

@@ -22,6 +22,7 @@ PEERDIR(
     ydb/core/kqp/common/warmup
     ydb/core/kqp/compile_service/helpers
     ydb/core/kqp/counters
+    ydb/core/kqp/opt/rbo/html_log/monitor
     ydb/core/kqp/federated_query
     ydb/core/kqp/host
     ydb/core/kqp/opt

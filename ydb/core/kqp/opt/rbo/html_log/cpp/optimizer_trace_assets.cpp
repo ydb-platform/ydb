@@ -19,31 +19,29 @@ std::string_view AsView(const TString& data) {
 
 }  // namespace
 
-std::string_view css() {
+std::span<const std::string_view> css() noexcept {
     static const TString data = NResource::Find(kCssResource);
-    return AsView(data);
+    static const std::string_view chunks[] = {AsView(data)};
+    return chunks;
 }
 
-std::string_view js() {
+std::span<const std::string_view> runtimeJs() noexcept {
     static const TString data = NResource::Find(kJsResource);
-    return AsView(data);
+    static const std::string_view chunks[] = {AsView(data)};
+    return chunks;
 }
 
-std::array<std::string_view, 1> jsParts() {
-    return {{js()}};
-}
-
-std::string_view brotliDecoderJs() {
+std::string_view brotliDecoderJs() noexcept {
     static const TString data = NResource::Find(kBrotliDecoderJsResource);
     return AsView(data);
 }
 
-std::string_view brotliDecoderWasm() {
+std::string_view brotliDecoderWasm() noexcept {
     static const TString data = NResource::Find(kBrotliDecoderWasmResource);
     return AsView(data);
 }
 
-std::string_view brotliDecoderLicense() {
+std::string_view brotliDecoderLicense() noexcept {
     static const TString data = NResource::Find(kBrotliDecoderLicenseResource);
     return AsView(data);
 }

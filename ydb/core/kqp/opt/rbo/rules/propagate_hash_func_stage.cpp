@@ -64,7 +64,9 @@ void TPropagateHashFuncStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     const auto constrained = ColumnShardHashStages(graph);
     for (auto* edge : graph.Edges()) {
         if (IsConnection<TShuffleConnection>(edge->Connection())) {
-            edge->SetShuffleHashFunction(constrained.contains(edge->Consumer().Id()) ? shardHash : defaultHash);
+            const bool matchColumnShard = constrained.contains(edge->Consumer().Id());
+            edge->SetShuffleHashFunction(matchColumnShard ? shardHash : defaultHash);
+            if (ctx.NeedToLog()) ctx.TraceLog.RecordHashChoice(edge->Id(), matchColumnShard);
         }
     }
 }

@@ -38,11 +38,13 @@ SRCS(
     traces/kqp_rbo_trace_log.cpp
     traces/kqp_rbo_trace_output.cpp
     traces/kqp_rbo_rule_trace.cpp
+    traces/kqp_rbo_yql_ast_trace.cpp
 )
 
 PEERDIR(
     library/cpp/containers/absl
     library/cpp/containers/stack_vector
+    library/cpp/string_utils/base64
     ydb/core/kqp/common
     ydb/core/kqp/common/udf_determinism
     ydb/core/kqp/opt/cbo
@@ -52,6 +54,7 @@ PEERDIR(
     ydb/core/kqp/opt/physical
     ydb/core/kqp/opt/rbo/eval
     ydb/core/kqp/opt/rbo/html_log
+    ydb/core/kqp/opt/rbo/html_log/monitor
     ydb/core/kqp/opt/rbo/physical_conversion
     ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/opt/rbo/rules

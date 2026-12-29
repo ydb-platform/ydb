@@ -6,6 +6,8 @@
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/opt/rbo/html_log/monitor/kqp_rbo_monitor.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -470,7 +472,22 @@ private:
     IKqpHost::TPrepareSettings PrepareCompilationSettings(const TActorContext &ctx) {
         // A restarted compilation gets its own trace.
         FinishCompileTrace(Ydb::StatusIds::ABORTED);
-        if (CompileActorSpan) {
+        auto destination = NRboMonitor::TDestination::FromEnvironment();
+        const TStringBuf text(QueryId.Text());
+        const bool withTypes = text.StartsWith(NRboMonitor::TCapture::TypeMarker);
+        if ((withTypes || text.StartsWith(NRboMonitor::TCapture::Marker)) &&
+            NRboMonitor::Allowed(AppData(ctx), UserToken.Get())) {
+            destination.Preview = true;
+            destination.ForceTypes |= withTypes;
+        }
+        if (destination.Enabled()) {
+            // Remember an explicit opt-out too, so no later phase falls back
+            // to a process-wide file destination for a sensitive statement.
+            if (NKikimr::IsQueryWithSensitiveInfo(QueryId.Text())) destination = {};
+            CompileTrace = MakeIntrusive<NRboMonitor::TCapture>(
+                CompileActorSpan ? NWilson::TTraceId(CompileActorSpan.GetTraceId()) : NWilson::TTraceId{},
+                ctx.ActorSystem(), destination.Enabled() ? TString(QueryId.Text()) : TString{}, destination);
+        } else if (CompileActorSpan) {
             CompileTrace = MakeIntrusive<TCompileTrace>(CompileActorSpan.GetTraceId(), ctx.ActorSystem());
         }
         Config->FeatureFlags = AppData(ctx)->FeatureFlags;
@@ -514,6 +531,11 @@ private:
 
     void FinishCompileTrace(Ydb::StatusIds::StatusCode status) {
         if (CompileTrace) {
+            if (auto* capture = dynamic_cast<NRboMonitor::TCapture*>(CompileTrace.Get())) {
+                if (auto data = capture->Take(status == Ydb::StatusIds::SUCCESS)) {
+                    Send(MakeKqpNodeServiceID(SelfId().NodeId()), data.Release());
+                }
+            }
             CompileTrace->Finish(status == Ydb::StatusIds::SUCCESS);
             CompileTrace.Reset();
         }

@@ -11,16 +11,17 @@
 #include <util/generic/string.h>
 #include <util/string/builder.h>
 #include <util/random/random.h>
+#include <util/stream/file.h>
 #include <util/stream/output.h>
 #include <util/system/atexit.h>
-#include <util/system/fstat.h>
+#include <util/system/file_lock.h>
+#include <util/system/tempfile.h>
 #include <util/system/getpid.h>
 #include <util/system/thread.h>
 #include <util/system/types.h>
 
 #include <algorithm>
 #include <exception>
-#include <fstream>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -34,7 +35,15 @@ namespace {
 
 std::string MakeRandomBase64UrlSuffix();
 
-constexpr std::size_t TraceHtmlSniffBytes = 4 * 1024 * 1024;
+// Revision 5 adds dictionary-backed field lists and their descriptions.
+// This format revision identifies the viewer's payload capabilities as well as
+// the append protocol. Old writers reject its trailer, and new writers keep
+// incompatible archives intact.
+constexpr std::string_view Doctype = "<!doctype html>\n";
+constexpr std::string_view ArchiveHeader = "<!doctype html>\n<!-- ydb-rbo-archive-v7 -->\n";
+constexpr std::string_view Checkpoint = "<!-- ydb-rbo-records-v7 -->\n";
+constexpr std::string_view ArchiveEnd = "</template>\n<!-- ydb-rbo-archive-end-v7 -->\n";
+constexpr std::string_view HtmlEnd = "</body></html>\n";
 
 struct TTraceHttpEndpoint {
     std::string Host;
@@ -122,47 +131,26 @@ std::optional<TTraceHttpEndpoint> TryParseTraceHttpEndpoint(const std::string& v
     return endpoint;
 }
 
-class TTraceMemorySink final : public ITracePageSink {
+class TTraceHttpFile {
 public:
-    GenerateResult Reset(const std::string& content) override {
-        std::lock_guard<std::mutex> lock(Mutex_);
-        Content_ = content;
-        Ready_ = true;
-        return GenerateResult::success();
-    }
-
-    GenerateResult Append(const std::string& content) override {
-        std::lock_guard<std::mutex> lock(Mutex_);
-        Content_ += content;
-        Ready_ = true;
-        return GenerateResult::success();
-    }
+    TTempFile File{MakeTempName()};
+#ifdef _win_
+    TTempFile LockFile{File.Name() + ".lock"};
+#endif
 
     TString Snapshot() const {
-        std::lock_guard<std::mutex> lock(Mutex_);
-        return TString(Content_.data(), Content_.size());
+        return TFileInput(File.Name()).ReadAll();
     }
 
-    bool Ready() const {
-        std::lock_guard<std::mutex> lock(Mutex_);
-        return Ready_;
+    i64 Size() const {
+        return TFile(File.Name(), OpenExisting | RdOnly).GetLength();
     }
-
-    std::size_t Size() const {
-        std::lock_guard<std::mutex> lock(Mutex_);
-        return Content_.size();
-    }
-
-private:
-    mutable std::mutex Mutex_;
-    std::string Content_;
-    bool Ready_ = false;
 };
 
 class TTraceHttpCallback final : public THttpServer::ICallBack {
     class TRequest final : public TRequestReplier {
     public:
-        TRequest(std::shared_ptr<TTraceMemorySink> sink, std::string title, std::string emptyMessage)
+        TRequest(std::shared_ptr<TTraceHttpFile> sink, std::string title, std::string emptyMessage)
             : Sink_(std::move(sink))
             , Title_(std::move(title))
             , EmptyMessage_(std::move(emptyMessage))
@@ -190,7 +178,7 @@ class TTraceHttpCallback final : public THttpServer::ICallBack {
                     response.SetContent(std::move(content), "text/html; charset=utf-8");
                 } else if (path == "/status") {
                     TString status = TStringBuilder()
-                        << "ready=" << (Sink_->Ready() ? "true" : "false")
+                        << "ready=" << (Sink_->Size() > 0 ? "true" : "false")
                         << "\nbytes=" << Sink_->Size()
                         << "\n";
                     response.SetContent(std::move(status), "text/plain; charset=utf-8");
@@ -209,13 +197,13 @@ class TTraceHttpCallback final : public THttpServer::ICallBack {
         }
 
     private:
-        std::shared_ptr<TTraceMemorySink> Sink_;
+        std::shared_ptr<TTraceHttpFile> Sink_;
         std::string Title_;
         std::string EmptyMessage_;
     };
 
 public:
-    TTraceHttpCallback(std::shared_ptr<TTraceMemorySink> sink, std::string title, std::string emptyMessage)
+    TTraceHttpCallback(std::shared_ptr<TTraceHttpFile> sink, std::string title, std::string emptyMessage)
         : Sink_(std::move(sink))
         , Title_(std::move(title))
         , EmptyMessage_(std::move(emptyMessage))
@@ -227,7 +215,7 @@ public:
     }
 
 private:
-    std::shared_ptr<TTraceMemorySink> Sink_;
+    std::shared_ptr<TTraceHttpFile> Sink_;
     std::string Title_;
     std::string EmptyMessage_;
 };
@@ -249,20 +237,11 @@ THttpServer::TOptions MakeTraceHttpOptions(const TTraceHttpEndpoint& endpoint, c
 }
 
 struct TTraceLogSession {
-    TTraceLogSession(std::string path, const TracePageOptions& pageOptions, bool appendToExisting)
-        : Path(std::move(path))
-        , Page(Path, pageOptions, appendToExisting)
-    {
-    }
-
     TTraceLogSession(const TTraceHttpEndpoint& endpoint, const TraceOutputOptions& options)
-        : Path(endpoint.Url)
-        , HttpMode(true)
-        , Url(endpoint.Url)
-        , MemorySink(std::make_shared<TTraceMemorySink>())
-        , Page(MemorySink, options.pageOptions)
+        : Url(endpoint.Url)
+        , BackingFile(std::make_shared<TTraceHttpFile>())
         , HttpCallback(std::make_unique<TTraceHttpCallback>(
-            MemorySink,
+            BackingFile,
             options.httpTitle,
             options.emptyHttpMessage))
         , HttpServer(std::make_unique<THttpServer>(
@@ -277,12 +256,8 @@ struct TTraceLogSession {
         }
     }
 
-    std::string Path;
-    bool HttpMode = false;
     std::string Url;
-    std::mutex Mutex;
-    std::shared_ptr<TTraceMemorySink> MemorySink;
-    TracePage Page;
+    std::shared_ptr<TTraceHttpFile> BackingFile;
     std::unique_ptr<TTraceHttpCallback> HttpCallback;
     std::unique_ptr<THttpServer> HttpServer;
 };
@@ -291,7 +266,7 @@ std::mutex TraceLogSessionsMutex;
 THashMap<std::string, std::shared_ptr<TTraceLogSession>> TraceLogSessions;
 
 void WaitForTraceHttpServer(const std::shared_ptr<TTraceLogSession>& session) {
-    if (!session || !session->HttpMode) {
+    if (!session) {
         return;
     }
 
@@ -360,73 +335,6 @@ std::string MakeTraceFileInDirectory(const TFsPath& directory) {
     return (directory / MakeTraceFileName()).GetPath();
 }
 
-bool LooksLikeOptimizerTraceHtml(const std::string& content) {
-    return content.find("optimizer-trace-app") != std::string::npos ||
-        content.find("optimizer-trace-data") != std::string::npos;
-}
-
-bool IsOptimizerTraceHtmlFile(const std::string& filename) {
-    TFileStat stat;
-    const TFsPath path(filename);
-    if (!path.Stat(stat) || !stat.IsFile() || stat.Size == 0) {
-        return false;
-    }
-
-    std::ifstream in(filename, std::ios::binary);
-    if (!in.is_open()) {
-        return false;
-    }
-
-    const std::size_t bytesToRead = static_cast<std::size_t>(
-        std::min<ui64>(stat.Size, static_cast<ui64>(TraceHtmlSniffBytes))
-    );
-    std::string prefix(bytesToRead, '\0');
-    in.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
-    prefix.resize(static_cast<std::size_t>(in.gcount()));
-    return LooksLikeOptimizerTraceHtml(prefix);
-}
-
-struct TTraceFileOutput {
-    std::string Path;
-    bool AppendToExisting = false;
-};
-
-std::optional<TTraceFileOutput> ResolveTraceFileOutput(const std::string& output, std::string& error) {
-    const bool directoryHint = IsDirectoryOutputPath(output);
-    const TFsPath rawPath(output);
-    if (directoryHint || rawPath.IsDirectory()) {
-        if (rawPath.Exists() && !rawPath.IsDirectory()) {
-            error = "optimizer trace output path is not a directory: " + output;
-            return std::nullopt;
-        }
-        if (!rawPath.Exists()) {
-            try {
-                rawPath.MkDirs();
-            } catch (const std::exception& e) {
-                error = "failed to create optimizer trace output directory " + output + ": " + e.what();
-                return std::nullopt;
-            } catch (...) {
-                error = "failed to create optimizer trace output directory " + output;
-                return std::nullopt;
-            }
-        }
-        if (!rawPath.IsDirectory()) {
-            error = "optimizer trace output path is not a directory: " + output;
-            return std::nullopt;
-        }
-        return TTraceFileOutput{
-            .Path = MakeTraceFileInDirectory(rawPath),
-            .AppendToExisting = false
-        };
-    }
-
-    const std::string tracePath = NormalizeTracePath(output);
-    return TTraceFileOutput{
-        .Path = tracePath,
-        .AppendToExisting = IsOptimizerTraceHtmlFile(tracePath)
-    };
-}
-
 std::string MakeFallbackSuffix(const std::string& suffix) {
     std::ostringstream out;
     out << GetPID()
@@ -452,28 +360,6 @@ std::string MakeFallbackTracePath(const std::string& aggregatePath, const std::s
     return out.str();
 }
 
-std::shared_ptr<TTraceLogSession> TryPrepareTraceFileLog(
-    const TTraceFileOutput& file,
-    const TracePageOptions& pageOptions)
-{
-    EnsureParentDir(file.Path);
-
-    std::lock_guard<std::mutex> lock(TraceLogSessionsMutex);
-    if (auto it = TraceLogSessions.find(file.Path); it != TraceLogSessions.end()) {
-        return it->second;
-    }
-
-    std::ofstream out(file.Path, std::ios::app);
-    if (!out.is_open() || !static_cast<bool>(out)) {
-        return nullptr;
-    }
-    out.close();
-
-    auto session = std::make_shared<TTraceLogSession>(file.Path, pageOptions, file.AppendToExisting);
-    TraceLogSessions.emplace(file.Path, session);
-    return session;
-}
-
 std::shared_ptr<TTraceLogSession> TryPrepareTraceHttpLog(
     const TTraceHttpEndpoint& endpoint,
     const TraceOutputOptions& options)
@@ -487,62 +373,6 @@ std::shared_ptr<TTraceLogSession> TryPrepareTraceHttpLog(
     TraceLogSessions.emplace(endpoint.Url, session);
     RegisterTraceHttpServerAtExit(session);
     return session;
-}
-
-std::shared_ptr<TTraceLogSession> PrepareTraceLog(const TraceOutputOptions& options, std::string& error) {
-    if (auto endpoint = TryParseTraceHttpEndpoint(options.output)) {
-        try {
-            return TryPrepareTraceHttpLog(*endpoint, options);
-        } catch (const std::exception& e) {
-            std::ostringstream out;
-            out << "failed to start optimizer trace HTTP server at "
-                << endpoint->Url << ": " << e.what();
-            error = out.str();
-        } catch (...) {
-            error = "failed to start optimizer trace HTTP server at " + endpoint->Url;
-        }
-
-        return nullptr;
-    }
-
-    const auto traceFile = ResolveTraceFileOutput(options.output, error);
-    if (!traceFile) {
-        return nullptr;
-    }
-
-    try {
-        if (auto result = TryPrepareTraceFileLog(*traceFile, options.pageOptions)) {
-            return result;
-        }
-    } catch (const std::exception& e) {
-        std::ostringstream out;
-        out << "failed to prepare optimizer trace log at " << traceFile->Path << ": " << e.what();
-        error = out.str();
-    } catch (...) {
-        error = "failed to prepare optimizer trace log at " + traceFile->Path;
-    }
-
-    const std::string fallbackPath = MakeFallbackTracePath(traceFile->Path, options.fallbackSuffix);
-    try {
-        if (auto result = TryPrepareTraceFileLog(
-                TTraceFileOutput{.Path = fallbackPath, .AppendToExisting = false},
-                options.pageOptions)) {
-            return result;
-        }
-    } catch (const std::exception& e) {
-        std::ostringstream out;
-        out << "failed to prepare fallback optimizer trace log at "
-            << fallbackPath << ": " << e.what();
-        error = out.str();
-    } catch (...) {
-        error = "failed to prepare fallback optimizer trace log at " + fallbackPath;
-    }
-
-    if (error.empty()) {
-        error = "failed to prepare optimizer trace log at " + traceFile->Path +
-            " or fallback path " + fallbackPath;
-    }
-    return nullptr;
 }
 
 std::string MakeRandomBase64UrlSuffix() {
@@ -565,23 +395,303 @@ std::string MakeRandomBase64UrlSuffix() {
 } // anonymous namespace
 
 struct TraceOutput::Impl {
-    explicit Impl(TraceOutputOptions options) {
-        if (options.output.empty()) {
-            Error = "optimizer trace output path is empty";
-            return;
+    explicit Impl(const TraceOutputOptions& options)
+        : Quality(options.brotliQuality)
+        , Observer(options.observer)
+    {
+        try {
+            if (options.output.empty() && Observer) {
+                Path = "KQP Node";
+                StartDocument();
+                return;
+            }
+            if (options.output.empty()) {
+                Error = "Empty trace destination";
+                return;
+            }
+            if (auto endpoint = TryParseTraceHttpEndpoint(options.output)) {
+                Http = TryPrepareTraceHttpLog(*endpoint, options);
+                Path = Http->Url;
+                OpenArchive(std::string(Http->BackingFile->File.Name()));
+                return;
+            }
+            const TFsPath rawPath(options.output);
+            if (rawPath.IsDirectory() || IsDirectoryOutputPath(options.output)) {
+                rawPath.MkDirs();
+                Path = MakeTraceFileInDirectory(rawPath);
+                OpenArchive(Path);
+                return;
+            }
+            Path = NormalizeTracePath(options.output);
+            EnsureParentDir(Path);
+            try {
+                OpenArchive(Path);
+            } catch (const TBusyArchive&) {
+                ReleaseArchive();
+                Path = MakeFallbackTracePath(Path, options.fallbackSuffix);
+                OpenArchive(Path);
+            } catch (const TIncompatibleArchive&) {
+                ReleaseArchive();
+                // Repeated captures targeting a legacy archive share one
+                // compatible sibling, including across cooperating processes.
+                const auto original = Path;
+                Path = original.substr(0, original.rfind('.')) + ".fallback.v7.html";
+                try {
+                    OpenArchive(Path);
+                } catch (const TArchiveUnavailable&) {
+                    ReleaseArchive();
+                    Path = MakeFallbackTracePath(original, options.fallbackSuffix);
+                    OpenArchive(Path);
+                }
+            }
+        } catch (const std::exception& e) {
+            Error = e.what();
         }
-
-        Session = PrepareTraceLog(options, Error);
-        if (!Session) {
-            return;
-        }
-
-        SessionLock.emplace(Session->Mutex);
     }
 
-    std::shared_ptr<TTraceLogSession> Session;
-    std::optional<std::unique_lock<std::mutex>> SessionLock;
+    ~Impl() {
+        // Preserve earlier queries and allow another capture after a failed optimization.
+        // The abandoned document has no completion record and is displayed as incomplete.
+        if (ArchiveStarted && !ArchiveClosed) {
+            try {
+                CloseArchive();
+            } catch (const std::exception&) {
+                // A later writer retries recovery from the last checkpoint.
+            }
+        }
+    }
+
+    struct TArchiveUnavailable : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+    struct TBusyArchive : TArchiveUnavailable {
+        using TArchiveUnavailable::TArchiveUnavailable;
+    };
+    struct TIncompatibleArchive : TArchiveUnavailable {
+        using TArchiveUnavailable::TArchiveUnavailable;
+    };
+
+    void ReleaseArchive() {
+        Writer.reset();
+        Archive.reset();
+        FileLock.reset();
+        ArchiveOffset = CommittedOffset = 0;
+    }
+
+    bool Observe(TraceEvent event, std::string_view block = {}) {
+        if (!Observer) return true;
+        try {
+            if (Observer(event, block)) return true;
+        } catch (const std::exception&) {
+            // A failed preview must never interrupt the file archive.
+        }
+        Observer = {};
+        return Archive.has_value();
+    }
+
+    void CloseArchive(bool completed = false) {
+        if (completed) Observe(TraceEvent::Complete);
+        if (!Archive) {
+            ArchiveClosed = true;
+            return;
+        }
+        if (!completed) {
+            // A short Pwrite can advance the kernel EOF before it throws.
+            // Roll back to the last complete tile before sealing an abandoned query.
+            if (Archive->GetLength() != CommittedOffset) Archive->Resize(CommittedOffset);
+            ArchiveOffset = CommittedOffset;
+        }
+        Append(ArchiveEnd);
+        Append(HtmlEnd);
+        Archive->Flush();
+        ArchiveClosed = true;
+    }
+
+    bool EndsAt(i64 end, std::string_view expected) const {
+        if (end < static_cast<i64>(expected.size())) return false;
+        std::string bytes(expected.size(), ' ');
+        Archive->Pload(bytes.data(), bytes.size(), end - expected.size());
+        return bytes == expected;
+    }
+
+    void RecoverArchive() {
+        // A writer killed before finish may leave an arbitrary suffix. Scan
+        // backwards under the writer lock. Checkpoint strings cannot occur in
+        // escaped JSON records or in the base64url payload.
+        const auto overlap = std::max(ArchiveEnd.size(), Checkpoint.size()) - 1;
+        for (i64 end = ArchiveOffset; end > 0;) {
+            const i64 begin = std::max<i64>(0, end - 65536);
+            std::string bytes(end - begin, ' ');
+            Archive->Pload(bytes.data(), bytes.size(), begin);
+            const auto closed = bytes.rfind(ArchiveEnd);
+            const auto checkpoint = bytes.rfind(Checkpoint);
+            if (closed != bytes.npos || checkpoint != bytes.npos) {
+                if (closed != bytes.npos && (checkpoint == bytes.npos || closed > checkpoint)) {
+                    ArchiveOffset = begin + closed + ArchiveEnd.size();
+                    Archive->Resize(ArchiveOffset);
+                    Append(HtmlEnd);
+                } else {
+                    CommittedOffset = begin + checkpoint + Checkpoint.size();
+                    CloseArchive();
+                    ArchiveClosed = false;
+                }
+                return;
+            }
+            if (!begin) break;
+            end = begin + overlap;
+        }
+        // Only the signed v7 prologue and part of the very first shell exist.
+        Archive->Resize(0);
+        ArchiveOffset = 0;
+    }
+
+    void OpenArchive(const std::string& path) {
+        // Windows locks the first byte against reads and writes by other handles.
+        // Lock a sibling there so a browser can still read the live HTML.
+#ifdef _win_
+        FileLock.emplace(TString(path) + ".lock");
+#else
+        FileLock.emplace(TString(path));
+#endif
+        // Never block a compilation actor on the lifetime of another query.
+        if (!FileLock->TryAcquire()) {
+            throw TBusyArchive("RBO archive is already being written");
+        }
+        Archive.emplace(TString(path), OpenAlways | RdWr);
+        ArchiveOffset = Archive->GetLength();
+        if (ArchiveOffset < 0) {
+            throw std::runtime_error("Cannot determine trace archive size");
+        }
+        if (ArchiveOffset) {
+            const auto trailer = std::string(ArchiveEnd) + std::string(HtmlEnd);
+            if (ArchiveOffset < static_cast<i64>(ArchiveHeader.size()) || !EndsAt(ArchiveHeader.size(), ArchiveHeader)) {
+                throw TIncompatibleArchive("Incompatible viewer or archive format");
+            }
+            if (!EndsAt(ArchiveOffset, trailer)) RecoverArchive();
+            if (ArchiveOffset) ArchiveOffset -= HtmlEnd.size();
+        }
+
+        StartDocument();
+    }
+
+    void StartDocument() {
+        WriterOptions options;
+        options.brotliQuality = Quality;
+        const auto result = StreamWriter::openRecords([this](std::string_view block) {
+            if (Archive) Append(block);
+            return Observe(TraceEvent::Record, block);
+        }, Writer, options);
+        if (!result) throw std::runtime_error(result.error);
+        constexpr std::string_view start = "<template class=\"rbo-query\">\n";
+        if (!Observe(TraceEvent::Begin)) throw std::runtime_error("Trace monitor is full");
+        if (!Archive) {
+            ArchiveStarted = true;
+            return;
+        }
+
+        const i64 previousEnd = ArchiveOffset;
+        try {
+            if (!ArchiveOffset) {
+                const auto shell = StreamWriter::writeViewerShell([this](std::string_view chunk) {
+                    if (!ArchiveOffset && chunk != Doctype) return false;
+                    Append(ArchiveOffset ? chunk : ArchiveHeader);
+                    return true;
+                });
+                if (!shell) throw std::runtime_error(shell.error);
+            }
+            Append(start);
+            Append(Checkpoint);
+            CommittedOffset = ArchiveOffset;
+        } catch (...) {
+            Archive->Resize(previousEnd);
+            ArchiveOffset = previousEnd;
+            if (previousEnd) Append(HtmlEnd);
+            throw;
+        }
+        ArchiveStarted = true;
+    }
+
+    // Keep the archive lock across parts. The finished document remains
+    // recoverable until the next template and its checkpoint are in place.
+    Result ContinueDocument() {
+        Writer.reset();
+        if (Archive) ArchiveOffset -= HtmlEnd.size();
+        ArchiveStarted = ArchiveClosed = false;
+        StageName.reset();
+        GroupName.reset();
+        StartDocument();
+        auto metadata = Metadata;
+        metadata.title += " · Part " + std::to_string(++Part);
+        return Writer->declareTrace(std::move(metadata), Trace);
+    }
+
+    Result AppendTile(const std::string& stage, const Tile& tile) {
+        if (StageName != stage) {
+            auto result = Writer->declareStage(Trace, stage, Stage);
+            if (!result) return result;
+            StageName = stage;
+            GroupName.reset();
+        }
+        if (GroupName != tile.title) {
+            auto result = Writer->declareGroup(Stage, tile.title, Group);
+            if (!result) return result;
+            GroupName = tile.title;
+        }
+        return Writer->append(Group, tile);
+    }
+
+    void Append(std::string_view bytes) {
+        Archive->Pwrite(bytes.data(), bytes.size(), ArchiveOffset);
+        ArchiveOffset += bytes.size();
+    }
+
+    Result CommitTile() {
+        // Every complete tile is visible to the kernel immediately. Only the
+        // small checkpoint commits it. Flush to stable storage once per query.
+        try {
+            if (Archive) {
+                Append(Checkpoint);
+                CommittedOffset = ArchiveOffset;
+            }
+            if (!Observe(TraceEvent::Checkpoint)) return Result::failure("Trace monitor is closed");
+            return Result::success();
+        } catch (const std::exception& e) {
+            return Result::failure(e.what());
+        }
+    }
+
+    Result FinishPart() {
+        auto result = Writer->finish();
+        if (!result) return result;
+        try {
+            // A torn final write rolls back to the last tile, without a
+            // completion record, unless the archive trailer made it to disk.
+            CloseArchive(true);
+            return Result::success();
+        } catch (const std::exception& e) {
+            return Result::failure(e.what());
+        }
+    }
+
+    std::string Path;
     std::string Error;
+    std::shared_ptr<TTraceLogSession> Http;
+    std::optional<TFileLock> FileLock;
+    std::optional<TFile> Archive;
+    const int Quality;
+    TraceObserver Observer;
+    std::unique_ptr<StreamWriter> Writer;
+    bool ArchiveStarted = false;
+    bool ArchiveClosed = false;
+    i64 CommittedOffset = 0;
+    i64 ArchiveOffset = 0;
+    TraceMetadata Metadata;
+    size_t Part = 1;
+    TraceHandle Trace;
+    StageHandle Stage;
+    GroupHandle Group;
+    std::optional<std::string> StageName;
+    std::optional<std::string> GroupName;
 };
 
 TraceOutput::TraceOutput(TraceOutputOptions options)
@@ -594,23 +704,23 @@ TraceOutput::TraceOutput(TraceOutput&&) noexcept = default;
 TraceOutput& TraceOutput::operator=(TraceOutput&&) noexcept = default;
 
 bool TraceOutput::isOpen() const {
-    return Impl_ && Impl_->Session;
+    return Impl_ && Impl_->Writer && !Impl_->ArchiveClosed && Impl_->Error.empty();
 }
 
 bool TraceOutput::httpMode() const {
-    return isOpen() && Impl_->Session->HttpMode;
+    return Impl_ && Impl_->Http;
 }
 
 const std::string& TraceOutput::output() const {
     static const std::string Empty;
-    return isOpen() ? Impl_->Session->Path : Empty;
+    return Impl_ ? Impl_->Path : Empty;
 }
 
 std::string TraceOutput::traceUrl() const {
     if (!httpMode()) {
         return {};
     }
-    return Impl_->Session->Url + "trace.html";
+    return Impl_->Http->Url + "trace.html";
 }
 
 const std::string& TraceOutput::error() const {
@@ -618,25 +728,47 @@ const std::string& TraceOutput::error() const {
     return Impl_ ? Impl_->Error : Empty;
 }
 
-Trace& TraceOutput::trace(const std::string& title) {
-    if (!isOpen()) {
-        throw std::logic_error("TraceOutput::trace() requires an open output");
-    }
-    return Impl_->Session->Page.trace(title);
+Result TraceOutput::begin(TraceMetadata metadata) {
+    if (!isOpen()) return Result::failure("Trace output is closed");
+    Impl_->Metadata = std::move(metadata);
+    auto result = Impl_->Writer->declareTrace(Impl_->Metadata, Impl_->Trace);
+    if (!result) Impl_->Error = result.error;
+    return result;
 }
 
-GenerateResult TraceOutput::submit(Trace::Tile& tile) {
-    if (!isOpen()) {
-        return GenerateResult::failure("TraceOutput::submit() requires an open output");
+Result TraceOutput::submit(const std::string& stage, Tile tile) {
+    if (!isOpen()) return Result::failure("Trace output is closed");
+    auto& out = *Impl_;
+    auto result = out.AppendTile(stage, tile);
+    if (!result && result.reason == Result::Failure::DocumentFull) {
+        // A valid tile is smaller than the document budget. Retry it exactly
+        // once in a fresh document, without dropping any optimizer steps.
+        result = out.FinishPart();
+        if (result) {
+            try {
+                result = out.ContinueDocument();
+            } catch (const std::exception& e) {
+                result = Result::failure(e.what());
+            }
+        }
+        if (result) result = out.AppendTile(stage, tile);
     }
-    return Impl_->Session->Page.submit(tile);
+    if (result) result = out.CommitTile();
+    if (!result) out.Error = result.error;
+    return result;
 }
 
-GenerateResult TraceOutput::flush() {
-    if (!isOpen()) {
-        return GenerateResult::success();
+Result TraceOutput::finish() {
+    if (!isOpen()) return Result::failure("Trace output is closed");
+    auto& out = *Impl_;
+    auto result = out.FinishPart();
+    if (!result) {
+        out.Error = result.error;
+    } else {
+        out.Archive.reset();
+        out.FileLock.reset();
     }
-    return Impl_->Session->Page.flush();
+    return result;
 }
 
 std::string MakeDefaultTraceTitle() {

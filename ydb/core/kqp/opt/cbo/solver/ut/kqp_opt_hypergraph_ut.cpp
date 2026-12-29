@@ -53,7 +53,13 @@ struct TTestContext : public TBaseProviderContext {
 };
 
 template <typename TProviderContext = TTestContext>
-std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = true) {
+std::shared_ptr<IBaseOptimizerNode> Enumerate(
+    const std::shared_ptr<IBaseOptimizerNode>& root,
+    const TOptimizerHints& hints = {},
+    bool shuffleElimination = true,
+    const TCBOSettings& settings = {},
+    TJoinSearchTrace* trace = nullptr)
+{
     auto ctx = TProviderContext();
     NYql::TExprContext dummyCtx;
 
@@ -75,9 +81,8 @@ std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimiz
             node.RelationOptimizerNode->Stats.LogicalOrderings = orderings->CreateState();
         }
     }
-    TCBOSettings settings{};
-    auto optimizer =
-        std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(ctx, settings, dummyCtx, shuffleElimination, orderings));
+    std::unique_ptr<IOptimizerNew> optimizer(
+        MakeNativeOptimizerNew(ctx, settings, dummyCtx, shuffleElimination, orderings, nullptr, trace));
 
     Y_ENSURE(root->Kind == EOptimizerNodeKind::JoinNodeType);
     auto res = optimizer->JoinSearch(std::static_pointer_cast<TJoinOptimizerNode>(root), hints);
@@ -212,6 +217,61 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
                 UNIT_ASSERT(graph.FindEdgeBetween(lhs, rhs));
             }
         }
+    }
+
+    Y_UNIT_TEST(NativeSearchTrace) {
+        using EOutcome = TJoinSearchTrace::EOutcome;
+        TJoinSearchTrace trace;
+        Enumerate(CreateChain(3, "id"), {}, true, {}, &trace);
+        UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypShuffleElimination");
+        UNIT_ASSERT(trace.Outcome == EOutcome::Completed);
+        UNIT_ASSERT(trace.PredictedTimeNs && *trace.PredictedTimeNs > 0);
+        const auto graph = std::get<TJoinSearchTrace::TGraph<64>>(trace.Hypergraph);
+        UNIT_ASSERT(graph);
+        UNIT_ASSERT_VALUES_EQUAL(graph->GetNodes().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(graph->GetEdges().size(), 6); // transitive closure and reverse edges
+
+        Enumerate(CreateChain(3, "id"), {}, true, {.ShuffleEliminationJoinNumCutoff = 2}, &trace);
+        UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypClassic");
+        UNIT_ASSERT(trace.Outcome == EOutcome::Completed);
+
+        auto overBudget = CreateChain(3, "id");
+        UNIT_ASSERT(Enumerate(overBudget, {}, false, {.CBOTimeout = 0}, &trace) == overBudget);
+        UNIT_ASSERT(trace.Outcome == EOutcome::OverBudget);
+
+        // A clique this size reaches the solver's throttled timeout check.
+        auto interrupted = CreateChain(8, "id");
+        UNIT_ASSERT(Enumerate(interrupted, {}, false, {.CBOHardTimeout = 0}, &trace) == interrupted);
+        UNIT_ASSERT(trace.Outcome == EOutcome::Fallback);
+    }
+
+    Y_UNIT_TEST(NativeSearchTraceRespectsSolverCapacity) {
+        TTestContext ctx;
+        NYql::TExprContext exprCtx;
+        TJoinSearchTrace trace;
+        TCBOSettings settings;
+        settings.ShuffleEliminationJoinNumCutoff = 256;
+        settings.CBOTimeout = 0;
+        std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(
+            ctx, settings, exprCtx, true, MakeSimpleShared<TOrderingsStateMachine>(), nullptr, &trace));
+
+        // A zero budget records the solver selection without enumerating the clique.
+        const auto wide = std::static_pointer_cast<TJoinOptimizerNode>(CreateChain(65, "id"));
+        UNIT_ASSERT(optimizer->JoinSearch(wide) == wide);
+        // Distribution tracking applies to every supported node-set size.
+        UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypShuffleElimination");
+        UNIT_ASSERT(trace.PredictedTimeNs.has_value());
+        UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::OverBudget);
+        const auto wideGraph = std::get<TJoinSearchTrace::TGraph<128>>(trace.Hypergraph);
+        UNIT_ASSERT(wideGraph);
+        UNIT_ASSERT_VALUES_EQUAL(wideGraph->GetNodes().size(), 65);
+
+        const auto oversized = std::static_pointer_cast<TJoinOptimizerNode>(CreateChain(193, "id"));
+        UNIT_ASSERT(optimizer->JoinSearch(oversized) == oversized);
+        UNIT_ASSERT(trace.Algorithm.empty());
+        UNIT_ASSERT(!trace.PredictedTimeNs.has_value());
+        UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::TooManyRelations);
+        UNIT_ASSERT(!std::get<TJoinSearchTrace::TGraph<64>>(trace.Hypergraph));
     }
 
     Y_UNIT_TEST(SimpleChain3NodesTransitiveClosure) {

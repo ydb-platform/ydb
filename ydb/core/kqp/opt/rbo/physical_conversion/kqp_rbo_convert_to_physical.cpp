@@ -69,7 +69,7 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
         TCompileTraceLevels::Step, "Convert operators");
 
     if (rboCtx.NeedToLog()) {
-        rboCtx.TraceLog.stage("Physical AST generation");
+        rboCtx.TraceLog.SetStage("Physical AST generation");
     }
 
     TVector<TStageGraph> queryGraphs;

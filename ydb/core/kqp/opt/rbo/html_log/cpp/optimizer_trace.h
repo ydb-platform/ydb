@@ -1,400 +1,452 @@
 #ifndef OPTIMIZER_TRACE_H
 #define OPTIMIZER_TRACE_H
 
+#include <array>
 #include <cstddef>
-#include <initializer_list>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace optimizer_trace {
 
-struct TracePageOptions {
-    int compressionLevel = 6;
-    std::size_t maxBufferedRules = 100;
-    std::size_t maxBufferedPayloadBytes = 8 * 1024 * 1024;
-    bool flushOnEverySubmit = false;
-};
+struct Result {
+    enum class Failure { Other, DocumentFull };
 
-struct GenerateResult {
     bool ok = false;
     std::string error;
+    Failure reason = Failure::Other;
 
-    explicit operator bool() const;
+    explicit operator bool() const noexcept { return ok; }
 
-    static GenerateResult success();
-    static GenerateResult failure(const std::string& message);
+    static Result success() { return {true, {}}; }
+    static Result failure(std::string message, Failure reason = Failure::Other) {
+        return {false, std::move(message), reason};
+    }
 };
 
-class Target {
-public:
-    enum class Type {
-        Node,
-        Subtree
+inline constexpr std::size_t kMaxDocumentRawPayloadBytes = 128 * 1024 * 1024;
+
+struct WriterOptions {
+    // Every schema-v3 tile payload uses Brotli. Link
+    // libbrotlienc/libbrotlicommon; there is no uncompressed fallback.
+    // Callers may lower the encoded-block cap but cannot raise the 48 MiB
+    // protocol limit, the document-wide raw payload budget, or any
+    // tree/widget/graph safety limit.
+    std::size_t maxBlockBytes = 48 * 1024 * 1024;
+    // The host already has the viewer shell and will embed this record stream.
+    bool omitViewerShell = false;
+    // Select a faster quality for latency-sensitive captures. Blocks remain
+    // independent, so a reader can decode any tile without reading its peers.
+    unsigned brotliQuality = 6;
+};
+
+struct Target {
+    enum class Kind { Node, Subtree };
+
+    Kind kind = Kind::Node;
+    std::string nodeId;
+
+    static Target node(std::string id) { return {Kind::Node, std::move(id)}; }
+    static Target subtree(std::string id) { return {Kind::Subtree, std::move(id)}; }
+};
+
+struct GraphNode {
+    // Required and unique within this graph.
+    std::string id;
+    std::string title;
+    std::string text;
+    std::vector<Target> targets;
+    std::optional<Target> primaryTarget;
+};
+
+struct GraphEdge {
+    // Required and unique within this graph, including parallel edges.
+    std::string id;
+    std::string from;
+    std::string to;
+    std::string label;
+    std::string text;
+    std::vector<Target> targets;
+    std::optional<Target> primaryTarget;
+};
+
+struct GraphLayout {
+    enum class Direction { TopToBottom, BottomToTop, LeftToRight, RightToLeft };
+
+    Direction direction = Direction::LeftToRight;
+    std::optional<double> rankSeparation;
+    std::optional<double> nodeSeparation;
+};
+
+struct Graph {
+    GraphLayout layout;
+    bool directed = true;
+    std::vector<GraphNode> nodes;
+    std::vector<GraphEdge> edges;
+    // Opt in from a plan tab. Nodes correspond by their bound operators.
+    // Numeric node titles can change. Node text and edge labels/text are decisions.
+    std::string comparisonKey;
+};
+
+struct TextWidget {
+    std::string title;
+    std::string text;
+    bool wrap = true;
+    bool lineNumbers = false;
+};
+
+struct TableWidget {
+    std::string title;
+    std::vector<std::pair<std::string, std::string>> rows;
+    bool monospaceKeys = false;
+    bool monospaceValues = false;
+};
+
+struct ListItem {
+    std::string text;
+    std::string detail;
+};
+
+struct ListWidget {
+    std::string title;
+    std::vector<ListItem> items;
+    bool ordered = false;
+    bool monospaceText = false;
+    bool monospaceDetails = false;
+};
+
+enum class WarningSeverity { Warning, Error, Info };
+
+struct WarningWidget {
+    std::string title;
+    std::string message;
+    WarningSeverity severity = WarningSeverity::Warning;
+    std::string details;
+};
+
+struct GraphWidget {
+    std::string title;
+    Graph graph;
+    bool monospaceNodes = false;
+    bool monospaceEdges = false;
+};
+
+// Each side is a nonempty set of node IDs. Keep repeated joins distinct by ID.
+struct Hyperedge {
+    std::string id;
+    std::vector<std::string> left;
+    std::vector<std::string> right;
+    std::string label;
+    std::string text;
+    std::vector<Target> targets;
+    std::optional<Target> primaryTarget;
+};
+
+struct HypergraphWidget {
+    std::string title;
+    std::vector<GraphNode> nodes;
+    std::vector<Hyperedge> edges;
+};
+
+struct Widget;
+
+struct SwitcherOption {
+    std::string title;
+    std::vector<Widget> widgets;
+};
+
+struct SwitcherWidget {
+    std::string title;
+    SwitcherOption firstOption;
+    std::vector<SwitcherOption> additionalOptions;
+};
+
+struct Widget {
+    using Body = std::variant<
+        TextWidget,
+        TableWidget,
+        ListWidget,
+        WarningWidget,
+        GraphWidget,
+        HypergraphWidget,
+        SwitcherWidget>;
+
+    Body body;
+    std::vector<Target> targets;
+    std::optional<Target> primaryTarget;
+
+    explicit Widget(Body value) : body(std::move(value)) {}
+};
+
+struct Field {
+    std::string key;
+    std::string value;
+    std::vector<Widget> details;
+    // Alternative to value and details. Render the ordered binding names
+    // as a list, with their optional descriptions in the field inspector.
+    std::vector<std::size_t> members = {};
+    // Reuse the same names without opening a second copy of the table.
+    bool describeMembers = true;
+    // Optional context for a scalar value in Details. Comparison uses the
+    // value alone, even when the reason an optimizer chose it changes.
+    std::string note = {};
+};
+
+// Optional, theme-aware presentation hint. It has no effect on plan identity
+// or comparison. The emitter decides which operators share a color.
+enum class OperatorColor { Default, Blue, Teal, Violet, Amber, Rose };
+
+struct Node {
+    // Nesting controls serialized trees. A path through already-defined
+    // shared subplans can be much longer without increasing JSON nesting.
+    static constexpr std::size_t MaxDepth = 256;
+    static constexpr std::size_t MaxPathDepth = 2048;
+    static constexpr std::size_t MaxRows = 100'000;
+
+    // Optional producer identity. Nonempty IDs are unique within the tile and
+    // anchor correspondence across snapshots. References/targets name this ID.
+    // Empty IDs get viewer-local addresses and are matched structurally.
+    std::string id;
+    std::string op;
+    std::string label;
+    std::vector<Field> fields;
+    std::vector<Node> children;
+    // A reference has no definition fields. Forward references are supported;
+    // the writer rejects missing targets and cycles before publishing the tile.
+    std::optional<std::string> referenceId = std::nullopt;
+    // Optional labels for this parent's child occurrences. A nonempty vector
+    // must contain one nonempty label per child; omitted labels display 1, 2, ….
+    std::vector<std::string> inputLabels = {};
+    OperatorColor color = OperatorColor::Default;
+    // Optional short heading for a zoomed-out graph. The original label
+    // remains the source of truth for search, comparisons and copying.
+    std::string overviewLabel = {};
+
+    static Node ref(std::string id) {
+        Node node;
+        node.referenceId = std::move(id);
+        return node;
+    }
+};
+
+struct InfoTab {
+    std::string title;
+    std::vector<Widget> widgets;
+    std::vector<Target> targets;
+    std::optional<Target> primaryTarget;
+};
+
+struct InfoPanel {
+    std::vector<InfoTab> tabs;
+};
+
+enum class TextLanguage { Plain, Sql };
+
+// Optional plan-wide index of named values. A row reuses the stable ID and
+// display spelling of a binding, even when other spellings are selected.
+// An empty definition is a value supplied externally or of ambiguous origin.
+struct SymbolTable {
+    struct Entry {
+        std::size_t binding;
+        std::string definition;
+        std::string detail;
     };
-
-    static Target node(const std::string& id);
-    static Target subtree(const std::string& id);
-
-    Type type() const;
-    const std::string& nodeId() const;
-
-private:
-    Target(Type targetType, const std::string& targetNodeId);
-
-    Type type_ = Type::Node;
-    std::string nodeId_;
+    std::string title;
+    std::array<std::string, 3> headers;
+    std::vector<Entry> rows;
 };
 
-namespace detail {
-class Emitter;
-struct TileState;
-}  // namespace detail
-
-class GraphNode {
-public:
-    GraphNode();
-    GraphNode(const std::string& id, const std::string& title);
-
-    GraphNode& note(const std::string& value);
-    GraphNode& target(const Target& target);
-    GraphNode& targets(const std::vector<Target>& refs);
-    GraphNode& targets(std::initializer_list<Target> refs);
-    GraphNode& primaryTarget(const Target& target);
-
-private:
-    friend class detail::Emitter;
-
-    std::string id_;
-    std::string title_;
-    std::string text_;
-    std::vector<Target> targets_;
-    bool hasPrimaryTarget_ = false;
-    Target primaryTarget_ = Target::node("");
+// Producer-owned placeholders use prefix + decimal row index + ";". Only
+// referenced rows enter the file. The wire representation contains literal
+// string segments and integer references, never the temporary prefix.
+struct TextBindings {
+    std::string prefix;
+    std::vector<std::array<std::string, 3>> rows; // debug, ID, display
+    // Optional literal descriptions indexed by row. Two rows can use the
+    // same name with different descriptions, e.g. before and after a cast.
+    std::vector<std::string> descriptions = {};
+    std::optional<SymbolTable> symbols = std::nullopt;
 };
 
-class GraphEdge {
-public:
-    GraphEdge();
-    GraphEdge(const std::string& from, const std::string& to);
+struct ColumnNameVariants;
 
-    GraphEdge& setId(const std::string& value);
-    GraphEdge& setLabel(const std::string& value);
-    GraphEdge& note(const std::string& value);
-    GraphEdge& target(const Target& target);
-    GraphEdge& targets(const std::vector<Target>& refs);
-    GraphEdge& targets(std::initializer_list<Target> refs);
-    GraphEdge& primaryTarget(const Target& target);
+struct Tile {
+    using Body = std::variant<Node, std::string>;
 
-private:
-    friend class detail::Emitter;
+    std::string title;
+    Body body;
+    std::optional<InfoPanel> info;
+    // Producer source, e.g. a formatted AST. Enables a third representation
+    // of this plan. Standalone SQL remains a separate Tile::text.
+    std::optional<std::string> textRepresentation = std::nullopt;
 
-    std::string id_;
-    std::string from_;
-    std::string to_;
-    std::string label_;
-    std::string text_;
-    std::vector<Target> targets_;
-    bool hasPrimaryTarget_ = false;
-    Target primaryTarget_ = Target::node("");
+    TextLanguage textLanguage = TextLanguage::Plain;
+
+    std::shared_ptr<const ColumnNameVariants> columnNames = nullptr;
+
+    std::shared_ptr<const TextBindings> bindings = nullptr;
+
+    // Optional identity space for interleaved snapshots, e.g. an expression
+    // tree among physical plans. Automatic deltas stay within a series.
+    std::string series = {};
+
+    Tile& withText(std::string text);
+
+    static Tile tree(std::string title, Node root, std::optional<InfoPanel> info = std::nullopt) {
+        return {std::move(title), std::move(root), std::move(info), std::nullopt};
+    }
+
+    static Tile text(std::string title, std::string body, std::optional<InfoPanel> info = std::nullopt,
+                     TextLanguage language = TextLanguage::Plain) {
+        return {std::move(title), std::move(body), std::move(info), std::nullopt, language};
+    }
 };
 
-class Graph {
-public:
-    Graph();
-
-    GraphNode& node(const std::string& id, const std::string& title);
-    Graph& addNode(const GraphNode& graphNode);
-    GraphEdge& edge(const std::string& from, const std::string& to);
-    Graph& addEdge(const GraphEdge& graphEdge);
-    Graph& layout(const std::string& direction, double rankSeparation = 0.0, double nodeSeparation = 0.0);
-    Graph& directed(bool value = true);
-    Graph& undirected();
-
-private:
-    friend class detail::Emitter;
-    friend class Widget;
-
-    std::vector<GraphNode> nodes_;
-    std::vector<GraphEdge> edges_;
-    std::string rankDir_ = "LR";
-    double rankSep_ = 0.0;
-    double nodeSep_ = 0.0;
-    bool directed_ = true;
+// Alternative presentations of the same logical plan. Stable node and field keys are shared.
+struct ColumnNameVariants {
+    Tile ids;
+    Tile explain;
 };
 
-class Widget {
+struct RuleGroup {
+    std::string name;
+    std::vector<Tile> tiles;
+};
+
+struct Stage {
+    std::string name;
+    std::vector<RuleGroup> groups;
+};
+
+struct FieldDefinition {
+    std::string key;
+    std::string label;
+    // Give short, significant values priority in a collapsed comparison.
+    bool inlineDiff = false;
+};
+
+struct FieldPreset {
+    std::string label;
+    std::vector<std::string> keys;
+};
+
+struct TraceMetadata {
+    std::string title = "Trace";
+    std::vector<FieldDefinition> fieldDefinitions;
+    std::vector<std::string> pinnedFields;
+    std::vector<FieldPreset> pinnedFieldPresets;
+    std::vector<FieldPreset> diffFieldPresets;
+    // When present the emitter owns the comparison policy. An empty list
+    // compares just the operators and their ordered inputs.
+    std::optional<std::vector<std::string>> comparisonFields = std::nullopt;
+};
+
+struct Trace {
+    TraceMetadata metadata;
+    std::vector<Stage> stages;
+};
+
+struct Document {
+    std::vector<Trace> traces;
+};
+
+class TraceHandle {
 public:
-    Widget();
-    ~Widget();
-    Widget(const Widget& other);
-    Widget& operator=(const Widget& other);
-    Widget(Widget&& other) noexcept;
-    Widget& operator=(Widget&& other) noexcept;
-
-    static Widget text(const std::string& title, const std::string& body);
-    static Widget unwrappedText(const std::string& title, const std::string& body, bool lineNumbers = false);
-    static Widget table(const std::string& title, const std::vector<std::pair<std::string, std::string>>& rows);
-    static Widget list(const std::string& title, const std::vector<std::string>& items, bool ordered = false);
-    static Widget list(const std::string& title, const std::vector<std::pair<std::string, std::string>>& items, bool ordered = false);
-    static Widget list(const std::string& title, std::initializer_list<std::pair<std::string, std::string>> items, bool ordered = false);
-    static Widget warning(const std::string& title, const std::string& message, const std::string& severity = "warning", const std::string& details = "");
-    static Widget graph(const std::string& title, const Graph& graph);
-    static Widget switcher(const std::string& title);
-    static Widget switcher(const std::string& id, const std::string& title);
-
-    Widget& option(const std::string& id, const std::string& title, const std::vector<Widget>& widgets);
-    Widget& option(const std::string& id, const std::string& title, std::initializer_list<Widget> widgets);
-    Widget& defaultOption(const std::string& id);
-    Widget& target(const Target& target);
-    Widget& targets(const std::vector<Target>& refs);
-    Widget& targets(std::initializer_list<Target> refs);
-    Widget& primaryTarget(const Target& target);
-    Widget& monospaceKeys(bool value = true);
-    Widget& monospaceValues(bool value = true);
-    Widget& monospaceTable(bool value = true);
-    Widget& monospaceListText(bool value = true);
-    Widget& monospaceListDetails(bool value = true);
-    Widget& monospaceList(bool value = true);
-    Widget& monospaceGraphNodes(bool value = true);
-    Widget& monospaceGraphEdges(bool value = true);
-    Widget& monospaceGraph(bool value = true);
+    TraceHandle() = default;
 
 private:
-    friend class detail::Emitter;
-    friend class InfoTab;
+    std::uint64_t owner_ = 0;
+    std::uint64_t value_ = 0;
+    friend class StreamWriter;
+};
 
+class StageHandle {
+public:
+    StageHandle() = default;
+
+private:
+    std::uint64_t owner_ = 0;
+    std::uint64_t value_ = 0;
+    friend class StreamWriter;
+};
+
+class GroupHandle {
+public:
+    GroupHandle() = default;
+
+private:
+    std::uint64_t owner_ = 0;
+    std::uint64_t value_ = 0;
+    friend class StreamWriter;
+};
+
+// Canonical schema-v3 output contract:
+//
+//   block   = {schemaVersion:3, sequence, record, payload?}
+//   trace   = {type:"trace", trace:{id,name,fieldDefinitions,...}}
+//   stage   = {type:"stage", traceId, stage:{id,name}}
+//   group   = {type:"group", stageId, group:{id,name}}
+//   tile    = {type:"tile", groupId, tile:{id,title,type,nodeCount?,series?,features}}
+//   finish  = {type:"complete"}
+//
+// A tile block's Brotli envelope decodes directly to that tile's payload object.
+// Declaration and completion blocks do not have a payload. Records never inherit
+// context: each declaration has an ID and names only its immediate parent's ID.
+
+class StreamWriter {
+public:
+    ~StreamWriter();
+    StreamWriter(const StreamWriter&) = delete;
+    StreamWriter& operator=(const StreamWriter&) = delete;
+    StreamWriter(StreamWriter&&) noexcept;
+    StreamWriter& operator=(StreamWriter&&) noexcept;
+
+    // On failure, writer and any existing destination remain unchanged. On
+    // success, the flushed HTML shell is published immediately for streaming.
+    static Result open(const std::string& path,
+                       std::unique_ptr<StreamWriter>& writer,
+                       WriterOptions options = {});
+
+    // For an embedding host that owns framing and durability. The callback
+    // receives one complete, escaped script per record, including completion.
+    // Consume the bytes synchronously and return false on a short write.
+    using Sink = std::function<bool(std::string_view)>;
+    static Result openRecords(Sink sink, std::unique_ptr<StreamWriter>& writer,
+                              WriterOptions options = {});
+    // Writes the HTML prologue, assets and empty viewer mount in chunks.
+    static Result writeViewerShell(const Sink& sink);
+
+    Result declareTrace(TraceMetadata metadata, TraceHandle& handle);
+    Result declareStage(TraceHandle trace, std::string name, StageHandle& handle);
+    Result declareGroup(StageHandle stage, std::string name, GroupHandle& handle);
+    // DocumentFull writes nothing and leaves both the tile and writer usable.
+    // Archive producers can finish this document and retry the same tile in the next.
+    Result append(GroupHandle group, const Tile& tile);
+    Result flush();
+    // The completion record is exposed only after the HTML terminator has been
+    // written and the streaming file has flushed and closed successfully.
+    Result finish();
+
+    bool failed() const noexcept;
+    bool finished() const noexcept;
+
+private:
     struct Impl;
 
-    explicit Widget(const Impl& impl);
-
-    Impl& impl();
-    const Impl& impl() const;
-    bool hasContent() const;
-
-    std::shared_ptr<Impl> impl_;
+    explicit StreamWriter(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
 };
 
-class Node;
-class Field {
-public:
-    Field();
-    Field(const std::string& key, const std::string& value);
-
-    Field& detail(const Widget& widget);
-    Field& details(const std::vector<Widget>& widgets);
-    Field& details(std::initializer_list<Widget> widgets);
-
-private:
-    friend class optimizer_trace::Node;
-    friend class detail::Emitter;
-
-    std::string key_;
-    std::string value_;
-    std::vector<Widget> detailWidgets_;
-};
-
-class Node {
-public:
-    Node(const std::string& id,
-         const std::string& operatorName,
-         const std::string& fullLabel);
-
-    Field& field(const std::string& key, const std::string& value);
-    Node& child(const std::string& id, const std::string& operatorName, const std::string& fullLabel);
-    Node& child(const Node& node);
-
-    std::size_t childCount() const;
-    Node& childAt(std::size_t index);
-    const Node& childAt(std::size_t index) const;
-
-private:
-    friend class detail::Emitter;
-
-    bool hasAnyFields() const;
-    bool hasAnyFieldValues() const;
-    bool hasAnyFieldDetails() const;
-
-    std::string id_;
-    std::string op_;
-    std::string label_;
-    std::vector<Field> fields_;
-    std::vector<Node> children_;
-};
-
-class InfoTab {
-public:
-    InfoTab();
-    InfoTab(const std::string& id, const std::string& title);
-
-    InfoTab& widget(const Widget& widget);
-    InfoTab& setWidgets(const std::vector<Widget>& widgets);
-    InfoTab& setWidgets(std::initializer_list<Widget> widgets);
-    InfoTab& target(const Target& target);
-    InfoTab& targets(const std::vector<Target>& refs);
-    InfoTab& targets(std::initializer_list<Target> refs);
-    InfoTab& primaryTarget(const Target& target);
-
-private:
-    friend class InfoPanel;
-    friend class detail::Emitter;
-
-    void bindTileState(const std::shared_ptr<detail::TileState>& state);
-    void assertMutable() const;
-    void releasePayload();
-    bool hasContent() const;
-
-    std::shared_ptr<detail::TileState> tileState_;
-    std::string id_;
-    std::string title_;
-    std::vector<Widget> widgets_;
-    std::vector<Target> targets_;
-    bool hasPrimaryTarget_ = false;
-    Target primaryTarget_ = Target::node("");
-};
-
-class TracePage;
-
-class InfoPanel {
-public:
-    InfoTab& tab(const std::string& id, const std::string& title);
-    bool empty() const;
-
-private:
-    friend class TracePage;
-    friend class detail::Emitter;
-
-    void bindTileState(const std::shared_ptr<detail::TileState>& state);
-    void assertMutable() const;
-    void releasePayload();
-    bool hasContent() const;
-
-    std::shared_ptr<detail::TileState> tileState_;
-    std::vector<InfoTab> tabs_;
-    bool payloadReleased_ = false;
-};
-
-class Trace {
-public:
-    class Tile {
-    public:
-        enum class BodyKind {
-            Tree,
-            Text
-        };
-
-        Tile(const std::string& title, const Node& tree);
-        Tile(const std::string& title, const std::string& text);
-        Tile(const Tile& other);
-        Tile& operator=(const Tile& other);
-        Tile(Tile&& other) noexcept;
-        Tile& operator=(Tile&& other) noexcept;
-
-        bool isText() const;
-        Tile& setTree(const Node& root);
-        Tile& setText(const std::string& text);
-        InfoPanel& info();
-        const InfoPanel& info() const;
-
-    private:
-        friend class Trace;
-        friend class TracePage;
-        friend class detail::Emitter;
-
-        void assertMutable() const;
-        bool submitted() const;
-        bool payloadReleased() const;
-        void markSubmittedAndRelease();
-
-        BodyKind bodyKind_ = BodyKind::Tree;
-        std::string id_;
-        std::string title_;
-        Node tree_;
-        std::string text_;
-        std::shared_ptr<detail::TileState> tileState_;
-        InfoPanel infoPanel_;
-    };
-
-    class Stage {
-    public:
-        explicit Stage(const std::string& name);
-
-        Tile& addTile(Tile tile);
-        Tile& tree(const std::string& title, const Node& root);
-        Tile& text(const std::string& title, const std::string& body);
-
-    private:
-        friend class Trace;
-        friend class TracePage;
-        friend class detail::Emitter;
-
-        std::string name_;
-        std::string id_;
-        std::vector<Tile> tiles_;
-    };
-
-    explicit Trace(const std::string& title = "Trace");
-    ~Trace();
-    Trace(const Trace& other);
-    Trace& operator=(const Trace& other);
-    Trace(Trace&& other) noexcept;
-    Trace& operator=(Trace&& other) noexcept;
-
-    void defineFields(const std::vector<std::pair<std::string, std::string>>& fields);
-    void pinFields(const std::vector<std::string>& keys);
-    void addPinnedFieldPreset(const std::string& label, const std::vector<std::string>& keys);
-    void definePinnedFieldPresets(const std::vector<std::pair<std::string, std::vector<std::string>>>& presets);
-    void addDiffFieldPreset(const std::string& label, const std::vector<std::string>& keys);
-    void defineDiffFieldPresets(const std::vector<std::pair<std::string, std::vector<std::string>>>& presets);
-    Stage& stage(const std::string& name);
-
-private:
-    friend class TracePage;
-    friend class detail::Emitter;
-
-    std::string title_;
-    std::string id_;
-    std::vector<Stage> stages_;
-    std::vector<std::pair<std::string, std::string>> fieldDefinitions_;
-    std::vector<std::string> pinnedFields_;
-    std::vector<std::pair<std::string, std::vector<std::string>>> pinnedFieldPresets_;
-    std::vector<std::pair<std::string, std::vector<std::string>>> diffFieldPresets_;
-};
-
-class ITracePageSink {
-public:
-    virtual ~ITracePageSink() = default;
-
-    virtual GenerateResult Reset(const std::string& content) = 0;
-    virtual GenerateResult Append(const std::string& content) = 0;
-    virtual GenerateResult WriteInitial(const std::string& shell, const std::string& firstBlock);
-};
-
-class TracePage {
-public:
-    TracePage();
-    explicit TracePage(const std::string& filename, const TracePageOptions& options = TracePageOptions(), bool shellAlreadyWritten = false);
-    explicit TracePage(std::shared_ptr<ITracePageSink> sink, const TracePageOptions& options = TracePageOptions(), bool shellAlreadyWritten = false);
-
-    ~TracePage();
-    TracePage(const TracePage& other);
-    TracePage& operator=(const TracePage& other);
-    TracePage(TracePage&& other) noexcept;
-    TracePage& operator=(TracePage&& other) noexcept;
-
-    Trace& trace(const std::string& title);
-    GenerateResult submit(Trace::Tile& tile);
-    GenerateResult flush();
-
-private:
-    friend class detail::Emitter;
-
-    struct StreamState;
-
-    std::vector<Trace> traces_;
-    std::shared_ptr<StreamState> stream_;
-};
+// The snapshot path releases each consumed tile as it streams the document.
+Result writeHtml(const std::string& path,
+                 Document document,
+                 WriterOptions options = {});
 
 }  // namespace optimizer_trace
 

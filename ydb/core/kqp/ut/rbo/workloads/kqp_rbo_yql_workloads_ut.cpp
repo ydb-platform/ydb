@@ -14,7 +14,6 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_test_helpers.h>
-#include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_output.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
@@ -66,16 +65,8 @@ using namespace NYql::NNodes;
 using namespace NStat;
 using namespace NKikimr::NKqp::NYqlTests;
 
-TString FormatBenchmarkTraceTitle(TStringBuf suiteName, TStringBuf benchmarkName, ui32 queryId) {
-    Y_UNUSED(suiteName);
-    const TString benchmark(benchmarkName);
-    if (benchmark.StartsWith("TPCDS")) {
-        return TStringBuilder() << "TPCDS Q" << queryId;
-    }
-    if (benchmark.StartsWith("TPCH")) {
-        return TStringBuilder() << "TPCH Q" << queryId;
-    }
-    return TStringBuilder() << benchmark << " Q" << queryId;
+std::string BenchmarkTraceId(const char* benchmark, ui32 queryId) {
+    return std::string("rbo:") + benchmark + " Q" + std::to_string(queryId);
 }
 
 double TimeQuery(NKikimr::NKqp::TKikimrRunner& kikimr, TString query, int nIterations) {
@@ -146,11 +137,8 @@ void RunTPCHBenchmark(bool columnStore, std::vector<ui32> queries, bool newRbo) 
         std::regex pattern(R"(\{\{\s*([a-zA-Z0-9_]+)\s*\}\})");
         q = std::regex_replace(q, pattern, "`" + tablePrefix + "$1`");
         q = consts + "\n" + q;
-        TScopedRboTraceTitleOverride traceTitle(
-            FormatBenchmarkTraceTitle("KqpRboYql", "TPCH_YDB_PERF", qId),
-            TString(q.data(), q.size()));
         auto session = db.CreateSession().GetValueSync().GetSession();
-        auto result = session.ExplainDataQuery(q).GetValueSync();
+        auto result = session.ExplainDataQuery(q, TExplainDataQuerySettings().TraceId(BenchmarkTraceId("TPCH", qId))).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 }
@@ -165,9 +153,7 @@ void PrintStatus(std::unordered_map<ui32, bool>& queries, std::vector<TString>&&
     }
 }
 
-static constexpr const char* BenchmarkTraceSuiteName = "KqpRboYql";
-
-static constexpr std::array<const char*, 3> BenchmarkTraceName{"TPCH_YQL", "TPCDS_YQL", "CLICKBENCH_YQL"};
+static constexpr std::array<const char*, 3> BenchmarkTraceName{"TPCH", "TPCDS", "CLICKBENCH_YQL"};
 
 static constexpr std::array<ui32, 3> BenchmarkQueryCount{22, 99, 43};
 
@@ -272,13 +258,11 @@ void RunPerf_YqlTest(const EBenchType type, const bool columnStore, std::set<ui3
         q = toDecimal + "\n" + toDecimalMax + "\n" + round + "\n" + q;
 
         Cerr << "Executing benchmark query " << qId << "\n";
-        TScopedRboTraceTitleOverride traceTitle(
-            FormatBenchmarkTraceTitle(BenchmarkTraceSuiteName, BenchmarkTraceName[type], qId),
-            q);
 
         auto queryClient = kikimr.GetQueryClient();
         auto session = queryClient.GetSession().GetValueSync().GetSession();
-        auto result = session.ExecuteQuery(q, NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain))
+        auto result = session.ExecuteQuery(q, NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings()
+            .TraceId(BenchmarkTraceId(BenchmarkTraceName[type], qId)).ExecMode(NQuery::EExecMode::Explain))
                           .ExtractValueSync();
         queriesCurrentStatus.insert({qId, result.IsSuccess()});
         errors.emplace_back(result.GetIssues().ToString());
@@ -354,12 +338,10 @@ void RunPerf_YqlTest(const EBenchType type, ui32 queryId, const bool columnStore
 
         q = round + "\n" + toDecimal + "\n" + toDecimalMax + "\n" + q;
 
-        TScopedRboTraceTitleOverride traceTitle(
-            FormatBenchmarkTraceTitle(BenchmarkTraceSuiteName, BenchmarkTraceName[type], queryId),
-            q);
         auto queryClient = kikimr.GetQueryClient();
         auto session = queryClient.GetSession().GetValueSync().GetSession();
-        auto result = session.ExecuteQuery(q, NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain))
+        auto result = session.ExecuteQuery(q, NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings()
+            .TraceId(BenchmarkTraceId(BenchmarkTraceName[type], queryId)).ExecMode(NQuery::EExecMode::Explain))
                             .ExtractValueSync();
         Y_ENSURE(result.IsSuccess());
     }

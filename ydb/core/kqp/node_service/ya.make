@@ -13,6 +13,7 @@ PEERDIR(
     ydb/core/kqp/common
     ydb/core/kqp/compute_actor
     ydb/core/kqp/counters
+    ydb/core/kqp/opt/rbo/html_log/monitor
     ydb/core/kqp/runtime/scheduler
     ydb/core/protos
     ydb/core/tablet

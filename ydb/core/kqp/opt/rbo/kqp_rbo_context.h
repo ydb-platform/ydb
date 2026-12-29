@@ -10,7 +10,6 @@
 
 #include <functional>
 #include <optional>
-#include <utility>
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
 
@@ -42,20 +41,6 @@ public:
     }
 
     TCompileTrace* GetCompileTrace() const;
-
-    template <typename TEnricher>
-    void EnrichRuleLog(TEnricher&& enricher) {
-        if (auto* tile = TraceLog.CurrentRuleTile()) {
-            std::forward<TEnricher>(enricher)(*tile);
-        }
-    }
-
-    template <typename TEnricher>
-    void EnrichRuleLogAfterTree(TEnricher&& enricher) {
-        if (TraceLog.CurrentRuleTile()) {
-            TraceLog.AddPostBuildEnricher(std::forward<TEnricher>(enricher));
-        }
-    }
 
     NOpt::TKqpOptimizeContext& KqpCtx;
     NYql::TExprContext& ExprCtx;

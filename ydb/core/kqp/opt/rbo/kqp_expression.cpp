@@ -502,7 +502,7 @@ TString PrintRBOExpression(TExprNode::TPtr expr, TExprContext& ctx, const TInfoU
         VisitExpr(expr->TailPtr(), [&](const TExprNode::TPtr& node) {
             if (IsRowMember(*node, row)) {
                 replacements.emplace(node.Get(), ctx.ChangeChild(*node, 1,
-                    ctx.NewAtom(node->Tail().Pos(), registry->GetDebugName(GetMemberId(*node)))));
+                    ctx.NewAtom(node->Tail().Pos(), registry->GetDebugAtomName(GetMemberId(*node)))));
                 return false;
             }
             return true;

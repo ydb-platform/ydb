@@ -4,6 +4,7 @@
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/kqp/opt/rbo/html_log/monitor/kqp_rbo_monitor.h>
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
@@ -115,6 +116,7 @@ private:
             hFunc(TEvents::TEvUndelivered, HandleWork);
             hFunc(TEvents::TEvPoison, HandleWork);
             hFunc(NMon::TEvHttpInfo, HandleWork);
+            hFunc(NRboMonitor::TEvCapture, HandleWork);
             default: {
                 Y_ABORT("Unexpected event 0x%x for TKqpNodeService in WorkState", ev->GetTypeRewrite());
             }
@@ -130,6 +132,7 @@ private:
             hFunc(TEvents::TEvWakeup, HandleShuttingDown);
             hFunc(TEvents::TEvPoison, HandleShuttingDown);
             hFunc(NMon::TEvHttpInfo, HandleShuttingDown);
+            IgnoreFunc(NRboMonitor::TEvCapture);
             hFunc(TEvents::TEvUndelivered, HandleWork);
 
             IgnoreFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse);
@@ -201,7 +204,12 @@ private:
         }
     }
 
+    void HandleWork(NRboMonitor::TEvCapture::TPtr& ev) {
+        RboArchive.Add(ev->Release(), TActivationContext::Now());
+    }
+
     void HandleWork(TEvents::TEvWakeup::TPtr& ev) {
+        RboArchive.Expire(TActivationContext::Now());
         Schedule(TDuration::Seconds(1), ev->Release().Release());
         auto expiredRequests = State_->ClearExpiredRequests();
         for (auto info : expiredRequests) {
@@ -426,6 +434,12 @@ private:
 
         const TCgiParameters &cgi = ev->Get()->Request.GetParams();
 
+        if (cgi.Get("view") == "rbo") {
+            Send(ev->Sender, RboArchive.Respond(cgi.Get("capture"), TActivationContext::Now(),
+                NRboMonitor::Allowed(AppData(), ev->Get()->UserToken)).Release());
+            return;
+        }
+
         auto caId = cgi.Get("ca");
         if (caId) {
             UrlUnescape(caId);
@@ -472,6 +486,9 @@ private:
         HTML(str) {
             PRE() {
                 str << "TKqpNodeService, SelfId=" << SelfId() << Endl;
+                if (NRboMonitor::Allowed(AppData(), ev->Get()->UserToken)) {
+                    str << "<a href=\"?view=rbo\">RBO traces</a>" << Endl;
+                }
                 str << Endl << "Current config:" << Endl;
                 str << Config.DebugString() << Endl;
                 State_->DumpInfo(str, cgi);
@@ -505,6 +522,7 @@ private:
     }
 
 private:
+    NRboMonitor::TArchive RboArchive;
     NKikimrConfig::TTableServiceConfig::TResourceManager Config;
     TIntrusivePtr<TKqpCounters> Counters;
     std::shared_ptr<NRm::IKqpResourceManager> ResourceManager_;

@@ -271,8 +271,8 @@ std::optional<ui64> TVChunk::GetSafeBarrierForErase() const
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (!DirtyMapReady.HasValue()) {
-        // Not restored yet: this vchunk's records may still exist only in the
+    if (!DirtyMapReady.HasValue() || HasError(RestoreError)) {
+        // Until restore succeeds, records may still exist only in the
         // PBuffers and are not inflight, so an empty dirty map does not mean
         // "no constraint". Report the blocking bound so the tablet-wide
         // cleanup skips its tick until every vchunk finishes restoring.
@@ -364,6 +364,17 @@ void TVChunk::UpdateDirtyMap(const TDBGRestoreResponse& response)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    if (HasError(RestoreError)) {
+        return;
+    }
+    if (HasError(response.Error)) {
+        RestoreError = response.Error;
+        if (!DirtyMapReady.HasValue()) {
+            DirtyMapReady.SetValue();
+        }
+        return;
+    }
+
     for (const auto& meta: response.Meta) {
         BlocksDirtyMap.RestorePBuffer(meta.Lsn, meta.Range, meta.HostIndex);
     }
@@ -433,6 +444,10 @@ void TVChunk::DoReadBlocksLocal(
     }
 
     WaitForDirtyMapReady();
+    if (HasError(RestoreError)) {
+        promise.SetValue(TReadBlocksLocalResponse{.Error = RestoreError});
+        return;
+    }
 
     TReadHint readHint;
     {
@@ -541,6 +556,11 @@ void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
     }
 
     WaitForDirtyMapReady();
+    if (HasError(RestoreError)) {
+        bundle->SendFinalReply(
+            TWriteBlocksLocalResponse{.Error = RestoreError});
+        return;
+    }
 
     // Generate the lsn and register the write as inflight on the same executor
     // thread, so the cleanup watermark covers it from the moment of generation.

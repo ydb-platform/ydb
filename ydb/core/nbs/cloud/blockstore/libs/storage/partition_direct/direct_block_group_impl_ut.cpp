@@ -132,6 +132,198 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT(initialReady.HasValue());
     }
 
+    Y_UNIT_TEST_F(ShouldRejectRestoreOnPBufferConnectError, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_unique<TStorageTransportMock>();
+        TVector<TStorageTransportMock::TConnectPromise> connects;
+        for (const auto& id: transport->GetPBufferIds()) {
+            connects.push_back(
+                transport->SetPendingConnect(EConnectionType::PBuffer, id));
+        }
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto ready = RunAndGetInitialReady(dbg);
+        DrainExecutor(executor);
+
+        connects[0].SetValue(TStorageTransportMock::MakeConnectResult(
+            1,
+            TStorageTransportMock::TReplyStatus::ERROR));
+        ResolveConnects(connects, 1, 3);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!ready.HasValue());
+
+        ResolveConnects(connects, 3, connects.size());
+        ready.GetValue(WaitTimeout);
+        for (ui32 index: {0u, 1u}) {
+            auto restore = RunOnExecutor(
+                executor,
+                [dbg, index] { return dbg->RestoreDBGPBuffers(index); });
+            UNIT_ASSERT_VALUES_UNEQUAL(
+                S_OK,
+                GetResponse(restore).Error.GetCode());
+        }
+    }
+
+    Y_UNIT_TEST_F(ShouldReportConnectErrorBeforeEarlierHostReplies, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_unique<TStorageTransportMock>();
+        TVector<TStorageTransportMock::TConnectPromise> connects;
+        for (const auto& id: transport->GetPBufferIds()) {
+            connects.push_back(
+                transport->SetPendingConnect(EConnectionType::PBuffer, id));
+        }
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto ready = RunAndGetInitialReady(dbg);
+        DrainExecutor(executor);
+
+        // Host 0 is silent. Hosts 2 through 4 can form the startup quorum.
+        connects[1].SetValue(TStorageTransportMock::MakeConnectResult(
+            1,
+            TStorageTransportMock::TReplyStatus::ERROR));
+        ResolveConnects(connects, 2, connects.size());
+        ready.GetValue(WaitTimeout);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        const bool reportedBeforeLateReply = restored.HasValue();
+
+        ResolveConnects(connects, 0, 1);
+        DrainExecutor(executor);
+        UNIT_ASSERT(reportedBeforeLateReply);
+        UNIT_ASSERT(HasError(restored.GetValue(WaitTimeout).Error));
+    }
+
+    Y_UNIT_TEST_F(ShouldRejectRestoreOnAddedHostConnectError, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_unique<TStorageTransportMock>();
+        auto ids = MakeDDiskIds(200, 6);
+        auto last =
+            transport->SetPendingConnect(EConnectionType::PBuffer, ids[5]);
+        auto dbg = MakeDirectBlockGroup(
+            executor,
+            std::move(transport),
+            MakeDDiskIds(100, 6),
+            ids);
+        WaitReady(RunAndGetInitialReady(dbg));
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!restored.HasValue());
+        last.SetValue(TStorageTransportMock::MakeConnectResult(
+            1,
+            TStorageTransportMock::TReplyStatus::ERROR));
+        UNIT_ASSERT(HasError(restored.GetValue(WaitTimeout).Error));
+    }
+
+    Y_UNIT_TEST_F(ShouldWaitForAddedHostList, TDBGFixture)
+    {
+        struct TDelayedListTransport: TStorageTransportMock
+        {
+            TPromise<TEvListPersistentBufferResult> Last =
+                NewPromise<TEvListPersistentBufferResult>();
+
+            TFuture<TEvListPersistentBufferResult> ListPBufferEntries(
+                const NTransport::THostConnection& connection) override
+            {
+                if (connection.DDiskId.NodeId == 205) {
+                    return Last.GetFuture();
+                }
+                return TStorageTransportMock::ListPBufferEntries(connection);
+            }
+        };
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_unique<TDelayedListTransport>();
+        auto last = transport->Last;
+        auto dbg = MakeDirectBlockGroup(
+            executor,
+            std::move(transport),
+            MakeDDiskIds(100, 6),
+            MakeDDiskIds(200, 6));
+        WaitReady(RunAndGetInitialReady(dbg));
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        const bool premature = restored.HasValue();
+        TStorageTransportMock::TEvListPersistentBufferResult result;
+        result.SetStatus(TStorageTransportMock::TReplyStatus::ERROR);
+        last.SetValue(std::move(result));
+        UNIT_ASSERT(!premature);
+        UNIT_ASSERT(HasError(restored.GetValue(WaitTimeout).Error));
+    }
+
+    Y_UNIT_TEST_F(ShouldRetryFailedPBuffersBeforeQuorum, TDBGFixture)
+    {
+        struct TRetryTransport: TStorageTransportMock
+        {
+            size_t FailuresLeft = 3;
+
+            TConnectResultFutures Connect(
+                const NTransport::THostConnection& connection) override
+            {
+                auto result = TStorageTransportMock::Connect(connection);
+                if (connection.ConnectionType == EConnectionType::PBuffer &&
+                    FailuresLeft)
+                {
+                    --FailuresLeft;
+                    result.ConnectFuture =
+                        MakeFuture(MakeConnectResult(1, TReplyStatus::ERROR));
+                }
+                return result;
+            }
+        };
+
+        auto executor = MakeExecutor();
+        auto transport = std::make_unique<TRetryTransport>();
+        auto* mock = transport.get();
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        auto ready = RunAndGetInitialReady(dbg, false);
+        WaitReady(ready);
+        auto restored = RunOnExecutor(
+            executor,
+            [dbg] { return dbg->RestoreDBGPBuffers(0); });
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, GetResponse(restored).Error.GetCode());
+        const auto& ids = mock->GetPBufferIds();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto attempts =
+                mock->GetConnectCredentials(EConnectionType::PBuffer, ids[i]);
+            UNIT_ASSERT_VALUES_EQUAL(i < 3 ? 2u : 1u, attempts.size());
+        }
+    }
+
+    Y_UNIT_TEST_F(ShouldRejectRestoreOnEmptyListError, TDBGFixture)
+    {
+        struct TFailedListTransport: TStorageTransportMock
+        {
+            TFuture<NKikimrBlobStorage::NDDisk::TEvListPersistentBufferResult>
+            ListPBufferEntries(const NTransport::THostConnection&) override
+            {
+                NKikimrBlobStorage::NDDisk::TEvListPersistentBufferResult
+                    result;
+                result.SetStatus(TReplyStatus::ERROR);
+                return MakeFuture(std::move(result));
+            }
+        };
+
+        auto executor = MakeExecutor();
+        auto dbg = MakeDirectBlockGroup(
+            executor,
+            std::make_unique<TFailedListTransport>());
+        RunAndGetInitialReady(dbg).GetValue(WaitTimeout);
+        auto restore = RunOnExecutor(
+            executor,
+            [dbg] { return dbg->RestoreDBGPBuffers(42); });
+        UNIT_ASSERT_VALUES_UNEQUAL(S_OK, GetResponse(restore).Error.GetCode());
+    }
+
     Y_UNIT_TEST_F(ShouldReadWriteOnQuorum, TDBGFixture)
     {
         auto executor = MakeExecutor();
@@ -954,6 +1146,29 @@ Y_UNIT_TEST_SUITE(TDDiskSessionSeqNoTest)
 
 Y_UNIT_TEST_SUITE(TSessionsWithRealTransport)
 {
+    Y_UNIT_TEST_F(ShouldFailRestoreOnPendingPBufferDisconnect, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport =
+            std::make_unique<TICStorageTransportTestAdapter>(Runtime.get());
+        auto* adapter = transport.get();
+        const auto id = adapter->GetPBufferIds().front();
+        adapter->SetPendingConnect(EConnectionType::PBuffer, id);
+        auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+        WaitReady(executor, RunAndGetInitialReady(dbg));
+        auto restore = RunOnExecutor(
+                           executor,
+                           [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                           .GetValue(WaitTimeout);
+        DoAllExecutorAndRuntimeWork(executor);
+        UNIT_ASSERT(!restore.HasValue());
+        adapter->FireDisconnect(
+            EConnectionType::PBuffer,
+            id,
+            adapter->GetNodeId());
+        UNIT_ASSERT(HasError(WaitFuture(executor, restore, WaitTimeout).Error));
+    }
+
     Y_UNIT_TEST_F(ShouldCancelSessionWaitersOnDisconnect, TDBGFixture)
     {
         auto executor = MakeExecutor();

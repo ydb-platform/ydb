@@ -157,7 +157,9 @@ private:
     TVChunkConfig VChunkConfig;
     TList<TPendingVChunkConfig> PendingVChunkConfigs;
     TBlocksDirtyMap BlocksDirtyMap;
-    // One-shot signal of the INITIAL DirtyMap assembly at tablet start.
+    // Wake suspended I/O on both success and failure. A failed initial
+    // restore prevents I/O and barrier cleanup for this vchunk's lifetime.
+    NProto::TError RestoreError;
     NThreading::TPromise<void> DirtyMapReady = NThreading::NewPromise();
     TMap<THostIndex, TDDiskDataCopierPtr> Copiers;
 

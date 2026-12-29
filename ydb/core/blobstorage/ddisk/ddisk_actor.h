@@ -783,6 +783,8 @@ namespace NKikimr::NDDisk {
         ui64 PersistentBufferChunkMapSnapshotLsn = Max<ui64>();
         std::queue<TPendingEvent> PendingPersistentBufferEvents;
         bool PersistentBufferReady = false;
+        TString PersistentBufferRestoreError;
+        bool RejectFailedRestoreQuery(IEventHandle& ev);
 
         absl::flat_hash_map<ui64, std::vector<ui64>> PersistentBufferSectorsChecksum;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;

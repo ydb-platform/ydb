@@ -314,7 +314,54 @@ namespace {
         )
     }
 
+    bool TDDiskActor::RejectFailedRestoreQuery(IEventHandle& ev) {
+        using NKikimrBlobStorage::NDDisk::TReplyStatus;
+        std::unique_ptr<IEventBase> reply;
+        TInterfaceOpCounters* counters = nullptr;
+        switch (ev.GetTypeRewrite()) {
+#define REJECT_PB_QUERY(NAME, COUNTERS) \
+            case TEv::Ev##NAME: \
+                reply = std::make_unique<TEv##NAME::TResult>(TReplyStatus::ERROR, PersistentBufferRestoreError); \
+                counters = COUNTERS; \
+                break;
+            REJECT_PB_QUERY(Connect, nullptr)
+            REJECT_PB_QUERY(Disconnect, nullptr)
+            REJECT_PB_QUERY(WritePersistentBuffer, &Counters.Interface.WritePersistentBuffer)
+            REJECT_PB_QUERY(ReadPersistentBuffer, &Counters.Interface.ReadPersistentBuffer)
+            REJECT_PB_QUERY(ErasePersistentBuffer, &Counters.Interface.ErasePersistentBuffer)
+            REJECT_PB_QUERY(BatchErasePersistentBuffer, &Counters.Interface.ErasePersistentBuffer)
+            REJECT_PB_QUERY(ListPersistentBuffer, &Counters.Interface.ListPersistentBuffer)
+#undef REJECT_PB_QUERY
+            // A plain multi-write carries its own payload. Forward it so each
+            // target (including this failed buffer) reports its own status.
+            case TEv::EvReadThenWritePersistentBuffers: {
+                auto result = std::make_unique<TEvWritePersistentBuffersResult>();
+                const auto& ids = ev.Get<TEvReadThenWritePersistentBuffers>()->Record.GetPersistentBufferIds();
+                for (const auto& id : ids) {
+                    auto* item = result->Record.AddResult();
+                    item->MutablePersistentBufferId()->CopyFrom(id);
+                    item->MutableResult()->SetStatus(TReplyStatus::ERROR);
+                    item->MutableResult()->SetErrorReason(PersistentBufferRestoreError);
+                }
+                reply = std::move(result);
+                break;
+            }
+            default:
+                // Keep processing outstanding I/O, monitoring and shutdown events.
+                return false;
+        }
+        if (counters) {
+            counters->Request();
+            counters->Reply(false);
+        }
+        SendReply(ev, std::move(reply));
+        return true;
+    }
+
     STFUNC(TDDiskActor::StateFuncPersistentBuffer) {
+        if (PersistentBufferRestoreError && RejectFailedRestoreQuery(*ev)) {
+            return;
+        }
         STRICT_STFUNC_BODY(
             hFunc(TEvConnect, Handle)
             hFunc(TEvDisconnect, Handle)

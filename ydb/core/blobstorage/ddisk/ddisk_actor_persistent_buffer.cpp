@@ -167,7 +167,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::StartRestorePersistentBuffer() {
         Y_ABORT_UNLESS(IsPersistentBufferActor);
-        if (PersistentBufferReady) {
+        if (PersistentBufferReady || PersistentBufferRestoreError) {
             return;
         }
 
@@ -518,7 +518,6 @@ namespace NKikimr::NDDisk {
     void TDDiskActor::RestorePersistentBufferChunk(TDDiskActor::TEvPrivate::TEvReadPersistentBufferPart::TPtr ev) {
         ui32 chunkIdx = ev->Get()->PartCookie;
         auto& data = ev->Get()->Data;
-        PersistentBufferRestoreChunksInflight--;
         Y_ABORT_UNLESS(data.size() == ChunkSize);
         for (ui32 sectorIdx = 0; sectorIdx < SectorInChunk; sectorIdx++) {
             auto dataPos = data.Position(sectorIdx * SectorSize);
@@ -651,6 +650,24 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::Handle(TDDiskActor::TEvPrivate::TEvReadPersistentBufferPart::TPtr ev) {
         if (ev->Get()->IsRestore) {
+            Y_ABORT_UNLESS(PersistentBufferRestoreChunksInflight);
+            --PersistentBufferRestoreChunksInflight;
+            if (PersistentBufferRestoreError) {
+                return;
+            }
+            if (ev->Get()->Status != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
+                PersistentBufferRestoreError = TStringBuilder() << "PersistentBuffer restore failed for chunk "
+                    << ev->Get()->PartCookie << ": " << ev->Get()->ErrorMessage;
+                YDB_LOG_ERROR_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "PersistentBuffer restore failed",
+                    {"PBufferId", SelfId()}, {"error", PersistentBufferRestoreError});
+                while (!PendingPersistentBufferEvents.empty()) {
+                    auto pending = PendingPersistentBufferEvents.front().Release();
+                    PendingPersistentBufferEvents.pop();
+                    Counters.PersistentBuffer.PendingEventsQueueSize->Dec();
+                    RejectFailedRestoreQuery(*pending);
+                }
+                return;
+            }
             RestorePersistentBufferChunk(ev);
             return;
         }

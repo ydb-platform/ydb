@@ -623,6 +623,87 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         onStop.GetValue(TDuration::Seconds(10));
     }
 
+    Y_UNIT_TEST_F(ShouldRejectIoAndCleanupAfterRestoreError, TBaseFixture)
+    {
+        Init();
+
+        auto restorePromise = NThreading::NewPromise<TDBGRestoreResponse>();
+        DirectBlockGroup->RestoreDBGPBuffersHandler =
+            [restorePromise](const auto& vChunkIndex) mutable
+        {
+            Y_UNUSED(vChunkIndex);
+            return restorePromise.GetFuture();
+        };
+
+        const TBlockRange64 range = TBlockRange64::WithLength(0, 1);
+        ExpectedRange = range;
+        RangeData = GenerateRandomString(BlockSize * range.Size());
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            PartitionDirectService.get(),
+            VChunkConfig,
+            DirectBlockGroup,
+            3,   // syncRequestsBatchSize
+            DefaultVChunkSize,
+            Counters);
+        vchunk->Start();
+
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        UNIT_ASSERT_EQUAL(false, IsDirtyMapReady(*vchunk));
+
+        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
+        auto writeRequest =
+            std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = range});
+        writeRequest->Sglist = MakeSgList();
+        auto writeFuture = vchunk->WriteBlocksLocal(
+            callContext,
+            writeRequest,
+            NWilson::TTraceId());
+
+        TString readBuffer(BlockSize * range.Size(), '\0');
+        auto readRequest =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 2,
+                .Range = range});
+        readRequest->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{readBuffer.data(), readBuffer.size()}});
+        auto readFuture = vchunk->ReadBlocksLocal(
+            callContext,
+            readRequest,
+            NWilson::TTraceId());
+
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        UNIT_ASSERT(!writeFuture.HasValue());
+        UNIT_ASSERT(!readFuture.HasValue());
+
+        RunOnExecutor(
+            DirectBlockGroup->GetExecutor(),
+            [restorePromise]() mutable
+            {
+                restorePromise.SetValue(
+                    TDBGRestoreResponse{.Error = MakeError(E_FAIL)});
+                return true;
+            })
+            .GetValue(TDuration::Seconds(10));
+
+        const auto timeout = TDuration::Seconds(10);
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_FAIL,
+            writeFuture.GetValue(timeout).Error.GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_FAIL,
+            readFuture.GetValue(timeout).Error.GetCode());
+        const auto barrier =
+            GetSafeBarrierOnExecutor(DirectBlockGroup->GetExecutor(), *vchunk);
+        UNIT_ASSERT(barrier && *barrier == 0);
+        vchunk->Stop().GetValue(timeout);
+    }
+
     // ReadBlocksLocal / WriteBlocksLocal are blocked while DirtyMapReady
     // is false and resume after UpdateDirtyMap fires on the executor thread.
     Y_UNIT_TEST_F(ShouldBlockLocalIoUntilDirtyMapReady, TBaseFixture)

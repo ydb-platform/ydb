@@ -110,8 +110,16 @@ void RejectRequestsForNode(
     for (auto it = map.begin(); it != map.end();) {
         auto& request = it->second;
         if (request->ServiceId.NodeId() == nodeId) {
-            NKikimrBlobStorage::NDDisk::TEvConnectResult record;
-            SetSessionBrokenError(record);
+            // PBuffers have no DDisk session and no disconnect handler.
+            // Complete their pending Connect even if the reply was lost.
+            using TCredentials = NKikimrBlobStorage::NDDisk::TQueryCredentials;
+            if (request->Credentials.RequestKind ==
+                TCredentials::REQUEST_KIND_TO_PERSISTENT_BUFFER)
+            {
+                NKikimrBlobStorage::NDDisk::TEvConnectResult record;
+                SetSessionBrokenError(record);
+                request->ConnectPromise.SetValue(std::move(record));
+            }
             request->DisconnectPromise.SetValue(nodeId);
 
             map.erase(it++);
@@ -251,10 +259,17 @@ void TICStorageTransportActor::HandleConnectResult(
 
     if (auto* r = ConnectRequests.FindPtr(requestId)) {
         auto& request = **r;
+        using TCredentials = NKikimrBlobStorage::NDDisk::TQueryCredentials;
+        // Repeated failed PBuffer attempts must not accumulate subscriptions.
+        if (request.Credentials.RequestKind !=
+                TCredentials::REQUEST_KIND_TO_PERSISTENT_BUFFER ||
+            ev->Get()->Record.GetStatus() ==
+                NKikimrBlobStorage::NDDisk::TReplyStatus::OK)
+        {
+            ICSubscribedNodes[request.ServiceId.NodeId()].push_back(
+                request.DisconnectPromise);
+        }
         request.ConnectPromise.SetValue(std::move(ev->Get()->Record));
-
-        ICSubscribedNodes[request.ServiceId.NodeId()].push_back(
-            request.DisconnectPromise);
         ConnectRequests.erase(requestId);
     } else {
         // That means that request is already completed

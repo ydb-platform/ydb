@@ -139,6 +139,7 @@ TDirectBlockGroup::TDirectBlockGroup(
               .DBGIndex = DirectBlockGroupIndex,
               .TabletId = TabletId,
               .Generation = TabletGeneration})
+    , InitialPBufferCount(pbufferIds.size())
     , Oracle(StorageConfig, this)
 {
     Y_ASSERT(pbufferIds.size() >= DirectBlockGroupHostCount);
@@ -1045,11 +1046,14 @@ NThreading::TFuture<TDBGRestoreResponse> TDirectBlockGroup::RestoreDBGPBuffers(
          promise = std::move(promise),
          threadChecker = ExecutorThreadChecker.CreateDelegate(),
          vChunkIndex]   //
-        (const TFuture<void>&) mutable
+        (const TFuture<NProto::TError>& result) mutable
         {
             Y_ABORT_UNLESS(threadChecker.Check());
 
-            if (auto self = weakSelf.lock()) {
+            if (HasError(result.GetValue())) {
+                promise.SetValue(
+                    TDBGRestoreResponse{.Error = result.GetValue()});
+            } else if (auto self = weakSelf.lock()) {
                 self->DoRestore(std::move(promise), vChunkIndex);
             } else {
                 promise.SetValue(
@@ -1316,8 +1320,6 @@ void TDirectBlockGroup::DoEstablishConnections()
     for (size_t i = 0; i < PBufferConnections.size(); ++i) {
         DoEstablishConnection(i, EConnectionType::PBuffer);
     }
-
-    DoListPBuffers();
 }
 
 void TDirectBlockGroup::DoEstablishConnection(
@@ -1422,23 +1424,24 @@ void TDirectBlockGroup::OnConnectionEstablished(
             Oracle.OnDDiskConnected(index, TInstant::Now());
         }
         // INVARIANT: PBuffer does NOT require a session/lock
-    } else if (IsInitialized()) {
+    } else {
         LOG_ERROR(
             *ActorSystem,
             NKikimrServices::NBS_PARTITION,
-            "%s connection failed for host %s (post-init): %s",
+            "%s connection failed for host %s: %s",
             LogTitle.GetWithTime().c_str(),
             PrintHostIndex(static_cast<THostIndex>(index)).c_str(),
             FormatError(error).c_str());
-    } else {
-        // TODO (future phase): handle the error code/BLOCKED, transition to
-        // Broken/suicide.
-        Y_ABORT("Unhandled branch of connect error");
     }
 
     // ConnectPromise resolves both "connection ready" and "session ready" in
     // this phase. Unblocks waiters in ReadFromDDisk/WriteToDDisk/ListPBuffers.
     connection.ConnectPromise.SetValue(error);
+    if (connectionType == EConnectionType::PBuffer &&
+        index < InitialPBufferCount)
+    {
+        TryStartPBufferRestore();
+    }
     if (!IsInitialized() && HasLockedQuorum() && HasPBufferQuorum()) {
         InitialReadyPromise.SetValue();
         LOG_INFO(
@@ -1492,7 +1495,7 @@ bool TDirectBlockGroup::HasPBufferQuorum() const
 
     size_t sessionsEstablishedCount = 0;
     for (const auto& c: PBufferConnections) {
-        if (c.ConnectPromise.HasValue()) {
+        if (c.GetFuture().HasValue() && !HasError(c.GetFuture().GetValue())) {
             ++sessionsEstablishedCount;
         }
     }
@@ -1512,12 +1515,85 @@ bool TDirectBlockGroup::HasLockedQuorum() const
     return lockedCount >= MinLockedDDiskSessionsToStart;
 }
 
+void TDirectBlockGroup::TryStartPBufferRestore()
+{
+    // Only initial hosts can contain records from before this startup.
+    // Check every completed connect before waiting for any missing host.
+    if (RestoredPBuffersPromise.HasValue()) {
+        return;
+    }
+
+    size_t connected = 0;
+    size_t failed = 0;
+    NProto::TError error;
+    for (size_t i = 0; i < InitialPBufferCount; ++i) {
+        const auto& future = PBufferConnections[i].GetFuture();
+        if (!future.HasValue()) {
+            continue;
+        }
+        if (HasError(future.GetValue())) {
+            ++failed;
+            error = future.GetValue();
+        } else {
+            ++connected;
+        }
+    }
+
+    if (connected == InitialPBufferCount) {
+        DoListPBuffers();
+        return;
+    }
+    if (!HasError(error)) {
+        return;
+    }
+
+    if (connected >= QuorumDirectBlockGroupHostCount) {
+        // The endpoint may open, but no vchunk can use an incomplete map.
+        RestoredPBuffersPromise.SetValue(std::move(error));
+    } else if (
+        InitialPBufferCount - failed < QuorumDirectBlockGroupHostCount &&
+        !PBufferRetryScheduled)
+    {
+        // Quorum is impossible. Retry failed connects together without
+        // replacing the promise already observed by vchunks or reissuing
+        // pending RPCs.
+        PBufferRetryScheduled = true;
+        Schedule(
+            TDuration::Seconds(1),
+            [weakSelf = weak_from_this()]()
+            {
+                if (auto self = weakSelf.lock()) {
+                    self->RetryFailedPBufferConnections();
+                }
+            });
+    }
+}
+
+void TDirectBlockGroup::RetryFailedPBufferConnections()
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+    PBufferRetryScheduled = false;
+    if (RestoredPBuffersPromise.HasValue() || HasPBufferQuorum()) {
+        return;
+    }
+
+    for (size_t i = 0; i < InitialPBufferCount; ++i) {
+        auto& connection = PBufferConnections[i];
+        const auto& future = connection.GetFuture();
+        if (future.HasValue() && HasError(future.GetValue())) {
+            connection.ResetSession();
+            DoEstablishConnection(i, EConnectionType::PBuffer);
+        }
+    }
+}
+
 void TDirectBlockGroup::DoListPBuffers()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
     auto restoreExecutor = std::make_shared<TRestoreRequestExecutor>(
         ActorSystem,
-        shared_from_this());
+        shared_from_this(),
+        InitialPBufferCount);
 
     auto future = restoreExecutor->GetFuture();
     future.Subscribe(
@@ -1538,17 +1614,21 @@ void TDirectBlockGroup::OnPBuffersListed(
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    // An incomplete list cannot establish the absence of records for ANY
+    // vchunk, including those not mentioned by the responding hosts.
+    if (HasError(response.Error)) {
+        RestoredPBuffersPromise.SetValue(response.Error);
+        return;
+    }
+
     for (const auto& [hostIndex, metaVector]: response.Meta) {
         for (const auto& meta: metaVector) {
             auto& restoredPBuffer = RestoredPBuffers[meta.VChunkIndex];
-            if (HasError(response.Error)) {
-                restoredPBuffer.Error = response.Error;
-            }
             restoredPBuffer.Meta.push_back(
                 {.Lsn = meta.Lsn, .Range = meta.Range, .HostIndex = hostIndex});
         }
     }
-    RestoredPBuffersPromise.SetValue();
+    RestoredPBuffersPromise.SetValue(MakeError(S_OK));
 }
 
 void TDirectBlockGroup::DoRestore(

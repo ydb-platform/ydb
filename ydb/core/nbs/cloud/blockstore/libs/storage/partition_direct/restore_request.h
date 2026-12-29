@@ -24,7 +24,8 @@ class TRestoreRequestExecutor
 public:
     TRestoreRequestExecutor(
         NActors::TActorSystem* actorSystem,
-        IDirectBlockGroupPtr directBlockGroup);
+        IDirectBlockGroupPtr directBlockGroup,
+        size_t hostCount);
 
     ~TRestoreRequestExecutor();
 
@@ -39,6 +40,7 @@ private:
 
     NActors::TActorSystem const* ActorSystem;
     const IDirectBlockGroupPtr DirectBlockGroup;
+    const size_t HostCount;
 
     NThreading::TPromise<TAggregatedListPBufferResponse> Promise =
         NThreading::NewPromise<TAggregatedListPBufferResponse>();

@@ -11318,14 +11318,15 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         auto result = session.ExecuteSchemeQuery(sql).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
-        auto schema = arrow::schema({
+        const auto schema = arrow::schema({
             arrow::field("id", arrow::uint64(), false),
             arrow::field("json_data", arrow::utf8()),
             arrow::field("yson_data", arrow::binary()),
         });
         const auto serializedSchema = NArrow::SerializeSchema(*schema);
+        const auto payloadSchema = arrow::schema({schema->field(0), arrow::field("json_data", arrow::binary()), schema->field(2)});
         auto upsertArrow = [&](const char* json, const char* yson) {
-            auto builders = NArrow::MakeBuilders(schema, 3);
+            auto builders = NArrow::MakeBuilders(payloadSchema, 3);
             for (ui64 id = 0; id < 3; ++id) {
                 UNIT_ASSERT(NArrow::Append<arrow::UInt64Type>(*builders[0], id));
             }
@@ -11334,9 +11335,9 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 UNIT_ASSERT(builder.AppendNull().ok());
                 UNIT_ASSERT(builder.Append(last).ok());
             };
-            appendDocuments(static_cast<arrow::StringBuilder&>(*builders[1]), json);
+            appendDocuments(static_cast<arrow::BinaryBuilder&>(*builders[1]), json);
             appendDocuments(static_cast<arrow::BinaryBuilder&>(*builders[2]), yson);
-            auto batch = arrow::RecordBatch::Make(schema, 3, NArrow::Finish(std::move(builders)));
+            auto batch = arrow::RecordBatch::Make(payloadSchema, 3, NArrow::Finish(std::move(builders)));
             const auto data = NArrow::SerializeBatchNoCompression(batch);
             return db.BulkUpsert(table, NYdb::NTable::EDataFormat::ApacheArrow, data, serializedSchema).GetValueSync();
         };

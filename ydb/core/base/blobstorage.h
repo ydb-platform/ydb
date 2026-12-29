@@ -2710,6 +2710,9 @@ struct TEvBlobStorage {
 
             // Masks of subgroup positions holding each part, populated for a placement scan.
             TStackVec<ui16, TBlobStorageGroupType::MaxTotalParts> PartDisks{};
+            // The placement scan has found all the parts in their places, so there is nothing to restore. It isn't set when
+            // this is not known, which is always the case for groups without VDisks and for mirror-3-dc not in normal state.
+            bool Complete = false;
 
             TString ToString() const {
                 TStringStream str;

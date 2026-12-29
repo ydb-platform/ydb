@@ -3488,6 +3488,7 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     };
     check("Text REGEXP 'foo'", "[[5u]]", 0);
     check("Text REGEXP 'foo|oob'", "[[6u]]", 0);
+    check("Text REGEXP 'foo|oob' AND Text REGEXP 'xfo'", "[[1u]]", 0);
     check("Text REGEXP 'foo|foob'", "[[5u]]", 0);
     check("Text RLIKE 'foo'", "[[[1u]];[[2u]];[[6u]];[[7u]];[[8u]]]", 0, "Key", "ORDER BY Key");
     check("FulltextMatch(Text, 'foo', 'Regex' AS Mode)", "[[5u]]", 0);

@@ -1176,6 +1176,8 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
     bool compactIndex, const TFulltextMatchContext& matchContext, TFulltextPredicates& predicates,
     TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, TTypeAnnotationContext& typesCtx)
 {
+    using EOp = NFulltext::TRegexCandidates::EOp;
+
     SelectDrivingQuery(predicates.Queries);
 
     const auto pos = flatMap.Pos();
@@ -1191,9 +1193,36 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
     const bool allPatternQueries = AllOf(predicates.Queries, [](const auto& query) {
         return !query.PatternMode.empty();
     });
+    // Regex alternatives/optional grams create RegexPatterns at runtime, so strictAnd is false.
+    bool canBeStrictAnd = true;
+    for (const auto& query : predicates.Queries) {
+        if (query.PatternMode != "REGEX") {
+            continue;
+        }
+        TString pattern;
+        if (!ExtractLiteral(query.Query, pattern)) {
+            continue;
+        }
+        const auto candidates = NFulltext::BuildRegexCandidates(pattern, *matchContext.Analyzers);
+        bool required = candidates.Op == EOp::Term;
+        if (candidates.Op == EOp::And) {
+            required = true;
+            for (const auto& child : candidates.Children) {
+                if (child.Op != EOp::Term) {
+                    required = false;
+                    break;
+                }
+            }
+        }
+        if (candidates.Op != EOp::Any && !required) {
+            canBeStrictAnd = false;
+            break;
+        }
+    }
+    const bool canProbe = allPatternQueries && canBeStrictAnd;
     // Probe is unsafe if there is only 1 query and it's an exact regexp - we remove the postfilter in that case.
-    const bool keepExactPostfilters = allPatternQueries && predicates.Queries.size() > 1;
-    predicates.AllowProbe = allPatternQueries && (predicates.Queries.size() > 1 || postings.ExactMatchers.empty());
+    const bool keepExactPostfilters = canProbe && predicates.Queries.size() > 1;
+    predicates.AllowProbe = canProbe && (predicates.Queries.size() > 1 || postings.ExactMatchers.empty());
 
     auto indexRead = BuildFulltextIndexRead(read, predicates, pos, ctx);
 

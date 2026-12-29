@@ -1,4 +1,4 @@
-#include "cache_accounting.h"
+#include <ydb/core/tablet_flat/cache/cache_accounting.h>
 
 #include <ydb/library/actors/util/shared_data_backtracing_owner.h>
 
@@ -10,84 +10,84 @@ namespace NKikimr::NSharedCache {
 
 namespace {
 
-    static_assert(!std::is_move_constructible_v<TCacheAccount>);
-    static_assert(!std::is_default_constructible_v<TCacheAccounting>);
-    static_assert(std::is_nothrow_move_constructible_v<TCachePendingBuffers>);
-    static_assert(!std::is_copy_constructible_v<TCachePendingBuffers>);
+static_assert(!std::is_move_constructible_v<TCacheAccount>);
+static_assert(!std::is_default_constructible_v<TCacheAccounting>);
+static_assert(std::is_nothrow_move_constructible_v<TCachePendingBuffers>);
+static_assert(!std::is_copy_constructible_v<TCachePendingBuffers>);
 
-    class TDescriptor final : public NPageCollection::IPageCollection {
-    public:
-        TDescriptor(
+class TDescriptor final : public NPageCollection::IPageCollection {
+public:
+    TDescriptor(
             TSharedData raw,
             ui64 fixedBytes,
             ui32 id = 1,
             std::atomic<ui32>* destroyed = nullptr)
-            : Id_(77, 1, id)
-            , Raw_(std::move(raw))
-            , FixedBytes_(fixedBytes)
-            , Destroyed_(destroyed)
-        {}
+        : Id_(77, 1, id)
+        , Raw_(std::move(raw))
+        , FixedBytes_(fixedBytes)
+        , Destroyed_(destroyed)
+    {}
 
-        ~TDescriptor() override {
-            if (Destroyed_) {
-                Destroyed_->fetch_add(1, std::memory_order_relaxed);
-            }
+    ~TDescriptor() override {
+        if (Destroyed_) {
+            Destroyed_->fetch_add(1, std::memory_order_relaxed);
         }
+    }
 
-        const TLogoBlobID& Label() const noexcept override {
-            return Id_;
-        }
+    const TLogoBlobID& Label() const noexcept override {
+        return Id_;
+    }
 
-        ui32 Total() const noexcept override {
-            return 0;
-        }
+    ui32 Total() const noexcept override {
+        return 0;
+    }
 
-        NPageCollection::TInfo Page(ui32) const override {
-            return {};
-        }
+    NPageCollection::TInfo Page(ui32) const override {
+        return {};
+    }
 
-        NPageCollection::TBorder Bounds(ui32) const override {
-            return {};
-        }
+    NPageCollection::TBorder Bounds(ui32) const override {
+        return {};
+    }
 
-        NPageCollection::TBorder Bounds(const NPageCollection::TPageLocation&) const override {
-            return {};
-        }
+    NPageCollection::TBorder Bounds(const NPageCollection::TPageLocation&) const override {
+        return {};
+    }
 
-        NPageCollection::TGlobId Glob(ui32) const override {
-            return {};
-        }
+    NPageCollection::TGlobId Glob(ui32) const override {
+        return {};
+    }
 
-        bool Verify(ui32, TArrayRef<const char>) const override {
-            return false;
-        }
+    bool Verify(ui32, TArrayRef<const char>) const override {
+        return false;
+    }
 
-        bool Verify(const NPageCollection::TPageLocation&, TArrayRef<const char>) const override {
-            return false;
-        }
+    bool Verify(const NPageCollection::TPageLocation&, TArrayRef<const char>) const override {
+        return false;
+    }
 
-        size_t BackingSize() const noexcept override {
-            return 0;
-        }
+    size_t BackingSize() const noexcept override {
+        return 0;
+    }
 
-        NPageCollection::TPageLocation GetLocation(ui32) const override {
-            return {};
-        }
+    NPageCollection::TPageLocation GetLocation(ui32) const override {
+        return {};
+    }
 
-        ui64 GetMetadataMemoryUsage() const noexcept override {
-            return FixedBytes_ + Raw_.GetAllocationSize();
-        }
+    ui64 GetMetadataMemoryUsage() const noexcept override {
+        return FixedBytes_ + Raw_.GetAllocationSize();
+    }
 
-        const TSharedData& GetMetadataBuffer() const noexcept override {
-            return Raw_;
-        }
+    const TSharedData& GetMetadataBuffer() const noexcept override {
+        return Raw_;
+    }
 
-    private:
-        const TLogoBlobID Id_;
-        const TSharedData Raw_;
-        const ui64 FixedBytes_;
-        std::atomic<ui32>* const Destroyed_;
-    };
+private:
+    const TLogoBlobID Id_;
+    const TSharedData Raw_;
+    const ui64 FixedBytes_;
+    std::atomic<ui32>* const Destroyed_;
+};
 
 } // namespace
 

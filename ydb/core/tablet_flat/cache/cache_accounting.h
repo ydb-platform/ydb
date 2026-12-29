@@ -1,6 +1,6 @@
 #pragma once
 
-#include "flat_sausage_gut.h"
+#include <ydb/core/tablet_flat/flat_sausage_gut.h>
 
 #include <util/generic/noncopyable.h>
 

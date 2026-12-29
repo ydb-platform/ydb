@@ -29,7 +29,6 @@ namespace NActors {
             virtual void Deallocate(char*) noexcept = 0;
             // Requested allocation size, including the owner's headers
             virtual size_t GetAllocationSize(const char* data) const noexcept = 0;
-
         };
 
         struct TPrivateHeader {

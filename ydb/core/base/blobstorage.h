@@ -768,6 +768,9 @@ struct TEvBlobStorage {
         // Capture time and pool on first receipt by the logical bridge. Restarts keep both on the original event.
         TMonotonic BridgeProxyStartTime;
         std::shared_ptr<const TBridgeProxyPoolCounters> BridgeProxyPoolCounters;
+        // When the bridge stops waiting for failing piles to leave data quorum. The first error held sets it, and restarts
+        // keep it on the original event, so the total wait is limited.
+        std::optional<TMonotonic> BridgeFailoverWaitDeadline;
 
         // Admission hint deciding whether the write this request performs -- the put itself, or the
         // restore a MustRestoreFirst read triggers -- is still accepted when the group is low on

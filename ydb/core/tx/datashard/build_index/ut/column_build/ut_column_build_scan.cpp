@@ -1526,8 +1526,17 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
     Y_UNIT_TEST(GeneratedHiddenAddRequiresNewUnownedColumn) {
         TColumnBuildScanTest test(1);
         const auto txId = test.BuildId + 1;
-        auto invalid = test.MakeHiddenAddTx(10);
+        const auto initialVersion = test.Table()->GetTableSchemaVersion();
+        constexpr ui32 columnId = 10;
+        auto invalid = test.MakeHiddenAddTx(columnId);
         auto* target = invalid.MutableAlterTable()->MutableColumns(0);
+        target->ClearIsBuildInProgress();
+        test.ExpectSchemeChanged(txId, invalid);
+        target->SetIsBuildInProgress(false);
+        test.ExpectSchemeChanged(txId, invalid);
+        target->SetIsBuildInProgress(true);
+        target->SetBuildIndexId(0);
+        test.ExpectSchemeChanged(txId, invalid);
         target->SetBuildIndexId(test.BuildId + 1);
         test.ExpectSchemeChanged(txId, invalid);
         target->ClearBuildIndexId();
@@ -1537,16 +1546,43 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         target->SetId(NDataShard::GetAllTags(*test.Table()).at("value"));
         target->SetName("value");
         test.ExpectSchemeChanged(txId, invalid);
-        invalid = test.MakeHiddenAddTx(10);
+        invalid = test.MakeHiddenAddTx(columnId);
         invalid.MutableAlterTable()->AddKeyColumnIds(NDataShard::GetAllTags(*test.Table()).at("key"));
-        invalid.MutableAlterTable()->AddKeyColumnIds(10);
+        invalid.MutableAlterTable()->AddKeyColumnIds(columnId);
         test.ExpectSchemeChanged(txId, invalid);
+        UNIT_ASSERT_VALUES_EQUAL(test.Table()->GetTableSchemaVersion(), initialVersion);
+        UNIT_ASSERT(!test.Table()->Columns.contains(columnId));
+    }
+
+    Y_UNIT_TEST(GeneratedVisibleColumnAcceptsExpressionRefresh) {
+        TColumnBuildScanTest test(1);
+        const auto txId = test.BuildId + 1;
+        constexpr ui32 columnId = 10;
+        // An older schema may omit the expression for a visible STORED column.
+        auto add = test.MakeAlterTx();
+        AddUint32Column(add, columnId, "generated");
+        test.ExecuteSchemeTx(txId, add);
+
+        auto refresh = test.MakeHiddenAddTx(columnId);
+        refresh.MutableAlterTable()->MutableColumns(0)->ClearIsBuildInProgress();
+        auto split = refresh;
+        AddUint32Column(split, columnId, "generated").SetIsBuildInProgress(true);
+        test.ExpectSchemeChanged(txId + 1, split);
+        split.MutableAlterTable()->MutableColumns()->SwapElements(0, 1);
+        test.ExpectSchemeChanged(txId + 1, split);
+
+        test.ExecuteSchemeTx(txId + 1, refresh);
+        const auto table = test.Table();
+        const auto& column = table->Columns.at(columnId);
+        UNIT_ASSERT(column.IsStoredGenerated && !column.IsBuildInProgress);
+        UNIT_ASSERT_VALUES_EQUAL(column.BuildIndexId, 0u);
     }
 
     Y_UNIT_TEST(PreparedHiddenAddKeepsTargetAfterRestart) {
-        TColumnBuildScanTest test(1);
+        TColumnBuildScanTest test(TShardedTableOptions(), {}, {}, /*buildId=*/0);
         const auto txId = test.BuildId + 1;
-        auto tx = test.MakeHiddenAddTx(10);
+        constexpr ui32 columnId = 10;
+        auto tx = test.MakeHiddenAddTx(columnId);
         const auto prepared = test.PrepareSchemeTx(txId, tx);
         test.RestartShard();
         test.ExpectSchemeChanged(txId, test.MakeAlterTx());
@@ -1560,15 +1596,20 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         test.WaitSchemeTx(txId);
         test.RestartShard();
         const auto table = test.Table();
-        const auto& added = table->Columns.at(10);
+        const auto& added = table->Columns.at(columnId);
         UNIT_ASSERT(added.IsStoredGenerated && added.IsBuildInProgress);
         UNIT_ASSERT_VALUES_EQUAL(added.BuildIndexId, 0u);
         NKikimrSchemeOp::TTableDescription schema;
         table->GetSchema(schema);
-        const auto* saved = FindIfPtr(schema.GetColumns(), [](const auto& col) { return col.GetId() == 10; });
+        const auto* saved = FindIfPtr(schema.GetColumns(), [](const auto& col) { return col.GetId() == columnId; });
         UNIT_ASSERT(saved);
         UNIT_ASSERT_VALUES_EQUAL(saved->GetDefaultFromExpression().SerializeAsString(),
             tx.GetAlterTable().GetColumns(0).GetDefaultFromExpression().SerializeAsString());
+
+        test.ExecuteSchemeTx(txId + 1, test.MakeBuildTx(/*finalize=*/false, columnId));
+        const auto claimed = test.Table();
+        UNIT_ASSERT(claimed->Columns.at(columnId).IsStoredGenerated);
+        UNIT_ASSERT(claimed->Columns.at(columnId).MatchesActiveBuild(test.BuildId));
     }
 
     Y_UNIT_TEST_TWIN(AlterCannotBypassGeneratedOwnership, SplitTarget) {

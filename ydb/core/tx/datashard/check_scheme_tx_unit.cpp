@@ -921,8 +921,10 @@ bool TCheckSchemeTxUnit::IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchem
                 || alter.GetTableSchemaVersion() != table->GetTableSchemaVersion() + 1);
     }) || AnyOf(alter.GetColumns(), [&](const auto& col) {
         const auto* column = current(col.GetId());
+        // A visible column can receive STORED expression metadata in an ordinary ALTER.
+        const bool addsColumn = table && !column;
         return AltersStoredColumnBuild(column, col) || HasGeneratedBuildOwner(col.GetBuildIndexId())
-            || (SetsStoredExpression(col) && buildingColumns.contains(col.GetId()));
+            || (SetsStoredExpression(col) && (addsColumn || buildingColumns.contains(col.GetId())));
     }) || AnyOf(alter.GetKeyColumnIds(), [&](ui32 id) {
         const auto* column = current(id);
         return column && column->IsBuildingStoredColumn();
@@ -970,8 +972,10 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuild(TActiveTransaction* activeTx) {
             if (!col.GetId() || !col.GetTypeId() || col.GetName().empty() || !targets.insert(col.GetId()).second) {
                 return reject("Invalid column in generated column ALTER");
             }
-            if (AltersStoredColumnBuild(column, col) && (column || col.HasBuildIndexId())) {
-                return reject("ALTER may only add a new unowned STORED column");
+            if ((column && AltersStoredColumnBuild(column, col))
+                || (!column && SetsStoredExpression(col) && (!col.GetIsBuildInProgress() || col.HasBuildIndexId())))
+            {
+                return reject("ALTER may only add a new hidden, unowned STORED column");
             }
             if (HasGeneratedBuildOwner(col.GetBuildIndexId())) {
                 return reject("ALTER cannot assign the owner of an active STORED column build");

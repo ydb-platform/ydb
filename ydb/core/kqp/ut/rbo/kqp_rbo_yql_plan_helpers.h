@@ -166,9 +166,8 @@ inline NJson::TJsonValue GetSimplifiedPlan(const TString& plan) {
 inline NKikimrConfig::TAppConfig CreateExplainPlanTestAppConfig(bool inlineJoinFiltersAfterCBO = false) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    DisableDetailedRboFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
     appConfig.MutableTableServiceConfig()->SetEnableInlineJoinFiltersAfterCBO(inlineJoinFiltersAfterCBO);
     return appConfig;
 }

@@ -68,6 +68,14 @@ private:
     std::shared_ptr<TState> State_;
 };
 
+// Each detailed policy also enables a legacy retry. Disable them when a test
+// needs to control fallback solely through EnableFallbackToYqlOptimizer.
+inline void DisableDetailedRboFallbacks(NKikimrConfig::TTableServiceConfig& config) {
+    config.SetEnableFallbackOnDML(false);
+    config.SetEnableFallbackOnMultipleStatements(false);
+    config.SetEnableFallbackOnRowTables(false);
+}
+
 struct TKikimrSettings: public TTestFeatureFlagsHolder<TKikimrSettings> {
 private:
     void InitDefaultConfig() {

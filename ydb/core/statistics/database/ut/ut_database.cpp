@@ -20,6 +20,8 @@ Y_UNIT_TEST_SUITE(StatisticsSaveLoad) {
             tableService->SetEnableNewRBO(EnableNewRbo);
             tableService->SetEnableFallbackToYqlOptimizer(false);
             tableService->SetEnableFallbackOnDML(false);
+            tableService->SetEnableFallbackOnMultipleStatements(false);
+            tableService->SetEnableFallbackOnRowTables(false);
         });
         auto& runtime = *env.GetServer().GetRuntime();
         CreateDatabase(env, "Database");

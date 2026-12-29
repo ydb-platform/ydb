@@ -23,7 +23,7 @@ For `<table_name>`, specify the table name or its full path, for example `/Root/
 
 ## Limitations
 
-* A column-oriented table must be writable and must not belong to a column store. `TRUNCATE TABLE` currently does not support column-oriented tables configured to [evict data to external storage](create_table/with.md#time-to-live).
+* `TRUNCATE TABLE` is not supported for read-only copies of column-oriented tables.
 * The operation cannot be interrupted or canceled after it has started.
 * The operation cannot be performed if the table has:
     - an [asynchronous secondary index](../../../concepts/query_execution/secondary_indexes.md#async),

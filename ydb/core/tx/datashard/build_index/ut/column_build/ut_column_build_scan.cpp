@@ -1303,6 +1303,31 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         CheckRejectedWhileCommitting(test, txId, test.MakeAlterTx(), txId, [&] { return test.MakeAlterTx(); });
     }
 
+    Y_UNIT_TEST(CompletedAlterRejectsIdReuseUntilAcknowledged) {
+        TColumnBuildScanTest test;
+        const auto txId = test.BuildId + 1;
+        TBlockEvents<TEvDataShard::TEvSchemaChangedResult> acks(test.Runtime, [&](const auto& event) {
+            return event->Get()->Record.GetTxId() == txId;
+        });
+        test.ExecuteSchemeTx(txId, test.MakeAlterTx());
+        test.Runtime.WaitFor("ALTER acknowledgement in flight", [&] { return !acks.empty(); }, TDuration::Seconds(10));
+
+        auto& shard = test.FirstShard();
+        const auto checkAwaitingAck = [&] {
+            const auto* completed = shard.FindSchemaTx(txId);
+            UNIT_ASSERT(completed && completed->Done && completed->IsAlter());
+            UNIT_ASSERT_VALUES_EQUAL(shard.TxInFly(), 0u);
+        };
+        checkAwaitingAck();
+        const auto nextAlter = test.MakeAlterTx();
+        test.ExpectSchemeChanged(txId, nextAlter);
+        checkAwaitingAck();
+
+        acks.Stop().Unblock();
+        test.Runtime.WaitFor("ALTER acknowledged by SchemeShard", [&] { return !shard.FindSchemaTx(txId); }, TDuration::Seconds(10));
+        test.PrepareSchemeTx(txId, nextAlter);
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedBuildRejectsAlterWhileCommitting, Finalize) {
         TGeneratedColumnScanTest test(/*seedRow=*/false, /*preassignBuildId=*/Finalize);
         const auto txId = test.BuildId + 1;

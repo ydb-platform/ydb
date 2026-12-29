@@ -871,6 +871,38 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
     }
 
+    Y_UNIT_TEST(TruncateEvictedData) {
+        auto* storage = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>();
+        storage->Clear();
+        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
+            settings.FeatureFlags.SetEnableTruncateColumnTable(true);
+        }};
+        auto& controller = tieringHelper.GetCsController();
+        controller->SetOverrideMaxReadStaleness(TDuration::Seconds(1));
+        controller->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        auto& testHelper = tieringHelper.GetTestHelper();
+        const TString tablePath = "/Root/olapTable";
+        tieringHelper.SetTablePath(tablePath);
+        tieringHelper.GetOlapHelper().CreateTestOlapStandaloneTable("olapTable", 1);
+        testHelper.CreateTier(DEFAULT_TIER_NAME);
+        WriteTestData(testHelper.GetKikimr(), tablePath, 0, 3600000000, 1000);
+        testHelper.SetTiering(tablePath, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
+        controller->WaitActualization(TDuration::Seconds(5), true);
+        tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
+        UNIT_ASSERT_GT(storage->GetBucket("olap-tier1").GetSize(), 0);
+
+        const auto result = testHelper.GetSession().ExecuteSchemeQuery("TRUNCATE TABLE `" + tablePath + "`;").GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        auto client = testHelper.GetKikimr().GetTableClient();
+        const auto rows = ExecuteScanQuery(client, "SELECT COUNT(*) AS cnt FROM `" + tablePath + "`;");
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("cnt")), 0);
+        controller->WaitCondition(TDuration::Seconds(60), [storage]() {
+            return storage->GetBucket("olap-tier1").GetSize() == 0;
+        });
+    }
+
     Y_UNIT_TEST(TieringGC) {
         Singleton<NKikimr::NWrappers::NExternalStorage::TFakeExternalStorage>()->Clear();
         TTieringTestHelper tieringHelper;

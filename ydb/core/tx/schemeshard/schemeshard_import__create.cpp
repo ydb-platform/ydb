@@ -2032,7 +2032,7 @@ private:
                 return CancelAndPersist(db, importInfo, msg.ItemIdx,
                     "KQP column expression validation timed out", "cannot get scheme");
             }
-            item.ValidatedColumns = std::move(*msg.ValidatedColumns);
+            item.ValidatedColumns = std::move(msg.ValidatedColumns);
         }
 
         if (IsCreatedByQuery(item)) {

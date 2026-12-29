@@ -13939,6 +13939,22 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
         }
     )";
 
+    void CheckExpressionColumn(const NKikimrSchemeOp::TTableDescription& table, TStringBuf name,
+            TStringBuf text, bool stored, bool writable) {
+        const auto* column = FindIfPtr(table.GetColumns(), [&](const auto& c) {
+            return c.GetName() == name;
+        });
+        UNIT_ASSERT_C(column && column->HasDefaultFromExpression(), name);
+        const auto& expression = column->GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), text);
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetStored(), stored);
+        UNIT_ASSERT_VALUES_EQUAL(expression.GetWritable(), writable);
+        UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), writable ? 0 : 1);
+        if (!writable) {
+            UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
+        }
+    }
+
     template <bool IsFs = false>
     struct TExpressionImportEnv {
         TTestBasicRuntime Runtime;
@@ -13989,23 +14005,9 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             const auto desc = DescribePath(Runtime, "/MyRoot/Table", true, true);
             TestDescribeResult(desc, {NLs::PathExist});
             const auto& path = desc.GetPathDescription();
-            auto checkColumn = [&](TStringBuf name, TStringBuf text, bool stored, bool writable) {
-                const auto* column = FindIfPtr(path.GetTable().GetColumns(), [&](const auto& c) {
-                    return c.GetName() == name;
-                });
-                UNIT_ASSERT_C(column && column->HasDefaultFromExpression(), name);
-                const auto& expression = column->GetDefaultFromExpression();
-                UNIT_ASSERT_VALUES_EQUAL(expression.GetExprText(), text);
-                UNIT_ASSERT_VALUES_EQUAL(expression.GetStored(), stored);
-                UNIT_ASSERT_VALUES_EQUAL(expression.GetWritable(), writable);
-                UNIT_ASSERT_VALUES_EQUAL(expression.DependencyColumnNamesSize(), writable ? 0 : 1);
-                if (!writable) {
-                    UNIT_ASSERT_VALUES_EQUAL(expression.GetDependencyColumnNames(0), "key");
-                }
-            };
-            checkColumn("stored", "key", true, false);
-            checkColumn("virtual", "key", false, false);
-            checkColumn("writable", "'fallback'u", true, true);
+            CheckExpressionColumn(path.GetTable(), "stored", "key", true, false);
+            CheckExpressionColumn(path.GetTable(), "virtual", "key", false, false);
+            CheckExpressionColumn(path.GetTable(), "writable", "'fallback'u", true, true);
 
             const auto shard = path.GetTablePartitions(0).GetDatashardId();
             const auto rows = ReadTable(Runtime, shard, "Table", {"key"}, {"key", "stored", "writable"});
@@ -14559,9 +14561,13 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
                 default_from_expression { expression: "'fallback'u" }
             }
         )pb");
+        auto& flags = t.Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableGeneratedStored(false);
+        flags.SetEnableGeneratedVirtual(false);
         t.Start();
         t.Finish();
         const auto table = DescribePath(t.Runtime, "/MyRoot/Table", true, true);
+        CheckExpressionColumn(table.GetPathDescription().GetTable(), "writable", "'fallback'u", true, true);
         const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
         NKqp::CompareYson(R"([[[[[["a1"];["archivedStored"];["archivedDefault"]]];%false]]])",
             ReadTable(t.Runtime, shard, "Table", {"key"}, {"key", "value", "writable"}));

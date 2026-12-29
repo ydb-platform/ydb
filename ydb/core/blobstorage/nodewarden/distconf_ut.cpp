@@ -5383,6 +5383,60 @@ selector_config: []
         return config;
     }
 
+    Y_UNIT_TEST(RejoinReRunDuringNotSynchronized2) {
+        using TKeeper = NStorage::TDistributedConfigKeeper;
+        using TCluster = NKikimrBridge::TClusterState;
+        using TGroup = NKikimrBridge::TGroupState;
+        auto config = MakeBridgeStorageConfig();
+        auto *cluster = config.MutableClusterState();
+        cluster->SetGeneration(7);
+        cluster->SetPerPileState(1, TCluster::NOT_SYNCHRONIZED_2);
+        auto *details = config.MutableClusterStateDetails();
+        auto *old = details->AddPileSyncState();
+        TBridgePileId::FromPileIndex(1).CopyToProto(old, &NKikimrBridge::TClusterStateDetails::TPileSyncState::SetBridgePileId);
+        old->SetBecameUnsyncedGeneration(5);
+        old->SetUnsyncedBSC(false);
+
+        // BSC has already finished, but the last static update is outstanding.
+        auto *ss = config.MutableBlobStorageConfig()->MutableServiceSet();
+        auto *donor = ss->AddVDisks();
+        donor->CopyFrom(ss->GetVDisks(0));
+        donor->MutableVDiskID()->SetGroupGeneration(0);
+        donor->MutableVDiskLocation()->SetVDiskSlotID(3);
+        donor->MutableDonorMode();
+        auto *reference = ss->MutableVDisks(0)->AddDonors();
+        reference->MutableVDiskId()->CopyFrom(donor->GetVDiskID());
+        reference->MutableVDiskLocation()->CopyFrom(donor->GetVDiskLocation());
+        UNIT_ASSERT(!NStorage::ValidateConfig(config));
+        auto *proxy = ss->MutableGroups(0);
+        auto *group = proxy->MutableBridgeGroupState();
+        group->MutablePile(1)->SetStage(TGroup::WRITE_KEEP);
+        auto next = *cluster;
+        next.SetGeneration(8);
+        next.SetPerPileState(1, TCluster::NOT_SYNCHRONIZED_1);
+        TKeeper::ApplyValidatedBridgeState(config, next);
+        UNIT_ASSERT_VALUES_EQUAL(details->PileSyncStateSize(), 1);
+        UNIT_ASSERT(details->GetPileSyncState(0).GetUnsyncedBSC());
+        UNIT_ASSERT_VALUES_EQUAL(details->GetPileSyncState(0).GetBecameUnsyncedGeneration(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(proxy->GetGroupGeneration(), 2);
+        UNIT_ASSERT(group->GetPile(0).GetStage() == TGroup::SYNCED);
+        UNIT_ASSERT(group->GetPile(1).GetStage() == TGroup::BLOCKS);
+        UNIT_ASSERT_VALUES_EQUAL(ss->GetVDisks(0).GetVDiskID().GetGroupGeneration(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(donor->GetVDiskID().GetGroupGeneration(), 0);
+        UNIT_ASSERT(!NStorage::ValidateConfig(config));
+
+        // Even with all parts reported synced, only the second phase can finish the rejoin.
+        details->MutablePileSyncState(0)->SetUnsyncedBSC(false);
+        group->MutablePile(1)->SetStage(TGroup::SYNCED);
+        UNIT_ASSERT(!TKeeper::CheckSynchronizedPiles(&config));
+        UNIT_ASSERT(cluster->GetPerPileState(1) == TCluster::NOT_SYNCHRONIZED_1);
+        UNIT_ASSERT_VALUES_EQUAL(details->PileSyncStateSize(), 1);
+        cluster->SetPerPileState(1, TCluster::NOT_SYNCHRONIZED_2);
+        UNIT_ASSERT(!TKeeper::CheckSynchronizedPiles(&config));
+        UNIT_ASSERT(cluster->GetPerPileState(1) == TCluster::SYNCHRONIZED);
+        UNIT_ASSERT_VALUES_EQUAL(details->PileSyncStateSize(), 0);
+    }
+
     Y_UNIT_TEST(BridgeRecoveryAdoptsPossiblyChosenCommittedConfig) {
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();

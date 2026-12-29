@@ -611,7 +611,9 @@ namespace NKikimr::NStorage {
         void CheckForConfigUpdate();
 
         std::optional<TString> TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config);
-        std::optional<TString> CheckSynchronizedPiles(NKikimrBlobStorage::TStorageConfig *config);
+        static void ApplyValidatedBridgeState(NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBridge::TClusterState& newClusterState);
+        static std::optional<TString> CheckSynchronizedPiles(NKikimrBlobStorage::TStorageConfig *config);
         std::optional<TString> UpdateClusterStateGeneration(NKikimrBlobStorage::TStorageConfig *config);
         std::optional<TString> TrimHistoryEntries(NKikimrBlobStorage::TStorageConfig *config);
         std::optional<TString> ExtractStateStorageConfig(NKikimrBlobStorage::TStorageConfig *config);

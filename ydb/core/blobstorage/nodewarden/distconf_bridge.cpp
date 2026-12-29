@@ -93,8 +93,11 @@ namespace NKikimr::NStorage {
                     return true;
                 };
 
-                if (!state->GetUnsyncedBSC() && checkIfStaticGroupsSynced()) {
-                    // fully synced, can switch to SYNCHRONIZED
+                // A waiting pile may still have completion reports from its previous synchronization.
+                if (bridgePileId.GetPileIndex() < config->GetClusterState().PerPileStateSize() &&
+                        config->GetClusterState().GetPerPileState(bridgePileId.GetPileIndex()) ==
+                        NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2 &&
+                        !state->GetUnsyncedBSC() && checkIfStaticGroupsSynced()) {
                     pileSyncState->DeleteSubrange(stateIndex--, 1);
                     config->MutableClusterState()->SetPerPileState(bridgePileId.GetPileIndex(),
                         NKikimrBridge::TClusterState::SYNCHRONIZED);

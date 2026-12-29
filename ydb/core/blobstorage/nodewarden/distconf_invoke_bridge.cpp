@@ -80,6 +80,12 @@ namespace NKikimr::NStorage {
         }
 
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
+        TDistributedConfigKeeper::ApplyValidatedBridgeState(config, newClusterState);
+        StartProposition(&config, /*mindPrev=*/ false);
+    }
+
+    void TDistributedConfigKeeper::ApplyValidatedBridgeState(NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBridge::TClusterState& newClusterState) {
         auto *clusterState = config.MutableClusterState();
         size_t changedPileIndex = Max<size_t>();
         for (size_t i = 0; i < clusterState->PerPileStateSize(); ++i) {
@@ -88,23 +94,29 @@ namespace NKikimr::NStorage {
                 changedPileIndex = i;
             }
         }
+        const bool restartingSync = changedPileIndex != Max<size_t>() &&
+            clusterState->GetPerPileState(changedPileIndex) == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2;
         clusterState->CopyFrom(newClusterState);
 
         if (changedPileIndex != Max<size_t>()) {
             auto *details = config.MutableClusterStateDetails();
 
             switch (clusterState->GetPerPileState(changedPileIndex)) {
+                case NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1:
+                    if (!restartingSync) {
+                        break;
+                    }
+                    // Writers skip the pile again. Invalidate both the BSC report and already synced static parts.
+                    [[fallthrough]];
                 case NKikimrBridge::TClusterState::DISCONNECTED:
                 case NKikimrBridge::TClusterState::SUSPENDED:
-                    // this pile is not disconnected, there is no reason to synchronize it anymore
-                    for (size_t i = 0; i < details->PileSyncStateSize(); ++i) {
-                        const auto& item = details->GetPileSyncState(i);
+                    // Drop all previous attempts for this pile, including duplicates left by older versions.
+                    for (size_t i = details->PileSyncStateSize(); i > 0; --i) {
+                        const auto& item = details->GetPileSyncState(i - 1);
                         const auto bridgePileId = TBridgePileId::FromProto(&item, &std::decay_t<decltype(item)>::GetBridgePileId);
-                        if (bridgePileId.GetPileIndex() != changedPileIndex) {
-                            break;
+                        if (bridgePileId.GetPileIndex() == changedPileIndex) {
+                            details->MutablePileSyncState()->DeleteSubrange(i - 1, 1);
                         }
-                        details->MutablePileSyncState()->DeleteSubrange(i, 1);
-                        break;
                     }
                     {
                         // mark pile unsynced
@@ -142,6 +154,9 @@ namespace NKikimr::NStorage {
                             }
                         }
                         for (auto& vdisk : *ss->MutableVDisks()) {
+                            if (vdisk.HasDonorMode() || vdisk.GetEntityStatus() == NKikimrBlobStorage::EEntityStatus::DESTROY) {
+                                continue;
+                            }
                             auto vdiskId = VDiskIDFromVDiskID(vdisk.GetVDiskID());
                             if (!changedGroupIds.contains(vdiskId.GroupID)) {
                                 continue;
@@ -154,9 +169,6 @@ namespace NKikimr::NStorage {
                     }
                     break;
 
-                case NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1:
-                    break;
-
                 case NKikimrBridge::TClusterState::SYNCHRONIZED:
                 case NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2:
                     Y_ABORT("invalid transition");
@@ -166,8 +178,6 @@ namespace NKikimr::NStorage {
                     Y_ABORT();
             }
         }
-
-        StartProposition(&config, /*mindPrev=*/ false);
     }
 
     void TInvokeRequestHandlerActor::NotifyBridgeSyncFinished(const TQuery::TNotifyBridgeSyncFinished& cmd) {
@@ -261,6 +271,9 @@ namespace NKikimr::NStorage {
 
         // update vdisk generations
         for (auto& vdisk : *ss->MutableVDisks()) {
+            if (vdisk.HasDonorMode() || vdisk.GetEntityStatus() == NKikimrBlobStorage::EEntityStatus::DESTROY) {
+                continue;
+            }
             auto vdiskId = VDiskIDFromVDiskID(vdisk.GetVDiskID());
             if (const auto it = referencedGroups.find(vdiskId.GroupID); it != referencedGroups.end()) {
                 vdiskId.GroupGeneration = it->second;

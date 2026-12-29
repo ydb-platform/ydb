@@ -93,7 +93,8 @@ public:
                 if (!--self->NumPendingBridgeSyncFinishedResponses) {
                     Y_ABORT_UNLESS(self->CheckingUnsyncedBridgePiles);
                     self->CheckingUnsyncedBridgePiles = false;
-                    if (self->NotifyBridgeSyncFinishedErrors) {
+                    // A successful reply may belong to the previous rejoin.
+                    if (self->NotifyBridgeSyncFinishedErrors || self->RecheckUnsyncedBridgePiles) {
                         self->CheckUnsyncedBridgePiles();
                     }
                 }
@@ -304,6 +305,13 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             } else if (group->Generation < generation) { // NodeWarden has newer state of group?
                 Y_DEBUG_ABORT();
             } else if (group->BridgeGroupInfo && group->BridgeGroupInfo->HasBridgeGroupState()) {
+                // Reports from a previous assignment must not reinstate it during phase one.
+                const auto *target = FindGroup(targetGroupId);
+                if (!target || !target->BridgePileId || !BridgeInfo ||
+                        BridgeInfo->GetPile(target->BridgePileId)->State != NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2) {
+                    updateNodeWarden = true;
+                    continue;
+                }
                 correct = true;
                 bridgeGroupInfo.CopyFrom(*group->BridgeGroupInfo);
             } else { // not a bridged group
@@ -801,7 +809,8 @@ void TBlobStorageController::RenderBridge(IOutputStream& out) {
     }
 }
 
-void TBlobStorageController::ApplyStaticGroupUpdateForSyncers(std::map<TGroupId, TStaticGroupInfo>& prevStaticGroups) {
+void TBlobStorageController::ApplyGroupUpdateForSyncers(std::map<TGroupId, TStaticGroupInfo>& prevStaticGroups,
+        THashSet<TNodeId> nodesToUpdate) {
     // make a list of all currently unsynced groups
     THashSet<TGroupId> targetGroupsToDelete;
     for (const auto& [groupId, group] : prevStaticGroups) {
@@ -809,24 +818,28 @@ void TBlobStorageController::ApplyStaticGroupUpdateForSyncers(std::map<TGroupId,
             const auto& bridgeGroupState = group.Info->Group->GetBridgeGroupState();
             for (const auto& pile : bridgeGroupState.GetPile()) {
                 const auto targetGroupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
-                if (pile.GetStage() != NKikimrBridge::TGroupState::SYNCED) {
-                    Y_ABORT_UNLESS(TargetGroupToSyncerState.contains(targetGroupId));
+                if (TargetGroupToSyncerState.contains(targetGroupId)) {
+                    Y_ABORT_UNLESS(pile.GetStage() != NKikimrBridge::TGroupState::SYNCED);
                     const bool inserted = targetGroupsToDelete.insert(targetGroupId).second;
                     Y_ABORT_UNLESS(inserted);
-                } else {
-                    Y_ABORT_UNLESS(!TargetGroupToSyncerState.contains(targetGroupId));
                 }
             }
         }
     }
 
     // process fresh group list
-    THashSet<TNodeId> nodesToUpdate;
     for (const auto& group : StorageConfig->GetBlobStorageConfig().GetServiceSet().GetGroups()) {
         if (group.HasBridgeGroupState()) {
             const auto groupId = TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID);
             const auto& bridgeGroupState = group.GetBridgeGroupState();
-            for (const auto& pile : bridgeGroupState.GetPile()) {
+            for (size_t i = 0; i < bridgeGroupState.PileSize(); ++i) {
+                // Writers skip this pile in phase one. Revoke its previous assignment and reject
+                // late reports until a new syncer can start from BLOCKS in phase two.
+                const auto& cluster = StorageConfig->GetClusterState();
+                if (i >= cluster.PerPileStateSize() || cluster.GetPerPileState(i) != NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2) {
+                    continue;
+                }
+                const auto& pile = bridgeGroupState.GetPile(i);
                 if (pile.GetStage() != NKikimrBridge::TGroupState::SYNCED) {
                     const auto targetGroupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
                     const auto [it, inserted] = TargetGroupToSyncerState.try_emplace(targetGroupId, groupId,
@@ -841,6 +854,10 @@ void TBlobStorageController::ApplyStaticGroupUpdateForSyncers(std::map<TGroupId,
                         const auto curIt = StaticGroups.find(it->second.BridgeProxyGroupId);
                         if (prevIt != prevStaticGroups.end() && curIt != StaticGroups.end() &&
                                 prevIt->second.Info->GroupGeneration < curIt->second.Info->GroupGeneration) {
+                            // The old stage update no longer applies, even if its reply is still in flight.
+                            if (std::exchange(it->second.InCommit, false) && !it->second.NodeIds) {
+                                SyncersRequiringAction.PushBack(&it->second);
+                            }
                             // bridge proxy group generation has changed and hence we have to issue new command with
                             // the relevant generation
                             for (TNodeId nodeId : it->second.NodeIds | std::views::keys) {
@@ -866,6 +883,7 @@ void TBlobStorageController::ApplyStaticGroupUpdateForSyncers(std::map<TGroupId,
         for (TNodeId nodeId : syncerState.NodeIds | std::views::keys) {
             const size_t n = NodeToSyncerState.erase({nodeId, &syncerState});
             Y_ABORT_UNLESS(n == 1);
+            nodesToUpdate.insert(nodeId);
         }
         TargetGroupToSyncerState.erase(it);
     }

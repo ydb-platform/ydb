@@ -382,6 +382,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
 
     // if bridge info has changed, then add any dynamic groups to sys view changed list
     THashSet<TGroupId> groupsToCheck;
+    THashSet<TNodeId> nodesToUpdate;
     if (BridgeInfo) {
         bool changed = false;
         if (!prevBridgeInfo) {
@@ -398,6 +399,25 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         if (changed) {
             for (const auto& [groupId, group] : GroupMap) {
                 SysViewChangedGroups.insert(groupId);
+                // Revoke dynamic assignments before a registration or another syncer's
+                // update can serialize them with a new generation during phase one.
+                if (!group->BridgePileId || BridgeInfo->GetPile(group->BridgePileId)->State ==
+                        NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2) {
+                    continue;
+                }
+                const auto it = TargetGroupToSyncerState.find(groupId);
+                if (it != TargetGroupToSyncerState.end() && it->second.NodeIds) {
+                    auto& syncer = it->second;
+                    for (const auto& [nodeId, info] : syncer.NodeIds) {
+                        const size_t erased = NodeToSyncerState.erase({nodeId, &syncer});
+                        Y_ABORT_UNLESS(erased == 1);
+                        nodesToUpdate.insert(nodeId);
+                    }
+                    syncer.NodeIds.clear();
+                    if (!syncer.InCommit) {
+                        SyncersRequiringAction.PushBack(&syncer);
+                    }
+                }
             }
             for (const auto& [groupId, iter] : GroupToWaitingSelectGroupsItem) {
                 groupsToCheck.insert(groupId);
@@ -434,7 +454,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         ApplyStorageConfig();
     }
 
-    ApplyStaticGroupUpdateForSyncers(prevStaticGroups);
+    ApplyGroupUpdateForSyncers(prevStaticGroups, std::move(nodesToUpdate));
     UpdateWaitingGroups(groupsToCheck);
 
     if (Loaded && BridgeInfo && (!prevStorageConfig || prevStorageConfig->GetClusterState().GetGeneration() <
@@ -1433,6 +1453,18 @@ void TBlobStorageController::Handle(NStorage::TEvNodeConfigInvokeOnRootResult::T
         {"response", ev->Get()->Record},
         {"success", success},
         {"retriable", retriable});
+    if (cmd.Request.HasUpdateBridgeGroupInfo()) {
+        const auto& update = cmd.Request.GetUpdateBridgeGroupInfo();
+        const auto groupId = TGroupId::FromProto(&update, &std::decay_t<decltype(update)>::GetGroupId);
+        const auto group = StaticGroups.find(groupId);
+        if (group == StaticGroups.end() || !group->second.Info ||
+                group->second.Info->GroupGeneration != update.GetGroupGeneration()) {
+            // ApplyGroupUpdateForSyncers has retired this commit. Neither a retry nor
+            // its callback may touch a later synchronization of the same target group.
+            InvokeOnRootCommands.erase(it);
+            return;
+        }
+    }
     if (retriable) {
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         ev->Record.CopyFrom(cmd.Request);

@@ -555,23 +555,27 @@ public:
             NKikimrScheme::StatusPathDoesNotExist);
     }
 
-    void DropAfterIncompatibleSwitchover(bool forceDone, bool differentStorage = false) {
+    void ForceDoneWithDifferentStorageLimit() {
+        SeedTable(Destination, "/Root/replica");
+        NYdb::NTopic::TTopicClient client(Destination.GetDriver());
+        const auto result = client.AlterTopic(DestinationFeed,
+            NYdb::NTopic::TAlterTopicSettings().SetRetentionStorageMb(100)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
-        if (differentStorage) {
-            SeedTable(Destination, "/Root/replica");
-            NYdb::NTopic::TTopicClient client(Destination.GetDriver());
-            const auto result = client.AlterTopic(DestinationFeed,
-                NYdb::NTopic::TAlterTopicSettings().SetRetentionStorageMb(100)).GetValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        } else {
-            Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
-            Scheme(Destination, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'KEYS_ONLY');");
-        }
+        CreateSwitchover(Destination, Source.GetEndpoint());
+        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC destination topic storage limit changed");
+        FinishFailedSwitchover(true, sourceFeedId);
+    }
+
+    void DropAfterIncompatibleSwitchover(bool forceDone) {
+        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+        Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
+        Scheme(Destination, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'KEYS_ONLY');");
         const auto feedId = Destination.GetPathId(DestinationFeed);
 
         CreateSwitchover(Destination, Source.GetEndpoint());
-        WaitForState(NKikimrReplication::TReplicationState::kError, differentStorage
-            ? "CDC destination topic storage limit changed" : "CDC destination stream configuration changed");
+        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC destination stream configuration changed");
         FinishFailedSwitchover(forceDone, sourceFeedId);
 
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(DestinationFeed), feedId);
@@ -822,7 +826,7 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
 
     Y_UNIT_TEST(ForceDoneWithDifferentStorageLimit) {
         TLiveCdcMirror test(CdcReplicationFlags(true));
-        test.DropAfterIncompatibleSwitchover(true, true);
+        test.ForceDoneWithDifferentStorageLimit();
     }
 
     Y_UNIT_TEST_TWIN(DropAfterSwitchoverWithMissingFeed, ForceDone) {

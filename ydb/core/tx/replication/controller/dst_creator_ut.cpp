@@ -3472,7 +3472,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
         config.SetInitialScan(false);
         auto replication = MakeIntrusive<TReplication>(1, TPathId(1, 2), std::move(config), "/Root");
-        TTargetCdcTopic target(replication.Get(), 2, TTargetCdcTopic::MakeConfig("/Root/src/feed", "/Root/dst/feed", {}));
+        auto targetConfig = TTargetCdcTopic::MakeConfig("/Root/src/feed", "/Root/dst/feed", {});
+        TTargetCdcTopic target(replication.Get(), 2, targetConfig);
 
         NKikimrReplicationController::TCdcTarget prepared;
         prepared.SetInitialCreateTxId(100);

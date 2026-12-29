@@ -125,14 +125,11 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
         // Exponential in the number of joins at worst, so it is a phase.
         TCompileTraceScope scope(trace, TCompileTraceLevels::Phase, "Search join order");
         YQL_PROFILE_SCOPE(TRACE, "CBO");
+        using TClock = std::chrono::steady_clock;
+        const auto start = cboRun ? TClock::now() : TClock::time_point{};
+        joinTree = opt->JoinSearch(joinTree, hints, &cboStats);
         if (cboRun) {
-            const auto startedAt = std::chrono::steady_clock::now();
-            joinTree = opt->JoinSearch(joinTree, hints, &cboStats);
-            const auto finishedAt = std::chrono::steady_clock::now();
-            cboRun->RuntimeNs = static_cast<ui64>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(finishedAt - startedAt).count());
-        } else {
-            joinTree = opt->JoinSearch(joinTree, hints, &cboStats);
+            cboRun->RuntimeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(TClock::now() - start).count();
         }
     }
 

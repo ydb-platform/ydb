@@ -1,4 +1,5 @@
 #include "kqp_opt_join_cost_based.h"
+#include "kqp_opt_join_search_trace.h"
 #include "kqp_opt_join_tree_builder.h"
 #include "kqp_opt_property_solver.h"
 #include "properties/distribution.h"
@@ -389,7 +390,7 @@ public:
         TCBOOptimizerStats* stats = nullptr
     ) override {
         if (SearchTrace) {
-            *SearchTrace = {};
+            SearchTrace->Reset();
         }
         const auto relsCount = joinTree->Labels().size();
         // With shuffle elimination disabled, keep one plan per set. When
@@ -428,8 +429,7 @@ private:
         const TOptimizerHints& hints,
         TCBOOptimizerStats* stats
     ) {
-        auto graph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
-        auto& hypergraph = SearchTrace ? SearchTrace->Retain(std::move(graph)) : graph;
+        auto hypergraph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
         std::optional<TDistributionProperty> distribution;
         if (EnableShuffleElimination) {
             TOrderingStatesAssigner<TNodeSet>(hypergraph, TableAliases).Assign(*OrderingsFSM);
@@ -444,6 +444,7 @@ private:
         // may have no complete plan yet.
         ui64 approxNanosToOptimize = PredictCBOTime(hypergraph);
         if (SearchTrace) {
+            SearchTrace->Capture(hypergraph);
             SearchTrace->Algorithm = algorithm;
             SearchTrace->PredictedTimeNs = approxNanosToOptimize;
         }

@@ -8,6 +8,7 @@
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_join_cut.h"
 #include "kqp_opt_join_cost_based.h"
+#include "kqp_opt_join_search_trace.h"
 #include "kqp_opt_join_tree_builder.h"
 
 #include <memory>
@@ -226,13 +227,20 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypShuffleElimination");
         UNIT_ASSERT(trace.Outcome == EOutcome::Completed);
         UNIT_ASSERT(trace.PredictedTimeNs && *trace.PredictedTimeNs > 0);
-        const auto graph = std::get<TJoinSearchTrace::TGraph<64>>(trace.Hypergraph);
-        UNIT_ASSERT(graph);
-        UNIT_ASSERT_VALUES_EQUAL(graph->GetNodes().size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(graph->GetEdges().size(), 6); // transitive closure and reverse edges
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.front(), "e1");
+        UNIT_ASSERT_VALUES_EQUAL(trace.Edges.size(), 3); // include closure, omit reverse edges
+        for (const auto& edge : trace.Edges) {
+            UNIT_ASSERT_VALUES_EQUAL(edge.Left.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(edge.Right.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(edge.LeftJoinKeys.front().AttributeName, "id");
+        }
 
+        trace.AcceptGraph = [](size_t, size_t edges) { return edges < 3; };
         Enumerate(CreateChain(3, "id"), {}, true, {.ShuffleEliminationJoinNumCutoff = 2}, &trace);
         UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypClassic");
+        UNIT_ASSERT(!trace.GraphText.empty());
+        UNIT_ASSERT(trace.Relations.empty() && trace.Edges.empty());
         UNIT_ASSERT(trace.Outcome == EOutcome::Completed);
 
         auto overBudget = CreateChain(3, "id");
@@ -262,16 +270,18 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypShuffleElimination");
         UNIT_ASSERT(trace.PredictedTimeNs.has_value());
         UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::OverBudget);
-        const auto wideGraph = std::get<TJoinSearchTrace::TGraph<128>>(trace.Hypergraph);
-        UNIT_ASSERT(wideGraph);
-        UNIT_ASSERT_VALUES_EQUAL(wideGraph->GetNodes().size(), 65);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.size(), 65);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Edges.size(), 65 * 64 / 2);
+        UNIT_ASSERT(std::any_of(trace.Edges.begin(), trace.Edges.end(), [](const auto& edge) {
+            return edge.Left.front() == 64 || edge.Right.front() == 64;
+        }));
 
         const auto oversized = std::static_pointer_cast<TJoinOptimizerNode>(CreateChain(193, "id"));
         UNIT_ASSERT(optimizer->JoinSearch(oversized) == oversized);
         UNIT_ASSERT(trace.Algorithm.empty());
         UNIT_ASSERT(!trace.PredictedTimeNs.has_value());
         UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::TooManyRelations);
-        UNIT_ASSERT(!std::get<TJoinSearchTrace::TGraph<64>>(trace.Hypergraph));
+        UNIT_ASSERT(trace.Relations.empty() && trace.Edges.empty() && trace.GraphText.empty());
     }
 
     Y_UNIT_TEST(SimpleChain3NodesTransitiveClosure) {

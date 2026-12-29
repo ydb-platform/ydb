@@ -2,7 +2,6 @@
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_cbo_latency_predictor.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_hypergraph.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_cbo.h>
 #include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace.h>
 
@@ -78,29 +77,7 @@ std::string StripGraphPath(const TString& value) {
     return ToStdString(value.substr(lastSlash + 1));
 }
 
-template <typename TNodeSet>
-std::vector<TString> BuildHypergraphRelationNames(const TJoinHypergraph<TNodeSet>& hypergraph) {
-    const auto& nodes = hypergraph.GetNodes();
-    std::vector<TString> labels;
-    labels.reserve(nodes.size());
-
-    for (size_t nodeId = 0; nodeId < nodes.size(); ++nodeId) {
-        if (nodes[nodeId].RelationOptimizerNode) {
-            const auto nodeLabels = nodes[nodeId].RelationOptimizerNode->Labels();
-            if (!nodeLabels.empty()) {
-                labels.push_back(nodeLabels.front());
-                continue;
-            }
-        }
-
-        labels.emplace_back();
-    }
-
-    return labels;
-}
-
-template <typename TNodeSet>
-std::string BuildHypergraphEdgeNote(const typename TJoinHypergraph<TNodeSet>::TEdge& edge,
+std::string BuildHypergraphEdgeNote(const TJoinSearchTrace::TEdge& edge,
                                     const TInfoUnitRegistry& registry) {
     std::vector<std::string> lines;
     for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
@@ -113,12 +90,11 @@ std::string BuildHypergraphEdgeNote(const typename TJoinHypergraph<TNodeSet>::TE
     return JoinStrings(lines, "\n");
 }
 
-template <typename TNodeSet>
-std::optional<optimizer_trace::Widget> BuildHypergraphWidget(
-    const TJoinHypergraph<TNodeSet>& hypergraph,
+optimizer_trace::Widget BuildHypergraphWidget(
+    const TJoinSearchTrace& search,
     const TCboTargets& targetsByInput, const TInfoUnitRegistry& registry)
 {
-    const auto relationNames = BuildHypergraphRelationNames(hypergraph);
+    const auto& relationNames = search.Relations;
 
     optimizer_trace::HypergraphWidget diagram;
     // Keep relation identity independent of its short display name. A side is a
@@ -133,15 +109,13 @@ std::optional<optimizer_trace::Widget> BuildHypergraphWidget(
         if (!node.targets.empty()) node.primaryTarget = node.targets.front();
     }
 
-    for (const auto& edge : hypergraph.GetEdges()) {
-        if (edge.IsReversed) continue;
+    for (const auto& edge : search.Edges) {
         auto& link = diagram.edges.emplace_back();
         link.id = "hyperedge-" + std::to_string(diagram.edges.size() - 1);
         link.label = ToStdString(ConvertToJoinString(edge.JoinKind));
-        link.text = BuildHypergraphEdgeNote<TNodeSet>(edge, registry);
-        auto addSide = [&](const TNodeSet& members, std::vector<std::string>& side) {
-            for (size_t i = 0; i < diagram.nodes.size(); ++i) {
-                if (!members[i]) continue;
+        link.text = BuildHypergraphEdgeNote(edge, registry);
+        auto addSide = [&](const TVector<size_t>& members, std::vector<std::string>& side) {
+            for (const auto i : members) {
                 side.push_back(diagram.nodes[i].id);
                 AppendUniqueTargets(link.targets, diagram.nodes[i].targets);
             }
@@ -151,7 +125,6 @@ std::optional<optimizer_trace::Widget> BuildHypergraphWidget(
         if (!link.targets.empty()) link.primaryTarget = link.targets.front();
     }
 
-    if (!CanDisplayTraceGraph(diagram.nodes.size(), diagram.edges.size())) return std::nullopt;
     return optimizer_trace::Widget(std::move(diagram));
 }
 
@@ -170,14 +143,14 @@ std::string FormatSearchOutcome(TJoinSearchTrace::EOutcome outcome) {
 optimizer_trace::Widget BuildHypergraphInfo(
     const TJoinSearchTrace& search, const TCboTargets& targets, const TInfoUnitRegistry& registry)
 {
-    return std::visit([&](const auto& graph) -> optimizer_trace::Widget {
-        if (!graph) {
-            return optimizer_trace::Widget(optimizer_trace::WarningWidget{
-                .title = "Join search", .message = FormatSearchOutcome(search.Outcome)});
-        }
-        if (auto widget = BuildHypergraphWidget(*graph, targets, registry)) return std::move(*widget);
-        return optimizer_trace::Widget(optimizer_trace::TextWidget{"Join hypergraph", ToStdString(graph->String()), false});
-    }, search.Hypergraph);
+    if (search.GraphText) {
+        return optimizer_trace::Widget(optimizer_trace::TextWidget{"Join hypergraph", ToStdString(search.GraphText), false});
+    }
+    if (search.Relations.empty()) {
+        return optimizer_trace::Widget(optimizer_trace::WarningWidget{
+            .title = "Join search", .message = FormatSearchOutcome(search.Outcome)});
+    }
+    return BuildHypergraphWidget(search, targets, registry);
 }
 
 template <typename THints>
@@ -483,6 +456,7 @@ std::shared_ptr<TCboRunTrace> AddCboRunTrace(
     if (!tile) return {};
 
     auto run = std::make_shared<TCboRunTrace>();
+    run->Search.AcceptGraph = CanDisplayTraceGraph;
     // Keep this tab first, but build its widgets only once, after search and
     // after the rebuilt plan has supplied the operator targets.
     TraceTab(*tile, "Joins");

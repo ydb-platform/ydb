@@ -2,7 +2,7 @@
 
 #include "../kqp_cbo_trees.h"
 
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_cost_based.h>
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_search_trace.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 
 #include <memory>

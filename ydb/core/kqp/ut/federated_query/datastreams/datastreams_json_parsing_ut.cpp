@@ -44,17 +44,34 @@ public:
                 .RetrySettings(NYdb::NRetry::TRetryOperationSettings().MaxRetries(0)));
     }
 
-    NYdb::NQuery::TExecuteQueryResult ReadStructured(const std::string& message, bool skipJsonErrors = false) {
-        auto asyncResult = StartReading(1, skipJsonErrors, "payload Struct<id: String> NOT NULL", "payload.id AS value");
-        Sleep(TDuration::Seconds(1));
-        WriteTopicMessages(Topic, { message }, 0, /* local */ true);
+    NYdb::NQuery::TExecuteQueryResult WriteWhenReady(
+        NYdb::NQuery::TAsyncExecuteQueryResult asyncResult, const std::vector<std::string>& messages) {
+        // A fresh reader skips messages written before its start timestamp.
+        const auto clients = GetCounters()->GetSubgroup("subsystem", "row_dispatcher")->GetCounter("ClientsCount");
+        NTestUtils::WaitFor(TDuration::Seconds(30), "row dispatcher client or query completion", [&] {
+            return clients->Val() > 0 || asyncResult.IsReady();
+        });
+        if (!asyncResult.IsReady()) {
+            WriteTopicMessages(Topic, messages, 0, /* local */ true);
+        }
         return asyncResult.ExtractValueSync();
     }
 
-    void CheckStructuredError(const std::string& message, const std::string& issue, bool skipJsonErrors = false) {
-        const auto result = ReadStructured(message, skipJsonErrors);
+    NYdb::NQuery::TAsyncExecuteQueryResult StartStructuredReading(bool skipJsonErrors = false) {
+        return StartReading(1, skipJsonErrors, "payload Struct<id: String> NOT NULL", "payload.id AS value");
+    }
+
+    void CheckStructuredError(const std::string& message, const std::string& issue) {
+        const auto result = WriteWhenReady(StartStructuredReading(), { message });
         UNIT_ASSERT(!result.IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), issue);
+    }
+
+    void CheckStructuredParsingDisabled(bool skipJsonErrors) {
+        Init(false);
+        const auto result = StartStructuredReading(skipJsonErrors).ExtractValueSync();
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Structured Json Parsing is disabled");
     }
 
     void CheckMessages(
@@ -63,10 +80,7 @@ public:
         messages.emplace_back(R"({"value":"__end_of_test__"})");
         expected.emplace_back("__end_of_test__");
         Init(structuredParsing);
-        auto asyncResult = StartReading(expected.size(), skipJsonErrors);
-        Sleep(TDuration::Seconds(1));
-        WriteTopicMessages(Topic, messages, 0, /* local */ true);
-        const auto result = asyncResult.ExtractValueSync();
+        const auto result = WriteWhenReady(StartReading(expected.size(), skipJsonErrors), messages);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 1);
         std::vector<std::string> actual;
@@ -83,13 +97,11 @@ public:
 
 Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreamsJsonParsing) {
     Y_UNIT_TEST_F(StructuredParsingDisabled, TJsonParsingFixture) {
-        Init(false);
-        CheckStructuredError(R"({"payload":{"id":"valid"}})", "Structured Json Parsing is disabled");
+        CheckStructuredParsingDisabled(/* skipJsonErrors */ false);
     }
 
     Y_UNIT_TEST_F(StructuredParsingDisabledWithSkipErrors, TJsonParsingFixture) {
-        Init(false);
-        CheckStructuredError(R"({"payload":{"id":"valid"}})", "Structured Json Parsing is disabled", /* skipJsonErrors */ true);
+        CheckStructuredParsingDisabled(/* skipJsonErrors */ true);
     }
 
     Y_UNIT_TEST_F(ScalarWithStructuredParsingDisabled, TJsonParsingFixture) {
@@ -98,7 +110,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreamsJsonParsing) {
 
     Y_UNIT_TEST_F(StructuredParsingEnabled, TJsonParsingFixture) {
         Init();
-        const auto result = ReadStructured(R"({"payload":{"id":"valid"}})");
+        const auto result = WriteWhenReady(StartStructuredReading(), { R"({"payload":{"id":"valid"}})" });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CheckScriptResult(result.GetResultSet(0), 1, 1, [](NYdb::TResultSetParser& row) {
             UNIT_ASSERT_VALUES_EQUAL(row.ColumnParser("value").GetString(), "valid");
@@ -131,11 +143,8 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreamsJsonParsing) {
 
     Y_UNIT_TEST_F(JsonCannotCrossTopicMessageBoundary, TJsonParsingFixture) {
         Init();
-        auto asyncResult = StartReading(1);
-        Sleep(TDuration::Seconds(1));
         // Concatenation is valid JSON, but each topic message is malformed.
-        WriteTopicMessages(Topic, { R"({"value":)", R"("split"})" }, 0, /* local */ true);
-        const auto result = asyncResult.ExtractValueSync();
+        const auto result = WriteWhenReady(StartReading(1), { R"({"value":)", R"("split"})" });
         UNIT_ASSERT(!result.IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Failed to parse json message");
     }

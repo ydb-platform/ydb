@@ -62,6 +62,7 @@ public:
         TString CaFile; // CA certificate file path for verifying client certificates (mTLS)
         bool ClientCertificateRequired = false;
         ui32 MaxRequestsPerSecond = 0;
+        ui64 DetailedMetricsMaxScrapeBytes = 100000000;
         TDuration InactivityTimeout = TDuration::Minutes(2);
         TString AllowOrigin;
         std::vector<TString> CompressContentTypes = {

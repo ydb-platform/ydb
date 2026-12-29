@@ -426,7 +426,7 @@ private:
     ::NMonitoring::TDynamicCounterPtr LabeledGroup;
     std::unordered_map<TString, ::NMonitoring::TDynamicCounterPtr> InternalGroups;
 
-    ::NMonitoring::TDynamicCounterPtr DetailedGroup;
+    TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> DetailedGroup;
     TProcessorDatabaseMetricsAggregatorPtr DetailedAggregator;
 
     using TDbCountersServiceMap = std::unordered_map<NKikimrSysView::EDbCountersService,

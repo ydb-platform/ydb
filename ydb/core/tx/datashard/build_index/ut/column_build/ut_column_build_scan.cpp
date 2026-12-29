@@ -1588,6 +1588,71 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(!restarted.GetBuildIndexScanManager().GetScans().contains(terminal.GetId()));
     }
 
+    Y_UNIT_TEST(DropTableDoesNotReplayGeneratedScanInPreOffline) {
+        TGeneratedColumnScanTest test;
+        auto& runtime = test.Runtime;
+        auto& shard = test.FirstShard();
+        const auto shardActor = shard.SelfId();
+        const auto schemeShard = ResolveTablet(runtime, test.GetTableId().PathId.OwnerId);
+        TBlockEvents<TUpload> uploads(runtime, [](const auto& event) {
+            return event->Get()->Record.HasFillIfUnset();
+        });
+        test.SendScan(test.MakeScan(), runtime.AllocateEdgeActor());
+        runtime.WaitFor("generated upload in flight", [&] { return !uploads.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT(shard.GetScanManager().Find(test.BuildId));
+        UNIT_ASSERT(shard.GetBuildIndexScanManager().GetScans().contains(test.BuildId));
+
+        // The fixture installs the build on DataShard without taking a SchemeShard path lock.
+        // Keep the scan's abort in flight and hold DROP's acknowledgement across reboot.
+        TBlockEvents<TScanProgress> cancelled(runtime, [&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return event->GetRecipientRewrite() == shardActor && record.GetId() == test.BuildId
+                && record.GetStatus() == NKikimrIndexBuilder::ABORTED;
+        });
+        TBlockEvents<TEvDataShard::TEvSchemaChangedResult> acks(runtime);
+        const auto dropId = AsyncDropTable(test.Server, runtime.AllocateEdgeActor(), "/Root", "Table");
+        runtime.WaitFor("DROP committed and scan cancelled", [&] { return !acks.empty() && !cancelled.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(acks.front()->Get()->Record.GetTxId(), dropId);
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetState(), ui32(NDataShard::TShardState::PreOffline));
+        const bool active = shard.GetScanManager().Find(test.BuildId) != nullptr;
+        const bool tracked = shard.GetBuildIndexScanManager().GetScans().contains(test.BuildId);
+
+        acks.clear();
+        TBlockEvents<TScanProgress> reports(runtime, [&](const auto& event) {
+            return event->GetRecipientRewrite() == schemeShard && event->Get()->Record.GetId() == test.BuildId;
+        });
+        test.RestartShard();
+        auto& restored = test.FirstShard();
+        runtime.WaitFor("DROP acknowledged again", [&] { return !acks.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(acks.front()->Get()->Record.GetTxId(), dropId);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetState(), ui32(NDataShard::TShardState::PreOffline));
+        UNIT_ASSERT(restored.GetUserTables().empty());
+        const bool restoredProgress = restored.GetBuildIndexScanManager().GetScans().contains(test.BuildId);
+        acks.Stop().Unblock();
+        WaitTabletBecomesOffline(test.Server, test.GetShardId());
+        WaitTxNotification(test.Server, dropId);
+        UNIT_ASSERT_C(!active && !tracked && !restoredProgress && reports.empty(),
+            "active scan: " << active << ", tracked build: " << tracked
+            << ", restored progress: " << restoredProgress << ", replayed reports: " << reports.size());
+    }
+
+    Y_UNIT_TEST(DropTableDoesNotResendLateGeneratedBuildReport) {
+        TGeneratedColumnScanTest test;
+        auto& runtime = test.Runtime;
+        const auto terminal = test.RunScanAndWaitForTerminalReport();
+        TBlockEvents<TEvDataShard::TEvSchemaChangedResult> acks(runtime);
+        ui64 dropId = 0;
+        CheckCleanupWithDelayedTerminal(runtime, test.FirstShard(), terminal, [&] {
+            dropId = AsyncDropTable(test.Server, runtime.AllocateEdgeActor(), "/Root", "Table");
+        }, [&] {
+            runtime.WaitFor("DROP committed", [&] { return !acks.empty(); }, TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(acks.front()->Get()->Record.GetTxId(), dropId);
+        });
+        acks.Stop().Unblock();
+        WaitTabletBecomesOffline(test.Server, test.GetShardId());
+        WaitTxNotification(test.Server, dropId);
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedDropRetry, AfterCompletion) {
         TGeneratedColumnScanTest test;
         const auto terminal = test.RunScanAndWaitForTerminalReport();

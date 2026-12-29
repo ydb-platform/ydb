@@ -2291,6 +2291,14 @@ void TDataShard::DropUserTable(TTransactionContext& txc, ui64 tableId) {
     if (ti->second->ShadowTid) {
         txc.DB.Alter().DropTable(ti->second->ShadowTid);
     }
+
+    // A restart in PreOffline still replays persisted build reports.
+    for (const auto& [_, column] : ti->second->Columns) {
+        if (column.IsBuildingStoredColumn() && column.BuildIndexId) {
+            CleanupBuildIndexScan(ti->second->LocalTid, column.BuildIndexId, txc, /*generated=*/true);
+        }
+    }
+
     db.Table<Schema::UserTables>().Key(ti->first).Delete();
     db.Table<Schema::UserTablesStats>().Key(ti->first).Delete();
 

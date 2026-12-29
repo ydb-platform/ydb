@@ -65,6 +65,12 @@ EExecutionStatus TMakeSnapshotUnit::Execute(TOperation::TPtr op,
         const auto& openTxs = txc.DB.GetOpenTxs(localTableId);
         TIntrusivePtr<TTableSnapshotContext> snapContext
             = new TTxTableSnapshotContext(op->GetStep(), op->GetTxId(), {localTableId}, !openTxs.empty());
+        if (schemeTx.HasSendSnapshot()) {
+            // Persist the write barrier together with the snapshot request.
+            // On recovery ProposeDelayers keeps new writes out until the
+            // dependency tracker has registered this copy again.
+            Pipeline.MarkPlannedLogicallyIncompleteUpTo(TRowVersion(op->GetStep(), op->GetTxId()), txc);
+        }
         txc.Env.MakeSnapshot(snapContext);
 
         op->SetWaitingForSnapshotFlag();

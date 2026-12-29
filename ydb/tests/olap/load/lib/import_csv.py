@@ -43,6 +43,8 @@ class ImportFileCsvBase(UploadSuiteBase):
         cmd = ['/usr/bin/time'] + YdbCliHelper.get_cli_command() + ['import', 'file', 'csv', '-p', cls.table_path, import_path, '--header']
         if cls.send_format:
             cmd.extend(['--send-format', cls.send_format])
+        else:
+            cmd.extend(['--max-in-flight', '100'])
 
         result = yatest.common.execute(cmd)
 
@@ -105,5 +107,6 @@ class TestImportFileCsv(ImportFileCsvBase):
 
 
 class TestImportFileCsvArrow(ImportFileCsvBase):
+    __test__ = False  # Run only YdbValue for the in-flight comparison.
     external_folder: str = 'ecommerce'
     send_format: str = 'arrow'

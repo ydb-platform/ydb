@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check one static group, its bootstrap, reconfiguration and returning nodes."""
+"""Check static group voting, configuration changes and Bridge failover."""
 
 import argparse
 from collections import Counter
@@ -57,6 +57,23 @@ CASES = {
     "return": ("return", "", None),
     "stop_at_old_root": ("return", "LEGACY_GATE", "cycle"),
     "no_contact": ("return", "NO_CONTACT", "cycle"),
+    "bridge": ("bridge", "", None),
+    "bridge_child": ("bridge", "CHILD", None),
+    "bridge_lost_reply": ("bridge", "LOST_REPLY", "first.votes!=live first.replies"),
+    "bridge_ignore_accepted": ("bridge", "IGNORE_ACCEPTED", "oldVotes"),
+    "bridge_late_replace": ("bridge", "LATE_REPLACE", "oldVotes"),
+    "bridge_forget_disconnect": ("bridge", "DROP_OFF", "decision adopted"),
+    "bridge_wait_both": ("bridge", "WAIT_BOTH", "retry.phase"),
+    "bridge_lower_ballot": ("bridge", "LOWEST", "decision adopted"),
+    "bridge_without_parent": ("bridge", "NO_PARENT", "retry.phase"),
+    "bridge_quorums": ("bridge_quorums", "", None),
+    "bridge_pooled_votes": ("bridge_quorums", "POOLED", "votes&prepare"),
+    "bridge_opposite_failovers": ("bridge_quorums", "OPPOSITE", "votes&prepare"),
+    "bridge_lease": ("bridge_lease", "", None),
+    "bridge_lease_transition": ("bridge_lease", "OLD_BEATS JOINT", None),
+    "bridge_old_beats": ("bridge_lease", "OLD_BEATS", "applied acks"),
+    "bridge_early_apply": ("bridge_lease", "SKIP_GATE", "applied acks"),
+    "bridge_stale_ack": ("bridge_lease", "STALE_ACK", "applied acks"),
 }
 
 
@@ -97,7 +114,7 @@ def check(directory, name, timeout):
                 for line in trace.splitlines()
             ):
                 status, reason = "EXPECTED_COUNTEREXAMPLE", expected
-                if name == "resume_on_destination":
+                if name in ("resume_on_destination", "bridge_lost_reply"):
                     status = "WITNESS"
     return dict(result, status=status, reason=reason, metrics=metrics)
 

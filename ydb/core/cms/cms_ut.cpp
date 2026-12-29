@@ -3227,6 +3227,35 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                     MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"));
     }
 
+    Y_UNIT_TEST(StateStorageLowerPriorityPermission)
+    {
+        TTestEnvOpts opts(6, 0);
+        opts.NRings = 3;
+        opts.RingSize = 2;
+        opts.NToSelect = 3;
+        TCmsTestEnv env(opts.WithEnableCmsLocksPriority().WithEnableCmsSmartAvailabilityMode());
+        env.AdvanceCurrentTime(TDuration::Minutes(3));
+
+        // The first node is still up, but its owner can restart it at any time.
+        const auto granted = env.CheckPermissionRequest("user", false, false, false, true, -80, TStatus::ALLOW,
+            MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage"));
+        UNIT_ASSERT_VALUES_EQUAL(granted.PermissionsSize(), 1);
+
+        auto check = [&](ui32 node, EAvailabilityMode mode, TStatus::ECode expected) {
+            return env.CheckPermissionRequest("user", false, true, false, true, TDuration::Zero(), mode, -100, expected,
+                MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(node), 60000000, "storage"));
+        };
+        for (auto mode : {MODE_MAX_AVAILABILITY, MODE_KEEP_AVAILABLE, MODE_SMART_AVAILABILITY}) {
+            const auto denied = check(2, mode, TStatus::DISALLOW_TEMP);
+            UNIT_ASSERT_STRING_CONTAINS(denied.GetStatus().GetReason(), "Too many unavailable state storage rings");
+        }
+
+        check(0, MODE_MAX_AVAILABILITY, TStatus::ALLOW);
+        check(2, MODE_FORCE_RESTART, TStatus::ALLOW);
+        env.CheckDonePermission("user", granted.GetPermissions(0).GetId());
+        check(2, MODE_MAX_AVAILABILITY, TStatus::ALLOW);
+    }
+
     Y_UNIT_TEST(StateStorageTwoReadWriteRingGroups)
     {
         TTestEnvOpts opts(5, 0);

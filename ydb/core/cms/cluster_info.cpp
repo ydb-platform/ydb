@@ -391,7 +391,10 @@ TStateStorageRingInfo::RingState TStateStorageRingInfo::CountState(TInstant now,
     bool hasTimeout = false;
     TErrorInfo error;
     for (auto &node : Replicas) {
-        if (node->IsDown(error, now + retryTime)
+        // A higher priority can override a lock on the requested node, but it
+        // does not revoke permissions already granted on other rings.
+        if (!node->Locks.empty()
+            || node->IsDown(error, now + retryTime)
             || node->IsLocked(error, retryTime, now, duration)) {
 
             if (node->IsLockedByRequest(requestId)) {

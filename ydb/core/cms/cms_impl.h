@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audit_log.h"
+#include "cluster_info.h"
 #include "cms.h"
 #include "config.h"
 #include "logger.h"
@@ -394,7 +395,8 @@ private:
         const TNodeInfo &node,
         TErrorInfo &error,
         const TActorContext &ctx) const;
-    bool CheckStateStorageRingGroup(ui32 ringGroupId,
+    bool CheckStateStorageRingGroup(const TClusterInfo::TReplicaLayout& layout,
+        ui32 ringGroupId,
         ui32 currentRing,
         const TActionOptions& options,
         TInstant now,

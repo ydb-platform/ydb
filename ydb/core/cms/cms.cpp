@@ -889,39 +889,42 @@ bool TCms::TryToLockStateStorageReplica(const TAction& action,
 {
     TInstant defaultDeadline = TActivationContext::Now() + State->Config.DefaultRetryTime;
 
-    if (!ClusterInfo->IsStateStorageinfoReceived()) {
-        error.Code = TStatus::DISALLOW_TEMP;
-        error.Reason = "Did not received state storage configuration";
-        error.Deadline = defaultDeadline;
-        return false;
-    }
-
-    const auto* replicaRings = ClusterInfo->FindStateStorageReplicaRings(node.NodeId);
-    if (!replicaRings) {
-        return true;
-    }
-
-    if (ClusterInfo->IsBridgeMode && node.PileId.Empty()) {
-        error.Code = TStatus::ERROR;
-        error.Reason = "Node doesn't belong to any pile in bridge mode";
-        error.Deadline = defaultDeadline;
-        return false;
-    }
-
     const auto now = AppData(ctx)->TimeProvider->Now();
     const TDuration duration = TDuration::MicroSeconds(action.GetDuration()) + opts.PermissionDuration;
-    for (const auto& [ringGroupId, ringId] : *replicaRings) {
-        if (ClusterInfo->StateStorageInfo->RingGroups[ringGroupId].WriteOnly) {
+    for (const auto* layout : {&ClusterInfo->StateStorage, &ClusterInfo->SchemeBoard, &ClusterInfo->Board}) {
+        if (!layout->Info) {
+            error.Code = TStatus::DISALLOW_TEMP;
+            error.Reason = TStringBuilder() << "Missing " << layout->Name << " configuration";
+            error.Deadline = defaultDeadline;
+            return false;
+        }
+
+        const auto* replicaRings = layout->NodeToRings.FindPtr(node.NodeId);
+        if (!replicaRings) {
             continue;
         }
-        if (!CheckStateStorageRingGroup(ringGroupId, ringId, opts, now, duration, defaultDeadline, error)) {
+
+        if (ClusterInfo->IsBridgeMode && node.PileId.Empty()) {
+            error.Code = TStatus::ERROR;
+            error.Reason = "Node doesn't belong to any pile in bridge mode";
+            error.Deadline = defaultDeadline;
             return false;
+        }
+
+        for (const auto& [ringGroupId, ringId] : *replicaRings) {
+            if (layout->Info->RingGroups[ringGroupId].WriteOnly) {
+                continue;
+            }
+            if (!CheckStateStorageRingGroup(*layout, ringGroupId, ringId, opts, now, duration, defaultDeadline, error)) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
+bool TCms::CheckStateStorageRingGroup(const TClusterInfo::TReplicaLayout& layout,
+    ui32 ringGroupId,
     ui32 currentRing,
     const TActionOptions& opts,
     TInstant now,
@@ -929,7 +932,7 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
     TInstant defaultDeadline,
     TErrorInfo& error) const
 {
-    const ui32 nToSelect = ClusterInfo->StateStorageInfo->RingGroups[ringGroupId].NToSelect;
+    const ui32 nToSelect = layout.Info->RingGroups[ringGroupId].NToSelect;
     ui8 currentRingState = TStateStorageRingInfo::Unknown;
     bool hasRestartRingsByThisRequest = false;
     ui32 restartRings = 0;
@@ -937,7 +940,7 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
     ui32 disabledRings = 0;
     const TStateStorageRingInfo* currentRingInfo = nullptr;
     TUnavailableStateStorageRings unavailableRings;
-    for (auto ringInfo : ClusterInfo->StateStorageRings[ringGroupId]) {
+    for (auto ringInfo : layout.Rings[ringGroupId]) {
         auto state = ringInfo->CountState(now, State->Config.DefaultRetryTime, duration, opts.RequestId,
                                           State->Config.StateStorageRestartCooldown);
         YDB_LOG_DEBUG("Dump ring",
@@ -994,7 +997,7 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
             if (!maxAvailabilityOk) {
                 error.Code = TStatus::DISALLOW_TEMP;
                 error.Reason = TReason(
-                    TStringBuilder() << "Too many unavailable state storage rings"
+                    TStringBuilder() << "Too many unavailable " << layout.Name << " rings"
                     << ". Restarting rings: "
                     << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
                     << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "
@@ -1011,7 +1014,7 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
             if (!keepAvailableOk) {
                 error.Code = TStatus::DISALLOW_TEMP;
                 error.Reason = TReason(
-                    TStringBuilder() << "Too many unavailable state storage rings"
+                    TStringBuilder() << "Too many unavailable " << layout.Name << " rings"
                     << ". Restarting rings: "
                     << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
                     << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "
@@ -1042,7 +1045,7 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
 
             error.Code = TStatus::DISALLOW_TEMP;
             error.Reason = TReason(
-                TStringBuilder() << "Too many unavailable state storage rings"
+                TStringBuilder() << "Too many unavailable " << layout.Name << " rings"
                 << ". Restarting rings: "
                 << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
                 << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "

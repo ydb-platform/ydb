@@ -747,24 +747,27 @@ public:
     TClusterInfo &operator=(const TClusterInfo &other) = default;
     TClusterInfo &operator=(TClusterInfo &&other) = default;
 
-    void ApplyStateStorageInfo(TIntrusiveConstPtr<TStateStorageInfo> info);
+    using TStateStorageReplicaRings = TMap<ui32, ui32>;
+
+    struct TReplicaLayout {
+        TStringBuf Name;
+        TIntrusiveConstPtr<TStateStorageInfo> Info;
+        TVector<TVector<TStateStorageRingInfoPtr>> Rings;
+        THashMap<ui32, TStateStorageReplicaRings> NodeToRings;
+
+        explicit TReplicaLayout(TStringBuf name)
+            : Name(name)
+        {}
+    };
+
+    void ApplyStateStorageInfo(TReplicaLayout& layout, TIntrusiveConstPtr<TStateStorageInfo> info);
 
     void GenerateTenantNodesCheckers();
     void GenerateSysTabletsNodesCheckers();
     void GenerateClusterNodesCheckers();
 
-    using TStateStorageReplicaRings = TMap<ui32, ui32>;
-
     bool IsStateStorageReplicaNode(ui32 nodeId) const {
-        return StateStorageNodeToRings.contains(nodeId);
-    }
-
-    bool IsStateStorageinfoReceived() {
-        return StateStorageInfoReceived;
-    }
-
-    const TStateStorageReplicaRings* FindStateStorageReplicaRings(ui32 nodeId) const {
-        return StateStorageNodeToRings.FindPtr(nodeId);
+        return StateStorage.NodeToRings.contains(nodeId);
     }
 
     void CheckNodeExistenceWithVerify(ui32 nodeId) const {
@@ -1180,13 +1183,11 @@ private:
     ui64 RollbackPoint = 0;
     bool HasTenantsInfo = false;
     bool Outdated = false;
-    bool StateStorageInfoReceived;
 
     // Fast access structures.
     TMultiMap<TString, ui32> HostNameToNodeId;
     TMultiMap<TString, ui32> TenantToNodeId;
     THashMap<TString, TLockableItemPtr> LockableItems;
-    THashMap<ui32, TStateStorageReplicaRings> StateStorageNodeToRings;
 
 public:
     using TSysNodesCheckers = THashMap<NKikimrConfig::TBootstrap::ETabletType, TSimpleSharedPtr<TSysTabletsNodesCounter>>;
@@ -1196,8 +1197,9 @@ public:
 
     THashMap<TPileId, TSysNodesCheckers> SysNodesCheckers;
 
-    TIntrusiveConstPtr<TStateStorageInfo> StateStorageInfo;
-    TVector<TVector<TStateStorageRingInfoPtr>> StateStorageRings;
+    TReplicaLayout StateStorage{"state storage"};
+    TReplicaLayout SchemeBoard{"SchemeBoard"};
+    TReplicaLayout Board{"Board"};
 
     THashMap<ui32, ui32> NodeIdToPileId;
     bool IsBridgeMode = false;

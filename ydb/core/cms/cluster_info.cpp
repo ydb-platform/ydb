@@ -1046,11 +1046,11 @@ void TClusterInfo::MigrateOldInfo(TClusterInfoPtr old)
     }
 }
 
-void TClusterInfo::ApplyStateStorageInfo(TIntrusiveConstPtr<TStateStorageInfo> info) {
-    StateStorageInfoReceived = true;
+void TClusterInfo::ApplyStateStorageInfo(TReplicaLayout& layout, TIntrusiveConstPtr<TStateStorageInfo> info) {
+    layout.Info = info;
     Y_ABORT_UNLESS(info->RingGroups.size() > 0);
     const ui64 rGroupSize = info->RingGroups.size();
-    StateStorageRings.resize(rGroupSize);
+    layout.Rings.resize(rGroupSize);
 
     for (ui64 rGroupId = 0; rGroupId < rGroupSize; ++rGroupId) {
         auto& groupInfo = info->RingGroups[rGroupId];
@@ -1075,10 +1075,10 @@ void TClusterInfo::ApplyStateStorageInfo(TIntrusiveConstPtr<TStateStorageInfo> i
                     continue;
                 }
                 ringInfo->AddNode(Nodes[nodeId]);
-                StateStorageNodeToRings[nodeId][rGroupId] = ringId;
+                layout.NodeToRings[nodeId][rGroupId] = ringId;
             }
 
-            StateStorageRings[rGroupId].push_back(ringInfo);
+            layout.Rings[rGroupId].push_back(ringInfo);
         }
     }
 }

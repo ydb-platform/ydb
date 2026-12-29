@@ -1,0 +1,19 @@
+use plato;
+
+pragma Engine = "ytflow";
+
+insert into Output
+select
+    key,
+    SessionStart() as session_start,
+    count(*) as count_values,
+    0ul as count_if_values
+from Input
+group by
+    key,
+    SessionWindow(
+        ts,
+        ($row) -> (Unwrap(cast(Datetime::FromSeconds(Unwrap($row.ts)) as Timestamp))),
+        ($row, $state) -> (AsTuple(false, $state)),
+        ($row, $state) -> ($state)
+    );

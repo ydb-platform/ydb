@@ -22,8 +22,8 @@ constexpr double TICK_RATE_EPSILON = 0.0000000001;
 
 static_assert(EventSpaceBegin(NKikimr::TKikimrEvents::ES_QUOTA) == EventSpaceBegin(NKikimr::TEvQuota::ES_QUOTA), "quoter event ids mismatch");
 
-NMonitoring::IHistogramCollectorPtr GetLatencyHistogramBuckets() {
-    return NMonitoring::ExplicitHistogram({0, 1, 2, 5, 10, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000});
+NMonitoring::IHistogramCollectorPtr CreateResourceLatencyHistogram() {
+    return NMonitoring::ExplicitHistogram({0, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000});
 }
 
 TRequest& TReqState::Get(TRequestId idx) {
@@ -375,7 +375,8 @@ void TQuoterService::Bootstrap() {
     Counters.ResultDeadline = counters->GetCounter("ResultDeadline", true);
     Counters.ResultRpcDeadline = counters->GetCounter("ResultRpcDeadline", true);
     Counters.ResultError = counters->GetCounter("ResultError", true);
-    Counters.RequestLatency = counters->GetHistogram("RequestLatencyMs", GetLatencyHistogramBuckets());
+    Counters.RequestLatency = counters->GetHistogram("RequestLatencyMs",
+        NMonitoring::ExplicitHistogram({0, 1, 2, 5, 10, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000}));
 
     Counters.ServiceCounters = std::move(counters);
 
@@ -391,7 +392,7 @@ void TQuoterService::TryTickSchedule(TInstant now) {
     if (!TickScheduled) {
         TickScheduled = true;
         LastProcessed = TimeToGranularity(now != TInstant::Zero() ? now : TActivationContext::Now());
-        Schedule(Config.ScheduleTickSize, new TEvents::TEvWakeup());
+        Schedule(Config.ScheduleTickSize, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 }
 
@@ -1220,7 +1221,7 @@ void TQuoterService::StartCleanupPass() {
 }
 
 void TQuoterService::ScheduleNextCleanupPass() {
-    Schedule(CleanupPeriod, new TEvents::TEvWakeup(WakeupTagCleanup));
+    Schedule(CleanupPeriod, NActors::NewEvent<TEvents::TEvWakeup>(WakeupTagCleanup));
 }
 
 void TQuoterService::HandleCleanup() {
@@ -1284,7 +1285,7 @@ void TQuoterService::HandleCleanup() {
 
     if (!CleanupQuoters.empty()) {
         // Allow external requests to be processed
-        Send(SelfId(), new TEvents::TEvWakeup(WakeupTagCleanup));
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(WakeupTagCleanup));
         return;
     }
 
@@ -1706,7 +1707,7 @@ void TQuoterService::HandleTick() {
     }
 
     if (ScheduleAllocation || ScheduleFeed || ScheduleDeadline) {
-        Schedule(Config.ScheduleTickSize, new TEvents::TEvWakeup());
+        Schedule(Config.ScheduleTickSize, NActors::NewEvent<TEvents::TEvWakeup>());
     } else {
         TickScheduled = false;
     }

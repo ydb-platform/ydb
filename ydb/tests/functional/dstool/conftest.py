@@ -15,12 +15,15 @@ pytest_plugins = 'ydb.tests.library.fixtures'
 
 
 @pytest.fixture(autouse=True)
-def isolate_dstool_client_state(monkeypatch):
+def isolate_dstool_client_state(monkeypatch, tmp_path):
+    monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(common, 'connection_params', common.ConnectionParams())
     monkeypatch.setattr(common, 'bad_hosts', set())
     monkeypatch.setattr(common, 'cache', {})
-    monkeypatch.delenv('YDB_TOKEN', raising=False)
-    monkeypatch.delenv('IAM_TOKEN', raising=False)
+    for name in ('YDB_TOKEN', 'IAM_TOKEN', 'YDB_USER', 'YDB_PASSWORD', 'YDB_PROFILE',
+                 'YDB_CA_FILE', 'YDB_CLIENT_CERT_FILE', 'YDB_CLIENT_CERT_KEY_FILE',
+                 'YDB_CLIENT_CERT_KEY_PASSWORD', 'YDB_CLIENT_CERT_KEY_PASSWORD_FILE'):
+        monkeypatch.delenv(name, raising=False)
     yield
 
 

@@ -6,6 +6,7 @@
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/format.h>
 
+#include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 
 #include <util/generic/map.h>
@@ -413,6 +414,45 @@ void RenderVChunks(
     }
 }
 
+// Renders the POST button that removes the host. The button is disabled when
+// the DBG rejects the removal.
+void RenderRemoveHostButton(
+    IOutputStream& str,
+    const TTabletInfo& tabletInfo,
+    const TDbgSnapshot& dbg,
+    const THostSnapshot& host)
+{
+    if (!host.CanBeRemoved) {
+        // A disabled button shows no tooltip in some browsers.
+        str << "<span title='" << EncodeHtmlPcdata(host.RemoveRejectReason)
+            << "'><button type='button' class='btn btn-default btn-xs' "
+               "disabled>Remove</button></span>";
+        return;
+    }
+
+    // POST with the parameters in both places, like the add-host form.
+    const ui32 hostParam = host.Index;
+    str << "<form method='post' action='?TabletID=" << tabletInfo.TabletId
+        << "&page=dbg&dbg=" << dbg.Index
+        << "&action=removehost&host=" << hostParam
+        << "' style='display:inline' onsubmit=\"return confirm('Remove "
+        << PrintHostIndex(host.Index) << " from DBG #" << dbg.Index
+        << "? The removal is irreversible.');\">"
+           "<input type='hidden' name='TabletID' value='"
+        << tabletInfo.TabletId
+        << "'/>"
+           "<input type='hidden' name='page' value='dbg'/>"
+           "<input type='hidden' name='dbg' value='"
+        << dbg.Index
+        << "'/>"
+           "<input type='hidden' name='action' value='removehost'/>"
+           "<input type='hidden' name='host' value='"
+        << hostParam
+        << "'/>"
+           "<button type='submit' class='btn btn-danger btn-xs'>Remove"
+           "</button></form>";
+}
+
 void RenderDbgDetail(
     IOutputStream& str,
     const TTabletInfo& tabletInfo,
@@ -568,6 +608,9 @@ void RenderDbgDetail(
                     TABLEH () {
                         str << "Consecutive success";
                     }
+                    TABLEH () {
+                        str << "Remove";
+                    }
                 }
             }
             TABLEBODY () {
@@ -602,6 +645,9 @@ void RenderDbgDetail(
                         }
                         TABLED () {
                             str << host.Errors.ConsecutiveSuccessCount;
+                        }
+                        TABLED () {
+                            RenderRemoveHostButton(str, tabletInfo, dbg, host);
                         }
                     }
                 }

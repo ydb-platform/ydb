@@ -819,7 +819,7 @@ Y_UNIT_TEST_SUITE(TStoragePoolsStatsPersistence) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot"), {NLs::DatabaseSizeIs(120)});
     }
 
-    Y_UNIT_TEST(DatabaseUsageAfterRestartWithMixedPartitionStatsFormats) {
+    Y_UNIT_TEST_FLAG(DatabaseUsageAfterRestartWithMixedPartitionStatsFormats, InTenantDatabase) {
         TTestBasicRuntime runtime;
         TTestEnvOptions opts;
         opts.NStoragePools(1);
@@ -840,8 +840,40 @@ Y_UNIT_TEST_SUITE(TStoragePoolsStatsPersistence) {
         });
 
         ui64 txId = 100;
-        const ui64 schemeShard = TTestTxConfig::SchemeShard;
-        const auto domain = DescribePath(runtime, "/MyRoot").GetPathDescription().GetDomainDescription();
+        const char* basePath = InTenantDatabase ? "/MyRoot/USER_0" : "/MyRoot";
+        ui64 schemeShard = TTestTxConfig::SchemeShard;
+        if (InTenantDatabase) {
+            TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "USER_0")");
+            TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+                Name: "USER_0"
+                StoragePools {
+                    Name: "/test/pool-1"
+                    Kind: "pool-kind-1"
+                }
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+                ExternalSchemeShard: true
+                ExternalHive: true
+            )");
+            env.TestWaitNotification(runtime, {txId, txId - 1});
+
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {
+                NLs::PathExist,
+                NLs::IsExternalSubDomain("USER_0"),
+                NLs::ExtractTenantSchemeshard(&schemeShard)
+            });
+            UNIT_ASSERT(schemeShard != 0
+                && schemeShard != (ui64)-1
+                && schemeShard != TTestTxConfig::SchemeShard
+            );
+        } else {
+            // more than one hosted subdomain on the root schemeshard
+            TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "USER_0")");
+        }
+
+        const auto domain = DescribePath(runtime, schemeShard, basePath).GetPathDescription().GetDomainDescription();
         UNIT_ASSERT_GT(domain.StoragePoolsSize(), 0);
         const auto poolKind = domain.GetStoragePools(0).GetKind();
         const auto poolStats = [&](ui64 dataSize, ui64 indexSize) {
@@ -854,9 +886,9 @@ Y_UNIT_TEST_SUITE(TStoragePoolsStatsPersistence) {
         };
 
         auto persistStats = [&](const char* name, bool legacy, bool shardIdx, ui64 dataSize) {
-            CreateTable(runtime, env, "/MyRoot", name, 1, txId);
-            const auto tableId = ResolveTableId(runtime, TStringBuilder() << "/MyRoot/" << name);
-            const auto localPathId = tableId.PathId.LocalPathId;
+            CreateTable(runtime, env, basePath, name, 1, txId, schemeShard);
+            const ui64 localPathId = DescribePath(runtime, schemeShard, TStringBuilder() << basePath << "/" << name)
+                .GetPathDescription().GetSelf().GetPathId();
 
             const auto partition = LocalMiniKQL(runtime, schemeShard, Sprintf(R"(
                 (
@@ -903,17 +935,18 @@ Y_UNIT_TEST_SUITE(TStoragePoolsStatsPersistence) {
             for (const auto& [name, dataSize, indexSize] : {
                 std::tuple{"Mixed", mixedDataSize, 20UL},
                 std::tuple{"Legacy", 50UL, 10UL},
-                std::tuple{"ShardIdx", 60UL, 20UL}})
-            {
-                const auto stats = DescribePath(runtime, TStringBuilder() << "/MyRoot/" << name)
+                std::tuple{"ShardIdx", 60UL, 20UL}
+            }) {
+                const auto stats = DescribePath(runtime, schemeShard, TStringBuilder() << basePath << "/" << name)
                     .GetPathDescription().GetTableStats();
                 UNIT_ASSERT_VALUES_EQUAL(stats.GetDataSize(), dataSize);
                 UNIT_ASSERT_VALUES_EQUAL(stats.GetIndexSize(), indexSize);
             }
 
-            TestDescribeResult(DescribePath(runtime, "/MyRoot"),
-                {NLs::DatabaseSizeIs(mixedDataSize + 20 + 60 + 80)});
-            const auto usage = DescribePath(runtime, "/MyRoot").GetPathDescription()
+            TestDescribeResult(DescribePath(runtime, schemeShard, basePath),
+                {NLs::DatabaseSizeIs(mixedDataSize + 20 + 60 + 80)}
+            );
+            const auto usage = DescribePath(runtime, schemeShard, basePath).GetPathDescription()
                 .GetDomainDescription().GetDiskSpaceUsage();
             UNIT_ASSERT_VALUES_EQUAL(usage.StoragePoolsUsageSize(), 1);
             const auto& pool = usage.GetStoragePoolsUsage(0);
@@ -928,10 +961,12 @@ Y_UNIT_TEST_SUITE(TStoragePoolsStatsPersistence) {
             checkUsage(100);
         }
 
-        const auto tableId = ResolveTableId(runtime, "/MyRoot/Mixed");
-        const auto shards = GetTableShards(runtime, schemeShard, "/MyRoot/Mixed");
+        const ui64 mixedPathId = DescribePath(runtime, schemeShard, TStringBuilder() << basePath << "/Mixed")
+            .GetPathDescription().GetSelf().GetPathId();
+        const auto shards = GetTableShards(runtime, schemeShard, TStringBuilder() << basePath << "/Mixed");
         auto update = MakeHolder<TEvDataShard::TEvPeriodicTableStats>(
-            shards.at(0), schemeShard, tableId.PathId.LocalPathId);
+            shards.at(0), schemeShard, mixedPathId
+        );
         update->Record.SetGeneration(1);
         update->Record.SetRound(3);
         update->Record.MutableTableStats()->SetDataSize(130);
@@ -942,9 +977,10 @@ Y_UNIT_TEST_SUITE(TStoragePoolsStatsPersistence) {
         channel->SetIndexSize(20);
         runtime.SendToPipe(schemeShard, sender, update.Release());
 
-        while (DescribePath(runtime, "/MyRoot/Mixed").GetPathDescription().GetTableStats().GetDataSize() != 130) {
-            env.SimulateSleep(runtime, TDuration::MilliSeconds(100));
-        }
+        runtime.WaitFor("mixed table stats update", [&] {
+            return DescribePath(runtime, schemeShard, TStringBuilder() << basePath << "/Mixed")
+                .GetPathDescription().GetTableStats().GetDataSize() == 130;
+        });
         checkUsage(130);
 
         GracefulRestartTablet(runtime, schemeShard, sender);

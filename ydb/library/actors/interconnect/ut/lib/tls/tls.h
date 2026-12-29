@@ -1,11 +1,11 @@
 #pragma once
 
-#include <util/generic/fwd.h>
+#include <util/system/tempfile.h>
 
 namespace NInterconnect {
 
 TString GetPrivateKeyForTest();
 TString GetCertificateForTest();
-TString GetTempCaPathForTest();
+TTempFile MakeTempCaFileForTest();
 
 }

@@ -1574,7 +1574,9 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             // report fresh groups to the NodeWarden
             groupIdsToRead.insert({groupId, sourceGroupId, targetGroupId});
         }
-        if (!correct) {
+        // BSC of a previous version may have assigned the syncer of the part being dropped with the current group generation;
+        // the node is told to stop it, so it must not take a slot
+        if (!correct || IsSyncTargetDropped(syncerState)) {
             updateNodeWarden = true;
             continue;
         }
@@ -2547,10 +2549,27 @@ void TBlobStorageController::CommitStandbyPromotion(TSyncerState& syncerState, T
     Execute(std::make_unique<TTxUpdateBridgeSyncState>(this, std::move(updates), TActivationContext::Now()));
 }
 
+bool TBlobStorageController::IsSyncTargetDropped(const TSyncerState& syncerState) {
+    const TGroupInfo *group = FindGroup(syncerState.BridgeProxyGroupId);
+    const TGroupInfo *target = FindGroup(syncerState.TargetGroupId);
+    if (!group || !target) {
+        return false;
+    }
+    const auto it = StoragePools.find(group->StoragePoolId);
+    return it != StoragePools.end() && group->IsBridgePartDropped(target->BridgePileId, it->second.BridgeMode);
+}
+
 void TBlobStorageController::SerializeSyncers(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update,
         TSet<TGroupId>& groupIdsToRead) {
     for (auto it = NodeToSyncerState.lower_bound({nodeId, nullptr}); it != NodeToSyncerState.end() && std::get<0>(*it) == nodeId; ++it) {
         const auto& [nodeId, syncerState] = *it;
+
+        // The syncer holds its slot and the share of the rate until the transaction dropping the part completes, while the
+        // new group generation is visible already. The node must not run the syncer with it, as its report coming after the
+        // slot has been given to others would look valid.
+        if (IsSyncTargetDropped(*syncerState)) {
+            continue;
+        }
 
         const auto jt = syncerState->NodeIds.find(nodeId);
         Y_ABORT_UNLESS(jt != syncerState->NodeIds.end());
@@ -2904,10 +2923,30 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
                     NBridge::ForEachGroupPile(group->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId,
                             const NKikimrBridge::TGroupState::TPile& pile) {
                         const auto targetGroupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
-                        if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end()) {
-                            for (TNodeId nodeId : it->second.NodeIds | std::views::keys) {
-                                nodeIds.insert(nodeId);
+                        const auto it = TargetGroupToSyncerState.find(targetGroupId);
+                        if (it == TargetGroupToSyncerState.end() || !it->second.NodeIds) {
+                            return;
+                        }
+                        TSyncerState& syncerState = it->second;
+                        const bool dropped = IsSyncTargetDropped(syncerState);
+                        for (auto nodeIt = syncerState.NodeIds.begin(); nodeIt != syncerState.NodeIds.end(); ) {
+                            const auto& [nodeId, item] = *nodeIt;
+                            nodeIds.insert(nodeId);
+                            // a disconnected node can't be told to stop the syncer, which may be still running, so it keeps the
+                            // slot until the node registers or CheckSyncerDisconnectedNodes gives up on it
+                            if (const TNodeInfo *node = FindNode(nodeId); !dropped || !node || !node->ConnectedServerId) {
+                                ++nodeIt;
+                                continue;
                             }
+                            MarkStandbyDirty(syncerState, item.Repairs);
+                            const size_t numErased = NodeToSyncerState.erase({nodeId, &syncerState});
+                            Y_ABORT_UNLESS(numErased == 1);
+                            syncerState.NodeIds.erase(nodeIt++);
+                        }
+                        if (dropped) { // the part is going away, so its syncer is stopped and gives its slot to others
+                            BridgeSyncNodeRatesDirty = true;
+                            SysViewChangedGroups.insert(targetGroupId);
+                            EnqueueSyncer(syncerState);
                         }
                     });
                 }

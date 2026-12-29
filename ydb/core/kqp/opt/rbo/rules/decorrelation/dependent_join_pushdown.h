@@ -11,10 +11,9 @@ TIntrusivePtr<TOpAggregate> MakeDomainProjection(const TIntrusivePtr<IOperator>&
 // Checks whether we have a free variables.
 bool HasFreeCorrelation(const TIntrusivePtr<IOperator>& op, const TUnorderedIUs& correlatedColumns);
 bool IsNullableIU(const TIntrusivePtr<IOperator>& input, TInfoUnitId iu, TExprContext& ctx);
-// Here we want to support semantics where null == null.
-TJoinIUs MakeNullSafeJoinKeys(TIntrusivePtr<IOperator>& leftInput, TIntrusivePtr<IOperator>& rightInput,
-                              const TJoinIUs& joinKeys, TPositionHandle pos, TRBOContext& ctx,
-                              TPlanProps& props);
+// A NULL domain value identifies a group. Keep this equality on the original keys until physical type selection.
+TJoinIUs MakeNullSafeJoinKeys(const TIntrusivePtr<IOperator>& leftInput, const TIntrusivePtr<IOperator>& rightInput,
+                              const TJoinIUs& joinKeys, TExprContext& ctx);
 
 // Caller IDs -> fresh domain IDs. The caller keeps the primary Replicate output.
 struct TSubplanDomain {

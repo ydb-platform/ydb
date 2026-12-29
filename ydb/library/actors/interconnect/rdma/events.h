@@ -108,24 +108,24 @@ namespace NInterconnect::NRdma {
         };
 
         static TDerived* Success(TSuccess success) {
-            return new TDerived(std::move(success));
+            return NActors::NewEvent<TDerived>(std::move(success));
         }
 
         template <typename... TArgs>
         static TDerived* Success(TArgs&&... args) {
-            return new TDerived(TSuccess{std::forward<TArgs>(args)...});
+            return NActors::NewEvent<TDerived>(TSuccess{std::forward<TArgs>(args)...});
         }
 
         static TDerived* WcError(int code) {
-            return new TDerived(TWcErr{code});
+            return NActors::NewEvent<TDerived>(TWcErr{code});
         }
 
         static TDerived* CqError() {
-            return new TDerived(TCqErr());
+            return NActors::NewEvent<TDerived>(TCqErr());
         }
 
         static TDerived* WrError(int code) {
-            return new TDerived(TWrErr{code});
+            return NActors::NewEvent<TDerived>(TWrErr{code});
         }
 
         TEvRdmaIoDoneCommon()

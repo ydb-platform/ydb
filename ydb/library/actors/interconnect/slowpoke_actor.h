@@ -31,7 +31,7 @@ namespace NActors {
 
         void HandleWakeup(const TActorContext& ctx) {
             Sleep(RandomDuration(SleepMin, SleepMax));
-            ctx.Schedule(RandomDuration(RescheduleMin, RescheduleMax), new TEvents::TEvWakeup);
+            ctx.Schedule(RandomDuration(RescheduleMin, RescheduleMax), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         static TDuration RandomDuration(TDuration min, TDuration max) {

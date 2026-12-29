@@ -3437,7 +3437,7 @@ private:
                 "consistency_level",
                 "commit_interval",
                 "initial_scan",
-                "allow_row_for_topics_in_global",
+                "allow_row_consistency_for_topics",
                 "consumer",
                 "bootstrap",
                 "availability_period",

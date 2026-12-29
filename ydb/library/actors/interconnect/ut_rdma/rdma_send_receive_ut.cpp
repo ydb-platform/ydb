@@ -87,7 +87,7 @@ TEST_P(RdmaSendReceiveTestCqMode, IgnoresStaleSendErrors) {
         "last RDMA status: " << FormatLastRdmaStatus(lastRdmaStatus));
     auto* as = cluster.GetNode(2)->GetActorSystem();
     const auto session = as->Ask<TEvSessionBufferSizeResponse>(cluster.InterconnectProxy(1, 2),
-        MakeHolder<TEvSessionBufferSizeRequest>(), TDuration::Seconds(5)).GetValueSync()->SessionID;
+        THolder<IEventBase>(NActors::NewEvent<TEvSessionBufferSizeRequest>()), TDuration::Seconds(5)).GetValueSync()->SessionID;
     ASSERT_TRUE(session);
     const TString receiver = ExtractPattern(cluster, 2, 1, "<tr><td>ReceiverId</td><td>", "<");
     TActorId receiverId;

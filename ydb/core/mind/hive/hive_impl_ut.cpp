@@ -44,6 +44,41 @@ duration_t GetBasePerformance() {
 }
 
 Y_UNIT_TEST_SUITE(THiveImplTest) {
+    Y_UNIT_TEST(ForcedGroupReplayAfterGroupRemoval) {
+        struct THiveWithBridge : TTestHive {
+            using TTestHive::TTestHive;
+            using THive::BridgeInfo;
+        };
+        TActorSystemStub actorSystem;
+        auto storage = MakeIntrusive<TTabletStorageInfo>();
+        storage->TabletType = TTabletTypes::Hive;
+        THiveWithBridge hive(storage.Get(), TActorId{});
+        auto bridge = std::make_shared<TBridgeInfo>();
+        bridge->Piles.emplace_back().Type = NKikimrBridge::BACKUP;
+        hive.BridgeInfo = bridge;
+
+        TLeaderTabletInfo tablet(1, hive);
+        tablet.BoundChannels.emplace_back().SetStoragePoolName("pool");
+        tablet.TabletStorageInfo = MakeIntrusive<TTabletStorageInfo>();
+        tablet.TabletStorageInfo->Channels.emplace_back(0, "pool").History.emplace_back(0, 1);
+        tablet.ForcedGroupTargets[0].SetGroupID(2);
+
+        auto& pool = tablet.GetStoragePool(0);
+        for (ui32 id : {1u, 2u, 3u}) {
+            NKikimrBlobStorage::TGroupMetrics::TGroupParameters group;
+            group.SetGroupID(id);
+            group.SetStoragePoolName("pool");
+            pool.UpdateStorageGroup(id, group);
+        }
+        UNIT_ASSERT(tablet.FindFreeAllocationUnit(0) == &pool.Groups.at(2).GroupParameters);
+        pool.RemoveUnreportedGroup(2);
+        UNIT_ASSERT(tablet.FindFreeAllocationUnit(0) == &pool.Groups.at(1).GroupParameters);
+        pool.RemoveUnreportedGroup(1);
+        UNIT_ASSERT(tablet.FindFreeAllocationUnit(0) == &pool.Groups.at(3).GroupParameters);
+        pool.RemoveUnreportedGroup(3);
+        UNIT_ASSERT(!tablet.FindFreeAllocationUnit(0));
+    }
+
     Y_UNIT_TEST(BootQueueSpeed) {
         [[maybe_unused]] const double basePerf = GetBasePerformance().count();
 

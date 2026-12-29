@@ -433,7 +433,7 @@ public:
         TActivationContext::ActorSystem()->RegisterLocalService(
             MakeKqpColumnExpressionValidationID(SelfId().NodeId()), CompileService);
 
-        if (TableServiceConfig.GetEnableAsyncComputationPatternCompilation()) {
+        if (SupportsAsyncPatternCompilation && TableServiceConfig.GetEnableAsyncComputationPatternCompilation()) {
             IActor* ComputationPatternServiceActor = CreateKqpCompileComputationPatternService(TableServiceConfig, Counters);
             ui32 batchPoolId = AppData(ctx)->BatchPoolId;
             CompileComputationPatternService = ctx.Register(ComputationPatternServiceActor, TMailboxType::HTSwap, batchPoolId);
@@ -642,7 +642,7 @@ public:
 
         Send(KqpTempTablesAgentActor, new TEvents::TEvPoisonPill());
 
-        if (TableServiceConfig.GetEnableAsyncComputationPatternCompilation()) {
+        if (CompileComputationPatternService) {
             Send(CompileComputationPatternService, new TEvents::TEvPoisonPill());
         }
 

@@ -81,7 +81,7 @@ public:
         }
 
         if (status == NKikimrScheme::StatusMultipleModifications) {
-            return Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup);
+            return Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         ReplyAndDie(false, record.GetReason());
@@ -93,7 +93,7 @@ public:
     }
 
     void ReplyAndDie(bool success = true, const TString& error = "") {
-        Send(SchemeShard, new TEvPrivate::TEvContinuousBackupCleanerResult(BackupId, Item, success, error));
+        Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvContinuousBackupCleanerResult>(BackupId, Item, success, error));
         PassAway();
     }
 

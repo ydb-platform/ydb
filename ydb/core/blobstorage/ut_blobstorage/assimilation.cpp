@@ -105,7 +105,7 @@ void RunAssimilationTest(bool reverse) {
             const TActorId client = runtime->AllocateEdgeActor(vdiskId.NodeId(), __FILE__, __LINE__);
             auto ev = std::make_unique<TEvBlobStorage::TEvVAssimilate>(info->GetVDiskId(i), lastBlock, lastBarrier,
                 lastBlob, true, reverse);
-            runtime->Send(IEventHandle::Create(vdiskId, client, ev.release()), vdiskId.NodeId());
+            runtime->Send(IEventHandle::New(vdiskId, client, ev.release()), vdiskId.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVAssimilateResult>(client);
             const auto& record = res->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
@@ -262,7 +262,7 @@ void RunVDiskIterationTest(bool reverse) {
                 id = ids[RandomNumber(ids.size())];
             }
             Cerr << "putting " << id << " partId# " << partId << Endl;
-            runtime->Send(IEventHandle::Create(putQueueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, partId),
+            runtime->Send(IEventHandle::New(putQueueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(id, partId),
                 TRope(data), vdiskId, false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false)),
                 edge.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge, false);
@@ -271,7 +271,7 @@ void RunVDiskIterationTest(bool reverse) {
         } else {
             Cerr << "compacting" << Endl;
             const TActorId actorId = info->GetDynamicInfo().ServiceIdForOrderNumber.front();
-            auto ev = IEventHandle::CreateUnique(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::MakeUnique(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
             env.Runtime->Send(std::move(ev), edge.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, false);
@@ -282,7 +282,7 @@ void RunVDiskIterationTest(bool reverse) {
 
         for (;;) {
             Cerr << "starting assimilation from# " << (from ? from->ToString() : "<none>") << Endl;
-            runtime->Send(IEventHandle::Create(getQueueId, edge, new TEvBlobStorage::TEvVAssimilate(vdiskId, std::nullopt,
+            runtime->Send(IEventHandle::New(getQueueId, edge, new TEvBlobStorage::TEvVAssimilate(vdiskId, std::nullopt,
                 std::nullopt, from, true, reverse)), edge.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVAssimilateResult>(edge, false);
             if (!res->Get()->Record.BlobsSize()) {
@@ -418,8 +418,8 @@ void RunAssimilationRestartTest() {
         const TActorId forwardOnNondelivery = ev->GetForwardOnNondeliveryRecipient();
         const TActorId *forward = forwardOnNondelivery ? &forwardOnNondelivery : nullptr;
         runtime->Send(ev->HasEvent()
-            ? IEventHandle::Create(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
-            : IEventHandle::Create(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
+            ? IEventHandle::New(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
+            : IEventHandle::New(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
                 forward), nodeId);
     }
 
@@ -515,7 +515,7 @@ void RunVDiskGoesAwayTest() {
     env.Sim(TDuration::Seconds(1));
     UNIT_ASSERT(!result);
 
-    runtime->Send(IEventHandle::Create(skeletonId, {}, new TEvents::TEvPoisonPill), nodeId);
+    runtime->Send(IEventHandle::New(skeletonId, {}, new TEvents::TEvPoisonPill), nodeId);
     for (ui32 i = 0; i < 60 && !result; ++i) {
         env.Sim(TDuration::Seconds(10));
     }

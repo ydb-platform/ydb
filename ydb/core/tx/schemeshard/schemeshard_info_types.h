@@ -1487,6 +1487,9 @@ public:
     bool IsShardsStatsDetached() const {
         return ShardsStatsDetached;
     }
+    // One-way latch: detached tables keep their in-memory stats (possibly
+    // populated after a mid-move restart) but are excluded from subdomain disk
+    // usage accounting; check IsShardsStatsDetached() before using them there.
     void DetachShardsStats() {
         ShardsStatsDetached = true;
     }

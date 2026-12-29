@@ -17,6 +17,12 @@ TOptimizerStatistics BuildOptimizerStatistics(IOperator& op, const TColumnLineag
     for (const auto id : props.Metadata->KeyColumns.Items()) {
         keyColumnNames.push_back(ToString(id));
     }
+    // Equivalents refer to positions in the original key. A projection or
+    // a rebind of column IDs can change the key between joins.
+    auto keyColumns = props.Metadata->KeyWithEquivalents;
+    if (!keyColumns || keyColumns->Data != keyColumnNames) {
+        keyColumns = MakeIntrusive<TOptimizerStatistics::TKeyColumns>(std::move(keyColumnNames));
+    }
 
     const double cost = props.Cost.has_value() ? *props.Cost : 0.0;
 
@@ -97,8 +103,7 @@ TOptimizerStatistics BuildOptimizerStatistics(IOperator& op, const TColumnLineag
         props.Metadata->ColumnsCount,
         withStatsAndCosts ? props.Statistics->EBytes : 0.0,
         withStatsAndCosts ? cost : 0.0,
-        TIntrusivePtr<TOptimizerStatistics::TKeyColumns>(
-            new TOptimizerStatistics::TKeyColumns(keyColumnNames)),
+        std::move(keyColumns),
         ColumnStatistics
         );
 

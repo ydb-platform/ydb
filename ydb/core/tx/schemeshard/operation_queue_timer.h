@@ -77,7 +77,7 @@ private:
         When = this->Now() + delta;
         auto ctx = TActorBase::ActorContext();
         LongTimerId = CreateLongTimer(ctx, delta,
-            IEventHandle::Create(TActorBase::SelfId(), TActorBase::SelfId(), NActors::NewEvent<TEvWakeupQueue>()),
+            IEventHandle::New(TActorBase::SelfId(), TActorBase::SelfId(), NActors::NewEvent<TEvWakeupQueue>()),
             AppData(ctx)->UserPoolId);
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, ServiceId, "Operation queue set wakeup after delta",

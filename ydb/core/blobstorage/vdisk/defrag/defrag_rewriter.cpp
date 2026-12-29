@@ -172,7 +172,7 @@ namespace NKikimr {
                 SelfVDiskId, true, nullptr, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::AsyncBlob,
                 DCtx->VCfg->BlobHeaderMode == EBlobHeaderMode::XXH3_64BIT_HEADER, TWriteSource::DefragRewrite);
             writeEvent->RewriteBlob = true;
-            TEventsQuoter::QuoteMessage(DCtx->Throttler, IEventHandle::CreateUnique(DCtx->SkeletonId, SelfId(), writeEvent.release()),
+            TEventsQuoter::QuoteMessage(DCtx->Throttler, IEventHandle::MakeUnique(DCtx->SkeletonId, SelfId(), writeEvent.release()),
                 msgSize, DCtx->VCfg->DefragThrottlerBytesRate);
         }
 

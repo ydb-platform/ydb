@@ -11,6 +11,14 @@ using namespace NYdb::NQuery;
 
 namespace {
 
+// These tests exercise scalar hash join selection in the legacy optimizer.
+TKikimrSettings LegacyOptimizerSettings() {
+    TKikimrSettings settings;
+    settings.SetWithSampleTables(false);
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+    return settings;
+}
+
 void CreateSampleTables(TQueryClient& client) {
     auto result = client.ExecuteQuery(R"(
         CREATE TABLE `/Root/L` (
@@ -101,10 +109,7 @@ void CheckPlan(TQueryClient& client, const TString& query, bool expectScalarHash
 
 Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
     Y_UNIT_TEST_TWIN(AnyJoinLegacyOptimizer, Broadcast) {
-        TKikimrSettings settings;
-        settings.SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
-        TKikimrRunner kikimr(settings);
+        TKikimrRunner kikimr(LegacyOptimizerSettings());
         auto client = kikimr.GetQueryClient();
         CreateSampleTables(client);
 
@@ -136,9 +141,8 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
     }
 
     Y_UNIT_TEST_TWIN(SelectImplementationByInputLayout, ForceBlockChannels) {
-        TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
+        auto settings = LegacyOptimizerSettings();
         auto* tableService = settings.AppConfig.MutableTableServiceConfig();
-        tableService->SetEnableNewRBO(false);
         tableService->SetEnableOlapSink(true);
         tableService->SetBlockChannelsMode(ForceBlockChannels
             ? NKikimrConfig::TTableServiceConfig_EBlockChannelsMode_BLOCK_CHANNELS_FORCE
@@ -208,7 +212,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
     }
 
     Y_UNIT_TEST(ReplaceMapJoin) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+        TKikimrRunner kikimr(LegacyOptimizerSettings());
         auto client = kikimr.GetQueryClient();
         CreateSampleTables(client);
 
@@ -241,7 +245,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
     }
 
     Y_UNIT_TEST(ComplexKeys) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+        TKikimrRunner kikimr(LegacyOptimizerSettings());
         auto client = kikimr.GetQueryClient();
         CreateSampleTables(client);
 
@@ -284,7 +288,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
     }
 
     Y_UNIT_TEST(ComplexPayload) {
-        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+        TKikimrRunner kikimr(LegacyOptimizerSettings());
         auto client = kikimr.GetQueryClient();
         CreateSampleTables(client);
 

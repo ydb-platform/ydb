@@ -30,6 +30,7 @@ namespace NKikimr {
 
         public:
             TIntrusivePtr<TBarriersEssence> CreateEssence(const THullCtxPtr &hullCtx) const;
+            const TBlobStorageGroupInfo& GetGroupInfo() const { return MemViewSnap.GetGroupInfo(); }
             TMemViewSnap GetMemViewSnap() const { return MemViewSnap; }
 
         private:
@@ -55,6 +56,9 @@ namespace NKikimr {
             void PutToFresh(ui64 lsn, const TKeyBarrier &key, const TMemRecBarrier &memRec);
             void PutToFresh(std::shared_ptr<TBase::TFreshAppendix> &&a, ui64 firstLsn, ui64 lastLsn);
             void LoadCompleted() override;
+            void SuspendSoftBarriers() { SoftBarriersSuspended = true; }
+            bool AreSoftBarriersSuspended() const { return SoftBarriersSuspended; }
+            void ResumeSoftBarriers();
             void MarkTabletDeleted(ui64 tabletId);
             void MarkTabletsDeleted(const THashSet<ui64> &tabletIds);
             // Apply the records of an SST that was inserted into the level index directly (bulk/full
@@ -63,12 +67,19 @@ namespace NKikimr {
             TBarriersDsSnapshot GetSnapshot(TActorSystem *as);
             TBarriersDsSnapshot GetIndexSnapshot();
             TMemViewSnap GetMemViewSnapshot();
+            const TBlobStorageGroupInfo& GetGroupInfo() const { return MemView->GetGroupInfo(); }
+            void UpdateGroupInfo(const TIntrusivePtr<TBlobStorageGroupInfo>& info, const TMemView::TOnAdvance& onAdvance) {
+                MemView->UpdateGroupInfo(info, onAdvance);
+            }
 
         private:
             TString VDiskLogPrefix;
             std::unique_ptr<TMemView> MemView;
 
-            void BuildMemView();
+            bool SoftBarriersSuspended;
+            bool DeferredSoftBarriers = false;
+            void UpdateView(const TKeyBarrier& key, const TMemRecBarrier& memRec);
+            void BuildMemView(bool softOnly = false);
         };
 
     } // NBarriers

@@ -29,25 +29,24 @@ the NBS2 volume tablet answers (`TEvVolume::AddClient`, `RemoveClient`,
 with the NBS1 field numbers.
 
 The volume's client registrations are in memory and scoped to each tablet
-pipe. They do not create the partition's I/O session. The frontend forwards
-session commands to the partition, which owns that session.
+pipe. The volume tablet owns the disk config, the I/O session, and the
+datapath.
 
 `AddClient` and `MountVolume` validate the supported MVP access/mount modes,
 flags and sequence/generation numbers, rejecting unsupported values. Full
 writer generation handling and fencing are not implemented.
 
-The volume tablet persists only its partition tablet id. After the first
-successful `UpdateVolumeConfig` and on restart, it requests the applied disk
-description from the partition via `StatVolume` with `NoPartition`. It retries
-transient errors and caches the result in memory. The MVP assumes one
-partition and an immutable disk configuration.
+The volume tablet persists the volume config and the former partition local
+DB. After the first successful `UpdateVolumeConfig` and on restart, it serves
+the applied disk description itself. The MVP assumes an immutable disk
+configuration.
 
-Until the description is available, valid `WaitReady`, `StatVolume`,
-`AddClient` and `RemoveClient` requests return `E_REJECTED`. The description
-does not guarantee that the partition is ready for I/O.
+Until the config is loaded, valid `WaitReady`, `StatVolume`,
+`AddClient` and `RemoveClient` requests return `E_REJECTED`.
 `StatVolume` does not report partition statistics or active partition sessions.
-Tablet I/O replies with `E_NOT_IMPLEMENTED`: the partition backend is not
-connected to this tablet interface.
+Tablet-pipe `ReadBlocks`, `WriteBlocks` and `ZeroBlocks` reply with
+`E_NOT_IMPLEMENTED`: nbsd uses the local frontend, which already talks to
+this tablet's storage.
 
 `ReadBlocksLocal` and `WriteBlocksLocal` are process-local buffer operations,
 not tablet-pipe messages. NBS1 converts them to serializable `ReadBlocks` and

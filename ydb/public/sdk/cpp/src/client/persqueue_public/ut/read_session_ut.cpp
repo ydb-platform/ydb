@@ -1748,6 +1748,29 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT(WaitBuffered(reader, 1));
     }
 
+    Y_UNIT_TEST(CorruptKafkaBatchKeepsTheNextMessageBuffered) {
+        using namespace NTopic::NTests;
+        auto batch = KafkaBatch(2);
+        batch.back() = 2; // The last record declares one header past the end of the batch.
+        TMockedTopicReader reader;
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(MakeBlobsResponse({
+            {Ydb::Topic::CODEC_BATCH_KAFKA, 0, 2, batch},
+            {Ydb::Topic::CODEC_RAW, 2, 1, "message"},
+        }));
+        UNIT_ASSERT(WaitBuffered(reader, 2));
+
+        const auto event = reader.Events->GetEvent(false, 1);
+        UNIT_ASSERT(event);
+        const auto& messages = std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetMessages();
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1u);
+        UNIT_ASSERT(messages.front().HasException());
+        UNIT_ASSERT_VALUES_EQUAL(reader.Settings.Counters_->MessagesInflight->Val(), 1);
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+        UNIT_ASSERT(reader.Events->GetEvent(false));
+        UNIT_ASSERT(WaitBuffered(reader, 0));
+    }
+
     Y_UNIT_TEST(CompressedBlobsLeaveTheBufferByTheirOwnWeightInEitherOrder) {
         NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(false);
         NTopic::NTests::CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(true);

@@ -29,6 +29,11 @@ def add_options(p):
                    help='Unblock writes when some group of the pool becomes better than this space color; '
                         'must not be worse than the block color (used only with --database-space-block-color; '
                         'when omitted, the block color is used)')
+    g.add_argument('--enable-separate-database-space-errors', action='store_const', const=True, dest='separate_database_space_errors',
+                   help='Report storage exhaustion separately from database disk quota errors. Enable only when all consumers, '
+                        'including ColumnShard, enforce StorageSpaceExhausted independently on every node.')
+    g.add_argument('--disable-separate-database-space-errors', action='store_const', const=False, dest='separate_database_space_errors',
+                   help='Report storage exhaustion as a disk quota error (default). Allow this change to propagate before downgrading.')
     g.add_argument('--bridge-sync-total-rate', type=int, metavar='BYTES_PER_SECOND',
                    help='Limit of bridge syncer reads for the whole cluster in bytes per second (0 means no limit)')
     g.add_argument('--bridge-sync-max-syncers', type=int, metavar='NUM',
@@ -98,6 +103,8 @@ def create_request(args):
                                 (args.database_space_unblock_color, args.database_space_block_color))
         cmd.DatabaseSpaceBlockColor.append(block)
         cmd.DatabaseSpaceUnblockColor.append(unblock)
+    if args.separate_database_space_errors is not None:
+        cmd.EnableSeparateDatabaseSpaceErrors.append(args.separate_database_space_errors)
     if args.bridge_sync_total_rate is not None:
         cmd.BridgeSyncTotalRateBytesPerSecond.append(args.bridge_sync_total_rate)
     if args.bridge_sync_max_syncers is not None:

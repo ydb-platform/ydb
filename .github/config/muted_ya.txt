@@ -54,7 +54,6 @@ ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeState
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_primary_failure[r3]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_switch_with_third_pile_disconnected[switchover]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r2]
-ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r3]
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_essential
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/serverless test_serverless.py.test_create_table_with_quotas[enable_alter_database_create_hive_first--false-enable_pool_encryption--false]

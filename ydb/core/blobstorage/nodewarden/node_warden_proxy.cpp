@@ -329,4 +329,43 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
     InterpileRequests.erase(it);
 }
 
+namespace {
+
+    class TInterpileAssimilateActor : public TActorBootstrapped<TInterpileAssimilateActor> {
+        const TEvInterpileAssimilate::TPtr Ev;
+
+    public:
+        TInterpileAssimilateActor(TEvInterpileAssimilate::TPtr ev)
+            : Ev(ev)
+        {}
+
+        void Bootstrap() {
+            const auto& msg = *Ev->Get();
+            SendToBSProxy(SelfId(), TGroupId::FromProto(&msg.Record, &NKikimrBlobStorage::TEvInterpileAssimilate::GetGroupId),
+                msg.MakeRequest().release());
+            Become(&TThis::StateFunc);
+        }
+
+        void Handle(TEvBlobStorage::TEvAssimilateResult::TPtr ev) {
+            auto h = IEventHandle::MakeUnique(Ev->Sender, SelfId(),
+                NActors::NewEvent<TEvInterpileAssimilateResult>(*ev->Get(), Ev->Get()->Record.GetReverse()),
+                IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_ASYNC_DATA, 0), Ev->Cookie);
+            if (Ev->InterconnectSession) {
+                h->Rewrite(TEvInterconnect::EvForward, Ev->InterconnectSession);
+            }
+            TActivationContext::Send(std::move(h));
+            PassAway();
+        }
+
+        STRICT_STFUNC(StateFunc,
+            hFunc(TEvBlobStorage::TEvAssimilateResult, Handle)
+        )
+    };
+
+} // anonymous
+
+void TNodeWarden::Handle(TEvInterpileAssimilate::TPtr ev) {
+    Register(new TInterpileAssimilateActor(ev));
+}
+
 #undef ADD_CONTROLS_FOR_DEVICE_TYPES

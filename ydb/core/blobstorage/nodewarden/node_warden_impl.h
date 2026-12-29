@@ -1133,6 +1133,8 @@ namespace NKikimr::NStorage {
         void Handle(TEvInterpilePut::TPtr ev);
         void Handle(TEvBlobStorage::TEvPutResult::TPtr ev);
 
+        void Handle(TEvInterpileAssimilate::TPtr ev);
+
         void Handle(TEvNodeWardenListLocalDDisks::TPtr ev);
 
     };

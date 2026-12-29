@@ -159,7 +159,7 @@ class TLiveCdcMirror {
 
     static void CreateReplication(TEnv<>& destination, const TString& sourceEndpoint, bool global = false) {
         const char* options = global
-            ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
+            ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
             : R"(CONSISTENCY_LEVEL = "ROW")";
         Scheme(destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
@@ -217,6 +217,13 @@ public:
         WaitForReplication(env, [&] { return blocked; }, "first discovery before controller commit");
         observer.Remove();
         UNIT_ASSERT(DescribeReplication(env).GetManagesChangefeeds());
+        env.RunCall([&] {
+            const auto result = Session(env).ExecuteSchemeQuery(
+                "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');").GetValueSync();
+            UNIT_ASSERT(!result.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "FAILOVER_MODE");
+        });
+
         env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/source` DROP CHANGEFEED feed;"); });
         RebootController(env);
         WaitForReplication(env, [&] {

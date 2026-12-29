@@ -21,19 +21,19 @@ private:
     std::vector<TAllocationCacheFamilyStats> AllocationCacheStats;
 
 public:
-    TImpl(ui32 intervalSec, const TActorSystemSetup& setup, NMonitoring::TDynamicCounterPtr counters)
+    TImpl(ui32 intervalSec, const TActorSystemSetup& setup, NMonitoring::TDynamicCounterPtr counters, bool excludeSpinFromUsage)
         : IntervalSec(intervalSec)
         , Counters(counters)
     {
         PoolCounters.resize(setup.GetExecutorsCount());
         for (size_t poolId = 0; poolId < PoolCounters.size(); ++poolId) {
-            PoolCounters[poolId].Init(Counters.Get(), setup.GetPoolName(poolId), setup.GetThreads(poolId));
+            PoolCounters[poolId].Init(Counters.Get(), setup.GetPoolName(poolId), setup.GetThreads(poolId), excludeSpinFromUsage);
         }
         ActorSystemCounters.Init(Counters.Get());
     }
 
     void Bootstrap(const TActorContext& ctx, TStatsCollectingActor* actor) {
-        ctx.Schedule(TDuration::Seconds(IntervalSec), new TEvents::TEvWakeup());
+        ctx.Schedule(TDuration::Seconds(IntervalSec), NActors::NewEvent<TEvents::TEvWakeup>());
         actor->Become(&TStatsCollectingActor::StateWork);
     }
 
@@ -50,7 +50,7 @@ public:
             TExecutorPoolStats poolStats;
             statsSubSystem.GetPoolStats(poolId, poolStats, stats, sharedStats);
             SetAggregatedCounters(PoolCounters[poolId], poolStats, stats, sharedStats);
-            ctx.Schedule(TDuration::MilliSeconds(1), new TEvents::TEvWakeup(poolId + 1));
+            ctx.Schedule(TDuration::MilliSeconds(1), NActors::NewEvent<TEvents::TEvWakeup>(poolId + 1));
             return;
         }
         THarmonizerStats harmonizerStats;
@@ -62,10 +62,10 @@ public:
         ActorSystemCounters.Set(harmonizerStats);
         ActorSystemCounters.SetAllocationCacheStats(AllocationCacheStats);
         actor->OnWakeup(ctx);
-        ctx.Schedule(TDuration::Seconds(IntervalSec) - (ctx.Now() - StartOfCollecting), new TEvents::TEvWakeup(0));
+        ctx.Schedule(TDuration::Seconds(IntervalSec) - (ctx.Now() - StartOfCollecting), NActors::NewEvent<TEvents::TEvWakeup>(0));
     }
 
-    void SetAggregatedCounters(TExecutorPoolCounters& poolCounters, TExecutorPoolStats& poolStats, TVector<TExecutorThreadStats>& stats, TVector<TExecutorThreadStats>& sharedStats) {
+    void SetAggregatedCounters(TExecutorPoolCounters& poolCounters, const TExecutorPoolStats& poolStats, TVector<TExecutorThreadStats>& stats, TVector<TExecutorThreadStats>& sharedStats) {
         // Sum all per-thread counters into the 0th element
         TExecutorThreadStats aggregated;
         for (ui32 idx = 0; idx < stats.size(); ++idx) {
@@ -85,8 +85,9 @@ public:
 TStatsCollectingActor::TStatsCollectingActor(
         ui32 intervalSec,
         const TActorSystemSetup& setup,
-        NMonitoring::TDynamicCounterPtr counters)
-    : Impl(std::make_unique<TImpl>(intervalSec, setup, counters))
+        NMonitoring::TDynamicCounterPtr counters,
+        bool excludeSpinFromUsage)
+    : Impl(std::make_unique<TImpl>(intervalSec, setup, counters, excludeSpinFromUsage))
 {
 }
 
@@ -115,7 +116,7 @@ const TVector<TExecutorPoolCounters>& TStatsCollectingActor::GetPoolCounters() c
 }
 
 const TActorSystemCounters& TStatsCollectingActor::GetActorSystemCounters() const {
-    return Impl->ActorSystemCounters;  
+    return Impl->ActorSystemCounters;
 }
 
 } // NActors

@@ -189,7 +189,7 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxCleanDroppedPaths() {
 
 void TSchemeShard::ScheduleCleanDroppedPaths() {
     if (!CleanDroppedPathsCandidates.empty() && !CleanDroppedPathsInFly && !CleanDroppedPathsDisabled) {
-        Send(SelfId(), new TEvPrivate::TEvCleanDroppedPaths);
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvCleanDroppedPaths>());
         CleanDroppedPathsInFly = true;
     }
 }
@@ -244,7 +244,7 @@ struct TSchemeShard::TTxCleanDroppedSubDomains : public TTransactionBase<TScheme
                 // It's kinda ok to reply from execute, and actually required for tests with reboots
                 // (to not lose event on a tablet reboot).
                 {
-                    ctx.Send(Self->SelfId(), new TEvPrivate::TEvTestNotifySubdomainCleanup(pathId));
+                    ctx.Send(Self->SelfId(), NActors::NewEvent<TEvPrivate::TEvTestNotifySubdomainCleanup>(pathId));
                 }
             } else {
                 // Probably never happens, but better safe than sorry.
@@ -282,7 +282,7 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxCleanDroppedSubDomains(
 
 void TSchemeShard::ScheduleCleanDroppedSubDomains() {
     if (!CleanDroppedSubDomainsCandidates.empty() && !CleanDroppedSubDomainsInFly && !CleanDroppedPathsDisabled) {
-        Send(SelfId(), new TEvPrivate::TEvCleanDroppedSubDomains);
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvCleanDroppedSubDomains>());
         CleanDroppedSubDomainsInFly = true;
     }
 }

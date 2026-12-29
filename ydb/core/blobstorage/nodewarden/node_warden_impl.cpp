@@ -423,7 +423,7 @@ void TNodeWarden::StopInvalidGroupProxy() {
     YDB_LOG_DEBUG_COMP(BS_NODE, "StopInvalidGroupProxy",
         {"marker", "NW15"},
         {"groupId", groupId});
-    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, MakeBlobStorageProxyID(groupId), {}, nullptr, 0));
+    TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, MakeBlobStorageProxyID(groupId), {}, nullptr, 0));
 }
 
 void TNodeWarden::StartRequestReportingThrottler() {
@@ -447,7 +447,7 @@ void TNodeWarden::PassAway() {
     }
     StopInvalidGroupProxy();
     TerminateBlobDepotS3Routers();
-    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, DsProxyNodeMonActor, {}, nullptr, 0));
+    TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, DsProxyNodeMonActor, {}, nullptr, 0));
     return TActorBootstrapped::PassAway();
 }
 
@@ -728,7 +728,7 @@ void TNodeWarden::Bootstrap() {
     Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>(true));
 
     if (Cfg->IsCacheEnabled()) {
-        TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvReadCache, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::New(TEvPrivate::EvReadCache, 0, SelfId(), {}, nullptr, 0));
     }
 
     StartInvalidGroupProxy();
@@ -1020,7 +1020,7 @@ void TNodeWarden::PersistConfig(TString mainYaml, ui64 mainYamlVersion) {
                 YamlConfig->SetMainConfigVersion(mainYamlVersion);
                 ConfigSaveTimer.Reset();
             } else {
-                TActivationContext::Schedule(ConfigSaveTimer.Next(), IEventHandle::Create(SelfId(), {},
+                TActivationContext::Schedule(ConfigSaveTimer.Next(), IEventHandle::New(SelfId(), {},
                     NActors::NewEvent<TEvPrivate::TEvRetrySaveConfig>(std::move(mainYaml), mainYamlVersion), 0, ExpectedSaveConfigCookie));
             }
         };
@@ -1101,7 +1101,7 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerNodeServiceSetUpdate::TPtr
                     pdisk.ShredCookies.emplace(cookie, generation);
 
                     const TActorId actorId = SelfId();
-                    TActivationContext::Send(IEventHandle::Create(MakeBlobStoragePDiskID(LocalNodeId, pdiskId), SelfId(),
+                    TActivationContext::Send(IEventHandle::New(MakeBlobStoragePDiskID(LocalNodeId, pdiskId), SelfId(),
                         NActors::NewEvent<NPDisk::TEvShredPDisk>(generation), IEventHandle::FlagForwardOnNondelivery, cookie, &actorId));
                     pdisk.ShredGenerationIssued.emplace(generation);
 
@@ -1195,7 +1195,7 @@ void TNodeWarden::SendDropDonorQuery(ui32 nodeId, ui32 pdiskId, ui32 vslotId, co
         slot->SetVSlotId(vslotId);
         const ui64 cookie = NextInvokeCookie++;
         if (backoff != TDuration::Zero()) {
-            TActivationContext::Schedule(backoff, IEventHandle::Create(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
+            TActivationContext::Schedule(backoff, IEventHandle::New(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
         } else {
             Send(DistributedConfigKeeperId, ev.release(), 0, cookie);
         }
@@ -1248,7 +1248,7 @@ void TNodeWarden::SendVDiskReport(TVSlotId vslotId, const TVDiskID &vDiskId,
         slot->SetVSlotId(vslotId.VDiskSlotId);
         const ui64 cookie = NextInvokeCookie++;
         if (backoff != TDuration::Zero()) {
-            TActivationContext::Schedule(backoff, IEventHandle::Create(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
+            TActivationContext::Schedule(backoff, IEventHandle::New(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
         } else {
             Send(DistributedConfigKeeperId, ev.release(), 0, cookie);
         }

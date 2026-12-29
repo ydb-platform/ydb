@@ -93,7 +93,7 @@ namespace NKikimr {
             }
 
             void PassAway() override {
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::ActorDied, 0, LeaderId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::ActorDied, 0, LeaderId, SelfId(), nullptr, 0));
                 TActorBootstrapped::PassAway();
             }
 

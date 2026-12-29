@@ -143,7 +143,7 @@ TString BuildCreateReplicationQuery(
         }
     }
 
-    TVector<TString> opts(::Reserve(6 /* max options */));
+    TVector<TString> opts(::Reserve(7 /* max options */));
 
     const auto& params = desc.GetConnectionParams();
     AddConnectionOptions(params, opts);
@@ -154,6 +154,9 @@ TString BuildCreateReplicationQuery(
     opts.push_back(BuildOption("CONSISTENCY_LEVEL", Quote(ToString(desc.GetConsistencyLevel()))));
     if (desc.GetConsistencyLevel() == NReplication::TReplicationDescription::EConsistencyLevel::Global) {
         opts.push_back(BuildOption("COMMIT_INTERVAL", Interval(desc.GetGlobalConsistency().GetCommitInterval())));
+    }
+    if (desc.GetAllowRowConsistencyForTopics()) {
+        opts.push_back(BuildOption("ALLOW_ROW_CONSISTENCY_FOR_TOPICS", "TRUE"));
     }
 
     return std::format(

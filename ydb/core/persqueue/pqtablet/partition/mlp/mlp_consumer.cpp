@@ -892,17 +892,10 @@ void TConsumerActor::ProcessEventQueue() {
         // visibilityDeadline == now (i.e. the message is delivered but unlocked immediately).
         auto visibilityDeadline = now + ev->Get()->GetProcessingTimeout();
 
-        absl::flat_hash_set<ui32> skipMessageGroups; // TODO: remove after SQS migration finished
-        skipMessageGroups.reserve(ev->Get()->Record.GetSkipMessageGroup().size());
-        for (auto& skipMessageGroup : ev->Get()->Record.GetSkipMessageGroup()) {
-            skipMessageGroups.insert(static_cast<ui32>(Hash(skipMessageGroup)) & 0x7FFFFFFF);
-        }
-
         auto read = Storage->Read(
             now,
             visibilityDeadline,
             position,
-            skipMessageGroups,
             ev->Get()->GetMaxNumberOfMessages(),
             ev->Get()->GetReceiveAttemptId()
         );

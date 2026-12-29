@@ -225,7 +225,7 @@ Y_UNIT_TEST(MeasureProxyMemoryWith100kResources) {
             stats.emplace_back(i + 1, 1, 1.0, TTimeSeriesMap<double>(), 0, 0, 0, 0);
         }
         setup.GetRuntime().Send(
-            IEventHandle::Create(setup.GetKesusProxyId(), setup.GetEdgeActor(),
+            IEventHandle::New(setup.GetKesusProxyId(), setup.GetEdgeActor(),
                 NActors::NewEvent<TEvQuota::TEvProxyStats>(std::move(stats))),
             0, true);
         // Advance time past ReplicationReportPeriod (1000ms)

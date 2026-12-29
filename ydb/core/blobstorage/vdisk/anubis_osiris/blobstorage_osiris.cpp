@@ -47,11 +47,13 @@ namespace NKikimr {
         TSaviour(const TIntrusivePtr<THullCtx> &hullCtx,
                  TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
                  TLogoBlobsSnapshot &&snapshot,
-                 const std::shared_ptr<TFilter> &filter)
+                 const std::shared_ptr<TFilter> &filter,
+                 bool lostData)
             : HullCtx(hullCtx)
             , GroupInfo(std::move(groupInfo))
             , Snapshot(std::move(snapshot))
             , Filter(filter)
+            , LostData(lostData)
             , CurIt(HullCtx, &Snapshot)
         {
             Snapshot.FreshSnap.ReleaseIndexRegistrations();
@@ -88,6 +90,7 @@ namespace NKikimr {
         const TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         TLogoBlobsSnapshot Snapshot;
         const std::shared_ptr<TFilter> Filter;
+        const bool LostData; // may this VDisk have had copies nobody knows about?
         const bool AllowNormalOsiris22 = AppData()->FeatureFlags.GetEnableMirror3DCNormalOsirisLayout111Or22();
 
         // As an iterator we position at some element, below are data extracted from this element
@@ -108,7 +111,8 @@ namespace NKikimr {
 
             const TSubgroupPartLayout layout = TSubgroupPartLayout::CreateFromIngress(CurIngress, topology.GType);
             const ui32 idxInSubgroup = topology.GetIdxInSubgroup(self, CurKey.Hash());
-            const ui32 partsMask = GroupInfo->GetPartsToResurrect(CurKey.Hash(), layout, idxInSubgroup, AllowNormalOsiris22);
+            const ui32 partsMask = GroupInfo->GetPartsToResurrect(CurKey.Hash(), layout, idxInSubgroup, AllowNormalOsiris22,
+                LostData);
             if (!partsMask) {
                 return false;
             }
@@ -155,6 +159,7 @@ namespace NKikimr {
         ui64 BlobsResurrected = 0;
         ui64 PartsResurrected = 0;
         const ui64 MaxInFly;
+        const bool LostData;
 
 
         friend class TActorBootstrapped<THullOsirisActor>;
@@ -223,16 +228,16 @@ namespace NKikimr {
 
         void Retry(const TActorContext& ctx) {
             if (HullCtx->VCtx->GetOutOfSpaceState().GetGlobalColor() >= TSpaceColor::RED) {
-                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
                 return;
             }
-            ctx.Send(SkeletonId, new TEvTakeHullSnapshot(true));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
         }
 
         void Handle(TEvTakeHullSnapshotResult::TPtr& ev, const TActorContext& ctx) {
             THullDsSnap& snap = ev->Get()->Snap;
             Saviour.emplace(HullCtx, GroupInfo, std::move(snap.LogoBlobsSnap),
-                std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, snap.BarriersSnap.GetMemViewSnap()));
+                std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, snap.BarriersSnap.GetMemViewSnap()), LostData);
             StartScan(ctx);
         }
 
@@ -270,7 +275,8 @@ namespace NKikimr {
                 TLogoBlobsSnapshot&& logoBlobsSnap,
                 NBarriers::TMemViewSnap barriersMemViewSnap,
                 ui64 confirmedLsn,
-                ui64 anubisOsirisMaxInFly)
+                ui64 anubisOsirisMaxInFly,
+                bool lostData)
             : TActorBootstrapped<THullOsirisActor>()
             , HullCtx(hullCtx)
             , ConfirmedLsn(confirmedLsn)
@@ -279,8 +285,9 @@ namespace NKikimr {
             , SkeletonId(skeletonId)
             , GroupInfo(std::move(groupInfo))
             , Saviour(std::in_place, HullCtx, GroupInfo, std::move(logoBlobsSnap),
-                std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, std::move(barriersMemViewSnap)))
+                std::make_shared<TLogoBlobFilterForOsiris>(HullCtx, std::move(barriersMemViewSnap)), lostData)
             , MaxInFly(anubisOsirisMaxInFly)
+            , LostData(lostData)
         {}
     };
 
@@ -297,9 +304,10 @@ namespace NKikimr {
             TLogoBlobsSnapshot&& logoBlobsSnap,
             NBarriers::TMemViewSnap barriersMemViewSnap,
             ui64 confirmedLsn,
-            ui64 maxInFly) {
+            ui64 maxInFly,
+            bool lostData) {
         return new THullOsirisActor(notifyId, parentId, skeletonId, std::move(groupInfo), hullCtx,
-            std::move(logoBlobsSnap), std::move(barriersMemViewSnap), confirmedLsn, maxInFly);
+            std::move(logoBlobsSnap), std::move(barriersMemViewSnap), confirmedLsn, maxInFly, lostData);
     }
 
 } // NKikimr

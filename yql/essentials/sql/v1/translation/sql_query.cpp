@@ -3,6 +3,7 @@
 #include "sql_checksum.h"
 #include "sql_ddl_backup.h"
 #include "sql_ddl_identity.h"
+#include "sql_ddl_module.h"
 #include "sql_ddl_resource_pool.h"
 #include "sql_ddl_session.h"
 #include "sql_ddl_streaming_query.h"
@@ -171,7 +172,7 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
-        "allow_row_for_topics_in_global",
+        "allow_row_consistency_for_topics",
         "consumer",
         "bootstrap",
         "bootstrap_storage",
@@ -216,7 +217,7 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
             ctx.Context().Error() << "Literal of Interval type is expected for " << key.Name;
             return false;
         }
-    } else if (keyName == "initial_scan" || keyName == "allow_row_for_topics_in_global") {
+    } else if (keyName == "initial_scan" || keyName == "allow_row_consistency_for_topics") {
         if (!value->IsLiteral() || value->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << key.Name;
             return false;
@@ -1848,6 +1849,22 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
                 return false;
             }
 
+            AddStatementToBlocks(blocks, node);
+            break;
+        }
+        case TRule_sql_stmt_core::kAltSqlStmtCore75: {
+            auto node = TModuleTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core75().GetRule_create_module_stmt1());
+            if (!node) {
+                return false;
+            }
+            AddStatementToBlocks(blocks, node);
+            break;
+        }
+        case TRule_sql_stmt_core::kAltSqlStmtCore76: {
+            auto node = TModuleTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core76().GetRule_drop_module_stmt1());
+            if (!node) {
+                return false;
+            }
             AddStatementToBlocks(blocks, node);
             break;
         }

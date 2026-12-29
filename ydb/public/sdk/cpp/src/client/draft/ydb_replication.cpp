@@ -132,6 +132,7 @@ NYdb::NIssue::TIssues IssuesFromMessage(const ::google::protobuf::RepeatedPtrFie
 
 TReplicationDescription::TReplicationDescription(const Ydb::Replication::DescribeReplicationResult& desc)
     : ConnectionParams_(desc.connection_params())
+    , AllowRowConsistencyForTopics_(desc.allow_row_consistency_for_topics())
 {
     if (desc.has_availability_period()) {
         const auto& period = desc.availability_period();
@@ -297,6 +298,10 @@ TReplicationDescription::EConsistencyLevel TReplicationDescription::GetConsisten
 
 const TGlobalConsistency& TReplicationDescription::GetGlobalConsistency() const {
     return std::get<TGlobalConsistency>(ConsistencyLevel_);
+}
+
+bool TReplicationDescription::GetAllowRowConsistencyForTopics() const {
+    return AllowRowConsistencyForTopics_;
 }
 
 

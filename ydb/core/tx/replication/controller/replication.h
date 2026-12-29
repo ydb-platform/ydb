@@ -178,8 +178,10 @@ public:
     };
 
 public:
-    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig config,
-        TString database, ui32 controllerGeneration = 0);
+    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config,
+        const TString& database, ui32 controllerGeneration = 0);
+    explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+        TString&& database, ui32 controllerGeneration = 0);
     explicit TReplication(ui64 id, const TPathId& pathId, const TString& config,
         const TString& database, ui32 controllerGeneration = 0);
 
@@ -208,8 +210,8 @@ public:
     void RemoveTargetDescriber(const TActorId& actorId);
     const THashSet<TActorId>& GetTargetDescribers() const;
     // Target id the next stats round starts from.
-    ui64 GetTargetDescriberCursor() const;
-    void SetTargetDescriberCursor(ui64 value);
+    ui64 GetTargetDescriberCursor(bool includeStats) const;
+    void SetTargetDescriberCursor(bool includeStats, ui64 value);
     // Changes whenever the source connection may change.
     ui64 GetCredentialsRevision() const;
     ui64 GetSchemeShardId() const;

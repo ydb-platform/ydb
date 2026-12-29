@@ -248,6 +248,7 @@ public:
 
     EConsistencyLevel GetConsistencyLevel() const;
     const TGlobalConsistency& GetGlobalConsistency() const;
+    bool GetAllowRowConsistencyForTopics() const;
 
     // Current assigned global transactions and versions queued for assignment.
     // Missing means unavailable; empty lists do not imply that replication caught up.
@@ -274,6 +275,7 @@ private:
         TRowConsistency,
         TGlobalConsistency
     > ConsistencyLevel_;
+    bool AllowRowConsistencyForTopics_;
 
     std::variant<
         TRunningState,

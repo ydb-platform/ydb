@@ -7,6 +7,7 @@
 #include <ydb/core/util/address_classifier.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/net/source_address.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
@@ -109,6 +110,14 @@ TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request) {
     TString remoteAddress = ToString(headers.Get(X_FORWARDED_FOR_HEADER).Before(',')); // Get the first address in the list
     if (remoteAddress.empty()) {
         remoteAddress = NKikimr::NAddressClassifier::ExtractAddress(request->Address->ToString());
+    }
+    return remoteAddress;
+}
+
+TString ExtractRemoteAddress(const IMonHttpRequest& request) {
+    TString remoteAddress = NKikimr::NNet::ExtractFirstForwardedForAddress(request.GetHeader(X_FORWARDED_FOR_HEADER));
+    if (remoteAddress.empty()) {
+        remoteAddress = NKikimr::NAddressClassifier::ExtractAddress(request.GetRemoteAddr());
     }
     return remoteAddress;
 }

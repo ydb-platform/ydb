@@ -172,10 +172,19 @@ namespace NKikimr::NBsController {
                             Self->PDiskSpaceColorBorder = static_cast<T::PDiskSpaceColorBorder::Type>(value);
                             db.Table<T>().Key(true).Update<T::PDiskSpaceColorBorder>(Self->PDiskSpaceColorBorder);
                         }
-                        if (settings.DatabaseSpaceBlockColorSize() || settings.DatabaseSpaceUnblockColorSize()) {
+                        const bool updateThresholds = settings.DatabaseSpaceBlockColorSize() || settings.DatabaseSpaceUnblockColorSize();
+                        if (updateThresholds) {
                             db.Table<T>().Key(true).Update<T::DatabaseSpaceBlockColor, T::DatabaseSpaceUnblockColor>(
                                 databaseSpaceBlockColor, databaseSpaceUnblockColor);
                             Self->DatabaseSpace.SetThresholds(databaseSpaceBlockColor, databaseSpaceUnblockColor);
+                        }
+                        const auto& separateErrors = settings.GetEnableSeparateDatabaseSpaceErrors();
+                        if (!separateErrors.empty()) {
+                            const bool enabled = *separateErrors.rbegin();
+                            db.Table<T>().Key(true).Update<T::EnableSeparateDatabaseSpaceErrors>(enabled);
+                            Self->DatabaseSpace.SetSeparateErrors(enabled);
+                        }
+                        if (updateThresholds || !separateErrors.empty()) {
                             Self->CommitDatabaseSpaceChanges(db);
                         }
                         for (bool value : settings.GetEnableGroupLayoutSanitizer()) {

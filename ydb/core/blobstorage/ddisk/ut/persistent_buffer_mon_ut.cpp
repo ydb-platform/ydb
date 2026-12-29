@@ -125,7 +125,7 @@ struct TMonTest {
     void Request(const TString& params) {
         HttpRequest = std::make_unique<TFakeMonHttpRequest>(HTTP_METHOD_GET,
             "/actors/persistent_buffer?" + params, THttpHeaders(), TString());
-        Runtime.Send(NActors::IEventHandle::Create(Mon, Edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(*HttpRequest)), 0, true);
+        Runtime.Send(NActors::IEventHandle::New(Mon, Edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(*HttpRequest)), 0, true);
     }
 
     void ListBuffers() {
@@ -133,7 +133,7 @@ struct TMonTest {
         auto reply = NActors::MakeEventUnique<TEvNodeWardenListLocalDDisksResult>();
         reply->Infos.push_back({{}, PB});
         reply->Infos.push_back({{}, OtherPB});
-        Runtime.Send(NActors::IEventHandle::Create(Mon, Warden, reply.release(), 0, request->Cookie));
+        Runtime.Send(NActors::IEventHandle::New(Mon, Warden, reply.release(), 0, request->Cookie));
     }
 
     TString Response() {
@@ -166,7 +166,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         reply->AllocatedChunks = reply->MaxChunks = reply->FreeSectors = 0;
         reply->InMemoryCacheSize = reply->InMemoryCacheLimit = 0;
         reply->PendingEvents = reply->DiskOperationsInflight = 0;
-        test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+        test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
         const auto response = test.Response();
         const auto serviceId = ToString(test.PB);
         UNIT_ASSERT_STRING_CONTAINS(response, "<div class=\"pb-mon-buffer\" data-pb=\"" + serviceId + "\">");
@@ -175,7 +175,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         UNIT_ASSERT_STRING_CONTAINS(response, "pb-mon-tablets-content\" hidden");
         UNIT_ASSERT(!response.Contains("id=\"pb-mon-showTablets\""));
         // A completed request's scheduled timeout must be harmless.
-        test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.Edge, NActors::NewEvent<NActors::TEvents::TEvWakeup>(1)));
+        test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.Edge, NActors::NewEvent<NActors::TEvents::TEvWakeup>(1)));
         test.Request("action=tablets&" + test.PBParam() + "&page=-1");
         UNIT_ASSERT_STRING_CONTAINS(test.Response(), "400 Bad Request");
     }
@@ -195,7 +195,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
             .LatencyP99 = {13.25, false},
             .LatencyMax = {16.00060000000001, true},
         });
-        test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+        test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
         const auto response = test.Response();
         UNIT_ASSERT_STRING_CONTAINS(response, ">12.500</td>");
         UNIT_ASSERT_STRING_CONTAINS(response, ">13.250</td>");
@@ -218,7 +218,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         reply->PerTabletStorageLimit = 4096;
         reply->TabletInfos.emplace_back(Max<ui64>(), 1, 3, 4, TInstant::Now(), TInstant::Now(), 2, 1024, 0, 0);
         reply->EraseBarriers[{Max<ui64>(), 0}] = 2;
-        test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+        test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
         const auto response = test.Response();
         UNIT_ASSERT_STRING_CONTAINS(response, "200 OK");
         UNIT_ASSERT_STRING_CONTAINS(response, "Content-Type: application/json");
@@ -247,7 +247,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         reply->TabletsOffset = 20;
         reply->PerTabletStorageLimit = 4096;
         reply->TabletInfos.emplace_back(42, 1, 3, 4, TInstant::Now(), TInstant::Now(), 2, 1024, 0, 0);
-        test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+        test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
 
         const auto response = test.Response();
         UNIT_ASSERT_STRING_CONTAINS(response, "200 OK");
@@ -280,7 +280,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
                 const auto group = static_cast<ui8>(2 * (reply->TabletsOffset + i));
                 reply->TabletInfos.emplace_back(41, 1, 10, 10, TInstant::Now(), TInstant::Now(), 1, 1024, 0, group);
             }
-            test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+            test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
 
             const auto response = test.Response();
             UNIT_ASSERT_STRING_CONTAINS(response, "200 OK");
@@ -318,7 +318,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         auto reply = NActors::MakeEventUnique<NDDisk::TEvPersistentBufferInfo>();
         reply->TabletsTotal = 15;
         reply->TabletsOffset = 14;
-        test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
+        test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.PBEdge, reply.release(), 0, request->Cookie));
         const auto response = test.Response();
         NJson::TJsonValue json;
         UNIT_ASSERT(NJson::ReadJsonTree(TStringBuf(response).SubStr(response.find("\r\n\r\n") + 4), &json));
@@ -386,7 +386,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferMonTest) {
         UNIT_ASSERT_VALUES_EQUAL(responseAt, deadline);
         UNIT_ASSERT_STRING_CONTAINS(responses.front(), "504 Gateway Timeout");
 
-        test.Runtime.Send(NActors::IEventHandle::Create(test.Mon, test.PBEdge,
+        test.Runtime.Send(NActors::IEventHandle::New(test.Mon, test.PBEdge,
             NActors::NewEvent<NDDisk::TEvPersistentBufferInfo>(), 0, request->Cookie));
         test.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);

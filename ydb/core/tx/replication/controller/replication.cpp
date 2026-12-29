@@ -277,7 +277,7 @@ class TReplication::TImpl: public TLagProvider {
         if (!SchemaRoundRequested && monotonic < NextSchemaRound) {
             if (!SchemaRoundScheduled) {
                 SchemaRoundScheduled = true;
-                ctx.Schedule(NextSchemaRound - monotonic, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
+                ctx.Schedule(NextSchemaRound - monotonic, NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(ReplicationId));
             }
             return;
         }
@@ -301,6 +301,7 @@ class TReplication::TImpl: public TLagProvider {
             }
             if (target->GetKind() == ETargetKind::Table) {
                 request.LegacyDstPaths.push_back(CanonizePath(target->GetDstPath()));
+                request.LegacyTables.insert(CanonizePath(target->GetSrcPath()));
             } else if (target->GetKind() == ETargetKind::Topic) {
                 request.LegacyTopics.insert(CanonizePath(target->GetSrcPath()));
             }
@@ -353,7 +354,7 @@ class TReplication::TImpl: public TLagProvider {
 
 public:
     explicit TImpl(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
-        TString&& database, ui32 controllerGeneration)
+            TString&& database, ui32 controllerGeneration)
         : ReplicationId(id)
         , PathId(pathId)
         , Config(std::move(config))
@@ -610,7 +611,7 @@ public:
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
         config.SetReplicateChangefeeds(Config.GetReplicateChangefeeds());
-        config.SetAllowRowForTopicsInGlobal(Config.GetAllowRowForTopicsInGlobal());
+        config.SetAllowRowConsistencyForTopics(Config.GetAllowRowConsistencyForTopics());
         if (Config.HasSchemaSync()) {
             config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
         } else {
@@ -730,7 +731,8 @@ private:
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
-    ui64 TargetDescriberCursor = 0;
+    ui64 TopicLagCursor = 0;
+    ui64 DetailedStatsCursor = 0;
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
@@ -749,8 +751,14 @@ private:
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig config,
-    TString database, ui32 controllerGeneration)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config,
+        const TString& database, ui32 controllerGeneration)
+    : TReplication(id, pathId, NKikimrReplication::TReplicationConfig(config), TString(database), controllerGeneration)
+{
+}
+
+TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+        TString&& database, ui32 controllerGeneration)
     : Impl(std::make_shared<TImpl>(id, pathId, std::move(config), std::move(database), controllerGeneration))
 {
 }
@@ -762,8 +770,8 @@ static auto ParseConfig(const TString& config) {
 }
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config,
-    const TString& database, ui32 controllerGeneration)
-    : TReplication(id, pathId, ParseConfig(config), database, controllerGeneration)
+        const TString& database, ui32 controllerGeneration)
+    : TReplication(id, pathId, ParseConfig(config), TString(database), controllerGeneration)
 {
 }
 
@@ -874,12 +882,16 @@ const THashSet<TActorId>& TReplication::GetTargetDescribers() const {
     return Impl->TargetDescribers;
 }
 
-ui64 TReplication::GetTargetDescriberCursor() const {
-    return Impl->TargetDescriberCursor;
+ui64 TReplication::GetTargetDescriberCursor(bool includeStats) const {
+    return includeStats ? Impl->DetailedStatsCursor : Impl->TopicLagCursor;
 }
 
-void TReplication::SetTargetDescriberCursor(ui64 value) {
-    Impl->TargetDescriberCursor = value;
+void TReplication::SetTargetDescriberCursor(bool includeStats, ui64 value) {
+    if (includeStats) {
+        Impl->DetailedStatsCursor = value;
+    } else {
+        Impl->TopicLagCursor = value;
+    }
 }
 
 ui64 TReplication::GetCredentialsRevision() const {

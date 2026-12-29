@@ -36,6 +36,47 @@ Y_UNIT_TEST_SUITE(TWasmExactBridgeRuntime) {
         const auto arg = TUnboxedValuePod(i64(42)).MakeOptional().MakeOptional();
         UNIT_ASSERT_VALUES_EQUAL(fn->Invoke(&env.ValueBuilder, &arg).GetOptionalValue().GetOptionalValue().Get<i64>(), 42);
     }
+    Y_UNIT_TEST(HandlesInlineAndLargeArgumentLists) {
+        for (size_t count : { 8u, 9u, 30u, 31u }) {
+            TBridgeEnv env;
+            TStringBuilder wat;
+            wat << R"((module
+                (import "env" "memory" (memory i64 8 2097152))
+                (func (export "last") (param i64) (param $r i64))";
+            for (size_t i = 0; i < count; ++i) {
+                wat << " (param i64)";
+            }
+            wat << " (i64.store (local.get $r) (local.get " << count + 1 << "))))";
+            env.AddModule(wat, { "last" });
+            auto fn = env.Function("last", TVector<TWasmTypeNodePtr>(count, env.Type("Int64?")), env.Type("Int64?"));
+            TVector<TUnboxedValuePod> args(count, TUnboxedValuePod(i64(1)));
+            args.back() = TUnboxedValuePod(i64(42));
+            if (count > 30) {
+                UNIT_ASSERT_EXCEPTION_CONTAINS(fn->Invoke(&env.ValueBuilder, args.data()), yexception, "Too many wasm UDF arguments");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(fn->Invoke(&env.ValueBuilder, args.data()).Get<i64>(), 42);
+                args.back() = TUnboxedValuePod();
+                UNIT_ASSERT(!fn->Invoke(&env.ValueBuilder, args.data()));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(env.Query.BridgeNodes->DebugSize(), 0);
+        }
+    }
+
+    Y_UNIT_TEST(ResolvesCachedExportKeyForEachInvocation) {
+        TBridgeEnv env;
+        env.AddModule(R"((module
+            (import "env" "memory" (memory i64 8 2097152))
+            (func (export "echo") (param i64) (param $r i64) (param $a i64)
+                (i64.store (local.get $r) (local.get $a)))))",
+            { "echo" });
+        auto fn = env.Function("echo", { env.Type("Int64") }, env.Type("Int64"));
+        const TUnboxedValuePod arg(i64(17));
+        UNIT_ASSERT_VALUES_EQUAL(fn->Invoke(&env.ValueBuilder, &arg).Get<i64>(), 17);
+        env.Query.Exports.clear();
+        UNIT_ASSERT_EXCEPTION_CONTAINS(fn->Invoke(&env.ValueBuilder, &arg), yexception, "Missing WASM export binding");
+        UNIT_ASSERT_VALUES_EQUAL(env.Query.BridgeNodes->DebugSize(), 0);
+    }
+
     Y_UNIT_TEST(DecimalAndTopLevelSignature) {
         TBridgeEnv env;
         auto builder = env.Builder();

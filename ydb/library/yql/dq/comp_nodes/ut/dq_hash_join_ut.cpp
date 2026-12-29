@@ -13,6 +13,7 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_terminator.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 
 // BlockJoin is not an LLVM toggle; register both twins under sanitizers.
@@ -4121,6 +4122,15 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, true), BlockJoin);
     }
 
+    Y_UNIT_TEST_QUAD(TestTupleKeyWithNullPayloadFilter, BlockJoin, LeftIsBuild) {
+        auto td = CompositeNullTupleKeyTestData(EJoinKind::Inner, false, LeftIsBuild);
+        td.LeftFilter = [setup = td.Setup.get()](TRuntimeNode::TList row) {
+            auto& pb = setup->GetDqProgramBuilder();
+            return pb.Not(pb.Exists(row[0]));
+        };
+        Test(std::move(td), BlockJoin);
+    }
+
     Y_UNIT_TEST_QUAD(TestInnerJoinTupleEqualNulls, BlockJoin, LeftIsBuild) {
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, LeftIsBuild, true), BlockJoin);
         Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, true, LeftIsBuild, true), BlockJoin);
@@ -4929,6 +4939,312 @@ Y_UNIT_TEST_SUITE(TDqHashJoinSettingsCompatibilityTest) {
         UNIT_ASSERT_VALUES_EQUAL(parsed.EqualNullsKeys, keys);
         UNIT_ASSERT(parsed.Mark);
         UNIT_ASSERT_VALUES_EQUAL(parsed.MarkKeys, (TVector<ui32>{1, 2}));
+    }
+}
+
+namespace {
+
+TJoinTestData NativeFilterNullsTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2, 3, 4};
+    TVector<std::optional<i64>> leftVals = {std::nullopt, 5, 20, -10};
+    TVector<ui64> rightKeys = {1, 2, 3, 4};
+    TVector<std::optional<i64>> rightVals = {10, std::nullopt, 15, -20};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = EJoinKind::Inner;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        return pb.Coalesce(
+            pb.Or({
+                pb.And({pb.Exists(left[1]), pb.Greater(left[1], right[1])}),
+                pb.Not(pb.Exists(left[1])),
+            }),
+            pb.NewDataLiteral<bool>(false));
+    };
+    TVector<ui64> expLeftKeys = {1, 3, 4};
+    TVector<std::optional<i64>> expLeftVals = {std::nullopt, 20, -10};
+    TVector<ui64> expRightKeys = {1, 3, 4};
+    TVector<std::optional<i64>> expRightVals = {10, 15, -20};
+    td.Result = ConvertVectorsToTuples(setup, expLeftKeys, expLeftVals, expRightKeys, expRightVals);
+    return td;
+}
+
+TJoinTestData NativeFilterArithmeticTestData(EBuildSide buildSide) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2, 3, 4};
+    TVector<double> leftVals = {1.0, 5.0, 5.1, 10.0};
+    TVector<ui64> rightKeys = {1};
+    TVector<double> rightVals = {10.0};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.JoinSettings.BuildSide = buildSide;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        auto scaled = pb.Mul(pb.NewDataLiteral<double>(0.5), right[1]);
+        auto cond1 = pb.Greater(left[1], scaled);
+        auto cond2 = pb.Less(pb.Sub(left[1], pb.NewDataLiteral<double>(1.0)), right[1]);
+        return pb.Coalesce(pb.And({cond1, cond2}), pb.NewDataLiteral<bool>(false));
+    };
+    TVector<ui64> expLeftKeys = {3, 4};
+    TVector<double> expLeftVals = {5.1, 10.0};
+    TVector<ui64> expRightKeys = {1, 1};
+    TVector<double> expRightVals = {10.0, 10.0};
+    td.Result = ConvertVectorsToTuples(setup, expLeftKeys, expLeftVals, expRightKeys, expRightVals);
+    AsCrossJoin(td);
+    return td;
+}
+
+TJoinTestData NativeFilterRangeTestData(EBuildSide buildSide, bool reverseSub) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> keys = {1, 2, 3, 4, 5, 6};
+    TVector<std::optional<i64>> left = {std::nullopt, 12, 10, 11, 19, 20};
+    TVector<std::optional<i64>> right = {10, std::nullopt, 10, 10, 10, 10};
+    td.Left = ConvertVectorsToTuples(setup, keys, left);
+    td.Right = ConvertVectorsToTuples(setup, keys, right);
+    td.Kind = EJoinKind::Inner;
+    td.JoinSettings.BuildSide = buildSide;
+    td.CommonFilter = [s = td.Setup.get(), reverseSub](TRuntimeNode::TList a, TRuntimeNode::TList b) {
+        auto& pb = s->GetDqProgramBuilder();
+        // Both limits equal 20 on this input. Constant minus column must
+        // fall back for the entire expression, including the first comparison.
+        auto upper = reverseSub ? pb.Sub(pb.NewDataLiteral<i64>(30), b[1])
+                                : pb.Add(b[1], pb.NewDataLiteral<i64>(10));
+        return pb.Coalesce(pb.And({pb.Greater(a[1], b[1]), pb.Less(a[1], upper)}),
+                           pb.NewDataLiteral<bool>(false));
+    };
+    TVector<ui64> expectedKeys = {4, 5};
+    TVector<std::optional<i64>> expectedLeft = {11, 19};
+    TVector<std::optional<i64>> expectedRight = {10, 10};
+    td.Result = ConvertVectorsToTuples(setup, expectedKeys, expectedLeft, expectedKeys, expectedRight);
+    return td;
+}
+
+TJoinTestData NativeFilterStringsTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    const TString longA = TString(300, 'a') + "1";
+    const TString longB = TString(300, 'a') + "2";
+    const TString longC = TString(300, 'b') + "0";
+    TVector<ui64> leftKeys = {1, 2, 3, 4};
+    TVector<TString> leftVals = {"alpha", "zeta", longA, longC};
+    TVector<ui64> rightKeys = {1, 2, 3, 4};
+    TVector<TString> rightVals = {"beta", "beta", longB, longB};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = EJoinKind::Inner;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        return pb.Coalesce(pb.Less(left[1], right[1]), pb.NewDataLiteral<bool>(false));
+    };
+    TVector<ui64> expLeftKeys = {1, 3};
+    TVector<TString> expLeftVals = {"alpha", longA};
+    TVector<ui64> expRightKeys = {1, 3};
+    TVector<TString> expRightVals = {"beta", longB};
+    td.Result = ConvertVectorsToTuples(setup, expLeftKeys, expLeftVals, expRightKeys, expRightVals);
+    return td;
+}
+
+TJoinTestData NativeFilterKindTestData(EJoinKind kind, EBuildSide buildSide) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2, 3};
+    TVector<i64> leftVals = {10, 20, 30};
+    TVector<ui64> rightKeys = {1, 2, 4};
+    TVector<i64> rightVals = {5, 25, 100};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = kind;
+    td.JoinSettings.BuildSide = buildSide;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        return pb.Coalesce(pb.Greater(left[1], right[1]), pb.NewDataLiteral<bool>(false));
+    };
+
+    if (kind == EJoinKind::Inner) {
+        td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{1}, TVector<i64>{10}, TVector<ui64>{1}, TVector<i64>{5});
+    } else if (kind == EJoinKind::Left) {
+        td.Result = ConvertVectorsToTuples(
+            setup,
+            TVector<ui64>{1, 2, 3}, TVector<i64>{10, 20, 30},
+            TVector<std::optional<ui64>>{1, std::nullopt, std::nullopt},
+            TVector<std::optional<i64>>{5, std::nullopt, std::nullopt});
+    } else if (kind == EJoinKind::Cross) {
+        td.Result = ConvertVectorsToTuples(
+            setup,
+            TVector<ui64>{1, 2, 3, 3}, TVector<i64>{10, 20, 30, 30},
+            TVector<ui64>{1, 1, 1, 2}, TVector<i64>{5, 5, 5, 25});
+        AsCrossJoin(td);
+    } else if (kind == EJoinKind::LeftSemi) {
+        td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{1}, TVector<i64>{10});
+        FilterRenamesForSemiAndOnlyJoins(td);
+    } else if (kind == EJoinKind::LeftOnly) {
+        td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{2, 3}, TVector<i64>{20, 30});
+        FilterRenamesForSemiAndOnlyJoins(td);
+    } else if (kind == EJoinKind::Full) {
+        td.Result = ConvertVectorsToTuples(
+            setup,
+            TVector<std::optional<ui64>>{1, 2, 3, std::nullopt, std::nullopt},
+            TVector<std::optional<i64>>{10, 20, 30, std::nullopt, std::nullopt},
+            TVector<std::optional<ui64>>{1, std::nullopt, std::nullopt, 2, 4},
+            TVector<std::optional<i64>>{5, std::nullopt, std::nullopt, 25, 100});
+    }
+    return td;
+}
+
+TJoinTestData NativeFilterUnwrapTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2, 3};
+    TVector<i64> leftVals = {10, 20, 30};
+    TVector<ui64> rightKeys = {1, 2};
+    TVector<std::optional<i64>> rightVals = {5, 25};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = EJoinKind::Left;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        auto rhs = pb.Unwrap(right[1], pb.NewDataLiteral<NUdf::EDataSlot::String>("rhs"), "test", 1, 1);
+        return pb.Coalesce(
+            pb.And({pb.Greater(left[1], rhs), pb.Less(left[1], pb.Add(rhs, pb.NewDataLiteral<i64>(10)))}),
+            pb.NewDataLiteral<bool>(false));
+    };
+    td.Result = ConvertVectorsToTuples(
+        setup,
+        TVector<ui64>{1, 2, 3}, TVector<i64>{10, 20, 30},
+        TVector<std::optional<ui64>>{1, std::nullopt, std::nullopt},
+        TVector<std::optional<i64>>{5, std::nullopt, std::nullopt});
+    return td;
+}
+
+TJoinTestData NativeFilterUnwrapNullTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2};
+    TVector<i64> leftVals = {10, 20};
+    TVector<ui64> rightKeys = {1, 2};
+    TVector<std::optional<i64>> rightVals = {5, std::nullopt};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = EJoinKind::Inner;
+    td.CommonFilter = [s = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        auto rhs = pb.Unwrap(right[1], pb.NewDataLiteral<NUdf::EDataSlot::String>("rhs"), "test", 1, 1);
+        return pb.Coalesce(pb.Greater(left[1], rhs), pb.NewDataLiteral<bool>(false));
+    };
+    td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{1}, TVector<i64>{10}, TVector<ui64>{1}, TVector<i64>{5});
+    return td;
+}
+
+TJoinTestData NativeFilterFallbackTestData() {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TVector<ui64> leftKeys = {1, 2, 3, 4};
+    TVector<ui64> leftVals = {3, 4, 6, 7};
+    TVector<ui64> rightKeys = {1, 2, 3, 4};
+    TVector<ui64> rightVals = {10, 20, 30, 40};
+    td.Left = ConvertVectorsToTuples(setup, leftKeys, leftVals);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys, rightVals);
+    td.Kind = EJoinKind::Inner;
+    td.LeftFilter = [s = td.Setup.get()](TRuntimeNode::TList left) -> TRuntimeNode {
+        auto& pb = s->GetDqProgramBuilder();
+        return pb.Coalesce(
+            pb.Equals(pb.Mod(left[1], pb.NewDataLiteral<ui64>(3)), pb.NewDataLiteral<ui64>(0)),
+            pb.NewDataLiteral<bool>(false));
+    };
+    td.Result = ConvertVectorsToTuples(
+        setup,
+        TVector<ui64>{1, 3}, TVector<ui64>{3, 6},
+        TVector<ui64>{1, 3}, TVector<ui64>{10, 30});
+    return td;
+}
+
+}
+
+Y_UNIT_TEST_SUITE(TDqNativeJoinFilterTest) {
+    Y_UNIT_TEST(NativeFilterCompilerMatchesAndDeclines) {
+        TDqSetup<false> setup;
+        auto& pb = setup.GetDqProgramBuilder();
+        auto* i64Type = pb.NewDataType(NUdf::TDataType<i64>::Id);
+        auto* optI64Type = pb.NewOptionalType(i64Type);
+        auto* dblType = pb.NewDataType(NUdf::TDataType<double>::Id);
+        auto* strType = pb.NewDataType(NUdf::TDataType<char*>::Id);
+
+        auto probeI64 = pb.Arg(optI64Type);
+        auto buildI64 = pb.Arg(i64Type);
+        auto probeDbl = pb.Arg(dblType);
+        auto buildDbl = pb.Arg(dblType);
+        auto probeStr = pb.Arg(strType);
+        auto buildStr = pb.Arg(strType);
+
+        THashMap<const TNode*, NNativeJoinFilter::TColRef> argMap;
+        argMap.emplace(probeI64.GetNode(), NNativeJoinFilter::TColRef{.Side = ESide::Probe, .UserIdx = 0});
+        argMap.emplace(buildI64.GetNode(), NNativeJoinFilter::TColRef{.Side = ESide::Build, .UserIdx = 0});
+        argMap.emplace(probeDbl.GetNode(), NNativeJoinFilter::TColRef{.Side = ESide::Probe, .UserIdx = 1});
+        argMap.emplace(buildDbl.GetNode(), NNativeJoinFilter::TColRef{.Side = ESide::Build, .UserIdx = 1});
+        argMap.emplace(probeStr.GetNode(), NNativeJoinFilter::TColRef{.Side = ESide::Probe, .UserIdx = 2});
+        argMap.emplace(buildStr.GetNode(), NNativeJoinFilter::TColRef{.Side = ESide::Build, .UserIdx = 2});
+
+        const auto cmp1 = pb.Coalesce(pb.Greater(probeDbl, pb.Mul(pb.NewDataLiteral<double>(0.5), buildDbl)), pb.NewDataLiteral<bool>(false));
+        UNIT_ASSERT(static_cast<bool>(NNativeJoinFilter::TCompiler::TryCompile(cmp1, argMap)));
+
+        const auto cmp2 = pb.And({
+            pb.Or({pb.Greater(probeI64, buildI64), pb.Not(pb.Exists(probeI64))}),
+            pb.LessOrEqual(probeStr, buildStr),
+        });
+        UNIT_ASSERT(static_cast<bool>(NNativeJoinFilter::TCompiler::TryCompile(cmp2, argMap)));
+
+        const auto unsupported = pb.Equals(pb.Mod(buildI64, pb.NewDataLiteral<i64>(3)), pb.NewDataLiteral<i64>(0));
+        UNIT_ASSERT(!static_cast<bool>(NNativeJoinFilter::TCompiler::TryCompile(unsupported, argMap)));
+
+        const auto unwrapped = pb.Unwrap(probeI64, pb.NewDataLiteral<NUdf::EDataSlot::String>("unwrap"), "test", 1, 1);
+        const auto unwrapCmp = pb.Coalesce(pb.Greater(unwrapped, buildI64), pb.NewDataLiteral<bool>(false));
+        UNIT_ASSERT(static_cast<bool>(NNativeJoinFilter::TCompiler::TryCompile(unwrapCmp, argMap)));
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterNullsAndThreeValuedLogic, BlockJoin) {
+        Test(NativeFilterNullsTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterArithmeticAndScale, BlockJoin) {
+        for (EBuildSide buildSide : {EBuildSide::Right, EBuildSide::Left}) {
+            Test(NativeFilterArithmeticTestData(buildSide), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterRangeAndFallback, BlockJoin) {
+        for (EBuildSide buildSide : {EBuildSide::Right, EBuildSide::Left}) {
+            Test(NativeFilterRangeTestData(buildSide, false), BlockJoin);
+            Test(NativeFilterRangeTestData(buildSide, true), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterStringsEmbeddedAndOverflow, BlockJoin) {
+        Test(NativeFilterStringsTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterAllJoinKinds, BlockJoin) {
+        for (EBuildSide buildSide : {EBuildSide::Right, EBuildSide::Left}) {
+            for (EJoinKind kind : {EJoinKind::Inner, EJoinKind::Left, EJoinKind::LeftSemi, EJoinKind::LeftOnly, EJoinKind::Cross, EJoinKind::Full}) {
+                Test(NativeFilterKindTestData(kind, buildSide), BlockJoin);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterFallbackForUnsupportedExpr, BlockJoin) {
+        Test(NativeFilterFallbackTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterUnwrapPresentValues, BlockJoin) {
+        Test(NativeFilterUnwrapTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(NativeFilterUnwrapNullThrows, BlockJoin) {
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(NativeFilterUnwrapNullTestData(), BlockJoin), TTerminateException,
+                                       "Failed to unwrap empty optional");
     }
 }
 } // namespace NKikimr::NMiniKQL

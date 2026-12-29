@@ -753,6 +753,7 @@ void TOpMap::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
     // A Map appends columns and preserves the input partitioning.
     Props.Metadata->KeyColumns = inputMetadata.KeyColumns;
+    Props.Metadata->KeyWithEquivalents = inputMetadata.KeyWithEquivalents;
     Props.Metadata->ShuffledByColumns = GetInputShuffling(*this, planProps);
     Props.Metadata->SourceStatsColumns = inputMetadata.SourceStatsColumns;
     Props.Metadata->HintRelations = inputMetadata.HintRelations;
@@ -992,6 +993,9 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->Type = CBOStats.Type;
 
     Props.Metadata->KeyColumns = ComputeKeysAfterJoin(this);
+    if (CBOStats.KeyColumns && !CBOStats.KeyColumns->Equivalents.empty()) {
+        Props.Metadata->KeyWithEquivalents = std::move(CBOStats.KeyColumns);
+    }
     const auto& outputs = GetOutputIUs();
     for (const auto* input : GetChildren()) {
         Props.Metadata->SourceStatsColumns.UnionWith(input->Props.Metadata->SourceStatsColumns);

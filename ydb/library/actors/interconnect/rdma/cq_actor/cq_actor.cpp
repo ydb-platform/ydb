@@ -83,7 +83,7 @@ public:
 
     void operator()(TQueuePair* qp) noexcept {
         ActorSystem->Send(DestroyerActorId,
-            new TEvPrivateDestroyQp(std::unique_ptr<TQueuePair>(qp)));
+            NActors::NewEvent<TEvPrivateDestroyQp>(std::unique_ptr<TQueuePair>(qp)));
     }
 
 private:
@@ -123,7 +123,7 @@ public:
 
         Counters->Misses->Inc();
         FillRequested.store(true, std::memory_order_release);
-        if (!actorCtx.Send(CacheFiller, new TEvPrivateFillCache(std::move(cq)))) {
+        if (!actorCtx.Send(CacheFiller, NActors::NewEvent<TEvPrivateFillCache>(std::move(cq)))) {
             return ICq::TQpCacheError();
         }
         return ICq::TQpCacheEmpty();
@@ -140,7 +140,7 @@ public:
             Y_DEBUG_ABORT_UNLESS(cachedQps > 0);
             qp.reset();
         }
-        ActorSystem->Send(CacheFiller, new TEvPrivateStopCache);
+        ActorSystem->Send(CacheFiller, NActors::NewEvent<TEvPrivateStopCache>());
     }
 
     bool IsStopped() const noexcept {
@@ -245,7 +245,7 @@ private:
         if (!FillScheduled) {
             FillScheduled = true;
             FillCq = std::move(ev->Get()->Cq);
-            Send(SelfId(), new TEvPrivateDoFillCache);
+            Send(SelfId(), NActors::NewEvent<TEvPrivateDoFillCache>());
         }
     }
 
@@ -294,7 +294,7 @@ private:
         // retry and request the next cycle after the cache is drained.
         NotifyWaiters(LastFillStatus);
         if (terminalError) {
-            Send(CqActorId, new TEvPrivateInvalidateCq(Ctx, std::move(cq), terminalError));
+            Send(CqActorId, NActors::NewEvent<TEvPrivateInvalidateCq>(Ctx, std::move(cq), terminalError));
         }
     }
 
@@ -320,13 +320,13 @@ private:
     void Notify(TActorId waiter, TQpCache::EFillStatus status) {
         switch (status) {
             case TQpCache::EFillStatus::Ready:
-                Send(waiter, new TEvQpCacheReady);
+                Send(waiter, NActors::NewEvent<TEvQpCacheReady>());
                 break;
             case TQpCache::EFillStatus::NoResources:
-                Send(waiter, new TEvQpCacheNoResources);
+                Send(waiter, NActors::NewEvent<TEvQpCacheNoResources>());
                 break;
             case TQpCache::EFillStatus::Error:
-                Send(waiter, new TEvQpCacheError);
+                Send(waiter, NActors::NewEvent<TEvQpCacheError>());
                 break;
         }
     }
@@ -425,7 +425,7 @@ public:
         VerbsDestroyerActorId = Register(new TVerbsDestroyerActor(),
                 TMailboxType::HTSwap, RdmaActorParams.QpActorPoolId);
 
-        Schedule(PeriodicActionInterval, new TEvents::TEvWakeup());
+        Schedule(PeriodicActionInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STRICT_STFUNC(StateFunc,
@@ -443,7 +443,7 @@ public:
             return false;
         }
         auto rv = Send(MakePollerActorId(),
-            new NActors::TEvPollerRegister(new TAsyncEventDesctiptor(ctx), SelfId(), SelfId()));
+            NActors::NewEvent<NActors::TEvPollerRegister>(new TAsyncEventDesctiptor(ctx), SelfId(), SelfId()));
         Y_ABORT_UNLESS(rv, "actor system poller service must present");
         return true;
     }
@@ -491,14 +491,14 @@ public:
             const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
             qpCache = std::make_shared<TQpCache>(RdmaActorParams.KeepQpPreinited,
                 fillerActor, actorSystem, QpCacheCounters);
-            Send(fillerActor, new TEvPrivateRegisterCache(qpCache));
+            Send(fillerActor, NActors::NewEvent<TEvPrivateRegisterCache>(qpCache));
         }
 
         const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
         const TActorId destroyerActorId = VerbsDestroyerActorId;
         TCqDestroyer cqDestroyer = [actorSystem, destroyerActorId](ICq* cq) noexcept {
             actorSystem->Send(destroyerActorId,
-                new TEvPrivateDestroyCq(std::unique_ptr<ICq>(cq)));
+                NActors::NewEvent<TEvPrivateDestroyCq>(std::unique_ptr<ICq>(cq)));
         };
         auto cqPtr = CqFactory(rdmaCtx, MemPool, qpCache, std::move(cqDestroyer));
         auto it = CqMap.find(rdmaCtx);
@@ -559,7 +559,7 @@ public:
             MemPool->Tick(time);
         }
 
-        Schedule(PeriodicActionInterval, new TEvents::TEvWakeup());
+        Schedule(PeriodicActionInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 private:
 

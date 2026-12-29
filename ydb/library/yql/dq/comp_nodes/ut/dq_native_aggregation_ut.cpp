@@ -757,10 +757,10 @@ Y_UNIT_TEST_SUITE(TDqNativeAggregationTest) {
         const auto* call = static_cast<TCallable*>(root.GetNode());
         const auto param = AS_VALUE(TTupleLiteral, call->GetInput(OperatorParams))->GetValue(0);
         const auto descriptors = call->GetInput(NativeDescriptors);
-        const auto reject = [&](const char* error, ui32 version, TRuntimeNode tail) {
+        const auto read = [&](TRuntimeNode params, TRuntimeNode tail) {
             TCallableBuilder builder(env, call->GetType()->GetName(), root.GetStaticType());
             for (ui32 i = 0; i < NativeDescriptors; ++i) {
-                builder.Add(i == OperatorParams ? pb.NewTuple({param, pb.NewDataLiteral<ui32>(version)}) : call->GetInput(i));
+                builder.Add(i == OperatorParams ? params : call->GetInput(i));
             }
             if (tail) {
                 builder.Add(tail);
@@ -769,7 +769,21 @@ Y_UNIT_TEST_SUITE(TDqNativeAggregationTest) {
             TDqSetup<false> reader;
             const auto program = DeserializeRuntimeNode(wire, reader.GetDqProgramBuilder().GetTypeEnvironment());
             auto* input = static_cast<TCallable*>(program.GetNode())->GetInput(Input).GetNode();
-            UNIT_ASSERT_EXCEPTION_CONTAINS(reader.BuildGraph(program, {input}), yexception, error);
+            reader.BuildGraph(program, {input});
+        };
+        const auto versionOne = pb.NewDataLiteral<ui32>(1);
+        const auto disabled = pb.NewDataLiteral<bool>(false);
+        read(pb.NewTuple({param, versionOne, disabled, pb.NewDataLiteral<ui32>(42)}), descriptors);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(read(pb.NewTuple({}), descriptors), yexception, "Invalid hash operator parameters");
+        if (!Combine) {
+            const auto enabled = pb.NewDataLiteral<bool>(true);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(read(pb.NewTuple({enabled, versionOne, enabled}), descriptors),
+                yexception, "Conflicting hash aggregate spilling flags");
+            UNIT_ASSERT_EXCEPTION_CONTAINS(read(pb.NewTuple({param, versionOne, versionOne}), descriptors),
+                yexception, "Invalid hash operator literal type");
+        }
+        const auto reject = [&](const char* error, ui32 version, TRuntimeNode tail) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(read(pb.NewTuple({param, pb.NewDataLiteral<ui32>(version)}), tail), yexception, error);
         };
         reject("Version zero must not carry native descriptors", 0, descriptors);
         reject("Unsupported native aggregation version or argument count", 2, descriptors);

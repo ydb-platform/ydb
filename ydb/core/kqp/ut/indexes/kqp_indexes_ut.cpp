@@ -1,4 +1,5 @@
 #include <ydb/core/statistics/ut_common/ut_common.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
@@ -159,15 +160,8 @@ Y_UNIT_TEST_SUITE(KqpIndexMetadata) {
         }
     }
 
-    void TestNoReadFromMainTableBeforeJoin() {
-        using namespace NYql;
-        using namespace NYql::NNodes;
-
-        TKikimrSettings settings;
-        TKikimrRunner kikimr(settings);
-
-        auto& server = kikimr.GetTestServer();
-        auto gateway = GetIcGateway(server);
+    Y_UNIT_TEST_TWIN(TestNoReadFromMainTableBeforeJoin, NewRbo) {
+        TKikimrRunner kikimr(TKikimrSettings(RowTablePlanConfig(NewRbo)).SetWithSampleTables(false));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -184,10 +178,15 @@ Y_UNIT_TEST_SUITE(KqpIndexMetadata) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
 
-        // core optimizer should inject CoExtractMembert over KqlReadTableIndex with columns set based on ORDER BY
-        // after that KqlReadTableIndex has all columns present in index and should be rewriten in to index read
-        // limit must be applied in to this (index read) stage.
-        // As result we have limited numbers of lookups from main table
+        // The first index row fails the covered predicate. More than 11 other rows match.
+        TStringBuilder rows;
+        rows << "REPLACE INTO tg (b, id, pa_id, system_date, type, status, am) VALUES ";
+        for (ui32 id = 10; id < 25; ++id) {
+            rows << (id == 10 ? "" : ", ") << R"(("b"u, ")" << id
+                 << R"("u, "p"u, Timestamp("2020-01-01T00:00:00Z"), "t"u, ")"
+                 << (id == 24 ? "excluded" : "s") << R"("u, CAST("1" AS Decimal(22,9))))";
+        }
+        AssertSuccessResult(session.ExecuteDataQuery(rows, TTxControl::BeginTx().CommitTx()).GetValueSync());
 
         {
             const TString query(Q1_(R"(
@@ -239,24 +238,40 @@ Y_UNIT_TEST_SUITE(KqpIndexMetadata) {
             NJson::ReadJsonTree(explainResult.GetPlan(), &plan, true);
             UNIT_ASSERT(ValidatePlanNodeIds(plan));
             Cerr << plan << Endl;
-            auto mainTableAccess = CountPlanNodesByKv(plan, "Table", "tg");
-            UNIT_ASSERT_VALUES_EQUAL(mainTableAccess, 1);
+            const TString filterNode = NewRbo ? "Limit-Filter-TableRangeScan" : "Limit-Filter";
+            UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "Node Type", filterNode), 1);
+            const auto limitFilter = FindPlanNodeByKv(plan, "Node Type", filterNode);
+            const auto limits = FindPlanNodes(limitFilter, "Limit");
+            UNIT_ASSERT_VALUES_EQUAL(limits.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(limits.front(), "11");
+            UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "Table", "tg/tg_index/indexImplTable"), 1);
 
-            auto indexTableAccess = CountPlanNodesByKv(plan, "Table", "tg/tg_index/indexImplTable");
-            UNIT_ASSERT_VALUES_EQUAL(indexTableAccess, 1);
+            const auto params = TParamsBuilder()
+                .AddParam("$b_1").Utf8("b").Build()
+                .AddParam("$pa_id_1").Utf8("p").Build()
+                .AddParam("$b_2").Utf8("b").Build()
+                .AddParam("$constant_param_1").Timestamp(TInstant::Seconds(1609459200)).Build()
+                .AddParam("$constant_param_2").Utf8("z").Build()
+                .AddParam("$type_1").BeginList().AddListItem().Utf8("excluded").EndList().Build()
+                .AddParam("$status_1").Utf8("excluded").Build()
+                .AddParam("$am_1").Decimal(TDecimalValue("0", 22, 9)).Build()
+                .Build();
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+            AssertSuccessResult(result);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 11);
+            TResultSetParser parser(result.GetResultSet(0));
+            for (ui32 id = 23; id >= 13; --id) {
+                UNIT_ASSERT(parser.TryNextRow());
+                const auto actualId = parser.ColumnParser("id").GetOptionalUtf8();
+                UNIT_ASSERT_VALUES_EQUAL(actualId.value(), std::to_string(id));
+            }
 
-            auto filterOnIndex = CountPlanNodesByKv(plan, "Node Type", "Limit-Filter");
-            UNIT_ASSERT_VALUES_EQUAL(filterOnIndex, 1);
-
-            auto limitFilterNode = FindPlanNodeByKv(plan, "Node Type", "Limit-Filter");
-            auto val = FindPlanNodes(limitFilterNode, "Limit");
-            UNIT_ASSERT_VALUES_EQUAL(val.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(val[0], "11");
+            const TString mainTable = NewRbo ? "/Root/tg" : "tg";
+            UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "Table", mainTable), 1);
+            AssertTableReads(result, "/Root/tg/tg_index/indexImplTable", 12);
+            AssertTableReads(result, "/Root/tg", 11);
         }
-    }
-
-    Y_UNIT_TEST(TestNoReadFromMainTableBeforeJoin) {
-        TestNoReadFromMainTableBeforeJoin();
     }
 
     Y_UNIT_TEST(HandleWriteOnlyIndex) {
@@ -3852,9 +3867,9 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         }
     }
 
-    Y_UNIT_TEST(SecondaryIndexUsingInJoin2) {
+    Y_UNIT_TEST_TWIN(SecondaryIndexUsingInJoin2, NewRbo) {
         auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
+        auto serverSettings = TKikimrSettings(RowTablePlanConfig(NewRbo)).SetKqpSettings({setting}).SetWithSampleTables(false);
         TKikimrRunner kikimr(serverSettings);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::BUILD_INDEX, NActors::NLog::PRI_TRACE);
         kikimr.GetTestServer().GetRuntime()->SetLogPriority(NKikimrServices::FLAT_TX_SCHEMESHARD, NActors::NLog::PRI_TRACE);
@@ -3968,16 +3983,9 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 3);
 
-            for (const auto& ta : stats.query_phases(0).table_access()) {
-                if (ta.name() == "/Root/TestTable1") {
-                    UNIT_ASSERT_VALUES_EQUAL(ta.reads().rows(), 3);
-                } else if (ta.name() == "/Root/TestTable2") {
-                    UNIT_ASSERT_VALUES_EQUAL(ta.reads().rows(), 2);
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL(ta.name(), "/Root/TestTable2/Index1/indexImplTable");
-                    UNIT_ASSERT_VALUES_EQUAL(ta.reads().rows(), 2);
-                }
-            }
+            AssertTableReads(result, "/Root/TestTable1", 3);
+            AssertTableReads(result, "/Root/TestTable2/Index1/indexImplTable", 2);
+            AssertTableReads(result, "/Root/TestTable2", 2);
         }
     }
 
@@ -6277,9 +6285,9 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
         });
     }
 
-    Y_UNIT_TEST(CoveringIndexFilterBeforeLookup) {
+    Y_UNIT_TEST_TWIN(CoveringIndexFilterBeforeLookup, NewRbo) {
         auto setting = NKikimrKqp::TKqpSetting();
-        auto serverSettings = TKikimrSettings().SetKqpSettings({setting});
+        auto serverSettings = TKikimrSettings(RowTablePlanConfig(NewRbo)).SetKqpSettings({setting});
         TKikimrRunner kikimr(serverSettings);
 
         auto queryClient = kikimr.GetQueryClient();
@@ -6349,8 +6357,18 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             NJson::TJsonValue planJson;
             NJson::ReadJsonTree(*plan, &planJson, true);
 
-            auto filterCount = CountPlanNodesByKv(planJson, "Node Type", "Filter");
-            UNIT_ASSERT_C(filterCount > 0, "Expected Filter node in the plan (filter on covered columns should be pushed before lookup)");
+            if (NewRbo) {
+                const auto scan = FindPlanNodeByKv(planJson, "Node Type", "Filter-TableRangeScan");
+                UNIT_ASSERT_C(scan.IsDefined(), *plan);
+                UNIT_ASSERT(FindPlanNodeByKv(scan, "Path", "/Root/t_main/ix_ts/indexImplTable").IsDefined());
+                const auto filter = FindPlanNodeByKv(scan, "Name", "Filter");
+                UNIT_ASSERT_C(filter.IsDefined(), *plan);
+                const auto& predicate = filter["Predicate"].GetStringSafe();
+                UNIT_ASSERT_STRING_CONTAINS(predicate, "state_a");
+                UNIT_ASSERT_STRING_CONTAINS(predicate, "state_b");
+            } else {
+                UNIT_ASSERT_C(CountPlanNodesByKv(planJson, "Node Type", "Filter") > 0, *plan);
+            }
 
             auto indexAccess = CountPlanNodesByKv(planJson, "Table", "t_main/ix_ts/indexImplTable");
             UNIT_ASSERT_C(indexAccess > 0, "Expected access to index table ix_ts");
@@ -6370,7 +6388,7 @@ R"([[#;#;["Primary1"];[41u]];[["Secondary2"];[2u];["Primary2"];[42u]];[["Seconda
             auto yson = NYdb::FormatResultSetYson(result.GetResultSet(0));
             Cerr << "Result: " << yson << Endl;
 
-            CompareYson(R"([
+            CompareYsonUnordered(R"([
                 [[1735689600000000u];["A1"];["B1"];["D1"]];
                 [[1735689600000000u];["A1"];["B1"];["D2"]]
             ])", yson);

@@ -144,6 +144,17 @@
             ]
         },
         {
+            "Name": "TYtflowSessionAggregate",
+            "Base": "TYtflowOpBase",
+            "Match": {"Type": "Callable", "Name": "YtflowSessionAggregate!"},
+            "Children": [
+                {"Index": 3, "Name": "Keys", "Type": "TCoAtomList"},
+                {"Index": 4, "Name": "UpdateStateLambda", "Type": "TCoLambda"},
+                {"Index": 5, "Name": "PostprocessLambda", "Type": "TCoLambda"},
+                {"Index": 6, "Name": "SavedStateType", "Type": "TExprBase"}
+            ]
+        },
+        {
             "Name": "TYtflowLookupJoinScope",
             "Base": "TExprBase",
             "Match": {"Type": "Tuple"},

@@ -125,18 +125,13 @@ struct TQueryTransformEnv {
     NYql::NDq::TFakeCASetup Setup;
 
     TQueryTransformEnv(const TBinding& binding, ui32 timeoutMs = 5000, ui32 batchRows = 1, ui32 batchBytes = 0, ui32 maxBufferedRows = 65536,
-        ui64 maxBufferedBytes = 0, bool grpcInsecure = true, bool useStore = false, ui32 cpuBudgetMs = 0)
+        ui64 maxBufferedBytes = 0, bool grpcInsecure = true, TStringBuf storeModule = {}, ui32 cpuBudgetMs = 0)
         : Module(MakeTempName())
         , Manifest(MakeTempName())
+        , UsesStore(!storeModule.empty())
     {
-        TFileOutput(Module.Name()).Write(NResource::Find("/fq_transport_coroutine.wasm"));
-        TFileOutput(Manifest.Name()).Write(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"));
         NFq::NConfig::TWasmServicesConfig config;
         config.SetEnabled(true);
-        config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::LOCAL_FILES);
-        auto* module = config.AddModules();
-        module->SetModulePath(Module.Name());
-        module->SetManifestPath(Manifest.Name());
         config.SetCallTimeoutMs(timeoutMs);
         config.SetCpuBudgetMs(cpuBudgetMs);
         config.SetMaxBatchRows(batchRows);
@@ -161,22 +156,26 @@ struct TQueryTransformEnv {
         if (binding.Protocol == EProtocol::Grpc) {
             entry->set_protocol(FederatedQuery::ExternalService::GRPC);
         }
-        std::shared_ptr<const IServiceModuleSource> source;
-        UsesStore = useStore;
-        if (useStore) {
+        const auto manifest = NResource::Find("/ydb/udfs/wasm/profile/manifest.json");
+        if (UsesStore) {
             config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::UDF_STORE);
-            config.ClearModules();
-            // Initialize the executor factory before the module exists: UDF Store
-            // loads modules asynchronously after ydbd/FQ startup.
-            source = RegisterServiceTransforms(Factory, config, 1);
-            const auto bytes = NResource::Find("/fq_transport_coroutine.wasm");
-            NKikimr::NUdfStore::NWasm::TWasmLoadParams params;
-            params.Manifest = NKikimr::NUdfStore::NWasm::ParseManifest(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"));
-            params.ModuleWasmData = bytes;
-            params.ModuleObjectCode = NKikimr::NUdfStore::NWasm::CompileModuleObjectCode(bytes, NYdb::NWasm::EBytecodeFormat::Binary);
-            NKikimr::NUdfStore::NWasm::LoadWasmFromManifest(params);
         } else {
-            source = RegisterServiceTransforms(Factory, config, 1);
+            TFileOutput(Module.Name()).Write(NResource::Find("/fq_transport_coroutine.wasm"));
+            TFileOutput(Manifest.Name()).Write(manifest);
+            config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::LOCAL_FILES);
+            auto* module = config.AddModules();
+            module->SetModulePath(Module.Name());
+            module->SetManifestPath(Manifest.Name());
+        }
+        // UDF Store loads modules asynchronously after ydbd/FQ startup.
+        const auto source = RegisterServiceTransforms(Factory, config, 1);
+        if (UsesStore) {
+            TWasmLoadParams params;
+            params.Manifest = NKikimr::NUdfStore::NWasm::ParseManifest(manifest);
+            params.ModuleWasmData = storeModule;
+            params.ModuleFormat = DetectBytecodeFormatFromBody(storeModule);
+            params.ModuleObjectCode = CompileModuleObjectCode(storeModule, params.ModuleFormat);
+            LoadWasmFromManifest(params);
         }
         auto gateway = CreateServiceGatewayFactory(*source, config, { { "profiles", connection } });
         auto description =

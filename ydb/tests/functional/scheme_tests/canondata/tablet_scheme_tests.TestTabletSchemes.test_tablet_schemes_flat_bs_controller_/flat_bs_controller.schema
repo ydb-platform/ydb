@@ -175,6 +175,11 @@
                 "ColumnId": 36,
                 "ColumnName": "BridgeSyncVerticalSlots",
                 "ColumnType": "Uint32"
+            },
+            {
+                "ColumnId": 37,
+                "ColumnName": "EnableSeparateDatabaseSpaceErrors",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -214,7 +219,8 @@
                     33,
                     34,
                     35,
-                    36
+                    36,
+                    37
                 ],
                 "RoomID": 0,
                 "Codec": 0,

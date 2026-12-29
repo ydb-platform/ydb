@@ -20,6 +20,7 @@ from github_actions.export_runner_capacity import (
     github_jobs_incomplete,
     hosts_that_fit,
     index_runner_jobs,
+    attach_instance_disks,
     instance_nrd_gib,
     display_workflow,
     enrich_run_pull,
@@ -67,7 +68,7 @@ def vm(name, cores, ram_gib, created, labels=None, status="RUNNING", zone=""):
 class FootprintsYamlTest(unittest.TestCase):
     def test_sizes_come_from_runners_footprints_yml(self):
         specs, default = load_label_footprints()
-        self.assertEqual(default, {"vcpu": 64.0, "ram_gb": 256.0, "nrd_ssd_gb": 2417.0})
+        self.assertEqual(default, {"vcpu": 64.0, "ram_gb": 256.0, "nrd_ssd_gb": 3069.0})
         self.assertEqual(
             specs["build-preset-analytic-node"],
             {"vcpu": 8.0, "ram_gb": 64.0, "nrd_ssd_gb": 186.0},
@@ -80,7 +81,15 @@ class FootprintsYamlTest(unittest.TestCase):
 
 class DiskSizeTest(unittest.TestCase):
     def test_ghrun_defaults_to_relw_nrd(self):
-        self.assertEqual(instance_nrd_gib(vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})), 2417.0)
+        self.assertEqual(instance_nrd_gib(vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})), 3069.0)
+
+    def test_list_payload_uses_disk_lookup(self):
+        row = vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})
+        row["bootDisk"] = {"diskId": "d1", "mode": "READ_WRITE"}
+        attach_instance_disks(row, {
+            "d1": {"id": "d1", "size": str(int(2790 * (1024 ** 3))), "typeId": "network-ssd-nonreplicated"},
+        })
+        self.assertEqual(instance_nrd_gib(row), 2790.0)
 
     def test_tiny_ghrun_defaults_to_186(self):
         self.assertEqual(instance_nrd_gib(vm("ghrun-tiny", 4, 8, "2026-10-02T14:23:23Z", {"ghrun": "tiny"})), 186.0)
@@ -168,7 +177,7 @@ class SnapshotRowsTest(unittest.TestCase):
         }, True)
         by_key = {(row["kind"], row["name"]): row for row in rows}
         self.assertEqual(by_key[("runner", "ghrun-busy")]["state"], "busy")
-        self.assertEqual(by_key[("runner", "ghrun-busy")]["nrd_gib"], 2417.0)
+        self.assertEqual(by_key[("runner", "ghrun-busy")]["nrd_gib"], 3069.0)
         self.assertEqual(by_key[("runner", "ghrun-busy")]["workflow"], "PR-check")
         self.assertEqual(by_key[("runner", "ghrun-idle")]["state"], "idle")
         self.assertEqual(by_key[("runner", "ghrun-new")]["state"], "idle")

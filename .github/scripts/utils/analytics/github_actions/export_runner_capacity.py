@@ -64,6 +64,7 @@ GITHUB_JOB_LIST_ATTEMPTS = 2
 QUOTA_URL = "https://quota-manager.api.cloud.yandex.net/quota-manager/v1/quotaLimits"
 FOLDERS_URL = "https://resource-manager.api.cloud.yandex.net/resource-manager/v1/folders"
 INSTANCES_URL = "https://compute.api.cloud.yandex.net/compute/v1/instances"
+DISKS_URL = "https://compute.api.cloud.yandex.net/compute/v1/disks"
 SIZE_KEYS = ("vcpu", "ram_gb", "nrd_ssd_gb")
 OPTIONAL = (
     "workflow", "job_name", "branch", "run_url", "pr_number", "pr_title",
@@ -263,6 +264,25 @@ def instance_cores(instance: Dict[str, Any]) -> Optional[float]:
 def instance_ram_gib(instance: Dict[str, Any]) -> Optional[float]:
     raw = as_float(_pick(instance.get("resources") or {}, "memory") or instance.get("ram"))
     return None if raw is None else bytes_to_gib(raw)
+
+
+def attach_instance_disks(instance: Dict[str, Any], disks: Dict[str, Dict[str, Any]]) -> None:
+    def fill(disk: Any) -> None:
+        if not isinstance(disk, dict):
+            return
+        info = disks.get(_pick(disk, "disk_id", "diskId") or "")
+        if not info:
+            return
+        if disk.get("size") in (None, "") and info.get("size") not in (None, ""):
+            disk["size"] = info.get("size")
+        if not _pick(disk, "type_id", "typeId", "type"):
+            disk["typeId"] = info.get("typeId") or info.get("type_id")
+
+    fill(_pick(instance, "boot_disk", "bootDisk"))
+    extra = _pick(instance, "secondary_disks", "secondaryDisks") or []
+    if isinstance(extra, list):
+        for item in extra:
+            fill(item)
 
 
 def instance_nrd_gib(instance: Dict[str, Any], specs=None, default=None) -> Optional[float]:
@@ -715,12 +735,25 @@ def fetch_instances(cloud_id: str, token: Optional[str] = None) -> List[Dict[str
     for folder in cloud_list(FOLDERS_URL, token, {"cloudId": cloud_id, "pageSize": "1000"}, "folders"):
         if not isinstance(folder, dict) or folder.get("status") not in (None, "ACTIVE"):
             continue
+        folder_instances = []
         for instance in cloud_list(INSTANCES_URL, token, {"folderId": folder["id"], "pageSize": "1000"}, "instances"):
             if isinstance(instance, dict):
                 copied = dict(instance)
                 copied["_folder_id"] = folder.get("id") or ""
                 copied["_folder_name"] = folder.get("name") or ""
-                instances.append(copied)
+                folder_instances.append(copied)
+        # instances.list has diskId only; size/type live on the disk.
+        try:
+            disks = {
+                disk["id"]: disk
+                for disk in cloud_list(DISKS_URL, token, {"folderId": folder["id"], "pageSize": "1000"}, "disks")
+                if isinstance(disk, dict) and disk.get("id")
+            }
+            for instance in folder_instances:
+                attach_instance_disks(instance, disks)
+        except Exception as exc:  # noqa: BLE001 — YAML footprint is still a usable fallback
+            print("Warning: disks were not loaded for folder %s (%s)" % (folder.get("id"), exc), file=sys.stderr)
+        instances.extend(folder_instances)
     return instances
 
 

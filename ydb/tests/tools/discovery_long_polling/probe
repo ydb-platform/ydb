@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+if [[ -x bin/runtime/python/bin/python ]]; then
+    export PATH="$PWD/bin/runtime/java/bin:$PWD/bin/runtime/dotnet:$PATH"
+    python="$PWD/bin/runtime/python/bin/python"
+else
+    python="$PWD/.venv/bin/python"
+fi
+if [[ ${1:-} == report ]]; then
+    exec "$python" report.py "$2"
+fi
+exec "$python" run.py "$@"

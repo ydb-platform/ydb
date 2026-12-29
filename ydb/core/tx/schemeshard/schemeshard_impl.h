@@ -764,6 +764,7 @@ public:
 
     const TTableInfo* GetMainTableForIndex(TPathId indexTableId) const;
     bool IsBackupTable(TPathId pathId) const;
+    EPathCategory GetPathCategory(const TPathElement& path) const;
 
     TPathId ResolvePathIdForDomain(TPathId pathId) const;
     TPathId ResolvePathIdForDomain(TPathElement::TPtr pathEl) const;

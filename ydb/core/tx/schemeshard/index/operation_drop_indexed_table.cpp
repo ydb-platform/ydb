@@ -38,10 +38,10 @@ void DropPath(NIceDb::TNiceDb& db, TOperationContext& context,
     context.SS->PersistUserAttributes(db, path->PathId, path->UserAttrs, nullptr);
 
     auto domainInfo = context.SS->ResolveDomainInfo(path->PathId);
-    domainInfo->DecPathsInside(context.SS);
+    domainInfo->DecPathsInside(context.SS, 1, context.SS->GetPathCategory(*path.Base()));
 
     auto parentDir = path.Parent();
-    DecAliveChildrenDirect(operationId, parentDir.Base(), context); // for correct discard of ChildrenExist prop
+    DecAliveChildrenDirect(operationId, parentDir.Base(), context, path->IsBackupIndex); // for correct discard of ChildrenExist prop
     ++parentDir->DirAlterVersion;
     context.SS->PersistPathDirAlterVersion(db, parentDir.Base());
 

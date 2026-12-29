@@ -6681,23 +6681,24 @@ THashSet<TShardIdx> TSchemeShard::CollectAllShards(const THashSet<TPathId> &path
     return shards;
 }
 
-void TSchemeShard::UncountNode(TPathElement::TPtr node) {
-    const auto isBackupTable = IsBackupTable(node->PathId);
-    EPathCategory pathCategory;
-    if (isBackupTable) {
-        pathCategory = EPathCategory::Backup;
-    } else if (node->IsSystemDirectory() || node->IsSysView()) {
-        pathCategory = EPathCategory::System;
-    } else {
-        pathCategory = EPathCategory::Regular;
+EPathCategory TSchemeShard::GetPathCategory(const TPathElement& path) const {
+    if (path.IsBackupIndex || (path.IsTable() && IsBackupTable(path.PathId))) {
+        return EPathCategory::Backup;
     }
+    if (path.IsSystemDirectory() || path.IsSysView()) {
+        return EPathCategory::System;
+    }
+    return EPathCategory::Regular;
+}
 
+void TSchemeShard::UncountNode(TPathElement::TPtr node) {
+    const auto pathCategory = GetPathCategory(*node);
     if (node->IsDomainRoot()) {
         ResolveDomainInfo(node->ParentPathId)->DecPathsInside(this, 1, pathCategory);
     } else {
         ResolveDomainInfo(node)->DecPathsInside(this, 1, pathCategory);
     }
-    PathsById.at(node->ParentPathId)->DecAliveChildrenPrivate(isBackupTable);
+    PathsById.at(node->ParentPathId)->DecAliveChildrenPrivate(pathCategory == EPathCategory::Backup);
 
     TabletCounters->Simple()[COUNTER_USER_ATTRIBUTES_COUNT].Sub(node->UserAttrs->Size());
 

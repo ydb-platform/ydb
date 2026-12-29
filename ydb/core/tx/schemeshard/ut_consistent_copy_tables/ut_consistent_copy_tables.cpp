@@ -79,6 +79,67 @@ Y_UNIT_TEST_SUITE(TSchemeShardConsistentCopyTablesTest) {
         {"value"});
     }
 
+    Y_UNIT_TEST_FLAG(BackupIndexDoesNotConsumePathQuota, ForceDrop) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        NSchemeShard::TSchemeLimits limits;
+        limits.MaxPaths = 4; // Table, index, implementation table and one directory.
+        SetSchemeshardSchemaLimits(runtime, limits);
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "idx"
+                KeyColumnNames: ["value"]
+                Type: EIndexTypeGlobal
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+        env.TestWaitNotification(runtime, txId);
+
+        TestConsistentCopyTables(runtime, ++txId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/Backup"
+                IsBackup: true
+                OmitIndexes: false
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto backup = TestDescribeResult(DescribePath(runtime, "/MyRoot/Backup"),
+            {NLs::IsBackupTable(true), NLs::IndexesCount(1)});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Backup/idx/indexImplTable"),
+            {NLs::IsBackupTable(true)});
+
+        // The last user path must remain reusable while the backup exists.
+        auto checkQuota = [&] {
+            TestRmDir(runtime, ++txId, "/MyRoot", "Dir");
+            env.TestWaitNotification(runtime, txId);
+            TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+            env.TestWaitNotification(runtime, txId);
+            TestMkDir(runtime, ++txId, "/MyRoot", "Extra", {NKikimrScheme::StatusResourceExhausted});
+        };
+        checkQuota();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkQuota();
+
+        if constexpr (ForceDrop) {
+            TestForceDropUnsafe(runtime, ++txId, backup.PathId.LocalPathId);
+        } else {
+            TestDropTable(runtime, ++txId, "/MyRoot", "Backup");
+        }
+        env.TestWaitNotification(runtime, txId);
+        checkQuota();
+    }
+
     Y_UNIT_TEST(ConsistentCopyTableWithGlobalAsyncIndex) {
         ConsistentCopyTableWithIndex(R"(
             IndexDescription {

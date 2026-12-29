@@ -10,6 +10,9 @@ std::vector<TGranuleOrdered> TGranulesStorage::GetGranulesForCompaction(
     std::vector<TGranuleOrdered> granulesSorted;
     const TDuration actualizationLag = NYDBTest::TControllers::GetColumnShardController()->GetCompactionActualizationLag();
     const auto actor = [&](const TInternalPathId /*pathId*/, const std::shared_ptr<TGranuleMeta>& granule) {
+        if (granule->IsDropped()) {
+            return;
+        }
         if (pathIds.empty()) {
             granule->ActualizeOptimizer(now, actualizationLag);
         }

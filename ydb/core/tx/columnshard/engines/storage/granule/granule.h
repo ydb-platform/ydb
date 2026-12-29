@@ -35,6 +35,7 @@ class TGranuleMeta: TNonCopyable {
 private:
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
     std::set<TSnapshot> Truncates;
+    bool Dropped = false;
     // LocalDB metadata is erased, but the portion stays in memory until Complete.
     THashSet<ui64> ErasingPortions;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
@@ -255,6 +256,14 @@ public:
         if (OptimizerPlanner->GetActualizationInstant() + recalcLag < currentInstant) {
             OptimizerPlanner->Actualize(currentInstant);
         }
+    }
+
+    void MarkDropped() {
+        Dropped = true;
+    }
+
+    bool IsDropped() const {
+        return Dropped;
     }
 
     bool IsErasable() const {

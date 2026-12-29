@@ -391,6 +391,10 @@ public:
     TConclusionStatus ConstructBlobs(TConstructionContext& context) noexcept;
     virtual ~TColumnEngineChanges();
 
+    const TString& GetAbortedReason() const {
+        return AbortedReason;
+    }
+
     bool IsAborted() const {
         return StateGuard.GetStage() == NChanges::EStage::Aborted;
     }

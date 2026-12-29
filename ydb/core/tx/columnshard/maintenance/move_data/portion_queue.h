@@ -37,6 +37,14 @@ public:
     void OnPortionRetired(ui64 id);
     void OnPortionErased(ui64 id);
 
+    size_t GetRewriteCandidateCount() const {
+        return RewriteQueue.size();
+    }
+
+    size_t GetTrackedCount() const {
+        return Entries.size();
+    }
+
     bool HasRewriteCandidates() const {
         return !RewriteQueue.empty();
     }

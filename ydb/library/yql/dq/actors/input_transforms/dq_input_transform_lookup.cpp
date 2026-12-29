@@ -828,7 +828,6 @@ public:
                     } else {
                         ui32 listLength = key.GetListLength();
                         minKeyListLength = std::min(minKeyListLength, listLength);
-                        output.PayloadExtraSize += listLength * sizeof(NUdf::TUnboxedValue);
                     }
                 }
                 output.PayloadExtraSize += minKeyListLength * RightOutputColumns * sizeof(NUdf::TUnboxedValue);

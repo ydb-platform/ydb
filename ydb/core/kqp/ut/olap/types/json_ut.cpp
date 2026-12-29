@@ -1729,6 +1729,11 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`$$SIMPLE|TRIVIAL$$`)
         ------
         SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`, `SPARSED_DETECTOR_KFF`=`0`)
+        ------
+        SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=b_index, TYPE=BLOOM_NGRAMM_FILTER,
             FEATURES=`{"column_name" : "Col2", "ngramm_size" : 3, "hashes_count" : 2, "filter_size_bytes" : 4096,
                         "records_count" : 1024, "case_sensitive" : true, "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"a"."b"'}}`);
@@ -1737,11 +1742,6 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_index, TYPE=BLOOM_FILTER,
             FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01,
                         "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"a"."b"'}}`);
-        ------
-        SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
-                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
-                    `DICTIONARY_UNIQUE_FRACTION`=`1`, `SPARSED_DETECTOR_KFF`=`0`)
         ------
         DATA:
         REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (1u, JsonDocument('{"a":{"b":"first"}}')), (2u, JsonDocument('{"a":"scalar"}')),

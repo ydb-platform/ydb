@@ -115,9 +115,11 @@ void TActivityStats::InitCountersForActivity(ui32 activityType) {
 
 // TExecutorPoolCounters
 
-void TExecutorPoolCounters::Init(NMonitoring::TDynamicCounters* group, const TString& poolName, ui32 threads) {
+void TExecutorPoolCounters::Init(NMonitoring::TDynamicCounters* group, const TString& poolName, ui32 threads, bool excludeSpinFromUsage) {
     LastElapsedSeconds = 0;
+    LastSpinSeconds = 0;
     Usage = 0;
+    ExcludeSpinFromUsage = excludeSpinFromUsage;
     UsageTimer.Reset();
     Name = poolName;
     Threads = threads;
@@ -231,7 +233,8 @@ void TExecutorPoolCounters::Set(const TExecutorPoolStats& poolStats, const TExec
     *DecreasingThreadsByExchange = poolStats.DecreasingThreadsByExchange;
     *NotEnoughCpuExecutions = stats.NotEnoughCpuExecutions;
 
-    *SpinningTimeUs = poolStats.SpinningTimeUs;
+    const double spinSeconds = ::NHPTimer::GetSeconds(stats.SpinningTicks());
+    *SpinningTimeUs = spinSeconds*1'000'000;
     *SpinThresholdUs = poolStats.SpinThresholdUs;
 
     LegacyActivationTimeHistogram.Set(stats.ActivationTimeHistogram);
@@ -264,12 +267,17 @@ void TExecutorPoolCounters::Set(const TExecutorPoolStats& poolStats, const TExec
     // TODO[serxa]: It doesn't account for contention. Use 1 - parkedTicksDelta / seconds / numThreads KIKIMR-11916
     Threads = poolStats.CurrentThreadCount;
     LimitThreads = poolStats.PotentialMaxThreadCount;
-    const double currentUsage = LimitThreads > 0 ? ((elapsedSeconds - LastElapsedSeconds) / seconds / LimitThreads) : 0;
+    double elapsedDelta = elapsedSeconds - LastElapsedSeconds;
+    if (ExcludeSpinFromUsage) {
+        elapsedDelta -= std::min(spinSeconds - LastSpinSeconds, elapsedDelta);
+    }
+    const double currentUsage = LimitThreads > 0 ? (elapsedDelta / seconds / LimitThreads) : 0;
 
     // update usage factor according to smoothness
     const double smoothness = 0.5;
     Usage = currentUsage * smoothness + Usage * (1.0 - smoothness);
     LastElapsedSeconds = elapsedSeconds;
+    LastSpinSeconds = spinSeconds;
 #else
     Y_UNUSED(stats);
     Y_UNUSED(poolStats);

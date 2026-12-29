@@ -318,7 +318,6 @@ namespace NActors {
         poolStats.CurrentThreadCount = GetThreadCount();
         poolStats.DefaultThreadCount = GetDefaultThreadCount();
         poolStats.MaxThreadCount = GetMaxThreadCount();
-        poolStats.SpinningTimeUs = Ts2Us(SpinningTimeUs);
         poolStats.SpinThresholdUs = Ts2Us(SpinThresholdCycles);
         statsCopy.resize(PoolThreads + 1);
         // Save counters from the pool object

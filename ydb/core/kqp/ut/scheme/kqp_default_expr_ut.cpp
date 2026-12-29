@@ -6743,7 +6743,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 SimulatedTenants.emplace(&Runner.GetTestServer());
                 CreateTenantInSimulatedRuntime(Runtime(), *SimulatedTenants, "/Root/Tenant", "hdd");
             }
-            WaitForTenantCompute();
+            WaitForTenantCompute(Runtime());
 
             // Only the tenant can validate DEFAULT expressions.
             Runner.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableDefaultFromExpression(false);
@@ -6782,7 +6782,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             UNIT_ASSERT_VALUES_EQUAL(column->default_from_expression().expression(), expression);
         }
 
-    private:
         static TKikimrSettings Settings(bool useRealThreads) {
             auto config = DefaultExprAppConfig();
             config.MutableFeatureFlags()->SetAllowYdbRequestsWithoutDatabase(true);
@@ -6794,8 +6793,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 .SetStoragePoolTypes({"hdd"});
         }
 
-        void WaitForTenantCompute() {
-            auto& runtime = *Runner.GetTestServer().GetRuntime();
+        static void WaitForTenantCompute(NActors::TTestActorRuntime& runtime) {
             const auto rootCompiler = MakeKqpCompileServiceID(runtime.GetNodeId(0));
             const auto tenantValidator = MakeKqpColumnExpressionValidationID(runtime.GetNodeId(1));
             runtime.WaitFor("root and tenant column expression services", [&] {
@@ -6816,10 +6814,61 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             }
         }
 
+    private:
         TKikimrRunner Runner;
         std::optional<Tests::TTenants> SimulatedTenants;
         std::unique_ptr<TTableServiceStub> Stub;
     };
+
+    Y_UNIT_TEST_QUAD(CreateExpressionTableWhenTenantAppearsDuringValidation, WithRootHeader, WithIndex) {
+        TKikimrRunner runner(TTenantTableRpcFixture::Settings(/*useRealThreads=*/false));
+        auto& server = runner.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        const TString tenant = "/Root/Tenant";
+        auto request = MakeRpcCreateTable("Tenant/T");
+        AddRpcDefaultColumn(request, "v", DefaultExpr);
+        if constexpr (WithIndex) {
+            AddRpcIndexByValue(request);
+        }
+        const TString database = WithRootHeader ? "/Root" : "";
+        auto create = [&] {
+            return NRpcService::DoLocalRpc<TCreateTableRpc>(Ydb::Table::CreateTableRequest(request),
+                database, Nothing(), runtime.GetActorSystem(0));
+        };
+
+        TString validatedDatabase;
+        auto observer = runtime.AddObserver<TValidationRequest>([&](const auto& ev) {
+            validatedDatabase = ev->Get()->Record.GetLogicalDatabase();
+        });
+        TBlockEvents<TValidationResponse> responses(runtime);
+        Y_DEFER { responses.Stop().Unblock(); };
+        auto pending = create();
+        const auto& response = WaitForRpcEvent(runtime, "CREATE validation response", responses, pending);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(validatedDatabase, "/Root");
+
+        Tests::TTenants tenants(&server);
+        CreateTenantInSimulatedRuntime(runtime, tenants, tenant, "hdd");
+        TTenantTableRpcFixture::WaitForTenantCompute(runtime);
+        responses.Stop().Unblock();
+        const auto rejected = runtime.WaitFuture(pending, TableRpcWait).operation();
+        CheckRpcStatus(rejected, StatusIds::UNAVAILABLE);
+        CheckTableRpcIssue(rejected, "Target database changed after column expression validation");
+
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto missing = Navigate(runtime, edge, request.path(), TNavigate::OpTable);
+        UNIT_ASSERT_VALUES_EQUAL(missing->ResultSet.front().Status, TNavigate::EStatus::PathErrorUnknown);
+
+        validatedDatabase.clear();
+        CheckRpcStatus(runtime.WaitFuture(create(), TableRpcWait).operation(), StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(validatedDatabase, tenant);
+        const auto table = Navigate(runtime, edge, request.path(), TNavigate::OpTable);
+        const auto validated = Navigate(runtime, edge, validatedDatabase, TNavigate::OpPath);
+        UNIT_ASSERT(!table->ErrorCount && table->ResultSet.front().DomainInfo);
+        UNIT_ASSERT(!validated->ErrorCount && validated->ResultSet.front().DomainInfo);
+        UNIT_ASSERT_VALUES_EQUAL(table->ResultSet.front().DomainInfo->DomainKey, validated->ResultSet.front().DomainInfo->DomainKey);
+    }
 
     Y_UNIT_TEST(TenantCreateTableWithExpressionWithoutDatabaseHeader) {
         TTenantTableRpcFixture fixture;

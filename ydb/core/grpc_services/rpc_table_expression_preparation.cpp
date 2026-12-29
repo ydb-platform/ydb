@@ -220,9 +220,14 @@ private:
             return Finish(StatusIds::UNAVAILABLE, "Database information is unavailable for column expression validation");
         }
 
+        const auto& domainKey = source.DomainInfo->DomainKey;
+        if (purpose == ESchemaLookup::CreateDirectory) {
+            domainKey.ToProto(Proposal->Record.MutableExpectedDomainKey());
+        }
+
         auto navigate = MakeHolder<TNavigate>();
         auto& entry = navigate->ResultSet.emplace_back();
-        entry.TableId = source.DomainInfo->DomainKey;
+        entry.TableId = domainKey;
         entry.RequestType = TNavigate::TEntry::ERequestType::ByTableId;
         entry.Operation = TNavigate::OpPath;
         entry.RedirectRequired = false;

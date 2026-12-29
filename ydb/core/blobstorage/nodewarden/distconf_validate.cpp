@@ -214,8 +214,24 @@ namespace NKikimr::NStorage {
             if (!current.GetGeneration()) {
                 return "Enable configuration voting after bootstrapping the cluster";
             }
-            if (!proposed.GetSelfManagementConfig().GetEnabled() || proposed.HasClusterState()) {
+            if (!proposed.GetSelfManagementConfig().GetEnabled() || proposed.HasClusterState() != current.HasClusterState()) {
                 return "Disable configuration voting before disabling distconf or converting to bridge";
+            }
+            if (proposed.HasClusterState()) {
+                if (current.GetClusterState().PerPileStateSize() != 2 || proposed.GetClusterState().PerPileStateSize() != 2) {
+                    return "Bridge voting requires two piles";
+                }
+                for (ui32 i : {0u, 1u}) {
+                    const auto id = TBridgePileId::FromPileIndex(i);
+                    const auto before = GetConfigVoters(current, id);
+                    if (!before.DisksSize() || !SameConfigVoters(before, GetConfigVoters(proposed, id))) {
+                        return "Bridge voting requires fixed static groups";
+                    }
+                    if (voting != nextVoting && (current.GetClusterState().GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED
+                            || proposed.GetClusterState().GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED)) {
+                        return "Switch voting only with both piles synchronized";
+                    }
+                }
             }
             const auto voters = GetConfigVoters(proposed);
             if (!voters.DisksSize()) {

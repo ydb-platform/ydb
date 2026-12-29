@@ -45,6 +45,8 @@ namespace NKikimr::NStorage {
         EPropositionMode PropositionMode = EPropositionMode::Normal;
         bool CommitQuorumConfirmed = false;
         bool BridgeFailover = false;
+        TBridgePileId FailoverPile;
+        std::optional<NKikimrBlobStorage::TConfigBallot> FailoverBallot;
         std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
         std::function<void()> OnLeasesRetired; // restarts the proposition then
 
@@ -302,6 +304,8 @@ namespace NKikimr::NStorage {
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);
         void StartRecoveryProposition(TProcessCollectConfigsResult& result);
         void ResumeAfterBridgeRecovery();
+        void PrepareBridgeFailover(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
+        void ProposeBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd, const NKikimrBlobStorage::TStorageConfig& base);
         void CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config, std::function<void()> callback);
         void StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev = true,
             const NKikimrBlobStorage::TStorageConfig *propositionBase = nullptr, bool fromBootstrap = false);

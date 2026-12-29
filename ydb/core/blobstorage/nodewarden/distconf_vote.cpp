@@ -85,6 +85,8 @@ namespace NKikimr::NStorage {
             CheckVoterAfterRestart(ev->Get()->VotePath);
         }
         if (const auto& result = *ev->Get(); result.Outcome == NPDisk::EPDiskMetadataOutcome::OK && result.Record) {
+            // Fence older beats before GetLocalProposeStatus snapshots the lease horizons, even for a late vote.
+            ObserveLeaseMetadata(result.VotePath, *result.Record);
             ObservePendingCommit(*result.Record);
         }
         const auto it = ScatterTasks.find(ev->Cookie);

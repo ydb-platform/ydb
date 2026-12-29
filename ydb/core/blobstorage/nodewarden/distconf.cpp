@@ -170,11 +170,11 @@ namespace NKikimr::NStorage {
                             {"nodeId", SelfId().NodeId()},
                             {"generation", config.GetClusterState().GetGeneration()});
                     }
-                    // recovery of applied configurations is not used in bridge mode, forget its state the cluster could
-                    // have had before being converted
-                    ConfigRecoveryRequired = false;
-                    KnownAppliedConfig.reset();
-                    KnownAppliedConfigConflicting = false;
+                    if (!IsVotingConfig(config)) {
+                        ConfigRecoveryRequired = false;
+                        KnownAppliedConfig.reset();
+                        KnownAppliedConfigConflicting = false;
+                    }
                 }
             } else {
                 Y_ABORT_UNLESS(!BridgeInfo);

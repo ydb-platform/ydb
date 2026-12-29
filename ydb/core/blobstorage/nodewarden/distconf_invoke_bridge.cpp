@@ -1,4 +1,5 @@
 #include "distconf_invoke.h"
+#include "distconf_quorum.h"
 
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 
@@ -349,8 +350,83 @@ namespace NKikimr::NStorage {
             return StartCommitConfirmation(Self->StorageConfig.get());
         }
         BridgeFailover = ValidateBridgeSwitch(cmd);
+        if (BridgeFailover && Self->UsesConfigBallot(*Self->StorageConfig)) {
+            const auto& state = cmd.GetNewClusterState();
+            FailoverPile = TBridgePileId::FromProto(&state, &NKikimrBridge::TClusterState::GetPrimaryPile);
+            if (NBridge::GetPileState(state, FailoverPile) != NKikimrBridge::TClusterState::SYNCHRONIZED) {
+                throw TExError() << "Failover requires a synchronized survivor";
+            }
+            return PrepareConfigBallot();
+        }
+        ProposeBridgeSwitch(cmd, *Self->StorageConfig);
+    }
+
+    void TInvokeRequestHandlerActor::PrepareBridgeFailover(const NKikimrBlobStorage::TConfigBallot& ballot,
+            const TPrepareConfigResult& prepared) {
+        const auto& cmd = std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState();
+        const auto& value = prepared.Accepted ? prepared.Accepted : prepared.Checkpoint;
+        if (!IsVotingConfig(*value) || !value->HasClusterState()) {
+            throw TExNoQuorum() << "Cannot fail over during a change of voting mode";
+        }
+        FailoverBallot = ballot;
+        const auto& state = value->GetClusterState();
+        auto target = cmd.GetNewClusterState();
+        if (!cmd.HasExpectedGeneration()) {
+            target.SetGeneration(state.GetGeneration());
+        }
+        if (IsBridgeSwitchApplied(target, state)) {
+            PropositionMode = EPropositionMode::Recovery;
+            auto replay = *value;
+            const auto *parent = prepared.Accepted ? prepared.Checkpoint.get() : Self->StorageConfig.get();
+            if (TStorageConfigMeta(*parent) != TStorageConfigMeta(value->GetPrevConfig())) {
+                parent = nullptr;
+            }
+            return StartPropositionImpl(&replay, false, parent, false);
+        }
+        if ((cmd.HasExpectedGeneration() && cmd.GetExpectedGeneration() != state.GetGeneration())
+                || NBridge::GetPileState(state, FailoverPile) != NKikimrBridge::TClusterState::SYNCHRONIZED
+                || NBridge::GetPendingPileOperationPileId(value->GetClusterStateDetails())) {
+            throw TExRace() << "Bridge state changed while preparing failover";
+        }
+        auto proceed = [this, value, base = Self->StorageConfig] {
+            if (Self->Binding || Self->StorageConfig != base) {
+                throw TExRace() << "Configuration changed while preparing failover";
+            }
+            auto request = std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState();
+            request.MutableNewClusterState()->SetGeneration(value->GetClusterState().GetGeneration() + 1);
+            ProposeBridgeSwitch(request, *value);
+        };
+        if (!prepared.Accepted && prepared.CheckpointPublished) {
+            return proceed();
+        }
+
+        // Confirm the parent on the survivor without publishing a configuration that still requires both piles.
+        TEvScatter task;
+        *task.MutableVotingLayout() = GetConfigVoters(*value, FailoverPile);
+        auto* accept = task.MutableProposeStorageConfig();
+        *accept->MutableBallot() = ballot;
+        *accept->MutableConfig() = *value;
+        IssueScatterTask(std::move(task), [this, value, parent = prepared.Checkpoint, proceed = std::move(proceed)](TEvGather* res) {
+            const auto& response = res->GetProposeStorageConfig();
+            if (!res->HasProposeStorageConfig() || !Self->CheckProposalResponse(response, *value, &*FailoverBallot)) {
+                throw TExRace() << "Configuration changed while recovering the failover parent";
+            }
+            auto acks = Self->GetProposalAcks(response, *value, false);
+            if (!HasVoterMajority(GetConfigVoters(*value, FailoverPile), acks)) {
+                throw TExNoQuorum() << "No majority for the failover parent";
+            }
+            const auto until = Self->GetPileLeaseGate(*value, parent.get(), response);
+            if (TActivationContext::Monotonic() < until) {
+                return WaitOutPileLeases(until, proceed);
+            }
+            proceed();
+        });
+    }
+
+    void TInvokeRequestHandlerActor::ProposeBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd,
+            const NKikimrBlobStorage::TStorageConfig& base) {
         const auto& newClusterState = cmd.GetNewClusterState();
-        NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
+        NKikimrBlobStorage::TStorageConfig config = base;
         auto *clusterState = config.MutableClusterState();
         auto *details = config.MutableClusterStateDetails();
         std::vector<std::pair<size_t, NKikimrBridge::TClusterState::EPileState>> changedPiles;
@@ -467,7 +543,7 @@ namespace NKikimr::NStorage {
                     StartProposition(&config, /*mindPrev=*/ false);
                 });
         } else {
-            StartProposition(&config, /*mindPrev=*/ false);
+            StartProposition(&config, /*mindPrev=*/ false, FailoverBallot ? &base : nullptr);
         }
     }
 

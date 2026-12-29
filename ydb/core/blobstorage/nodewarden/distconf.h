@@ -80,13 +80,16 @@ namespace NKikimr::NStorage {
         return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool SupportsConfigVoting(const NKikimrBlobStorage::TStorageConfig& config);
+
     inline bool IsVotingConfig(const NKikimrBlobStorage::TStorageConfig& config) {
-        return config.GetGeneration() && !config.HasClusterState() && config.GetSelfManagementConfig().GetEnabled()
-            && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+        return config.GetGeneration() && config.GetSelfManagementConfig().GetEnabled()
+            && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier() && SupportsConfigVoting(config);
     }
 
     inline bool IsVotingExit(const NKikimrBlobStorage::TStorageConfig& config) {
-        return RequiresCommitBarrier(config) && config.GetPrevConfig().GetGeneration() && !config.HasClusterState()
+        return RequiresCommitBarrier(config) && config.GetPrevConfig().GetGeneration()
+            && SupportsConfigVoting(config)
             && config.GetSelfManagementConfig().GetEnabled() && !config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
@@ -570,6 +573,7 @@ namespace NKikimr::NStorage {
             ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
             EPropositionMode Mode = EPropositionMode::Normal;
+            bool BridgeFailover = false;
             bool Committing = false;
             std::optional<NKikimrBlobStorage::TConfigBallot> Ballot;
             std::vector<TNodeIdentifier> AddedNodes;
@@ -798,7 +802,7 @@ namespace NKikimr::NStorage {
         };
         TPrepareConfigResult GetPreparedConfig(
             const NKikimrBlobStorage::TStorageConfig& base, const NKikimrBlobStorage::TConfigBallot& ballot,
-            const TEvGather::TPrepareStorageConfig& response) const;
+            const TEvGather::TPrepareStorageConfig& response, TBridgePileId singlePile = {}) const;
         bool IsBelowKnownAppliedConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
         bool IsConflictingGenerationAdvance(const TProposition& proposition) const;
         bool IsPropositionCurrent(const TProposition& proposition) const;
@@ -879,7 +883,8 @@ namespace NKikimr::NStorage {
 
         std::optional<TString> StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
             TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
-            bool advancesConflictingGeneration = false, EPropositionMode mode = EPropositionMode::Normal);
+            bool advancesConflictingGeneration = false, EPropositionMode mode = EPropositionMode::Normal,
+            const NKikimrBlobStorage::TConfigBallot *failoverBallot = nullptr);
 
         void CheckForConfigUpdate();
 
@@ -1101,7 +1106,9 @@ namespace NKikimr::NStorage {
 
         const std::shared_ptr<NBridge::TPileLease> PileLease = std::make_shared<NBridge::TPileLease>();
         TMonotonic StartTimestamp; // the beats acknowledged before are not known until a lease runs out since then
-        ui64 LoadedConfigGeneration = 0; // the newest one found on the drives of this node by any read
+        ui64 LoadedConfigGeneration = 0;
+        THashSet<TString> LoadedLeaseDrives;
+        std::shared_ptr<const NKikimrBlobStorage::TConfigVoters> BeatVoters;
         TMonotonic ConfigAppliedTimestamp; // when the generation of the current storage config has been applied
         THashMap<ui64, TMonotonic> AckedGrantHorizons; // grant key -> the end of the leases from the beats acknowledged
         std::deque<std::tuple<ui64, TMonotonic>> SentBeatAcks; // cookies and times of the acks to the parent or static node
@@ -1119,12 +1126,12 @@ namespace NKikimr::NStorage {
             TMonotonic Timestamp;
             google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TEvNodeConfigBeat::TGrant> Grants;
             std::shared_ptr<const TDiskQuorumLayout> QuorumLayout; // of the config the beat has been made with
+            std::shared_ptr<const NKikimrBlobStorage::TConfigVoters> Voters;
             std::vector<ui32> AckedDrives; // by cell of the layout
             THashSet<ui32> AckedNodeIds;
         };
         std::map<ui64, TBeat> Beats; // unconfirmed, by sequence number
         std::shared_ptr<const TDiskQuorumLayout> BeatQuorumLayout;
-        TStorageConfigPtr BeatQuorumLayoutConfig; // the storage config the layout has been made of
         ui64 NextBeatSeq = 1;
         bool BeatScheduled = false;
         THashMap<ui64, TMonotonic> LastBeatExtending; // grant key -> the moment of the last beat extending it
@@ -1141,7 +1148,8 @@ namespace NKikimr::NStorage {
         void HandleBeat();
         void Handle(TEvNodeConfigBeat::TPtr ev);
         void Handle(TEvNodeConfigBeatAck::TPtr ev);
-        ui64 GetNewestKnownConfigGeneration() const;
+        void ObserveLeaseMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record);
+        bool CanAcknowledgeBeat(ui64 generation) const;
         void AcknowledgeBeat(const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TEvNodeConfigBeat::TGrant>& grants);
         void SendBeatAck(ui64 rootGuid, ui64 seq, std::vector<ui32> nodeIds);
         void AcceptBeatConfirmation(const NKikimrBlobStorage::TEvNodeConfigBeat::TConfirmation& confirmation);
@@ -1167,7 +1175,8 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TStorageConfig *parent,
             std::span<std::tuple<TNodeIdentifier, TString, std::optional<ui64>>> drives);
         // when the config having got the quorum may go on, as far as the leases of the grants it retires are concerned
-        TMonotonic GetPileLeaseGate(const TProposition& proposition, const TEvGather::TProposeStorageConfig& res) const;
+        TMonotonic GetPileLeaseGate(const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig *base, const TEvGather::TProposeStorageConfig& res) const;
         void HandlePileLeaseGate(STATEFN_SIG);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1338,10 +1347,11 @@ namespace NKikimr::NStorage {
         BridgeFeatureLevelLocalLeases = 8,
         // Advertised on the wire only. Level 8 in 26.4 supports local leases but skips hot standby and backup piles.
         BridgeFeatureLevelCombined = 9,
+        BridgeFeatureLevelVoting = 10,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
-    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelLocalLeases;
+    constexpr ui32 BridgeFeatureLevel = BridgeFeatureLevelVoting;
 
     // the level the cluster converted to bridged one with this bridge config requires
     inline ui32 GetConversionBridgeFeatureLevel(const NKikimrConfig::TBridgeConfig& bridgeConfig) {
@@ -1352,6 +1362,10 @@ namespace NKikimr::NStorage {
         const auto& registry = config.GetClusterStateDetails().GetPileRegistry();
         return Max<ui32>(registry.GetRequiredFeatureLevel(),
             registry.GetPileListChanged() ? BridgeFeatureLevelPileList : 0);
+    }
+
+    inline bool SupportsConfigVoting(const NKikimrBlobStorage::TStorageConfig& config) {
+        return !config.HasClusterState() || GetRequiredBridgeFeatureLevel(config) >= BridgeFeatureLevelVoting;
     }
 
     inline ui32 GetBridgeConfigWireLevel(const NKikimrBlobStorage::TStorageConfig& config) {

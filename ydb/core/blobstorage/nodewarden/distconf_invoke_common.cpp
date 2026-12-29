@@ -72,7 +72,7 @@ namespace NKikimr::NStorage {
             if (FreshConfigQueryGroup) {
                 FreshConfigQueryGroup->Started = true;
             }
-            if (Self->Scepter && Self->UsesConfigBallot(*Self->StorageConfig) && NeedsConfigPrepare()) {
+            if (Self->Scepter && !BridgeFailover && Self->UsesConfigBallot(*Self->StorageConfig) && NeedsConfigPrepare()) {
                 return PrepareConfigBallot();
             }
             ExecuteQuery();
@@ -125,7 +125,7 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::PrepareConfigBallot(bool retryHigher) {
-        if (!Self->Scepter || Self->Binding) {
+        if ((!Self->Scepter && !FailoverPile) || Self->Binding) {
             throw TExNoQuorum() << "No working root to prepare a configuration ballot";
         }
         Self->PreparedBallot.reset();
@@ -139,13 +139,13 @@ namespace NKikimr::NStorage {
         const auto base = Self->StorageConfig;
         const auto recoveryGeneration = Self->ConfigRecoveryGeneration;
         auto current = [this, base, recoveryGeneration] {
-            return Self->Scepter && !Self->Binding && InvokePipelineGeneration == Self->InvokePipelineGeneration
+            return (Self->Scepter || FailoverPile) && !Self->Binding && InvokePipelineGeneration == Self->InvokePipelineGeneration
                 && Self->ConfigRecoveryGeneration == recoveryGeneration && TStorageConfigMeta(*Self->StorageConfig) == TStorageConfigMeta(*base);
         };
         TEvScatter prepare;
         *prepare.MutablePrepareStorageConfig() = ballot;
         auto* layout = prepare.MutableVotingLayout();
-        *layout = Self->VotingLayout;
+        *layout = FailoverPile ? GetConfigVoters(*base, FailoverPile) : Self->VotingLayout;
         if (layout->GetGeneration() > base->GetGeneration()) {
             const auto source = GetConfigVoters(*base);
             for (const auto& disk : source.GetDisks()) {
@@ -173,7 +173,10 @@ namespace NKikimr::NStorage {
                 }
                 throw TExRace() << "A newer configuration ballot is required";
             }
-            auto prepared = Self->GetPreparedConfig(*base, ballot, response);
+            auto prepared = Self->GetPreparedConfig(*base, ballot, response, FailoverPile);
+            if (FailoverPile && (prepared.Error || prepared.RetryPrepare)) {
+                throw TExNoQuorum() << "Cannot prepare surviving pile: " << prepared.Error;
+            }
             if (prepared.Error) {
                 if (Self->IsBelowKnownAppliedConfig(*base)) {
                     return RecoverVotingExit();
@@ -195,12 +198,15 @@ namespace NKikimr::NStorage {
                 return RecoverVotingExit();
             }
             // An older promise may have been sent before its disk was replaced.
-            if (prepared.NeedsCheckpointSync && checkpoint->GetGeneration() > knownGeneration) {
+            if (!FailoverPile && prepared.NeedsCheckpointSync && checkpoint->GetGeneration() > knownGeneration) {
                 InvokeOtherActor(*Self, &TDistributedConfigKeeper::ObserveVotingLayout, GetConfigVoters(*checkpoint));
                 return PrepareConfigBallot(retryHigher);
             }
             if (prepared.RetryPrepare && !retryHigher) {
                 throw TExNoQuorum() << "No majority for the new voting layout";
+            }
+            if (FailoverPile && !prepared.NeedsCheckpointSync) {
+                return PrepareBridgeFailover(ballot, prepared);
             }
             if (prepared.Accepted && !prepared.NeedsCheckpointSync) {
                 return RecoverAcceptedConfig(ballot, prepared);
@@ -212,7 +218,7 @@ namespace NKikimr::NStorage {
                 return CompletePrepare(ballot, *checkpoint);
             }
             TEvScatter commit;
-            *commit.MutableVotingLayout() = GetConfigVoters(*checkpoint);
+            *commit.MutableVotingLayout() = GetConfigVoters(*checkpoint, FailoverPile);
             auto *request = commit.MutableProposeStorageConfig();
             *request->MutableBallot() = ballot;
             *request->MutableConfig() = *checkpoint;
@@ -224,6 +230,9 @@ namespace NKikimr::NStorage {
                 if (!current() || !res->HasProposeStorageConfig() || behind(prepared)
                         || !Self->CheckProposalResponse(response, *checkpoint, &ballot)) {
                     throw TExRace() << "Configuration changed during ballot recovery";
+                }
+                if (FailoverPile) {
+                    return PrepareBridgeFailover(ballot, prepared);
                 }
                 if (prepared.Accepted) {
                     return RecoverAcceptedConfig(ballot, prepared);
@@ -272,7 +281,7 @@ namespace NKikimr::NStorage {
             for (const auto& item : committed) {
                 const auto& config = item.GetConfig();
                 if (!item.DisksSize() || TStorageConfigMeta(config) != expected
-                        || config.GetGeneration() <= base.GetGeneration() || config.HasClusterState()
+                        || config.GetGeneration() <= base.GetGeneration() || config.HasClusterState() != base.HasClusterState()
                         || !config.GetSelfManagementConfig().GetEnabled() || IsVotingConfig(config)
                         || config.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || config.GetClusterUUID() != base.GetClusterUUID()
                         || !Self->CheckFingerprint(config) || ValidateConfig(config)) {
@@ -563,6 +572,10 @@ namespace NKikimr::NStorage {
                 });
             },
             [&](TProposeConfig& op) {
+                if (op.Config.GetGeneration() != Self->StorageConfig->GetGeneration()) {
+                    // Recovery changed the base. CheckForConfigUpdate will rebuild the proposal.
+                    return Finish(TResult::OK, std::nullopt);
+                }
                 StartProposition(&op.Config);
             },
             [&](const TPromoteStaticGroup& op) {
@@ -614,6 +627,11 @@ namespace NKikimr::NStorage {
         RunCommonChecks();
         const NKikimrBlobStorage::TStorageConfig& current = *Self->StorageConfig;
         const NKikimrBlobStorage::TStorageConfig& proposed = request->GetConfig();
+        if (current.HasClusterState() && (IsVotingConfig(current) != IsVotingConfig(proposed)
+                || (GetRequiredBridgeFeatureLevel(proposed) >= BridgeFeatureLevelVoting
+                    && GetRequiredBridgeFeatureLevel(current) < BridgeFeatureLevelVoting))) {
+            throw TExError() << "Use Replace to enable or disable bridge voting";
+        }
         if (proposed.GetGeneration() < current.GetGeneration()) {
             throw TExRace() << "UpdateConfig generation " << proposed.GetGeneration()
                 << " is behind current generation " << current.GetGeneration();
@@ -731,7 +749,9 @@ namespace NKikimr::NStorage {
         if (request.GetRequireFresh() && Self->UsesConfigBallot(*Self->StorageConfig) && (!Self->Scepter || !Self->HasPreparedBallot())) {
             throw TExNoQuorum() << "No prepared root for a fresh configuration query";
         }
-        auto reply = [this, fresh = request.GetRequireFresh() && !Self->IsBridged()] {
+        const bool fresh = request.GetRequireFresh() && (!Self->IsBridged()
+            || GetRequiredBridgeFeatureLevel(*Self->StorageConfig) >= BridgeFeatureLevelVoting);
+        auto reply = [this, fresh] {
             Finish(TResult::OK, std::nullopt, [&](auto *record) {
                 auto *response = record->MutableQueryConfig();
                 if (fresh && Self->UsesConfigBallot(*Self->StorageConfig)) {
@@ -743,7 +763,7 @@ namespace NKikimr::NStorage {
                 response->SetFresh(fresh);
             });
         };
-        if (request.GetRequireFresh() && !Self->IsBridged() && !Self->UsesConfigBallot(*Self->StorageConfig)) {
+        if (fresh && !Self->UsesConfigBallot(*Self->StorageConfig)) {
             CollectConfig([reply = std::move(reply)](TProcessCollectConfigsResult&&) { reply(); });
         } else {
             reply();
@@ -894,7 +914,8 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
         const bool voting = Self->UsesConfigBallot(*Self->StorageConfig);
-        if (voting && PropositionMode == EPropositionMode::Normal) {
+        if (voting && PropositionMode == EPropositionMode::Normal && (!Self->IsBridged()
+                || !config->GetSelfManagementConfig().GetEnableDistconfCommitBarrier())) {
             // Once accepted, a transfer may need this disk to commit. Check the spare
             // before asking the source group to vote. The read itself is not a vote.
             const auto source = GetConfigVoters(*Self->StorageConfig);
@@ -1025,7 +1046,8 @@ namespace NKikimr::NStorage {
 
         Y_ABORT_UNLESS(InvokePipelineGeneration == Self->InvokePipelineGeneration);
         auto error = InvokeOtherActor(*Self, &TDistributedConfigKeeper::StartProposition, config, std::move(base),
-                                      SelfId(), mindPrev, AdvancesConflictingGeneration, PropositionMode);
+                                      SelfId(), mindPrev, AdvancesConflictingGeneration, PropositionMode,
+                                      FailoverBallot ? &*FailoverBallot : nullptr);
         if (error) {
             YDB_LOG_DEBUG("Config update validation failed",
                 {"marker", "NWDC78"},
@@ -1091,6 +1113,8 @@ namespace NKikimr::NStorage {
             bool failover = BridgeFailover || (op && op->Command.HasChangeDataCenterState());
             TResult::EStatus status = (voting || failover) && msg.NoQuorum ? TResult::NO_QUORUM : TResult::ERROR;
             return Finish(status, TStringBuilder() << "Config proposition failed: " << *msg.ErrorReason);
+        } else if (FailoverBallot && msg.BallotCommitted) {
+            return FinishConfigChange(msg.ProposedConfig);
         } else if (PropositionMode == EPropositionMode::Recovery && msg.BallotCommitted) {
             PropositionMode = EPropositionMode::Normal;
             CommitQuorumConfirmed = true;

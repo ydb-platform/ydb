@@ -432,6 +432,10 @@ namespace NKikimr::NStorage {
                         Self->MainConfigYaml ? &previous.GetBridgeConfig() : nullptr, &pileListChanged, &levelBeforeLocalLeases)) {
                     throw TExError() << *error;
                 }
+                if (config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier()
+                        && !Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
+                    config.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevelVoting);
+                }
             }
         } catch (const TExError& ex) {
             throw ex;
@@ -495,8 +499,6 @@ namespace NKikimr::NStorage {
                 std::move(requiredNodeIds), std::move(ignoredNodeIds),
                 std::move(proceed));
         } else if (requiredFeatureLevel > currentFeatureLevel) {
-            // Only local leases raised the required level. As in ConvertToBridge, check all connected nodes.
-            // Returning nodes catch up through config exchange or are refused until upgraded.
             RequireBridgeCapability(requiredFeatureLevel, {}, {}, std::move(proceed));
         } else {
             proceed();

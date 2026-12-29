@@ -22,14 +22,10 @@ void TDataShard::CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransaction
         BuildIndexScanManager.PersistRemove(db, buildId, info->SeqNoGeneration, info->SeqNoRound);
     }
 
-    if (generated) {
-        // An earlier progress transaction can still publish its reply before this commit.
-        txc.DB.OnPersistent([this, buildId] {
-            PendingBuildIndexFinalResponses.erase(buildId);
-        });
-    } else {
+    // An earlier progress transaction can still publish its reply before this commit.
+    txc.DB.OnPersistent([this, buildId] {
         PendingBuildIndexFinalResponses.erase(buildId);
-    }
+    });
 }
 
 class TFinalizeBuildIndexUnit : public TExecutionUnit {

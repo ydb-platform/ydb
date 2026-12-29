@@ -1343,6 +1343,96 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         }
     }
 
+    void CheckCleanupWithDelayedTerminal(TTestActorRuntime& runtime, NDataShard::TDataShard& shard,
+        const NKikimrTxDataShard::TEvBuildIndexProgressResponse& terminal, auto startCleanup, auto waitCleanup)
+    {
+        const auto& scans = shard.GetBuildIndexScanManager().GetScans();
+        const TActorId shardActor = shard.SelfId();
+        const auto executorId = shard.ExecutorID();
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> cleanupPlan(runtime, [&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return record.GetTabletID() == shard.TabletID() && record.TransactionsSize();
+        });
+        startCleanup();
+        runtime.WaitFor("cleanup prepared", [&] { return !cleanupPlan.empty(); }, TDuration::Seconds(10));
+
+        const auto sender = runtime.AllocateEdgeActor();
+        TActorId reportPipe;
+        size_t reportsSent = 0;
+        auto reports = runtime.AddObserver<IEventHandle>([&](const auto& event) {
+            if (event->Sender == shardActor && event->GetTypeRewrite() == TEvTabletPipe::EvSend
+                && event->Type == TScanProgress::EventType)
+            {
+                reportPipe = event->GetRecipientRewrite();
+                ++reportsSent;
+            }
+        });
+        auto lateReport = MakeHolder<TScanProgress>();
+        lateReport->Record = terminal;
+        lateReport->Record.AddIssues()->set_message("late terminal during cancellation");
+        const auto lateRecord = lateReport->Record.SerializeAsString();
+        // Match the commit containing the injected response, not an earlier tablet commit.
+        ui32 terminalStep = 0;
+        auto commit = runtime.AddObserver<TEvTablet::TEvCommit>([&](const auto& event) {
+            const auto* scan = scans.FindPtr(terminal.GetId());
+            if (!terminalStep && event->Sender == executorId && scan && scan->FinalProgressRecordSerialized == lateRecord) {
+                terminalStep = event->Get()->Step;
+            }
+        });
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& event) {
+            return terminalStep && event->GetRecipientRewrite() == executorId && event->Get()->Step == terminalStep;
+        });
+        runtime.Send(new IEventHandle(shardActor, sender, lateReport.Release()), 0, true);
+        runtime.WaitFor("terminal report waiting for commit", [&] { return !commits.empty(); }, TDuration::Seconds(10));
+        commit.Remove();
+
+        cleanupPlan.Stop().Unblock();
+        runtime.WaitFor("cancellation executed before the report committed", [&] {
+            return !scans.contains(terminal.GetId());
+        }, TDuration::Seconds(10));
+        commits.Stop().Unblock();
+        waitCleanup();
+        UNIT_ASSERT(reportPipe);
+
+        const auto beforeReconnect = reportsSent;
+        // Drain the sends triggered by the disconnect before checking the count.
+        TDispatchOptions closed;
+        closed.FinalEvents.emplace_back([&](IEventHandle& event) {
+            return event.GetTypeRewrite() == TEvTabletPipe::EvClientDestroyed && event.GetRecipientRewrite() == shardActor
+                && event.Get<TEvTabletPipe::TEvClientDestroyed>()->ClientId == reportPipe;
+        });
+        runtime.Send(new IEventHandle(reportPipe, sender, new TEvTabletPipe::TEvShutdown()), 0, true);
+        UNIT_ASSERT(runtime.DispatchEvents(closed, TDuration::Seconds(10)));
+        UNIT_ASSERT_VALUES_EQUAL(reportsSent, beforeReconnect);
+    }
+
+    Y_UNIT_TEST(CancelIndexBuildDoesNotResendLateTerminalReport) {
+        TPortManager ports;
+        TServer::TPtr server = new TServer(TServerSettings(ports.GetPort(2134)).SetDomainName("Root").SetUseRealThreads(false));
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table");
+        const auto shardActor = ResolveTablet(runtime, shards.at(0));
+        auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(shardActor));
+        UNIT_ASSERT(shard);
+
+        TBlockEvents<TScanProgress> terminal(runtime, [&](const auto& event) {
+            return event->GetRecipientRewrite() == shardActor && event->Get()->Record.GetStatus() == NKikimrIndexBuilder::DONE;
+        });
+        const auto buildId = AsyncAlterAddIndex(server, "/Root", "/Root/Table", {"by_value", {"value"}});
+        runtime.WaitFor("index scan finished", [&] { return !terminal.empty(); }, TDuration::Seconds(10));
+        terminal.Stop();
+        const auto& record = terminal.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.GetId(), buildId);
+        UNIT_ASSERT(!shard->GetUserTables().at(tableId.PathId.LocalPathId)->Indexes.empty());
+
+        CheckCleanupWithDelayedTerminal(runtime, *shard, record,
+            [&] { CancelAddIndex(server, "/Root", buildId); },
+            [&] { WaitTxNotification(server, buildId); });
+        UNIT_ASSERT(shard->GetUserTables().at(tableId.PathId.LocalPathId)->Indexes.empty());
+    }
+
     Y_UNIT_TEST(DropGeneratedColumnCleansUpOnlyItsBuild) {
         TGeneratedColumnScanTest test;
         auto& runtime = test.Runtime;
@@ -1360,62 +1450,14 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT_VALUES_EQUAL(restored->FinalProgressRecordSerialized, terminal.SerializeAsString());
         TQueuedColumnValidation validation(test);
 
-        const auto shardActor = ResolveTablet(runtime, test.GetShardId());
-        const auto executorId = shard.ExecutorID();
-        TBlockEvents<TEvTxProcessing::TEvPlanStep> dropPlan(runtime, [&](const auto& event) {
-            const auto& record = event->Get()->Record;
-            return record.GetTabletID() == test.GetShardId() && record.TransactionsSize();
+        NThreading::TFuture<Ydb::Table::ExecuteSchemeQueryResponse> drop;
+        CheckCleanupWithDelayedTerminal(runtime, shard, terminal, [&] {
+            drop = NDataShard::NKqpHelpers::KqpSchemeExecSend(runtime, "ALTER TABLE `/Root/Table` DROP COLUMN value;");
+        }, [&] {
+            UNIT_ASSERT_VALUES_EQUAL(NDataShard::NKqpHelpers::KqpSchemeExecWait(runtime, std::move(drop)), "SUCCESS");
         });
-        auto drop = NDataShard::NKqpHelpers::KqpSchemeExecSend(runtime, "ALTER TABLE `/Root/Table` DROP COLUMN value;");
-        runtime.WaitFor("column drop prepared", [&] { return !dropPlan.empty(); }, TDuration::Seconds(10));
-
-        const auto sender = runtime.AllocateEdgeActor();
-        TActorId reportPipe;
-        size_t reportsSent = 0;
-        auto reports = runtime.AddObserver<IEventHandle>([&](const auto& event) {
-            if (event->Sender == shardActor && event->GetTypeRewrite() == TEvTabletPipe::EvSend
-                && event->Type == TScanProgress::EventType)
-            {
-                reportPipe = event->GetRecipientRewrite();
-                ++reportsSent;
-            }
-        });
-        auto lateReport = MakeHolder<TScanProgress>();
-        lateReport->Record = terminal;
-        lateReport->Record.AddIssues()->set_message("late terminal for DROP");
-        const auto lateRecord = lateReport->Record.SerializeAsString();
-        // Match the commit containing the injected response, not an earlier tablet commit.
-        ui32 terminalStep = 0;
-        auto commit = runtime.AddObserver<TEvTablet::TEvCommit>([&](const auto& event) {
-            const auto* scan = scans.FindPtr(terminal.GetId());
-            if (!terminalStep && event->Sender == executorId && scan && scan->FinalProgressRecordSerialized == lateRecord) {
-                terminalStep = event->Get()->Step;
-            }
-        });
-        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& event) {
-            return terminalStep && event->GetRecipientRewrite() == executorId && event->Get()->Step == terminalStep;
-        });
-        runtime.Send(new IEventHandle(shardActor, sender, lateReport.Release()), 0, true);
-        runtime.WaitFor("terminal report waiting for commit", [&] { return !commits.empty(); }, TDuration::Seconds(10));
-        commit.Remove();
-
-        dropPlan.Stop().Unblock();
-        runtime.WaitFor("cancellation executed before the report committed", [&] {
-            return !shard.GetBuildIndexScanManager().GetScans().contains(terminal.GetId());
-        }, TDuration::Seconds(10));
-        commits.Stop().Unblock();
-        UNIT_ASSERT_VALUES_EQUAL(NDataShard::NKqpHelpers::KqpSchemeExecWait(runtime, std::move(drop)), "SUCCESS");
         UNIT_ASSERT(!shard.GetUserTables().at(pathId.LocalPathId)->Columns.contains(columnId));
-        UNIT_ASSERT(reportPipe);
-        const auto beforeReconnect = reportsSent;
-        bool pipeClosed = false;
-        auto close = runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](const auto& event) {
-            pipeClosed |= event->GetRecipientRewrite() == shardActor && event->Get()->ClientId == reportPipe;
-        });
-        runtime.Send(new IEventHandle(reportPipe, sender, new TEvTabletPipe::TEvShutdown()), 0, true);
-        runtime.WaitFor("build report pipe closed", [&] { return pipeClosed; }, TDuration::Seconds(10));
         validation.ExpectDone();
-        UNIT_ASSERT_VALUES_EQUAL(reportsSent, beforeReconnect);
 
         test.RestartShard();
         const auto& restarted = test.FirstShard();

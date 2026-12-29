@@ -2397,6 +2397,9 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             UNIT_ASSERT(test.SchemeShard->TxIdToIndexBuilds.erase(test.Build().InitiateTxId));
         }
 
+        const auto* replacement = test.Build().FindRebuildReplacementPath(*test.SchemeShard);
+        UNIT_ASSERT(replacement);
+        const auto replacementId = replacement->PathId;
         const auto txId = test.Build().ApplyTxId;
         const auto tableId = test.Build().TablePathId;
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> accepted(runtime, [txId](const auto& ev) {
@@ -2451,6 +2454,10 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             test.Env.TestWaitNotification(runtime, test.BuildId);
             UNIT_ASSERT_VALUES_EQUAL(test.Build().State, TIndexBuildInfo::EState::Done);
             UNIT_ASSERT(!test.SchemeShard->LockedPaths.contains(tableId));
+            UNIT_ASSERT(!test.SchemeShard->Indexes.contains(replacementId));
+            runtime.WaitFor("published replacement path cleanup", [&] {
+                return !test.SchemeShard->PathsById.contains(replacementId);
+            }, TDuration::Seconds(30));
             UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), test.OriginalImplId);
             const auto current = DescribePath(runtime, "/MyRoot/Table");
             UNIT_ASSERT_VALUES_EQUAL(current.GetPathDescription().GetTable().GetTableIndexes(0).GetState(),

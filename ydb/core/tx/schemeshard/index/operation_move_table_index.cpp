@@ -19,9 +19,14 @@ void MarkSrcDropped(NIceDb::TNiceDb& db,
                     TPath& srcPath)
 {
     Y_ABORT_UNLESS(txState.PlanStep);
+    const auto* rebuild = TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *srcPath.Base());
     srcPath->SetDropped(txState.PlanStep, operationId.GetTxId());
     context.SS->PersistDropStep(db, srcPath->PathId, txState.PlanStep, operationId);
-    context.SS->PersistRemoveTable(db, srcPath->PathId, context.Ctx);
+    if (rebuild) {
+        context.SS->PersistRemoveTableIndex(db, srcPath->PathId);
+    } else {
+        context.SS->PersistRemoveTable(db, srcPath->PathId, context.Ctx);
+    }
     context.SS->PersistUserAttributes(db, srcPath->PathId, srcPath->UserAttrs, nullptr);
 
     DecAliveChildrenDirect(operationId, srcPath.Parent().Base(), context);

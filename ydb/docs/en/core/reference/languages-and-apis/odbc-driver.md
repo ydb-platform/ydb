@@ -59,6 +59,12 @@ printf 'SELECT 42 AS value;\n' | isql -b -v -k \
 
 ## Haskell example {#example}
 
+The program runs two parameterized queries over ODBC in a single [transaction](../../concepts/transactions.md). The first query retrieves the premiere date of season five of Silicon Valley. The second selects episodes that aired in the first 15 days of the season.
+
+The example requires GHC, Cabal, the [ODBC driver](#install), and the [local database `/local`](#connect). On Ubuntu, you also need the `unixodbc-dev` package. On macOS, the example uses the default Homebrew prefix `/opt/homebrew`.
+
+Make sure the database has no tables named `series`, `seasons`, or `episodes`. The program creates these tables and drops them when it exits.
+
 ```haskell
 {- cabal:
 build-depends: base, HDBC, HDBC-odbc
@@ -127,4 +133,13 @@ withTables db action =
     table name columns = bracket_
         (runRaw db ("CREATE TABLE " ++ name ++ " (" ++ columns ++ ")"))
         (runRaw db ("DROP TABLE " ++ name))
+```
+
+The program prints the titles of three episodes.
+
+```text
+Silicon Valley, Season 5
+1. Grow Fast or Die Slow
+2. Reorientation
+3. Chief Operating Officer
 ```

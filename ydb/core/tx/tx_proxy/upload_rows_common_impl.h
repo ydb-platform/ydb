@@ -37,6 +37,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
+#include <yql/essentials/parser/pg_wrapper/postgresql/src/include/catalog/pg_type_d.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
@@ -535,7 +536,8 @@ private:
                 errorStatus = Ydb::StatusIds::BAD_REQUEST;
                 return TConclusionStatus::Fail(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << name << "'");
             }
-            if (isPgColumn && isPublicBulkUpsert && GetSourceType() == EUploadSource::ArrowBatch) {
+            if (isPgColumn && isPublicBulkUpsert && GetSourceType() == EUploadSource::ArrowBatch
+                && NPg::PgTypeIdFromTypeDesc(ci.PType.GetPgTypeDesc()) != BYTEAOID) {
                 errorStatus = Ydb::StatusIds::BAD_REQUEST;
                 return TConclusionStatus::Fail(Sprintf("BulkUpsert Arrow and CSV inputs do not support PostgreSQL column %s", name.c_str()));
             }

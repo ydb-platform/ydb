@@ -4,6 +4,7 @@
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 
 #include <ydb/core/base/storage_pools.h>
@@ -3108,6 +3109,11 @@ tx_meta {
                 payload PgBytea,
                 PRIMARY KEY (id)
             );
+            CREATE TABLE `/Root/Bytes` (
+                id Uint64 NOT NULL,
+                payload PgBytea,
+                PRIMARY KEY (id)
+            );
         )").ExtractValueSync();
         UNIT_ASSERT_C(scheme.IsSuccess(), scheme.GetIssues().ToString());
 
@@ -3115,8 +3121,8 @@ tx_meta {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "do not support PostgreSQL column " + column);
         };
-        const auto upsertArrow = [&](const std::shared_ptr<arrow::RecordBatch>& batch) {
-            return client.BulkUpsert("/Root/Mixed", EDataFormat::ApacheArrow,
+        const auto upsertArrow = [&](const std::shared_ptr<arrow::RecordBatch>& batch, const TString& table = "/Root/Mixed") {
+            return client.BulkUpsert(table, EDataFormat::ApacheArrow,
                 NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*batch->schema())).ExtractValueSync();
         };
         const auto ids = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", arrow::uint64(), false)}),
@@ -3140,7 +3146,7 @@ tx_meta {
         csv.set_header(true);
         TBulkUpsertSettings settings;
         settings.FormatSettings(csv.SerializeAsString());
-        for (const TString column : {"legacy", "label", "payload"}) {
+        for (const TString column : {"legacy", "label"}) {
             const auto data = "id," + column + "\n1,42\n";
             expectPgError(client.BulkUpsert("/Root/Mixed", EDataFormat::CSV, data, {}, settings).ExtractValueSync(), column);
         }
@@ -3151,6 +3157,22 @@ tx_meta {
             NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(read.GetResultSet(0).RowsCount(), 0);
+
+        arrow::BinaryBuilder builder;
+        const uint8_t bytes[] = {0, 0xff, 0x41};
+        UNIT_ASSERT(builder.Append(bytes, sizeof(bytes)).ok());
+        const auto binary = ids->AddColumn(1, "payload", builder.Finish().ValueOrDie()).ValueOrDie();
+        const auto arrowBytes = upsertArrow(binary, "/Root/Bytes");
+        UNIT_ASSERT_C(arrowBytes.IsSuccess(), arrowBytes.GetIssues().ToString());
+        const auto csvBytes = client.BulkUpsert("/Root/Bytes", EDataFormat::CSV, "id,payload\n2,abc\n", {}, settings).ExtractValueSync();
+        UNIT_ASSERT_C(csvBytes.IsSuccess(), csvBytes.GetIssues().ToString());
+        const auto stored = session.ExecuteDataQuery(R"(
+            SELECT id FROM `/Root/Bytes`
+            WHERE (id = 1u AND FromPg(payload) = "\x00\xFF\x41")
+               OR (id = 2u AND FromPg(payload) = "abc");
+        )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(stored.IsSuccess(), stored.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetResultSet(0).RowsCount(), 2);
 
         const auto upsertProto = [&] {
             auto rows = TValueBuilder()
@@ -3180,6 +3202,9 @@ tx_meta {
         const auto arrowDisabled = client.BulkUpsert("/Root/Mixed", EDataFormat::ApacheArrow, "bad", schema).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(arrowDisabled.GetStatus(), EStatus::BAD_REQUEST, arrowDisabled.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(arrowDisabled.GetIssues().ToString(), "PostgreSQL compatibility is disabled for column 'legacy'");
+        const auto byteaDisabled = upsertArrow(binary, "/Root/Bytes");
+        UNIT_ASSERT_VALUES_EQUAL_C(byteaDisabled.GetStatus(), EStatus::BAD_REQUEST, byteaDisabled.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(byteaDisabled.GetIssues().ToString(), "PostgreSQL compatibility is disabled for column 'payload'");
     }
 
     Y_UNIT_TEST(ReadTable) {

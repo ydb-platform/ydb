@@ -14,6 +14,7 @@
 #include <yql/essentials/public/udf/udf_types.h>
 #include <yql/essentials/minikql/dom/yson.h>
 #include <yql/essentials/minikql/dom/json.h>
+#include <yql/essentials/parser/pg_wrapper/postgresql/src/include/catalog/pg_type_d.h>
 #include <yql/essentials/utils/utf8.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
 
@@ -597,7 +598,9 @@ private:
                 }
 
                 for (const auto& [name, type] : YdbSchema) {
-                    if (type.GetTypeId() == NScheme::NTypeIds::Pg && Batch->schema()->GetFieldIndex(name) >= 0) {
+                    if (type.GetTypeId() == NScheme::NTypeIds::Pg
+                        && NPg::PgTypeIdFromTypeDesc(type.GetPgTypeDesc()) != BYTEAOID
+                        && Batch->schema()->GetFieldIndex(name) >= 0) {
                         errorMessage = Sprintf("BulkUpsert Arrow and CSV inputs do not support PostgreSQL column %s", name.c_str());
                         return false;
                     }

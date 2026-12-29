@@ -1,5 +1,13 @@
 # VDisk heap allocator
 
+{% if feature_flags.enable_vdisk_heap_allocator == false %}
+{% note warning "Experimental feature" %}
+
+This feature is under development and is disabled by default by the [`enable_vdisk_heap_allocator`](../../reference/configuration/feature_flags.md) flag. Its behavior may change without backward compatibility, and the feature may never become generally available. Enabling the flag may cause errors, cluster instability, or make it impossible to change the YDB version. Do not enable this flag in production clusters. [Learn more](../../reference/configuration/feature_flags.md#experimental).
+
+{% endnote %}
+{% endif %}
+
 The VDisk heap allocator is an optional storage mechanism that can increase usable capacity by reducing space lost to fixed-size allocation slots. It packs huge blobs and small metadata segments more densely into [PDisk](../../concepts/glossary.md#pdisk) chunks, allowing more data to occupy the same allocated disk space. Operators can enable it globally or roll it out to selected storage pools and VDisks. This page explains the capacity benefit, defragmentation tradeoff, configuration, verification, mixed-mode operation, and rollback compatibility.
 
 ## When to enable it {#when-to-enable}
@@ -91,7 +99,7 @@ After rollback, verify the allocation counters described above: every affected n
 
 The flag can remain enabled for other pools. Existing variable-size extents remain readable after the mode changes, and normal compaction and defragmentation can rewrite them over time. Disabling the allocator does not synchronously convert existing data.
 
-A binary rollback target must support every on-disk format still present, including variable-size extents. Turning off the feature flag alone does not make existing data compatible with a YDB version that lacks read support for this format.
+Read support for variable-size extents is available starting with YDB 26.4.1.1. If any such extents remain on disk, do not roll back the binary to an earlier version, including YDB 26.3. Turning off the feature flag alone does not make existing data readable by earlier YDB versions.
 
 ## See also
 

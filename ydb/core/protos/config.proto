@@ -2329,6 +2329,18 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 68719476736,
             DefaultValue: 268435456 }];
+
+        optional uint64 BridgeFailoverWaitMs = 20 [(ControlOptions) = {
+            Description: "How long a request that needs every Bridge pile in data quorum waits for the remote pile failing it to leave the quorum, ms; then the error is returned (0 returns it at once)",
+            MinValue: 0,
+            MaxValue: 600000,
+            DefaultValue: 0 }];
+
+        optional uint64 BridgeFailoverWaitMaxBytes = 21 [(ControlOptions) = {
+            Description: "Memory the requests waiting for the failing Bridge pile to leave data quorum may hold on a node, bytes; the errors of the requests beyond it are returned at once",
+            MinValue: 0,
+            MaxValue: 68719476736,
+            DefaultValue: 268435456 }];
     }
 
     message TBlobDepotControls {

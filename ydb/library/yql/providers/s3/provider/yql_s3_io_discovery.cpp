@@ -470,7 +470,8 @@ private:
                 TString pathPattern;
                 NS3Lister::ES3PatternVariant pathPatternVariant;
                 if (requests[0].Options.IsPartitionedDataset) {
-                    pathPattern = requests[0].FilePattern;
+                    // Projected prefixes already end in '/'. Match the normalization used by discovery.
+                    pathPattern = assumeDirectories ? NS3::NormalizePath(requests[0].FilePattern) : requests[0].FilePattern;
                     pathPatternVariant = NS3Lister::ES3PatternVariant::FilePattern;
                 } else {
                     pathPattern = requests[0].S3Request.Pattern;

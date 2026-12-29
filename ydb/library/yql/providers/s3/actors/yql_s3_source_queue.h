@@ -16,6 +16,6 @@ NActors::IActor* CreateS3FileQueueActor(TTxId txId, NS3Details::TPathList paths,
     bool useRuntimeListing, ui64 consumersCount, ui64 batchSizeLimit, ui64 batchObjectCountLimit, IHTTPGateway::TPtr gateway,
     IHTTPGateway::TRetryPolicy::TPtr retryPolicy, TString url, const TS3Credentials& credentials, TString pattern,
     NYql::NS3Lister::ES3PatternVariant patternVariant, NS3Lister::ES3PatternType patternType, bool allowLocalFiles,
-    IDqSchedulableWorkFactoryPtr workFactory = nullptr);
+    IDqSchedulableWorkFactoryPtr workFactory = nullptr, bool prefetchOnBootstrap = true);
 
 }   // namespace NYql::NDq

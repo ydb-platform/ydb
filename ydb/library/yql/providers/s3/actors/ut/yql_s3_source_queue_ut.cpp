@@ -341,6 +341,30 @@ Y_UNIT_TEST_SUITE(TS3SourceQueueRetry) {
         AssertStopped();
     }
 
+    Y_UNIT_TEST_F(ListingStartsWhenReaderRequestsBatch, TFixture) {
+        Consumer = Runtime.AllocateEdgeActor(0);
+        ui32 requests = 0;
+        auto gateway = IHTTPMockGateway::Make();
+        gateway->AddDefaultResponse([&requests](TString, IHTTPGateway::THeaders, TString) {
+            ++requests;
+            return IHTTPGateway::TResult(
+                IHTTPGateway::TContent("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                                       "<IsTruncated>false</IsTruncated><MaxKeys>1000</MaxKeys><KeyCount>1</KeyCount><Contents>"
+                                       "<Key>prefix/object</Key><Size>100</Size></Contents></ListBucketResult>", 200));
+        });
+        QueueId = Runtime.Register(CreateS3FileQueueActor("test", NS3Details::TPathList{ { "prefix/", 0, true, 0 } }, 1000, 1000, 1000, true, 1,
+            1000, 1, gateway, IHTTPGateway::TRetryPolicy::GetNoRetryPolicy(), "http://bucket/", TS3Credentials{}, "*",
+            NS3Lister::ES3PatternVariant::FilePattern, NS3Lister::ES3PatternType::Wildcard, false, nullptr, /* prefetchOnBootstrap */ false));
+        Pump();
+        UNIT_ASSERT_VALUES_EQUAL(requests, 0);
+
+        Send(new TRequest(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(requests, 1);
+        const auto data = Pop(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(Count(*data), 1);
+        UNIT_ASSERT_VALUES_EQUAL(Item(*data), "prefix/object");
+    }
+
     Y_UNIT_TEST_F(ListingErrorSurvivesReconnect, TFixture) {
         auto gateway = IHTTPMockGateway::Make();
         gateway->AddDefaultResponse([](TString, IHTTPGateway::THeaders, TString) {

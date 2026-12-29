@@ -16,7 +16,7 @@ NActors::IActor* CreateS3FileQueueActor(TTxId txId, NS3Details::TPathList paths,
     bool useRuntimeListing, ui64 consumersCount, ui64 batchSizeLimit, ui64 batchObjectCountLimit, IHTTPGateway::TPtr gateway,
     IHTTPGateway::TRetryPolicy::TPtr retryPolicy, TString url, const TS3Credentials& credentials, TString pattern,
     NYql::NS3Lister::ES3PatternVariant patternVariant, NS3Lister::ES3PatternType patternType, bool allowLocalFiles,
-    IDqSchedulableWorkFactoryPtr workFactory);
+    IDqSchedulableWorkFactoryPtr workFactory, bool prefetchOnBootstrap);
 
 std::pair<NYql::NDq::IDqComputeActorAsyncInput*, NActors::IActor*> CreateS3ReadActor(const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,
     const NKikimr::NMiniKQL::THolderFactory& holderFactory, std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc, IHTTPGateway::TPtr gateway,

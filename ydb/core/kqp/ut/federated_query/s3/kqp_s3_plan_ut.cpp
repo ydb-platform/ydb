@@ -77,10 +77,13 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         auto s3Client = MakeS3Client();
         CreateBucket(bucket, s3Client);
         for (int hour = 1; hour <= 3; ++hour) {
-            UploadObject(bucket, fmt::format("events/hour={}/first.json", hour), TEST_CONTENT, s3Client);
-            UploadObject(bucket, fmt::format("events/hour={}/second.json", hour), TEST_CONTENT, s3Client);
+            const TString content = fmt::format(R"json({{"key": "{}", "value": "trololo"}}
+                                                      {{"key": "ignored", "value": "hello world"}})json", hour);
+            UploadObject(bucket, fmt::format("events/hour={}/first.json", hour), content, s3Client);
+            UploadObject(bucket, fmt::format("events/hour={}/second.json", hour), content, s3Client);
         }
         UploadObject(bucket, "events/hour=1/ignored.txt", TEST_CONTENT, s3Client);
+        UploadObject(bucket, "sparse/hour=2/first.json", R"json({"key": "2", "value": "trololo"})json", s3Client);
 
         NKikimrConfig::TAppConfig appConfig;
         auto* queryServiceConfig = appConfig.MutableQueryServiceConfig();
@@ -103,31 +106,31 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
 
         auto queryClient = kikimr->GetQueryClient();
-        const auto makeQuery = [](int lastHour, const char* select) -> TString {
+        const auto makeQuery = [](const char* path, int lastHour, const char* select) -> TString {
             return fmt::format(R"sql(
                 PRAGMA s3.UseRuntimeListing = "true";
                 $projection = @@{{
                     "projection.enabled": "true",
                     "projection.hour.type": "integer",
                     "projection.hour.min": "1",
-                    "projection.hour.max": "3",
+                    "projection.hour.max": "4",
                     "storage.location.template": "hour=${{hour}}"
                 }}@@;
                 $events = (
-                    SELECT hour, value FROM projected_s3.`events/` WITH (
+                    SELECT hour, key, value FROM projected_s3.`{path}` WITH (
                         FORMAT = json_each_row,
-                        FILE_PATTERN = "*.json",
-                        SCHEMA (key Utf8, value Utf8, hour Int32 NOT NULL),
+                        FILE_PATTERN = "/*.json",
+                        SCHEMA (key Utf8 NOT NULL, value Utf8, hour Int32 NOT NULL),
                         PARTITIONED_BY = (hour),
                         projection = $projection
                     )
                     WHERE hour <= {last_hour} AND value = "trololo"
                 );
                 {select}
-            )sql", "last_hour"_a = lastHour, "select"_a = select);
+            )sql", "path"_a = path, "last_hour"_a = lastHour, "select"_a = select);
         };
         const auto explain = [&](int lastHour) {
-            const auto sql = makeQuery(lastHour, "SELECT value FROM $events LIMIT 1;");
+            const auto sql = makeQuery("events/", lastHour, "SELECT value FROM $events LIMIT 1;");
             return queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx(), TExecuteQuerySettings().ExecMode(EExecMode::Explain))
                 .GetValueSync();
         };
@@ -143,17 +146,23 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         UNIT_ASSERT(twoPartitions.GetStats());
         UNIT_ASSERT(twoPartitions.GetStats()->GetPlan());
 
-        const auto sql = makeQuery(2, "SELECT hour FROM $events ORDER BY hour;");
-        const auto result = queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).GetValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto checkRead = [&](const char* path, int lastHour, const TVector<i32>& expectedHours) {
+            const auto sql = makeQuery(path, lastHour, "SELECT hour, key FROM $events ORDER BY hour, key;");
+            const auto result = queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
-        TResultSetParser parser(result.GetResultSet(0));
-        TVector<i32> hours;
-        while (parser.TryNextRow()) {
-            hours.push_back(parser.ColumnParser("hour").GetInt32());
-        }
-        const TVector<i32> expectedHours{ 1, 1, 2, 2 };
-        UNIT_ASSERT_VALUES_EQUAL(hours, expectedHours);
+            TResultSetParser parser(result.GetResultSet(0));
+            UNIT_ASSERT_VALUES_EQUAL(parser.RowsCount(), expectedHours.size());
+            for (const i32 hour : expectedHours) {
+                UNIT_ASSERT(parser.TryNextRow());
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("hour").GetInt32(), hour);
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetUtf8(), std::to_string(hour));
+            }
+        };
+
+        checkRead("events/", 2, { 1, 1, 2, 2 });
+        // Four prefixes exceed the limit. Discovery drops three empty prefixes and keeps the one file.
+        checkRead("sparse/", 4, { 2 });
     }
 
     Y_UNIT_TEST(S3Sink) {

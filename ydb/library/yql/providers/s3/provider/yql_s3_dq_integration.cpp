@@ -590,12 +590,14 @@ public:
                 YQL_ENSURE(NActors::TlsActivationContext,
                     "Using setting `PRAGMA s3.UseRuntimeListing = \"TRUE\"` requires an actor system. Disable this option or run the query in "
                     "an environment with actors.");   // TODO: move actor creation elsewhere
+                // EXPLAIN also creates the queue. Wait for a reader before listing projected prefixes.
+                const bool prefetchOnBootstrap = srcDesc.GetSettings().find("projection") == srcDesc.GetSettings().end();
                 auto fileQueueActor = NActors::TActivationContext::ActorSystem()->Register(
                     NDq::CreateS3FileQueueActor(0ul, std::move(paths), fileQueuePrefetchSize, fileSizeLimit, readLimit, useRuntimeListing,
                         consumersCount, fileQueueBatchSizeLimit, fileQueueBatchObjectCountLimit, State_->Gateway, State_->GatewayRetryPolicy,
                         connect.Url, TS3Credentials(State_->CredentialsFactory, State_->Configuration->Tokens.at(cluster)), pathPattern,
-                        pathPatternVariant, NS3Lister::ES3PatternType::Wildcard, State_->Configuration->AllowLocalFiles),
-                    NActors::TMailboxType::HTSwap, State_->ExecutorPoolId);
+                        pathPatternVariant, NS3Lister::ES3PatternType::Wildcard, State_->Configuration->AllowLocalFiles, nullptr,
+                        prefetchOnBootstrap), NActors::TMailboxType::HTSwap, State_->ExecutorPoolId);
 
                 NActorsProto::TActorId protoId;
                 ActorIdToProto(fileQueueActor, &protoId);

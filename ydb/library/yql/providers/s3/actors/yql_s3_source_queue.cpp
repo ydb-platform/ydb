@@ -173,7 +173,7 @@ public:
         ui64 consumersCount, ui64 batchSizeLimit, ui64 batchObjectCountLimit, IHTTPGateway::TPtr gateway,
         IHTTPGateway::TRetryPolicy::TPtr retryPolicy, TString url, const TS3Credentials& credentials, TString pattern,
         NS3Lister::ES3PatternVariant patternVariant, NS3Lister::ES3PatternType patternType, bool allowLocalFiles,
-        IDqSchedulableWorkFactoryPtr workFactory)
+        IDqSchedulableWorkFactoryPtr workFactory, bool prefetchOnBootstrap)
         : TxId(std::move(txId))
         , PrefetchSize(prefetchSize)
         , FileSizeLimit(fileSizeLimit)
@@ -181,6 +181,7 @@ public:
         , MaybeIssues(Nothing())
         , FatalCode(NYql::NDqProto::StatusIds::EXTERNAL_ERROR)
         , UseRuntimeListing(useRuntimeListing)
+        , PrefetchOnBootstrap(prefetchOnBootstrap)
         , ConsumersCount(consumersCount)
         , BatchSizeLimit(batchSizeLimit)
         , BatchObjectCountLimit(batchObjectCountLimit)
@@ -220,7 +221,9 @@ public:
             Become(&TS3FileQueueActor::NoMoreDirectoriesState);
         } else {
             LOG_I("TS3FileQueueActor", "Bootstrap there are directories to list, consumersCount=" << ConsumersCount);
-            TryPreFetch();
+            if (PrefetchOnBootstrap) {
+                TryPreFetch();
+            }
             Become(&TS3FileQueueActor::ThereAreDirectoriesToListState);
         }
     }
@@ -770,6 +773,7 @@ private:
     TMaybe<TIssues> MaybeIssues;
     NYql::NDqProto::StatusIds::StatusCode FatalCode;
     bool UseRuntimeListing;
+    const bool PrefetchOnBootstrap;
     ui64 ConsumersCount;
     ui64 BatchSizeLimit;
     ui64 BatchObjectCountLimit;
@@ -801,10 +805,10 @@ NActors::IActor* CreateS3FileQueueActor(TTxId txId, NS3Details::TPathList paths,
     bool useRuntimeListing, ui64 consumersCount, ui64 batchSizeLimit, ui64 batchObjectCountLimit, IHTTPGateway::TPtr gateway,
     IHTTPGateway::TRetryPolicy::TPtr retryPolicy, TString url, const TS3Credentials& credentials, TString pattern,
     NS3Lister::ES3PatternVariant patternVariant, NS3Lister::ES3PatternType patternType, bool allowLocalFiles,
-    IDqSchedulableWorkFactoryPtr workFactory) {
+    IDqSchedulableWorkFactoryPtr workFactory, bool prefetchOnBootstrap) {
     return new TS3FileQueueActor(txId, paths, prefetchSize, fileSizeLimit, readLimit, useRuntimeListing, consumersCount, batchSizeLimit,
         batchObjectCountLimit, gateway, retryPolicy, url, credentials, pattern, patternVariant, patternType, allowLocalFiles,
-        std::move(workFactory));
+        std::move(workFactory), prefetchOnBootstrap);
 }
 
 }   // namespace NYql::NDq

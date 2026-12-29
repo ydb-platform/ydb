@@ -330,10 +330,13 @@ void TDataShardUserDb::EraseRow(
         (LockMode == ELockMode::OptimisticSnapshotIsolation || CollectAffectedRows)
         && RowExists(tableId, key);
 
-    // SnapshotRW skips writes for missing rows. An erase must survive while
-    // a shadow table can still supply an old version of the row during backfill.
-    if (LockMode == ELockMode::OptimisticSnapshotIsolation && !rowExists && !Self.GetShadowTableId(tableId)) {
-        return;
+    if (LockMode == ELockMode::OptimisticSnapshotIsolation) {
+        if (!rowExists) {
+            // Don't perform write for keys which don't exist, SnapshotRW
+            // transaction may break otherwise even when not actually
+            // performing operations from the user's viewpoint
+            return;
+        }
     }
 
     UpsertRowInt(NTable::ERowOp::Erase, tableId, localTableId, key, {}, userCtx);

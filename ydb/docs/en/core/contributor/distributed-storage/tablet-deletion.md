@@ -1,43 +1,31 @@
 # Tablet Deletion Garbage Collection
 
-Tablet deletion garbage collection is a background process in YDB [distributed storage](../distributed-storage.md) that removes data and obsolete metadata after a tablet is permanently deleted. It allows data reclamation to start earlier, reduces storage occupied by obsolete metadata, and requires no application changes or manual storage cleanup.
+This page describes the internal contract for data and barrier cleanup after permanent tablet deletion. For flag configuration and operational monitoring, see [Storage reclamation after tablet deletion](../../devops/concepts/tablet-deletion.md).
 
-Previously, deleting a tablet could leave numerous garbage collection barriers on [VDisk](../../concepts/glossary.md#vdisk). A barrier is an internal metadata record that tells storage which old blobs can be removed. These barriers were no longer useful after complete tablet deletion, but could remain and occupy space. The new mechanism removes obsolete barriers belonging to the deleted tablet while preserving the permanent block that marks the deletion.
+## Permanent Deletion Marker {#deletion-marker}
 
-This page describes what users and operators observe, the default configuration, and restart and rollback behavior.
+Each new tablet leader starts in a new generation. A generation block prevents writes on behalf of older generations. An ordinary block does not mean tablet deletion because the tablet can continue operating in a later generation.
 
-## What Users and Operators Observe
+When [Hive](../hive.md) permanently deletes a tablet, it records a block with the maximum possible generation number, `Max<ui32>()`. This permanent marker means that no later generation will exist. VDisk and [BlobDepot](../../concepts/glossary.md#blob-depot) use it to remove the tablet's data. The permanent block is retained even when obsolete barriers are discarded.
 
-- **Earlier data reclamation.** Hive still sends and waits for the final garbage collection requests, but VDisk and [BlobDepot](../../concepts/glossary.md#blob-depot) can begin data cleanup as soon as permanent deletion is recorded.
-- **Less obsolete metadata.** Background cleanup removes obsolete garbage collection barriers for the deleted tablet, reducing metadata that would otherwise accumulate.
-- **Asynchronous space reclamation.** Completing tablet deletion does not guarantee an immediate reduction in disk usage. Space occupied by data and metadata is returned as background cleanup and compaction progress.
+## Data and Barrier Cleanup {#cleanup}
 
-Operators can use the [VDisk space usage report](../vdisk-space-report.md) to inspect space held by barrier indexes and data eligible for garbage collection. Disk usage can remain elevated until background processing finishes.
+Hive sends final garbage collection requests and waits for their completion. Once the permanent marker is recorded, VDisk and BlobDepot can begin data removal. If `enable_collect_by_complete_deletion_block` is enabled, background processing also removes the deleted tablet's obsolete barriers. Without this flag, data is removed but the corresponding barriers are retained.
 
-## Configuration
+Removed data and barriers are not restored by a restart or by disabling the flag. Re-enabling the flag lets subsequent cleanup remove remaining barriers. Physical space reclamation depends on subsequent compaction.
 
-The [`enable_collect_by_complete_deletion_block`](../../reference/configuration/feature_flags.md#functional-flags) flag is enabled by default, so most clusters require no additional configuration. An explicitly configured value overrides the default. Configuration is needed only to change the default behavior or to re-enable barrier cleanup after it was explicitly disabled.
+## Checking Barriers for a Specific Tablet {#verification}
 
-To enable barrier cleanup explicitly:
+This diagnostic procedure uses the internal VDisk actor API and is intended for development and debugging.
 
-```yaml
-feature_flags:
-  enable_collect_by_complete_deletion_block: true
-```
+1. Wait for the successful final garbage collection request for the selected tablet and channel. If no final barrier existed, its absence during the later check does not prove cleanup.
+2. Distinguish two results. An index query checks logical barrier removal, while the space it occupied is reclaimed only after compaction of the `Blocks` and `Barriers` indexes.
+3. Send `TEvVGetBarrier` to the selected VDisk for the tablet's hard barrier with the maximum generation number. An `OK` response with an empty `Keys` list means that this barrier has been logically removed. If the barrier remains while the flag is enabled, check whether background processing has finished and repeat the query.
+4. To check physical space reclamation, wait for compaction and force a refresh of the [VDisk space usage report](../vdisk-space-report.md). `NOTREADY` means that no report has been collected yet. `Barriers` values are aggregated across all tablets, so they cannot verify removal of a specific tablet's barrier.
 
-Changing the flag requires a cluster restart. After the restart, [generate the final configuration](../../devops/configuration-management/configuration-v1/dynamic-config-selectors.md#selectors-resolve) to check the effective value on the relevant nodes.
+The `CompleteDeletionBlockSurvivesBarrierRemovalRollback` scenario in `ydb/core/blobstorage/ut_blobstorage/gc.cpp` shows a `TEvVGetBarrier` request and checks both flag values, compaction, and restart.
 
-Data deletion continues even with the flag disabled, but dedicated barrier cleanup is disabled and obsolete metadata can remain.
-
-## Restart, Rollback, and Data Safety
-
-- **Service restarts.** The permanent deletion marker is persisted. Data cleanup continues after a VDisk or BlobDepot restart, and deleted data does not become visible again.
-- **Disabling the flag.** Previously removed barriers and data are not restored. Remaining barriers can stay, but the retained deletion block continues to prevent deleted data from reappearing.
-- **Re-enabling the flag.** Later background cleanup can remove remaining barriers. No additional action is required for tablets whose cleanup has already finished.
-
-Only permanent deletion initiated by [Hive](../hive.md) triggers this process. Hive records a `Max<ui32>()` generation block as the durable deletion marker. Ordinary generation blocks do not trigger bulk deletion because the tablet can continue operating in a later generation. Changing the flag cannot undelete a tablet or restore its data.
-
-## Source and Test Map
+## Source and Test Map {#sources}
 
 - [blobstorage.h](https://github.com/ydb-platform/ydb/blob/main/ydb/core/base/blobstorage.h): definition of the complete tablet deletion block.
 - [hulldb_recovery.cpp](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/vdisk/hulldb/recovery/hulldb_recovery.cpp): deleted-tablet state during block replay and startup recovery.

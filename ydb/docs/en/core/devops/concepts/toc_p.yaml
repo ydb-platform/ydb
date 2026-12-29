@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Storage capacity planning
   href: capacity-planning.md
+- name: Storage reclamation after tablet deletion
+  href: tablet-deletion.md
 - name: Versioning
   href: versioning.md
 - name: Maintenance

@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Планирование ёмкости хранилища
   href: capacity-planning.md
+- name: Освобождение места после удаления таблетки
+  href: tablet-deletion.md
 - name: Версионирование
   href: versioning.md
 - name: Обслуживание

@@ -19,11 +19,11 @@ inline bool CanDisplayTraceGraph(size_t nodes, size_t edges) {
 
 struct TTraceBuildState {
     struct TName {
-        size_t Slot;
+        size_t Slot = 0;
         TString Token;
     };
 
-    const TName& BindName(TInfoUnitId id, bool quotedAtom = false);
+    const TName& BindName(TInfoUnitId id);
     void Define(TInfoUnitId id, const std::string& node, std::string type = {});
     void FinishSymbols();
 
@@ -55,7 +55,6 @@ private:
         bool Ambiguous = false;
     };
     THashMap<TInfoUnitId, TBinding> Names;
-    THashMap<TInfoUnitId, TName> QuotedNames;
 };
 
 optimizer_trace::Node BuildPlanNodeFromRoot(
@@ -64,7 +63,7 @@ optimizer_trace::Node BuildPlanNodeFromRoot(
     ui32 opts,
     TTraceBuildState& state,
     bool enableCompilerOptimizations = false);
-void AddPlanWidgets(optimizer_trace::Tile& tile, const TOpRoot& root, const TTraceBuildState& state);
+void AddPlanWidgets(optimizer_trace::Tile& tile, const TOpRoot& root, TTraceBuildState& state);
 optimizer_trace::TraceMetadata MakeHtmlTraceMetadata(std::string title);
 optimizer_trace::InfoTab& TraceTab(optimizer_trace::Tile& tile, const std::string& title);
 

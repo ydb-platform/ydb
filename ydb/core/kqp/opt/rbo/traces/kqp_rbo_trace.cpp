@@ -2,6 +2,7 @@
 #include "../explain/kqp_explain_format.h"
 #include "../explain/kqp_read_ranges_explain.h"
 #include "kqp_rbo_trace.h"
+#include "kqp_rbo_trace_columns.h"
 #include "kqp_rbo_yql_ast_trace.h"
 
 #include <yql/essentials/ast/yql_type_string.h>
@@ -18,11 +19,11 @@
 namespace NKikimr::NKqp {
 namespace {
 
-TString FormatSortElements(const TSortIUs& columns, const TInfoUnitRegistry& registry) {
+TString FormatSortElements(const TSortIUs& columns, TTraceBuildState& state) {
     TStringBuilder result;
     TStringBuf separator;
     for (const auto& [id, order] : columns.Items()) {
-        result << separator << FormatInfoUnit(id, registry) << (order.Ascending ? " asc " : " desc ")
+        result << separator << FormatInfoUnit(id, state) << (order.Ascending ? " asc " : " desc ")
                << (order.NullsFirst ? "nulls first" : "nulls last");
         separator = ", ";
     }
@@ -103,13 +104,13 @@ std::string FormatOrderEnforcerReason(EOrderEnforcerReason reason) {
     return "Unknown";
 }
 
-std::vector<std::pair<std::string, std::string>> BuildOrderEnforcerRows(const TOrderEnforcer& enforcer, const TInfoUnitRegistry& registry) {
+std::vector<std::pair<std::string, std::string>> BuildOrderEnforcerRows(const TOrderEnforcer& enforcer, TTraceBuildState& state) {
     std::vector<std::pair<std::string, std::string>> rows = {
         {"Action", FormatOrderEnforcerAction(enforcer.Action)},
         {"Reason", FormatOrderEnforcerReason(enforcer.Reason)}
     };
     if (!enforcer.SortElements.Items().empty()) {
-        rows.emplace_back("Sort", ToStdString(FormatSortElements(enforcer.SortElements, registry)));
+        rows.emplace_back("Sort", ToStdString(FormatSortElements(enforcer.SortElements, state)));
     }
     return rows;
 }
@@ -121,12 +122,12 @@ optimizer_trace::Widget BuildColumnValueTable(
     return optimizer_trace::Widget(optimizer_trace::TableWidget{title, rows, false, true});
 }
 
-std::string FormatOrderEnforcer(const TOrderEnforcer& enforcer, const TInfoUnitRegistry& registry) {
+std::string FormatOrderEnforcer(const TOrderEnforcer& enforcer, TTraceBuildState& state) {
     std::vector<std::string> parts = {
         FormatOrderEnforcerAction(enforcer.Action)
     };
     if (!enforcer.SortElements.Items().empty()) {
-        parts.push_back(ToStdString(FormatSortElements(enforcer.SortElements, registry)));
+        parts.push_back(ToStdString(FormatSortElements(enforcer.SortElements, state)));
     }
     return JoinStrings(parts);
 }
@@ -168,8 +169,11 @@ class TPlanFormatter {
     };
 
 public:
-    explicit TPlanFormatter(bool enableCompilerOptimizations)
-        : Explain(enableCompilerOptimizations)
+    TPlanFormatter(bool enableCompilerOptimizations, TTraceBuildState& state)
+        : Explain(enableCompilerOptimizations, [&state](const TInfoUnitRegistry& registry, TInfoUnitId id) {
+            if (&registry != &state.Registry || state.Bindings->prefix.empty()) return NExplain::FormatColumn(registry, id);
+            return state.BindName(id).Token;
+        })
     {}
 
     void AddOutputColumns(optimizer_trace::Node& node, const TUnorderedIUs& units,
@@ -183,7 +187,7 @@ public:
 
         // Inspect each input schema once, even on a wide projection.
         TUnorderedIUs inputs;
-        for (auto* child : op.GetChildren()) inputs.UnionWith(child->GetOutputIUs());
+        for (auto* child : op.GetChildren()) inputs.UnionWith(Schema.Outputs(*child));
         auto& members = node.fields.emplace_back("OutputColumns").members;
         members.reserve(units.Size());
         auto& names = *state.Bindings;
@@ -222,6 +226,7 @@ public:
     }
 
     TExplainContext Explain;
+    TTraceColumns Schema;
 
 private:
     const std::string& TypeName(const TTypeAnnotationNode* type) {
@@ -264,9 +269,8 @@ struct TConnectionDisplay {
 
 // The edge owns the final physical decisions. Never recover them by
 // walking stages in allocation order or guessing from output statistics.
-TConnectionDisplay DescribeConnection(const TStageEdge& edge, const TTraceBuildState& state) {
+TConnectionDisplay DescribeConnection(const TStageEdge& edge, TTraceBuildState& state) {
     const auto& connection = edge.Connection();
-    const auto& registry = state.Registry;
     TConnectionDisplay result;
     using EOrigin = TRBOTraceLog::TPartitioning::EOrigin;
     const auto* choice = state.Log ? state.Log->Partitioning(edge.Id()) : nullptr;
@@ -275,7 +279,7 @@ TConnectionDisplay DescribeConnection(const TStageEdge& edge, const TTraceBuildS
         details.emplace_back("output " + std::to_string(edge.OutputIndex()));
     }
     if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(&connection)) {
-        if (!shuffle->Keys.Items().empty()) details.push_back(ToStdString(FormatInfoUnits(shuffle->Keys.Items(), registry)));
+        if (!shuffle->Keys.Items().empty()) details.push_back(ToStdString(FormatInfoUnits(shuffle->Keys.Items(), state)));
         if (shuffle->UseSpilling) details.emplace_back("spill");
         if (shuffle->HashFuncType) {
             result.Hash = ToStdString(::ToString(*shuffle->HashFuncType));
@@ -287,15 +291,15 @@ TConnectionDisplay DescribeConnection(const TStageEdge& edge, const TTraceBuildS
     } else if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(&connection)) {
         if (lookup->MaterializeKeys) details.emplace_back("materialize keys");
     } else if (const auto* merge = dynamic_cast<const TMergeConnection*>(&connection)) {
-        if (!merge->Order.Items().empty()) details.push_back(ToStdString(FormatSortElements(merge->Order, registry)));
+        if (!merge->Order.Items().empty()) details.push_back(ToStdString(FormatSortElements(merge->Order, state)));
     } else if (choice && choice->Origin == EOrigin::Reuse && dynamic_cast<const TMapConnection*>(&connection)) {
-        details.push_back(choice->Keys.empty() ? "reuse" : "reuse " + ToStdString(FormatInfoUnits(choice->Keys, registry)));
+        details.push_back(choice->Keys.empty() ? "reuse" : "reuse " + ToStdString(FormatInfoUnits(choice->Keys, state)));
     }
     result.Details = JoinStrings(details, " · ");
     return result;
 }
 
-optimizer_trace::Widget BuildStageGraphWidget(const TStageGraph& graph, const TTraceBuildState& state) {
+optimizer_trace::Widget BuildStageGraphWidget(const TStageGraph& graph, TTraceBuildState& state) {
     optimizer_trace::Graph stageGraph;
     stageGraph.comparisonKey = "Stages";
     stageGraph.layout = {optimizer_trace::GraphLayout::Direction::LeftToRight, 36, 14};
@@ -348,7 +352,7 @@ optimizer_trace::InfoTab& TraceTab(optimizer_trace::Tile& tile, const std::strin
     return panel.tabs.emplace_back(title);
 }
 
-void AddPlanWidgets(optimizer_trace::Tile& tile, const TOpRoot& root, const TTraceBuildState& state) {
+void AddPlanWidgets(optimizer_trace::Tile& tile, const TOpRoot& root, TTraceBuildState& state) {
     const auto& graph = root.PlanProps.StageGraph;
     if (graph.Stages().size() > 1 && CanDisplayTraceGraph(graph.Stages().size(), graph.Edges().size())) {
         TraceTab(tile, "Stages").widgets.push_back(BuildStageGraphWidget(graph, state));
@@ -359,7 +363,7 @@ namespace {
 
 // Snapshot labels are also comparison inputs. Keep predicates, conditions
 // and projection bindings in the label even if the inspector is closed.
-TString FormatReadLabel(TOpRead& read, const TInfoUnitRegistry& registry, TExplainContext& explain) {
+TString FormatReadLabel(TOpRead& read, TTraceBuildState& state, TExplainContext& explain) {
     TStringBuilder label;
     label << "Read ";
     if (read.TableCallable) {
@@ -382,11 +386,11 @@ TString FormatReadLabel(TOpRead& read, const TInfoUnitRegistry& registry, TExpla
         }
     }
     if (read.OriginalPredicate && !read.HasRanges()) {
-        label << " WHERE " << explain.FormatExpression(*read.OriginalPredicate, registry, TExplainContext::EExpressionUse::Predicate);
+        label << " WHERE " << explain.FormatExpression(*read.OriginalPredicate, state.Registry, TExplainContext::EExpressionUse::Predicate);
     }
     if (read.OlapFilterLambda) {
         const auto computed = read.GetComputedColumns();
-        if (!computed.Empty()) label << " COMPUTE " << FormatInfoUnits(computed, registry);
+        if (!computed.Empty()) label << " COMPUTE " << FormatInfoUnits(computed, state);
     }
     if (read.SortDir != ESortDir::None) {
         label << (read.SortDir == ESortDir::Asc ? " ASC" : " DESC");
@@ -394,7 +398,7 @@ TString FormatReadLabel(TOpRead& read, const TInfoUnitRegistry& registry, TExpla
         label << " SORTED";
     }
     if (read.Limit) label << " LIMIT " << explain.FormatScalar(read.Limit);
-    if (!read.GetSourceColumns().Empty()) label << " [" << FormatInfoUnits(read.GetSourceColumns(), registry) << "]";
+    if (!read.GetSourceColumns().Empty()) label << " [" << FormatInfoUnits(read.GetSourceColumns(), state) << "]";
     return label;
 }
 
@@ -461,7 +465,7 @@ TString GraphOverviewLabel(IOperator& op) {
     return TStringBuilder() << kind << " " << join.JoinKind;
 }
 
-TString FormatJoinLabel(const TOpJoin& join, const TInfoUnitRegistry& registry, TExplainContext& explain) {
+TString FormatJoinLabel(const TOpJoin& join, TTraceBuildState& state, TExplainContext& explain) {
     TStringBuilder label;
     label << join.JoinKind << "Join";
     const auto algorithm = JoinAlgorithmLabel(join);
@@ -471,63 +475,64 @@ TString FormatJoinLabel(const TOpJoin& join, const TInfoUnitRegistry& registry, 
     TStringBuf separator = " ";
     const auto appendKeys = [&](const TJoinIUs& keys) {
         for (const auto& [left, right, equalNulls] : keys.Items()) {
-            label << separator << FormatInfoUnit(left, registry) << (equalNulls ? " IS NOT DISTINCT FROM " : " = ")
-                  << FormatInfoUnit(right, registry);
+            label << separator << FormatInfoUnit(left, state) << (equalNulls ? " IS NOT DISTINCT FROM " : " = ")
+                  << FormatInfoUnit(right, state);
             separator = " AND ";
         }
     };
     appendKeys(join.JoinKeys);
     for (const auto& filter : join.JoinFilters) {
-        label << separator << explain.FormatExpression(filter, registry, TExplainContext::EExpressionUse::Predicate);
+        label << separator << explain.FormatExpression(filter, state.Registry, TExplainContext::EExpressionUse::Predicate);
         separator = " AND ";
     }
     if (join.MarkOutput) {
-        label << " MARK " << FormatInfoUnit(*join.MarkOutput, registry);
+        label << " MARK " << FormatInfoUnit(*join.MarkOutput, state);
         separator = " ON ";
         appendKeys(join.MarkKeys);
     }
     return label;
 }
 
-TString ColumnAssignments(const TOrderedIUs<TString>& columns, const TInfoUnitRegistry& registry) {
+TString ColumnAssignments(const TOrderedIUs<TString>& columns, TTraceBuildState& state) {
     TStringBuilder result;
     TStringBuf separator;
     for (const auto& [id, column] : columns.Items()) {
-        result << separator << NExplain::QuoteIdentifier(column) << " = " << FormatInfoUnit(id, registry);
+        result << separator << NExplain::QuoteIdentifier(column) << " = " << FormatInfoUnit(id, state);
         separator = ", ";
     }
     return result;
 }
 
-TString FormatLookupLabel(const TOpTableLookup& lookup, const TInfoUnitRegistry& registry, TExplainContext& explain) {
+TString FormatLookupLabel(const TOpTableLookup& lookup, TTraceBuildState& state, TExplainContext& explain) {
     TStringBuilder label;
     label << lookup.GetExplainName() << ' ' << NYql::NNodes::TKqpTable(lookup.Table).Path().StringValue();
     if (lookup.IsJoin()) label << " (" << lookup.JoinKind << ")";
-    label << " ON " << ColumnAssignments(lookup.LookupKeys, registry);
+    label << " ON " << ColumnAssignments(lookup.LookupKeys, state);
     if (lookup.Prefix) {
         label << " PREFIX [" << JoinSeq(", ", lookup.Prefix->Columns) << "]";
-        if (!lookup.Prefix->Equalities.Items().empty()) label << " AND " << ColumnAssignments(lookup.Prefix->Equalities, registry);
+        if (!lookup.Prefix->Equalities.Items().empty()) label << " AND " << ColumnAssignments(lookup.Prefix->Equalities, state);
     }
     for (const auto& [left, right, equalNulls] : lookup.ResidualJoinKeys.Items()) {
-        label << " AND " << FormatInfoUnit(left, registry) << (equalNulls ? " IS NOT DISTINCT FROM " : " = ")
-              << FormatInfoUnit(right, registry);
+        label << " AND " << FormatInfoUnit(left, state) << (equalNulls ? " IS NOT DISTINCT FROM " : " = ")
+              << FormatInfoUnit(right, state);
     }
     if (lookup.FetchedRowFilter) {
-        label << " WHERE " << explain.FormatExpression(*lookup.FetchedRowFilter, registry, TExplainContext::EExpressionUse::Predicate);
+        label << " WHERE " << explain.FormatExpression(*lookup.FetchedRowFilter, state.Registry, TExplainContext::EExpressionUse::Predicate);
     }
-    return label << " [" << FormatInfoUnits(lookup.GetColumns(), registry) << "]";
+    return label << " [" << FormatInfoUnits(lookup.GetColumns(), state) << "]";
 }
 
-TString FormatPlanLabel(IOperator& op, TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext& explain) {
+TString FormatPlanLabel(IOperator& op, TTraceBuildState& state, TPlanFormatter& formatter) {
+    auto& explain = formatter.Explain;
     TStringBuilder label;
     const auto phase = [&](EOpPhase value) {
         if (value != EOpPhase::Undefined) label << " (" << ToStringPhase(value) << ")";
     };
     switch (op.Kind) {
         case EOperator::Source:
-            return FormatReadLabel(CastOperator<TOpRead>(op), registry, explain);
+            return FormatReadLabel(CastOperator<TOpRead>(op), state, explain);
         case EOperator::TableLookup:
-            return FormatLookupLabel(CastOperator<TOpTableLookup>(op), registry, explain);
+            return FormatLookupLabel(CastOperator<TOpTableLookup>(op), state, explain);
         case EOperator::UnionAll:
             return CastOperator<TOpUnionAll>(op).Ordered ? "UnionAll (ordered)" : "UnionAll";
         case EOperator::TableEffect: {
@@ -549,7 +554,7 @@ TString FormatPlanLabel(IOperator& op, TExprContext& ctx, const TInfoUnitRegistr
         }
         case EOperator::Filter:
             return label << "Filter " << explain.FormatExpression(CastOperator<TOpFilter>(op).GetFilterExpression(),
-                registry, TExplainContext::EExpressionUse::Predicate);
+                state.Registry, TExplainContext::EExpressionUse::Predicate);
         case EOperator::Map: {
             const auto& elements = CastOperator<TOpMap>(op).GetMapElements();
             if (elements.Keys().Empty()) {
@@ -558,19 +563,19 @@ TString FormatPlanLabel(IOperator& op, TExprContext& ctx, const TInfoUnitRegistr
             label << "Map";
             TStringBuf separator = " ";
             for (const auto id : elements.Keys()) {
-                label << separator << FormatInfoUnit(id, registry) << " := "
-                      << explain.FormatExpression(elements.Find(id)->GetExpression(), registry);
+                label << separator << FormatInfoUnit(id, state) << " := "
+                      << explain.FormatExpression(elements.Find(id)->GetExpression(), state.Registry);
                 separator = ", ";
             }
             return label;
         }
         case EOperator::Join:
-            return FormatJoinLabel(CastOperator<TOpJoin>(op), registry, explain);
+            return FormatJoinLabel(CastOperator<TOpJoin>(op), state, explain);
         case EOperator::CBOTree: {
             label << "CBOTree";
             TStringBuf separator = " ";
             for (const auto& part : CastOperator<TOpCBOTree>(op).TreeNodes) {
-                label << separator << FormatPlanLabel(*part, ctx, registry, explain);
+                label << separator << FormatPlanLabel(*part, state, formatter);
                 separator = " · ";
             }
             return label;
@@ -580,18 +585,18 @@ TString FormatPlanLabel(IOperator& op, TExprContext& ctx, const TInfoUnitRegistr
             label << sort.GetExplainName();
             TStringBuf separator = " ";
             for (const auto& [id, order] : sort.GetSortElements().Items()) {
-                label << separator << FormatInfoUnit(id, registry) << (order.Ascending ? " ASC" : " DESC");
+                label << separator << FormatInfoUnit(id, state) << (order.Ascending ? " ASC" : " DESC");
                 if (order.NullsFirst != order.Ascending) label << (order.NullsFirst ? " NULLS FIRST" : " NULLS LAST");
                 separator = ", ";
             }
-            if (sort.LimitCond) label << " LIMIT " << explain.FormatExpression(*sort.LimitCond, registry);
+            if (sort.LimitCond) label << " LIMIT " << explain.FormatExpression(*sort.LimitCond, state.Registry);
             phase(sort.GetSortPhase());
             return label;
         }
         case EOperator::Limit: {
             const auto& limit = CastOperator<TOpLimit>(op);
-            label << "Limit " << explain.FormatExpression(limit.LimitCond, registry);
-            if (const auto offset = limit.GetOffsetCond()) label << " OFFSET " << explain.FormatExpression(*offset, registry);
+            label << "Limit " << explain.FormatExpression(limit.LimitCond, state.Registry);
+            if (const auto offset = limit.GetOffsetCond()) label << " OFFSET " << explain.FormatExpression(*offset, state.Registry);
             phase(limit.GetLimitPhase());
             return label;
         }
@@ -601,22 +606,122 @@ TString FormatPlanLabel(IOperator& op, TExprContext& ctx, const TInfoUnitRegistr
             phase(agg.GetAggregationPhase());
             if (agg.IsPushedToOlap()) label << " (OLAP)";
             const auto& keys = agg.GetKeyColumns().Items();
-            if (!keys.empty()) label << " BY " << FormatInfoUnits(keys, registry);
+            if (!keys.empty()) label << " BY " << FormatInfoUnits(keys, state);
             const auto& traits = agg.GetAggregationTraits();
             TStringBuf separator = keys.empty() ? " " : " · ";
             for (const auto id : traits.Keys()) {
                 const auto& expr = *traits.Find(id);
-                label << separator << FormatInfoUnit(id, registry) << " := ";
+                label << separator << FormatInfoUnit(id, state) << " := ";
                 if (expr.Unwrap) label << "Unwrap(";
-                label << expr.AggFunction << "(" << (expr.Distinct ? "DISTINCT " : "") << FormatInfoUnit(expr.Input, registry) << ")";
+                label << expr.AggFunction << "(" << (expr.Distinct ? "DISTINCT " : "") << FormatInfoUnit(expr.Input, state) << ")";
                 if (expr.Unwrap) label << ")";
                 separator = ", ";
             }
             return label;
         }
-        default:
-            return op.ToString(ctx, registry, &explain);
+        case EOperator::Root:
+        case EOperator::EmptySource:
+            return op.GetExplainName();
+        case EOperator::Replicate: {
+            const auto& output = CastOperator<TOpReplicate>(op);
+            label << "Replicate #" << output.GetIndex();
+            if (output.IsPrimary()) return label << " (identity)";
+            label << " {";
+            TStringBuf separator;
+            for (const auto input : formatter.Schema.Outputs(*output.GetInput())) {
+                if (const auto* bound = output.GetKnownRebindings().Find(input)) {
+                    label << separator << FormatInfoUnit(input, state) << " -> " << FormatInfoUnit(*bound, state);
+                    separator = ", ";
+                }
+            }
+            return label << "}";
+        }
+        case EOperator::AddDependencies: {
+            const auto& dependencies = CastOperator<TOpAddDependencies>(op).GetDependencies();
+            label << "Correlated [";
+            TStringBuf separator;
+            for (const auto local : dependencies.Keys()) {
+                label << separator << FormatInfoUnit(local, state) << " <- outer " << FormatInfoUnit(dependencies.Find(local)->Outer, state);
+                separator = ", ";
+            }
+            return label << "]";
+        }
+        case EOperator::DependentJoin:
+            return label << "DependentJoin, Domain: [" << FormatInfoUnits(CastOperator<TOpDependentJoin>(op).Dependencies, state) << "]";
+        case EOperator::IndexLookupJoin: {
+            const auto& join = CastOperator<TOpIndexLookupJoin>(op);
+            label << "IndexLookupJoin, Kind: " << join.JoinKind << " [";
+            TStringBuf separator;
+            for (const auto& [left, right, equalNulls] : join.JoinKeys.Items()) {
+                label << separator << FormatInfoUnit(left, state) << (equalNulls ? " IS NOT DISTINCT FROM " : " = ") << FormatInfoUnit(right, state);
+                separator = ", ";
+            }
+            return label << "]";
+        }
+        case EOperator::Sequencer: {
+            label << "Sequencer [";
+            TStringBuf separator;
+            for (const auto& [id, name] : CastOperator<TOpSequencer>(op).GetGeneratedColumns().Items()) {
+                label << separator << FormatInfoUnit(id, state) << " := " << name;
+                separator = ", ";
+            }
+            return label << "]";
+        }
+        case EOperator::GroupingSets: {
+            const auto& group = CastOperator<TOpGroupingSets>(op);
+            label << "GroupingSets [";
+            TStringBuf separator;
+            for (const auto& set : group.GetGroupingSets()) {
+                label << separator << "(" << FormatInfoUnits(set, state) << ")";
+                separator = ", ";
+            }
+            label << "] Columns [";
+            separator = {};
+            for (const auto id : group.GetColumns().Keys()) {
+                label << separator << FormatInfoUnit(id, state) << " <- " << FormatInfoUnit(*group.GetColumns().Find(id), state);
+                separator = ", ";
+            }
+            for (const auto& [id, key] : group.GetGroupingIndicators().Items()) {
+                label << separator << FormatInfoUnit(id, state) << " <- GROUPING(" << FormatInfoUnit(key, state) << ")";
+                separator = ", ";
+            }
+            return label << "]";
+        }
+        case EOperator::Window: {
+            const auto& window = CastOperator<TOpWindow>(op);
+            label << "Window [";
+            TStringBuf separator;
+            const auto& functions = window.GetWindowFuncs();
+            for (const auto id : functions.Keys()) {
+                const auto& fn = *functions.Find(id);
+                label << separator << FormatInfoUnit(id, state) << ": " << fn.Function << "(" << FormatInfoUnits(fn.Arguments.Items(), state) << ")";
+                separator = ", ";
+            }
+            label << "]";
+            const auto& partition = window.GetPartitionKeys().Items();
+            if (!partition.empty()) label << " PartitionBy: [" << FormatInfoUnits(partition, state) << "]";
+            if (!window.GetSortElements().Items().empty()) {
+                label << " OrderBy: [";
+                separator = {};
+                for (const auto& [id, order] : window.GetSortElements().Items()) {
+                    label << separator << FormatInfoUnit(id, state) << (order.Ascending ? " asc" : " desc");
+                    separator = ", ";
+                }
+                label << "]";
+            }
+            const auto& frame = window.GetFrame();
+            const auto bound = [&](EWindowFrameBound kind, auto value) {
+                label << ToStringWindowFrameBound(kind);
+                if (kind == EWindowFrameBound::Preceding || kind == EWindowFrameBound::Following) label << " " << value;
+            };
+            label << " Frame: " << ToStringWindowFrameType(frame.Type) << "[";
+            bound(frame.BeginKind, frame.BeginValue);
+            label << ", ";
+            bound(frame.EndKind, frame.EndValue);
+            return label << "]";
+        }
     }
+    Y_UNREACHABLE();
 }
 
 // Keep abbreviated EXPLAIN labels readable. Compare the underlying YQL as
@@ -643,7 +748,6 @@ void AddProgram(optimizer_trace::Node& node, const char* key, const TString& pro
 }
 
 void AddExecutionDetails(optimizer_trace::Node& node, IOperator& op, TExprContext& ctx, TTraceBuildState& state) {
-    const auto& registry = state.Registry;
     if (HasPreview(node.label)) {
         TStringBuilder program;
         if (op.Kind == EOperator::Source) {
@@ -718,7 +822,7 @@ void AddExecutionDetails(optimizer_trace::Node& node, IOperator& op, TExprContex
         TStringBuilder mapping;
         TStringBuf separator;
         for (const auto id : columns.Keys()) {
-            mapping << separator << FormatInfoUnit(id, registry) << " ← " << FormatInfoUnits(columns.Find(id)->Inputs, registry);
+            mapping << separator << FormatInfoUnit(id, state) << " ← " << FormatInfoUnits(columns.Find(id)->Inputs, state);
             separator = " · ";
         }
         if (!mapping.empty()) node.fields.emplace_back("Bindings", ToStdString(mapping));
@@ -728,7 +832,7 @@ void AddExecutionDetails(optimizer_trace::Node& node, IOperator& op, TExprContex
             TStringBuilder mapping;
             TStringBuf separator;
             for (const auto id : join.Dependencies) {
-                mapping << separator << FormatInfoUnit(id, registry) << " ← " << FormatInfoUnit(join.GetDomainColumn(id), registry);
+                mapping << separator << FormatInfoUnit(id, state) << " ← " << FormatInfoUnit(join.GetDomainColumn(id), state);
                 separator = ", ";
             }
             node.fields.emplace_back("Bindings", ToStdString(mapping));
@@ -752,19 +856,19 @@ void AddExecutionDetails(optimizer_trace::Node& node, IOperator& op, TExprContex
         }
     } else if (op.Kind == EOperator::Window) {
         const auto& order = CastOperator<TOpWindow>(op).GetSortElements();
-        if (!order.Items().empty()) node.fields.emplace_back("WindowOrder", ToStdString(FormatSortElements(order, registry)));
+        if (!order.Items().empty()) node.fields.emplace_back("WindowOrder", ToStdString(FormatSortElements(order, state)));
     } else if (op.Kind == EOperator::Sequencer) {
         const auto& sequence = CastOperator<TOpSequencer>(op);
         node.fields.emplace_back("Destination", ToStdString(TString(NYql::NNodes::TKqpTable(sequence.Table).Path().StringValue())));
-        node.fields.emplace_back("Bindings", ToStdString(ColumnAssignments(sequence.GetInputColumns(), registry)));
+        node.fields.emplace_back("Bindings", ToStdString(ColumnAssignments(sequence.GetInputColumns(), state)));
         if (!sequence.GetGeneratedColumns().Items().empty()) {
-            node.fields.emplace_back("GeneratedColumns", ToStdString(ColumnAssignments(sequence.GetGeneratedColumns(), registry)));
+            node.fields.emplace_back("GeneratedColumns", ToStdString(ColumnAssignments(sequence.GetGeneratedColumns(), state)));
         }
     } else if (op.Kind == EOperator::TableEffect) {
         const auto& options = CastOperator<TOpTableEffect>(op).Options;
-        node.fields.emplace_back("Bindings", ToStdString(ColumnAssignments(options.Columns, registry)));
+        node.fields.emplace_back("Bindings", ToStdString(ColumnAssignments(options.Columns, state)));
         if (!options.ReturningColumns.Items().empty()) {
-            node.fields.emplace_back("Returning", ToStdString(ColumnAssignments(options.ReturningColumns, registry)));
+            node.fields.emplace_back("Returning", ToStdString(ColumnAssignments(options.ReturningColumns, state)));
         }
         AddInfoUnitField(node, "Defaults", options.DefaultColumns, state);
         if (options.Settings && !options.Settings->empty()) {
@@ -775,8 +879,8 @@ void AddExecutionDetails(optimizer_trace::Node& node, IOperator& op, TExprContex
     }
 
     if (op.Props.OrderEnforcer) {
-        node.fields.emplace_back("OrderEnforcer", FormatOrderEnforcer(*op.Props.OrderEnforcer, registry))
-            .details.push_back(BuildColumnValueTable("Order enforcer", BuildOrderEnforcerRows(*op.Props.OrderEnforcer, registry)));
+        node.fields.emplace_back("OrderEnforcer", FormatOrderEnforcer(*op.Props.OrderEnforcer, state))
+            .details.push_back(BuildColumnValueTable("Order enforcer", BuildOrderEnforcerRows(*op.Props.OrderEnforcer, state)));
     }
 }
 
@@ -788,7 +892,6 @@ optimizer_trace::Node BuildPlanNode(
     TTraceBuildState& state,
     TPlanFormatter& formatter)
 {
-    const auto& registry = planProps.InfoUnitRegistry;
     const auto it = state.OperatorIds.try_emplace(TIntrusivePtr<IOperator>(op), state.OperatorIds.size() + 1).first;
     const auto id = "op-" + std::to_string(it->second);
     auto [binding, inserted] = state.OperatorTargets.try_emplace(op);
@@ -799,11 +902,11 @@ optimizer_trace::Node BuildPlanNode(
     if (op->Props.StageId) {
         state.StageTargets[*op->Props.StageId].push_back(optimizer_trace::Target::node(id));
     }
-    optimizer_trace::Node node{.id = id, .op = ToStdString(op->GetExplainName()), .label = ToStdString(FormatPlanLabel(*op, ctx, registry, formatter.Explain))};
+    optimizer_trace::Node node{.id = id, .op = ToStdString(op->GetExplainName()), .label = ToStdString(FormatPlanLabel(*op, state, formatter))};
     node.color = NYqlAstTrace::OperatorColorFor(node.op);
     node.overviewLabel = ToStdString(GraphOverviewLabel(*op));
 
-    const auto& outputIUs = op->GetOutputIUs();
+    const auto& outputIUs = formatter.Schema.Outputs(*op);
     node.fields.reserve(12);
     formatter.AddOutputColumns(node, outputIUs, planProps, *op, state);
 
@@ -851,7 +954,7 @@ optimizer_trace::Node BuildPlanNode(
         AddInfoUnitField(node, "LiveOut", *op->Props.Analysis.LiveOut, state);
     }
 
-    AddInfoUnitField(node, "UsedIUs", op->GetUsedIUs(planProps), state);
+    AddInfoUnitField(node, "UsedIUs", TTraceColumns::UsedBy(*op, planProps), state);
 
     if ((opts & (EPrintPlanOptions::PrintBasicStatistics | EPrintPlanOptions::PrintFullStatistics))
         && op->Props.Statistics.has_value()) {
@@ -918,8 +1021,7 @@ optimizer_trace::Node BuildPlanNode(
 
 optimizer_trace::Node BuildPlanNodeFromRoot(TOpRoot& root, TExprContext& ctx, ui32 opts, TTraceBuildState& state,
                                              bool enableCompilerOptimizations) {
-    TPlanFormatter formatter(enableCompilerOptimizations);
-    const auto& registry = root.PlanProps.InfoUnitRegistry;
+    TPlanFormatter formatter(enableCompilerOptimizations, state);
     const auto& subplans = root.PlanProps.Subplans;
     if (subplans.Empty()) {
         return BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, state, formatter);
@@ -927,7 +1029,7 @@ optimizer_trace::Node BuildPlanNodeFromRoot(TOpRoot& root, TExprContext& ctx, ui
     optimizer_trace::Node container{.id = "plan", .op = "Plan", .label = "Plan"};
     for (const auto& [iu, subplan] : subplans) {
         const std::string subplanId = "subplan-" + ToStdString(::ToString(iu));
-        optimizer_trace::Node sub(subplanId, "Subplan", "Subplan [" + ToStdString(FormatInfoUnit(iu, registry)) + "]");
+        optimizer_trace::Node sub(subplanId, "Subplan", "Subplan [" + ToStdString(FormatInfoUnit(iu, state)) + "]");
         state.BindName(iu);
         state.Define(iu, subplanId);
         sub.fields.emplace_back("SubplanType", FormatSubplanType(subplan.Type));

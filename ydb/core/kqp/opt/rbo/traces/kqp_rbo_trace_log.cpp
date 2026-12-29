@@ -61,7 +61,7 @@ void TRBOTraceLog::AddPostBuildEnricher(TPostBuildEnricher enricher) {
     PostBuildEnrichers.push_back(std::move(enricher));
 }
 
-void TRBOTraceLog::ApplyPostBuildEnrichers(optimizer_trace::Tile& tile, const TTraceBuildState& state) {
+void TRBOTraceLog::ApplyPostBuildEnrichers(optimizer_trace::Tile& tile, TTraceBuildState& state) {
     for (const auto& enricher : PostBuildEnrichers) {
         enricher(tile, state);
     }

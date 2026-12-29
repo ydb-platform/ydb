@@ -543,6 +543,8 @@ public:
     // Source -> output IDs. Empty for the identity output. May include sources absent
     // from the current input; enumerate GetInput()->GetOutputIUs() for the schema.
     const TMappedIUs<TInfoUnitId>& GetRebindings() Y_LIFETIME_BOUND;
+    // Inspect existing bindings without refreshing the producer or allocating IDs.
+    const TMappedIUs<TInfoUnitId>& GetKnownRebindings() const Y_LIFETIME_BOUND { return Rebindings_; }
     TUnorderedIUs MapToInput(const TUnorderedIUs& outputIUs);
 
     // Simultaneously rekey the stored source -> local correspondence. Fresh
@@ -594,6 +596,7 @@ public:
 
     virtual TString ToString(TExprContext& ctx, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual TString GetExplainName() const override { return "EmptySource"; }
+    const TUnorderedIUs& GetColumns() const Y_LIFETIME_BOUND { return Columns; }
     const TUnorderedIUs& GetOutputIUs() override { return Columns; }
     virtual NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) override;

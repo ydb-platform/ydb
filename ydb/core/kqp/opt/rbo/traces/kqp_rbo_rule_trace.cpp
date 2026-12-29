@@ -7,9 +7,7 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <util/generic/guid.h>
 #include <util/stream/format.h>
-#include <util/stream/str.h>
 #include <util/string/builder.h>
-#include <yql/essentials/ast/yql_ast_escaping.h>
 
 #include <algorithm>
 #include <optional>
@@ -27,14 +25,10 @@ std::string ToStdString(TStringBuf value) {
     return std::string(value.data(), value.size());
 }
 
-// A rewrite can change the output ID set even on a surviving operator.
-// Refresh that structural schema for definition links. Read optional analysis
-// from the optimizer, without requesting extra statistics or liveness passes.
-void PreparePlanTrace(TOpRoot& root, TRBOContext& ctx, TStringBuf stageName, bool rewritten) {
+// Only the explicitly requested diagnostic mode may run extra analysis.
+void PreparePlanTrace(TOpRoot& root, TRBOContext& ctx, TStringBuf stageName) {
     if (ctx.TraceLog.ForceTypes()) {
         ComputeRequiredProps(root, ERuleProperties::RequireTypes, ctx, TStringBuilder() << stageName << " trace types");
-    } else if (rewritten) {
-        root.RecomputeOutputIUsSubtree();
     }
 }
 
@@ -62,9 +56,6 @@ optimizer_trace::Tile BuildPlanTile(optimizer_trace::Tile tile, TOpRoot& root, T
     const auto columns = std::min<size_t>(registry.Size(), 512);
     state.Bindings->rows.reserve(columns);
     state.Bindings->descriptions.reserve(columns);
-    TInfoUnitRegistry::TTraceNameScope names(registry, [&](TInfoUnitId id, bool quotedAtom) {
-        return state.BindName(id, quotedAtom).Token;
-    });
     auto tree = BuildPlanNodeFromRoot(root, ctx.ExprCtx, HtmlPlanOpts, state,
         ctx.KqpCtx.Config->GetEnableCompilerOptimizations());
     // A rule can switch the entire query to row execution without replacing
@@ -80,35 +71,16 @@ optimizer_trace::Tile BuildPlanTile(optimizer_trace::Tile tile, TOpRoot& root, T
 
 } // anonymous namespace
 
-const TTraceBuildState::TName& TTraceBuildState::BindName(TInfoUnitId id, bool quotedAtom) {
-    if (quotedAtom) {
-        if (auto it = QuotedNames.find(id); it != QuotedNames.end()) return it->second;
-    } else if (auto it = Names.find(id); it != Names.end()) {
-        return it->second.Name;
-    }
-    auto add = [&](std::array<std::string, 3> row) -> TName {
+const TTraceBuildState::TName& TTraceBuildState::BindName(TInfoUnitId id) {
+    auto [it, inserted] = Names.try_emplace(id);
+    if (inserted) {
         const size_t slot = Bindings->rows.size();
-        Bindings->rows.push_back(std::move(row));
+        Bindings->rows.push_back({ToStdString(Registry.GetDebugName(id)), "%" + std::to_string(id),
+                                  ToStdString(NExplain::FormatColumn(Registry, id))});
         Bindings->descriptions.emplace_back();
-        return {slot, TStringBuilder() << Bindings->prefix << LeftPad(slot, 6, '0') << ';'};
-    };
-    if (!quotedAtom) {
-        auto name = add({ToStdString(Registry.GetPlainDebugName(id)), "%" + std::to_string(id),
-                         ToStdString(NExplain::FormatDisplayColumn(Registry, id))});
-        return Names.emplace(id, TBinding{.Name = std::move(name)}).first->second.Name;
+        it->second.Name = {slot, TStringBuilder() << Bindings->prefix << LeftPad(slot, 6, '0') << ';'};
     }
-    // PrintRBOExpression wraps the token in an arbitrary-content YQL
-    // atom. Store the exact contents between those quotes for each mode.
-    auto name = BindName(id);
-    auto escaped = Bindings->rows[name.Slot];
-    for (auto& spelling : escaped) {
-        TStringStream stream;
-        NYql::EscapeArbitraryAtom(TStringBuf(spelling), '"', &stream);
-        const auto& atom = stream.Str();
-        spelling.assign(atom.data() + 1, atom.size() - 2);
-    }
-    if (escaped != Bindings->rows[name.Slot]) name = add(std::move(escaped));
-    return QuotedNames.emplace(id, std::move(name)).first->second;
+    return it->second.Name;
 }
 
 void TTraceBuildState::Define(TInfoUnitId id, const std::string& node, std::string type) {
@@ -162,7 +134,7 @@ TRuleTraceAttempt::~TRuleTraceAttempt() {
 void TRuleTraceAttempt::Submit(TOpRoot& root, TStringBuf stageName, bool applied) {
     if (!Tile || (!applied && (!Tile->info || Tile->info->tabs.empty()))) return;
     Ctx.TraceLog.SetCurrentRuleTile(nullptr);
-    PreparePlanTrace(root, Ctx, stageName, applied);
+    PreparePlanTrace(root, Ctx, stageName);
     Ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(*Tile), root, Ctx, true));
 }
 
@@ -196,7 +168,7 @@ void SubmitInitialPlanTrace(TOpRoot& root, TRBOContext& ctx, size_t rootIndex) {
         return;
     }
     ctx.TraceLog.SetStage("Plan input");
-    PreparePlanTrace(root, ctx, "Plan input", false);
+    PreparePlanTrace(root, ctx, "Plan input");
 
     auto tile = optimizer_trace::Tile::tree("Original plan", {});
     ctx.TraceLog.StartPlan(rootIndex);
@@ -207,7 +179,7 @@ void SubmitGlobalStageTrace(TOpRoot& root, TRBOContext& ctx, const IRBOStage& st
     // Rule-based passes report each applied rule. Whole-plan passes such as
     // stage assignment have no individual rules and used to be invisible.
     if (!ctx.NeedToLog() || dynamic_cast<const TRuleBasedStage*>(&stage)) return;
-    PreparePlanTrace(root, ctx, stage.StageName, true);
+    PreparePlanTrace(root, ctx, stage.StageName);
     auto tile = optimizer_trace::Tile::tree(ToStdString(stage.StageName), {});
     ctx.TraceLog.SetStage(root.PlanProps.StageGraph.Stages().empty() ? "Global rewrites" : "Physical planning");
     ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(tile), root, ctx, false), /*onlyIfChanged=*/true);

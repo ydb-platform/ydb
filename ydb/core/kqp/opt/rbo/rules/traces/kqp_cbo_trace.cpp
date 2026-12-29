@@ -78,11 +78,11 @@ std::string StripGraphPath(const TString& value) {
 }
 
 std::string BuildHypergraphEdgeNote(const TJoinSearchTrace::TEdge& edge,
-                                    const TInfoUnitRegistry& registry) {
+                                    TTraceBuildState& state) {
     std::vector<std::string> lines;
     for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-        lines.push_back(ToStdString(FormatInfoUnit(GetCBOColumnId(left), registry) + " = " +
-                                    FormatInfoUnit(GetCBOColumnId(right), registry)));
+        lines.push_back(ToStdString(FormatInfoUnit(GetCBOColumnId(left), state) + " = " +
+                                    FormatInfoUnit(GetCBOColumnId(right), state)));
     }
     if (!edge.IsCommutative) lines.emplace_back("Fixed input order");
     if (edge.LeftAny) lines.emplace_back("ANY left");
@@ -92,7 +92,7 @@ std::string BuildHypergraphEdgeNote(const TJoinSearchTrace::TEdge& edge,
 
 optimizer_trace::Widget BuildHypergraphWidget(
     const TJoinSearchTrace& search,
-    const TCboTargets& targetsByInput, const TInfoUnitRegistry& registry)
+    const TCboTargets& targetsByInput, TTraceBuildState& state)
 {
     const auto& relationNames = search.Relations;
 
@@ -113,7 +113,7 @@ optimizer_trace::Widget BuildHypergraphWidget(
         auto& link = diagram.edges.emplace_back();
         link.id = "hyperedge-" + std::to_string(diagram.edges.size() - 1);
         link.label = ToStdString(ConvertToJoinString(edge.JoinKind));
-        link.text = BuildHypergraphEdgeNote(edge, registry);
+        link.text = BuildHypergraphEdgeNote(edge, state);
         auto addSide = [&](const TVector<size_t>& members, std::vector<std::string>& side) {
             for (const auto i : members) {
                 side.push_back(diagram.nodes[i].id);
@@ -141,7 +141,7 @@ std::string FormatSearchOutcome(TJoinSearchTrace::EOutcome outcome) {
 }
 
 optimizer_trace::Widget BuildHypergraphInfo(
-    const TJoinSearchTrace& search, const TCboTargets& targets, const TInfoUnitRegistry& registry)
+    const TJoinSearchTrace& search, const TCboTargets& targets, TTraceBuildState& state)
 {
     if (search.GraphText) {
         return optimizer_trace::Widget(optimizer_trace::TextWidget{"Join hypergraph", ToStdString(search.GraphText), false});
@@ -150,7 +150,7 @@ optimizer_trace::Widget BuildHypergraphInfo(
         return optimizer_trace::Widget(optimizer_trace::WarningWidget{
             .title = "Join search", .message = FormatSearchOutcome(search.Outcome)});
     }
-    return BuildHypergraphWidget(search, targets, registry);
+    return BuildHypergraphWidget(search, targets, state);
 }
 
 template <typename THints>
@@ -183,7 +183,7 @@ void AddOptimizerHintsInfo(std::vector<optimizer_trace::Widget>& widgets, const 
 // An explicit empty request means reuse. A missing request leaves that
 // decision to physical planning, so do not draw an edge for it.
 optimizer_trace::Graph BuildShuffleInputs(const IOperator& result, const TVector<TCBOLeaf>& leaves,
-                                         const TTraceBuildState& state) {
+                                         TTraceBuildState& state) {
     using namespace optimizer_trace;
     Graph graph;
     graph.layout = {GraphLayout::Direction::LeftToRight, 56, 18};
@@ -211,7 +211,7 @@ optimizer_trace::Graph BuildShuffleInputs(const IOperator& result, const TVector
                     const auto sourceId = id + (side ? "-right" : "-left");
                     const auto source = addOperator(input, sourceId,
                         (side ? "Right · " : "Left · ") + ToStdString(input.GetExplainName()));
-                    const auto keys = FormatInfoUnits(request->Items(), state.Registry);
+                    const auto keys = FormatInfoUnits(request->Items(), state);
                     auto& edge = graph.edges.emplace_back(sourceId + "-request", sourceId, id,
                         keys.empty() ? "Reuse partitioning" : "Shuffle " + ToStdString(keys));
                     if (source && target) {
@@ -237,7 +237,7 @@ struct TShuffleColumn {
 };
 
 TShuffleColumn ShuffleColumn(const TJoinColumn& column, const TCboTargets& targets,
-                             const TInfoUnitRegistry& registry) {
+                             TTraceBuildState& state) {
     auto alias = column.RelName;
     TStringBuf attribute = column.AttributeName;
     if (const auto dot = attribute.rfind('.'); dot != TStringBuf::npos) {
@@ -247,8 +247,8 @@ TShuffleColumn ShuffleColumn(const TJoinColumn& column, const TCboTargets& targe
     }
     TInfoUnitId id;
     TShuffleColumn result;
-    result.Label = TryFromString(attribute, id) && id < registry.Size()
-        ? ToStdString(FormatInfoUnit(id, registry)) : std::string(attribute);
+    result.Label = TryFromString(attribute, id) && id < state.Registry.Size()
+        ? ToStdString(FormatInfoUnit(id, state)) : std::string(attribute);
     const auto* name = targets.DerivedNames.FindPtr(alias);
     result.Source = name ? *name : StripGraphPath(alias);
     AppendRelationTargets(result.Targets, targets.ByRelation, alias);
@@ -386,7 +386,7 @@ void SetTabTargets(optimizer_trace::InfoTab& tab, const TTraceTargets& targets) 
 }
 
 void AddShuffleInfo(optimizer_trace::Tile& rule, const TCboRunTrace& run, const TVector<TCBOLeaf>& leaves,
-                    const TCboTargets& targets, const TTraceBuildState& state,
+                    const TCboTargets& targets, TTraceBuildState& state,
                     const TSimpleSharedPtr<TOrderingsStateMachine>& fsm) {
     using namespace optimizer_trace;
     std::vector<SwitcherOption> options;
@@ -400,7 +400,7 @@ void AddShuffleInfo(optimizer_trace::Tile& rule, const TCboRunTrace& run, const 
         if (view.Storage && view.ProcessedFDs) {
             std::vector<TShuffleColumn> columns;
             for (const auto& column : view.Storage->GetColumns()) {
-                columns.push_back(ShuffleColumn(column, targets, state.Registry));
+                columns.push_back(ShuffleColumn(column, targets, state));
             }
             auto orders = BuildOrderingGraph(view, columns);
             add("DFSM", BuildStateGraph(view, columns, orders));
@@ -466,11 +466,11 @@ std::shared_ptr<TCboRunTrace> AddCboRunTrace(
         hints,
         shuffleFsm,
         run
-    ](optimizer_trace::Tile& rule, const TTraceBuildState& state) {
+    ](optimizer_trace::Tile& rule, TTraceBuildState& state) {
         const auto targets = BuildCboTargets(state, leaves);
         auto& joins = TraceTab(rule, "Joins");
         SetTabTargets(joins, targets.All);
-        joins.widgets.push_back(BuildHypergraphInfo(run->Search, targets, state.Registry));
+        joins.widgets.push_back(BuildHypergraphInfo(run->Search, targets, state));
 
         auto& search = TraceTab(rule, "Search");
         SetTabTargets(search, targets.All);

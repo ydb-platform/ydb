@@ -225,15 +225,6 @@ TString FormatParameter(TStringBuf name) {
 }
 
 TString FormatColumn(const TInfoUnitRegistry& registry, TInfoUnitId id) {
-    // A trace binds the reference here, before quoting, so an identifier
-    // inside a literal is never rewritten by the column-name switch.
-    if (const auto* format = TInfoUnitRegistry::TTraceNameScope::For(registry)) {
-        return (*format)(id, false);
-    }
-    return FormatDisplayColumn(registry, id);
-}
-
-TString FormatDisplayColumn(const TInfoUnitRegistry& registry, TInfoUnitId id) {
     const auto name = registry.GetDisplayName(id);
     const auto alias = registry.Get(id).GetAlias();
     if (alias.empty()) {

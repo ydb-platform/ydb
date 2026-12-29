@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <concepts>
-#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -172,39 +171,7 @@ public:
         return Get(id).GetFullName() + "_" + std::to_string(id);
     }
 
-    // Expressions can reach the same registry through their saved plan
-    // properties. Redirect formatting only for the lifetime of this snapshot.
-    class TTraceNameScope {
-    public:
-        using TFormat = std::function<TString(TInfoUnitId, bool quotedAtom)>;
-        TTraceNameScope(const TInfoUnitRegistry& registry, TFormat format)
-            : Registry(registry), Format(std::move(format)), Previous(Active) { Active = this; }
-        ~TTraceNameScope() { Active = Previous; }
-        TTraceNameScope(const TTraceNameScope&) = delete;
-        TTraceNameScope& operator=(const TTraceNameScope&) = delete;
-
-        static const TFormat* For(const TInfoUnitRegistry& registry) {
-            return Active && &Active->Registry == &registry ? &Active->Format : nullptr;
-        }
-
-    private:
-        const TInfoUnitRegistry& Registry;
-        TFormat Format;
-        const TTraceNameScope* Previous;
-        inline static thread_local const TTraceNameScope* Active = nullptr;
-    };
-
     TString GetDebugName(TInfoUnitId id) const {
-        if (const auto* format = TTraceNameScope::For(*this)) return (*format)(id, false);
-        return GetPlainDebugName(id);
-    }
-
-    TString GetDebugAtomName(TInfoUnitId id) const {
-        if (const auto* format = TTraceNameScope::For(*this)) return (*format)(id, true);
-        return GetPlainDebugName(id);
-    }
-
-    TString GetPlainDebugName(TInfoUnitId id) const {
         return "%" + std::to_string(id) + (IsGenerated(id) ? "{" : "[")
             + Get(id).GetFullName() + (IsGenerated(id) ? "}" : "]");
     }

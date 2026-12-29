@@ -1,4 +1,5 @@
 #include "kqp_rbo_trace_format.h"
+#include "kqp_rbo_trace.h"
 
 namespace NKikimr {
 namespace NKqp {
@@ -7,8 +8,8 @@ std::string ToStdString(const TString& value) {
     return std::string(value.data(), value.size());
 }
 
-TString FormatInfoUnit(TInfoUnitId unit, const TInfoUnitRegistry& registry) {
-    return registry.GetDebugName(unit);
+TString FormatInfoUnit(TInfoUnitId unit, TTraceBuildState& state) {
+    return state.Bindings->prefix.empty() ? state.Registry.GetDebugName(unit) : state.BindName(unit).Token;
 }
 
 std::string JoinStrings(const std::vector<std::string>& items, const char* delimiter) {

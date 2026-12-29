@@ -29,7 +29,7 @@ public:
     // A closed sink (including a full monitoring capture) stops all
     // further metadata construction for this compilation.
     using TSubmitCallback = std::function<bool(const std::string&, optimizer_trace::Tile)>;
-    using TPostBuildEnricher = std::function<void(optimizer_trace::Tile&, const TTraceBuildState&)>;
+    using TPostBuildEnricher = std::function<void(optimizer_trace::Tile&, TTraceBuildState&)>;
 
     void Configure(TSubmitCallback submit, bool forceTypes = false);
     bool ForceTypes() const { return ForceTypes_; }
@@ -41,7 +41,7 @@ public:
     optimizer_trace::Tile* CurrentRuleTile();
     void SetCurrentRuleTile(optimizer_trace::Tile* tile);
     void AddPostBuildEnricher(TPostBuildEnricher enricher);
-    void ApplyPostBuildEnrichers(optimizer_trace::Tile& tile, const TTraceBuildState& state);
+    void ApplyPostBuildEnrichers(optimizer_trace::Tile& tile, TTraceBuildState& state);
     void ClearPostBuildEnrichers();
 
     void StartPlan(size_t rootIndex);

@@ -485,7 +485,7 @@ private:
         }
         const auto& column = Registry->Get(id);
         CheckTextSize(column.GetAlias().size() + column.GetColumnName().size());
-        return FormatColumn(*Registry, id);
+        return Explain.RenderColumn ? Explain.RenderColumn(*Registry, id) : FormatColumn(*Registry, id);
     }
 
     static const TDataExprType* OptionalMapInput(const TExprNode& node) {

@@ -1,5 +1,7 @@
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_make_join_hypergraph.h>
+#include <ydb/core/kqp/opt/rbo/explain/kqp_explain_context.h>
 #include <ydb/core/kqp/opt/rbo/explain/kqp_explain_format.h>
+#include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_columns.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_cbo.h>
 #include <ydb/core/kqp/opt/rbo/rules/kqp_cbo_trees.h>
 #include <ydb/core/kqp/opt/rbo/rules/traces/kqp_cbo_trace.h>
@@ -171,7 +173,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         const auto a = f.Id("key");
         THashMap<TIntrusivePtr<IOperator>, ui64> ids;
         TTraceBuildState state(ids, f.Props.InfoUnitRegistry);
-        state.BindName(a, true);
+        state.BindName(a);
         state.Define(a, "op-2", "String");
         state.Define(a, "op-9", "String");
         state.FinishSymbols();
@@ -238,21 +240,49 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         const auto display = NExplain::FormatColumn(registry, id);
         UNIT_ASSERT_VALUES_EQUAL(display, "`orders.alias`.`unit price`");
 
-        TInfoUnitRegistry other;
-        const auto otherId = other.Add(TInfoUnit("item"));
-        const auto otherName = NExplain::FormatColumn(other, otherId);
-        {
-            TInfoUnitRegistry::TTraceNameScope scope(registry, [](TInfoUnitId, bool quoted) {
-                return TString(quoted ? "atom" : "binding");
-            });
-            UNIT_ASSERT_VALUES_EQUAL(NExplain::FormatColumn(registry, id), "binding");
-            UNIT_ASSERT_VALUES_EQUAL(registry.GetDebugName(id), "binding");
-            UNIT_ASSERT_VALUES_EQUAL(registry.GetDebugAtomName(id), "atom");
-            UNIT_ASSERT_VALUES_EQUAL(NExplain::FormatDisplayColumn(registry, id), display);
-            UNIT_ASSERT_VALUES_EQUAL(NExplain::FormatColumn(other, otherId), otherName);
-        }
+        NTests::TIdTestContext f;
+        const auto expr = f.Column(id);
+        const auto debugName = registry.GetDebugName(id);
+        TExplainContext normal;
+        TExplainContext binding(false, [](const TInfoUnitRegistry&, ui32) { return TString("binding"); });
+        UNIT_ASSERT_VALUES_EQUAL(normal.FormatExpression(expr, registry), display);
+        UNIT_ASSERT_VALUES_EQUAL(binding.FormatExpression(expr, registry), "binding");
         UNIT_ASSERT_VALUES_EQUAL(NExplain::FormatColumn(registry, id), display);
-        UNIT_ASSERT_VALUES_EQUAL(registry.GetDebugName(id), registry.GetPlainDebugName(id));
+        UNIT_ASSERT_VALUES_EQUAL(registry.GetDebugName(id), debugName);
+        UNIT_ASSERT_VALUES_EQUAL(normal.FormatExpression(expr, registry), display);
+    }
+
+    Y_UNIT_TEST(TraceDoesNotRefreshReplicateOrBindPlanExpressions) {
+        NTests::TIdTestContext f;
+        const auto key = f.Id("key");
+        const auto late = f.Id("late");
+        const auto projected = f.Id("projected");
+        auto read = f.Read({key});
+        auto hub = TReplicate::Create(read, f.Pos, f.Props.InfoUnitRegistry);
+        auto first = hub->AddOutput();
+        auto second = hub->AddOutput();
+        const auto original = second->GetOutputIUs();
+        auto map = f.Copies(second, {{projected, *second->GetRebindings().Find(key)}});
+        auto root = f.Root(map, {});
+        auto& registry = root->PlanProps.InfoUnitRegistry;
+        read->GetColumns().Add(late);
+        map->Props.OutputIUs.reset();
+        const auto& expr = map->GetMapElements().Find(projected)->GetExpression();
+        expr.BindPlanProps(nullptr);
+        const size_t count = registry.Size();
+
+        THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+        TTraceBuildState state(ids, registry);
+        state.Bindings->prefix = "%unit_";
+        const auto tile = BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
+        UNIT_ASSERT_VALUES_EQUAL(registry.Size(), count);
+        UNIT_ASSERT(!second->GetKnownRebindings().Find(late));
+        UNIT_ASSERT(second->Props.OutputIUs && *second->Props.OutputIUs == original);
+        UNIT_ASSERT(!map->Props.OutputIUs);
+        UNIT_ASSERT(!expr.PlanProps);
+        UNIT_ASSERT_VALUES_EQUAL(tile.children.at(0).fields.front().members.size(), original.Size());
+        UNIT_ASSERT_STRING_CONTAINS(tile.children.at(0).label, "%unit_");
+        UNIT_ASSERT(first->IsPrimary());
     }
 
     Y_UNIT_TEST(QueryEngineAndReplicationChangeWithoutAnOperatorRewrite) {
@@ -616,7 +646,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         UNIT_ASSERT_VALUES_EQUAL(graph.edges.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(graph.edges[0].label, "Reuse partitioning");
         UNIT_ASSERT_VALUES_EQUAL(graph.edges[0].primaryTarget->nodeId, "a");
-        UNIT_ASSERT_VALUES_EQUAL(graph.edges[1].label, "Shuffle " + ToStdString(FormatInfoUnit(b, state.Registry)));
+        UNIT_ASSERT_VALUES_EQUAL(graph.edges[1].label, "Shuffle " + ToStdString(FormatInfoUnit(b, state)));
         UNIT_ASSERT_VALUES_EQUAL(graph.edges[1].primaryTarget->nodeId, "b");
         UNIT_ASSERT_VALUES_EQUAL(graph.edges[1].targets.at(1).nodeId, "j");
     }
@@ -689,7 +719,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         bool seenAlias = false;
         for (const auto& node : nfsm.nodes) {
             if (node.text.find("date_dim1") != std::string::npos) {
-                UNIT_ASSERT_STRING_CONTAINS(node.title, ToStdString(FormatInfoUnit(b, state.Registry)));
+                UNIT_ASSERT_STRING_CONTAINS(node.title, ToStdString(FormatInfoUnit(b, state)));
                 UNIT_ASSERT_VALUES_EQUAL(node.targets.size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(node.primaryTarget.value().nodeId, "second");
                 seenAlias = true;
@@ -700,7 +730,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         for (const auto& edge : nfsm.edges) {
             UNIT_ASSERT(edge.label.find("date_dim") == std::string::npos);
             if (edge.label.find(" = ") != std::string::npos) {
-                UNIT_ASSERT_STRING_CONTAINS(edge.label, ToStdString(FormatInfoUnit(b, state.Registry)));
+                UNIT_ASSERT_STRING_CONTAINS(edge.label, ToStdString(FormatInfoUnit(b, state)));
                 UNIT_ASSERT_VALUES_EQUAL(edge.targets.size(), 2);
             }
         }

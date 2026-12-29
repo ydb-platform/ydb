@@ -33,6 +33,7 @@ SRCS(
     explain/kqp_read_ranges_explain.cpp
     logical_renames.cpp
     rebind_consumers.cpp
+    traces/kqp_rbo_trace_columns.cpp
     traces/kqp_rbo_trace_format.cpp
     traces/kqp_rbo_trace.cpp
     traces/kqp_rbo_trace_log.cpp

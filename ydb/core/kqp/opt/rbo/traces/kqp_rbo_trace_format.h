@@ -12,15 +12,17 @@
 namespace NKikimr {
 namespace NKqp {
 
+struct TTraceBuildState;
+
 std::string ToStdString(const TString& value);
-TString FormatInfoUnit(TInfoUnitId unit, const TInfoUnitRegistry& registry);
+TString FormatInfoUnit(TInfoUnitId unit, TTraceBuildState& state);
 
 template <class TRange>
-TString FormatInfoUnits(const TRange& units, const TInfoUnitRegistry& registry) {
+TString FormatInfoUnits(const TRange& units, TTraceBuildState& state) {
     TStringBuilder result;
     TStringBuf separator;
     for (const auto unit : units) {
-        result << separator << FormatInfoUnit(unit, registry);
+        result << separator << FormatInfoUnit(unit, state);
         separator = ", ";
     }
     return result;

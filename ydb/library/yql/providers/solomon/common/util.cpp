@@ -43,6 +43,12 @@ TMaybe<TString> InsertOrCheck(NYql::NSo::TSelectors& selectors, const TString& n
 
 namespace NYql::NSo {
 
+bool IsValidMetricNameLabel(TStringBuf name) {
+    static const re2::RE2 pattern("[-0-9a-zA-Z_./]{1,50}");
+    return name != "project" && name != "cluster" && name != "service"
+        && re2::RE2::FullMatch(re2::StringPiece(name.data(), name.size()), pattern);
+}
+
 void SelectorsToProto(const TSelectors& selectors, NYql::NSo::MetricQueue::TSelectors& proto) {
     for (const auto& [key, selector] : selectors) {
         NYql::NSo::MetricQueue::TSelector protoSelector;

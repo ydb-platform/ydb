@@ -209,6 +209,12 @@ private:
             }
 
             if (dataType.Features & NUdf::StringType) {
+                const auto metricNameLabel = State_->Configuration->WriteMetricNameLabel.Get();
+                if (metricNameLabel && itemName == *metricNameLabel) {
+                    ctx.AddError(TIssue(ctx.GetPosition(position),
+                        TStringBuilder() << "solomon.WriteMetricNameLabel conflicts with input label '" << itemName << "'"));
+                    return false;
+                }
                 labelMembers++;
             } else if (dataType.Features & NUdf::NumericType) {
                 sensorMembers++;

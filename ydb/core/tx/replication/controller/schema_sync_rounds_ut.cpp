@@ -9,6 +9,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -1237,6 +1238,48 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }, "the stale target detached");
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
+    }
+
+    // The account cannot describe the re-created source: adoption waits and the held worker error stays held.
+    Y_UNIT_TEST(LegacyTargetWaitsForUndescribableSource) {
+        const TString user = "replicator@builtin";
+        TSchemaSyncEnv env(false, LegacyFlags(), {
+            CreateT1,
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
+        const auto legacy = TargetIds(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(legacy.size(), 1);
+        const auto tid = *legacy.begin();
+
+        UpgradeWhilePaused(env, tid, [&] {
+            env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+            env.Exec(env.Source, CreateT1);
+            // Without inheritance the rights on /Root/src do not reach the table.
+            NYdb::NScheme::TSchemeClient client(env.Source.GetDriver());
+            const auto status = client.ModifyPermissions("/Root/src/t1",
+                NYdb::NScheme::TModifyPermissionsSettings().AddInterruptInheritance(true)).GetValueSync();
+            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        }, TStringBuilder() << "(UpdateRow 'SrcStreams s '('('SchemaChanges (Null))))"
+            << " (UpdateRow 'Targets t '('('HeldError (Utf8 '\"held worker error\"))))");
+        env.RebootController();
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetState().HasError() || desc.GetSchemaSync().GetInitialRoundDone();
+        }, "first walk");
+        for (int i = 0; i < 2 && !desc.GetState().HasError(); ++i) {
+            desc = env.WaitRound();
+        }
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT(HeldError(env, tid));
+        UNIT_ASSERT_C(!AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& e) {
+            return e.GetSrcPath() == "/Root/src/t1";
+        }), desc.ShortDebugString());
     }
 
     // Adoption deferred by a source index build: Describe names the index.

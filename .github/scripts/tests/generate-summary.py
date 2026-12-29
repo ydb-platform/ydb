@@ -751,7 +751,14 @@ def main():
     write_summary(summary)
 
     if summary.is_failed and not args.is_test_result_ignored:
-        overall_status = "failure"
+        failures = [
+            test for line in summary.lines for test in line.tests
+            if test.status in (TestStatus.FAIL, TestStatus.ERROR)
+        ]
+        if summary.dmesg_has_oom and failures and all(test.is_possible_oom for test in failures):
+            overall_status = "error"
+        else:
+            overall_status = "failure"
     else:
         overall_status = "success"
 

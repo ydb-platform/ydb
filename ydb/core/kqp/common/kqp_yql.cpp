@@ -274,6 +274,8 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
             YQL_ENSURE(tuple.Value().IsValid());
             settings.Tokens = tuple.Value().Cast().Ptr();
         } else if (name == TKqpReadTableFullTextIndexSettings::AllowProbeSettingName) {
+            // Internal valueless marker from the optimizer, not a user option.
+            YQL_ENSURE(tuple.Ref().ChildrenSize() == 1, "AllowProbe setting must not have a value");
             settings.AllowProbe = true;
         } else if (name == TKqpReadTableFullTextIndexSettings::PrefixColumnSettingName) {
             // Value is a 2-element list: [Atom(columnName), valueExpr].

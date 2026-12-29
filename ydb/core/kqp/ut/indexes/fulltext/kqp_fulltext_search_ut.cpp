@@ -3693,6 +3693,25 @@ Y_UNIT_TEST_TWIN(FulltextWildcardCaseSensitiveProbe, Compact) {
     CompareYson("[[[2u]]]", FormatResultSetYson(query().GetResultSet(0)));
 }
 
+Y_UNIT_TEST(FulltextRejectsAllowProbeArgument) {
+    auto kikimr = Kikimr();
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db);
+    ExecOk(db, R"sql(
+        UPSERT INTO `/Root/Texts` (Key, Text) VALUES (1, "bar"), (2, "foo bar");
+    )sql");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+
+    for (const auto* value : {"false", "true"}) {
+        auto result = db.ExecuteQuery(Sprintf(R"sql(
+            SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
+            WHERE FulltextMatch(Text, 'foo bar', 'and' AS DefaultOperator, %s AS AllowProbe);
+        )sql", value), NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Unsupported index access");
+    }
+}
+
 Y_UNIT_TEST(CompactRegexPostingWindowWithOnlineUpdates) {
     const auto oldSegment = NDataShard::gFulltextMaxSegment;
     const auto oldRead = GetDefaultReadSettings();

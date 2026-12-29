@@ -254,8 +254,13 @@ private:
 
         for (const auto& arg : NamedOptions->Children()) {
             const auto option = TExprBase(arg).Cast<TCoNameValueTuple>();
-            const TExprBase value = option.Value().Cast();
             const auto name = option.Name().StringValue();
+            if (name == TKqpReadTableFullTextIndexSettings::AllowProbeSettingName) {
+                // Internal optimizer marker, not a user-supplied option.
+                return false;
+            }
+
+            const TExprBase value = option.Value().Cast();
 
             if ((name == TKqpReadTableFullTextIndexSettings::BFactorSettingName
                     || name == TKqpReadTableFullTextIndexSettings::K1FactorSettingName)

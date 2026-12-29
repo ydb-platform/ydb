@@ -27,6 +27,7 @@
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/schemeshard/schemeshard__operation_create_table.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
@@ -4898,6 +4899,104 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 TTableReplicationConfig::WAITING_IMPORT);
         }
     };
+
+    Y_UNIT_TEST(ReplicaImportChecksExpressionConstraintsBeforeDrop) {
+        TReplicaImportEnv t;
+        auto* ss = dynamic_cast<TSchemeShard*>(t.Runtime.FindActor(ResolveTablet(t.Runtime, TTestTxConfig::SchemeShard)));
+        UNIT_ASSERT(ss);
+        auto& flags = t.Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableGeneratedStored(true);
+        flags.SetEnableGeneratedVirtual(true);
+        flags.SetEnableDefaultFromExpression(true);
+        flags.SetEnableTablePgTypes(true);
+        flags.SetDisablePgCompatibility(false);
+
+        // Start with an assembled CREATE so these checks are independent of the backup format.
+        TModifyScheme create;
+        create.SetOperationType(ESchemeOpCreateIndexedTable);
+        create.SetInternal(true);
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            TableDescription {
+                IsRestore: true
+                Columns { Name: "key" Type: "Int64" }
+                KeyColumnNames: "key"
+                Columns { Name: "stored" Type: "Int64"
+                    DefaultFromExpression { ExprText: "key" Stored: true DependencyColumnNames: "key" } }
+                Columns { Name: "virtual" Type: "Int64"
+                    DefaultFromExpression { ExprText: "key" Stored: false DependencyColumnNames: "key" } }
+                Columns { Name: "writable" Type: "Int64"
+                    DefaultFromExpression { ExprText: "42l" Stored: true Writable: true } }
+                ReplicationConfig {
+                    Mode: REPLICATION_MODE_READ_ONLY
+                    ConsistencyLevel: CONSISTENCY_LEVEL_GLOBAL
+                    ImportState: IMPORTING
+                }
+            }
+        )", create.MutableCreateIndexedTable()));
+
+        const auto check = [&](const TModifyScheme& tx, TStringBuf issue = {}) {
+            TString error;
+            const bool valid = t.Runtime.RunCall([&] {
+                return ValidateReplicaImportTableSchema(ss, TPath::Resolve("/MyRoot/Table", ss), tx, error);
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(valid, issue.empty(), error);
+            if (!issue.empty()) {
+                UNIT_ASSERT_STRING_CONTAINS(error, issue);
+            }
+        };
+
+        // A feature can be disabled between accepting the schema and proposing DROP.
+        check(create);
+        flags.SetEnableGeneratedStored(false);
+        check(create, "STORED GENERATED columns are disabled. Column: stored");
+        flags.SetEnableGeneratedStored(true);
+        flags.SetEnableGeneratedVirtual(false);
+        check(create, "VIRTUAL GENERATED columns are disabled. Column: virtual");
+        flags.SetEnableGeneratedVirtual(true);
+        flags.SetEnableDefaultFromExpression(false);
+        check(create, "DEFAULT expressions are disabled. Column: writable");
+        flags.SetEnableDefaultFromExpression(true);
+
+        auto invalid = create;
+        invalid.MutableCreateIndexedTable()->MutableTableDescription()->AddKeyColumnNames("stored");
+        check(invalid, "Generated column 'stored' cannot be part of the primary key");
+
+        invalid = create;
+        invalid.MutableCreateIndexedTable()->AddSequenceDescription()->SetName("key_sequence");
+        invalid.MutableCreateIndexedTable()->MutableTableDescription()->MutableColumns(0)->SetDefaultFromSequence("key_sequence");
+        check(invalid, "STORED generated column 'stored' cannot depend on Serial column 'key'");
+
+        invalid = create;
+        auto* ttl = invalid.MutableCreateIndexedTable()->MutableTableDescription()->MutableTTLSettings()->MutableEnabled();
+        ttl->SetColumnName("virtual");
+        ttl->SetExpireAfterSeconds(3600);
+        check(invalid, "Cannot enable TTL on virtual generated column: 'virtual'");
+
+        invalid = create;
+        auto* table = invalid.MutableCreateIndexedTable()->MutableTableDescription();
+        table->MutableColumns(2)->SetFamilyName("data");
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            ColumnFamilies { Id: 0 StorageConfig { SysLog {} Log {} } }
+            ColumnFamilies { Name: "data" }
+        )", table->MutablePartitionConfig()));
+        check(invalid, "Cannot set column family for virtual generated column 'virtual'");
+
+        invalid = create;
+        table = invalid.MutableCreateIndexedTable()->MutableTableDescription();
+        table->SetSystemColumnNamesAllowed(true);
+        auto* rowId = table->MutableColumns(2);
+        rowId->SetName("__ydb_row_id");
+        rowId->SetType("Uint64");
+        rowId->MutableDefaultFromExpression()->SetExprText("1ul");
+        rowId->MutableDefaultFromExpression()->ClearDependencyColumnNames();
+        check(invalid, "Column '__ydb_row_id' cannot be VIRTUAL GENERATED");
+
+        invalid = create;
+        auto* writable = invalid.MutableCreateIndexedTable()->MutableTableDescription()->MutableColumns(3);
+        writable->SetType("pgint8");
+        writable->MutableDefaultFromExpression()->SetExprText("ToPg(42l)");
+        check(invalid, "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: writable");
+    }
 
     Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForInvalidUniformPartitions) {
         TReplicaImportEnv t;

@@ -62,7 +62,7 @@ struct TResourceLeafId {
 
 struct TResource;
 
-NMonitoring::IHistogramCollectorPtr GetLatencyHistogramBuckets();
+NMonitoring::IHistogramCollectorPtr CreateResourceLatencyHistogram();
 
 struct TRequest {
     TActorId Source = TActorId();
@@ -189,8 +189,8 @@ struct TResource {
         auto counters = quoterCounters->GetSubgroup(RESOURCE_COUNTER_SENSOR_NAME, resource ? resource : "__StaticRatedResource");
         Counters.Consumed = counters->GetCounter(CONSUMED_COUNTER_NAME, true);
         Counters.Requested = counters->GetCounter(REQUESTED_COUNTER_NAME, true);
-        Counters.RequestQueueTime = counters->GetHistogram(REQUEST_QUEUE_TIME_SENSOR_NAME, GetLatencyHistogramBuckets());
-        Counters.RequestTime = counters->GetHistogram(REQUEST_TIME_SENSOR_NAME, GetLatencyHistogramBuckets());
+        Counters.RequestQueueTime = counters->GetHistogram(REQUEST_QUEUE_TIME_SENSOR_NAME, CreateResourceLatencyHistogram());
+        Counters.RequestTime = counters->GetHistogram(REQUEST_TIME_SENSOR_NAME, CreateResourceLatencyHistogram());
         Counters.RequestsCount = counters->GetCounter(REQUESTS_COUNT_SENSOR_NAME, true);
         Counters.ElapsedMicrosecInStarvation = counters->GetCounter(ELAPSED_MICROSEC_IN_STARVATION_SENSOR_NAME, true);
     }

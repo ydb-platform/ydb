@@ -1,3 +1,4 @@
+#include "kqp_cbo_trees.h"
 #include "kqp_rules_include.h"
 
 namespace {
@@ -66,8 +67,7 @@ TIntrusivePtr<IOperator> TExpandCBOTreeRule::SimpleMatchAndApply(const TIntrusiv
 
     if (input->Kind == EOperator::Join) {
         auto join = CastOperator<TOpJoin>(input);
-        // The CBO cannot reorder a mark join.
-        if (!join->JoinFilters.empty() || join->IsMarkJoin()) {
+        if (!join->JoinFilters.empty() || IsCBOJoinBoundary(*join)) {
             return input;
         }
 

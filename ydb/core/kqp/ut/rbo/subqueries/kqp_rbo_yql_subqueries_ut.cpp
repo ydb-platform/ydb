@@ -1051,6 +1051,32 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
+    Y_UNIT_TEST(DecorrelationMatchesNullExtendedJoinKey) {
+        auto config = MakeSubqueryAppConfig(/*equalNullsJoinKeys=*/true);
+        config.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+
+        // For id = 1 the LEFT JOIN supplies a NULL b.k. Decorrelation must
+        // attach the aggregate for NULL after the join, or MAX returns NULL.
+        const TString query = R"(
+            PRAGMA YqlSelect = 'force';
+            PRAGMA ydb.CostBasedOptimizationLevel = '4';
+            $a = (SELECT 1 AS id UNION ALL SELECT 2 AS id);
+            $b = (SELECT 2 AS id, Just(5) AS k);
+            $c = (SELECT 1 AS id, CAST(NULL AS Int32) AS k
+                  UNION ALL SELECT 2 AS id, CAST(NULL AS Int32) AS k
+                  UNION ALL SELECT 3 AS id, Just(5) AS k);
+            SELECT a.id AS id,
+                   (SELECT MAX(c.id) FROM $c AS c WHERE c.k IS NOT DISTINCT FROM b.k) AS v
+            FROM $a AS a LEFT JOIN $b AS b ON a.id = b.id
+            ORDER BY id;
+        )";
+        auto result = session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1;[2]];[2;[3]]]");
+    }
+
     Y_UNIT_TEST_TWIN(DecorrelationEqualNullsJoinKeys, EqualNullsJoinKeys) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

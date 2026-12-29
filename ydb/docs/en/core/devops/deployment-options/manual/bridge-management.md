@@ -59,7 +59,7 @@ Conversion enables bridge mode for system storage and, by default, for all exist
 
     While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, do not change the pile list. If you see `Rollback: storage in progress`, follow the [rollback procedure](#rollback) instead. To diagnose synchronization of individual databases, use `admin cluster bridge list databases --not-synced`.
 
-    Run `admin cluster bridge list piles --format json` and check that the command succeeds. Proceed only if `conversion_in_progress` is `false`, the only pile is `PRIMARY`, and the `pending_pile_operation` field is absent. During rollback, the first two conditions can hold, but `pending_pile_operation.kind` is `rollback`.
+    Run `admin cluster bridge list piles --format json`. If the command exits with code `1`, use the JSON output only if it contains the cluster state and `incomplete_reason` refers solely to the synchronization summary. For any other error, resolve the cause and retry. Proceed only if `conversion_in_progress` is `false`, the only pile is `PRIMARY`, and the `pending_pile_operation` field is absent. During rollback, the first two conditions can hold, but `pending_pile_operation.kind` is `rollback`.
 
 Conversion puts all existing nodes into one pile; it does not create a separate pile for each existing data center. For command details, see [admin cluster bridge convert](../../../reference/ydb-cli/commands/bridge/convert.md).
 

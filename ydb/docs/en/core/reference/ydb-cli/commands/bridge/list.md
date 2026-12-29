@@ -31,7 +31,7 @@ View command help:
 || `--pile <name>` | Show only the specified pile. An empty name is valid. ||
 || `--database-path <path>` | Only for `databases` and `groups`: select a database by its absolute path. A serverless database path selects its shared storage. ||
 || `--not-synced` | Only for `databases` and `groups`: show only incomplete required synchronization, including unknown states. ||
-|| `--mode <mode>` | Only for `databases`: filter by the mode of all database pools: `bridged`, `non-bridged`, or `mixed`. ||
+|| `--mode <mode>` | Only for `databases`: filter by the mode of all database pools: `bridged`, `non-bridged`, or `mixed`. The filter also accepts `ordinary` as an alias for `non-bridged`. ||
 || `--pool <name>` | Only for `groups`: select a uniquely named storage pool. Mutually exclusive with `--database-path` and `--pool-id`. ||
 || `--pool-id <box:pool>` | Only for `groups`: select a storage pool by its `BOX:POOL` IDs. Mutually exclusive with `--database-path` and `--pool`. ||
 |#

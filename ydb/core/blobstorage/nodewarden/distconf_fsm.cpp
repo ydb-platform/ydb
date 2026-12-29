@@ -40,21 +40,21 @@ namespace NKikimr::NStorage {
         if (!std::exchange(QuorumValid, true)) {
             // recalculate global and local pile quorums
             Y_ABORT_UNLESS(StorageConfig);
-            if (!IsBridged() && UsesConfigBallot(*StorageConfig)) {
-                GlobalQuorum = HasConnectedNodeQuorum(*StorageConfig);
-                ConnectedUnsyncedPiles.clear();
-                return;
-            }
-            auto connected = GetConnectedNodes();
-            GlobalQuorum = HasNodeQuorum(*StorageConfig, connected, TBridgePileId(), *Cfg, nullptr, true);
+            GlobalQuorum = HasConnectedNodeQuorum(*StorageConfig);
+            ConnectedUnsyncedPiles.clear();
 
             // recalculate unsynced piles' quorum too
             if (BridgeInfo) {
                 const bool voting = UsesConfigBallot(*StorageConfig);
-                ConnectedUnsyncedPiles.clear();
+                std::vector<TNodeIdentifier> connected;
                 for (const auto& pile : BridgeInfo->Piles) {
-                    if (pile.State == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1
-                            && HasNodeQuorum(*StorageConfig, connected, pile.BridgePileId, *Cfg, nullptr, !voting)
+                    if (pile.State != NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1) {
+                        continue;
+                    }
+                    if (connected.empty()) {
+                        connected = GetConnectedNodes();
+                    }
+                    if (HasNodeQuorum(*StorageConfig, connected, pile.BridgePileId, *Cfg, nullptr, !voting)
                             && (!voting || HasNodeQuorum(*StorageConfig, connected, {}, *Cfg, nullptr))) {
                         ConnectedUnsyncedPiles.insert(pile.BridgePileId);
                     }
@@ -324,13 +324,25 @@ namespace NKikimr::NStorage {
 
     bool TDistributedConfigKeeper::HasConnectedNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config,
             TBridgePileId pileId) const {
-        if (!config.HasClusterState() && UsesConfigBallot(config) && VotingLayout.GetGeneration() >= config.GetGeneration()) {
-            const size_t connectedVoters = std::ranges::count_if(VotingLayout.GetDisks(), [&](const auto& disk) {
-                return AllBoundNodes.contains(TNodeIdentifier(disk.GetNodeId()));
-            });
-            const bool majority = connectedVoters * 2 > VotingLayout.DisksSize();
-            if (majority || VotingLayout.GetGeneration() == config.GetGeneration()) {
+        if (!pileId && UsesConfigBallot(config) && VotingLayout.GetGeneration() >= config.GetGeneration()) {
+            THashSet<ui32> connectedVoters;
+            for (const auto& disk : VotingLayout.GetDisks()) {
+                if (AllBoundNodes.contains(TNodeIdentifier(disk.GetNodeId()))) {
+                    connectedVoters.insert(disk.GetNodeId().GetNodeId());
+                }
+            }
+            const bool majority = HasVoterMajority(VotingLayout, connectedVoters);
+            if (VotingLayout.GetGeneration() == config.GetGeneration()) {
                 return majority;
+            }
+            // A pending move may replace voters but cannot authorize dropping a pile.
+            if (majority && (!config.HasClusterState() || std::ranges::all_of(BridgeInfo->Piles, [&](const auto& pile) {
+                    return !NBridge::PileStateTraits(pile.State).RequiresConfigQuorum
+                        || std::ranges::any_of(VotingLayout.GetDisks(), [&](const auto& disk) {
+                            return disk.GetNodeId().GetLocation().GetBridgePileName() == pile.Name;
+                        });
+                }))) {
+                return true;
             }
             // A transfer may still need the old voters to finish.
         }
@@ -1086,7 +1098,8 @@ namespace NKikimr::NStorage {
         } else if (startCommit && ShouldYieldToBridgeFailover(proposition.ActorId)) {
             finishWithError("Configuration change interrupted by queued failover");
         } else if (TStringStream err; hasQuorum(err)
-                && (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err))) {
+                && (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err,
+                    proposition.Ballot.has_value()))) {
             // the config is applied, or gets its commit started, once the leases of the grants it retires have run out;
             // a failover queued meanwhile waits too, as it would have to recover the proposition having the quorum anyway
             const TMonotonic now = TActivationContext::Monotonic();

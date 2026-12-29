@@ -802,7 +802,7 @@ namespace NKikimr::NStorage {
         };
         TPrepareConfigResult GetPreparedConfig(
             const NKikimrBlobStorage::TStorageConfig& base, const NKikimrBlobStorage::TConfigBallot& ballot,
-            const TEvGather::TPrepareStorageConfig& response, TBridgePileId singlePile = {}) const;
+            const TEvGather::TPrepareStorageConfig& response, const THashSet<TBridgePileId>& excluded = {}) const;
         bool IsBelowKnownAppliedConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
         bool IsConflictingGenerationAdvance(const TProposition& proposition) const;
         bool IsPropositionCurrent(const TProposition& proposition) const;
@@ -1167,7 +1167,8 @@ namespace NKikimr::NStorage {
         TMonotonic GetPileLeaseRetirement(const std::vector<ui64>& grantKeys) const;
         // whether the nodes having the drives can tell the leases of the grants of the current config and of the base
         bool HasPileLeaseQuorum(const NKikimrBlobStorage::TStorageConfig *base,
-            std::span<std::tuple<TNodeIdentifier, TString, std::optional<ui64>>> drives, IOutputStream *out) const;
+            std::span<std::tuple<TNodeIdentifier, TString, std::optional<ui64>>> drives, IOutputStream *out,
+            bool voting = false) const;
         // the grants of the current config and of the base the config doesn't keep
         THashSet<ui64> GetRetiredGrantKeys(const THashSet<ui64>& kept, const NKikimrBlobStorage::TStorageConfig *base) const;
         // when the proposal found persisted may be applied, or none if it must be proposed again

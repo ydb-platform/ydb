@@ -4,6 +4,8 @@
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
+#include <util/generic/function_ref.h>
+
 #include <algorithm>
 #include <iterator>
 #include <map>
@@ -80,14 +82,21 @@ namespace NKikimr::NStorage {
             THashMap<ui32, TBridgePileId>& groupPiles) {
         const auto& state = config.GetClusterState();
         const auto& registry = config.GetClusterStateDetails().GetPileRegistry();
-        if (state.PerPileStateSize() != 2 || ValidateBridgeClusterState(state)
-                || NBridge::ValidatePileRegistry(registry, state)) {
+        if (ValidateBridgeClusterState(state) || NBridge::ValidatePileRegistry(registry, state)) {
             return false;
         }
         const auto& groups = config.GetBlobStorageConfig().GetServiceSet().GetGroups();
         const auto proxy = std::ranges::find_if(groups, [](const auto& group) { return group.HasBridgeGroupState(); });
-        if (proxy == groups.end() || proxy->GetBridgeGroupState().PileSize() != state.PerPileStateSize()) {
+        if (proxy == groups.end() || proxy->GetBridgeGroupState().PileSize() > state.PerPileStateSize()) {
             return false;
+        }
+        size_t parts = 0;
+        for (size_t i = 0; i < state.PerPileStateSize(); ++i) {
+            const bool inactive = state.GetPerPileState(i) == NKikimrBridge::TClusterState::INACTIVE;
+            if (inactive != !NBridge::GetGroupPile(proxy->GetBridgeGroupState(), TBridgePileId::FromPileIndex(i))) {
+                return false;
+            }
+            parts += !inactive;
         }
         for (const auto& group : groups) {
             if (group.HasBridgeGroupState()) {
@@ -106,11 +115,11 @@ namespace NKikimr::NStorage {
                 return false;
             }
         }
-        return groupPiles.size() == state.PerPileStateSize();
+        return groupPiles.size() == parts;
     }
 
-    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
-            TBridgePileId singleBridgePileId) {
+    static NKikimrBlobStorage::TConfigVoters GetConfigVotersImpl(const NKikimrBlobStorage::TStorageConfig& config,
+            TFunctionRef<bool(TBridgePileId)> includePile) {
         NKikimrBlobStorage::TConfigVoters result;
         const auto& ss = config.GetBlobStorageConfig().GetServiceSet();
         THashMap<ui32, TBridgePileId> groupPiles;
@@ -159,8 +168,7 @@ namespace NKikimr::NStorage {
             }
             if (pileId) {
                 activePiles.insert(pileId);
-                const auto state = NBridge::GetPileState(config.GetClusterState(), pileId);
-                if (singleBridgePileId ? pileId != singleBridgePileId : !NBridge::PileStateTraits(state).RequiresConfigQuorum) {
+                if (!includePile(pileId)) {
                     return;
                 }
             }
@@ -177,6 +185,26 @@ namespace NKikimr::NStorage {
         }
         result.SetGeneration(config.GetGeneration());
         return result;
+    }
+
+    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
+            TBridgePileId singleBridgePileId) {
+        return GetConfigVotersImpl(config, [&](TBridgePileId id) {
+            return singleBridgePileId ? id == singleBridgePileId
+                : NBridge::PileStateTraits(NBridge::GetPileState(config.GetClusterState(), id)).RequiresConfigQuorum;
+        });
+    }
+
+    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
+            const THashSet<TBridgePileId>& excluded) {
+        return GetConfigVotersImpl(config, [&](TBridgePileId id) {
+            return !excluded.contains(id)
+                && NBridge::PileStateTraits(NBridge::GetPileState(config.GetClusterState(), id)).RequiresConfigQuorum;
+        });
+    }
+
+    NKikimrBlobStorage::TConfigVoters GetAllConfigVoters(const NKikimrBlobStorage::TStorageConfig& config) {
+        return GetConfigVotersImpl(config, [](TBridgePileId) { return true; });
     }
 
     bool SameConfigVoter(const TConfigVoter& lhs, const TConfigVoter& rhs) {
@@ -572,12 +600,12 @@ namespace NKikimr::NStorage {
 
     TDistributedConfigKeeper::TPrepareConfigResult TDistributedConfigKeeper::GetPreparedConfig(
             const NKikimrBlobStorage::TStorageConfig& base, const NKikimrBlobStorage::TConfigBallot& ballot,
-            const TEvGather::TPrepareStorageConfig& response, TBridgePileId singlePile) const {
+            const TEvGather::TPrepareStorageConfig& response, const THashSet<TBridgePileId>& excluded) const {
         if (!UsesConfigBallot(base) || !IsValidConfigBallot(ballot) || !IsValidConfigBallot(response.GetBallot())
                 || ConfigBallotOrder(response.GetBallot()) != ConfigBallotOrder(ballot)) {
             return {.Error = "Invalid prepare response"};
         }
-        const auto initial = GetConfigVoters(base, singlePile);
+        const auto initial = GetConfigVoters(base, excluded);
         TConfigVoteDisks counted;
         using TConfig = NKikimrBlobStorage::TStorageConfig;
         const TStorageConfigMeta baseMeta(base);
@@ -592,13 +620,13 @@ namespace NKikimr::NStorage {
             const auto& record = group.GetRecord();
             const auto& published = record.GetCommittedStorageConfig();
             const auto& installed = record.GetCommitPendingFingerprint().empty() ? published : record.GetProposedStorageConfig();
-            const auto eligible = GetConfigVoters(installed, singlePile);
+            const auto eligible = GetConfigVoters(installed, excluded);
             const size_t before = promises.size();
             for (const auto& disk : group.GetDisks()) {
                 const auto matches = [&](const auto& voter) { return SameConfigVoter(disk, voter); };
                 if (disk.HasGuid() && std::ranges::any_of(eligible.GetDisks(), matches)
                         && (std::ranges::any_of(initial.GetDisks(), matches)
-                        || (!singlePile && std::ranges::any_of(VotingLayout.GetDisks(), matches)))
+                        || std::ranges::any_of(VotingLayout.GetDisks(), matches))
                         && counted.Add(disk.GetNodeId().GetNodeId(), disk)) {
                     promises.emplace_back(disk.GetNodeId(), disk.GetPath(), disk.GetGuid());
                 }
@@ -626,7 +654,7 @@ namespace NKikimr::NStorage {
         }
         const TConfig& checkpoint = *checkpoints.rbegin()->second;
         const TStorageConfigMeta head(checkpoint);
-        const auto voters = GetConfigVoters(checkpoint, singlePile);
+        const auto voters = GetConfigVoters(checkpoint, excluded);
         const bool replayBase = base.GetGeneration() > head.GetGeneration();
         if (head != baseMeta && (base.GetGeneration() == head.GetGeneration() || !UsesConfigBallot(checkpoint)
                 || (replayBase && !SameConfigVoters(initial, voters))

@@ -352,9 +352,11 @@ namespace NKikimr::NStorage {
         BridgeFailover = ValidateBridgeSwitch(cmd);
         if (BridgeFailover && Self->UsesConfigBallot(*Self->StorageConfig)) {
             const auto& state = cmd.GetNewClusterState();
-            FailoverPile = TBridgePileId::FromProto(&state, &NKikimrBridge::TClusterState::GetPrimaryPile);
-            if (NBridge::GetPileState(state, FailoverPile) != NKikimrBridge::TClusterState::SYNCHRONIZED) {
-                throw TExError() << "Failover requires a synchronized survivor";
+            const auto& current = Self->StorageConfig->GetClusterState();
+            for (ui32 i = 0; i < state.PerPileStateSize(); ++i) {
+                if (state.GetPerPileState(i) != current.GetPerPileState(i)) {
+                    DisconnectingPiles.insert(TBridgePileId::FromPileIndex(i));
+                }
             }
             return PrepareConfigBallot();
         }
@@ -370,11 +372,22 @@ namespace NKikimr::NStorage {
         }
         FailoverBallot = ballot;
         const auto& state = value->GetClusterState();
-        auto target = cmd.GetNewClusterState();
+        auto request = cmd;
+        auto& target = *request.MutableNewClusterState();
+        if (state.PerPileStateSize() != target.PerPileStateSize() || value->GetClusterStateDetails().HasPendingPileOperation()) {
+            throw TExRace() << "Bridge membership changed while preparing failover";
+        }
         if (!cmd.HasExpectedGeneration()) {
+            for (ui32 i = 0; i < state.PerPileStateSize(); ++i) {
+                if (!DisconnectingPiles.contains(TBridgePileId::FromPileIndex(i))) {
+                    target.SetPerPileState(i, state.GetPerPileState(i));
+                }
+            }
             target.SetGeneration(state.GetGeneration());
         }
-        if (IsBridgeSwitchApplied(target, state)) {
+        const auto source = GetConfigVoters(*prepared.Checkpoint, DisconnectingPiles);
+        const bool transfer = prepared.Accepted && !SameConfigVoters(source, GetConfigVoters(*value, DisconnectingPiles));
+        if (!transfer && IsBridgeSwitchApplied(target, state)) {
             PropositionMode = EPropositionMode::Recovery;
             auto replay = *value;
             const auto *parent = prepared.Accepted ? prepared.Checkpoint.get() : Self->StorageConfig.get();
@@ -383,17 +396,20 @@ namespace NKikimr::NStorage {
             }
             return StartPropositionImpl(&replay, false, parent, false);
         }
-        if ((cmd.HasExpectedGeneration() && cmd.GetExpectedGeneration() != state.GetGeneration())
-                || NBridge::GetPileState(state, FailoverPile) != NKikimrBridge::TClusterState::SYNCHRONIZED
-                || NBridge::GetPendingPileOperationPileId(value->GetClusterStateDetails())) {
+        if (cmd.HasExpectedGeneration() && cmd.GetExpectedGeneration() != state.GetGeneration()) {
             throw TExRace() << "Bridge state changed while preparing failover";
         }
-        auto proceed = [this, value, base = Self->StorageConfig] {
+        target.SetGeneration(state.GetGeneration() + 1);
+        if (const auto error = ValidateBridgeClusterState(target)) {
+            throw TExRace() << "Recovered state does not allow this failover: " << *error;
+        }
+        auto proceed = [this, value, base = Self->StorageConfig, transfer, request = std::move(request)] {
             if (Self->Binding || Self->StorageConfig != base) {
                 throw TExRace() << "Configuration changed while preparing failover";
             }
-            auto request = std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState();
-            request.MutableNewClusterState()->SetGeneration(value->GetClusterState().GetGeneration() + 1);
+            if (transfer) {
+                return TransferFailoverParent(value);
+            }
             ProposeBridgeSwitch(request, *value);
         };
         if (!prepared.Accepted && prepared.CheckpointPublished) {
@@ -401,7 +417,7 @@ namespace NKikimr::NStorage {
         }
 
         TEvScatter task;
-        *task.MutableVotingLayout() = GetConfigVoters(*value, FailoverPile);
+        *task.MutableVotingLayout() = source;
         auto* accept = task.MutableProposeStorageConfig();
         *accept->MutableBallot() = ballot;
         *accept->MutableConfig() = *value;
@@ -411,7 +427,7 @@ namespace NKikimr::NStorage {
                 throw TExRace() << "Configuration changed while recovering the failover parent";
             }
             auto acks = Self->GetProposalAcks(response, *value, false);
-            if (!HasVoterMajority(GetConfigVoters(*value, FailoverPile), acks)) {
+            if (!HasVoterMajority(GetConfigVoters(*parent, DisconnectingPiles), acks)) {
                 throw TExNoQuorum() << "No majority for the failover parent";
             }
             const auto until = Self->GetPileLeaseGate(*value, parent.get(), response);
@@ -419,6 +435,28 @@ namespace NKikimr::NStorage {
                 return WaitOutPileLeases(until, proceed);
             }
             proceed();
+        });
+    }
+
+    void TInvokeRequestHandlerActor::TransferFailoverParent(TStorageConfigPtr config) {
+        TEvScatter task;
+        *task.MutableVotingLayout() = GetConfigVoters(*config, DisconnectingPiles);
+        auto* commit = task.MutableProposeStorageConfig();
+        *commit->MutableBallot() = *FailoverBallot;
+        *commit->MutableConfig() = *config;
+        commit->SetCommit(true);
+        IssueScatterTask(std::move(task), [this, config, base = Self->StorageConfig](TEvGather* res) {
+            const auto& response = res->GetProposeStorageConfig();
+            if (Self->Binding || Self->StorageConfig != base || !res->HasProposeStorageConfig()
+                    || !Self->CheckProposalResponse(response, *config, &*FailoverBallot)) {
+                throw TExRace() << "Configuration changed during voter transfer";
+            }
+            if (!HasVoterMajority(GetConfigVoters(*config, DisconnectingPiles), Self->GetProposalAcks(response, *config, true))) {
+                throw TExNoQuorum() << "No majority for voter transfer on the surviving piles";
+            }
+            // The new voters may already have accepted a child invisible to the old majority.
+            InvokeOtherActor(*Self, &TDistributedConfigKeeper::ObserveVotingLayout, GetConfigVoters(*config));
+            PrepareConfigBallot();
         });
     }
 

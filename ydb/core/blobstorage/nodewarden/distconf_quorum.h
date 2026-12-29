@@ -11,6 +11,9 @@ namespace NKikimr::NStorage {
     // An explicit pile includes its voters even when disconnected.
     NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
         TBridgePileId singleBridgePileId = {});
+    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
+        const THashSet<TBridgePileId>& excluded);
+    NKikimrBlobStorage::TConfigVoters GetAllConfigVoters(const NKikimrBlobStorage::TStorageConfig& config);
     bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,
         IOutputStream *out = nullptr);
     bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, const THashSet<ui32>& successfulNodes);

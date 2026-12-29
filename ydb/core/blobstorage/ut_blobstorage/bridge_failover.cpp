@@ -1,4 +1,4 @@
-#include "bridge_common.h"
+#include "bridge_config_yaml.h"
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tabletid.h>
@@ -6,39 +6,74 @@
 #include <ydb/core/tablet/tablet_setup.h>
 #include <ydb/core/tablet_flat/test/libs/exec/leases.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
-#include <ydb/core/blobstorage/nodewarden/distconf.h>
+#include <ydb/core/blobstorage/nodewarden/distconf_quorum.h>
 #include <ydb/library/testlib/helpers.h>
 
 using namespace NBridgeTest;
 
 namespace {
 
-void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
-    TEnvironmentSetup env{{
-        .NodeCount = 24,
+using TInvokeResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+
+TEnvironmentSetup::TSettings ThreePileSettings(ui32 nodesPerPile = 8) {
+    return {
+        .NodeCount = 3 * nodesPerPile,
         .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
-        .LocationGenerator = GetBridgedLocation,
+        .LocationGenerator = [nodesPerPile](ui32 nodeId) {
+            NActorsInterconnect::TNodeLocation location;
+            GetBridgedLocation(nodeId).Serialize(&location, false);
+            location.SetBridgePileName(TStringBuilder() << "pile_" << (nodeId - 1) / nodesPerPile + 1);
+            return TNodeLocation(location);
+        },
         .SelfManagementConfig = true,
         .NumPiles = 3,
         .AutomaticBootstrap = true,
-    }};
+    };
+}
+
+void EnableVoting(TEnvironmentSetup& env) {
+    env.Sim(TDuration::Seconds(30));
+    const auto response = ReplaceMainConfig(env, [](YAML::Node& config) {
+        config["self_management_config"]["enable_distconf_commit_barrier"] = true;
+    });
+    UNIT_ASSERT_EQUAL_C(response.GetStatus(), TInvokeResult::OK, response.DebugString());
+}
+
+TInvokeResult QueryVotingConfig(TEnvironmentSetup& env, ui32 nodeId = 1) {
+    TInvokeResult result;
+    const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(30);
+    WaitUntil(env, [&] {
+        result = InvokeDistconf(env, [](auto& record) { record.MutableQueryConfig()->SetRequireFresh(true); },
+            nodeId, deadline);
+        return result.GetStatus() != TInvokeResult::RACE && result.GetStatus() != TInvokeResult::NO_QUORUM;
+    }, "root with a prepared ballot", TDuration::MilliSeconds(100), 300, [&] { return result.DebugString(); });
+    UNIT_ASSERT_EQUAL_C(result.GetStatus(), TInvokeResult::OK, result.DebugString());
+    UNIT_ASSERT(result.HasScepter() && result.GetQueryConfig().GetFresh() && result.GetQueryConfig().HasBallot());
+    UNIT_ASSERT(NStorage::IsVotingConfig(result.GetQueryConfig().GetConfig()));
+    return result;
+}
+
+void TestTwoFailedPiles(bool primarySurvives, bool atomic, bool voting = false) {
+    TEnvironmentSetup env(ThreePileSettings());
     env.CreatePool();
     const ui32 groupId = env.GetGroups().front();
     auto& runtime = env.Runtime;
-    const auto initialSender = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-    auto initialRequest = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-    initialRequest->Record.MutableQueryConfig();
-    runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), initialSender, initialRequest.release()), 1);
-    auto initial = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(initialSender, false,
-        runtime->GetClock() + TDuration::Seconds(30));
-    UNIT_ASSERT(initial);
-    UNIT_ASSERT_C(initial->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
-        initial->Get()->Record.DebugString());
-    const auto state = initial->Get()->Record.GetQueryConfig().GetConfig().GetClusterState();
+    if (voting) {
+        EnableVoting(env);
+    }
+    const auto initial = voting ? QueryVotingConfig(env) : InvokeDistconf(env, [](auto& record) {
+        record.MutableQueryConfig();
+    }, 1, runtime->GetClock() + TDuration::Seconds(30));
+    UNIT_ASSERT_EQUAL_C(initial.GetStatus(), TInvokeResult::OK, initial.DebugString());
+    const auto& config = initial.GetQueryConfig().GetConfig();
+    const auto& state = config.GetClusterState();
     const ui32 oldPrimary = TBridgePileId::FromProto(&state,
         &NKikimrBridge::TClusterState::GetPrimaryPile).GetPileIndex();
     UNIT_ASSERT_VALUES_EQUAL(oldPrimary, 0);
-    const ui32 survivor = primarySurvives ? oldPrimary : (oldPrimary + 1) % 3;
+    ui32 survivor = primarySurvives ? oldPrimary : 1;
+    if (voting && !primarySurvives && (initial.GetScepter().GetNodeId() - 1) / 8 == survivor) {
+        survivor = 2; // lose both the primary and the root
+    }
     const ui32 nodeId = survivor * 8 + 1;
     const auto sender = runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
     std::vector<std::pair<TLogoBlobID, TString>> blobs;
@@ -65,7 +100,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
         for (;;) {
             auto local = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge, false, propagationDeadline);
             UNIT_ASSERT_C(local && local->Get()->Config, "Timed out waiting for initial configuration on node " << id);
-            if (local->Get()->Config->GetClusterState().GetGeneration() >= state.GetGeneration()) {
+            if (local->Get()->Config->GetGeneration() >= config.GetGeneration()) {
                 break;
             }
         }
@@ -109,7 +144,11 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
     const auto failoverDeadline = runtime->GetClock() + TDuration::Minutes(2);
     for (;;) {
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
-        request->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState()->CopyFrom(next);
+        auto* command = request->Record.MutableSwitchBridgeClusterState();
+        *command->MutableNewClusterState() = next;
+        if (voting) {
+            command->SetExpectedGeneration(state.GetGeneration());
+        }
         runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender, request.release()), nodeId);
         auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(sender, false,
             runtime->GetClock() + TDuration::Seconds(30));
@@ -163,6 +202,14 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
     }
     put("after failure");
     put(TString(128_KB, 'b'));
+    if (voting) {
+        const auto current = QueryVotingConfig(env, nodeId);
+        UNIT_ASSERT_VALUES_EQUAL((current.GetScepter().GetNodeId() - 1) / 8, survivor);
+        if (!primarySurvives) {
+            UNIT_ASSERT_UNEQUAL(current.GetScepter().GetNodeId(), initial.GetScepter().GetNodeId());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetConfigVoters(current.GetQueryConfig().GetConfig()).DisksSize(), 8);
+    }
     for (const auto& [id, data] : blobs) {
         runtime->WrapInActorContext(sender, [&] {
             SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
@@ -185,6 +232,67 @@ Y_UNIT_TEST_SUITE(BridgeFailover) {
     Y_UNIT_TEST(TwoFailedPilesPrimaryLost) { TestTwoFailedPiles(false, true); }
     Y_UNIT_TEST(SequentialPrimarySurvives) { TestTwoFailedPiles(true, false); }
     Y_UNIT_TEST(SequentialPrimaryLost) { TestTwoFailedPiles(false, false); }
+    Y_UNIT_TEST(VotingTwoFailedPilesPrimarySurvives) { TestTwoFailedPiles(true, true, true); }
+    Y_UNIT_TEST(VotingTwoFailedPilesPrimaryLost) { TestTwoFailedPiles(false, true, true); }
+    Y_UNIT_TEST(VotingSequentialPrimaryLost) { TestTwoFailedPiles(false, false, true); }
+
+    Y_UNIT_TEST(VotingOneFailedPileAndRejoin) {
+        using TState = NKikimrBridge::TClusterState;
+        TEnvironmentSetup env(ThreePileSettings());
+        env.CreatePool();
+        EnableVoting(env);
+        const ui32 group = env.GetGroups().front();
+        const auto initial = QueryVotingConfig(env).GetQueryConfig().GetConfig().GetClusterState();
+        TDataChecker checker(env);
+        checker.Write(group);
+        for (ui32 node = 17; node <= 24; ++node) {
+            env.StopNode(node);
+        }
+        env.Sim(TDuration::Seconds(10));
+        SwitchBridgePileState(env, 2, TState::DISCONNECTED);
+        const auto surviving = QueryVotingConfig(env, 9).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(surviving.GetClusterState().GetGeneration(), initial.GetGeneration() + 1);
+        UNIT_ASSERT_EQUAL(surviving.GetClusterState().GetPerPileState(2), TState::DISCONNECTED);
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetConfigVoters(surviving).DisksSize(), 16);
+        checker.Write(group, 9);
+
+        for (ui32 node = 17; node <= 24; ++node) {
+            env.StartNode(node);
+        }
+        SwitchBridgePileState(env, 2, TState::NOT_SYNCHRONIZED_1);
+        WaitForPileState(env, 2, TState::SYNCHRONIZED);
+        const auto rejoined = QueryVotingConfig(env, 17).GetQueryConfig().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetConfigVoters(rejoined).DisksSize(), 24);
+        const auto advance = InvokeDistconf(env, [](auto& record) { record.MutableAdvanceGeneration(); }, 17);
+        UNIT_ASSERT_EQUAL_C(advance.GetStatus(), TInvokeResult::OK, advance.DebugString());
+        UNIT_ASSERT(QueryVotingConfig(env).GetQueryConfig().GetConfig().GetGeneration() > rejoined.GetGeneration());
+        checker.Write(group, 17);
+        checker.CheckAll();
+    }
+
+    Y_UNIT_TEST(VotingReassignOneStaticDisk) {
+        TEnvironmentSetup env(ThreePileSettings(9));
+        env.CreatePool();
+        EnableVoting(env);
+        env.Sim(TDuration::Seconds(30));
+        const auto initial = QueryVotingConfig(env).GetQueryConfig().GetConfig();
+        const auto& vdisk = initial.GetBlobStorageConfig().GetServiceSet().GetVDisks(0);
+        const auto response = InvokeDistconf(env, [&](auto& record) {
+            *record.MutableReassignGroupDisk()->MutableVDiskId() = vdisk.GetVDiskID();
+        });
+        UNIT_ASSERT_EQUAL_C(response.GetStatus(), TInvokeResult::OK, response.DebugString());
+        const auto& move = response.GetReassignGroupDisk();
+        UNIT_ASSERT_VALUES_EQUAL(move.GetSourceSlotId().GetNodeId(), vdisk.GetVDiskLocation().GetNodeID());
+        const auto voters = NStorage::GetConfigVoters(QueryVotingConfig(env).GetQueryConfig().GetConfig());
+        UNIT_ASSERT_VALUES_EQUAL(voters.DisksSize(), 24);
+        auto isVoter = [&](ui32 nodeId) {
+            return std::ranges::any_of(voters.GetDisks(), [&](const auto& disk) {
+                return disk.GetNodeId().GetNodeId() == nodeId;
+            });
+        };
+        UNIT_ASSERT(!isVoter(move.GetSourceSlotId().GetNodeId()));
+        UNIT_ASSERT(isVoter(move.GetTargetSlotId().GetNodeId()));
+    }
 
     // the leader cut off with its pile, which keeps running, can't confirm its lease locally once the pile lease runs out with
     // no beat confirmed, so it can't serve the value it has written before the failover

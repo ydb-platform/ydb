@@ -378,7 +378,7 @@ namespace NKikimr::NStorage {
     }
 
     bool TDistributedConfigKeeper::HasPileLeaseQuorum(const NKikimrBlobStorage::TStorageConfig *base,
-            std::span<TSuccessfulDisk> drives, IOutputStream *out) const {
+            std::span<TSuccessfulDisk> drives, IOutputStream *out, bool voting) const {
         // the quorum of the new config may share no node with the beats confirmed by the quorum of the current one, as
         // the layout of the drives may change, so it is to have the quorum of the current config too; only the drives
         // having the proposal persisted count, as only their nodes refuse the beats of the roots of older configs for sure
@@ -402,6 +402,10 @@ namespace NKikimr::NStorage {
             }
             return false;
         };
+        if (voting && base && base->GetGeneration() > StorageConfig->GetGeneration()) {
+            // The recovered parent already fenced its predecessors. GetPileLeaseGate covers their leases.
+            return check(*base);
+        }
         return check(*StorageConfig) && (!base || base == StorageConfig.get() || check(*base));
     }
 
@@ -480,6 +484,8 @@ namespace NKikimr::NStorage {
         }
         if (retired.empty()) {
             return gate;
+        } else if (res.HasBallot() && base && base->GetGeneration() > StorageConfig->GetGeneration()) {
+            gate = Max(gate, GetLeaseHorizon(now));
         } else if (anyGrant) {
             gate = Max(gate, GetLeaseHorizon(now, *anyGrant));
         }

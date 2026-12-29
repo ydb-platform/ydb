@@ -202,6 +202,73 @@ namespace NKikimr::NStorage {
         return {};
     }
 
+    static std::optional<TString> ValidateConfigVoterUpdate(const NKikimrBlobStorage::TStorageConfig& current,
+            const NKikimrBlobStorage::TStorageConfig& proposed, bool switchVoting) {
+        const auto after = GetAllConfigVoters(proposed);
+        if (!after.DisksSize()) {
+            return "Configuration voting requires one static group on configured disks";
+        }
+        if (!proposed.HasClusterState() && !switchVoting) {
+            return {};
+        }
+        const auto before = GetAllConfigVoters(current);
+        if (switchVoting && (!HasSameConfiguredDrives(current, proposed) || !SameConfigVoters(before, after))) {
+            return "Switch configuration voting separately from changing the disk list or static group";
+        }
+        if (!proposed.HasClusterState()) {
+            return {};
+        }
+        if (!before.DisksSize()) {
+            return "Invalid current bridge voting layout";
+        }
+
+        using TState = NKikimrBridge::TClusterState;
+        const auto& oldState = current.GetClusterState();
+        const auto& newState = proposed.GetClusterState();
+        bool quorumChanged = false;
+        for (size_t i = 0; i < Max(oldState.PerPileStateSize(), newState.PerPileStateSize()); ++i) {
+            const auto id = TBridgePileId::FromPileIndex(i);
+            const auto from = NBridge::GetPileState(oldState, id);
+            const auto to = NBridge::GetPileState(newState, id);
+            if (from == TState::INACTIVE && to == TState::INACTIVE) {
+                continue;
+            }
+            if (from == TState::INACTIVE || to == TState::INACTIVE ||
+                    current.GetClusterStateDetails().GetPileRegistry().GetPiles(i).GetName() !=
+                    proposed.GetClusterStateDetails().GetPileRegistry().GetPiles(i).GetName()) {
+                return "Disable configuration voting before changing the set of static group piles";
+            }
+            if (switchVoting && (from != TState::SYNCHRONIZED || to != TState::SYNCHRONIZED)) {
+                return "Switch voting only with all piles synchronized";
+            }
+            quorumChanged |= NBridge::PileStateTraits(from).RequiresConfigQuorum
+                != NBridge::PileStateTraits(to).RequiresConfigQuorum;
+        }
+
+        THashMap<ui64, const TConfigVoter*> previous;
+        for (const auto& disk : before.GetDisks()) {
+            previous.emplace(disk.GetGuid(), &disk);
+        }
+        const auto pile = [](const TConfigVoter& disk) -> TStringBuf {
+            return disk.GetNodeId().GetLocation().GetBridgePileName();
+        };
+        const TConfigVoter* added = nullptr;
+        for (const auto& disk : after.GetDisks()) {
+            if (const auto it = previous.find(disk.GetGuid()); it != previous.end()
+                    && SameConfigVoter(*it->second, disk) && pile(*it->second) == pile(disk)) {
+                previous.erase(it);
+            } else if (added || switchVoting || quorumChanged) {
+                return "Move only one configuration voter at a time, separately from changing voting mode or quorum piles";
+            } else {
+                added = &disk;
+            }
+        }
+        if (previous.size() != (added ? 1u : 0u) || (added && pile(*previous.begin()->second) != pile(*added))) {
+            return "A configuration voter must be replaced within its pile";
+        }
+        return {};
+    }
+
     std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
         if (proposed.GetGeneration() <= current.GetGeneration()) {
@@ -217,29 +284,8 @@ namespace NKikimr::NStorage {
             if (!proposed.GetSelfManagementConfig().GetEnabled() || proposed.HasClusterState() != current.HasClusterState()) {
                 return "Disable configuration voting before disabling distconf or converting to bridge";
             }
-            if (proposed.HasClusterState()) {
-                if (current.GetClusterState().PerPileStateSize() != 2 || proposed.GetClusterState().PerPileStateSize() != 2) {
-                    return "Bridge voting requires two piles";
-                }
-                for (ui32 i : {0u, 1u}) {
-                    const auto id = TBridgePileId::FromPileIndex(i);
-                    const auto before = GetConfigVoters(current, id);
-                    if (!before.DisksSize() || !SameConfigVoters(before, GetConfigVoters(proposed, id))) {
-                        return "Bridge voting requires fixed static groups";
-                    }
-                    if (voting != nextVoting && (current.GetClusterState().GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED
-                            || proposed.GetClusterState().GetPerPileState(i) != NKikimrBridge::TClusterState::SYNCHRONIZED)) {
-                        return "Switch voting only with both piles synchronized";
-                    }
-                }
-            }
-            const auto voters = GetConfigVoters(proposed);
-            if (!voters.DisksSize()) {
-                return "Configuration voting requires one static group on configured disks";
-            }
-            if (voting != nextVoting && (!HasSameConfiguredDrives(current, proposed)
-                    || !SameConfigVoters(GetConfigVoters(current), voters))) {
-                return "Switch configuration voting separately from changing the disk list or static group";
+            if (auto error = ValidateConfigVoterUpdate(current, proposed, voting != nextVoting)) {
+                return error;
             }
             if (current.GetSelfAssemblyUUID() != proposed.GetSelfAssemblyUUID() || current.GetClusterUUID() != proposed.GetClusterUUID()) {
                 return "Changing the cluster identity is not supported while using configuration voting";

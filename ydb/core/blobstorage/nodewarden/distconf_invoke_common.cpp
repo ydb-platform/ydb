@@ -125,7 +125,7 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::PrepareConfigBallot(bool retryHigher) {
-        if ((!Self->Scepter && !FailoverPile) || Self->Binding) {
+        if ((!Self->Scepter && DisconnectingPiles.empty()) || Self->Binding) {
             throw TExNoQuorum() << "No working root to prepare a configuration ballot";
         }
         Self->PreparedBallot.reset();
@@ -139,15 +139,22 @@ namespace NKikimr::NStorage {
         const auto base = Self->StorageConfig;
         const auto recoveryGeneration = Self->ConfigRecoveryGeneration;
         auto current = [this, base, recoveryGeneration] {
-            return (Self->Scepter || FailoverPile) && !Self->Binding && InvokePipelineGeneration == Self->InvokePipelineGeneration
+            return (Self->Scepter || !DisconnectingPiles.empty()) && !Self->Binding && InvokePipelineGeneration == Self->InvokePipelineGeneration
                 && Self->ConfigRecoveryGeneration == recoveryGeneration && TStorageConfigMeta(*Self->StorageConfig) == TStorageConfigMeta(*base);
         };
         TEvScatter prepare;
         *prepare.MutablePrepareStorageConfig() = ballot;
         auto* layout = prepare.MutableVotingLayout();
-        *layout = FailoverPile ? GetConfigVoters(*base, FailoverPile) : Self->VotingLayout;
+        *layout = Self->VotingLayout;
+        if (!DisconnectingPiles.empty()) {
+            auto& disks = *layout->MutableDisks();
+            disks.erase(std::remove_if(disks.begin(), disks.end(), [&](const auto& disk) {
+                const auto* pile = Self->BridgeInfo->GetPileForNode(disk.GetNodeId().GetNodeId());
+                return pile && DisconnectingPiles.contains(pile->BridgePileId);
+            }), disks.end());
+        }
         if (layout->GetGeneration() > base->GetGeneration()) {
-            const auto source = GetConfigVoters(*base);
+            const auto source = GetConfigVoters(*base, DisconnectingPiles);
             for (const auto& disk : source.GetDisks()) {
                 if (std::ranges::none_of(layout->GetDisks(), [&](const auto& member) {
                         return member.GetNodeId().GetNodeId() == disk.GetNodeId().GetNodeId()
@@ -173,9 +180,9 @@ namespace NKikimr::NStorage {
                 }
                 throw TExRace() << "A newer configuration ballot is required";
             }
-            auto prepared = Self->GetPreparedConfig(*base, ballot, response, FailoverPile);
-            if (FailoverPile && (prepared.Error || prepared.RetryPrepare)) {
-                throw TExNoQuorum() << "Cannot prepare surviving pile: " << prepared.Error;
+            auto prepared = Self->GetPreparedConfig(*base, ballot, response, DisconnectingPiles);
+            if (!DisconnectingPiles.empty() && prepared.Error) {
+                throw TExNoQuorum() << "Cannot prepare surviving piles: " << prepared.Error;
             }
             if (prepared.Error) {
                 if (Self->IsBelowKnownAppliedConfig(*base)) {
@@ -198,14 +205,14 @@ namespace NKikimr::NStorage {
                 return RecoverVotingExit();
             }
             // An older promise may have been sent before its disk was replaced.
-            if (!FailoverPile && prepared.NeedsCheckpointSync && checkpoint->GetGeneration() > knownGeneration) {
+            if (prepared.NeedsCheckpointSync && checkpoint->GetGeneration() > knownGeneration) {
                 InvokeOtherActor(*Self, &TDistributedConfigKeeper::ObserveVotingLayout, GetConfigVoters(*checkpoint));
                 return PrepareConfigBallot(retryHigher);
             }
             if (prepared.RetryPrepare && !retryHigher) {
                 throw TExNoQuorum() << "No majority for the new voting layout";
             }
-            if (FailoverPile && !prepared.NeedsCheckpointSync) {
+            if (!DisconnectingPiles.empty() && !prepared.NeedsCheckpointSync && !prepared.RetryPrepare) {
                 return PrepareBridgeFailover(ballot, prepared);
             }
             if (prepared.Accepted && !prepared.NeedsCheckpointSync) {
@@ -218,7 +225,7 @@ namespace NKikimr::NStorage {
                 return CompletePrepare(ballot, *checkpoint);
             }
             TEvScatter commit;
-            *commit.MutableVotingLayout() = GetConfigVoters(*checkpoint, FailoverPile);
+            *commit.MutableVotingLayout() = GetConfigVoters(*checkpoint, DisconnectingPiles);
             auto *request = commit.MutableProposeStorageConfig();
             *request->MutableBallot() = ballot;
             *request->MutableConfig() = *checkpoint;
@@ -231,7 +238,7 @@ namespace NKikimr::NStorage {
                         || !Self->CheckProposalResponse(response, *checkpoint, &ballot)) {
                     throw TExRace() << "Configuration changed during ballot recovery";
                 }
-                if (FailoverPile) {
+                if (!DisconnectingPiles.empty() && !prepared.RetryPrepare) {
                     return PrepareBridgeFailover(ballot, prepared);
                 }
                 if (prepared.Accepted) {
@@ -241,7 +248,9 @@ namespace NKikimr::NStorage {
                     return CompletePrepare(ballot, *checkpoint);
                 }
                 std::vector<TSuccessfulDisk> acks = Self->GetProposalAcks(response, *checkpoint, true);
-                if (acks.empty() || !HasCommitQuorum(*checkpoint, GetConfigVoters(*checkpoint), acks, *Self->Cfg)) {
+                const auto voters = GetConfigVoters(*checkpoint, DisconnectingPiles);
+                if (DisconnectingPiles.empty() ? !HasCommitQuorum(*checkpoint, voters, acks, *Self->Cfg)
+                        : !HasVoterMajority(voters, acks)) {
                     throw TExNoQuorum() << "No quorum for the recovered checkpoint";
                 }
                 if (prepared.RetryPrepare) {
@@ -913,12 +922,11 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev,
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
         const bool voting = Self->UsesConfigBallot(*Self->StorageConfig);
-        if (voting && PropositionMode == EPropositionMode::Normal && (!Self->IsBridged()
-                || !config->GetSelfManagementConfig().GetEnableDistconfCommitBarrier())) {
+        if (voting && PropositionMode == EPropositionMode::Normal && DisconnectingPiles.empty()) {
             // Once accepted, a transfer may need this disk to commit. Check the spare
             // before asking the source group to vote. The read itself is not a vote.
-            const auto source = GetConfigVoters(*Self->StorageConfig);
-            const auto target = GetConfigVoters(*config);
+            const auto source = GetAllConfigVoters(*Self->StorageConfig);
+            const auto target = GetAllConfigVoters(*config);
             TEvScatter check;
             for (const auto& disk : target.GetDisks()) {
                 if (std::ranges::none_of(source.GetDisks(), [&](const auto& old) { return SameConfigVoter(disk, old); })) {

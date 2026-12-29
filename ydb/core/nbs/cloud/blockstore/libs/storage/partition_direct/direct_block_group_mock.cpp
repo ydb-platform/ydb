@@ -287,9 +287,13 @@ IOraclePtr TDirectBlockGroupMock::GetOracle()
     return &Oracle;
 }
 
-void TDirectBlockGroupMock::Schedule(TDuration delay, TCallback callback)
+bool TDirectBlockGroupMock::Schedule(TDuration delay, TCallback callback)
 {
+    if (Stopping) {
+        return false;
+    }
     ScheduleHandler(delay, std::move(callback));
+    return true;
 }
 
 std::shared_ptr<NWilson::TSpan> TDirectBlockGroupMock::CreateChildSpan(

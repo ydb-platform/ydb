@@ -846,11 +846,17 @@ Y_UNIT_TEST_SUITE(TICDirectStorageTransportTest)
             sync.GetValueSync().GetStatus() ==
             NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
 
+        const auto directSends =
+            transport->GetFakeDirectSessionSentEventCount();
+        UNIT_ASSERT(directSends > 0);
         auto list = transport->ListPBufferEntries(pbConnection);
         WaitFuture(executor, list, WaitTimeout);
         UNIT_ASSERT(
             list.GetValueSync().GetStatus() ==
             NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(
+            directSends,
+            transport->GetFakeDirectSessionSentEventCount());
     }
 
     Y_UNIT_TEST_F(

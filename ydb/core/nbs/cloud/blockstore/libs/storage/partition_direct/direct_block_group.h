@@ -87,8 +87,8 @@ struct TListPBufferResponse
 
 struct TAggregatedListPBufferResponse
 {
-    NProto::TError Error;
-    TMap<THostIndex, TListPBufferMetaVector> Meta;
+    TMap<THostIndex, TListPBufferMetaVector> ListOk;
+    THostMask ListFailed;
 };
 
 struct TDBGDumpResponse
@@ -145,7 +145,9 @@ public:
 
     virtual IOraclePtr GetOracle() = 0;
 
-    virtual void Schedule(TDuration delay, TCallback callback) = 0;
+    // Returns false if shutdown rejected the callback. The caller retains
+    // responsibility for completing any request that depends on it.
+    virtual bool Schedule(TDuration delay, TCallback callback) = 0;
 
     virtual std::shared_ptr<NWilson::TSpan> CreateChildSpan(
         const NWilson::TTraceId& traceId,
@@ -157,6 +159,9 @@ public:
     virtual NThreading::TFuture<void> Run(
         ITraceService* traceService,
         IPartitionDirectService* service) = 0;
+
+    // Fence restore and reconnect callbacks before releasing the service.
+    virtual NThreading::TFuture<void> Stop() = 0;
 
     virtual NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
         ui32 vChunkIndex,

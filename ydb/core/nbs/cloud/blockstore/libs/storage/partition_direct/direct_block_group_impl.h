@@ -20,6 +20,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/ddisk_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/backoff_delay_provider.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/coroutine/public.h>
@@ -73,7 +74,7 @@ public:
 
     IOraclePtr GetOracle() override;
 
-    void Schedule(TDuration delay, TCallback callback) override;
+    bool Schedule(TDuration delay, TCallback callback) override;
 
     std::shared_ptr<NWilson::TSpan> CreateChildSpan(
         const NWilson::TTraceId& traceId,
@@ -82,6 +83,8 @@ public:
     NThreading::TFuture<void> Run(
         ITraceService* traceService,
         IPartitionDirectService* service) override;
+
+    NThreading::TFuture<void> Stop() override;
 
     NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
         ui32 vChunkIndex,
@@ -223,7 +226,7 @@ private:
         return InitialReadyPromise.HasValue();
     }
 
-    void DoListPBuffers();
+    void DoListPBuffers(THostMask hosts);
     void OnPBuffersListed(const TAggregatedListPBufferResponse& response);
 
     void OnWriteBlocksToManyPBuffersResponse(
@@ -318,6 +321,10 @@ private:
     TDirectBlockGroupCounters Counters;
 
     bool BlockedGenerationDetected = false;
+    bool Stopping = false;
+    NThreading::TPromise<void> StopRequested = NThreading::NewPromise();
+    THashMap<THostIndex, NThreading::TPromise<TListPBufferResponse>>
+        PendingLists;
 
     // One-shot signal of the FIRST time the locked quorum was reached. Used
     // ONLY to gate the synchronous tablet start (wait for readiness before
@@ -327,6 +334,7 @@ private:
     THashMap<ui32, TDBGRestoreResponse> RestoredPBuffers;
     NThreading::TPromise<void> RestoredPBuffersPromise =
         NThreading::NewPromise();
+    TBackoffDelayProvider ListRetryDelay;
 };
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

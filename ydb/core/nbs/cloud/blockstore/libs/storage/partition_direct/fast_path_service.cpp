@@ -269,6 +269,12 @@ NThreading::TFuture<void> TFastPathService::Stop()
         stopFutures.push_back(stopFuture);
     }
 
+    // A delayed List can keep a DBG alive after its regions have stopped.
+    // Wait until each executor has fenced callbacks using this service.
+    for (const auto& dbg: DirectBlockGroups) {
+        stopFutures.push_back(dbg->Stop());
+    }
+
     auto result = NThreading::WaitAll(stopFutures);
 
     result.Subscribe(

@@ -70,12 +70,19 @@ void TFlushRequestExecutor::Run()
             "%s Flush cooldown time %s",
             LogTitle.GetWithTime().c_str(),
             FormatDuration(Cooldown).c_str());
-        DirectBlockGroup->Schedule(
+        const bool scheduled = DirectBlockGroup->Schedule(
             Cooldown,
             [self = shared_from_this()]()
             {
                 self->DoRun();   //
             });
+        if (!scheduled) {
+            // The callback would have owned the only remaining continuation.
+            OnFlushResponse(TDBGFlushResponse{
+                .Errors = TVector<NProto::TError>(
+                    Hint.Segments.size(),
+                    MakeError(E_CANCELLED, "DBG stopped"))});
+        }
     }
 }
 

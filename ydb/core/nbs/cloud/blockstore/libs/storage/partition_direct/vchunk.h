@@ -220,7 +220,7 @@ private:
     [[nodiscard]] THostMask GetDDisksFromUnavailableHostsForDemote() const;
     [[nodiscard]] THostMask GetUnnecessaryDDisksForDemote() const;
 
-    // Checks DirtyMap's initial readiness and waits it if need.
+    // Waits for the initial DirtyMap or for the stop, whichever comes first.
     void WaitForDirtyMapReady();
 
     [[nodiscard]] TString PrintHostAndNode(THostIndex host) const;
@@ -246,6 +246,8 @@ private:
     THostMask PersistedFreshDDisks;
     // One-shot signal of the INITIAL DirtyMap assembly at tablet start.
     NThreading::TPromise<void> DirtyMapReady = NThreading::NewPromise();
+    // Wakes IO waiting for DirtyMapReady without marking the dirty map ready.
+    NThreading::TPromise<void> StopRequested = NThreading::NewPromise();
     TMap<THostIndex, TDDiskDataCopierPtr> Copiers;
 
     size_t InflightWritesCount = 0;

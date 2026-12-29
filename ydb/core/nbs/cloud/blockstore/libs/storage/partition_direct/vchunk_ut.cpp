@@ -79,6 +79,56 @@ void MakeDirtyMapNeedFlush(TBlocksDirtyMap& dirtyMap)
 
 Y_UNIT_TEST_SUITE(TVChunkTest)
 {
+    Y_UNIT_TEST_F(ShouldNotFlushLateWriteAfterStop, TBaseFixture)
+    {
+        Init();
+
+        const auto range = TBlockRange16::WithLength(10, 1);
+        ExpectedRange = range;
+        RangeData = GenerateRandomString(BlockSize * range.Size());
+
+        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
+        auto request =
+            std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        request->Sglist = MakeSgList();
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            true,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            1,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+
+        // Run write request
+        auto future =
+            vchunk->WriteBlocksLocal(callContext, request, NWilson::TTraceId());
+
+        // Wait for three PBuffers write requests.
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            WaitWriteRequests(3, TDuration::Seconds(10)));
+
+        // The final reply reaches quorum after the vChunk has stopped. A
+        // single record would otherwise fill a complete flush batch.
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+        SetWriteResult(TDBGWriteBlocksResponse{.Error = MakeError(S_OK)}, true);
+        UNIT_ASSERT_VALUES_EQUAL(
+            S_OK,
+            future.GetValue(TDuration::Seconds(10)).Error.GetCode());
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        UNIT_ASSERT(FlushPromises.empty());
+    }
+
     Y_UNIT_TEST_F(ShouldScheduleCleanup, TBaseFixture)
     {
         Init();
@@ -1441,6 +1491,144 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         auto onStop = vchunk->Stop();
         onStop.GetValue(TDuration::Seconds(10));
+    }
+
+    // A stop wakes local IO waiting for the restore and fails it. The dirty
+    // map stays not ready, so the vchunk keeps constraining the cleanup.
+    Y_UNIT_TEST_F(ShouldFailLocalIoWaitingForRestoreOnStop, TBaseFixture)
+    {
+        Init();
+
+        // Keep the restore pending: the vchunk stays not-ready.
+        auto neverResolvePromise =
+            NThreading::NewPromise<TDBGRestoreResponse>();
+        DirectBlockGroup->RestoreDBGPBuffersHandler =
+            [neverResolvePromise](const auto& vChunkIndex) mutable
+        {
+            Y_UNUSED(vChunkIndex);
+            return neverResolvePromise.GetFuture();
+        };
+
+        const auto range = TBlockRange16::WithLength(0, 1);
+        ExpectedRange = range;
+        RangeData = GenerateRandomString(BlockSize * range.Size());
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            false,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            3,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+
+        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
+        auto writeRequest =
+            std::make_shared<TWriteBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        writeRequest->Sglist = MakeSgList();
+        auto writeFuture = vchunk->WriteBlocksLocal(
+            callContext,
+            writeRequest,
+            NWilson::TTraceId());
+
+        TString readBuffer(BlockSize * range.Size(), '\0');
+        auto readRequest =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 2,
+                .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        readRequest->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{readBuffer.data(), readBuffer.size()}});
+        auto readFuture = vchunk->ReadBlocksLocal(
+            callContext,
+            readRequest,
+            NWilson::TTraceId());
+
+        // Both coroutines are suspended inside WaitFor.
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        UNIT_ASSERT(!writeFuture.HasValue());
+        UNIT_ASSERT(!readFuture.HasValue());
+
+        auto onStop = vchunk->Stop();
+
+        const auto& writeResult = writeFuture.GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            E_REJECTED,
+            writeResult.Error.GetCode(),
+            FormatError(writeResult.Error));
+        const auto& readResult = readFuture.GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            E_REJECTED,
+            readResult.Error.GetCode(),
+            FormatError(readResult.Error));
+        UNIT_ASSERT_EQUAL(false, IsDirtyMapReady(*vchunk));
+
+        onStop.GetValue(TDuration::Seconds(10));
+    }
+
+    Y_UNIT_TEST_F(ShouldStopReadWaitingForPBufferQuorum, TBaseFixture)
+    {
+        Init();
+        DirectBlockGroup->RestoreDBGPBuffersHandler = [](ui32)
+        {
+            TDBGRestoreResponse response;
+            response.Meta.push_back(
+                {.PBufferKey = {.Generation = 1, .Lsn = 1},
+                 .Range = TBlockRange16::WithLength(0, 1),
+                 .HostIndex = 0});
+            return NThreading::MakeFuture(std::move(response));
+        };
+
+        const auto range = TBlockRange16::WithLength(0, 1);
+        ExpectedRange = range;
+        RangeData = GenerateRandomString(BlockSize * range.Size());
+
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            PartitionDirectService.get(),
+            DiskDescription,
+            VChunkConfig,
+            false,
+            DirtyMapStateProto,
+            DirectBlockGroup,
+            3,   // syncRequestsBatchSize
+            DefaultBlockSize,
+            DefaultVChunkSize);
+        vchunk->Start();
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+
+        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
+        TString readBuffer(BlockSize * range.Size(), '\0');
+        auto readRequest =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 2,
+                .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        readRequest->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{readBuffer.data(), readBuffer.size()}});
+        auto readFuture = vchunk->ReadBlocksLocal(
+            callContext,
+            readRequest,
+            NWilson::TTraceId());
+
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        DrainExecutor(DirectBlockGroup->GetExecutor());
+        UNIT_ASSERT(IsDirtyMapReady(*vchunk));
+        UNIT_ASSERT(!readFuture.HasValue());
+        auto stopped = vchunk->Stop();
+        const auto& result = readFuture.GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, result.Error.GetCode());
+        stopped.GetValue(TDuration::Seconds(10));
     }
 
     // A second UpdateDirtyMap call (resync path) must

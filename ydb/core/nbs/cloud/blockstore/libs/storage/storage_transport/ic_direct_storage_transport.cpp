@@ -809,40 +809,6 @@ TICDirectStorageTransport::SyncWithPBuffer(
     return future;
 }
 
-TFuture<IStorageTransport::TEvListPersistentBufferResult>
-TICDirectStorageTransport::ListPBufferEntries(const THostConnection& connection)
-{
-    Y_ABORT_UNLESS(connection.ConnectionType == EConnectionType::PBuffer);
-
-    auto entry = GetSessionEntry(connection);
-    if (!entry) {
-        return TICStorageTransport::ListPBufferEntries(connection);
-    }
-
-    auto request = std::make_unique<NDDisk::TEvListPersistentBuffer>(
-        connection.Credentials);
-
-    auto promise = NewPromise<TEvListPersistentBufferResult>();
-    auto future = promise.GetFuture();
-    auto handler = MakeIntrusive<TPromiseReplyHandler<
-        NDDisk::TEvListPersistentBufferResult,
-        TEvListPersistentBufferResult>>(std::move(promise));
-    const ui64 cookie = entry.Router->Add(handler);
-
-    if (!TrySendDirect(
-            ActorSystem,
-            entry,
-            connection.GetServiceId(),
-            cookie,
-            std::move(request),
-            NWilson::TTraceId()))
-    {
-        entry.Router->Remove(cookie);
-    }
-
-    return future;
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 
 TStorageTransportPtr CreateDirectStorageTransport(

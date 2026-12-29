@@ -601,8 +601,13 @@ void TVChunk::DoStart()
         [weakSelf = weak_from_this()]   //
         (const TFuture<TDBGRestoreResponse>& f) mutable
         {
-            if (auto self = weakSelf.lock()) {
-                self->UpdateDirtyMap(f.GetValue());
+            if (auto self = weakSelf.lock(); self && !self->Stopped) {
+                const auto& response = f.GetValue();
+                if (HasError(response.Error)) {
+                    self->DoStop();
+                    return;
+                }
+                self->UpdateDirtyMap(response);
             }
         });
 }
@@ -616,6 +621,7 @@ void TVChunk::DoStop()
     }
 
     Stopped = true;
+    StopRequested.SetValue();
 
     if (Copiers.empty()) {
         OnStopped();
@@ -666,6 +672,11 @@ void TVChunk::DoReadBlocksLocal(
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        promise.SetValue(
+            TReadBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     TReadHint readHint;
     {
@@ -690,7 +701,7 @@ void TVChunk::DoReadBlocksLocal(
         Executor->ExecuteSimple(
             [weakSelf = weak_from_this(),
              executor = Executor,
-             waitReady = readHint.WaitReady,
+             waitReady = WaitAny(readHint.WaitReady, StopRequested.GetFuture()),
              promise = std::move(promise),
              vchunkRange,
              callContext = std::move(callContext),
@@ -771,6 +782,11 @@ void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
     }
 
     WaitForDirtyMapReady();
+    if (Stopped) {
+        bundle->SendFinalReply(
+            TWriteBlocksLocalResponse{.Error = MakeVChunkStoppedError()});
+        return;
+    }
 
     // Mint the record id and register the write as inflight on the same
     // executor thread, so the cleanup watermark covers it from the moment of
@@ -805,7 +821,7 @@ void TVChunk::DoWriteBlocksLocal(std::shared_ptr<TWriteRequestBundle> bundle)
 void TVChunk::DoFlush(bool force)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
-    if (!BlocksDirtyMap->NeedFlush()) {
+    if (Stopped || !BlocksDirtyMap->NeedFlush()) {
         return;
     }
 
@@ -877,6 +893,9 @@ void TVChunk::OnFlushResponse(const TFlushRequestExecutor::TResponse& response)
     }
 
     UpdatePendingCounters();
+    if (Stopped) {
+        return;
+    }
 
     DoErase(false, TBlocksDirtyMap::EEraseType::Standard);
     MaybeStartPersist();
@@ -1140,7 +1159,7 @@ void TVChunk::ScheduleCleaningUp()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (CleaningUpScheduled) {
+    if (Stopped || CleaningUpScheduled) {
         return;
     }
 
@@ -1160,7 +1179,9 @@ void TVChunk::ScheduleCleaningUp()
         {
             if (auto self = weakSelf.lock()) {
                 self->CleaningUpScheduled = false;
-                self->CleaningUp();
+                if (!self->Stopped) {
+                    self->CleaningUp();
+                }
             }
         });
 }
@@ -1583,8 +1604,9 @@ THostMask TVChunk::GetUnnecessaryDDisksForDemote() const
 void TVChunk::WaitForDirtyMapReady()
 {
     if (!DirtyMapReady.HasValue()) {
-        const auto dirtyMapReadyFuture = DirtyMapReady.GetFuture();
-        Executor->WaitFor(dirtyMapReadyFuture);
+        const auto readyOrStopped =
+            WaitAny(DirtyMapReady.GetFuture(), StopRequested.GetFuture());
+        Executor->WaitFor(readyOrStopped);
     }
 }
 

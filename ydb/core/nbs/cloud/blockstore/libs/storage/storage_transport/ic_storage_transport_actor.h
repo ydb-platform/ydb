@@ -88,8 +88,11 @@ private:
     void HandleConnect(
         const TEvTransportPrivate::TEvConnect::TPtr& ev,
         const NActors::TActorContext& ctx);
-    void HandleConnectUndelivery(
-        const NKikimr::NDDisk::TEvConnect::TPtr& ev,
+    void HandleRecoveryTimeout(
+        const TEvTransportPrivate::TEvRecoveryTimeout::TPtr& ev,
+        const NActors::TActorContext& ctx);
+    void HandleRecoveryUndelivered(
+        const NActors::TEvents::TEvUndelivered::TPtr& ev,
         const NActors::TActorContext& ctx);
     void HandleConnectResult(
         const NKikimr::NDDisk::TEvConnectResult::TPtr& ev,
@@ -98,15 +101,8 @@ private:
         const NKikimr::NDDisk::TEvGetPersistentBufferRegistrationTokenResult::
             TPtr& ev,
         const NActors::TActorContext& ctx);
-    void HandleGetPersistentBufferRegistrationTokenUndelivery(
-        const NKikimr::NDDisk::TEvGetPersistentBufferRegistrationToken::TPtr&
-            ev,
-        const NActors::TActorContext& ctx);
     void HandleRegisterPersistentBufferResult(
         const NKikimr::NDDisk::TEvRegisterPersistentBufferResult::TPtr& ev,
-        const NActors::TActorContext& ctx);
-    void HandleRegisterPersistentBufferUndelivery(
-        const NKikimr::NDDisk::TEvRegisterPersistentBuffer::TPtr& ev,
         const NActors::TActorContext& ctx);
     void CompletePBufferConnection(ui64 requestId, ui32 status, TString reason);
     void SendPBufferRegistration(
@@ -194,9 +190,6 @@ private:
 
     void HandleListPersistentBuffer(
         const TEvTransportPrivate::TEvListPBufferEntries::TPtr& ev,
-        const NActors::TActorContext& ctx);
-    void HandleListPersistentBufferUndelivery(
-        const NKikimr::NDDisk::TEvListPersistentBuffer::TPtr& ev,
         const NActors::TActorContext& ctx);
     void HandleListPersistentBufferResult(
         const NKikimr::NDDisk::TEvListPersistentBufferResult::TPtr& ev,

@@ -383,6 +383,18 @@ struct TEvTransportPrivate
         EvListPBufferEntries,
         EvWriteToManyPBuffers,
         EvDeleteTabletChunks,
+        EvRecoveryTimeout,
+    };
+
+    // Bounds one PB handshake or one List attempt, including remote I/O.
+    struct TEvRecoveryTimeout
+        : NActors::TEventLocal<TEvRecoveryTimeout, EvRecoveryTimeout>
+    {
+        const ui64 RequestId;
+
+        explicit TEvRecoveryTimeout(ui64 requestId)
+            : RequestId(requestId)
+        {}
     };
 
     using TEvConnect = TRequestEvent<TConnect, EEvents::EvConnect>;

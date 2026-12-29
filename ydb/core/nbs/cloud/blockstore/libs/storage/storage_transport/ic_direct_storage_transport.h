@@ -11,9 +11,10 @@ namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
 // IStorageTransport that sends datapath events via IDirectSession from the
 // calling (NBS executor) thread, bypassing the transport actor mailbox.
-// Connect / disconnect still go through TICStorageTransport (actor path); the
-// actor publishes IDirectSession handles into DirectSessionRegistry together
-// with a long-lived reply ActorId and TSessionReplyRouter.
+// Connect, disconnect and recovery List use the transport actor so recovery
+// has the same deadlines even when the peer disappears on a live session.
+// The actor publishes IDirectSession handles into DirectSessionRegistry
+// together with a long-lived reply ActorId and TSessionReplyRouter.
 //
 // When no session is registered for the destination node (local peer, mock IC,
 // brief window before TEvNodeConnected), datapath calls fall back to the
@@ -89,9 +90,6 @@ public:
         const THostConnection& connection,
         ui64 lsn,
         NWilson::TSpan* span) override;
-
-    NThreading::TFuture<TEvListPersistentBufferResult> ListPBufferEntries(
-        const THostConnection& connection) override;
 
 private:
     using EConnectionType = THostConnection::EConnectionType;

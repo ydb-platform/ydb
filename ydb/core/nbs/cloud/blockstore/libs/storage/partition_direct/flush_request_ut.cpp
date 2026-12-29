@@ -197,6 +197,43 @@ Y_UNIT_TEST_SUITE(TFlushRequestTest)
         UNIT_ASSERT_EQUAL_C(route, response.Route, response.Route.DebugPrint());
     }
 
+    Y_UNIT_TEST_F(ShouldCompleteFlushWhenCooldownRejected, TBaseFixture)
+    {
+        Init();
+
+        const auto cooldown = TDuration::MilliSeconds(30);
+        DirectBlockGroup->Oracle.FlushRequestCooldown = cooldown;
+        DirectBlockGroup->Oracle.FlushRequestTimeout = TDuration::Seconds(5);
+
+        THostRoute route{.SourceHostIndex = 1, .DestinationHostIndex = 2};
+        TFlushHint hint;
+        hint.Segments.push_back(TPBufferSegment{
+            .PBufferKey = MakeKey(42),
+            .Range = TBlockRange16::WithLength(10, 3)});
+
+        auto flushRequest = std::make_shared<TFlushRequestExecutor>(
+            Runtime->GetActorSystem(0),
+            LogTitle,
+            VChunkConfig,
+            DirectBlockGroup,
+            route,
+            std::move(hint),
+            NWilson::TSpan());
+
+        auto future = flushRequest->GetFuture();
+        DirectBlockGroup->Stop().GetValue();
+        flushRequest->Run();
+        flushRequest.reset();
+        UNIT_ASSERT(future.HasValue());
+        UNIT_ASSERT(future.GetValue().FlushOk.empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, future.GetValue().FlushFailed.size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            MakeKey(42).Print(),
+            future.GetValue().FlushFailed.front().Print());
+        UNIT_ASSERT(FlushPromises.empty());
+        UNIT_ASSERT(ScheduledTasks.empty());
+    }
+
     Y_UNIT_TEST_F(CooldownDelaysFlushRequest, TBaseFixture)
     {
         Init();

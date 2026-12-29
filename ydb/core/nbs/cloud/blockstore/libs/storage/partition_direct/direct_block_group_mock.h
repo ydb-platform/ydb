@@ -158,6 +158,7 @@ public:
 
     TExecutorPtr Executor;
     TOracleMock Oracle;
+    bool Stopping = false;
     TScheduleHandler ScheduleHandler;
     TReadBlocksFromDDiskHandler ReadBlocksFromDDiskHandler;
     TReadBlocksFromPBufferHandler ReadBlocksFromPBufferHandler;
@@ -195,7 +196,7 @@ public:
 
     IOraclePtr GetOracle() override;
 
-    void Schedule(TDuration delay, TCallback callback) override;
+    bool Schedule(TDuration delay, TCallback callback) override;
 
     std::shared_ptr<NWilson::TSpan> CreateChildSpan(
         const NWilson::TTraceId& traceId,
@@ -204,6 +205,12 @@ public:
     NThreading::TFuture<void> Run(
         ITraceService* traceService,
         IPartitionDirectService* service) override;
+
+    NThreading::TFuture<void> Stop() override
+    {
+        Stopping = true;
+        return NThreading::MakeFuture();
+    }
 
     NThreading::TFuture<TDBGReadBlocksResponse> ReadBlocksFromDDisk(
         ui32 vChunkIndex,

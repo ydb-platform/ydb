@@ -537,8 +537,8 @@ void WaitForBackupPlanWithoutSettings(TExportEnv& test, ui64 exportId, ui64 back
     }, TDuration::Seconds(10));
 }
 
-void EmulateLegacyExportWithLostBackupReply(TExportEnv& test, ui64 exportId) {
-    // Older SchemeShards had no copy ID and saved ordinary backup IDs after processing their replies.
+void EmulateLegacyExportWithLostBackupReply(TExportEnv& test, ui64 exportId, bool keepCopyTxId = false) {
+    // A downgrade after the copy leaves its ID intact. The old version saves the backup ID only on reply.
     LocalMiniKQL(test.Runtime, TTestTxConfig::SchemeShard, Sprintf(R"(
         (
             (let exportKey '('('Id (Uint64 '%lu))))
@@ -546,11 +546,11 @@ void EmulateLegacyExportWithLostBackupReply(TExportEnv& test, ui64 exportId) {
             (let copyTxId '('CopyTxId (Uint64 '0)))
             (let backupTxId '('BackupTxId (Uint64 '0)))
             (return (AsList
-                (UpdateRow 'Exports exportKey '(copyTxId))
+                %s
                 (UpdateRow 'ExportItems itemKey '(backupTxId))
             ))
         )
-    )", exportId, exportId));
+    )", exportId, exportId, keepCopyTxId ? "" : "(UpdateRow 'Exports exportKey '(copyTxId))"));
 }
 
 enum class ESnapshotCapture {
@@ -2043,31 +2043,32 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
-    Y_UNIT_TEST_OCTET(LegacyActiveBackupWithLostReplyAfterRestart, IsFs, Cancel, Planned) {
-        TExportEnv test(IsFs);
+    static void CheckActiveBackupWithLostReplyAfterRestart(bool isFs, bool cancel, bool planned, bool keepCopyTxId) {
+        TExportEnv test(isFs);
         test.CreateTable();
         TDelayedCopy copy(test);
         TBackupReplies backups(test);
         TDelayedDataUpload upload(test);
         TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(test.Runtime, [&](const auto& ev) {
-            return !Planned && backups.TxIds.contains(ev->Get()->Record.GetTxId());
+            return !planned && backups.TxIds.contains(ev->Get()->Record.GetTxId());
         });
 
         const ui64 exportId = test.Export();
-        copy.WaitForCopy(ESnapshotCapture::Disabled);
+        copy.WaitForCopy(keepCopyTxId ? ESnapshotCapture::Enabled : ESnapshotCapture::Disabled);
         copy.Resume();
         test.Runtime.WaitFor("accepted active backup without reply", [&] {
-            return backups.Replies.size() == 1 && (Planned ? !upload.Requests.empty() : !tasks.empty());
+            return backups.Replies.size() == 1 && (planned ? !upload.Requests.empty() : !tasks.empty());
         });
         backups.CheckAccepted();
         const ui64 backupTxId = backups.Replies.front()->Get()->Record.GetTxId();
         backups.CheckSavedTxIds(exportId);
-        if (Planned) {
+        if (planned) {
             WaitForBackupPlanWithoutSettings(test, exportId, backupTxId);
         }
 
         TBlockEvents<TEvSchemeShard::TEvCancelTx> cancellations(test.Runtime);
-        if (Cancel && !Planned) {
+        const bool waitForDependency = planned || keepCopyTxId;
+        if (cancel && !waitForDependency) {
             TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
             test.Runtime.WaitFor("original backup cancellation", [&] {
                 return GetCancellationTargets(cancellations).contains(backupTxId);
@@ -2075,7 +2076,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             cancellations.clear();
         }
 
-        EmulateLegacyExportWithLostBackupReply(test, exportId);
+        EmulateLegacyExportWithLostBackupReply(test, exportId, keepCopyTxId);
         backups.DiscardReplies();
         tasks.clear();
 
@@ -2093,7 +2094,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             }
         });
         test.Reboot();
-        if (Planned) {
+        if (waitForDependency) {
             test.Runtime.WaitFor("legacy backup dependency or cancellation", [&] {
                 return subscribedToBackup || ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled;
             }, TDuration::Seconds(10));
@@ -2103,7 +2104,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             UNIT_ASSERT(!requestedRetry);
             UNIT_ASSERT(retriedBackups.TxIds.empty());
             UNIT_ASSERT(!test.HasExportCompletionMarker());
-            if (Cancel) {
+            if (cancel) {
                 TestCancelExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
                 test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
                 UNIT_ASSERT(cancellations.empty());
@@ -2115,7 +2116,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
             }, TDuration::Seconds(10));
             UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{backupTxId}));
 
-            if (Cancel) {
+            if (cancel) {
                 test.Runtime.WaitFor("recovered legacy backup cancellation", [&] {
                     return GetCancellationTargets(cancellations).contains(backupTxId);
                 }, TDuration::Seconds(10));
@@ -2127,22 +2128,30 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         }
         tasks.Stop().Unblock();
         upload.Requests.Stop().Unblock();
-        test.WaitForExport(exportId, Cancel ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
-        if (Planned && !Cancel) {
+        test.WaitForExport(exportId, cancel ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
+        if (waitForDependency && !cancel) {
             UNIT_ASSERT_VALUES_EQUAL(retriedBackups.TxIds.size(), 1);
             UNIT_ASSERT(!retriedBackups.TxIds.contains(backupTxId));
         }
-        if (!Cancel) {
+        if (!cancel) {
             UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
         }
         test.Env.TestWaitNotification(test.Runtime, backupTxId);
-        if (Planned && Cancel) {
+        if (waitForDependency && cancel) {
             test.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
             UNIT_ASSERT(!requestedRetry);
             UNIT_ASSERT(retriedBackups.TxIds.empty());
             UNIT_ASSERT(cancellations.empty());
         }
         test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_OCTET(LegacyActiveBackupWithLostReplyAfterRestart, IsFs, Cancel, Planned) {
+        CheckActiveBackupWithLostReplyAfterRestart(IsFs, Cancel, Planned, false);
+    }
+
+    Y_UNIT_TEST_OCTET(ActiveBackupWithLostReplyAfterDowngrade, IsFs, Cancel, Planned) {
+        CheckActiveBackupWithLostReplyAfterRestart(IsFs, Cancel, Planned, true);
     }
 
     Y_UNIT_TEST_QUAD(ReplacedLegacyCopyAfterBackupDependencyCancelsExport, IsFs, Restart) {
@@ -2802,11 +2811,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         }
         proposals.clear();
         proposals.Stop();
+        bool subscribed = false;
+        auto subscriptions = test.Runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([&](const auto& ev) {
+            if (ev->Get()->Record.GetTxId() == unrelatedTxId) {
+                subscribed = true;
+            }
+        });
         test.Reboot();
-        test.Runtime.WaitFor("export cancelled or unrelated backup adopted", [&] {
-            return ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled
+        test.Runtime.WaitFor("export cancelled or active backup detected", [&] {
+            return subscribed || ReadExportItemState(test, exportId, 0) == NSchemeShard::TExportInfo::EState::Cancelled
                 || ReadExportBackupTxIds(test, exportId).front() != 0;
         }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(subscribed, !CancelBeforeRestart && !Compressed);
         UNIT_ASSERT_VALUES_EQUAL(ReadExportBackupTxIds(test, exportId), (TVector<ui64>{0}));
         UNIT_ASSERT(cancellations.empty());
 

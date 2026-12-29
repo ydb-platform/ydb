@@ -334,9 +334,8 @@ TConclusion<TString> ExportItemDestinationPrefix(
 
 TMaybe<TBlockingExportBackup> RecoverActiveBackup(TSchemeShard* ss, TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
     auto& item = exportInfo.Items.at(itemIdx);
-    // A persisted copy ID identifies exports whose accepted backup IDs are saved atomically.
-    // Only older exports could have accepted a backup without recording its ID.
-    if (exportInfo.CopyTxId != InvalidTxId
+    const bool hasCopyTxId = exportInfo.CopyTxId != InvalidTxId;
+    if ((hasCopyTxId && exportInfo.Kind == TExportInfo::EKind::YT)
         || item.WaitTxId != InvalidTxId || item.ProposedBackupTxId != InvalidTxId
         || item.State != TExportInfo::EState::Transferring
         || (!IsPathTypeTable(item) && item.SourcePathType != NKikimrSchemeOp::EPathTypeTableIndex))
@@ -346,6 +345,7 @@ TMaybe<TBlockingExportBackup> RecoverActiveBackup(TSchemeShard* ss, TExportInfo&
 
     const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
     if (!path.IsResolved() || path.IsDeleted() || path->PathState != NKikimrSchemeOp::EPathStateBackup
+        || (hasCopyTxId && path->CreateTxId != exportInfo.CopyTxId)
         || (item.BackupRetryPathId && path->PathId != item.BackupRetryPathId))
     {
         return Nothing();
@@ -452,6 +452,12 @@ TMaybe<TBlockingExportBackup> RecoverActiveBackup(TSchemeShard* ss, TExportInfo&
     }
     if (!matches) {
         return Nothing();
+    }
+
+    // A downgrade between copy and backup can leave only CopyTxId persisted.
+    // It identifies the copy, but does not prove ownership of the active backup.
+    if (hasCopyTxId) {
+        return TBlockingExportBackup{txId, tx->TargetPathId};
     }
 
     // Legacy SchemeShards could accept an ordinary backup without saving its ID before a lost reply.

@@ -1536,38 +1536,62 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
     }
 
     Y_UNIT_TEST_F(StructuredValueErrors, TJsonParserFixture) {
-        struct TCase {
+        using TValue = NYql::NUdf::TUnboxedValue;
+
+        struct TShape {
             const char* Type;
+            const char* Before;
+            const char* After;
+            TString (*Read)(const TValue&);
+        };
+
+        struct TCase {
+            const TShape& Shape;
             const char* Invalid;
-            const char* Valid;
             const char* Issue;
         };
 
-        constexpr const char* structure = "[StructType; [[id; [DataType; String]]]]";
-        constexpr const char* list = "[ListType; [DataType; String]]";
-        constexpr const char* tuple = "[TupleType; [[DataType; String]]]";
-        constexpr const char* dict = "[DictType; [DataType; String]; [DataType; String]]";
+        auto readField = [](const TValue& value) {
+            const auto field = value.GetElement(0);
+            UNIT_ASSERT(field);
+            return TString(field.AsStringRef());
+        };
+        const TShape structure{ "[StructType; [[id; [DataType; String]]]]", R"({"id":"first"})", R"({"id":"second"})", readField };
+        const TShape tuple{ "[TupleType; [[DataType; String]]]", R"(["first"])", R"(["second"])", readField };
+        const TShape list{ "[ListType; [DataType; String]]", R"(["first"])", R"(["second"])", [](const TValue& value) {
+                              UNIT_ASSERT_VALUES_EQUAL(value.GetListLength(), 1);
+                              const auto item = value.Lookup(NYql::NUdf::TUnboxedValuePod(0));
+                              UNIT_ASSERT(item);
+                              return TString(item.AsStringRef());
+                          } };
+        const TShape dict{ "[DictType; [DataType; String]; [DataType; String]]", R"({"k":"first"})", R"({"k":"second"})",
+            [](const TValue& value) {
+                UNIT_ASSERT_VALUES_EQUAL(value.GetDictLength(), 1);
+                const auto item = value.Lookup(NYql::NUdf::TUnboxedValuePod::Embedded("k"));
+                UNIT_ASSERT(item);
+                return TString(item.AsStringRef());
+            } };
         constexpr const char* wrongType = "Number value is not expected for data type String";
         constexpr const char* required = "expected non optional type String";
         const TCase cases[] = {
-            { structure, "[]", R"({"id":"ok"})", "(Struct), expected object" },
-            { structure, "{}", R"({"id":"ok"})", "expected non-optional field id" },
-            { structure, R"({"id":null})", R"({"id":"ok"})", required },
-            { structure, R"({"id":42})", R"({"id":"ok"})", wrongType },
-            { list, "{}", "[]", "(List), expected array" },
-            { list, R"(["ok",42])", "[]", wrongType },
-            { list, "[null]", "[]", required },
-            { tuple, "{}", R"(["ok"])", "(Tuple), expected array" },
-            { tuple, "[]", R"(["ok"])", "short json array at index 0" },
-            { tuple, "[42]", R"(["ok"])", wrongType },
-            { tuple, "[null]", R"(["ok"])", required },
-            { dict, "[]", "{}", "(Dict), expected object" },
-            { dict, R"({"k":42})", "{}", wrongType },
-            { dict, R"({"k":null})", "{}", required },
+            { structure, "[]", "(Struct), expected object" },
+            { structure, "{}", "expected non-optional field id" },
+            { structure, R"({"id":null})", required },
+            { structure, R"({"id":42})", wrongType },
+            { list, "{}", "(List), expected array" },
+            { list, R"(["ok",42])", wrongType },
+            { list, "[null]", required },
+            { tuple, "{}", "(Tuple), expected array" },
+            { tuple, "[]", "short json array at index 0" },
+            { tuple, "[42]", wrongType },
+            { tuple, "[null]", required },
+            { dict, "[]", "(Dict), expected object" },
+            { dict, R"({"k":42})", wrongType },
+            { dict, R"({"k":null})", required },
         };
 
         for (const auto& test : cases) {
-            const TVector<TSchemaColumn> columns = { { "payload", test.Type }, { "tag", "[DataType; String]" } };
+            const TVector<TSchemaColumn> columns = { { "payload", test.Shape.Type }, { "tag", "[DataType; String]" } };
             auto row = [](const char* tag, const char* payload) -> TString {
                 return TStringBuilder() << R"({"tag":")" << tag << R"(","payload":)" << payload << "}";
             };
@@ -1581,13 +1605,17 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
             Config.SkipErrors = true;
             CheckSuccess(MakeParser(columns, [&](ui64 rows, auto result) {
                 UNIT_ASSERT_VALUES_EQUAL_C(rows, 2, bad);
+                UNIT_ASSERT(result[0][0]);
+                UNIT_ASSERT(result[0][1]);
+                UNIT_ASSERT_VALUES_EQUAL(test.Shape.Read(result[0][0]), "first");
+                UNIT_ASSERT_VALUES_EQUAL(test.Shape.Read(result[0][1]), "second");
                 UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), "before");
                 UNIT_ASSERT_VALUES_EQUAL(TString(result[1][1].AsStringRef()), "after");
                 UNIT_ASSERT_VALUES_EQUAL(Parser->GetOffsets()[0], FIRST_OFFSET);
                 UNIT_ASSERT_VALUES_EQUAL(Parser->GetOffsets()[1], FIRST_OFFSET + 2);
             }, false));
-            Parser->ParseRecords({ GetRecord(FIRST_OFFSET, row("before", test.Valid)), GetRecord(FIRST_OFFSET + 1, bad),
-                GetRecord(FIRST_OFFSET + 2, row("after", test.Valid)) });
+            Parser->ParseRecords({ GetRecord(FIRST_OFFSET, row("before", test.Shape.Before)), GetRecord(FIRST_OFFSET + 1, bad),
+                GetRecord(FIRST_OFFSET + 2, row("after", test.Shape.After)) });
             UNIT_ASSERT_VALUES_EQUAL_C(ParserHandler->NumberBatches, 1, bad);
         }
     }

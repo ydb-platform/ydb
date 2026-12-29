@@ -12,6 +12,7 @@ from html import unescape
 from urllib.parse import parse_qs, urlsplit
 
 import requests
+import ydb as ydb_sdk
 
 from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.fq.streaming_common.common import counter_nodes, get_sensors, monitoring_endpoint
@@ -330,9 +331,14 @@ class TestPqRowDispatcher(TestYdsBase):
                 SCHEMA = (payload Dict<Int64, String> NOT NULL)
             );
         '''
-        # Schema validation fails before the first checkpoint or any input.
-        query_id = io.create_query(sql)
         expected = "Dict key type: expected either String, or Utf8, but got Int64"
+        # The dispatcher can reject the schema before or after CREATE returns.
+        try:
+            query_id = io.create_query(sql)
+        except ydb_sdk.issues.Unsupported as error:
+            assert expected in str(error), error
+            return
+
         assert wait_for(
             lambda: expected in query_state(io, query_id)['Issues'], timeout_seconds=120, step_seconds=0.5
         ), query_state(io, query_id)

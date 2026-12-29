@@ -1,10 +1,8 @@
 #include "schemeshard_export_flow_proposals.h"
 
+#include "schemeshard_export_helpers.h"
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
-
-#include <algorithm>
-#include <ranges>
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
@@ -12,7 +10,6 @@
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/protos/data_format_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
-#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/ydb_convert/compression.h>
 #include <ydb/core/ydb_convert/table_description.h>
@@ -78,11 +75,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
     return propose;
 }
 
-static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const TPathId& pathId) {
+static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const TPathId& pathId, bool returnSetVal = false) {
     NKikimrSchemeOp::TDescribeOptions opts;
     opts.SetReturnPartitioningInfo(false);
     opts.SetReturnPartitionConfig(true);
     opts.SetReturnBoundaries(true);
+    opts.SetReturnSetVal(returnSetVal);
     opts.SetReturnIndexTableBoundaries(true);
     opts.SetShowPrivateTable(true);
 
@@ -324,66 +322,22 @@ TString RestoreExportBackupEncoding(
         : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
 }
 
-void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description,
-        const TPathId& exportItemPathId) {
-    NKikimrSchemeOp::TDescribeOptions opts;
-    opts.SetReturnSetVal(true);
-
-    auto pathDescription = DescribePath(ss, TlsActivationContext->AsActorContext(), exportItemPathId, opts);
-    auto tableDescription = pathDescription->GetRecord().GetPathDescription().GetTable();
-
+static void FillSetValForSequences(NKikimrSchemeOp::TTableDescription& table,
+        const NKikimrSchemeOp::TTableDescription& snapshot) {
     THashMap<TString, NKikimrSchemeOp::TSequenceDescription::TSetVal> setValForSequences;
 
-    for (const auto& sequenceDescription : tableDescription.GetSequences()) {
+    for (const auto& sequenceDescription : snapshot.GetSequences()) {
         if (sequenceDescription.HasSetVal()) {
             setValForSequences[sequenceDescription.GetName()] = sequenceDescription.GetSetVal();
         }
     }
 
-    for (auto& sequenceDescription : *description.MutableSequences()) {
+    for (auto& sequenceDescription : *table.MutableSequences()) {
         auto it = setValForSequences.find(sequenceDescription.GetName());
         if (it != setValForSequences.end()) {
             *sequenceDescription.MutableSetVal() = it->second;
         }
     }
-}
-
-static bool FillSnapshotColumns(
-    NKikimrSchemeOp::TTableDescription& table,
-    const NKikimrSchemeOp::TTableDescription& snapshot,
-    TString& error)
-{
-    using TColumn = NKikimrSchemeOp::TColumnDescription;
-    if (!std::ranges::any_of(table.GetColumns(), &TColumn::HasDefaultFromExpression)
-        && !std::ranges::any_of(snapshot.GetColumns(), &TColumn::HasDefaultFromExpression))
-    {
-        return true;
-    }
-
-    const auto physicalColumns = std::views::filter([](const TColumn& column) {
-        return !column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetStored();
-    });
-    const auto samePhysicalColumn = [](const TColumn& source, const TColumn& copy) {
-        return source.GetId() == copy.GetId()
-            && source.GetName() == copy.GetName()
-            && source.GetType() == copy.GetType()
-            && source.GetFamily() == copy.GetFamily()
-            && source.GetFamilyName() == copy.GetFamilyName()
-            && source.GetDefaultFromSequence() == copy.GetDefaultFromSequence();
-    };
-    // The exported index, family and sequence metadata comes from the live table.
-    if (!std::ranges::equal(table.GetColumns() | physicalColumns, snapshot.GetColumns() | physicalColumns,
-            samePhysicalColumn))
-    {
-        error = "Physical columns changed after the export snapshot";
-        return false;
-    }
-
-    table.MutableColumns()->CopyFrom(snapshot.GetColumns());
-    table.MutableKeyColumnNames()->CopyFrom(snapshot.GetKeyColumnNames());
-    table.MutableKeyColumnIds()->CopyFrom(snapshot.GetKeyColumnIds());
-    table.MutableMultiColumnStatistics()->CopyFrom(snapshot.GetMultiColumnStatistics());
-    return true;
 }
 
 bool FillTableDescription(
@@ -402,9 +356,9 @@ bool FillTableDescription(
     if (sourceDescription.HasTable()) {
         auto& table = *sourceDescription.MutableTable();
         const auto& exportItemPathId = exportItemPath.Base()->PathId;
-        FillSetValForSequences(ss, table, exportItemPathId);
-        const auto copiedPath = GetDescription(ss, exportItemPathId);
+        const auto copiedPath = GetDescription(ss, exportItemPathId, /*returnSetVal=*/true);
         const auto& copiedTable = copiedPath.GetTable();
+        FillSetValForSequences(table, copiedTable);
         if (kind != TExportInfo::EKind::YT && !FillSnapshotColumns(table, copiedTable, error)) {
             return false;
         }

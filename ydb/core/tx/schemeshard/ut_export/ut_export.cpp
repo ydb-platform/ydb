@@ -16,6 +16,7 @@
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/persqueue/writer/writer.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
@@ -3443,6 +3444,32 @@ partitioning_settings {
         UNIT_ASSERT_VALUES_EQUAL(scheme.columns(1).default_from_expression().expression(), "RandomNumber(1)");
         UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
         UNIT_ASSERT(scheme.columns(3).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED);
+    }
+
+    Y_UNIT_TEST_TWIN(ExportSnapshotChecksLiveIndexColumns, IndexKey) {
+        NKikimrSchemeOp::TTableDescription snapshot;
+        snapshot.AddColumns()->SetName("key");
+        auto table = snapshot;
+        auto* added = table.AddColumns();
+        added->SetName("late_v");
+        added->MutableDefaultFromExpression()->SetExprText("key + 1ul");
+        auto* index = table.AddTableIndexes();
+        index->SetName("by_column");
+        index->AddKeyColumnNames(IndexKey ? "late_v" : "key");
+        if constexpr (!IndexKey) {
+            index->AddDataColumnNames("late_v");
+        }
+
+        TString error;
+        UNIT_ASSERT(!NKikimr::NSchemeShard::FillSnapshotColumns(table, snapshot, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "Index 'by_column' references column 'late_v'");
+        UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 2);
+
+        index->ClearDataColumnNames();
+        index->ClearKeyColumnNames();
+        index->AddKeyColumnNames("key");
+        UNIT_ASSERT_C(NKikimr::NSchemeShard::FillSnapshotColumns(table, snapshot, error), error);
+        UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 1);
     }
 
     Y_UNIT_TEST_TWIN(ExportSnapshotColumnExpressions, ChangePhysicalLayout) {

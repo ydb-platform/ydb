@@ -13,6 +13,7 @@ PEERDIR(
     ydb/core/persqueue/pqtablet
     ydb/core/persqueue/writer
     ydb/public/sdk/cpp/src/library/kafka
+    ydb/services/persqueue_v1/actors
 )
 
 END()

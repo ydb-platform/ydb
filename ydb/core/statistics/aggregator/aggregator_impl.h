@@ -1,6 +1,7 @@
 #pragma once
 
 #include "schema.h"
+#include "cleanup_schema.h"
 
 #include <ydb/core/protos/statistics.pb.h>
 #include <ydb/core/protos/counters_statistics_aggregator.pb.h>
@@ -11,6 +12,7 @@
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/statistics/database/database.h>
 #include <ydb/core/statistics/events.h>
 
 #include <ydb/core/cms/console/configs_dispatcher.h>
@@ -78,6 +80,7 @@ private:
             EvAnalyzeDeadline,
             EvScheduleForceTraversal,
             EvReportAnalyzeCounters,
+            EvCleanupTick,
 
             EvEnd
         };
@@ -90,6 +93,7 @@ private:
         struct TEvScheduleForceTraversal : public TEventLocal<TEvScheduleForceTraversal, EvScheduleForceTraversal> {};
         struct TEvAnalyzeDeadline : public TEventLocal<TEvAnalyzeDeadline, EvAnalyzeDeadline> {};
         struct TEvReportAnalyzeCounters : public TEventLocal<TEvReportAnalyzeCounters, EvReportAnalyzeCounters> {};
+        struct TEvCleanupTick : public TEventLocal<TEvCleanupTick, EvCleanupTick> {};
 
     };
 
@@ -155,6 +159,46 @@ private:
     void Handle(TEvPrivate::TEvReportAnalyzeCounters::TPtr& ev);
 
     void PassAway() final;
+
+    void ScheduleCleanupTick();
+    void Handle(TEvPrivate::TEvCleanupTick::TPtr&);
+    void Handle(TEvStatisticsCleanupDescribeResult::TPtr& ev);
+    void Handle(TEvReadStatisticsKeysResponse::TPtr& ev);
+    void HandleCleanupDelete(TEvStatistics::TEvDeleteStatisticsQueryResponse::TPtr& ev);
+    void ContinueCleanup();
+    void ContinueCleanupTable();
+    void QueueCleanup(TPathId path, ui64 schemeShard = 0);
+    bool IsReservedForCleanup(TPathId path) const;
+    void ResumeCleanupAfterTraversal(TPathId path);
+
+    struct TCleanupTable {
+        ui64 SchemeShard;
+        ui64 TableVersion = 0;
+        ui64 SchemaVersion = 0;
+        bool Pending = true;
+    };
+    struct TCleanupSource {
+        std::optional<ui64> Version;
+        bool Deleted = false;
+    };
+    struct TCleanupPass {
+        TActorId Query;
+        std::map<ui64, std::vector<TPathId>> Sources;
+        std::vector<TPathId> Paths;
+        TPathId Path;
+        ui64 Attempt = 0;
+        std::optional<TCleanupTableSchema> Schema;
+        std::optional<TStatisticsKey> After;
+        bool MoreKeys = false;
+        bool DiscoverPaths = false;
+    };
+    std::unordered_map<TPathId, TCleanupTable> CleanupTables;
+    std::unordered_map<ui64, TCleanupSource> CleanupSources;
+    std::unordered_set<TPathId> CleanupWaiting; // Paths that get a cleanup turn when their current ANALYZE finishes.
+    std::optional<TCleanupPass> CleanupPass;
+    std::optional<TPathId> DiscoveryUpperBound;
+    TInstant NextCleanupDiscovery;
+    bool CleanupTickScheduled = false;
 
     struct TTraversal {
         TPathId PathId;
@@ -268,6 +312,9 @@ private:
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvStatistics::TEvSaveStatisticsQueryResponse, Handle);
             hFunc(TEvStatistics::TEvDeleteStatisticsQueryResponse, Handle);
+            hFunc(TEvPrivate::TEvCleanupTick, Handle);
+            hFunc(TEvStatisticsCleanupDescribeResult, Handle);
+            hFunc(TEvReadStatisticsKeysResponse, Handle);
             hFunc(TEvStatistics::TEvAnalyzeActorResult, Handle);
             hFunc(TEvPrivate::TEvScheduleTraversal, Handle);
             hFunc(TEvPrivate::TEvScheduleForceTraversal, Handle);

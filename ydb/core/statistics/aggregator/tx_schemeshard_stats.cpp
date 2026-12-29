@@ -99,6 +99,7 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
             }
             newPathIds.insert(pathId);
             if (oldPathIds.find(pathId) == oldPathIds.end()) {
+                Self->QueueCleanup(pathId, schemeShardId);
                 TStatisticsAggregator::TScheduleTraversal traversalTable;
                 traversalTable.PathId = pathId;
                 traversalTable.SchemeShardId = schemeShardId;
@@ -121,6 +122,8 @@ struct TStatisticsAggregator::TTxSchemeShardStats : public TTxBase {
 
         for (auto& pathId : oldPathIds) {
             if (newPathIds.find(pathId) == newPathIds.end()) {
+                // A report may omit a live table. Check its schema before deleting any statistics.
+                Self->QueueCleanup(pathId);
                 auto it = Self->ScheduleTraversals.find(pathId);
                 if (it != Self->ScheduleTraversals.end()) {
                     if (Self->ScheduleTraversalsByTime.Has(&it->second)) {

@@ -183,6 +183,93 @@ Y_UNIT_TEST_SUITE(StatisticsSaveLoad) {
         UNIT_ASSERT(!read()->Get()->Data);
     }
 
+    Y_UNIT_TEST_QUAD(PagedStatisticsKeyCleanup, RequiredKeys, EnableNewRbo) {
+        TTestEnv env(1, 1, false, [](Tests::TServerSettings& settings) {
+            settings.FeatureFlags.SetEnableColumnStatistics(false);
+            auto* service = settings.AppConfig->MutableTableServiceConfig();
+            service->SetEnableNewRBO(EnableNewRbo);
+            service->SetEnableFallbackToYqlOptimizer(false);
+            service->SetEnableFallbackOnDML(false);
+        });
+        CreateDatabase(env, "Database");
+        const TString database = "/Root/Database";
+        const TString table = "`/Root/Database/.metadata/statistics_v2`";
+        const TString constraint = RequiredKeys ? " NOT NULL" : "";
+        ExecuteYqlScript(env, TStringBuilder() << "CREATE TABLE " << table << " (owner_id Uint64" << constraint
+            << ", local_path_id Uint64" << constraint << ", stat_type Uint32" << constraint
+            << ", column_tags String" << constraint << ", data String, sampled_data String,"
+            << " PRIMARY KEY (owner_id, local_path_id, stat_type, column_tags));");
+        ExecuteYqlScript(env, TStringBuilder() << "UPSERT INTO " << table
+            << " (owner_id, local_path_id, stat_type, column_tags, data, sampled_data) VALUES"
+            << " (0ul, 1ul, 0u, '', NULL, NULL), (1ul, 0ul, 0u, '', NULL, NULL),"
+            << " (1ul, 1ul, 0u, '', 'table', NULL), (1ul, 1ul, 2u, '1,2', 'full', 'sample'),"
+            << " (1ul, 2ul, 4294967295u, '', '3', NULL), (2ul, 1ul, 4294967295u, '', '3', NULL),"
+            << " (2ul, 1ul, 2u, '1,2', 'other', NULL);");
+        if (!RequiredKeys) {
+            ExecuteYqlScript(env, TStringBuilder() << "UPSERT INTO " << table
+                << " (owner_id, local_path_id, stat_type, column_tags) VALUES (1ul, 1ul, NULL, NULL);");
+        }
+        auto& runtime = *env.GetServer().GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        const TPathId path(1, 1), retired(1, 2), other(2, 1);
+        auto page = [&](IActor* query) {
+            const auto actor = runtime.Register(query);
+            auto reply = runtime.GrabEdgeEventRethrow<TEvReadStatisticsKeysResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Sender, actor);
+            UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Status, Ydb::StatusIds::SUCCESS, reply->Get()->Issues.ToString());
+            return reply;
+        };
+        std::optional<TPathId> upperBound;
+        auto discover = [&] {
+            auto reply = page(CreateDiscoverStatisticsPathsQuery(sender, database, upperBound, 1));
+            upperBound = reply->Get()->NextUpperBound;
+            return std::move(reply->Get()->Paths);
+        };
+        UNIT_ASSERT(discover().empty() && upperBound == other);
+        // Keep appending paths while the current sweep progresses toward smaller IDs.
+        auto append = [&](ui64 localId) {
+            ExecuteYqlScript(env, TStringBuilder() << "UPSERT INTO " << table
+                << " (owner_id, local_path_id, stat_type, column_tags) VALUES (2ul, " << localId << "ul, 0u, '');");
+        };
+        append(2);
+        UNIT_ASSERT((discover() == std::vector<TPathId>{other}));
+        append(3);
+        UNIT_ASSERT(discover().empty() && upperBound == retired);
+        UNIT_ASSERT((discover() == std::vector<TPathId>{path}));
+        UNIT_ASSERT(discover().empty() && !upperBound);
+        ExecuteYqlScript(env, TStringBuilder() << "UPSERT INTO " << table
+            << " (owner_id, local_path_id, stat_type, column_tags) VALUES (2ul, 2ul, 4294967295u, '');");
+        UNIT_ASSERT((discover() == std::vector<TPathId>{TPathId(2, 3)}));
+        UNIT_ASSERT((discover() == std::vector<TPathId>{TPathId(2, 2)}));
+        if (!RequiredKeys) {
+            ExecuteYqlScript(env, TStringBuilder() << "UPSERT INTO " << table
+                << " (owner_id, local_path_id, stat_type, column_tags) VALUES (3ul, 1ul, 4294967295u, ''), (3ul, 1ul, NULL, '');");
+            upperBound.reset();
+            UNIT_ASSERT(discover().empty());
+            UNIT_ASSERT((discover() == std::vector<TPathId>{TPathId(3, 1)}));
+        }
+
+        auto keys = page(CreateReadStatisticsKeysQuery(sender, database, path, {}, 1));
+        UNIT_ASSERT((keys->Get()->Keys == std::vector<TStatisticsKey>{{0, ""}} && !keys->Get()->End));
+        auto next = page(CreateReadStatisticsKeysQuery(sender, database, path, keys->Get()->Keys.back()));
+        UNIT_ASSERT((next->Get()->Keys == std::vector<TStatisticsKey>{{2, "1,2"}} && next->Get()->End));
+        auto erase = [&](ui64 attempt, std::vector<TStatisticsKey> selected) {
+            runtime.Register(CreateDeleteStatisticsQuery(sender, database, path, attempt, std::move(selected)));
+            auto reply = runtime.GrabEdgeEventRethrow<TEvStatistics::TEvDeleteStatisticsQueryResponse>(sender);
+            UNIT_ASSERT_C(reply->Get()->Success, reply->Get()->Issues.ToString());
+        };
+        erase(3, {});
+        erase(2, next->Get()->Keys);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", path, EStatType::COUNT_MIN_SKETCH, "1,2"), 1);
+        erase(3, next->Get()->Keys);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", path, EStatType::COUNT_MIN_SKETCH, "1,2"), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountStatisticsV2Rows(env, "Database", other, EStatType::COUNT_MIN_SKETCH, "1,2"), 1);
+        if (!RequiredKeys) {
+            UNIT_ASSERT_VALUES_EQUAL(ExecuteYqlScriptWithResult(env, TStringBuilder() << "SELECT owner_id FROM " << table
+                << " WHERE stat_type IS NULL AND column_tags IS NULL;").rows_size(), 1);
+        }
+    }
+
     Y_UNIT_TEST(MalformedSampleFallsBackToFullStatistics) {
         TTestEnv env(1, 1, false);
         auto& runtime = *env.GetServer().GetRuntime();

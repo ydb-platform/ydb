@@ -117,6 +117,104 @@ NActors::IActor* CreateStatisticsTableCreator(std::unique_ptr<NActors::IEventBas
 // serializable transaction, including when retrying a failed transaction.
 static constexpr ui32 TraversalFenceType = std::numeric_limits<ui32>::max();
 
+class TReadStatisticsKeysQuery : public TQueryBase {
+public:
+    TReadStatisticsKeysQuery(TActorId replyTo, const TString& database, bool discoverPaths,
+        std::optional<TPathId> path, std::optional<TStatisticsKey> after, ui32 limit)
+        : TQueryBase(NKikimrServices::STATISTICS, {}, database, true)
+        , ReplyTo(replyTo), DiscoverPaths(discoverPaths), Path(path), After(std::move(after)), Limit(limit)
+    {}
+
+private:
+    const TActorId ReplyTo;
+    const bool DiscoverPaths;
+    const std::optional<TPathId> Path;
+    const std::optional<TStatisticsKey> After;
+    const ui32 Limit;
+    std::unique_ptr<TEvReadStatisticsKeysResponse> Reply = std::make_unique<TEvReadStatisticsKeysResponse>();
+
+    void OnRunQuery() override {
+        if (!Limit || Limit > StatisticsKeysPageSize) {
+            Finish(Ydb::StatusIds::BAD_REQUEST, "Invalid statistics key page size");
+            return;
+        }
+        TStringBuilder sql;
+        NYdb::TParamsBuilder params;
+        sql << "DECLARE $limit AS Uint64; DECLARE $fence AS Uint32;\n";
+        params.AddParam("$limit").Uint64(Limit).Build();
+        params.AddParam("$fence").Uint32(TraversalFenceType).Build();
+        if (Path) {
+            sql << "DECLARE $owner AS Uint64; DECLARE $path AS Uint64;\n";
+            params.AddParam("$owner").Uint64(Path->OwnerId).Build();
+            params.AddParam("$path").Uint64(Path->LocalPathId).Build();
+        }
+        if (DiscoverPaths) {
+            sql << "SELECT COALESCE(owner_id, 0ul), COALESCE(local_path_id, 0ul), COALESCE(stat_type = $fence, false)"
+                << " FROM `" << StatisticsTablePath << "` WHERE owner_id > 0ul AND local_path_id > 0ul";
+            if (Path) {
+                sql << " AND ((owner_id, local_path_id) < ($owner, $path) OR"
+                    << " (owner_id = $owner AND local_path_id = $path AND (stat_type IS NULL OR stat_type < $fence)))";
+            }
+            sql << " ORDER BY owner_id DESC, local_path_id DESC, stat_type DESC";
+        } else {
+            if (After) {
+                sql << "DECLARE $type AS Uint32; DECLARE $tags AS String;\n";
+                params.AddParam("$type").Uint32(After->StatType).Build();
+                params.AddParam("$tags").String(After->ColumnTags).Build();
+            }
+            sql << "SELECT COALESCE(stat_type, 0u), COALESCE(column_tags, '') FROM `" << StatisticsTablePath
+                << "` WHERE owner_id = $owner AND local_path_id = $path AND stat_type != $fence AND column_tags IS NOT NULL";
+            if (After) {
+                sql << " AND (stat_type, column_tags) > ($type, $tags)";
+            }
+            sql << " ORDER BY stat_type, column_tags";
+        }
+        RunDataQuery(sql << " LIMIT $limit;", &params);
+    }
+
+    void OnQueryResult() override {
+        const auto& result = ResultSets.at(0);
+        if (result.Truncated() && !result.RowsCount()) {
+            Finish(Ydb::StatusIds::PRECONDITION_FAILED, "Truncated statistics key page contains no cursor");
+            return;
+        }
+        Reply->End = !result.Truncated() && result.RowsCount() < Limit;
+        NYdb::TResultSetParser rows(result);
+        while (rows.TryNextRow()) {
+            if (DiscoverPaths) {
+                const TPathId path(rows.ColumnParser(0).GetUint64(), rows.ColumnParser(1).GetUint64());
+                const bool atFence = rows.ColumnParser(2).GetBool();
+                if (!atFence && (Reply->Paths.empty() || Reply->Paths.back() != path)) {
+                    Reply->Paths.push_back(path);
+                }
+                if (!Reply->End) {
+                    // The fence sorts first. Keep its path eligible until we have seen a statistic.
+                    Reply->NextUpperBound = atFence ? path : TPathId(path.OwnerId, path.LocalPathId - 1);
+                }
+            } else {
+                Reply->Keys.push_back({rows.ColumnParser(0).GetUint32(), TString(rows.ColumnParser(1).GetString())});
+            }
+        }
+        Finish();
+    }
+
+    void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
+        Reply->Status = status;
+        Reply->Issues = std::move(issues);
+        Send(ReplyTo, Reply.release());
+    }
+};
+
+NActors::IActor* CreateReadStatisticsKeysQuery(const TActorId& replyTo, const TString& database,
+        const TPathId& pathId, std::optional<TStatisticsKey> after, ui32 limit) {
+    return new TReadStatisticsKeysQuery(replyTo, database, false, pathId, std::move(after), limit);
+}
+
+NActors::IActor* CreateDiscoverStatisticsPathsQuery(const TActorId& replyTo, const TString& database,
+        std::optional<TPathId> upperBound, ui32 limit) {
+    return new TReadStatisticsKeysQuery(replyTo, database, true, upperBound, {}, limit);
+}
+
 class TTraversalWriteQuery : public TQueryBase {
 protected:
     TTraversalWriteQuery(const TString& database, const TPathId& pathId, ui64 attemptId)
@@ -136,9 +234,6 @@ protected:
         return commit ? TTxControl::BeginAndCommitTx() : TTxControl::BeginTx();
     }
 
-private:
-    const ui64 AttemptId;
-
     NYdb::TParamsBuilder FenceKey() const {
         NYdb::TParamsBuilder params;
         params.AddParam("$owner").Uint64(PathId.OwnerId).Build();
@@ -146,6 +241,9 @@ private:
         params.AddParam("$type").Uint32(TraversalFenceType).Build();
         return params;
     }
+
+private:
+    const ui64 AttemptId;
 
     void OnRunQuery() final {
         if (!AttemptId) {
@@ -442,12 +540,26 @@ void DispatchLoadStatisticsQuery(
 
 class TDeleteStatisticsQuery : public TTraversalWriteQuery, public TQueryRetryActorMixin<TDeleteStatisticsQuery, TEvStatistics::TEvDeleteStatisticsQueryResponse> {
 public:
-    TDeleteStatisticsQuery(const TString& database, const TPathId& pathId, ui64 attemptId)
+    TDeleteStatisticsQuery(const TString& database, const TPathId& pathId, ui64 attemptId,
+        std::optional<std::vector<TStatisticsKey>> keys)
         : TTraversalWriteQuery(database, pathId, attemptId)
-    {
-    }
+        , Keys(std::move(keys))
+    {}
+
+private:
+    const std::optional<std::vector<TStatisticsKey>> Keys;
 
     void WriteStatistics() override {
+        if (Keys) {
+            if (!Keys->empty()) {
+                DeleteSelectedKeys();
+            } else if (TxId) {
+                CommitTransaction();
+            } else {
+                Finish();
+            }
+            return;
+        }
         // Keep one fence row for the retired path. An older save can reach the
         // database after this delete and would recreate the statistics without it.
         TString sql = TStringBuilder() << R"(
@@ -475,6 +587,28 @@ public:
         RunDataQuery(sql, &params, WriteTx(true));
     }
 
+    void DeleteSelectedKeys() {
+        auto params = FenceKey();
+        auto& rows = params.AddParam("$keys").BeginList();
+        for (const auto& key : *Keys) {
+            auto& row = rows.AddListItem().BeginStruct();
+            row.AddMember("column_tags").String(key.ColumnTags);
+            row.AddMember("stat_type").Uint32(key.StatType);
+            row.EndStruct();
+        }
+        rows.EndList().Build();
+        TString sql = TStringBuilder() << R"(
+            DECLARE $owner AS Uint64;
+            DECLARE $path AS Uint64;
+            DECLARE $type AS Uint32;
+            DECLARE $keys AS List<Struct<column_tags: String, stat_type: Uint32>>;
+            DELETE FROM `)" << StatisticsTablePath << R"(` ON
+            SELECT $owner AS owner_id, $path AS local_path_id, stat_type, column_tags
+            FROM AS_TABLE($keys) WHERE stat_type != $type;
+        )";
+        RunDataQuery(sql, &params, WriteTx(true));
+    }
+
     void OnWriteResult() override {
         Finish();
     }
@@ -494,14 +628,16 @@ private:
     const TString Database;
     const TPathId PathId;
     const ui64 AttemptId;
+    std::optional<std::vector<TStatisticsKey>> Keys;
 
 public:
     TDeleteStatisticsRetryingQuery(const NActors::TActorId& replyActorId, const TString& database,
-        const TPathId& pathId, ui64 attemptId)
+        const TPathId& pathId, ui64 attemptId, std::optional<std::vector<TStatisticsKey>> keys)
         : ReplyActorId(replyActorId)
         , Database(database)
         , PathId(pathId)
         , AttemptId(attemptId)
+        , Keys(std::move(keys))
     {}
 
     void Bootstrap() {
@@ -511,7 +647,7 @@ public:
                 TQueryRetryActorBase::Retryable, TDuration::MilliSeconds(10),
                 TDuration::MilliSeconds(200), TDuration::Seconds(1),
                 std::numeric_limits<size_t>::max(), TDuration::Seconds(1)),
-            Database, PathId, AttemptId
+            Database, PathId, AttemptId, std::move(Keys)
         ));
         Become(&TDeleteStatisticsRetryingQuery::StateFunc);
     }
@@ -529,7 +665,13 @@ public:
 NActors::IActor* CreateDeleteStatisticsQuery(const NActors::TActorId& replyActorId, const TString& database,
     const TPathId& pathId, ui64 attemptId)
 {
-    return new TDeleteStatisticsRetryingQuery(replyActorId, database, pathId, attemptId);
+    return new TDeleteStatisticsRetryingQuery(replyActorId, database, pathId, attemptId, std::nullopt);
+}
+
+NActors::IActor* CreateDeleteStatisticsQuery(const NActors::TActorId& replyActorId, const TString& database,
+    const TPathId& pathId, ui64 attemptId, std::vector<TStatisticsKey> keys)
+{
+    return new TDeleteStatisticsRetryingQuery(replyActorId, database, pathId, attemptId, std::move(keys));
 }
 
 } // NKikimr::NStat
